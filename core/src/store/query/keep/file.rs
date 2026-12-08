@@ -8,7 +8,7 @@ use super::Keep;
 use crate::debug;
 use crate::error::Result;
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::scan::{file_filter, subject_runs};
+use crate::store::scan::{file_filter, file_reads, subject_runs};
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
@@ -58,14 +58,22 @@ impl VortexRdfStore {
             }
             None => {
                 let selected = selection.len(row_count);
-                let ids = file_filter::kept_file_rows(
-                    file,
-                    filter,
-                    &selection,
-                    column.name(),
-                    keep.chunk_test(selected),
-                )
-                .await?;
+                let ids =
+                    match Self::keep_by_points(file, filter, &selection, column, keep, selected)
+                        .await?
+                    {
+                        Some(ids) => ids,
+                        None => {
+                            file_filter::kept_file_rows(
+                                file,
+                                filter,
+                                &selection,
+                                column.name(),
+                                keep.chunk_test(selected),
+                            )
+                            .await?
+                        }
+                    };
                 let narrowed = selection.narrow_to_ids(ids, selected);
                 debug::step!(
                     t,
@@ -84,6 +92,33 @@ impl VortexRdfStore {
                 .file_with(base, filter, ViewSelection::Exact(narrowed), None),
             self.tail.clone(),
         ))
+    }
+
+    /// The ids of a small `selection` (of `selected` rows) whose `column`
+    /// `keep` admits, read point by point ([`kept_point_ids`](file_reads::kept_point_ids)):
+    /// a keep after a located one (a few subjects' runs) reads a few rows
+    /// where the pass would evaluate every split they touch. `None` declines
+    /// to the pass.
+    #[cfg(feature = "file-io")]
+    async fn keep_by_points(
+        file: &NativeStoreFile,
+        filter: Option<&crate::store::scan::file_exprs::PushedFilter>,
+        selection: &RowSelection,
+        column: QuadColumn,
+        keep: &Keep,
+        selected: usize,
+    ) -> Result<Option<Vec<crate::store::schema::RowId>>> {
+        if selected > file_reads::POINT_KEEP_MAX_ROWS {
+            return Ok(None);
+        }
+        let ids: vortex_buffer::Buffer<crate::store::schema::RowId> = match selection {
+            RowSelection::Ids(ids) => ids.clone(),
+            RowSelection::Range(range) => range.clone().collect(),
+            RowSelection::All => return Ok(None),
+        };
+        let test = keep.test(ids.len());
+        file_reads::kept_point_ids(file, filter, &ids, column.name(), |code| test.admits(code))
+            .await
     }
 
     /// A keep on the subject column by located runs: in a file sorted by `s`

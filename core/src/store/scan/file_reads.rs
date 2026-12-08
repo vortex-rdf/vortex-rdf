@@ -226,6 +226,57 @@ pub(crate) async fn point_filter_ids(
         .map(Buffer::from))
 }
 
+/// The most rows a keep tests by point reads ([`kept_point_ids`]).
+pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;
+
+/// The ids of `ids` (ascending) whose `column` value `admits`, after the
+/// pending `filter`, every one read point by point through the file's chunk
+/// probes: what [`kept_file_rows`](file_filter::kept_file_rows) answers by
+/// evaluating each split that holds them, without building a split task,
+/// mask and decode per split. `None` declines (more than
+/// [`POINT_KEEP_MAX_ROWS`] ids, ids denser than one per [`POINT_READ_ROWS`]
+/// rows of their splits, a filter point reads cannot test, or a column
+/// without chunk probes), and the caller makes the pass. Tombstones are not
+/// applied, as by the pass.
+pub(crate) async fn kept_point_ids(
+    file: &NativeStoreFile,
+    filter: Option<&PushedFilter>,
+    ids: &Buffer<RowId>,
+    column: &'static str,
+    admits: impl Fn(TermCode) -> bool,
+) -> Result<Option<Vec<RowId>>> {
+    if ids.len() > POINT_KEEP_MAX_ROWS {
+        return Ok(None);
+    }
+    let splits = file.splits()?;
+    if !Footprint::of(ids, &splits).sparse(POINT_READ_ROWS) {
+        return Ok(None);
+    }
+    let ids = match filter {
+        None => ids.clone(),
+        Some(filter) => match point_filter_ids(file, filter, ids).await? {
+            Some(ids) => ids,
+            None => return Ok(None),
+        },
+    };
+    if ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(handle) = file.column_chunks(column) else {
+        return Ok(None);
+    };
+    let Some(values) = values_at(file, &handle, &ids).await? else {
+        return Ok(None);
+    };
+    observe!(KeepByPoints(ids.len()));
+    Ok(Some(
+        ids.iter()
+            .zip(values)
+            .filter_map(|(&id, value)| admits(value).then_some(id))
+            .collect(),
+    ))
+}
+
 /// The rows of `columns` at `ids`, the live ids
 /// [`ExactRead`](super::read_plan::ExactRead) chose to take: taken at the
 /// ids, so only what the take kernels touch is decoded, as in
