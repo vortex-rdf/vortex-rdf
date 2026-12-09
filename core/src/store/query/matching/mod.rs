@@ -18,8 +18,9 @@ use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::array::unsigned_value;
 use crate::store::indexes::ResolvedRowIds;
-use crate::store::layouts::{OwnedQuadPattern, Prepared, QuadPattern};
+use crate::store::layouts::{OwnedQuadPattern, PatternCodes, Prepared, QuadPattern, TermRef};
 use crate::store::query::served::Served;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::view::selection::{RowSelection, ViewSelection};
@@ -243,6 +244,29 @@ fn fold_row_ids(
         #[cfg(feature = "file-io")]
         ResolvedRowIds::Eager(ids) => ViewSelection::Exact(existing.intersect_ids(ids)),
     })
+}
+
+/// Whether every quad row of a base is in `graph`: `bounds`, the exact bounds
+/// of the base's whole graph column (a file's footer keeps them, as an
+/// in-memory base's zone map does), are `graph`'s code alone. Rows a view
+/// leaves out, by tombstones or a selection, only narrow that. A base whose
+/// graph column has no such bounds (a string layout's) never is.
+fn graph_holds_every_row(
+    bounds: Option<(u64, u64)>,
+    codes: &mut PatternCodes,
+    graph: &GraphName,
+) -> Result<bool> {
+    let Some((lo, hi)) = bounds else {
+        return Ok(false);
+    };
+    if lo != hi {
+        return Ok(false);
+    }
+    let code = codes
+        .probe_scalar(TermRef::Graph(graph))?
+        .as_ref()
+        .and_then(unsigned_value);
+    Ok(code == Some(lo))
 }
 
 /// The narrowest pending run whose match, built for its rows, names its

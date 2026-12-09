@@ -442,10 +442,10 @@ async fn test_in_memory_residual_reads_through_the_store_probes() {
     }
 }
 
-/// A graph that every quad of an in-memory base is in constrains nothing
-/// there, so it leaves the base's match: over a by-copy base of the default
-/// graph alone, `?p2? <default>` is the `?p2??` view, served by `index:posg`
-/// in its order, as on file. Whatever the graphs, the index configuration
+/// A graph that every quad of a base is in constrains nothing, in memory as
+/// on file, so it leaves the base's match, and only such a graph does: over
+/// a by-copy base of the default graph alone, `?p2? <default>` is the `?p2??`
+/// view, served by `index:posg` in its order. Whatever the graphs, the index configuration
 /// and the residency, `?p2? <default>` and `?p2? <g1>` hold the quads of
 /// their graph, tail quads of either graph included: `g1` is a term of the
 /// base (an object) that no base quad of one graph is in, and over a base of
@@ -520,7 +520,14 @@ async fn test_a_graph_every_base_quad_is_in_leaves_the_match() {
                 ] {
                     for graph in [&default, &g1] {
                         let tag = format!("{data}, {name}, {residency}, {written}: {graph}");
+                        let rec = Recorder::start();
                         let view = matched_view(&store, None, Some(&p2), None, Some(graph)).await;
+                        let implied = data == "one graph" && *graph == default;
+                        assert_eq!(
+                            rec.count(&Event::GraphImplied),
+                            usize::from(implied),
+                            "{tag}: the base's match left the graph out"
+                        );
                         let expected = expected_strings(quads, |i| {
                             quads[i].predicate == p2 && quads[i].graph_name == *graph
                         });

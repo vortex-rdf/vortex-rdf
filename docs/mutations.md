@@ -74,7 +74,7 @@ flowchart TD
 - **Set semantics.** A quad equal to one already in the store, or to an
   earlier quad of the batch, is skipped: a hash table over the batch's kept
   quads catches the latter, and each remaining quad is checked with
-  [`contains`](../core/src/store/query/matching/mod.rs#L212) — one fully bound
+  [`contains`](../core/src/store/query/matching/mod.rs#L213) — one fully bound
   `match_pattern` over base and tail, which reads the tail rows its row key
   names rather than every tail row ([matching.md §9](matching.md#9-the-tail)).
 - **Accretion.** Each batch joins the tail as one more chunk of a chunked
@@ -99,7 +99,7 @@ flowchart TD
   under the other layouts it uses the store's own columns. Patterns probe the
   base by code and the tail by string, and a query that touches both unions
   the results.
-- **Matching.** [`match_pattern`](../core/src/store/query/matching/mod.rs#L81) runs the
+- **Matching.** [`match_pattern`](../core/src/store/query/matching/mod.rs#L82) runs the
   base's normal routing (prefix probe / index / scan) and, independently, a
   mask scan over the tail ([`match_tail`](../core/src/store/query/matching/tail.rs#L25)),
   then unions the two. A base short-circuit (a term with no code in the
@@ -156,7 +156,7 @@ flowchart TD
 - **File-backed stores** tombstone the same way (a file cannot be rewritten
   on delete). The doomed set is evaluated to a file-wide mask by
   [`matching_file_row_mask`](../core/src/store/write/mutation.rs#L227) (through
-  [`matching_file_rows`](../core/src/store/scan/file_filter.rs#L784)), and on
+  [`matching_file_rows`](../core/src/store/scan/file_filter.rs#L796)), and on
   every later read the mask is applied **inside the scan**
   ([`restrict_scan`](../core/src/store/scan/file_scans.rs#L190)) — as an
   `ExcludeByIndex` selection of the deleted ids for an `All` or `Range`

@@ -4,13 +4,12 @@
 
 use std::sync::Arc;
 
-use oxrdf::GraphName;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use web_time::Instant;
 
-use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids};
+use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids, graph_holds_every_row};
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
@@ -25,7 +24,6 @@ use crate::store::schema;
 use crate::store::view::pending::PendingResidual;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, VortexRdfStore};
-use crate::zone_stats::quad_zones::QuadZones;
 
 impl VortexRdfStore {
     /// The in-memory backend of [`match_base`](Self::match_base), `memory`
@@ -83,8 +81,16 @@ impl VortexRdfStore {
         // it is checked inside a serving index's run or left to the residual,
         // and either way the view loses the index's serve plan.
         if let Some(graph) = pat.graph
-            && graph_holds_every_row(&memory.zones, codes, graph)?
+            && graph_holds_every_row(
+                memory
+                    .zones
+                    .of_column(schema::PRIMARY_COLUMNS[3])
+                    .and_then(|zones| zones.column_bounds()),
+                codes,
+                graph,
+            )?
         {
+            observe!(GraphImplied);
             pat.graph = None;
             debug::step!(t, "[match_pattern] In-memory graph of every quad dropped");
         }
@@ -345,30 +351,4 @@ impl VortexRdfStore {
         .rows()?;
         Ok(Some(ViewSelection::Exact(narrowed)))
     }
-}
-
-/// Whether every quad row of an in-memory base is in `graph`: the exact
-/// bounds of the whole graph column, which its zone map keeps (`zones`, the
-/// base's), are `graph`'s code alone. Rows a view leaves out, by tombstones
-/// or a selection, only narrow that. A base without a zone map of the graph
-/// column (a string layout's) never is.
-fn graph_holds_every_row(
-    zones: &QuadZones,
-    codes: &mut PatternCodes,
-    graph: &GraphName,
-) -> Result<bool> {
-    let Some((lo, hi)) = zones
-        .of_column(schema::PRIMARY_COLUMNS[3])
-        .and_then(|zones| zones.column_bounds())
-    else {
-        return Ok(false);
-    };
-    if lo != hi {
-        return Ok(false);
-    }
-    let code = codes
-        .probe_scalar(TermRef::Graph(graph))?
-        .as_ref()
-        .and_then(unsigned_value);
-    Ok(code == Some(lo))
 }
