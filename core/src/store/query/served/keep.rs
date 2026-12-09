@@ -13,9 +13,9 @@
 //!    the base, which is sorted by subject: each kept subject's rows found by
 //!    binary search and narrowed to the view's pinned codes, then mapped onto
 //!    the index by binary search ([`Served::located_subjects`]).
-//! 4. Any other keep, and one a search would cost more than (a set of more
-//!    than one code per sixteen rows of the view, [`set_is_located`]), tests
-//!    every row the view covers ([`Served::admitted`]).
+//! 4. Any other keep, and a set too large for its lookups to cost less than
+//!    the pass ([`cheaper_than_pass`]), tests every row the view covers
+//!    ([`Served::admitted`]).
 
 use std::ops::Range;
 
@@ -23,9 +23,34 @@ use super::{Backend, Served};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::{LiveRows, Needles, ServedKeys, ServedRows, ServedSpan};
-use crate::store::query::keep::{Keep, set_is_located};
+use crate::store::query::keep::Keep;
 use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::store::{MemoryBase, VortexRdfStore};
+
+/// What testing every row a served view covers costs whatever its rows, in
+/// rows of the pass: setting up the column's read and building the test.
+const PASS_FIXED_ROWS: usize = 8192;
+
+/// What one code of a set costs searched in the view's run, in rows of the
+/// pass: a binary search of the run for each of its bounds, through the
+/// copy's probes.
+const SEARCHED_CODE_ROWS: usize = 512;
+
+/// What one subject, and one of its located rows, costs located in the base
+/// and found in the copy, in rows of the pass: binary searches of the base
+/// for the subject and each pinned column, a point read of each free key,
+/// and a binary search of the run for each.
+const LOCATED_CODE_ROWS: usize = 2048;
+
+/// Whether `lookups` lookups costing `cost` rows of the pass each cost less
+/// than a pass over the view's `rows` rows, its fixed cost included. The
+/// costs are about twice what a lookup was measured to cost against the
+/// pass, over views of 1,000 to 32,000 rows in memory and on file, so a
+/// lookup taken beats the pass by a margin: a search allows 16 codes plus
+/// one per 512 rows, a location 4 plus one per 2,048.
+fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
+    lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
+}
 
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a served view, served too: its rows whose
@@ -86,8 +111,9 @@ impl Served<'_> {
     /// the child's cached chunk probes on file, which read only the leaves
     /// the searches cross), then the view's rows inside them
     /// (`rows_in_runs`). On file an unlocated run is located first. `None`
-    /// declines to the pass: a set of more than one code per sixteen of the
-    /// view's `rows` ([`set_is_located`]), or a column without probes.
+    /// declines to the pass: a set whose searches would not cost less than
+    /// testing the view's `rows` ([`cheaper_than_pass`]), or a column without
+    /// probes.
     async fn searched(
         &self,
         column: QuadColumn,
@@ -96,7 +122,9 @@ impl Served<'_> {
     ) -> Result<Option<LiveRows>> {
         let needles = match keep {
             Keep::Range(lo, hi) => Needles::Range(*lo, *hi),
-            Keep::Set(codes) if set_is_located(codes.len(), rows) => Needles::Set(codes.as_slice()),
+            Keep::Set(codes) if cheaper_than_pass(codes.len(), SEARCHED_CODE_ROWS, rows) => {
+                Needles::Set(codes.as_slice())
+            }
             Keep::Set(_) => return Ok(None),
         };
         let deleted = self.deleted();
@@ -132,16 +160,16 @@ impl Served<'_> {
     /// index by binary search inside the rows the view covers (`rows_of`),
     /// the ones it does not hold left out. Only those searches touch the rows
     /// the view covers (on file an unlocated run is located first). `None`
-    /// declines to the pass: more than one code, or than one located row, per
-    /// sixteen of the view's `rows` ([`set_is_located`]), a base not sorted
-    /// by subject, or a column without probes.
+    /// declines to the pass: more codes, or located rows, than cost less to
+    /// look up than testing the view's `rows` ([`cheaper_than_pass`]), a base
+    /// not sorted by subject, or a column without probes.
     async fn located_subjects(
         &self,
         keys: ServedKeys,
         codes: &[TermCode],
         rows: usize,
     ) -> Result<Option<LiveRows>> {
-        if !set_is_located(codes.len(), rows) {
+        if !cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, rows) {
             return Ok(None);
         }
         let behind: Vec<(QuadColumn, TermCode)> = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
@@ -162,7 +190,7 @@ impl Served<'_> {
                     return Ok(None);
                 };
                 let located = rows_in(&runs);
-                if !set_is_located(located, rows) {
+                if !cheaper_than_pass(located, LOCATED_CODE_ROWS, rows) {
                     return Ok(None);
                 }
                 let base_rows = live(&runs);
@@ -191,7 +219,7 @@ impl Served<'_> {
                     return Ok(None);
                 };
                 let located = rows_in(&runs);
-                if !set_is_located(located, rows) {
+                if !cheaper_than_pass(located, LOCATED_CODE_ROWS, rows) {
                     return Ok(None);
                 }
                 let base_rows = live(&runs);
@@ -325,4 +353,24 @@ fn memory_codes_at(memory: &MemoryBase, column: QuadColumn, rows: &[u64]) -> Opt
     let mut codes = vec![0; rows.len()];
     probe.read_at(&indices, &mut codes);
     Some(codes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search takes up to 16 codes plus one per 512 rows of the view, a
+    /// location up to 4 plus one per 2,048.
+    #[test]
+    fn lookups_are_bounded_by_the_pass() {
+        assert!(cheaper_than_pass(16, SEARCHED_CODE_ROWS, 0));
+        assert!(!cheaper_than_pass(17, SEARCHED_CODE_ROWS, 0));
+        assert!(cheaper_than_pass(17, SEARCHED_CODE_ROWS, 512));
+        assert!(cheaper_than_pass(2_064, SEARCHED_CODE_ROWS, 1 << 20));
+        assert!(!cheaper_than_pass(2_065, SEARCHED_CODE_ROWS, 1 << 20));
+        assert!(cheaper_than_pass(4, LOCATED_CODE_ROWS, 0));
+        assert!(!cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_047));
+        assert!(cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_048));
+        assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
+    }
 }

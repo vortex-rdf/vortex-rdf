@@ -159,23 +159,6 @@ impl From<Buffer<TermCode>> for Keep {
     }
 }
 
-/// The rows one code of a set keep is worth when choosing between looking
-/// the set up code by code and testing every row: a lookup costs two binary
-/// searches per code (over a file's mapped chunk metadata, or a sorted run's
-/// probe), whatever the rows, the pass a little per row plus a fixed scan,
-/// and the two meet near this many rows per code.
-const LOCATED_SET_ROWS_PER_CODE: usize = 16;
-
-/// Whether a set of `codes` codes is looked up code by code over `rows` rows
-/// rather than tested row by row: while it has at most one code per
-/// [`LOCATED_SET_ROWS_PER_CODE`] rows, rounded up, so at least one code over
-/// any rows. A subject keep on file locates its runs so, and a served view's
-/// keep searches its run or locates its subjects
-/// ([`served_keep`](VortexRdfStore::served_keep)).
-pub(in crate::store::query) fn set_is_located(codes: usize, rows: usize) -> bool {
-    codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
-}
-
 /// The widest code span a set's test takes as a bitmap whatever the set's
 /// size: 2^23 codes, a bitmap of 1 MiB. A wider span takes one only while it
 /// is within 8 bits per member, so a few codes spread over a large
@@ -262,11 +245,11 @@ impl VortexRdfStore {
     /// and stays served, the kept rows read off the index: a keep on a column
     /// the view's terms pin is answered by its code; one on the column the
     /// view's run is sorted by (the object of `?p??`, the subject of `?po?`
-    /// and `??o?`) by binary search of the run, a range or a set of at most
-    /// one code per sixteen rows; a small subject set of a `?p??` view located
-    /// in the subject-sorted base and found in the index by binary search;
-    /// any other keep tests the view's rows in the index's order (on file an
-    /// unlocated run is read once by row index first). In memory that pass
+    /// and `??o?`) by binary search of the run, a range or a set small
+    /// against the view; a small subject set of a `?p??` view located in the
+    /// subject-sorted base and found in the index by binary search; any other
+    /// keep tests the view's rows in the index's order (on file an unlocated
+    /// run is read once by row index first). In memory that pass
     /// needs the column's codes from the base's code cache or the serving
     /// component's probes; a column neither reads (an encoding the probes
     /// decline) is kept as an unserved view is, in base order. Any other
@@ -317,19 +300,6 @@ mod tests {
             assert_send(&fut);
         }
         let _ = check;
-    }
-
-    /// A set is looked up while it has at most one code per sixteen rows,
-    /// rounded up.
-    #[test]
-    fn located_sets_are_bounded_by_the_rows() {
-        assert!(set_is_located(1, 1));
-        assert!(set_is_located(1, 16));
-        assert!(!set_is_located(2, 16));
-        assert!(set_is_located(2, 17));
-        assert!(set_is_located(500_000, 8_000_000));
-        assert!(!set_is_located(500_001, 8_000_000));
-        assert!(!set_is_located(1, 0));
     }
 
     #[test]

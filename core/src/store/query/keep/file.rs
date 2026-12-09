@@ -4,7 +4,7 @@
 //! any the location declines, is one pass over the view's splits: the
 //! pending filter, then the column read at the rows it left and tested.
 
-use super::{Keep, set_is_located};
+use super::Keep;
 use crate::debug;
 use crate::error::Result;
 use crate::store::persist::native_file::NativeStoreFile;
@@ -114,5 +114,40 @@ impl VortexRdfStore {
             }
             Keep::Set(_) => None,
         })
+    }
+}
+
+/// The selected rows one code of a subject set keep is worth when choosing
+/// between looking the set up and streaming the column: a lookup costs two
+/// binary searches over the mapped chunk metadata per code, whatever the
+/// selection, the stream a little per selected row plus a fixed scan, and the
+/// two meet near this many rows per code.
+#[cfg(feature = "file-io")]
+const LOCATED_SET_ROWS_PER_CODE: usize = 16;
+
+/// Whether a set of `codes` codes on the subject column is looked up code by
+/// code over a selection of `rows` rows rather than streamed: while it has at
+/// most one code per [`LOCATED_SET_ROWS_PER_CODE`] rows, rounded up, so at
+/// least one code over any non-empty selection.
+#[cfg(feature = "file-io")]
+fn set_is_located(codes: usize, rows: usize) -> bool {
+    codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A set is looked up while it has at most one code per sixteen rows of
+    /// the selection, rounded up.
+    #[test]
+    fn located_sets_are_bounded_by_the_selection() {
+        assert!(set_is_located(1, 1));
+        assert!(set_is_located(1, 16));
+        assert!(!set_is_located(2, 16));
+        assert!(set_is_located(2, 17));
+        assert!(set_is_located(500_000, 8_000_000));
+        assert!(!set_is_located(500_001, 8_000_000));
+        assert!(!set_is_located(1, 0));
     }
 }

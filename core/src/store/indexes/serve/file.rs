@@ -469,10 +469,14 @@ impl FileServePlan {
 
     /// The view's live rows inside `runs` (ascending runs of the child
     /// inside `span`, the rows the view covers), in the child's order: a
-    /// range with nothing tombstoned as the one run it keeps, unlisted (none
-    /// kept is an empty range); else the rows listed, each beside its base
-    /// row id (a range's read off the child's rid column at the runs' rows,
-    /// the `deleted` tombstones left out; kept rows' their own).
+    /// range with nothing tombstoned as the one run it keeps, unlisted, while
+    /// point-sized (none kept is an empty range); else the rows listed, each
+    /// beside its base row id (a range's read off the child's rid column at
+    /// the runs' rows, point by point where the chunks allow, the `deleted`
+    /// tombstones left out; kept rows' their own). A longer run is listed
+    /// too: listed rows are read point by point, which measured faster than
+    /// the scan of the chunks it crosses that a range past [`point_sized`] is
+    /// read by.
     pub(crate) async fn rows_in_runs(
         &self,
         file: &NativeStoreFile,
@@ -484,10 +488,7 @@ impl FileServePlan {
             ServedSpan::Kept(kept) => LiveRows::Kept(kept.within_runs(runs)),
             ServedSpan::Range(range) => match (runs, deleted) {
                 ([], _) => LiveRows::Range(range.start..range.start),
-                ([run], None) => LiveRows::Range(run.clone()),
-                ([run], Some(_)) => {
-                    LiveRows::Kept(self.range_rows(file, run.clone(), deleted).await?)
-                }
+                ([run], None) if point_sized(run.end - run.start) => LiveRows::Range(run.clone()),
                 _ => {
                     let positions: Buffer<u64> = runs.iter().flat_map(Range::clone).collect();
                     let read = self.columns_at(file, &[COL_RID], &positions).await?;
