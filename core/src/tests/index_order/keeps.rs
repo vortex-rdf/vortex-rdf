@@ -380,8 +380,9 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
 /// scattered over the predicate's run (`?p2? <default>` of
 /// [`graphed_quads`], whose every third quad is in `g1`) is located in the
 /// base as well: the located rows of another graph, and those of the
-/// predicate's run the view does not hold, are left out. The rows are the
-/// ones brute force keeps in the view's order, wherever the view is served.
+/// predicate's run the view does not hold, are left out. The view is served
+/// in memory as on file, and the rows are the ones brute force keeps in its
+/// order, none tested.
 #[tokio::test]
 async fn subject_keeps_of_a_graph_bound_view_locate_in_the_base() {
     let quads = graphed_quads(5_000);
@@ -401,6 +402,7 @@ async fn subject_keeps_of_a_graph_bound_view_locate_in_the_base() {
     let default = GraphName::DefaultGraph;
     for (residency, store) in [("file", file), ("memory", memory)] {
         let view = matched_view(&store, None, Some(&iri("p2")), None, Some(&default)).await;
+        assert_eq!(served_component(&view), Some("index:posg"), "{residency}");
         let rows = row_list(&view).await;
         let (_, every_graph) = p2_view(&store).await;
         // Subjects of the predicate (rows 7k + 2), row 9's quad in `g1`
@@ -417,11 +419,9 @@ async fn subject_keeps_of_a_graph_bound_view_locate_in_the_base() {
             "{residency}: some located rows are in another graph"
         );
         assert_eq!(window_rows(&kept).await, expected, "{residency}");
-        if served_component(&view) == Some("index:posg") {
-            assert!(paths.passed.is_empty(), "{residency}: no row tested");
-            assert_eq!(paths.located.len(), 1, "{residency}: located");
-            assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
-        }
+        assert!(paths.passed.is_empty(), "{residency}: no row tested");
+        assert_eq!(paths.located.len(), 1, "{residency}: located");
+        assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
     }
 }
 

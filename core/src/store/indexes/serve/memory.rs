@@ -124,6 +124,14 @@ impl InMemoryServePlan {
         self.narrowed
     }
 
+    /// This plan over `span`, the rows of its run that hold the match's bound
+    /// graph, as its check inside the run found them
+    /// ([`GraphCheck`](crate::store::indexes::graph_check::GraphCheck)): all
+    /// of the match's rows, so not a narrowing of them.
+    pub(in crate::store::indexes) fn checked(self, span: ServedSpan) -> Self {
+        Self { span, ..self }
+    }
+
     /// This plan over `span`, what a narrowing left of the view's rows.
     #[inline]
     pub(crate) fn with_span(&self, span: ServedSpan) -> Self {

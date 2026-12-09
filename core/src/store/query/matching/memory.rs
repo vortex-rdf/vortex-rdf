@@ -103,15 +103,14 @@ impl VortexRdfStore {
         let worth_indexing = !prefix_narrowed || selection.len(base_len) >= INDEX_ROUTING_MIN_ROWS;
         let (mut resolved, mut serve) = (None, None);
         if !selection.is_empty(base_len) && pat.any_bound() && worth_indexing {
-            // A view only windowed or capped reaches its rows in base order.
-            let windowed = matches!(need, IdsNeed::CountOrWindow { reach } if reach < usize::MAX);
             match resolve_indexes_in_memory(
                 &self.indexes,
                 components,
                 &self.layout,
                 pat,
                 codes,
-                windowed,
+                need,
+                self.quads.deleted.as_ref(),
             )? {
                 // The probed term is absent from the data: nothing matches.
                 IndexResolution::Empty => {

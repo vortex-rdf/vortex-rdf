@@ -21,8 +21,10 @@ use std::sync::Arc;
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::{Buffer, BufferMut};
+use vortex_mask::Mask;
 
 use super::components::{IndexComponent, run_order_row_ids};
+use super::serve::{LiveRows, ServedRows};
 use crate::error::Result;
 use crate::store::probes::StructProbes;
 use crate::store::read::live::Live;
@@ -114,6 +116,34 @@ impl GraphCheck {
     pub(crate) fn ids(&self, rids: &ArrayRef) -> Result<Buffer<RowId>> {
         let matched = self.compare().rows()?;
         self.ids_at(rids, &matched)
+    }
+
+    /// The run's rows that hold the graph, less the `deleted` tombstones, in
+    /// run order, as a served view lists them ([`LiveRows`]), `rids` being
+    /// the run's slice of the rid column: one range of the component, its
+    /// ids unread, when they are contiguous and nothing is tombstoned; else
+    /// each live one's position in the component beside its row id. Found
+    /// as [`ids`](Self::ids) finds them.
+    pub(crate) fn live_rows(&self, rids: &ArrayRef, deleted: Option<&Mask>) -> Result<LiveRows> {
+        let matched = self.compare().rows()?;
+        let positions: Buffer<u64> = match matched.as_rows(self.table.len()) {
+            SelectedRows::Run(run) if deleted.is_none() => {
+                return Ok(LiveRows::Range(run.start as u64..run.end as u64));
+            }
+            SelectedRows::Run(run) => (run.start as u64..run.end as u64).collect(),
+            SelectedRows::Ids(positions) => positions.clone(),
+        };
+        let ids = self.ids_at(rids, &matched)?;
+        let rows = positions.iter().copied().zip(ids.iter().copied());
+        Ok(LiveRows::Kept(ServedRows::collect(
+            rows,
+            ids.len(),
+            |(position, rid)| {
+                deleted
+                    .is_none_or(|d| !d.value(rid as usize))
+                    .then_some((position, rid))
+            },
+        )))
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,

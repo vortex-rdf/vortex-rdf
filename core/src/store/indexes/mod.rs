@@ -414,9 +414,11 @@ pub(crate) enum IndexResolution<Plan> {
     /// this index covers, or (in memory) its value column isn't in a usable
     /// sorted form. The caller falls back to its non-indexed path.
     Declined,
-    /// The index applies and proved the pattern matches no row: the probed
-    /// term is absent from the indexed column. The caller short-circuits to an
-    /// empty result.
+    /// The index applies and proved the pattern matches no live row: the
+    /// probed term is absent from the indexed column, say, or every row of a
+    /// run checked against its bound graph (in memory, read row by row) that
+    /// holds the graph is deleted. The caller short-circuits to an empty
+    /// result.
     Empty,
     /// The index resolved `resolves`, yielding exactly `row_ids`: ascending,
     /// unique base row ids, eager or lazy ([`ResolvedRowIds`]). The caller
@@ -464,22 +466,25 @@ pub(crate) enum ResolvedRowIds {
 /// declaration (preference) order. `Declined` when none applies, and the
 /// store falls back to a mask scan.
 ///
-/// `windowed` says the caller only windows the view (or caps its count): a
-/// run whose ids do not ascend then leaves its bound graph to the residual,
-/// as [`resolve::resolve_in_memory`] says.
+/// `need` is the caller's use of the view: one only windowed (or capped)
+/// leaves the bound graph of a run whose ids do not ascend to the residual,
+/// and one read row by row has a serving run's checked rows of its graph
+/// found now and served, the `deleted` tombstones left out, as
+/// [`resolve::resolve_in_memory`] says.
 pub(crate) fn resolve_indexes_in_memory(
     indexes: &[IndexType],
     components: &[IndexComponent],
     layout: &ResolvedLayout,
     pattern: QuadPattern<'_>,
     codes: &mut PatternCodes,
-    windowed: bool,
+    need: crate::store::IdsNeed,
+    deleted: Option<&vortex_mask::Mask>,
 ) -> Result<IndexResolution<InMemoryServePlan>> {
     for index in indexes {
         let Some(probe) = index.choose(pattern, layout) else {
             continue;
         };
-        match resolve::resolve_in_memory(probe, components, codes, windowed)? {
+        match resolve::resolve_in_memory(probe, components, codes, need, deleted)? {
             IndexResolution::Declined => continue,
             resolved => return Ok(resolved),
         }
