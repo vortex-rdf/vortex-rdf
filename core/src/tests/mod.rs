@@ -41,6 +41,7 @@ mod rebuild;
 mod roundtrip;
 mod row_limit;
 mod serialization;
+mod small_reads;
 mod streaming;
 mod tail_keys;
 mod unique_quads;

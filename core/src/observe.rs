@@ -121,6 +121,9 @@ pub(crate) enum Event {
     /// A served file run its index did not locate read once by row index,
     /// its rows' child positions and row ids.
     ServedRunLocated,
+    /// A bound graph left out of a file match, as every quad of the file is in
+    /// it.
+    GraphImplied,
     /// A stream's pending filter read by its masks, a split at a time.
     MasksFirstStream,
 

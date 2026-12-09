@@ -10,13 +10,17 @@ use web_time::Instant;
 use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids};
 use crate::debug;
 use crate::error::Result;
+use crate::observe::observe;
 use crate::store::indexes::{IndexResolution, ResolvedRowIds, resolve_indexes_file};
-use crate::store::layouts::{PatternCodes, QuadPattern};
+use crate::store::layouts::{PatternCodes, QuadPattern, TermRef};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::PushedFilter;
 use crate::store::scan::{file_exprs, file_filter, file_reads, subject_runs};
+use crate::store::schema::PRIMARY_COLUMNS;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
+use crate::zone_stats::zone_map::footer_bounds;
+use oxrdf::GraphName;
 
 impl VortexRdfStore {
     /// The file backend of [`match_base`](Self::match_base), `base` the
@@ -48,6 +52,16 @@ impl VortexRdfStore {
         // behind it narrow the run the same way, and whatever is still bound
         // rides the narrowed range; a decline leaves the pattern intact.
         let mut pat = pattern;
+        // A graph that every quad of the file is in constrains nothing. Kept,
+        // it is a residual term of every index whose key does not start with
+        // the bound roles and the graph, which then scans its child under a
+        // filter rather than locating the run.
+        if let Some(graph) = pat.graph
+            && graph_holds_every_row(file, codes, graph)?
+        {
+            observe!(GraphImplied);
+            pat.graph = None;
+        }
         let subject_range = Self::locate_subject(file, codes, &mut pat, t).await?;
         // With the subject already resolved to a tiny range, an index
         // resolution for the residual terms costs more than it saves (its
@@ -266,4 +280,25 @@ impl VortexRdfStore {
             None => existing,
         })
     }
+}
+
+/// Whether every quad row of `file` is in `graph`: the footer's exact bounds of
+/// the graph column are `graph`'s code alone. Rows a view leaves out, by
+/// tombstones or a selection, only narrow that.
+fn graph_holds_every_row(
+    file: &NativeStoreFile,
+    codes: &mut PatternCodes,
+    graph: &GraphName,
+) -> Result<bool> {
+    let Some((lo, hi)) = footer_bounds(file, PRIMARY_COLUMNS[3]) else {
+        return Ok(false);
+    };
+    if lo != hi {
+        return Ok(false);
+    }
+    let code = codes
+        .probe_scalar(TermRef::Graph(graph))?
+        .as_ref()
+        .and_then(crate::store::array::unsigned_value);
+    Ok(code == Some(lo))
 }
