@@ -133,6 +133,20 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// A served view's keep on a column its terms pin, answered by the
+    /// pinned code alone: the view as it is, or the empty view.
+    ServedKeepPinned,
+    /// A served view's keep on the sort key after the ones its terms pin,
+    /// answered by searching the view's run for the kept codes: this many
+    /// rows kept.
+    ServedKeepSearched(usize),
+    /// A served view's subject keep located in the subject-sorted base and
+    /// mapped onto the index: this many base rows of the kept subjects and
+    /// the view's predicate located.
+    ServedKeepLocated(usize),
+    /// A served view's keep that tested every row the view covers, this
+    /// many.
+    ServedKeepPass(usize),
     /// A live count made under tombstones.
     LiveCount,
 

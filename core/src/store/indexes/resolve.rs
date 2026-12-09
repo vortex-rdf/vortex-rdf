@@ -19,6 +19,7 @@ use super::{
 use crate::error::Result;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{PatternCodes, TermRef};
+use crate::store::schema::{QuadColumn, TermCode};
 use crate::zone_stats::rules::zones_enabled;
 
 /// What an index probes for a pattern shape it covers: the shared front half
@@ -93,6 +94,9 @@ pub(super) fn resolve_in_memory(
         return Ok(IndexResolution::Declined);
     };
     let mut run: Option<Range<usize>> = None;
+    // The code each key pins over the run, under the Dictionary layout: what
+    // a keep of the served view answers without testing a row.
+    let mut pins: Vec<(QuadColumn, TermCode)> = Vec::with_capacity(probe.keys.len());
     for &(column, term) in &probe.keys {
         // The term's native probe value (a string, or a dictionary code),
         // read off the match's resolution cache, as the terms are the
@@ -100,6 +104,7 @@ pub(super) fn resolve_in_memory(
         let Some(native) = codes.probe_scalar(term)? else {
             return Ok(IndexResolution::Empty);
         };
+        pins.extend(QuadColumn::from_name(column).zip(unsigned_value(&native)));
         // The run of rows equal to the term within the previous key's run, by
         // binary search (through the component's cached probe when the column
         // resolves one). The first search is a `from_bytes`-adopted
@@ -163,6 +168,7 @@ pub(super) fn resolve_in_memory(
                     run,
                     Arc::clone(&ids),
                     component.probes_arc(),
+                    pins,
                 )
             });
             (LazyRowIds::Component(ids), serve)

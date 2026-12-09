@@ -10,7 +10,7 @@ use oxrdf::NamedOrBlankNode;
 use crate::error::{Result, VortexRdfError};
 use crate::store::layouts::{PatternCodes, QuadPattern, TermRef};
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::schema::{self, TermCode};
+use crate::store::schema::{self, QuadColumn, TermCode};
 
 /// The exact row range of `subject`'s run in a sorted file, by binary search
 /// over the subject column's encoded chunks (the column's codes ascend, as
@@ -151,6 +151,60 @@ pub(crate) async fn locate_subject_code_runs(
         match runs.last_mut() {
             Some(last) if last.end == run.start => last.end = run.end,
             _ => runs.push(run),
+        }
+    }
+    Ok(Some(runs))
+}
+
+/// The rows of each subject code of `codes` (ascending and unique) in a
+/// sorted file, narrowed by `behind`: codes of the columns after the subject
+/// in the `(s, p, o, g)` order, a prefix of them (`p`, then `o`, then `g`),
+/// each found by binary search inside the run before it, as
+/// [`narrow_subject_run`] narrows a bound subject's run. One run per subject
+/// that holds rows, ascending; one search per code and column, over chunks
+/// fetched once for the call. What a subject keep of a view an index serves
+/// in another order locates its rows by. `None` declines as
+/// [`locate_subject_code_range`] does, or for a column of `behind` whose
+/// chunks have no probe.
+pub(crate) async fn locate_subject_rows(
+    file: &NativeStoreFile,
+    codes: &[TermCode],
+    behind: &[(QuadColumn, TermCode)],
+) -> Result<Option<Vec<Range<u64>>>> {
+    debug_assert!(
+        codes.windows(2).all(|pair| pair[0] < pair[1]),
+        "a set's codes are ascending and unique"
+    );
+    let Some(subjects) = sorted_subject_chunks(file) else {
+        return Ok(None);
+    };
+    let Some(narrowing) = behind
+        .iter()
+        .map(|&(column, code)| Some((file.column_chunks(column.name())?, code)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let (source, session) = (file.segment_source(), file.session());
+    let mut runs = Vec::new();
+    for &code in codes {
+        let Some(mut run) = subject_code_bounds(&subjects, file, code).await? else {
+            return Ok(None);
+        };
+        for (chunks, code) in &narrowing {
+            if run.is_empty() {
+                break;
+            }
+            let Some(narrowed) = chunks
+                .bounds_in(run.clone(), *code, &source, session)
+                .await?
+            else {
+                return Ok(None);
+            };
+            run = narrowed;
+        }
+        if !run.is_empty() {
+            runs.push(run);
         }
     }
     Ok(Some(runs))

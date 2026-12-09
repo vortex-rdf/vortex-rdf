@@ -1188,7 +1188,8 @@ fn chunks_codes_cold(bencher: divan::Bencher, columns: &ChunkColumns) {
 // predicate-bound (`P`) view of the Group 2 by-copy Dictionary store, whose
 // rows are one run of `index:posg`. Each cell is one read of that view: a
 // window near its start and a deep one, a keep of a sparse and of a dense set
-// of objects, the sparse keep's count, four partitions, the code-chunk stream
+// of objects, a keep of a few subjects, the sparse keep's count, four
+// partitions, the code-chunk stream
 // at the Python binding's default batch and at a small one, and (reused only)
 // the decoded quads. Every view a read returns is gathered
 // (`code_columns_gathered`), as the bindings' `match_codes` reads it.
@@ -1210,6 +1211,9 @@ enum ServedRead {
     KeepSparse,
     /// `keep` of the lower half of the objects' code range.
     KeepDense,
+    /// `keep` of 11 of the view's subjects, spread over them: the shape a
+    /// hash join's build side pushes into a predicate's scan.
+    KeepSubjects,
     /// The sparse keep's `size`.
     CountKeep,
     /// `partitions(4)`, each gathered.
@@ -1229,6 +1233,7 @@ impl fmt::Debug for ServedRead {
             Self::DeepWindow => "deep_window",
             Self::KeepSparse => "keep_sparse",
             Self::KeepDense => "keep_dense",
+            Self::KeepSubjects => "keep_subjects",
             Self::CountKeep => "count_keep",
             Self::Partitions => "partitions",
             Self::Chunks => "chunks",
@@ -1245,6 +1250,7 @@ const SERVED_REUSED_READS: &[ServedRead] = &[
     ServedRead::DeepWindow,
     ServedRead::KeepSparse,
     ServedRead::KeepDense,
+    ServedRead::KeepSubjects,
     ServedRead::CountKeep,
     ServedRead::Partitions,
     ServedRead::Chunks,
@@ -1266,16 +1272,25 @@ enum ServedMatch {
 }
 
 /// What a served read needs besides its view, derived once, untimed, from the
-/// view: its row count and the two keeps.
+/// view: its row count and the keeps.
 struct ServedInputs {
     rows: usize,
     sparse: vortex_rdf_core::Keep,
     dense: vortex_rdf_core::Keep,
+    subjects: vortex_rdf_core::Keep,
 }
 
 /// `view` kept to the rows whose object `keep` admits.
 async fn kept_objects(view: &VortexRdfStore, keep: &vortex_rdf_core::Keep) -> VortexRdfStore {
     view.keep(QuadColumn::O, keep).await.expect("keep")
+}
+
+/// Every `step`th of `codes`, sorted and each once, as a set keep.
+fn spread_keep(mut codes: Vec<vortex_rdf_core::TermCode>, step: usize) -> vortex_rdf_core::Keep {
+    codes.sort_unstable();
+    codes.dedup();
+    let step = (codes.len() / step).max(1);
+    vortex_rdf_core::Keep::set(codes.into_iter().step_by(step))
 }
 
 impl ServedRead {
@@ -1289,6 +1304,13 @@ impl ServedRead {
             }
             Self::KeepSparse => gathered_rows(&kept_objects(view, &inputs.sparse).await).await,
             Self::KeepDense => gathered_rows(&kept_objects(view, &inputs.dense).await).await,
+            Self::KeepSubjects => {
+                let kept = view
+                    .keep(QuadColumn::S, &inputs.subjects)
+                    .await
+                    .expect("keep");
+                gathered_rows(&kept).await
+            }
             Self::CountKeep => {
                 let kept = kept_objects(view, &inputs.sparse).await;
                 kept.size().await.expect("size")
@@ -1342,6 +1364,7 @@ fn served_read(
             rows: view.size().await.expect("size"),
             sparse: Keep::set(objects.iter().step_by((objects.len() / 16).max(1)).copied()),
             dense: Keep::range(objects[0]..objects[objects.len() / 2]),
+            subjects: spread_keep(columns[0].iter().copied().collect(), 11),
         }
     });
     let rows = rt().block_on(read.rows(&view, &inputs));

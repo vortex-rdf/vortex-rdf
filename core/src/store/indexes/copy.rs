@@ -47,7 +47,7 @@ use crate::error::Result;
 use crate::store::array::stamp_is_sorted;
 use crate::store::layouts::dictionary::QuadCodes;
 use crate::store::layouts::{QuadPattern, ResolvedLayout, TermRef};
-use crate::store::schema::{COL_G, COL_O, COL_P, COL_S};
+use crate::store::schema::{COL_G, COL_O, COL_P, COL_S, QuadColumn};
 use crate::store::{RawQuad, SortOrder};
 
 /// One of the two sorted copy families this index maintains, named after its
@@ -130,6 +130,12 @@ impl CopyFamily {
     /// The child column holding sort key `key` (0 the lead, 1 the second).
     fn key_column(self, key: usize) -> &'static str {
         CHILD_COLUMNS[self.key_order()[key]]
+    }
+
+    /// This family's sort keys as quad columns, in key order: what a served
+    /// view's keep reads its run's order from ([`ServeDecode::keys`]).
+    fn key_columns(self) -> [QuadColumn; 4] {
+        self.key_order().map(|component| QuadColumn::ALL[component])
     }
 
     /// This family's quad comparator over term strings, in
@@ -217,6 +223,7 @@ pub(super) fn choose<'a>(
         serve: Some(ServeDecode {
             decode_layout: copy_decode_layout(layout),
             order,
+            keys: family.key_columns(),
         }),
         rids_ascend: false,
     })

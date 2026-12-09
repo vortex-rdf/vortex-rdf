@@ -7,11 +7,12 @@
 //! one place a narrowing reads through a backend (the view's live rows, the
 //! index's columns at them) and builds the narrowed view.
 
+mod keep;
+
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_mask::Mask;
 
-use super::keep::Keep;
 use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
@@ -19,7 +20,7 @@ use crate::store::array::batch_ranges;
 use crate::store::array::bool_array_to_mask;
 #[cfg(feature = "file-io")]
 use crate::store::indexes::FileServePlan;
-use crate::store::indexes::{InMemoryServePlan, LazyRowIds, LiveRows, ServedRows};
+use crate::store::indexes::{InMemoryServePlan, LazyRowIds, LiveRows, ServedKeys, ServedRows};
 use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::scan::residual::mask_for;
 use crate::store::schema::{QuadColumn, TermCode};
@@ -112,6 +113,16 @@ impl<'a> Served<'a> {
 
     fn deleted(&self) -> Option<&'a Mask> {
         self.quads.deleted.as_ref()
+    }
+
+    /// The view's sort keys: what its terms pin, and what its rows are
+    /// sorted by ([`ServedKeys`]).
+    fn keys(&self) -> ServedKeys {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.keys(),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.keys(),
+        }
     }
 
     /// How many rows of the index the view covers, tombstoned ones in a
@@ -337,31 +348,6 @@ impl VortexRdfStore {
         Ok(Some(parts))
     }
 
-    /// [`keep`](Self::keep) of a served view, served too: the view's live
-    /// rows tested in its index's order against `column`'s codes
-    /// ([`Served::admitted`]), the admitted ones kept on the plan with their
-    /// row ids unsorted. None admitted is the empty view. `None` for a view
-    /// no plan serves, or an in-memory one whose column neither the base's
-    /// code cache nor the component's probes read.
-    pub(in crate::store::query) async fn served_keep(
-        &self,
-        column: QuadColumn,
-        keep: &Keep,
-    ) -> Result<Option<Self>> {
-        let Some(served) = Served::of(&self.quads) else {
-            return Ok(None);
-        };
-        let rows = served.span_len().await?;
-        if rows == 0 {
-            return Ok(Some(self.empty_view()));
-        }
-        let test = keep.test(rows);
-        let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
-            return Ok(None);
-        };
-        self.served_kept(&served, kept).map(Some)
-    }
-
     /// `pattern` matched over the base of a view a narrowing left part of a
     /// served run (`served`): each bound role's probe value, as the copy's
     /// columns spell it (`codes`), compared with the copy's columns over the
@@ -391,16 +377,17 @@ impl VortexRdfStore {
         let kept = served
             .rows_where(&names, |read| bool_array_to_mask(mask_for(read, &eqs)?))
             .await?;
-        self.served_kept(&served, kept)
+        self.served_kept(&served, LiveRows::Kept(kept))
     }
 
-    /// The view `served` narrowed to the `kept` rows (a keep's or a chained
-    /// match's), its tail as it is; the empty view when none was kept.
-    fn served_kept(&self, served: &Served<'_>, kept: ServedRows) -> Result<Self> {
+    /// The view `served` narrowed to the `kept` rows (some of its live rows:
+    /// a keep's or a chained match's), its tail as it is; the empty view when
+    /// none was kept.
+    fn served_kept(&self, served: &Served<'_>, kept: LiveRows) -> Result<Self> {
         if kept.len() == 0 {
             return Ok(self.empty_view());
         }
-        let quads = served.narrowed(LiveRows::Kept(kept))?;
+        let quads = served.narrowed(kept)?;
         Ok(self.derived(quads, self.tail.clone()))
     }
 }

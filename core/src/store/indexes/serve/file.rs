@@ -15,7 +15,7 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_mask::Mask;
 
-use super::{LiveRows, ServeDecode, ServedRows, ServedSpan};
+use super::{LiveRows, Needles, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -27,7 +27,7 @@ use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::{component_point_rows, component_point_values};
 use crate::store::scan::file_scans::read_all_rows;
-use crate::store::schema::{RowId, TermCode};
+use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::store::view::selection::point_sized;
 
 /// An index's serving plan for a file-backed view: the matched rows are those
@@ -180,6 +180,16 @@ impl FileServePlan {
     /// The decode the plan's reads take, tombstones included.
     pub(crate) fn decoder(&self) -> &ServeDecode {
         &self.decode
+    }
+
+    /// The view's sort keys: the code each of the plan's term equalities
+    /// pins (its keys and residual terms), and what its rows are sorted by
+    /// ([`ServedKeys`]).
+    pub(crate) fn keys(&self) -> ServedKeys {
+        let pins = self.constraints.iter().filter_map(|(column, value)| {
+            QuadColumn::from_name(column).zip(crate::store::array::unsigned_value(value))
+        });
+        ServedKeys::new(self.decode.keys, pins)
     }
 
     /// The child rows the view covers, when known without reading: what a
@@ -401,6 +411,178 @@ impl FileServePlan {
                 })
             }
         })
+    }
+
+    /// The child rows inside `window` (rows of the view's run, which
+    /// `column` sorts) whose `column` code is one of `needles`, as ascending
+    /// runs: each of a set's codes one search of the window through the
+    /// child's cached chunk probes, after the previous code's run; a range
+    /// two, its lower bounds. Reads only the leaves the searches cross.
+    /// `None` declines: `column` has no chunk probes, or a leaf declines.
+    pub(crate) async fn sorted_runs(
+        &self,
+        file: &NativeStoreFile,
+        column: QuadColumn,
+        window: Range<u64>,
+        needles: Needles<'_>,
+    ) -> Result<Option<Vec<Range<u64>>>> {
+        let Some(chunks) = file.component_column_chunks(self.child.name, column.name()) else {
+            return Ok(None);
+        };
+        let (source, session) = (file.segment_source(), file.session());
+        let mut runs = Vec::new();
+        match needles {
+            Needles::Range(lo, hi) => {
+                let Some(start) = chunks
+                    .bounds_in(window.clone(), lo, &source, session)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let within = start.start..window.end;
+                let Some(end) = chunks.bounds_in(within, hi, &source, session).await? else {
+                    return Ok(None);
+                };
+                if start.start < end.start {
+                    runs.push(start.start..end.start);
+                }
+            }
+            Needles::Set(codes) => {
+                let mut from = window.start;
+                for &code in codes {
+                    let within = from..window.end;
+                    let Some(rows) = chunks.bounds_in(within, code, &source, session).await? else {
+                        return Ok(None);
+                    };
+                    from = rows.end;
+                    if !rows.is_empty() {
+                        runs.push(rows);
+                    }
+                    if from >= window.end {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Some(runs))
+    }
+
+    /// The view's live rows inside `runs` (ascending runs of the child
+    /// inside `span`, the rows the view covers), in the child's order: a
+    /// range with nothing tombstoned as the one run it keeps, unlisted (none
+    /// kept is an empty range); else the rows listed, each beside its base
+    /// row id (a range's read off the child's rid column at the runs' rows,
+    /// the `deleted` tombstones left out; kept rows' their own).
+    pub(crate) async fn rows_in_runs(
+        &self,
+        file: &NativeStoreFile,
+        span: &ServedSpan,
+        deleted: Option<&Mask>,
+        runs: &[Range<u64>],
+    ) -> Result<LiveRows> {
+        Ok(match span {
+            ServedSpan::Kept(kept) => LiveRows::Kept(kept.within_runs(runs)),
+            ServedSpan::Range(range) => match (runs, deleted) {
+                ([], _) => LiveRows::Range(range.start..range.start),
+                ([run], None) => LiveRows::Range(run.clone()),
+                ([run], Some(_)) => {
+                    LiveRows::Kept(self.range_rows(file, run.clone(), deleted).await?)
+                }
+                _ => {
+                    let positions: Buffer<u64> = runs.iter().flat_map(Range::clone).collect();
+                    let read = self.columns_at(file, &[COL_RID], &positions).await?;
+                    let rids = extract_codes(read, &[COL_RID])?.remove(0);
+                    let rows = positions
+                        .iter()
+                        .copied()
+                        .zip(rids.iter().map(|&rid| base_row(rid)));
+                    LiveRows::Kept(ServedRows::collect(
+                        rows,
+                        positions.len(),
+                        |(position, rid)| is_live(deleted, rid).then_some((position, rid)),
+                    ))
+                }
+            },
+        })
+    }
+
+    /// The child rows inside `window` (rows of the view's run) holding the
+    /// quads `keyed`, in the child's order: each quad its codes of the
+    /// view's free keys `free` ([`ServedKeys::free`]), in key order, beside
+    /// the base row id it was found at, the quads sorted by those codes (a
+    /// repeat adds nothing). A quad's rows are the run of its first free code
+    /// in the window, narrowed by each later one in turn through the child's
+    /// cached chunk probes, the runs of the leading codes it shares with the
+    /// quad before it searched once; a quad the window does not hold has
+    /// none. One row mirrors the quad's own base row; more (a quad the base
+    /// holds more than once) have their rid column read, the `deleted` ones
+    /// left out. `None` declines: a free key's column has no chunk probes, or
+    /// a leaf declines.
+    pub(crate) async fn rows_of(
+        &self,
+        file: &NativeStoreFile,
+        deleted: Option<&Mask>,
+        window: Range<u64>,
+        free: &[QuadColumn],
+        keyed: &[([TermCode; 4], RowId)],
+    ) -> Result<Option<ServedRows>> {
+        if free.is_empty() {
+            return Ok(None);
+        }
+        let Some(chunks) = free
+            .iter()
+            .map(|column| file.component_column_chunks(self.child.name, column.name()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let (source, session) = (file.segment_source(), file.session());
+        let mut runs = vec![window.start..window.start; free.len()];
+        let mut previous: Option<&[TermCode; 4]> = None;
+        let (mut positions, mut rids) = (Vec::new(), Vec::new());
+        for (codes, rid) in keyed {
+            let shared = previous.map_or(0, |previous| {
+                (0..free.len())
+                    .take_while(|&k| previous[k] == codes[k])
+                    .count()
+            });
+            if shared == free.len() {
+                continue;
+            }
+            previous = Some(codes);
+            for k in shared..free.len() {
+                let within = if k == 0 {
+                    window.clone()
+                } else {
+                    runs[k - 1].clone()
+                };
+                let Some(rows) = chunks[k]
+                    .bounds_in(within, codes[k], &source, session)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                runs[k] = rows;
+            }
+            let rows = runs[free.len() - 1].clone();
+            match rows.end - rows.start {
+                0 => {}
+                1 => {
+                    positions.push(rows.start);
+                    rids.push(*rid);
+                }
+                // The quad's copies, each live one kept.
+                _ => {
+                    let copies = self.range_rows(file, rows, deleted).await?;
+                    positions.extend(copies.positions.iter().copied());
+                    rids.extend(copies.rids.iter().copied());
+                }
+            }
+        }
+        Ok(Some(ServedRows {
+            positions: Buffer::from(positions),
+            rids: Buffer::from(rids),
+        }))
     }
 
     /// The view's live rows where `holds` holds, in the child's order: what a
