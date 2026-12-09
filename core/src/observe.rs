@@ -124,6 +124,9 @@ pub(crate) enum Event {
     /// A bound graph left out of a file match, as every quad of the file is in
     /// it.
     GraphImplied,
+    /// A keep of a small, sparse file selection tested by point reads, this
+    /// many rows.
+    KeepByPoints(usize),
     /// A stream's pending filter read by its masks, a split at a time.
     MasksFirstStream,
 
