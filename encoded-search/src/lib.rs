@@ -231,15 +231,35 @@ impl<'a> SortedProbe<'a> {
             .eq_into(start, len, needle, 0, &mut search::Offsets(out));
     }
 
-    /// The exact values at `indices`, in their order, into `out`: each run of
-    /// consecutive indices read in one pass ([`Self::read_into`]), a lone
-    /// index point-read.
+    /// The exact values at `indices`, in their order, into `out`: ascending
+    /// indices are read in one batched pass ([`Node::read_indices_into`], or
+    /// [`Self::read_into`] when contiguous), unpacking each touched FastLanes
+    /// chunk once instead of one scalar at a time; unsorted indices fall back
+    /// to consecutive runs and point reads.
     ///
     /// # Panics
     /// Panics if an index is `>= self.len()` or `out` is not as long as
     /// `indices`.
     pub fn read_at(&self, indices: &[usize], out: &mut [u64]) {
         assert_eq!(indices.len(), out.len(), "one value per index");
+        if indices.is_empty() {
+            return;
+        }
+        if indices.len() == 1 {
+            out[0] = self.value_at(indices[0]);
+            return;
+        }
+        if indices.is_sorted() {
+            let first = indices[0];
+            let last = *indices.last().expect("non-empty");
+            assert!(last < self.len(), "index {last} out of bounds");
+            if indices.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+                self.root.read_into(first, out);
+            } else {
+                self.root.read_indices_into(indices, 0, out);
+            }
+            return;
+        }
         let mut i = 0;
         while i < indices.len() {
             let run = consecutive_run(&indices[i..], |index| index + 1);

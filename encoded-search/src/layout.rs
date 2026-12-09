@@ -497,17 +497,42 @@ impl ColumnChunks {
                 return Ok(None);
             };
             let probe = probe.probe();
-            while i < end {
-                let run = crate::consecutive_run(&rows[i..end], |row| row + 1);
-                // The local row is below the leaf's row count, which its fetch
-                // checked fits a `usize`.
-                let local = (rows[i] - leaf.row_offset) as usize;
-                if run == 1 {
-                    values[i] = probe.value_at(local);
+            let leaf_slice = &rows[i..end];
+            if leaf_slice.len() == 1 {
+                values[i] = probe.value_at((leaf_slice[0] - leaf.row_offset) as usize);
+                i = end;
+            } else if leaf_slice.is_sorted() {
+                let first = leaf_slice[0];
+                let local_first = (first - leaf.row_offset) as usize;
+                if leaf_slice.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+                    probe.read_into(local_first, &mut values[i..end]);
+                } else if leaf_slice.len() <= 256 {
+                    let mut local = [0usize; 256];
+                    for (slot, &row) in local[..leaf_slice.len()].iter_mut().zip(leaf_slice) {
+                        *slot = (row - leaf.row_offset) as usize;
+                    }
+                    probe.read_at(&local[..leaf_slice.len()], &mut values[i..end]);
                 } else {
-                    probe.read_into(local, &mut values[i..i + run]);
+                    let local: Vec<usize> = leaf_slice
+                        .iter()
+                        .map(|&row| (row - leaf.row_offset) as usize)
+                        .collect();
+                    probe.read_at(&local, &mut values[i..end]);
                 }
-                i += run;
+                i = end;
+            } else {
+                while i < end {
+                    let run = crate::consecutive_run(&rows[i..end], |row| row + 1);
+                    // The local row is below the leaf's row count, which its fetch
+                    // checked fits a `usize`.
+                    let local = (rows[i] - leaf.row_offset) as usize;
+                    if run == 1 {
+                        values[i] = probe.value_at(local);
+                    } else {
+                        probe.read_into(local, &mut values[i..i + run]);
+                    }
+                    i += run;
+                }
             }
         }
         Ok(Some(values))

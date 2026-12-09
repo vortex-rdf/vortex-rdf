@@ -79,6 +79,40 @@ impl PatchProbe<'_> {
             at += 1;
         }
     }
+
+    /// Write the replacement value of every patched position among ascending
+    /// logical `indices` (each shifted by `base_offset`) into its slot in
+    /// `out`: one search for the first patch in range, then a sorted merge.
+    pub(crate) fn overwrite_indices(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
+        if indices.is_empty() {
+            return;
+        }
+        let shift = base_offset + self.offset;
+        let first = (shift + indices[0]) as u64;
+        let last = (shift + *indices.last().expect("non-empty")) as u64;
+        let mut at = self.indices.lower_bound(first);
+        let mut j = 0;
+        let plen = self.indices.len();
+        while at < plen && j < indices.len() {
+            let pkey = self.indices.value_at(at);
+            if pkey > last {
+                break;
+            }
+            let target = (shift + indices[j]) as u64;
+            if pkey < target {
+                at += 1;
+            } else if pkey > target {
+                j += 1;
+            } else {
+                let val = self.values.value_at(at);
+                while j < indices.len() && (shift + indices[j]) as u64 == pkey {
+                    out[j] = val;
+                    j += 1;
+                }
+                at += 1;
+            }
+        }
+    }
 }
 
 /// One node of the resolved probe tree, a variant per supported encoding.
@@ -283,9 +317,7 @@ impl Node<'_> {
             // so it fits a `usize`.
             Node::Dict { codes, values } => {
                 codes.read_into(start, out);
-                for o in out.iter_mut() {
-                    *o = values.value_at(*o as usize);
-                }
+                resolve_dict_values(values, out);
             }
             Node::Delta(d) => d.read_into(start, out),
             Node::Sparse { fill, patches, .. } => {
@@ -295,6 +327,184 @@ impl Node<'_> {
             Node::Sequence { .. } | Node::Rle { .. } => {
                 for (k, o) in out.iter_mut().enumerate() {
                     *o = self.value_at(start + k);
+                }
+            }
+        }
+    }
+
+    /// The exact values at ascending logical `indices` (each shifted by
+    /// `base_offset`), into `out`: batches FastLanes bit-packed chunks,
+    /// dictionary codes/values, frame-of-reference additions, run-end walks,
+    /// and sorted patch merges instead of running `value_at` per index.
+    pub(crate) fn read_indices_into(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
+        debug_assert_eq!(indices.len(), out.len());
+        if indices.is_empty() {
+            return;
+        }
+        match self {
+            Node::Primitive(w) => {
+                for (o, &idx) in out.iter_mut().zip(indices) {
+                    *o = w.get(base_offset + idx);
+                }
+            }
+            Node::Constant { value, .. } => out.fill(*value),
+            Node::Sequence {
+                base, multiplier, ..
+            } => {
+                let base = u128::from(*base);
+                let mult = u128::from(*multiplier);
+                for (o, &idx) in out.iter_mut().zip(indices) {
+                    *o = (base + (base_offset + idx) as u128 * mult) as u64;
+                }
+            }
+            Node::RunEnd {
+                ends,
+                values,
+                offset,
+                ..
+            } => {
+                let shift = offset + base_offset;
+                let first_pos = (shift + indices[0]) as u64;
+                let last_pos = (shift + *indices.last().expect("non-empty")) as u64;
+                let first_run = partition(ends.len(), |r| ends.value_at(r) <= first_pos);
+                let first_end = ends.value_at(first_run);
+                if last_pos < first_end {
+                    out.fill(values.value_at(first_run));
+                    return;
+                }
+                let last_run = first_run
+                    + 1
+                    + partition(ends.len() - (first_run + 1), |r| {
+                        ends.value_at(first_run + 1 + r) <= last_pos
+                    });
+                let span_runs = last_run - first_run + 1;
+                if span_runs <= indices.len().saturating_mul(4).max(64) && span_runs <= 65_536 {
+                    let mut ends_buf = vec![0u64; span_runs];
+                    ends.read_into(first_run, &mut ends_buf);
+                    let mut hit_runs: Vec<usize> = Vec::with_capacity(indices.len().min(span_runs));
+                    let mut slots: Vec<usize> = Vec::with_capacity(indices.len());
+                    let mut r = 0usize;
+                    for &idx in indices {
+                        let pos = (shift + idx) as u64;
+                        while ends_buf[r] <= pos {
+                            r += 1;
+                        }
+                        if hit_runs.last() != Some(&r) {
+                            hit_runs.push(r);
+                        }
+                        slots.push(hit_runs.len() - 1);
+                    }
+                    let mut hit_vals = vec![0u64; hit_runs.len()];
+                    values.read_indices_into(&hit_runs, first_run, &mut hit_vals);
+                    for (o, slot) in out.iter_mut().zip(slots) {
+                        *o = hit_vals[slot];
+                    }
+                } else {
+                    let mut run = first_run;
+                    let mut run_end = first_end;
+                    let mut run_val = values.value_at(run);
+                    let max_run = last_run;
+                    for (o, &idx) in out.iter_mut().zip(indices) {
+                        let pos = (shift + idx) as u64;
+                        if pos >= run_end {
+                            // Gallop from `run + 1` before bisecting so adjacent/nearby runs cost
+                            // O(1) instead of O(log N) over the whole column.
+                            let mut lo = run + 1;
+                            let mut step = 1usize;
+                            let mut hi = (lo + step).min(max_run);
+                            while hi < max_run && ends.value_at(hi) <= pos {
+                                lo = hi + 1;
+                                step <<= 1;
+                                hi = (lo + step).min(max_run);
+                            }
+                            run = lo + partition(hi + 1 - lo, |r| ends.value_at(lo + r) <= pos);
+                            run_end = ends.value_at(run);
+                            run_val = values.value_at(run);
+                        }
+                        *o = run_val;
+                    }
+                }
+            }
+            Node::FoR { reference, child } => {
+                child.read_indices_into(indices, base_offset, out);
+                for o in out.iter_mut() {
+                    *o = reference.saturating_add(*o);
+                }
+            }
+            Node::ChunkedFoR {
+                references,
+                offset,
+                child,
+            } => {
+                child.read_indices_into(indices, base_offset, out);
+                let shift = offset + base_offset;
+                let mut i = 0;
+                while i < indices.len() {
+                    let c = (shift + indices[i]) / FL_CHUNK;
+                    let chunk_end = (c + 1) * FL_CHUNK;
+                    let mut end = i + 1;
+                    while end < indices.len() && shift + indices[end] < chunk_end {
+                        end += 1;
+                    }
+                    let reference = references.value_at(c);
+                    for o in &mut out[i..end] {
+                        *o = o.wrapping_add(reference);
+                    }
+                    i = end;
+                }
+            }
+            Node::BitPacked(p) => p.read_indices_into(indices, base_offset, out),
+            Node::Slice { child, start, .. } => {
+                child.read_indices_into(indices, base_offset + *start, out);
+            }
+            Node::Chunked { chunks, .. } => {
+                let mut i = 0;
+                let mut c = partition(chunks.len(), |c| {
+                    chunks[c].start <= base_offset + indices[0]
+                }) - 1;
+                let mut local = Vec::new();
+                while i < indices.len() {
+                    let pos = base_offset + indices[i];
+                    while c + 1 < chunks.len() && chunks[c + 1].start <= pos {
+                        c += 1;
+                    }
+                    let chunk_start = chunks[c].start;
+                    let chunk_end = chunk_start + chunks[c].node.len();
+                    let mut end = i + 1;
+                    while end < indices.len() && base_offset + indices[end] < chunk_end {
+                        end += 1;
+                    }
+                    if base_offset >= chunk_start {
+                        chunks[c].node.read_indices_into(
+                            &indices[i..end],
+                            base_offset - chunk_start,
+                            &mut out[i..end],
+                        );
+                    } else {
+                        local.clear();
+                        local.extend(
+                            indices[i..end]
+                                .iter()
+                                .map(|&idx| base_offset + idx - chunk_start),
+                        );
+                        chunks[c]
+                            .node
+                            .read_indices_into(&local, 0, &mut out[i..end]);
+                    }
+                    i = end;
+                }
+            }
+            Node::Dict { codes, values } => {
+                codes.read_indices_into(indices, base_offset, out);
+                resolve_dict_values(values, out);
+            }
+            Node::Sparse { fill, patches, .. } => {
+                out.fill(*fill);
+                patches.overwrite_indices(indices, base_offset, out);
+            }
+            Node::Delta(_) | Node::Rle { .. } => {
+                for (o, &idx) in out.iter_mut().zip(indices) {
+                    *o = self.value_at(base_offset + idx);
                 }
             }
         }
@@ -757,6 +967,54 @@ fn run_start(ends: &Node<'_>, run: usize, offset: usize, len: usize) -> usize {
     }
 }
 
+/// Resolve dictionary `codes` stored in-place in `out` through `values`:
+/// reads primitive or `FoR(Primitive)` values directly without per-element
+/// enum dispatch, and decodes small non-primitive value tables once into a
+/// flat buffer when `out` has enough lookups to amortize it.
+fn resolve_dict_values(values: &Node<'_>, out: &mut [u64]) {
+    let bulk_decode =
+        out.len() >= 16 && values.len() <= out.len().saturating_mul(2) && values.len() <= 65_536;
+    match values {
+        Node::Primitive(w) => {
+            for o in out.iter_mut() {
+                *o = w.get(*o as usize);
+            }
+        }
+        Node::Constant { value, .. } => out.fill(*value),
+        Node::FoR { reference, child } => match child.as_ref() {
+            Node::Primitive(w) => {
+                for o in out.iter_mut() {
+                    *o = reference.saturating_add(w.get(*o as usize));
+                }
+            }
+            _ if bulk_decode => {
+                let mut table = vec![0u64; values.len()];
+                values.read_into(0, &mut table);
+                for o in out.iter_mut() {
+                    *o = table[*o as usize];
+                }
+            }
+            _ => {
+                for o in out.iter_mut() {
+                    *o = values.value_at(*o as usize);
+                }
+            }
+        },
+        _ if bulk_decode => {
+            let mut table = vec![0u64; values.len()];
+            values.read_into(0, &mut table);
+            for o in out.iter_mut() {
+                *o = table[*o as usize];
+            }
+        }
+        _ => {
+            for o in out.iter_mut() {
+                *o = values.value_at(*o as usize);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1255,63 @@ mod tests {
         assert_eq!((n.lower_bound(8), n.upper_bound(8)), (7, 7));
         assert_eq!(n.value_at(4), 5);
         assert_eq!(n.value_at(6), 7);
+    }
+
+    #[test]
+    fn read_indices_matches_value_at_across_node_kinds() {
+        let check = |node: &Node<'_>, indices: &[usize]| {
+            let mut out = vec![0u64; indices.len()];
+            node.read_indices_into(indices, 0, &mut out);
+            let want: Vec<u64> = indices.iter().map(|&i| node.value_at(i)).collect();
+            assert_eq!(out, want);
+        };
+
+        // RunEnd with offset
+        let re = Node::RunEnd {
+            ends: Box::new(Node::Primitive(Words::U32(&[3, 7, 10]))),
+            values: Box::new(Node::Primitive(Words::U32(&[10, 20, 30]))),
+            offset: 1,
+            len: 9,
+        };
+        check(&re, &[0, 1, 2, 5, 5, 6, 8]);
+
+        // Sparse with patches
+        let sp = Node::Sparse {
+            fill: 99,
+            patches: PatchProbe {
+                indices: Box::new(Node::Primitive(Words::U32(&[2, 5, 8]))),
+                values: Box::new(Node::Primitive(Words::U32(&[11, 22, 33]))),
+                offset: 0,
+            },
+            len: 10,
+        };
+        check(&sp, &[0, 2, 2, 4, 5, 7, 8, 9]);
+
+        // FoR(Dict) + Slice + Chunked
+        let dict = Node::FoR {
+            reference: 100,
+            child: Box::new(Node::Dict {
+                codes: Box::new(Node::Primitive(Words::U8(&[0, 2, 1, 2, 0, 1, 2, 0]))),
+                values: Box::new(Node::FoR {
+                    reference: 5,
+                    child: Box::new(Node::Primitive(Words::U32(&[10, 20, 30]))),
+                }),
+            }),
+        };
+        check(&dict, &[0, 1, 3, 3, 6, 7]);
+        let sliced = Node::Slice {
+            child: Box::new(dict),
+            start: 2,
+            len: 6,
+        };
+        check(&sliced, &[0, 2, 4, 5]);
+        let chunked = Node::Chunked {
+            chunks: vec![
+                Chunk::new(0, Node::Primitive(Words::U32(&[1, 2, 3, 4]))),
+                Chunk::new(4, Node::Primitive(Words::U32(&[50, 60, 70]))),
+            ],
+            len: 7,
+        };
+        check(&chunked, &[0, 3, 4, 6]);
     }
 }
