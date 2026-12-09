@@ -142,7 +142,9 @@ inside a written Vortex file: it locates one field's flat chunk leaves in a
 layout tree, then answers global lower bounds, bounds queries, point reads and
 takes at ascending rows by fetching only the chunks a binary search over the
 chunks' last values, or the rows, actually touch; a take has each leaf take its
-rows from its array. A `bounds_in` window is searched inside the leaf holding
+rows from its array, and a take spanning leaves hands back each leaf's share
+decoded, since decoding a chunk of takes would decode every leaf whole before
+gathering its rows. A `bounds_in` window is searched inside the leaf holding
 its lower bound, which the leaves' last values pick, and `leaf_rows` hands
 back a window inside one leaf as a `LeafRows`, whose bounds searches and point
 reads go through that leaf's probe without finding the leaf again. `values_at`

@@ -882,6 +882,44 @@ async fn column_chunks_take_rows_across_leaves() {
     }
 }
 
+/// A take whose rows span leaves answers each leaf's part already decoded.
+/// Decoding a chunk of lazy takes appends each to one builder, which
+/// decodes the whole leaf behind a part before it gathers the part's rows;
+/// a part decoded on its own takes only its rows, through the leaf's
+/// encoding.
+#[tokio::test(flavor = "multi_thread")]
+async fn column_chunks_take_across_leaves_answers_decoded_parts() {
+    use vortex_array::AnyCanonical;
+    use vortex_array::arrays::Chunked;
+    use vortex_array::arrays::chunked::ChunkedArrayExt as _;
+
+    let session = writer_session();
+    let data: Vec<u32> = (0..600_000).map(|i| (i / 11) as u32).collect();
+    let chunks: Vec<ArrayRef> = data
+        .chunks(200_000)
+        .map(|c| struct_chunk(&[("s", c)]))
+        .collect();
+    let file = write_file(&session, chunks, None).await;
+    let root = file.footer().layout().clone();
+    let column = ColumnChunks::from_struct_layout(&root, "s").expect("the shape resolves");
+    let source = file.segment_source();
+    let rows: Vec<u64> = (0..data.len() as u64).step_by(7919).collect();
+    let taken = column.take(&rows, &source, &session).await.unwrap();
+    let parts = taken
+        .as_opt::<Chunked>()
+        .expect("rows of several leaves come in parts");
+    assert_eq!(parts.nchunks(), column.chunk_count());
+    for part in parts.iter_chunks() {
+        assert!(
+            part.is::<AnyCanonical>(),
+            "a part is {}",
+            part.encoding_id()
+        );
+    }
+    let want: Vec<u32> = rows.iter().map(|&r| data[r as usize]).collect();
+    assert_eq!(taken_u32(taken, &session), want);
+}
+
 /// Leaves that are dictionaries of 2,000 values, past the 1,024 at which
 /// counts once went through Vortex's compare: counts over the whole column,
 /// one leaf, three rows and a leaf boundary agree with a plain count, for

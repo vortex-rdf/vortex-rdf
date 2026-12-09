@@ -544,6 +544,12 @@ impl ColumnChunks {
     /// those leaves are fetched and cached. A leaf whose encoding declines
     /// the probe is taken from all the same.
     ///
+    /// Rows inside one leaf come back as the leaf's take, still to decode.
+    /// Rows spanning leaves come back as one part per leaf, each decoded
+    /// already: decoding a chunk of takes appends every part to one builder,
+    /// which decodes the whole leaf behind a part before it gathers the
+    /// part's rows, where a part decoded on its own decodes only its rows.
+    ///
     /// # Panics
     /// Panics if a row is `>= self.row_count()`.
     pub async fn take(
@@ -552,6 +558,7 @@ impl ColumnChunks {
         source: &Arc<dyn SegmentSource>,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
+        use vortex_array::Canonical;
         use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 
         let mut parts = Vec::new();
@@ -568,10 +575,15 @@ impl ColumnChunks {
             parts.push(array.take(offsets.into_array())?);
             rest = &rest[inside..];
         }
-        Ok(match parts.len() {
-            1 => parts.pop().vortex_expect("one part"),
-            _ => ChunkedArray::try_new(parts, self.dtype.clone())?.into_array(),
-        })
+        if parts.len() == 1 {
+            return Ok(parts.pop().vortex_expect("one part"));
+        }
+        let mut ctx = session.create_execution_ctx();
+        let parts = parts
+            .into_iter()
+            .map(|part| Ok(part.execute::<Canonical>(&mut ctx)?.into_array()))
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(ChunkedArray::try_new(parts, self.dtype.clone())?.into_array())
     }
 
     /// How many of the values at `rows` (absolute) equal `needle`: each leaf

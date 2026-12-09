@@ -1231,7 +1231,10 @@ taken at its ids when they number at most one per 16 rows of their splits
 (`TAKE_ROWS`) and no filter is pending — each column from its chunk probes'
 leaves, else split by split; scanned otherwise. A take runs the in-memory
 gather's kernels over the wire-encoded leaves, where the scan's row mask would
-filter a run-end column run by run over every split it touches.
+filter a run-end column run by run over every split it touches. A take whose
+ids span leaves decodes each leaf's share on its own
+([`ColumnChunks::take`](../encoded-search/src/layout.rs#L555)): decoded as one
+chunk, each share would decode its whole leaf before gathering its rows.
 
 A one-shot read (`code_columns_gathered`, `quads_vec`, `shared_quads_vec`,
 and the whole-base read an owned copy, a compaction or a serialization
