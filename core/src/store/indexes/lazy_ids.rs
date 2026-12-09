@@ -296,10 +296,11 @@ impl LazyRowIds {
         limit: usize,
     ) -> Result<Option<Buffer<RowId>>> {
         let ids = match self {
+            // The window's rids ascend: their decode is in base order.
             LazyRowIds::Component(run) if run.ascending => {
                 match window_rows(offset, limit, run.rids.len() as u64) {
                     Some(rows) => {
-                        sorted_row_ids(run.rids.slice(rows.start as usize..rows.end as usize)?)?
+                        run_order_row_ids(run.rids.slice(rows.start as usize..rows.end as usize)?)?
                     }
                     None => Buffer::empty(),
                 }
@@ -470,6 +471,14 @@ impl LazyRowIds {
     pub(crate) fn materialized(&self) -> Result<Buffer<RowId>> {
         get_or_try_init(self.sorted_cell(), || {
             let ids = match self {
+                // A run whose rids ascend is in base order as it decodes:
+                // its one decode serves both orders, neither copied nor
+                // sorted.
+                LazyRowIds::Component(run) if run.ascending => {
+                    let ids = run.run_order()?;
+                    debug_assert!(ids.is_sorted(), "an ascending run's rids ascend");
+                    ids
+                }
                 // A run already decoded in its component's order sorts a copy
                 // of that, rather than decoding the rids again.
                 LazyRowIds::Component(run) => match run.run_order.get() {

@@ -968,14 +968,17 @@ splits. On the
 needed, come from a rid-only scan of exactly that range, where `O`'s two
 pairs are point-read; a count of either is its run's width.
 
-**Cost.** The rids are decoded and sorted when a consumer needs them, and
-every read is a gather of the primaries at those ids, where a copy serves a
-contiguous run. The trade is size: `{val, rid}` pairs are a fraction of a
-second sorted copy of every quad.
+**Cost.** The rids are decoded when a consumer needs them, and every read
+is a gather of the primaries at those ids, where a copy serves a contiguous
+run. The trade is size: `{val, rid}` pairs are a fraction of a second sorted
+copy of every quad.
 
-Putting a run's rids in base row order costs little either way
-([`sorted_row_ids`](../core/src/store/indexes/components.rs)): a reference
-run's rids already ascend and are checked, not sorted; a copy run's scatter
+Putting a run's rids in base row order costs little either way: a reference
+run's rids already ascend, so an in-memory run's decode is its base order as
+it is, neither copied nor checked
+([`materialized`](../core/src/store/indexes/lazy_ids.rs)), and a file run's
+are checked, not sorted
+([`sorted_row_ids`](../core/src/store/indexes/components.rs)); a copy run's scatter
 over a window of the base, and while that window holds under 64 rows per
 rid they are set as bits of a bitmap over it and read back in order, two
 linear passes where a comparison sort costs `n log n`; only rids spread
