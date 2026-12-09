@@ -228,7 +228,7 @@ flowchart LR
 
 ## 6. The in-memory path
 
-[`match_base_in_memory`](../core/src/store/query/matching/memory.rs#L44) runs four stages
+[`match_base_in_memory`](../core/src/store/query/matching/memory.rs#L48) runs four stages
 over the base `StructArray`. Each one asks the same two questions — *can I answer
 part of this pattern cheaply?* and *which rows survive?* — narrowing the shared
 `RowSelection` and clearing whatever pattern components it answered, so the next
@@ -241,9 +241,24 @@ search them in place through the cached encoded-search probes. No stage
 decompresses a column; a match decodes nothing but the rows a mask scan has to
 compare ([§6.3](#63-residual-column-filtering)).
 
+**A graph every quad is in** constrains nothing, so the prelude drops it from
+the pattern: the graph column's zone map keeps the column's exact bounds
+([`column_bounds`](../core/src/zone_stats/zone_map.rs#L176)), and when both
+are the bound graph's code
+([`graph_holds_every_row`](../core/src/store/query/matching/memory.rs#L356)),
+every row of the base is in that graph, whatever rows the view selects or
+its tombstones hide. Kept, the graph would be checked inside a serving
+index's run or compared by stage 3, and either costs the view its serve plan
+([§6.4](#64-keeping-or-dropping-the-serve-plan)). Every quad of the running
+example is in `""`, so there `(? a ? "")` is matched as `(? a ? ?)` and
+`(? ? ? "")` as `(? ? ? ?)`. The tail is matched with the whole pattern
+([§2](#2-top-level-base-and-tail-are-matched-independently)), so its quads of
+another graph stay out. The string layouts keep no zone map, and keep the
+graph.
+
 ```mermaid
 flowchart TD
-    S0["<b>Prelude</b> — take the base as a struct, materialize a chained view's deferred ids (those that name<br/>no pattern, §11), and remember whether this view started unrestricted"] --> S1
+    S0["<b>Prelude</b> — take the base as a struct, materialize a chained view's deferred ids (those that name<br/>no pattern, §11), remember whether this view started unrestricted, and drop a bound graph<br/>every quad of the base is in"] --> S1
 
     S1{"<b>Stage 1</b><br/>Is the subject bound?"}
     S1 -- "yes — binary-search its rows, then each further bound role in<br/>(p, o, g) order inside it, and keep only those rows" --> S2
@@ -271,11 +286,11 @@ Each stage in the code, and where the details are below:
 
 | Stage | Code | Details |
 |---|---|---|
-| Prelude | [`memory.rs:50-75`](../core/src/store/query/matching/memory.rs#L50-L75 "MemoryBase") | — |
-| 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L195), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
-| 2 · secondary-index routing | [`memory.rs:79-149`](../core/src/store/query/matching/memory.rs#L79-L149 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L470), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L233) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:151-165`](../core/src/store/query/matching/memory.rs#L145-L159 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L277), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L883) | [§6.3](#63-residual-column-filtering) |
-| 4 · finalize | [`memory.rs:167-174`](../core/src/store/query/matching/memory.rs#L163-L170 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
+| Prelude | [`memory.rs:56-90`](../core/src/store/query/matching/memory.rs#L56-L90 "MemoryBase"), [`graph_holds_every_row`](../core/src/store/query/matching/memory.rs#L356) | [§6](#6-the-in-memory-path) |
+| 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L208), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
+| 2 · secondary-index routing | [`memory.rs:94-156`](../core/src/store/query/matching/memory.rs#L94-L156 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L470), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L233) | [§6.2](#62-secondary-index-routing) |
+| 3 · residual column filtering | [`memory.rs:158-174`](../core/src/store/query/matching/memory.rs#L158-L174 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L290), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L883) | [§6.3](#63-residual-column-filtering) |
+| 4 · finalize | [`memory.rs:176-183`](../core/src/store/query/matching/memory.rs#L176-L183 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
 
@@ -423,8 +438,8 @@ for the `{val, rid}` pairs).
 |---|---|---|
 | `(? a ? ?)` | `choose` picks the POSG family; `p = 4` bounds `index:posg` to `[0, 2)` (rids `0, 2`) → `Resolved`, `Lazy` rids, plan over that run. The view started `All`, stage 1 never ran, nothing is left bound → the ids stay **pending** and the plan is kept | `ref-p`, `val = 4` → `[0, 2)` → `Lazy` rids, no plan → materialized and sorted now → selection `Ids [0, 2]` |
 | `(? a foaf:Person ?)` | the `(p, o)` prefix: `p = 4` → `[0, 2)`, then `o = 5` within it → `[0, 2)`; both components resolved, nothing residual | the object is preferred: `ref-o`, `val = 5` → `[2, 4)` → rids `[0, 2]`; `p` stays bound, and stage 3 tests it on those two rows |
-| `(? ? ? "")` | no family sorts by `g` → `Declined`; stage 3 scans `g` | same |
-| `(? a ? "")` | `p` resolves as above, and `g` is checked inside the run, on `index:posg`'s own `g` column: the ids are the run's matching rows, materialized now, with no plan. Zones off: the lazy ids materialize (`[0, 2]`), stage 3 tests `g` on them, and stage 4 drops the plan | `ref-p` → `[0, 2]`, `g` checked on `index:ref-p`'s own `g` column; zones off, stage 3 tests `g` |
+| `(? ? ? "")` | every quad is in `""`: the prelude drops `g`, and nothing is left to route. Over a base of several graphs no family sorts by `g` → `Declined`; stage 3 scans `g` | same |
+| `(? a ? "")` | every quad is in `""`: the prelude drops `g`, and this is `(? a ? ?)`. Over a base of several graphs `p` resolves as above, and `g` is checked inside the run, on `index:posg`'s own `g` column: the ids are the run's matching rows, materialized now, with no plan. Zones off: the lazy ids materialize, stage 3 tests `g` on them, and stage 4 drops the plan | as `(? a ? ?)`; over several graphs `ref-p` → `[0, 2]`, `g` checked on `index:ref-p`'s own `g` column; zones off, stage 3 tests `g` |
 | `(ex:alice ? "Alice" ?)` | stage 1 cut the view to 2 rows, under `INDEX_ROUTING_MIN_ROWS` → routing skipped (`worth_indexing` is false); on the 1M store a subject run is 10 rows, so the same | same |
 | `(? ? "Carol" ?)`, `Default` layout | the dictionary cannot prove absence, the index can: the `index:ospg` run for `"Carol"` is empty → `Empty` → empty view | `ref-o` run empty → `Empty` |
 
@@ -455,7 +470,8 @@ too, at the footer and zone by zone
 Vortex's own falsifier of `x = c` does and proves what Vortex has no
 satisfier for. It reads the bounds directly: building and evaluating
 Vortex's proofs costs tens of µs per residual, more than many whole
-compares. On a one-graph store a graph equality settles here. The view
+compares. (A graph equality on a one-graph store never gets here: the
+prelude drops it.) The view
 still counts as narrowed by the residual (a serve plan is dropped, the rows
 read in base order), and a selection the statistics empty keeps the view's
 tail and indexes.
@@ -569,7 +585,7 @@ selection once.
 | Pattern | Residual | Selection on entry | Which implementation | Result |
 |---|---|---|---|---|
 | `(ex:alice ? "Alice" ?)` | `o = 1` | `Range [0, 2)` from stage 1 | typed: one equality over 2 rows (≤ 4,096) | row 0 has `o = 5`, row 1 has `o = 1` → `Ids [1]` |
-| `(? ? ? "")` | `g = 0` | `All` (4 rows) | typed: 4 rows are under the gate | `Ids [0, 1, 2, 3]` |
+| `(? ? "Alice" "")` | `o = 1`; every quad is in `""`, so the prelude dropped `g` | `All` (4 rows) | typed: 4 rows are under the gate | `Ids [1]` |
 | `(? a foaf:Person ?)`, `SecondaryByReference` | `p = 4` — the index answered `o` | `Ids [0, 2]` | typed | both hold → `Ids [0, 2]` |
 | `(ex:alice a ? ?)`, `Default` layout | `p = "<…#type>"` | `Range [0, 2)` | typed: a `VarBinView` compare, length first | `Ids [0]` |
 | `(? p0 ? ?)` on the 1M store | `p = code` | `All` (1,048,576 rows) | **mask scan** — a lone equality over a wide selection declines the typed loop | 31,776 ids |
@@ -602,8 +618,10 @@ plan, except on a view built to be counted or windowed.
 **Examples** (`SecondaryByCopy`): `(? a ? ?)` keeps its plan — the view
 started `All` and only the index narrowed it — and its ids stay pending, so
 `size()` answers from the run's width and `quads()` reads `index:posg[0, 2)`
-without ever computing `[0, 2]`. `(? a ? "")` loses it: stage 3 ran
-for `g`, so `residual_narrowed` is set. `(ex:alice a ? ?)` never had one —
+without ever computing `[0, 2]`. So does `(? a ? "")`, as every quad is in
+`""`; over a base of several graphs it loses it, as the graph is checked
+inside the run, which carries no plan, or (zones off) stage 3 ran for `g`,
+so `residual_narrowed` is set. `(ex:alice a ? ?)` never had one —
 the prefix probe answered, and the indexes were not consulted. A second match
 on the `(? a ? ?)` view loses it too, however it resolves: either it is one
 match of both patterns, whose ids are read in base order, or the view no
@@ -962,7 +980,7 @@ longer list for each of the shorter's instead of merging the two.
 |---|---|---|
 | Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 256 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L632) point reads when ≤ 256 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L681)); unlocated: the pushed-down projected+filtered scan of the index child |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
-| Dropped at match time when | anything else narrowed the view (including a bound graph, which forces a residual scan) | an earlier filter/selection exists, or a subject range applies |
+| Dropped at match time when | anything else narrowed the view (including a bound graph not every quad is in, checked inside the run or by a residual scan) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
 | Tombstones | applied through the plan's `rid` column | applied through the plan's `rid` column |
 
@@ -1056,11 +1074,16 @@ indexes. `→` reads "then".
 | `?P??` | POSG lead probe → lazy ids **+ serve plan** | ref-p probe → lazy ids, materialized unless only counted or windowed | typed/mask scan of `p` over all rows |
 | `??O?` | OSPG lead probe → lazy ids **+ serve plan** | ref-o probe → same as above | typed/mask scan of `o` |
 | `?PO?` | POSG `(p, o)` prefix probe → both resolved, lazy ids **+ serve plan** | ref-o probe (object preferred) → ids → residual `p` scan | typed/mask scan of `p ∧ o` |
-| `???G` | indexes decline → residual `g`: the column's whole bounds (a one-graph store settles here), then the zone classes, "none" zones skipped, "all" zones taken, mixed ones compared; a count takes mixed zones from their recorded graphs or the encoding (§6.3) | same | same |
+| `???G` | indexes decline → residual `g`: the column's whole bounds (a graph no row holds settles here), then the zone classes, "none" zones skipped, "all" zones taken, mixed ones compared; a count takes mixed zones from their recorded graphs or the encoding (§6.3) | same | same |
 | `?P?G` | POSG lead probe → `g` checked inside the run, zone by zone: zones' records, the encoding, else a compare of the run's own `g` (§6.2); the ids are its matching rows in base order, no plan. A window, or zones off: residual `g` over the ids, as above, **drops the plan** | ref-p probe → `g` checked inside the run, as by copy; a window skips the zones before it by their counts. Zones off: residual `g`, as above | residual `p ∧ g`, as above |
 | `?POG` / `??OG` | POSG `(p, o)` prefix probe, or OSPG lead probe → `g` checked inside the run, as above | ref-o probe → `g` checked inside the run; for `?POG`, residual `p` over its ids | residual over the bound columns, as above |
 | `SP??` / `SPO?` / `SPOG` (`contains`) | prefix probe → exact `Range`, nothing residual; indexes never consulted (nothing left bound) | same | same |
 | `S?O?` / `S??G` | prefix probe narrows by the subject; residual scan of `o` (or `g`) over the range — index routing skipped entirely if the range is < 4096 rows | same | same |
+
+A bound graph that every quad of the base is in leaves the pattern first
+([§6](#6-the-in-memory-path)): on a one-graph store `???G`, `?P?G`, `?POG`
+and `??OG` are matched as `????`, `?P??`, `?PO?` and `??O?`, and `S??G` as
+`S???`.
 
 Under the string layouts (`Default`, `TypedObject`) the prefix probe stops after
 the subject (their columns resolve no probe), so `SP??`…`SPOG` become subject
@@ -1238,6 +1261,7 @@ file run) and a rid-only scan of the index child otherwise.
 | # | Where | Condition | Consequence |
 |---|---|---|---|
 | 1 | `match_base` | `Prepared::Empty` — a bound role resolved to no code | `empty_view()`, no backend work |
+| 1b | in memory | `g` bound ∧ the base's `g` bounds are both its code | graph cleared |
 | 2 | in memory | `s` bound ∧ `s` stamped sorted ∧ probe casts | binary-search `[lo, hi)`; subject cleared |
 | 2b | in memory | selection is a `Range` ∧ next role in (p, o, g) bound ∧ it has a code and a cached probe | `bounds_in` narrows the run; that role cleared; repeat until a role declines |
 | 3 | in memory | selection non-empty ∧ something bound ∧ (`!prefix_narrowed` ∨ `len ≥ 4096`) | try index routing |
@@ -1349,6 +1373,7 @@ that installs a `log` logger sees the same lines; what each one means:
 |---|---|
 | `Prepared pattern codes` | [§3](#3-stage-a--prepare_pattern) — the witness is built, bound terms resolved |
 | `Layout proved the pattern unmatchable` | [§4](#4-stage-b--the-provable-emptiness-gate) — a term has no code; the match ends |
+| `In-memory graph of every quad dropped` | [§6](#6-the-in-memory-path) — the bound graph constrains nothing |
 | `In-memory subject bounded by binary search` / `File subject bounded by chunk probe` | [§6.1](#61-prefix-probe) / [§7.1](#71-subject-chunk-probe) |
 | `File prefix of N more roles bounded by chunk probes` | [§7.1](#71-subject-chunk-probe) — `p`, `o`, `g` narrowed inside the subject run |
 | `In-memory prefix of N more roles bounded by binary search` | [§6.1](#61-prefix-probe) — `p`, `o`, `g` narrowed inside the subject run |
@@ -1366,19 +1391,19 @@ The same store in memory, timings elided:
 ```
 (? a ? ?)                   (ex:alice ? "Alice" ?)            (? a ? "")
 Prepared pattern codes      Prepared pattern codes            Prepared pattern codes
-In-memory index resolved    In-memory subject bounded by      In-memory index resolved
-In-memory view built          binary search                   In-memory narrowed by typed
-  (serve: true,             In-memory narrowed by typed         residual scan
+In-memory index resolved    In-memory subject bounded by      In-memory graph of every
+In-memory view built          binary search                     quad dropped
+  (serve: true,             In-memory narrowed by typed       In-memory index resolved
    pending ids: true)         residual scan                   In-memory view built
-                            In-memory view built                (serve: false,
-                              (serve: false,                     pending ids: false)
+                            In-memory view built                (serve: true,
+                              (serve: false,                     pending ids: true)
                                pending ids: false)
 ```
 
 `(? a ? ?)` is answered by `index:posg` alone and keeps both the plan and
 its deferred ids; `(ex:alice ? "Alice" ?)` is a subject run plus a residual
-compare; `(? a ? "")` resolves `p` by index but the bound graph sends
-it through the residual stage, which costs it the plan. A second match on the
+compare; `(? a ? "")` is `(? a ? ?)` once its graph, which every quad is in,
+is dropped. A second match on the
 first view — `(? ? foaf:Person ?)` — logs `index resolved` again but builds its view
 with `serve: false, pending ids: false`: the view it started from was no longer
 unrestricted ([§11](#11-chained-matches)). On a store wide enough that the

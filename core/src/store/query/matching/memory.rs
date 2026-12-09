@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use oxrdf::GraphName;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -24,13 +25,16 @@ use crate::store::schema;
 use crate::store::view::pending::PendingResidual;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, VortexRdfStore};
+use crate::zone_stats::quad_zones::QuadZones;
 
 impl VortexRdfStore {
     /// The in-memory backend of [`match_base`](Self::match_base), `memory`
     /// the view's base: the prefix probe
     /// ([`prefix_probe`](Self::prefix_probe)), secondary-index routing and
     /// the residual column filter ([`residual_narrow`](Self::residual_narrow)),
-    /// each narrowing the selection in base row ids. The ids are computed
+    /// each narrowing the selection in base row ids, after a bound graph
+    /// every quad of the base is in has left the pattern
+    /// ([`graph_holds_every_row`]). The ids are computed
     /// here, except that an index resolution that is the view's sole
     /// restriction leaves them pending (`LazyRowIds`) when its plan serves
     /// the view's reads, or when the caller only counts or windows the view
@@ -75,6 +79,15 @@ impl VortexRdfStore {
         // The components still to be resolved. Each fast path below
         // clears the one it answers, since its ids already satisfy it.
         let mut pat = pattern;
+        // A graph that every quad of the base is in constrains nothing. Kept,
+        // it is checked inside a serving index's run or left to the residual,
+        // and either way the view loses the index's serve plan.
+        if let Some(graph) = pat.graph
+            && graph_holds_every_row(&memory.zones, codes, graph)?
+        {
+            pat.graph = None;
+            debug::step!(t, "[match_pattern] In-memory graph of every quad dropped");
+        }
         let (selection, prefix_narrowed) =
             Self::prefix_probe(&struct_arr, base, probes, codes, &mut pat, selection, t)?;
 
@@ -333,4 +346,30 @@ impl VortexRdfStore {
         .rows()?;
         Ok(Some(ViewSelection::Exact(narrowed)))
     }
+}
+
+/// Whether every quad row of an in-memory base is in `graph`: the exact
+/// bounds of the whole graph column, which its zone map keeps (`zones`, the
+/// base's), are `graph`'s code alone. Rows a view leaves out, by tombstones
+/// or a selection, only narrow that. A base without a zone map of the graph
+/// column (a string layout's) never is.
+fn graph_holds_every_row(
+    zones: &QuadZones,
+    codes: &mut PatternCodes,
+    graph: &GraphName,
+) -> Result<bool> {
+    let Some((lo, hi)) = zones
+        .of_column(schema::PRIMARY_COLUMNS[3])
+        .and_then(|zones| zones.column_bounds())
+    else {
+        return Ok(false);
+    };
+    if lo != hi {
+        return Ok(false);
+    }
+    let code = codes
+        .probe_scalar(TermRef::Graph(graph))?
+        .as_ref()
+        .and_then(unsigned_value);
+    Ok(code == Some(lo))
 }

@@ -10,9 +10,10 @@ use super::*;
 /// order, once off the plan with no read of the base chosen, a row at a
 /// time or many, any columns in any order, and the one-shot read agrees:
 /// `?p2??` over the run the index locates, in `index:posg`'s (o, s) order;
-/// `??o?` and `?po?`, whose index order is base order, in base order. In
-/// memory and on file; on file also `?p2?g` (the default graph, every
-/// row's) over the rows the plan's filter keeps, in `index:posg`'s order.
+/// `??o?` and `?po?`, whose index order is base order, in base order; and
+/// `?p2?g`, the default graph every row is in, in `index:posg`'s order: on
+/// file over the rows the plan's filter keeps, in memory as `?p2??`, the
+/// graph leaving the match. In memory and on file.
 #[tokio::test]
 async fn streams_follow_index_order() {
     for (residency, _dir, store) in served_stores().await {
@@ -23,7 +24,8 @@ async fn streams_follow_index_order() {
             Some("index:ospg"),
             "{residency} ??o?"
         );
-        let mut views = vec![
+        let default = GraphName::DefaultGraph;
+        let views = vec![
             (
                 "?p2??",
                 matched_view(&store, None, Some(&p2), None, None).await,
@@ -35,14 +37,12 @@ async fn streams_follow_index_order() {
                 matched_view(&store, None, Some(&p2), Some(&o3), None).await,
                 false,
             ),
+            (
+                "?p2?g",
+                matched_view(&store, None, Some(&p2), None, Some(&default)).await,
+                true,
+            ),
         ];
-        // Only a file plan serves a run under a residual filter: an in-memory
-        // one serves a view whose match is its sole restriction.
-        if residency == "on file" {
-            let default = GraphName::DefaultGraph;
-            let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
-            views.push(("?p2?g", view, true));
-        }
         for (name, view, object_free) in views {
             let tag = format!("{residency} {name}");
             assert!(served_component(&view).is_some(), "{tag}: served");
