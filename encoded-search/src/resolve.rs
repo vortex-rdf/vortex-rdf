@@ -21,7 +21,9 @@ use vortex_sparse::{Sparse, SparseSlots};
 
 use crate::bitpacked::PackedNode;
 use crate::delta::{DeltaNode, DeltaWidth};
+use crate::dict::DictNode;
 use crate::node::{Chunk, Node, PatchProbe};
+use crate::runend::RunEndNode;
 use crate::words::Words;
 
 /// Child array at a fixed slot index, `'a`-borrowed from the erased slots.
@@ -77,12 +79,12 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         if ends.len() != values.len() {
             return None;
         }
-        return Some(Node::RunEnd {
-            ends: Box::new(ends),
-            values: Box::new(values),
-            offset: view.offset(),
-            len: arr.len(),
-        });
+        return Some(Node::RunEnd(RunEndNode::new(
+            ends,
+            values,
+            view.offset(),
+            arr.len(),
+        )));
     }
 
     if let Some(view) = arr.as_opt::<FoR>() {
@@ -221,10 +223,7 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         if codes.len() != arr.len() {
             return None;
         }
-        return Some(Node::Dict {
-            codes: Box::new(codes),
-            values: Box::new(values),
-        });
+        return Some(Node::Dict(DictNode::new(codes, values)));
     }
 
     if let Some(view) = arr.as_opt::<Shared>() {
