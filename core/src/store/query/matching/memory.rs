@@ -16,7 +16,9 @@ use crate::observe::observe;
 use crate::store::array::{
     column_is_sorted, into_struct_array, search_sorted_bounds, unsigned_value,
 };
-use crate::store::indexes::{IndexResolution, resolve_indexes_in_memory};
+use crate::store::indexes::{
+    IndexResolution, LazyRowIds, ResolvedRowIds, resolve_indexes_in_memory,
+};
 use crate::store::layouts::{Constraints, PatternCodes, QuadPattern, TermRef};
 use crate::store::probes::StructProbes;
 use crate::store::scan::residual;
@@ -40,7 +42,9 @@ impl VortexRdfStore {
     /// Tombstones are not consulted: every read applies them, so a match may
     /// name deleted rows the result never shows, and the mask scan's
     /// positions stay aligned with `selection.apply`, which `refine` maps
-    /// back through.
+    /// back through. A served run its graph check narrowed is the exception:
+    /// its plan serves only live rows, found here
+    /// ([`InMemoryServePlan::located`](crate::store::indexes::InMemoryServePlan::located)).
     pub(super) fn match_base_in_memory(
         &self,
         memory: &MemoryBase,
@@ -90,15 +94,13 @@ impl VortexRdfStore {
         let worth_indexing = !prefix_narrowed || selection.len(base_len) >= INDEX_ROUTING_MIN_ROWS;
         let (mut resolved, mut serve) = (None, None);
         if !selection.is_empty(base_len) && pat.any_bound() && worth_indexing {
-            // A view only windowed or capped reaches its rows in base order.
-            let windowed = matches!(need, IdsNeed::CountOrWindow { reach } if reach < usize::MAX);
             match resolve_indexes_in_memory(
                 &self.indexes,
                 components,
                 &self.layout,
                 pat,
                 codes,
-                windowed,
+                need.windows(),
             )? {
                 // The probed term is absent from the data: nothing matches.
                 IndexResolution::Empty => {
@@ -132,6 +134,24 @@ impl VortexRdfStore {
         // run's width is the count); the pending ids are then the whole
         // selection. Anything else needs them now.
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
+        // A run its graph check narrowed keeps only some of the rows its plan
+        // covers: the plan serves a view read row by row, the run its sole
+        // restriction, once those rows are found; else the run's ids answer.
+        if let Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(checked))) = &resolved {
+            let checked = Arc::clone(checked);
+            serve = match serve.take() {
+                Some(plan) if sole && need == IdsNeed::Rows => {
+                    let Some((plan, ids)) = plan.located(&checked, self.quads.deleted.as_ref())?
+                    else {
+                        debug::step!(t, "[match_pattern] In-memory checked run held no live row");
+                        return Ok(self.empty_view());
+                    };
+                    resolved = Some(ResolvedRowIds::Lazy(ids));
+                    Some(plan)
+                }
+                _ => None,
+            };
+        }
         let selection = match resolved {
             Some(row_ids) => {
                 let defer = sole && (serve.is_some() || need.counts_or_windows());

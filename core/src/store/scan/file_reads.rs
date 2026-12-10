@@ -210,10 +210,26 @@ pub(crate) async fn point_filter_ids(
     let Some(eqs) = filter.eqs() else {
         return Ok(None);
     };
-    let splits = file.splits()?;
-    if !Footprint::of(ids, &splits).sparse(POINT_READ_ROWS) {
+    if !points_fit(file, ids)? {
         return Ok(None);
     }
+    eqs_at_points(file, eqs, ids).await
+}
+
+/// Whether `ids` (ascending) are few enough to read point by point: at most
+/// one per [`POINT_READ_ROWS`] rows of the splits holding them.
+fn points_fit(file: &NativeStoreFile, ids: &[RowId]) -> Result<bool> {
+    Ok(Footprint::of(ids, &file.splits()?).sparse(POINT_READ_ROWS))
+}
+
+/// The ids of `ids` whose rows hold every code of `eqs`, read point by point
+/// ([`point_filter_ids`] once [`points_fit`] holds). `None` when a column
+/// has no chunk probes.
+async fn eqs_at_points(
+    file: &NativeStoreFile,
+    eqs: &CodeEqs,
+    ids: &Buffer<RowId>,
+) -> Result<Option<Buffer<RowId>>> {
     let Some(checks) = eqs
         .iter()
         .map(|(col, code)| Some((file.column_chunks(col.as_ref())?, code)))
@@ -224,6 +240,54 @@ pub(crate) async fn point_filter_ids(
     Ok(rows_reading(file, &checks, ids.to_vec())
         .await?
         .map(Buffer::from))
+}
+
+/// The ids of `ids` (ascending) whose `column` value `admits`, after the
+/// pending `filter`, every one read point by point through the file's chunk
+/// probes: what [`kept_file_rows`](file_filter::kept_file_rows) answers by
+/// evaluating each split that holds them, without building a split task,
+/// mask and decode per split; the caller bounds how many. `None` declines
+/// (ids denser than one per [`POINT_READ_ROWS`] rows of their splits, a
+/// filter point reads cannot test, or a column without chunk probes), and
+/// the caller makes the pass. Tombstones are not applied, as by the pass.
+pub(crate) async fn kept_point_ids(
+    file: &NativeStoreFile,
+    filter: Option<&PushedFilter>,
+    ids: &Buffer<RowId>,
+    column: &'static str,
+    admits: impl Fn(TermCode) -> bool,
+) -> Result<Option<Vec<RowId>>> {
+    if !points_fit(file, ids)? {
+        return Ok(None);
+    }
+    let ids = match filter {
+        None => ids.clone(),
+        Some(filter) => {
+            let Some(eqs) = filter.eqs() else {
+                return Ok(None);
+            };
+            match eqs_at_points(file, eqs, ids).await? {
+                Some(ids) => ids,
+                None => return Ok(None),
+            }
+        }
+    };
+    if ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(handle) = file.column_chunks(column) else {
+        return Ok(None);
+    };
+    let Some(values) = values_at(file, &handle, &ids).await? else {
+        return Ok(None);
+    };
+    observe!(KeepByPoints(ids.len()));
+    Ok(Some(
+        ids.iter()
+            .zip(values)
+            .filter_map(|(&id, value)| admits(value).then_some(id))
+            .collect(),
+    ))
 }
 
 /// The rows of `columns` at `ids`, the live ids

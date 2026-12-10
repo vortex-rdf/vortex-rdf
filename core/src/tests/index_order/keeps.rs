@@ -2,6 +2,7 @@
 //! served, and compose with windows, partitions and each other.
 
 use super::*;
+use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 
 /// A keep of a served view filters its rows in the index's order and stays
 /// served: its count sorts no ids, its streams and quads read the kept rows
@@ -143,4 +144,556 @@ async fn memory_keeps_compose() {
     let outside = Keep::set([objects[0] + 1_000_000]);
     let none = p.keep(QuadColumn::O, &outside).await.unwrap();
     assert_eq!(none.size().await.unwrap(), 0);
+}
+
+/// The rows of `rows` whose `column` code `keep` admits, in their order.
+fn kept_of(rows: &[[TermCode; 4]], column: QuadColumn, keep: &Keep) -> Vec<[TermCode; 4]> {
+    rows.iter()
+        .copied()
+        .filter(|row| keep.admits(row[column.index()]))
+        .collect()
+}
+
+/// The subjects of `rows`, each once, ascending.
+fn subject_codes(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
+    let subjects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[0]).collect();
+    subjects.into_iter().collect()
+}
+
+/// The code of the N-Triples spelling `term` in `store`'s dictionary.
+async fn code_of(store: &VortexRdfStore, term: &str) -> TermCode {
+    let dict = store.dict_reader().unwrap();
+    dict.encode(term).await.unwrap().expect(term)
+}
+
+/// How the keeps of served views answered while `rec` recorded: how many
+/// were answered by a pinned code, the rows each search kept, the base rows
+/// each location found, and the rows each pass tested.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KeepPaths {
+    pinned: usize,
+    searched: Vec<usize>,
+    located: Vec<usize>,
+    passed: Vec<usize>,
+}
+
+impl KeepPaths {
+    /// One keep, answered by the pinned code.
+    fn pinned() -> Self {
+        Self {
+            pinned: 1,
+            ..Self::default()
+        }
+    }
+
+    /// One keep, which searched and kept `rows` rows.
+    fn searched(rows: usize) -> Self {
+        Self {
+            searched: vec![rows],
+            ..Self::default()
+        }
+    }
+
+    /// One keep, which located `rows` base rows.
+    fn located(rows: usize) -> Self {
+        Self {
+            located: vec![rows],
+            ..Self::default()
+        }
+    }
+
+    /// One keep, which tested `rows` rows.
+    fn passed(rows: usize) -> Self {
+        Self {
+            passed: vec![rows],
+            ..Self::default()
+        }
+    }
+}
+
+fn keep_paths(rec: &Recorder) -> KeepPaths {
+    KeepPaths {
+        pinned: rec.count(&Event::ServedKeepPinned),
+        searched: rec.picked(|e| match e {
+            Event::ServedKeepSearched(rows) => Some(*rows),
+            _ => None,
+        }),
+        located: rec.picked(|e| match e {
+            Event::ServedKeepLocated(rows) => Some(*rows),
+            _ => None,
+        }),
+        passed: rec.picked(|e| match e {
+            Event::ServedKeepPass(rows) => Some(*rows),
+            _ => None,
+        }),
+    }
+}
+
+/// `view` kept to the codes of `column` that `keep` admits, beside how the
+/// keep answered ([`keep_paths`]).
+async fn keep_recorded(
+    view: &VortexRdfStore,
+    column: QuadColumn,
+    keep: &Keep,
+) -> (VortexRdfStore, KeepPaths) {
+    let rec = Recorder::start();
+    let kept = view.keep(column, keep).await.unwrap();
+    (kept, keep_paths(&rec))
+}
+
+/// That a keep of a served view answered as `want` says (`paths`, from
+/// [`keep_recorded`]) and `kept` holds `expected`, the rows brute force
+/// keeps, in the view's order: read, counted, and served by `component`
+/// when it kept any.
+async fn assert_kept(
+    kept: &VortexRdfStore,
+    paths: KeepPaths,
+    want: KeepPaths,
+    expected: &[[TermCode; 4]],
+    component: &str,
+    tag: &str,
+) {
+    assert_eq!(paths, want, "{tag}: the access path");
+    assert_eq!(window_rows(kept).await, expected, "{tag}: the rows");
+    if !expected.is_empty() {
+        assert_eq!(served_component(kept), Some(component), "{tag}: served");
+        assert_eq!(kept.size().await.unwrap(), expected.len(), "{tag}: size");
+    }
+}
+
+/// The quads of `modular_quads(20_000, 7, 11)` (the [`served_stores`]' data)
+/// of predicate `p2`, every fifth one: deleted, they leave tombstones inside
+/// the `?p2??` run.
+fn every_fifth_p2_quad() -> Vec<Quad> {
+    let p2 = iri("p2");
+    modular_quads(20_000, 7, 11)
+        .into_iter()
+        .filter(|quad| quad.predicate == p2)
+        .step_by(5)
+        .collect()
+}
+
+/// An object keep of a predicate's served view (`?p2??`, which `index:posg`
+/// serves in (p, o, s, g) order, so the object is the sort key after its
+/// predicate) keeps the runs of its codes inside the view's run, found by
+/// binary search, and tests none of the view's rows: it keeps the rows brute
+/// force keeps, in the index's order, and stays served. A code no row holds
+/// keeps nothing. So too over a window of the view, over a view a subject
+/// keep narrowed to rows scattered over the run, and under tombstones inside
+/// the run. In memory and on file.
+#[tokio::test]
+async fn object_keeps_search_the_predicate_run() {
+    for (residency, _dir, store) in served_stores().await {
+        let tombstoned = delete_all(&store, &every_fifth_p2_quad()).await;
+        for (written, store) in [("as written", store), ("tombstoned", tombstoned)] {
+            let (p, want) = p2_view(&store).await;
+            let objects = objects_of(&want);
+            // The predicate's code: the object of no row.
+            let absent = want[0][1];
+            let subjects = Keep::set(subject_codes(&want).into_iter().step_by(3));
+            let views = [
+                ("view", p.clone(), want.clone()),
+                (
+                    "window",
+                    p.window(5, 300).await.unwrap(),
+                    want[5..305].to_vec(),
+                ),
+                (
+                    "subject-kept",
+                    p.keep(QuadColumn::S, &subjects).await.unwrap(),
+                    kept_of(&want, QuadColumn::S, &subjects),
+                ),
+            ];
+            for (shape, view, rows) in views {
+                for keep in [
+                    Keep::set([objects[1], objects[4]]),
+                    Keep::set([objects[0], objects[objects.len() - 1], absent]),
+                    Keep::range(objects[2]..objects[5]),
+                    Keep::set([absent]),
+                ] {
+                    let tag = format!("{residency}, {written}, {shape}: {keep:?}");
+                    let (kept, paths) = keep_recorded(&view, QuadColumn::O, &keep).await;
+                    let expected = kept_of(&rows, QuadColumn::O, &keep);
+                    let searched = KeepPaths::searched(expected.len());
+                    assert_kept(&kept, paths, searched, &expected, "index:posg", &tag).await;
+                }
+            }
+        }
+    }
+}
+
+/// A small subject keep of a predicate's served view (`?p2??`, whose run is
+/// sorted by object before subject) is located in the subject-sorted base:
+/// each subject's run found by binary search, narrowed to the view's
+/// predicate the same way, and the rows found mapped onto the index by
+/// binary search. It keeps the rows brute force keeps, in the index's order,
+/// stays served, and tests none of the view's rows; a subject of another
+/// predicate, and a code no subject has, keep nothing. So too over a window
+/// of the view, over a view an object keep narrowed, and under tombstones
+/// (a deleted subject's row is located, then left out). In memory and on
+/// file.
+#[tokio::test]
+async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
+    for (residency, _dir, store) in served_stores().await {
+        let (_, want) = p2_view(&store).await;
+        let subjects = subject_codes(&want);
+        // A subject of `p3` (row 3): in the base, not in the view.
+        let other = code_of(&store, "<http://example.org/s03>").await;
+        // A subject of `p2` (row 51), deleted when tombstoned.
+        let doomed_code = code_of(&store, "<http://example.org/s51>").await;
+        // The predicate's code: no subject.
+        let absent = want[0][1];
+        let doomed: Vec<Quad> = modular_quads(52, 7, 11).into_iter().skip(51).collect();
+        let tombstoned = delete_all(&store, &doomed).await;
+        for (written, store) in [("as written", store), ("tombstoned", tombstoned)] {
+            let (p, want) = p2_view(&store).await;
+            let objects = objects_of(&want);
+            let object_keep = Keep::set([objects[2], objects[6]]);
+            let views = [
+                ("view", p.clone(), want.clone()),
+                (
+                    "window",
+                    p.window(100, 1_000).await.unwrap(),
+                    want[100..1_100].to_vec(),
+                ),
+                (
+                    "object-kept",
+                    p.keep(QuadColumn::O, &object_keep).await.unwrap(),
+                    kept_of(&want, QuadColumn::O, &object_keep),
+                ),
+            ];
+            for (shape, view, rows) in views {
+                // A few of the predicate's subjects (one deleted when
+                // tombstoned), one of the narrowed view's own, another
+                // predicate's subject and a code no subject has, at most
+                // four a keep, as few as the smallest view locates.
+                let sets = [
+                    vec![subjects[0], doomed_code, subjects[500], other],
+                    vec![
+                        subjects[subjects.len() - 1],
+                        rows[rows.len() / 2][0],
+                        absent,
+                    ],
+                ];
+                for codes in sets {
+                    let tag = format!("{residency}, {written}, {shape}: {codes:?}");
+                    let keep = Keep::set(codes.iter().copied());
+                    let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
+                    let expected = kept_of(&rows, QuadColumn::S, &keep);
+                    // Every row of the predicate's subjects among the codes
+                    // is located, in the view or not, deleted or not.
+                    let located = KeepPaths::located(keep.set_len_in(&subjects));
+                    assert_kept(&kept, paths, located, &expected, "index:posg", &tag).await;
+                }
+            }
+            // More codes than cost less to locate than testing the view's
+            // rows: every row of the predicate's run (a tombstoned one among
+            // them) is tested.
+            let many = Keep::set(subject_codes(&want).into_iter().step_by(2));
+            let (kept, paths) = keep_recorded(&p, QuadColumn::S, &many).await;
+            let tag = format!("{residency}, {written}: a dense set, tested row by row");
+            let expected = kept_of(&want, QuadColumn::S, &many);
+            let passed = KeepPaths::passed(subjects.len());
+            assert_kept(&kept, paths, passed, &expected, "index:posg", &tag).await;
+        }
+    }
+}
+
+/// A subject keep of a view a graph bound beside its predicate leaves
+/// scattered over the predicate's run (`?p2? <default>` of
+/// [`graphed_quads`], whose every third quad is in `g1`) is located in the
+/// base as well: the located rows of another graph, and those of the
+/// predicate's run the view does not hold, are left out. The view is served
+/// in memory as on file, and the rows are the ones brute force keeps in its
+/// order, none tested.
+#[tokio::test]
+async fn subject_keeps_of_a_graph_bound_view_locate_in_the_base() {
+    let quads = graphed_quads(5_000);
+    let (_dir, path) = write_store_file(
+        quads.clone(),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let memory = built_store(
+        quads,
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let default = GraphName::DefaultGraph;
+    for (residency, store) in [("file", file), ("memory", memory)] {
+        let view = matched_view(&store, None, Some(&iri("p2")), None, Some(&default)).await;
+        assert_eq!(served_component(&view), Some("index:posg"), "{residency}");
+        let rows = row_list(&view).await;
+        let (_, every_graph) = p2_view(&store).await;
+        // Subjects of the predicate (rows 7k + 2), row 9's quad in `g1`
+        // (every third row), the others' in the default graph.
+        let mut codes: Vec<TermCode> = vec![];
+        for row in [2, 9, 16, 23] {
+            codes.push(code_of(&store, &format!("<http://example.org/s{row:02}>")).await);
+        }
+        let keep = Keep::set(codes);
+        let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
+        let expected = kept_of(&rows, QuadColumn::S, &keep);
+        assert!(
+            !expected.is_empty() && expected.len() < keep.set_len_in(&subject_codes(&every_graph)),
+            "{residency}: some located rows are in another graph"
+        );
+        assert_eq!(window_rows(&kept).await, expected, "{residency}");
+        assert!(paths.passed.is_empty(), "{residency}: no row tested");
+        assert_eq!(paths.located.len(), 1, "{residency}: located");
+        assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
+    }
+}
+
+/// A subject keep of a view whose run is sorted by subject after its bound
+/// terms (`?s p2 "object 3"`, which `index:posg` serves, and
+/// `?s ?p "object 3"`, which `index:ospg` serves) is searched inside the
+/// view's run, as an object keep of a predicate's view is: the rows brute
+/// force keeps, in the view's order, served, none tested. In memory and on
+/// file.
+#[tokio::test]
+async fn subject_keeps_search_runs_sorted_by_subject() {
+    let (p2, o3) = (iri("p2"), plain_literal("object 3"));
+    for (residency, _dir, store) in served_stores().await {
+        let views = [
+            (
+                "?s p2 o3",
+                matched_view(&store, None, Some(&p2), Some(&o3), None).await,
+                "index:posg",
+            ),
+            (
+                "?s ?p o3",
+                matched_view(&store, None, None, Some(&o3), None).await,
+                "index:ospg",
+            ),
+        ];
+        for (shape, view, component) in views {
+            assert_eq!(
+                served_component(&view),
+                Some(component),
+                "{residency}, {shape}"
+            );
+            let rows = row_list(&view).await;
+            let subjects = subject_codes(&rows);
+            let absent = code_of(&store, "<http://example.org/p2>").await;
+            for keep in [
+                Keep::set(
+                    subjects
+                        .iter()
+                        .copied()
+                        .step_by(subjects.len().div_ceil(16)),
+                ),
+                Keep::set([subjects[1], absent]),
+                Keep::range(subjects[3]..subjects[40]),
+                Keep::set([absent]),
+            ] {
+                let tag = format!("{residency}, {shape}: {keep:?}");
+                let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
+                let expected = kept_of(&rows, QuadColumn::S, &keep);
+                let searched = KeepPaths::searched(expected.len());
+                assert_kept(&kept, paths, searched, &expected, component, &tag).await;
+            }
+        }
+    }
+}
+
+/// A keep on a column the view's terms pin (the predicate of `?p2??`) is
+/// answered by the pinned code: the view as it is when the keep admits it,
+/// else the empty view, with no row tested. In memory and on file.
+#[tokio::test]
+async fn keeps_on_a_pinned_column_take_the_view_or_nothing() {
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let p2 = want[0][1];
+        for (keep, expected) in [
+            (Keep::set([p2.saturating_sub(1), p2]), want.clone()),
+            (Keep::range(p2..p2 + 1), want.clone()),
+            (Keep::set([p2 + 1]), vec![]),
+        ] {
+            let tag = format!("{residency}: {keep:?}");
+            let (kept, paths) = keep_recorded(&p, QuadColumn::P, &keep).await;
+            assert_kept(
+                &kept,
+                paths,
+                KeepPaths::pinned(),
+                &expected,
+                "index:posg",
+                &tag,
+            )
+            .await;
+        }
+    }
+}
+
+/// How many of the codes a set keep admits `codes` (ascending) holds.
+trait SetLen {
+    fn set_len_in(&self, codes: &[TermCode]) -> usize;
+}
+
+impl SetLen for Keep {
+    fn set_len_in(&self, codes: &[TermCode]) -> usize {
+        codes.iter().filter(|&&code| self.admits(code)).count()
+    }
+}
+
+/// `products` products of a catalogue, BSBM-shaped: each a label, a
+/// producer, one to four features of forty and two types, so a subject has
+/// many rows, and a predicate one to four objects a subject.
+fn catalogue_quads(products: usize) -> Vec<Quad> {
+    let mut quads = Vec::new();
+    for k in 0..products {
+        let s = format!("http://example.org/product{k:05}");
+        let mut add = |p: &str, o: String| {
+            quads.push(make_quad(
+                &s,
+                &format!("http://example.org/{p}"),
+                &o,
+                GraphName::DefaultGraph,
+            ));
+        };
+        add("label", format!("product {k}"));
+        add("producer", format!("producer {}", k % 13));
+        for j in 0..=(k % 4) {
+            add("feature", format!("feature {:02}", (k * 7 + j * 11) % 40));
+        }
+        add("type", "Product".to_string());
+        add("type", format!("type {}", k % 5));
+    }
+    quads
+}
+
+/// Over a BSBM-shaped catalogue ([`catalogue_quads`]) built in memory, read
+/// into memory and on file, before and after deleting a kept product's
+/// feature, a keep of each served view the explore queries match keeps the
+/// rows brute force keeps, in the view's order, through one access path: a
+/// subject keep of `?s feature ?o` and `?s type ?o` (several rows a subject)
+/// is located while the set is small, a subject keep of `?s feature
+/// "feature 03"` and `?s ?p "feature 03"` and an object keep of `?s feature
+/// ?o` searched, an object keep of a view binding the object answered by its
+/// code, and each is tested row by row once its lookups would not cost less:
+/// past 16 codes plus one per 512 rows searched, or 4 codes, or located
+/// rows, plus one per 2,048 located.
+#[tokio::test]
+async fn keeps_of_a_catalogue_follow_brute_force() {
+    let quads = catalogue_quads(3_000);
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let (feature, kind) = (iri("feature"), iri("type"));
+    let f03 = plain_literal("feature 03");
+    // Product 3's features: 21, 32, 03 and 14; its first is deleted.
+    let doomed = make_quad(
+        "http://example.org/product00003",
+        "http://example.org/feature",
+        "feature 21",
+        GraphName::DefaultGraph,
+    );
+    for (residency, store) in stores {
+        let tombstoned = delete_all(&store, [&doomed]).await;
+        for (written, store) in [("as written", store), ("tombstoned", tombstoned)] {
+            let views = [
+                (
+                    "?s feature ?o",
+                    matched_view(&store, None, Some(&feature), None, None).await,
+                ),
+                (
+                    "?s type ?o",
+                    matched_view(&store, None, Some(&kind), None, None).await,
+                ),
+                (
+                    "?s feature f03",
+                    matched_view(&store, None, Some(&feature), Some(&f03), None).await,
+                ),
+                (
+                    "?s ?p f03",
+                    matched_view(&store, None, None, Some(&f03), None).await,
+                ),
+            ];
+            for (shape, view) in views {
+                let component = served_component(&view);
+                assert!(
+                    component.is_some(),
+                    "{residency}, {written}, {shape}: served"
+                );
+                let rows = read_order_codes(&view).await;
+                let size = rows.len();
+                let subjects = subject_codes(&rows);
+                let objects = objects_of(&rows);
+                let mut keeps = vec![];
+                for n in [1, 3, 10, 40, 400] {
+                    let step = (subjects.len() / n).max(1);
+                    keeps.push((
+                        QuadColumn::S,
+                        Keep::set(subjects.iter().copied().step_by(step)),
+                    ));
+                    let step = (objects.len() / n).max(1);
+                    keeps.push((
+                        QuadColumn::O,
+                        Keep::set(objects.iter().copied().step_by(step)),
+                    ));
+                }
+                keeps.push((
+                    QuadColumn::S,
+                    Keep::range(subjects[1]..subjects[subjects.len() / 3]),
+                ));
+                keeps.push((
+                    QuadColumn::O,
+                    Keep::range(objects[0]..objects[objects.len() / 2]),
+                ));
+                for (column, keep) in keeps {
+                    let tag = format!("{residency}, {written}, {shape}: {column:?} {keep:?}");
+                    let (kept, paths) = keep_recorded(&view, column, &keep).await;
+                    let expected = kept_of(&rows, column, &keep);
+                    assert_eq!(window_rows(&kept).await, expected, "{tag}");
+                    if !expected.is_empty() {
+                        assert_eq!(served_component(&kept), component, "{tag}");
+                    }
+                    // An empty keep is the empty view, with no path asked.
+                    if keep.is_empty() {
+                        assert_eq!(paths, KeepPaths::default(), "{tag}");
+                        continue;
+                    }
+                    let answered = paths.pinned
+                        + paths.searched.len()
+                        + paths.located.len()
+                        + paths.passed.len();
+                    assert_eq!(answered, 1, "{tag}: one access path, {paths:?}");
+                    let codes = match &keep {
+                        Keep::Set(codes) => codes.len(),
+                        Keep::Range(..) => 0,
+                    };
+                    let searchable = cheaper_than_pass(codes, SEARCHED_CODE_ROWS, size);
+                    let locatable =
+                        |lookups: usize| cheaper_than_pass(lookups, LOCATED_CODE_ROWS, size);
+                    let sorted = matches!(
+                        (shape, column),
+                        ("?s feature ?o", QuadColumn::O)
+                            | ("?s type ?o", QuadColumn::O)
+                            | ("?s feature f03", QuadColumn::S)
+                            | ("?s ?p f03", QuadColumn::S)
+                    );
+                    let pinned = column == QuadColumn::O && shape.ends_with("f03");
+                    if pinned {
+                        assert_eq!(paths.pinned, 1, "{tag}: pinned");
+                    } else if sorted && (searchable || codes == 0) {
+                        assert_eq!(paths.searched, vec![expected.len()], "{tag}: searched");
+                    } else if column == QuadColumn::S && codes > 0 && locatable(codes) {
+                        // Located while the subjects' rows are few too (a
+                        // deleted one among them when tombstoned).
+                        if locatable(expected.len() + 1) {
+                            assert_eq!(paths.located.len(), 1, "{tag}: located");
+                        }
+                    } else if !sorted {
+                        assert_eq!(paths.passed.len(), 1, "{tag}: tested");
+                    }
+                }
+            }
+        }
+    }
 }

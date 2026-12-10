@@ -45,11 +45,10 @@ pub(crate) use components::{
     indexes_from_components, known_component,
 };
 pub(crate) use lazy_ids::{CheckedRun, ComponentRun, LazyRowIds};
-#[cfg(test)]
 pub(crate) use serve::ServedSpan;
 #[cfg(feature = "file-io")]
 pub(crate) use serve::{FileServePlan, PlanRead};
-pub(crate) use serve::{InMemoryServePlan, LiveRows, ServedRows};
+pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows};
 
 /// What `cell` holds, computed by `init` on the first call and kept; two
 /// callers racing on the first call may both compute, and whichever stores
@@ -415,9 +414,11 @@ pub(crate) enum IndexResolution<Plan> {
     /// this index covers, or (in memory) its value column isn't in a usable
     /// sorted form. The caller falls back to its non-indexed path.
     Declined,
-    /// The index applies and proved the pattern matches no row: the probed
-    /// term is absent from the indexed column. The caller short-circuits to an
-    /// empty result.
+    /// The index applies and proved the pattern matches no live row: the
+    /// probed term is absent from the indexed column, say, or every row of a
+    /// run checked against its bound graph (in memory, read row by row) that
+    /// holds the graph is deleted. The caller short-circuits to an empty
+    /// result.
     Empty,
     /// The index resolved `resolves`, yielding exactly `row_ids`: ascending,
     /// unique base row ids, eager or lazy ([`ResolvedRowIds`]). The caller

@@ -442,6 +442,116 @@ async fn test_in_memory_residual_reads_through_the_store_probes() {
     }
 }
 
+/// A graph that every quad of a base is in constrains nothing, in memory as
+/// on file, zones on or off, so it leaves the base's match, and only such a
+/// graph does: `?p2? <default>` over a base of the default graph alone is
+/// matched as `?p2??`, comparing the same rows and keeping the store's
+/// indexes, and over a by-copy base it is the `?p2??` view, served by
+/// `index:posg` in its order. Whatever the graphs, the index configuration
+/// and the residency, `?p2? <default>` and `?p2? <g1>` hold the quads of
+/// their graph, tail quads of either graph included: `g1` is a term of the
+/// base (an object) that no base quad of one graph is in, and over a base of
+/// both graphs each stays a term.
+#[tokio::test]
+async fn test_a_graph_every_base_quad_is_in_leaves_the_match() {
+    use crate::store::test_hooks::ForcedZones;
+
+    // The rows a match compares: a residual's, or a graph check's.
+    let compared = |rec: &Recorder| -> u64 {
+        rec.rows(|e| match e {
+            Event::ResidualCompared(rows) | Event::ComponentChecked(rows) => Some(*rows),
+            _ => None,
+        })
+    };
+    let (p2, g1) = (iri("p2"), iri_graph("g1"));
+    let default = GraphName::DefaultGraph;
+    let named = Quad::new(iri_subject("named"), iri("p3"), iri("g1"), default.clone());
+    let one_graph: Vec<Quad> = modular_quads(2_000, 7, 11)
+        .into_iter()
+        .chain([named])
+        .collect();
+    // Every third quad in `g1`.
+    let two_graphs: Vec<Quad> = one_graph
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, mut quad)| {
+            if i % 3 == 0 {
+                quad.graph_name = g1.clone();
+            }
+            quad
+        })
+        .collect();
+    let tail = [
+        make_quad(
+            "http://example.org/t0",
+            "http://example.org/p2",
+            "tail",
+            default.clone(),
+        ),
+        make_quad(
+            "http://example.org/t1",
+            "http://example.org/p2",
+            "tail",
+            g1.clone(),
+        ),
+    ];
+    for (data, quads) in [("one graph", one_graph), ("two graphs", two_graphs)] {
+        for index in IndexConfig::ALL {
+            let (_dir, stores) =
+                residencies(&quads, LayoutStrategy::Dictionary, index.types()).await;
+            for (residency, store) in stores {
+                let name = index.name();
+                if index == IndexConfig::Copy && data == "one graph" {
+                    let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
+                    let every = matched_view(&store, None, Some(&p2), None, None).await;
+                    assert_eq!(served_component(&view), Some("index:posg"), "{residency}");
+                    assert_eq!(
+                        row_list(&view).await,
+                        row_list(&every).await,
+                        "{residency}: the `?p2??` rows, in the index's order"
+                    );
+                }
+                let tailed = store.add_quads(tail.clone()).await.unwrap();
+                let with_tail: Vec<Quad> = quads.iter().chain(&tail).cloned().collect();
+                for (written, store, quads) in [
+                    ("as written", store, &quads),
+                    ("tailed", tailed, &with_tail),
+                ] {
+                    for (zones, graph) in [true, false]
+                        .into_iter()
+                        .flat_map(|zones| [(zones, &default), (zones, &g1)])
+                    {
+                        let _zones = ForcedZones::set(zones);
+                        let tag = format!(
+                            "{data}, {name}, {residency}, {written}, zones {zones}: {graph}"
+                        );
+                        let rec = Recorder::start();
+                        let view = matched_view(&store, None, Some(&p2), None, Some(graph)).await;
+                        let (implied, view_compared) =
+                            (rec.count(&Event::GraphImplied), compared(&rec));
+                        drop(rec);
+                        if data == "one graph" && *graph == default {
+                            assert_eq!(implied, 1, "{tag}: the base's match left the graph out");
+                            let rec = Recorder::start();
+                            matched_view(&store, None, Some(&p2), None, None).await;
+                            assert_eq!(view_compared, compared(&rec), "{tag}: matched as `?p2??`");
+                            assert_eq!(view.indexes(), store.indexes(), "{tag}: indexes kept");
+                        } else {
+                            assert_eq!(implied, 0, "{tag}: the graph stays a term");
+                        }
+                        let expected = expected_strings(quads, |i| {
+                            quads[i].predicate == p2 && quads[i].graph_name == *graph
+                        });
+                        assert!(!expected.is_empty() || written == "as written", "{tag}");
+                        assert_eq!(view_strings(&view).await, expected, "{tag}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// On a sorted Dictionary file, the roles behind a bound subject narrow its
 /// run through the chunk probes, as the in-memory prefix probe narrows it:
 /// every bound prefix of the sort order is one exact row range and leaves no

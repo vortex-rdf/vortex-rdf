@@ -8,17 +8,18 @@ use std::sync::Arc;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
 use vortex_array::dtype::FieldNames;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{Buffer, BufferMut};
 use vortex_mask::Mask;
 
-use super::{LiveRows, ServeDecode, ServedRows, ServedSpan};
+use super::{LiveRows, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
 use crate::store::array::{batch_ranges, into_struct_array};
-use crate::store::indexes::{COL_RID, ComponentRun};
+use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
@@ -54,12 +55,15 @@ pub(crate) struct InMemoryServePlan {
     /// point-by-point at its global positions instead of slicing (a slice's
     /// probe would be re-resolved per call).
     probes: Arc<StructProbes>,
+    /// The component's sort keys beside the codes the match's keys pin.
+    keys: ServedKeys,
 }
 
 impl InMemoryServePlan {
     /// A plan serving the contiguous `range` of the rows `array` of the
     /// in-memory index component named `component`, decoded through
-    /// `decode`; `ids` is the run's row ids, which the view's lazy ids share.
+    /// `decode`; `ids` is the run's row ids, which the view's lazy ids share,
+    /// and `terms` the term equalities its rows hold ([`ServedKeys::new`]).
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
         component: &'static str,
@@ -67,8 +71,10 @@ impl InMemoryServePlan {
         range: Range<usize>,
         ids: Arc<ComponentRun>,
         probes: Arc<StructProbes>,
+        terms: &[(&str, Scalar)],
     ) -> Self {
         let run = range.start as u64..range.end as u64;
+        let keys = ServedKeys::new(decode.keys, terms);
         Self {
             decode,
             component,
@@ -78,7 +84,19 @@ impl InMemoryServePlan {
             narrowed: false,
             ids,
             probes,
+            keys,
         }
+    }
+
+    /// The view's sort keys: what its terms pin, and what its rows are
+    /// sorted by ([`ServedKeys`]).
+    pub(crate) fn keys(&self) -> ServedKeys {
+        self.keys
+    }
+
+    /// The rows of the component the view covers.
+    pub(crate) fn span(&self) -> &ServedSpan {
+        &self.span
     }
 
     pub(crate) fn component(&self) -> &'static str {
@@ -107,19 +125,90 @@ impl InMemoryServePlan {
         self.narrowed
     }
 
+    /// This plan over the rows of its run that its match keeps, where a
+    /// graph check narrowed the match to them (`check`): those of the run's
+    /// rows that hold the graph the `deleted` tombstones leave live (a served
+    /// view's kept rows are live), found now, beside their row ids in the
+    /// component's order (a range's a slice of the run's). All of the match's
+    /// rows, so not a narrowing of them. `None` when no live row holds the
+    /// graph.
+    pub(crate) fn located(
+        self,
+        check: &CheckedRun,
+        deleted: Option<&Mask>,
+    ) -> Result<Option<(Self, LazyRowIds)>> {
+        let live = check.live_rows(deleted)?;
+        if live.len() == 0 {
+            return Ok(None);
+        }
+        let (span, ids) =
+            live.into_span(|range| Ok(LazyRowIds::from_unsorted_ids(self.range_rids(range)?)))?;
+        Ok(Some((Self { span, ..self }, ids)))
+    }
+
     /// This plan over `span`, what a narrowing left of the view's rows.
     #[inline]
     pub(crate) fn with_span(&self, span: ServedSpan) -> Self {
         Self {
-            decode: self.decode.clone(),
-            component: self.component,
-            array: self.array.clone(),
-            run: self.run.clone(),
             span,
             narrowed: true,
-            ids: Arc::clone(&self.ids),
-            probes: Arc::clone(&self.probes),
+            ..self.clone()
         }
+    }
+
+    /// The view's live rows inside `runs` (ascending runs of the component
+    /// inside `span`, the rows the view covers), in the component's order: a
+    /// range with nothing tombstoned as the one run it keeps, unlisted (none
+    /// kept is an empty range); else the rows listed, each beside its base
+    /// row id (a range's ids sliced off the run's, the `deleted` tombstones
+    /// left out; kept rows' their own).
+    pub(crate) fn rows_in_runs(
+        &self,
+        span: &ServedSpan,
+        deleted: Option<&Mask>,
+        runs: &[Range<u64>],
+    ) -> Result<LiveRows> {
+        Ok(match span {
+            ServedSpan::Kept(kept) => LiveRows::Kept(kept.within_runs(runs)),
+            ServedSpan::Range(range) => match (runs, deleted) {
+                ([], _) => LiveRows::Range(range.start..range.start),
+                ([run], None) => LiveRows::Range(run.clone()),
+                _ => {
+                    let run_ids = self.ids.run_order()?;
+                    let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+                    let rows = runs.iter().flat_map(|run| {
+                        let rids = &run_ids[self.slots(run)];
+                        run.clone().zip(rids.iter().copied())
+                    });
+                    LiveRows::Kept(ServedRows::collect(rows, len, |(position, rid)| {
+                        deleted
+                            .is_none_or(|d| !d.value(rid as usize))
+                            .then_some((position, rid))
+                    }))
+                }
+            },
+        })
+    }
+
+    /// The component rows `range` with their base row ids (the rid column
+    /// read there through its cached probe), less the `deleted` tombstones,
+    /// in the component's order. `None` when no probe resolves the rid
+    /// column.
+    pub(crate) fn range_rows(
+        &self,
+        deleted: Option<&Mask>,
+        range: Range<u64>,
+    ) -> Option<ServedRows> {
+        let rid = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
+        let len = (range.end - range.start) as usize;
+        let mut rids = vec![0; len];
+        rid.read_into(range.start as usize, &mut rids);
+        let rows = range.zip(rids.into_iter().map(crate::store::indexes::base_row));
+        Some(ServedRows::collect(rows, len, |(position, rid)| {
+            deleted
+                .is_none_or(|d| !d.value(rid as usize))
+                .then_some((position, rid))
+        }))
     }
 
     /// The view's live rows `admit` keeps, in the component's order: each

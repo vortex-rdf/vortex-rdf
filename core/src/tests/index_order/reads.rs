@@ -10,9 +10,10 @@ use super::*;
 /// order, once off the plan with no read of the base chosen, a row at a
 /// time or many, any columns in any order, and the one-shot read agrees:
 /// `?p2??` over the run the index locates, in `index:posg`'s (o, s) order;
-/// `??o?` and `?po?`, whose index order is base order, in base order. In
-/// memory and on file; on file also `?p2?g` (the default graph, every
-/// row's) over the rows the plan's filter keeps, in `index:posg`'s order.
+/// `??o?` and `?po?`, whose index order is base order, in base order; and
+/// `?p2?g`, the default graph every row is in, in `index:posg`'s order: on
+/// file over the rows the plan's filter keeps, in memory as `?p2??`, the
+/// graph leaving the match. In memory and on file.
 #[tokio::test]
 async fn streams_follow_index_order() {
     for (residency, _dir, store) in served_stores().await {
@@ -23,7 +24,8 @@ async fn streams_follow_index_order() {
             Some("index:ospg"),
             "{residency} ??o?"
         );
-        let mut views = vec![
+        let default = GraphName::DefaultGraph;
+        let views = vec![
             (
                 "?p2??",
                 matched_view(&store, None, Some(&p2), None, None).await,
@@ -35,14 +37,12 @@ async fn streams_follow_index_order() {
                 matched_view(&store, None, Some(&p2), Some(&o3), None).await,
                 false,
             ),
+            (
+                "?p2?g",
+                matched_view(&store, None, Some(&p2), None, Some(&default)).await,
+                true,
+            ),
         ];
-        // Only a file plan serves a run under a residual filter: an in-memory
-        // one serves a view whose match is its sole restriction.
-        if residency == "on file" {
-            let default = GraphName::DefaultGraph;
-            let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
-            views.push(("?p2?g", view, true));
-        }
         for (name, view, object_free) in views {
             let tag = format!("{residency} {name}");
             assert!(served_component(&view).is_some(), "{tag}: served");
@@ -87,6 +87,137 @@ async fn streams_follow_index_order() {
             assert_eq!(served_streams(&rec), 1, "{tag}: rows off the plan");
             assert_eq!(row_list(&view).await, want, "{tag}: one-shot");
         }
+    }
+}
+
+/// A view a graph bound beside its predicate leaves scattered over the
+/// predicate's run (`?p2? <default>` of [`graphed_quads`], whose every third
+/// quad is in `g1`) is served by `index:posg` in memory, the graph checked
+/// inside the run, as on file: its rows are the run's rows of the graph, in
+/// the index's order, read one-shot and in chunks off the plan, counted (in
+/// memory with no sort), and a window and an object keep of it stay served;
+/// a graph keep takes its pinned code. So too under tombstones inside the
+/// run. Built in memory, read into memory and on file.
+#[tokio::test]
+async fn graph_checked_runs_are_served() {
+    let quads = graphed_quads(5_000);
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let (p2, default) = (iri("p2"), GraphName::DefaultGraph);
+    // Every third quad of the view, deleted when tombstoned.
+    let doomed: Vec<Quad> = quads
+        .iter()
+        .filter(|quad| quad.predicate == p2 && quad.graph_name == default)
+        .step_by(3)
+        .cloned()
+        .collect();
+    for (residency, store) in stores {
+        let tombstoned = delete_all(&store, &doomed).await;
+        for (written, store) in [("as written", store), ("tombstoned", tombstoned)] {
+            let tag = format!("{residency}, {written}");
+            let dict = store.dict_reader().unwrap();
+            let default_code = dict.encode("").await.unwrap().unwrap();
+            // The predicate's rows of every graph, in the index's order, those
+            // of the default graph kept.
+            let (_, every_graph) = p2_view(&store).await;
+            let want: Vec<[TermCode; 4]> = every_graph
+                .iter()
+                .copied()
+                .filter(|row| row[3] == default_code)
+                .collect();
+            assert!(
+                !want.is_empty() && want.len() < every_graph.len(),
+                "{tag}: some of the run"
+            );
+            let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
+            assert_eq!(served_component(&view), Some("index:posg"), "{tag}");
+            assert_eq!(row_list(&view).await, want, "{tag}: in the index's order");
+            let rec = Recorder::start();
+            assert_eq!(view.size().await.unwrap(), want.len(), "{tag}: size");
+            // A file run read under the graph's filter sorts its ids to
+            // count them.
+            if residency != "on file" {
+                assert_eq!(ids_sorted(&rec), 0, "{tag}: counted without a sort");
+            }
+            for batch in [1, 64, 65_536] {
+                let rec = Recorder::start();
+                assert_eq!(
+                    collect_code_chunks(&view, &QuadColumn::ALL, batch).await.0,
+                    want,
+                    "{tag} at {batch}"
+                );
+                assert_eq!(served_streams(&rec), 1, "{tag} at {batch}: off the plan");
+            }
+            let window = view.window(5, 100).await.unwrap();
+            assert_eq!(served_component(&window), Some("index:posg"), "{tag}");
+            assert_eq!(row_list(&window).await, want[5..105], "{tag}: a window");
+            let objects = objects_of(&want);
+            let keep = Keep::set([objects[1], objects[4]]);
+            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+            let expected: Vec<[TermCode; 4]> = want
+                .iter()
+                .copied()
+                .filter(|row| keep.admits(row[2]))
+                .collect();
+            assert!(!expected.is_empty(), "{tag}");
+            assert_eq!(served_component(&kept), Some("index:posg"), "{tag}");
+            assert_eq!(row_list(&kept).await, expected, "{tag}: an object keep");
+            let graph = view
+                .keep(QuadColumn::G, &Keep::set([default_code]))
+                .await
+                .unwrap();
+            assert_eq!(row_list(&graph).await, want, "{tag}: a graph keep");
+        }
+    }
+}
+
+/// The view of [`graph_checked_runs_are_served`] with every one of its
+/// rows deleted: no live row of the run holds the graph, so it is empty,
+/// read, read in chunks, counted and windowed, while the predicate's rows of
+/// the other graph stay. Built in memory, read into memory and on file.
+#[tokio::test]
+async fn a_checked_run_of_deleted_rows_is_empty() {
+    let quads = graphed_quads(5_000);
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let (p2, default, g1) = (iri("p2"), GraphName::DefaultGraph, iri_graph("g1"));
+    let of_p2_in = |graph: &GraphName| -> Vec<Quad> {
+        quads
+            .iter()
+            .filter(|quad| quad.predicate == p2 && quad.graph_name == *graph)
+            .cloned()
+            .collect()
+    };
+    let (doomed, other) = (of_p2_in(&default), of_p2_in(&g1).len());
+    assert!(!doomed.is_empty() && other > 0);
+    for (residency, store) in stores {
+        let store = delete_all(&store, &doomed).await;
+        let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
+        assert!(
+            view.quads_vec().await.unwrap().is_empty(),
+            "{residency}: rows"
+        );
+        let (chunked, _) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
+        assert!(chunked.is_empty(), "{residency}: chunks");
+        assert_eq!(view.size().await.unwrap(), 0, "{residency}: size");
+        let window = view.window(0, 10).await.unwrap();
+        assert!(
+            window.quads_vec().await.unwrap().is_empty(),
+            "{residency}: a window"
+        );
+        assert_eq!(
+            matched_size(&store, None, Some(&p2), None, Some(&g1)).await,
+            other,
+            "{residency}: the other graph's"
+        );
     }
 }
 

@@ -140,6 +140,84 @@ impl PackedNode<'_> {
         }
     }
 
+    /// The patch-aware values at ascending logical `indices` (each shifted by
+    /// `base_offset`), grouped by 1024-value FastLanes chunk and unpacked by
+    /// the same three-tier read rule ([`unpack_tier`]): one-by-one for a few
+    /// hits in a chunk, batch `unchecked_unpack_indices` up to the crossover,
+    /// and a single SIMD whole-chunk unpack above it. Patches are merged in
+    /// one sorted walk.
+    #[inline]
+    pub(crate) fn read_indices_into(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
+        debug_assert_eq!(indices.len(), out.len());
+        if indices.is_empty() {
+            return;
+        }
+        if self.bit_width == 0 {
+            out.fill(0);
+        } else {
+            match &self.packed {
+                Words::U8(s) => self.read_chunked_indices(s, indices, base_offset, out),
+                Words::U16(s) => self.read_chunked_indices(s, indices, base_offset, out),
+                Words::U32(s) => self.read_chunked_indices(s, indices, base_offset, out),
+                Words::U64(s) => self.read_chunked_indices(s, indices, base_offset, out),
+            }
+        }
+        if let Some(patches) = &self.patches {
+            patches.overwrite_indices(indices, base_offset, out);
+        }
+    }
+
+    #[inline(never)]
+    fn read_chunked_indices<T>(
+        &self,
+        packed: &[T],
+        indices: &[usize],
+        base_offset: usize,
+        out: &mut [u64],
+    ) where
+        T: vortex_array::dtype::NativePType + fastlanes::BitPacking + Into<u64> + Default,
+    {
+        let shift = self.offset + base_offset;
+        let mut chunk: Option<[T; FL_CHUNK]> = None;
+        let mut i = 0;
+        while i < indices.len() {
+            let c = (shift + indices[i]) / FL_CHUNK;
+            let chunk_end = (c + 1) * FL_CHUNK;
+            let mut end = i + 1;
+            while end < indices.len() && shift + indices[end] < chunk_end {
+                end += 1;
+            }
+            let n = end - i;
+            let chunk_start = c * FL_CHUNK;
+            match unpack_tier::<T>(n) {
+                Tier::OneByOne => {
+                    for (o, &idx) in out[i..end].iter_mut().zip(&indices[i..end]) {
+                        *o = self.unpack(packed, shift + idx).into();
+                    }
+                }
+                Tier::Positions => {
+                    let mut pos = [0usize; PART_MAX];
+                    for (slot, &idx) in pos[..n].iter_mut().zip(&indices[i..end]) {
+                        *slot = shift + idx - chunk_start;
+                    }
+                    self.unpack_positions_at(packed, c, &pos[..n], |values| {
+                        for (o, &v) in out[i..end].iter_mut().zip(values) {
+                            *o = v.into();
+                        }
+                    });
+                }
+                Tier::Chunk => {
+                    let buf = chunk.get_or_insert_with(|| [T::default(); FL_CHUNK]);
+                    self.unpack_chunk(packed, c, buf);
+                    for (o, &idx) in out[i..end].iter_mut().zip(&indices[i..end]) {
+                        *o = buf[shift + idx - chunk_start].into();
+                    }
+                }
+            }
+            i = end;
+        }
+    }
+
     /// The values at `start..start + len` equal to `needle`, into `sink` as
     /// the offsets `base + k` of the values at `start + k`: each chunk part
     /// unpacked as a read takes it ([`unpack_tier`]) and compared in the
@@ -277,16 +355,19 @@ impl PackedNode<'_> {
         }
     }
 
-    /// The values at positions `part` of FastLanes chunk `c`, at most
-    /// [`PART_MAX`] of them, handed to `f`: fastlanes' batch unpack, which
-    /// dispatches on the bit width once for the part, where [`Self::unpack`]
-    /// dispatches once per value.
-    fn unpack_positions<T>(&self, packed: &[T], c: usize, part: Range<usize>, f: impl FnOnce(&[T]))
-    where
+    /// The values at arbitrary intra-chunk `positions` (each `< 1024`, at most
+    /// [`PART_MAX`] of them) of FastLanes chunk `c`, handed to `f`.
+    fn unpack_positions_at<T>(
+        &self,
+        packed: &[T],
+        c: usize,
+        positions: &[usize],
+        f: impl FnOnce(&[T]),
+    ) where
         T: vortex_array::dtype::NativePType + fastlanes::BitPacking,
     {
         use std::mem::MaybeUninit;
-        let n = part.len();
+        let n = positions.len();
         assert!(n <= PART_MAX, "a part of at most PART_MAX values");
         unpacked(n);
         let mut values = [const { MaybeUninit::<T>::uninit() }; PART_MAX];
@@ -298,13 +379,24 @@ impl PackedNode<'_> {
             T::unchecked_unpack_indices(
                 self.bit_width,
                 &packed[c * words..(c + 1) * words],
-                &POSITIONS[part],
+                positions,
                 &mut values[..n],
             );
         }
         // SAFETY: the unpack wrote each of the first `n` slots, and a
         // `MaybeUninit<T>` is laid out as a `T`.
         f(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<T>(), n) });
+    }
+
+    /// The values at positions `part` of FastLanes chunk `c`, at most
+    /// [`PART_MAX`] of them, handed to `f`: fastlanes' batch unpack, which
+    /// dispatches on the bit width once for the part, where [`Self::unpack`]
+    /// dispatches once per value.
+    fn unpack_positions<T>(&self, packed: &[T], c: usize, part: Range<usize>, f: impl FnOnce(&[T]))
+    where
+        T: vortex_array::dtype::NativePType + fastlanes::BitPacking,
+    {
+        self.unpack_positions_at(packed, c, &POSITIONS[part], f);
     }
 
     /// The packed value at physical `index` of `packed`.
@@ -492,5 +584,33 @@ mod tests {
         assert_eq!(unpack_tier::<u8>(17), Tier::Chunk);
         assert_eq!(unpack_tier::<u64>(128), Tier::Positions);
         assert_eq!(unpack_tier::<u64>(129), Tier::Chunk);
+    }
+
+    /// Non-consecutive ascending indices inside a FastLanes chunk follow the
+    /// same three-tier unpack rule and match `value_at` at every position
+    /// (including duplicates and across chunk boundaries).
+    #[test]
+    fn read_indices_batches_by_fastlanes_chunk() {
+        let words = packed_7();
+        let node = PackedNode::new(Words::U32(&words), 7, 0, 2_048, None).unwrap();
+        let at = |i: usize| (i % 100) as u64;
+
+        // 4 sparse hits in chunk 0 (OneByOne) + 40 strided hits in chunk 1 (Positions)
+        let mut mixed: Vec<usize> = vec![3, 17, 400, 999];
+        mixed.extend((0..40).map(|k| 1_024 + k * 25));
+        let mut out = vec![0; mixed.len()];
+        let unpacked = unpacked_by(|| node.read_indices_into(&mixed, 0, &mut out));
+        assert_eq!(unpacked, 4 + 40);
+        assert_eq!(out, mixed.iter().map(|&i| at(i)).collect::<Vec<_>>());
+
+        // 120 strided hits in chunk 0 (above u32 crossover 96 -> whole 1024-value SIMD chunk)
+        // plus duplicates and 2 hits in chunk 1 (OneByOne).
+        let mut dense: Vec<usize> = (0..120).map(|k| k * 8).collect();
+        dense.push(952); // duplicate of last in chunk 0
+        dense.extend([1_030, 2_040]);
+        let mut out = vec![0; dense.len()];
+        let unpacked = unpacked_by(|| node.read_indices_into(&dense, 0, &mut out));
+        assert_eq!(unpacked, 1_024 + 2);
+        assert_eq!(out, dense.iter().map(|&i| at(i)).collect::<Vec<_>>());
     }
 }

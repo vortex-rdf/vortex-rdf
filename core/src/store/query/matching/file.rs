@@ -41,13 +41,13 @@ impl VortexRdfStore {
         // still pass (a window's kept masks are of the old selection).
         let existing_filter = base.filter.over_selection();
         let existing_selection = &self.quads.selection;
+        let mut pat = pattern;
         // A bound subject on a sorted file resolves to its exact row range
         // first, by binary-searching the subject column's encoded chunks (the
         // file mirror of the in-memory prefix probe; every index's `choose`
         // declines a bound subject). The subject leaves the pattern, the roles
         // behind it narrow the run the same way, and whatever is still bound
         // rides the narrowed range; a decline leaves the pattern intact.
-        let mut pat = pattern;
         let subject_range = Self::locate_subject(file, codes, &mut pat, t).await?;
         // With the subject already resolved to a tiny range, an index
         // resolution for the residual terms costs more than it saves (its

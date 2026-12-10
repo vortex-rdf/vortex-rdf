@@ -19,6 +19,7 @@ use super::get_or_try_init;
 use super::graph_check::GraphCheck;
 #[cfg(feature = "file-io")]
 use super::rid_reads::{read_located_rids, scan_index_row_ids};
+use super::serve::LiveRows;
 use crate::error::Result;
 use crate::observe::observe;
 #[cfg(feature = "file-io")]
@@ -136,7 +137,8 @@ impl ComponentRun {
 /// bound graph, checked inside the component ([`GraphCheck`]): the run's
 /// slice of the component's rid column, and, each found once and kept, the
 /// matches' count and their ids in the component's order and in base order.
-/// No serve plan reads one: it would over-cover the run.
+/// A serve plan of the run, which covers all of it, serves only once its
+/// match has found the rows the check keeps ([`live_rows`](Self::live_rows)).
 pub(crate) struct CheckedRun {
     /// The run's slice of the component's rid column.
     rids: ArrayRef,
@@ -195,6 +197,14 @@ impl CheckedRun {
     /// ([`GraphCheck::ids`]) and kept.
     fn run_order(&self) -> Result<Buffer<RowId>> {
         get_or_try_init(&self.run_order, || self.check.ids(&self.rids))
+    }
+
+    /// The matches less the `deleted` tombstones, in the component's order,
+    /// as a served view lists its rows ([`GraphCheck::live_rows`]): what a
+    /// serve plan of the run serves
+    /// ([`InMemoryServePlan::located`](super::InMemoryServePlan::located)).
+    pub(crate) fn live_rows(&self, deleted: Option<&Mask>) -> Result<LiveRows> {
+        self.check.live_rows(&self.rids, deleted)
     }
 
     /// The matches `offset..offset + limit` of a run whose rids ascend, in
@@ -296,10 +306,11 @@ impl LazyRowIds {
         limit: usize,
     ) -> Result<Option<Buffer<RowId>>> {
         let ids = match self {
+            // The window's rids ascend: their decode is in base order.
             LazyRowIds::Component(run) if run.ascending => {
                 match window_rows(offset, limit, run.rids.len() as u64) {
                     Some(rows) => {
-                        sorted_row_ids(run.rids.slice(rows.start as usize..rows.end as usize)?)?
+                        run_order_row_ids(run.rids.slice(rows.start as usize..rows.end as usize)?)?
                     }
                     None => Buffer::empty(),
                 }
@@ -470,6 +481,14 @@ impl LazyRowIds {
     pub(crate) fn materialized(&self) -> Result<Buffer<RowId>> {
         get_or_try_init(self.sorted_cell(), || {
             let ids = match self {
+                // A run whose rids ascend is in base order as it decodes:
+                // its one decode serves both orders, neither copied nor
+                // sorted.
+                LazyRowIds::Component(run) if run.ascending => {
+                    let ids = run.run_order()?;
+                    debug_assert!(ids.is_sorted(), "an ascending run's rids ascend");
+                    ids
+                }
                 // A run already decoded in its component's order sorts a copy
                 // of that, rather than decoding the rids again.
                 LazyRowIds::Component(run) => match run.run_order.get() {

@@ -85,6 +85,28 @@ async fn a_run_decodes_once_for_both_orders() {
     assert_eq!(ids_sorted(&rec), 1);
 }
 
+/// A run whose rids ascend (a reference component's, within one value) is
+/// in base order as it decodes: its ids in base order are its run order's
+/// own, one decode serving both, neither copied nor sorted.
+#[tokio::test]
+async fn an_ascending_run_is_in_base_order_as_decoded() {
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
+
+    let rids = PrimitiveArray::from_iter([1u64, 3, 5]).into_array();
+    let run = Arc::new(ComponentRun::new(rids, true));
+    let ids = LazyRowIds::Component(Arc::clone(&run));
+    let rec = Recorder::start();
+    let sorted = ids.materialized().unwrap();
+    assert_eq!(sorted.as_slice(), &[1, 3, 5]);
+    assert_eq!(
+        run.run_order().unwrap().as_ptr(),
+        sorted.as_ptr(),
+        "the run order's own ids"
+    );
+    assert_eq!(rids_decoded(&rec), 3, "one decode of the run's three rids");
+}
+
 /// A served view's run ids decode once however many clones stream it (every
 /// chunk stream reads a clone of its view), and no stream sorts them: on a
 /// built store, whose streams gather the base at the ids. A store read off a

@@ -355,23 +355,32 @@ async fn records_skip_zones_in_memory() {
     assert_eq!(compared, 2 * ZONE_ROWS as u64, "graph 2's two zones");
 }
 
-/// A one-graph store's graph column holds a single code, so its array
-/// statistics settle a graph residual with no zone and no row compared:
-/// `(? ? ? g1)` matches every row, counted and paged as the base's rows,
-/// and `(? ? ? type)`, whose code no row holds as a graph, matches none.
+/// A code column that holds a single code settles a residual equality on it
+/// by its array statistics, with no zone and no row compared: over the taxa
+/// of a one-graph store alone (one predicate, one object), `(? type ? ?)`
+/// matches every row, counted and paged as the base's rows, and
+/// `(? ? ? type)`, whose code no row holds as a graph, matches none. A graph
+/// that every row is in (`g1`) never reaches the residual: it leaves the
+/// match, which then matches every row.
 #[tokio::test]
 async fn array_statistics_settle_a_whole_column() {
     let _zones_on = crate::store::test_hooks::ForcedZones::set(true);
 
-    let store = built_store(zone_quads(Graphs::One), LayoutStrategy::Dictionary, vec![]).await;
-    let rows = 2 * RUN;
+    let ty = iri("type");
+    let taxa: Vec<Quad> = zone_quads(Graphs::One)
+        .into_iter()
+        .filter(|quad| quad.predicate == ty)
+        .collect();
+    let store = built_store(taxa, LayoutStrategy::Dictionary, vec![]).await;
+    let rows = RUN;
     let compared = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::ResidualCompared(_)));
-    let g1 = code_of(&store, "<http://example.org/g1>").await;
-    let every = crate::CodePattern::new(None, None, None, Some(g1));
+    let settled = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::ResidualSettled { .. }));
+    let ty_code = code_of(&store, "<http://example.org/type>").await;
+    let every = crate::CodePattern::new(None, Some(ty_code), None, None);
 
     let rec = Recorder::start();
     let view = store
-        .match_pattern(None, None, None, Some(&iri_graph("g1")))
+        .match_pattern(None, Some(&ty), None, None)
         .await
         .unwrap();
     assert_eq!(view.size().await.unwrap(), rows, "every row");
@@ -389,6 +398,15 @@ async fn array_statistics_settle_a_whole_column() {
         rec.count(&Event::ResidualSettled { none: false }) >= 1,
         "settled by the statistics"
     );
+    assert_eq!(compared(&rec), 0, "no row compared");
+
+    let rec = Recorder::start();
+    let view = store
+        .match_pattern(None, None, None, Some(&iri_graph("g1")))
+        .await
+        .unwrap();
+    assert_eq!(view.size().await.unwrap(), rows, "every row is in g1");
+    assert_eq!(settled(&rec), 0, "no residual left");
     assert_eq!(compared(&rec), 0, "no row compared");
 
     let rec = Recorder::start();
@@ -457,51 +475,4 @@ async fn built_and_loaded_stores_keep_the_same_column_bounds() {
             "Default {column}"
         );
     }
-}
-
-/// `(? type ? g1)` on a one-graph store with `index:posg`: the index
-/// resolves the predicate, and the graph left over is settled with no row
-/// compared, the run's zones of the component's graph column each holding
-/// the one graph. The view still answers in base row order, as with zones
-/// off (the index's serve plan dropped, as a residual drops it), and keeps
-/// the store's indexes.
-#[tokio::test]
-async fn settled_residuals_keep_base_order() {
-    use crate::store::test_hooks::ForcedZones;
-
-    let store = built_store(
-        zone_quads(Graphs::One),
-        LayoutStrategy::Dictionary,
-        IndexConfig::Copy.types(),
-    )
-    .await;
-    let (ty, g1) = (iri("type"), iri_graph("g1"));
-    let read = |on: bool| {
-        let (store, ty, g1) = (&store, &ty, &g1);
-        async move {
-            let _zones = ForcedZones::set(on);
-            let rec = Recorder::start();
-            let view = store
-                .match_pattern(None, Some(ty), None, Some(g1))
-                .await
-                .unwrap();
-            let rows = row_list(&view).await;
-            let compared: u64 = rec.rows(|e| match e {
-                Event::ResidualCompared(rows) | Event::ComponentChecked(rows) => Some(*rows),
-                _ => None,
-            });
-            (rows, view.indexes().to_vec(), compared)
-        }
-    };
-    let (on, on_indexes, settled) = read(true).await;
-    let (off, off_indexes, compared) = read(false).await;
-    assert_eq!(on.len(), RUN, "every type row");
-    assert_eq!(on, off, "the rows and their order, as with zones off");
-    let mut sorted = on.clone();
-    sorted.sort_unstable();
-    assert_eq!(on, sorted, "base row order");
-    assert_eq!(on_indexes, store.indexes(), "the view keeps its indexes");
-    assert_eq!(off_indexes, store.indexes());
-    assert_eq!(settled, 0, "no row compared with zones on");
-    assert!(compared > 0, "the graph compared with zones off");
 }

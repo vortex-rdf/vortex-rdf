@@ -7,11 +7,15 @@
 //! one place a narrowing reads through a backend (the view's live rows, the
 //! index's columns at them) and builds the narrowed view.
 
+mod keep;
+
+use std::ops::Range;
+
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
+use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
-use super::keep::Keep;
 use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
@@ -19,8 +23,11 @@ use crate::store::array::batch_ranges;
 use crate::store::array::bool_array_to_mask;
 #[cfg(feature = "file-io")]
 use crate::store::indexes::FileServePlan;
-use crate::store::indexes::{InMemoryServePlan, LazyRowIds, LiveRows, ServedRows};
+use crate::store::indexes::{
+    InMemoryServePlan, LazyRowIds, LiveRows, ServedKeys, ServedRows, ServedSpan,
+};
 use crate::store::layouts::{PatternCodes, QuadPattern};
+use crate::store::query::keep::SortedColumn;
 use crate::store::scan::residual::mask_for;
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, ViewSelection, window_rows};
@@ -114,15 +121,147 @@ impl<'a> Served<'a> {
         self.quads.deleted.as_ref()
     }
 
-    /// How many rows of the index the view covers, tombstoned ones in a
-    /// range included: on file, an unlocated run located first, read once by
-    /// row index ([`located_span`](FileServePlan::located_span)).
-    async fn span_len(&self) -> Result<usize> {
-        Ok(match &self.backend {
-            Backend::Memory { plan, .. } => plan.span_len(),
+    /// The view's sort keys: what its terms pin, and what its rows are
+    /// sorted by ([`ServedKeys`]).
+    fn keys(&self) -> ServedKeys {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.keys(),
             #[cfg(feature = "file-io")]
-            Backend::File { plan, .. } => plan.located_span(self.deleted()).await?.len(),
+            Backend::File { plan, .. } => plan.keys(),
+        }
+    }
+
+    /// The rows of the index the view covers, tombstoned ones in a range
+    /// included: on file, an unlocated run located first, read once by row
+    /// index ([`located_span`](FileServePlan::located_span)).
+    async fn span(&self) -> Result<ServedSpan> {
+        Ok(match &self.backend {
+            Backend::Memory { plan, .. } => plan.span().clone(),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.located_span(self.deleted()).await?,
         })
+    }
+
+    /// The view's live rows inside `runs` (ascending runs of the index inside
+    /// `span`, the rows the view covers), in the index's order, as the plans
+    /// list them (their `rows_in_runs`).
+    async fn rows_in_runs(&self, span: &ServedSpan, runs: &[Range<u64>]) -> Result<LiveRows> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.rows_in_runs(span, self.deleted(), runs),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => {
+                plan.rows_in_runs(&base.file, span, self.deleted(), runs)
+                    .await
+            }
+        }
+    }
+
+    /// The live rows of the index rows `range`, each beside its base row id,
+    /// in the index's order: the rid column read there, the tombstoned rows
+    /// left out (the plans' `range_rows`). `None` for an in-memory rid column
+    /// without a probe.
+    async fn range_rows(&self, range: Range<u64>) -> Result<Option<ServedRows>> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => Ok(plan.range_rows(self.deleted(), range)),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => plan
+                .range_rows(&base.file, range, self.deleted())
+                .await
+                .map(Some),
+        }
+    }
+
+    /// The index's `column`, searched through its cached probes: the
+    /// component's in memory, the child's chunk probes on file. Sorted over
+    /// the view's run where its key is the first the view's terms leave
+    /// free. `None` for a column without probes.
+    fn index_column(&self, column: QuadColumn) -> Option<SortedColumn<'a>> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan
+                .component_probe(column.name())
+                .map(SortedColumn::Memory),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => base
+                .file
+                .component_column_chunks(plan.component(), column.name())
+                .map(|chunks| SortedColumn::File {
+                    chunks,
+                    file: &base.file,
+                }),
+        }
+    }
+
+    /// Whether the base's rows are sorted by subject, then by predicate,
+    /// object and graph: what lets a subject keep locate them.
+    fn base_sorted_by_subject(&self) -> bool {
+        match &self.backend {
+            Backend::Memory { memory, .. } => crate::store::array::subject_sorted(&memory.base),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, .. } => base.file.quads_sorted(),
+        }
+    }
+
+    /// The base's `column`, searched through its cached probes: the base
+    /// array's in memory, the quad table's chunk probes on file. `None` for a
+    /// column without probes.
+    fn base_column(&self, column: QuadColumn) -> Option<SortedColumn<'a>> {
+        match &self.backend {
+            Backend::Memory { memory, .. } => memory
+                .probes
+                .by_name(&memory.base, column.name())
+                .flatten()
+                .map(|probe| SortedColumn::Memory(probe.probe())),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, .. } => {
+                base.file
+                    .column_chunks(column.name())
+                    .map(|chunks| SortedColumn::File {
+                        chunks,
+                        file: &base.file,
+                    })
+            }
+        }
+    }
+
+    /// The base's `columns` at the base rows `rows`, one code buffer per
+    /// column in that order, read through their cached probes: point by
+    /// point on file ([`file_point_codes`]). `None` for a column without
+    /// probes.
+    ///
+    /// [`file_point_codes`]: crate::store::scan::file_reads::file_point_codes
+    async fn base_codes_at(
+        &self,
+        columns: &[QuadColumn],
+        rows: &[u64],
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
+        match &self.backend {
+            Backend::Memory { memory, .. } => {
+                let indices: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
+                Ok(columns
+                    .iter()
+                    .map(|column| {
+                        let probe = memory
+                            .probes
+                            .by_name(&memory.base, column.name())
+                            .flatten()?;
+                        let mut codes = vec![0; rows.len()];
+                        probe.probe().read_at(&indices, &mut codes);
+                        Some(Buffer::from(codes))
+                    })
+                    .collect())
+            }
+            #[cfg(feature = "file-io")]
+            Backend::File { base, .. } => {
+                let names: Vec<&str> = columns.iter().map(|column| column.name()).collect();
+                crate::store::scan::file_reads::file_point_codes(
+                    &base.file,
+                    &names,
+                    None,
+                    rows.to_vec(),
+                )
+                .await
+            }
+        }
     }
 
     /// The view's live rows where `holds` holds of the index's `columns`
@@ -337,31 +476,6 @@ impl VortexRdfStore {
         Ok(Some(parts))
     }
 
-    /// [`keep`](Self::keep) of a served view, served too: the view's live
-    /// rows tested in its index's order against `column`'s codes
-    /// ([`Served::admitted`]), the admitted ones kept on the plan with their
-    /// row ids unsorted. None admitted is the empty view. `None` for a view
-    /// no plan serves, or an in-memory one whose column neither the base's
-    /// code cache nor the component's probes read.
-    pub(in crate::store::query) async fn served_keep(
-        &self,
-        column: QuadColumn,
-        keep: &Keep,
-    ) -> Result<Option<Self>> {
-        let Some(served) = Served::of(&self.quads) else {
-            return Ok(None);
-        };
-        let rows = served.span_len().await?;
-        if rows == 0 {
-            return Ok(Some(self.empty_view()));
-        }
-        let test = keep.test(rows);
-        let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
-            return Ok(None);
-        };
-        self.served_kept(&served, kept).map(Some)
-    }
-
     /// `pattern` matched over the base of a view a narrowing left part of a
     /// served run (`served`): each bound role's probe value, as the copy's
     /// columns spell it (`codes`), compared with the copy's columns over the
@@ -391,16 +505,17 @@ impl VortexRdfStore {
         let kept = served
             .rows_where(&names, |read| bool_array_to_mask(mask_for(read, &eqs)?))
             .await?;
-        self.served_kept(&served, kept)
+        self.served_kept(&served, LiveRows::Kept(kept))
     }
 
-    /// The view `served` narrowed to the `kept` rows (a keep's or a chained
-    /// match's), its tail as it is; the empty view when none was kept.
-    fn served_kept(&self, served: &Served<'_>, kept: ServedRows) -> Result<Self> {
+    /// The view `served` narrowed to the `kept` rows (some of its live rows:
+    /// a keep's or a chained match's), its tail as it is; the empty view when
+    /// none was kept.
+    fn served_kept(&self, served: &Served<'_>, kept: LiveRows) -> Result<Self> {
         if kept.len() == 0 {
             return Ok(self.empty_view());
         }
-        let quads = served.narrowed(LiveRows::Kept(kept))?;
+        let quads = served.narrowed(kept)?;
         Ok(self.derived(quads, self.tail.clone()))
     }
 }

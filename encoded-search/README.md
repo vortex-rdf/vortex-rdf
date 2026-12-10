@@ -20,7 +20,11 @@ slice reads, integer arithmetic, and bit-packed extraction (one word for a
 point read, the covered parts of a 1,024-value chunk for a bulk read), with
 the search pushed into the encoding where it allows (a frame of reference
 shifts the needle, a run-end column bisects its run ends once). No
-`ExecutionCtx`, no scalars, no allocation per query.
+`ExecutionCtx` and no scalars. Searches and point reads allocate nothing
+(but for the blocks a delta column decodes and keeps), and batched reads
+allocate only in three cases: a run-end or chunked column read at scattered
+indices, and a dictionary read through compressed values, which decodes a
+values list no longer than twice the rows read whole.
 
 It is not RDF-specific: it is independent from
 [vortex-rdf](https://github.com/vortex-rdf/vortex-rdf), which uses it to probe
@@ -142,7 +146,9 @@ inside a written Vortex file: it locates one field's flat chunk leaves in a
 layout tree, then answers global lower bounds, bounds queries, point reads and
 takes at ascending rows by fetching only the chunks a binary search over the
 chunks' last values, or the rows, actually touch; a take has each leaf take its
-rows from its array. A `bounds_in` window is searched inside the leaf holding
+rows from its array, and a take spanning leaves hands back each leaf's share
+decoded, since decoding a chunk of takes would decode every leaf whole before
+gathering its rows. A `bounds_in` window is searched inside the leaf holding
 its lower bound, which the leaves' last values pick, and `leaf_rows` hands
 back a window inside one leaf as a `LeafRows`, whose bounds searches and point
 reads go through that leaf's probe without finding the leaf again. `values_at`

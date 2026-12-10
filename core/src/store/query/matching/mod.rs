@@ -19,11 +19,13 @@ use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::ResolvedRowIds;
-use crate::store::layouts::{OwnedQuadPattern, Prepared, QuadPattern};
+use crate::store::layouts::{OwnedQuadPattern, Prepared, QuadPattern, TermRef};
 use crate::store::query::served::Served;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
+use crate::store::schema::PRIMARY_COLUMNS;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
+use crate::zone_stats::zone_map::eq_on_bounds;
 
 /// What the caller of a match does with the view's selection: whether a
 /// located index run may leave its row ids unread without a serve plan, and
@@ -52,6 +54,12 @@ impl IdsNeed {
     /// Whether the view is only counted, windowed or kept.
     pub(crate) fn counts_or_windows(self) -> bool {
         matches!(self, IdsNeed::CountOrWindow { .. } | IdsNeed::Count)
+    }
+
+    /// Whether the view is only windowed or its count capped: it reaches
+    /// only its first rows, in base order.
+    fn windows(self) -> bool {
+        matches!(self, IdsNeed::CountOrWindow { reach } if reach < usize::MAX)
     }
 
     /// Whether a residual compare over `rows` selected rows is left pending
@@ -147,14 +155,29 @@ impl VortexRdfStore {
             return Box::pin(self.served_chain(served, pattern, &mut codes)).await;
         }
 
+        // A graph every base quad is in constrains nothing. Kept, it is a
+        // residual term of every index whose key does not start with the
+        // bound roles and the graph: checked inside a serving index's run or
+        // left to the residual in memory, scanned under a filter on file, and
+        // either way the view loses the index's serve plan.
+        let mut base_pattern = pattern;
+        if let Some(graph) = pattern.graph
+            && let Some((min, max)) = self.quads.backend.column_bounds(PRIMARY_COLUMNS[3])
+            && let Some(code) = codes.probe_code(TermRef::Graph(graph))?
+            && eq_on_bounds(min, max, code) == Some(true)
+        {
+            observe!(GraphImplied);
+            base_pattern.graph = None;
+            debug::step!(t, "[match_pattern] Graph of every base quad dropped");
+        }
         let every_row = self.quads.is_unrefined();
         let mut matched = match &self.quads.backend {
             Backend::InMemory(memory) => {
-                self.match_base_in_memory(memory, pattern, &mut codes, need, t)?
+                self.match_base_in_memory(memory, base_pattern, &mut codes, need, t)?
             }
             #[cfg(feature = "file-io")]
             Backend::File(base) => {
-                self.match_base_file(base, pattern, &mut codes, need, t)
+                self.match_base_file(base, base_pattern, &mut codes, need, t)
                     .await?
             }
         };

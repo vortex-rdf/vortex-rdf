@@ -15,7 +15,7 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_mask::Mask;
 
-use super::{LiveRows, ServeDecode, ServedRows, ServedSpan};
+use super::{LiveRows, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -27,7 +27,7 @@ use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::{component_point_rows, component_point_values};
 use crate::store::scan::file_scans::read_all_rows;
-use crate::store::schema::{RowId, TermCode};
+use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::store::view::selection::point_sized;
 
 /// An index's serving plan for a file-backed view: the matched rows are those
@@ -57,6 +57,8 @@ pub(crate) struct FileServePlan {
     child: ChildReader,
     /// The term equalities the matched rows hold, shared by every clone.
     constraints: Arc<[(&'static str, Scalar)]>,
+    /// The copy's sort keys beside the codes the term equalities pin.
+    keys: ServedKeys,
     /// What the plan fills on first use, shared across clones so the first
     /// reader's work serves them all ([`PlanCells`]): one allocation a plan.
     cells: Arc<PlanCells>,
@@ -145,10 +147,12 @@ impl FileServePlan {
         constraints: Vec<(&'static str, Scalar)>,
         row_range: Option<Range<u64>>,
     ) -> Self {
+        let keys = ServedKeys::new(decode.keys, &constraints);
         Self {
             decode,
             child,
             constraints: constraints.into(),
+            keys,
             cells: Arc::default(),
             run: row_range,
             narrowed: None,
@@ -180,6 +184,13 @@ impl FileServePlan {
     /// The decode the plan's reads take, tombstones included.
     pub(crate) fn decoder(&self) -> &ServeDecode {
         &self.decode
+    }
+
+    /// The view's sort keys: the code each of the plan's term equalities
+    /// pins (its keys and residual terms), and what its rows are sorted by
+    /// ([`ServedKeys`]).
+    pub(crate) fn keys(&self) -> ServedKeys {
+        self.keys
     }
 
     /// The child rows the view covers, when known without reading: what a
@@ -353,7 +364,7 @@ impl FileServePlan {
 
     /// The child rows `range` with their base row ids (the range's rid
     /// column read), less the `deleted` tombstones, in the child's order.
-    async fn range_rows(
+    pub(crate) async fn range_rows(
         &self,
         file: &NativeStoreFile,
         range: Range<u64>,
@@ -400,6 +411,46 @@ impl FileServePlan {
                     (admits(code) && is_live(deleted, row.1)).then_some(row)
                 })
             }
+        })
+    }
+
+    /// The view's live rows inside `runs` (ascending runs of the child
+    /// inside `span`, the rows the view covers), in the child's order: a
+    /// range with nothing tombstoned as the one run it keeps, unlisted, while
+    /// point-sized (none kept is an empty range); else the rows listed, each
+    /// beside its base row id (a range's read off the child's rid column at
+    /// the runs' rows, point by point where the chunks allow, the `deleted`
+    /// tombstones left out; kept rows' their own). A longer run is listed
+    /// too: listed rows are read point by point, which measured faster than
+    /// the scan of the chunks it crosses that a range past [`point_sized`] is
+    /// read by.
+    pub(crate) async fn rows_in_runs(
+        &self,
+        file: &NativeStoreFile,
+        span: &ServedSpan,
+        deleted: Option<&Mask>,
+        runs: &[Range<u64>],
+    ) -> Result<LiveRows> {
+        Ok(match span {
+            ServedSpan::Kept(kept) => LiveRows::Kept(kept.within_runs(runs)),
+            ServedSpan::Range(range) => match (runs, deleted) {
+                ([], _) => LiveRows::Range(range.start..range.start),
+                ([run], None) if point_sized(run.end - run.start) => LiveRows::Range(run.clone()),
+                _ => {
+                    let positions: Buffer<u64> = runs.iter().flat_map(Range::clone).collect();
+                    let read = self.columns_at(file, &[COL_RID], &positions).await?;
+                    let rids = extract_codes(read, &[COL_RID])?.remove(0);
+                    let rows = positions
+                        .iter()
+                        .copied()
+                        .zip(rids.iter().map(|&rid| base_row(rid)));
+                    LiveRows::Kept(ServedRows::collect(
+                        rows,
+                        positions.len(),
+                        |(position, rid)| is_live(deleted, rid).then_some((position, rid)),
+                    ))
+                }
+            },
         })
     }
 
@@ -584,8 +635,8 @@ impl FileServePlan {
     /// child's chunk probes straight into code buffers, with no chunk built:
     /// a column the plan's terms pin filled with its code, not read, and the
     /// row id read only under `deleted` tombstones, to drop those rows.
-    /// `None` declines (a column or chunk without a probe, or a term that is
-    /// not a code): the caller reads the rows' chunk.
+    /// `None` declines (a column or chunk without a probe): the caller reads
+    /// the rows' chunk.
     async fn point_codes(
         &self,
         file: &NativeStoreFile,
@@ -594,19 +645,11 @@ impl FileServePlan {
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
         // Each quad column's code where the plan's terms pin it: every row
         // of the run holds it.
-        let mut pinned: [Option<TermCode>; 4] = [None; 4];
-        for (column, value) in self.constraints.iter() {
-            let Some(k) = CHILD_COLUMNS[..4].iter().position(|c| c == column) else {
-                continue;
-            };
-            let Some(code) = crate::store::array::unsigned_value(value) else {
-                return Ok(None);
-            };
-            pinned[k] = Some(code);
-        }
-        let mut read: Vec<&'static str> = (0..4)
-            .filter(|&k| pinned[k].is_none())
-            .map(|k| CHILD_COLUMNS[k])
+        let pinned = QuadColumn::ALL.map(|column| self.keys.pinned(column));
+        let mut read: Vec<&'static str> = QuadColumn::ALL
+            .into_iter()
+            .filter(|column| pinned[column.index()].is_none())
+            .map(QuadColumn::name)
             .collect();
         if deleted.is_some() {
             read.push(COL_RID);
