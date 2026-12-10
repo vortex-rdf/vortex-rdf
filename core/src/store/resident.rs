@@ -1,7 +1,8 @@
 //! The compressed-resident form of a store's integer children:
 //! [`with_compressed_int_children`] encodes a build's code and row-id columns
 //! into encodings the probes read in place, [`with_searchable_int_children`]
-//! keeps an adopted store's encodings wherever a probe binds them, and
+//! keeps an adopted store's encodings wherever a probe binds them (less the
+//! `vortex.shared` wrappers a dictionary layout puts its values behind), and
 //! [`shared_code_primitive`] / [`cached_code_primitive`] hand back the
 //! canonical code primitive a slice-bound read path needs (decoding into the
 //! shared wrapper's cache, or only when an earlier read already did).
@@ -25,6 +26,14 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 /// probe binds them, and decode the rest to canonical primitives once,
 /// keeping each child's `IsSorted` stamp.
 ///
+/// A kept child loses the `vortex.shared` wrappers in its tree
+/// ([`without_shared`]): a file's dictionary layout puts its values behind
+/// one, whose one-way cache would keep their decoded copy for the store's
+/// lifetime, uncapped, once a Vortex read decoded them. Without it the store
+/// keeps no decoded copy: a probe reads the values in place, and a Vortex
+/// read decodes the whole values array again each time (a dictionary decodes
+/// its values before taking them by its codes).
+///
 /// The match fast paths ([`search_sorted_bounds`]' probes, the typed residual
 /// loops) bind canonical primitives and every encoding a probe resolves; any
 /// other encoding (e.g. dictionary encoding) would pay the generic per-scalar
@@ -39,11 +48,17 @@ pub(crate) fn with_searchable_int_children(rows: ArrayRef) -> Result<ArrayRef> {
     use vortex_array::arrays::PrimitiveArray;
 
     map_struct_children(rows, |_, child, ctx| {
-        let decode = child.dtype().is_int()
-            && !child.dtype().is_nullable()
-            && vortex_rdf_encoded_search::SortedProbe::resolve(child).is_none();
-        if !decode {
+        if !child.dtype().is_int() || child.dtype().is_nullable() {
             return Ok(None);
+        }
+        if vortex_rdf_encoded_search::SortedProbe::resolve(child).is_some() {
+            let Some(bare) = without_shared(child)? else {
+                return Ok(None);
+            };
+            if column_is_sorted(child) {
+                stamp_is_sorted(&bare);
+            }
+            return Ok(Some(bare));
         }
         let canonical = child.clone().execute::<PrimitiveArray>(ctx)?.into_array();
         if column_is_sorted(child) {
@@ -51,6 +66,40 @@ pub(crate) fn with_searchable_int_children(rows: ArrayRef) -> Result<ArrayRef> {
         }
         Ok(Some(canonical))
     })
+}
+
+/// `array` with each `vortex.shared` wrapper in its tree replaced by the
+/// wrapper's source: the same values, in the same encodings, with no one-way
+/// cache left to fill. `None` when its tree holds none. Chunks sharing one
+/// wrapper share its source.
+#[cfg(feature = "file-io")]
+fn without_shared(array: &ArrayRef) -> Result<Option<ArrayRef>> {
+    use vortex_array::ArraySlots;
+    use vortex_layout::arrays::shared::{Shared, SharedArraySlotsExt as _};
+
+    if let Some(shared) = array.as_opt::<Shared>() {
+        let source = shared.source();
+        return Ok(Some(
+            without_shared(source)?.unwrap_or_else(|| source.clone()),
+        ));
+    }
+    let slots = array.slots();
+    let mut bare: Option<ArraySlots> = None;
+    for (k, slot) in slots.iter().enumerate() {
+        if let Some(child) = slot
+            && let Some(child) = without_shared(child)?
+        {
+            bare.get_or_insert_with(|| slots.iter().cloned().collect())[k] = Some(child);
+        }
+    }
+    let Some(bare) = bare else {
+        return Ok(None);
+    };
+    // SAFETY: a physical rewrite. Each replaced slot holds the values it held
+    // before: a wrapper's source is the array whose values the wrapper
+    // presents, so the slot's dtype, length and values, and the statistics
+    // the parent keeps of them, are unchanged.
+    Ok(Some(unsafe { array.clone().with_slots(bare) }?))
 }
 
 /// Compress a built struct's `u64` columns (the codes,
@@ -396,4 +445,84 @@ fn compress_int_column(
     }
     let packed = BitPacked::encode(&prim.clone().into_array(), bit_width, ctx)?;
     Ok(packed.into_array())
+}
+
+#[cfg(all(test, feature = "file-io"))]
+mod tests {
+    use super::*;
+    use vortex_array::arrays::{ChunkedArray, Dict, DictArray, PrimitiveArray};
+    use vortex_layout::arrays::shared::Shared;
+
+    /// Whether `array`'s tree holds a node `is` picks.
+    fn holds(array: &ArrayRef, is: &dyn Fn(&ArrayRef) -> bool) -> bool {
+        is(array) || array.slots().iter().flatten().any(|child| holds(child, is))
+    }
+
+    /// A store read off a file into memory holds a dictionary-encoded code
+    /// column as the dictionary layout's reader returns it: its values behind
+    /// a `vortex.shared` wrapper, one its chunks share, whose one-way cache
+    /// would keep their decoded copy for the store's lifetime once a Vortex
+    /// read decoded them. Loading drops the wrapper: the column stays
+    /// dictionary-encoded for the probes and holds the same values, with no
+    /// cache left to keep a decoded copy.
+    #[test]
+    fn loading_drops_the_dictionary_values_wrapper() {
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        let plain: Vec<u64> = (0..1_000).map(|k| 10 + 3 * k).collect();
+        let packed = vortex::encodings::fastlanes::bitpack_compress::bitpack_encode(
+            &PrimitiveArray::from_iter(plain.iter().copied()),
+            12,
+            None,
+            &mut ctx,
+        )
+        .unwrap()
+        .into_array();
+        let values = Shared::new(packed).into_array();
+        let dict = |codes: Vec<u16>| {
+            DictArray::try_new(
+                PrimitiveArray::from_iter(codes).into_array(),
+                values.clone(),
+            )
+            .unwrap()
+            .into_array()
+        };
+        let codes: Vec<u16> = (0..4_096u16).map(|i| (i * 7) % 1_000).collect();
+        let want: Vec<u64> = codes.iter().map(|&c| plain[c as usize]).collect();
+        let (low, high) = codes.split_at(2_048);
+        let chunked = ChunkedArray::try_new(
+            [dict(low.to_vec()), dict(high.to_vec())],
+            values.dtype().clone(),
+        )
+        .unwrap()
+        .into_array();
+        for (tag, column) in [("one array", dict(codes.clone())), ("chunked", chunked)] {
+            let rows = StructArray::try_new(
+                ["o"].into(),
+                vec![column],
+                want.len(),
+                Validity::NonNullable,
+            )
+            .unwrap()
+            .into_array();
+            let loaded = with_searchable_int_children(rows)
+                .unwrap()
+                .execute::<StructArray>(&mut ctx)
+                .unwrap();
+            let o = loaded.unmasked_field_by_name("o").unwrap().clone();
+            assert!(
+                !holds(&o, &|a| a.is::<Shared>()),
+                "{tag}: no shared wrapper is left"
+            );
+            assert!(
+                holds(&o, &|a| a.is::<Dict>()),
+                "{tag}: still dictionary-encoded"
+            );
+            assert!(
+                vortex_rdf_encoded_search::SortedProbe::resolve(&o).is_some(),
+                "{tag}: a probe binds it"
+            );
+            let read = o.execute::<PrimitiveArray>(&mut ctx).unwrap();
+            assert_eq!(read.as_slice::<u64>(), want, "{tag}: the same values");
+        }
+    }
 }
