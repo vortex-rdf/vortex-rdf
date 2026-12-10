@@ -8,9 +8,8 @@
 //! Past those kept blocks, searches and single-value reads allocate nothing.
 //! Batched reads allocate in three cases only: a run-end or a chunked
 //! column read at scattered indices buffers the runs or the indices it
-//! looks up, and a dictionary read through compressed values decodes the
-//! whole values list into one buffer when it holds at most twice as many
-//! values as the read has rows ([`crate::dict`]).
+//! looks up, and a dictionary read whose codes are out of order decodes the
+//! range of compressed values they span into one buffer ([`crate::dict`]).
 //!
 //! The leaves' word buffers are in [`crate::words`] and the searches the
 //! nodes run in [`crate::search`]. Four encodings have a module of their

@@ -23,8 +23,7 @@ shifts the needle, a run-end column bisects its run ends once). No
 `ExecutionCtx` and no scalars. Searches and point reads allocate nothing
 (but for the blocks a delta column decodes and keeps), and batched reads
 allocate only in three cases: a run-end or chunked column read at scattered
-indices, and a dictionary read through compressed values, which decodes a
-values list no longer than twice the rows read whole.
+indices, and a dictionary read through out-of-order codes.
 
 It is not RDF-specific: it is independent from
 [vortex-rdf](https://github.com/vortex-rdf/vortex-rdf), which uses it to probe
@@ -126,7 +125,9 @@ sorted, and never reads a row outside it. `value_at`, and `read_into` and
 in one pass: a run-end node's first run found once, a bit-packed node's
 1024-value chunks unpacked whole where the run takes more than a measured
 crossover of them and its patches searched once, a delta node's decoded blocks
-copied), are exact regardless of order.
+copied, a dictionary's compressed values decoded once over the range of codes
+the read spans, where that range is at most twice the rows read), are exact
+regardless of order.
 
 Searches over ascending codes in a run-end node's values, and a `bounds_in`
 window's lower bound, interpolate: once a probe has landed on each side of the

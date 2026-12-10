@@ -409,3 +409,102 @@ fn read_into_u32(bencher: Bencher, width: usize) {
 fn read_into_u64(bencher: Bencher, width: usize) {
     read_into(bencher, "u64", width);
 }
+
+/// Rows one dictionary read takes: a batch of a file-backed served read.
+const DICT_READ_ROWS: usize = 8_192;
+
+/// Values in the dictionary read benches' dictionary: as many as a Vortex
+/// dictionary holds.
+const DICT_READ_VALUES: usize = 65_535;
+
+/// The dictionary read benches' fixtures, named for the codes each
+/// 8,192-row read meets: ascending over 3, 847 and 7,596 values (the median,
+/// 90th-percentile and widest ranges BSBM Business Intelligence's reads span
+/// in a sorted index's object column), in no order within 4,096 values, and
+/// in no order over the whole dictionary.
+const DICT_READ_SHAPES: [&str; 5] = [
+    "ascending_3",
+    "ascending_847",
+    "ascending_7596",
+    "scattered_4096",
+    "scattered_65535",
+];
+
+/// A pseudo-random `u64` of `x` (splitmix64's finalizer).
+fn mix(x: u64) -> u64 {
+    let mut x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// One dictionary column of `N` rows per [`DICT_READ_SHAPES`] entry, over
+/// 65,535 ascending values bit-packed at the width all but the largest three
+/// need (those three patched), as a sorted index's object column stores
+/// them. Each 8,192-row read from a multiple of 8,192 starts at its own code
+/// and spans its shape's range of values.
+static DICT_READ_FIXTURES: LazyLock<Vec<(&'static str, ArrayRef)>> = LazyLock::new(|| {
+    let mut values: Vec<u32> = (0..DICT_READ_VALUES as u32)
+        .map(|k| 1_000 + 3 * k)
+        .collect();
+    for (k, value) in values[DICT_READ_VALUES - 3..].iter_mut().enumerate() {
+        *value = (1 << 30) + k as u32;
+    }
+    let width = u8::try_from(u32::BITS - values[DICT_READ_VALUES - 4].leading_zeros()).unwrap();
+    let mut ctx = common::session().create_execution_ctx();
+    let packed = vortex_fastlanes::bitpack_compress::bitpack_encode(
+        &PrimitiveArray::from_iter(values),
+        width,
+        None,
+        &mut ctx,
+    )
+    .unwrap()
+    .into_array();
+    DICT_READ_SHAPES
+        .into_iter()
+        .map(|name| {
+            let (order, span) = name.split_once('_').unwrap();
+            let span: usize = span.parse().unwrap();
+            let codes: Vec<u16> = (0..N)
+                .map(|row| {
+                    let (read, at) = (row / DICT_READ_ROWS, row % DICT_READ_ROWS);
+                    let first = read * 7_919 % (DICT_READ_VALUES - span + 1);
+                    let offset = if order == "ascending" {
+                        at * span / DICT_READ_ROWS
+                    } else {
+                        (mix(row as u64) % span as u64) as usize
+                    };
+                    u16::try_from(first + offset).unwrap()
+                })
+                .collect();
+            let codes = common::compress_with(&[&common::BITPACKING], &codes);
+            let array = DictArray::try_new(codes, packed.clone())
+                .unwrap()
+                .into_array();
+            (name, array)
+        })
+        .collect()
+});
+
+/// `read_into` of 8,192 rows of a dictionary column whose values are
+/// compressed, from every multiple of 8,192: counted per row read.
+#[divan::bench(args = DICT_READ_SHAPES)]
+fn dict_read_into(bencher: Bencher, shape: &str) {
+    let (_, array) = DICT_READ_FIXTURES
+        .iter()
+        .find(|(name, _)| *name == shape)
+        .unwrap();
+    let probe = SortedProbe::resolve(array).unwrap();
+    let kinds = probe.node_kinds();
+    assert!(
+        kinds[0] == NodeKind::Dict && kinds.contains(&NodeKind::Patches),
+        "{shape}: {kinds:?}"
+    );
+    let mut out = vec![0u64; DICT_READ_ROWS];
+    bencher.counter(ItemsCount::new(N)).bench_local(|| {
+        for start in (0..N).step_by(DICT_READ_ROWS) {
+            probe.read_into(start, &mut out);
+            divan::black_box(&out);
+        }
+    });
+}

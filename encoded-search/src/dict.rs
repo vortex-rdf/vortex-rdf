@@ -3,16 +3,17 @@
 //! ([`resolve_values`]); an equality search maps the needle to its code
 //! once where the values are few ([`DictNode::eq_by_code`]).
 
-use crate::node::Node;
+use crate::node::{FL_CHUNK, Node};
 use crate::search::{EqSink, partition};
 use std::ops::Range;
 
-/// The fewest codes a read resolves by decoding the values whole: a table of
-/// fewer pays its decode for too few lookups.
-const TABLE_MIN_READ: usize = 16;
+/// The widest range of values a dictionary read decodes onto the stack in
+/// one block, whatever the order of its codes ([`resolve_compressed_values`]).
+const DICT_BLOCK: usize = 256;
 
-/// The most values a read decodes into one table: 512 KiB of `u64`s.
-const TABLE_MAX_VALUES: usize = 65_536;
+/// The most values a dictionary read with out-of-order codes decodes into
+/// one buffer ([`resolve_compressed_values`]): 512 KiB of `u64`s.
+const DICT_TABLE_MAX: usize = 65_536;
 
 /// `value_at(i) = values.value_at(codes.value_at(i))`. Dictionary values
 /// are not order-preserving, so bounds searches probe the composed logical
@@ -137,10 +138,8 @@ impl EqSink for CodeOf {
 /// Resolve dictionary codes stored in place in `out` through `values`:
 /// primitive values are read where they are, without the node's dispatch on
 /// every code, a frame of reference adds its reference to its child's
-/// values, and other values are decoded whole into one table when `out`
-/// holds enough lookups to pay for it (at least [`TABLE_MIN_READ`], and at
-/// least half as many as the values, of which there are at most
-/// [`TABLE_MAX_VALUES`]), else read one code at a time.
+/// values, and compressed values are decoded over the range of codes `out`
+/// holds ([`resolve_compressed_values`]).
 fn resolve_values(values: &Node<'_>, out: &mut [u64]) {
     match values {
         Node::Primitive(w) => {
@@ -155,14 +154,80 @@ fn resolve_values(values: &Node<'_>, out: &mut [u64]) {
                 *o = reference.saturating_add(*o);
             }
         }
-        _ if out.len() >= TABLE_MIN_READ
-            && values.len() <= out.len().saturating_mul(2)
-            && values.len() <= TABLE_MAX_VALUES =>
-        {
-            let mut table = vec![0u64; values.len()];
-            values.read_into(0, &mut table);
+        _ => resolve_compressed_values(values, out),
+    }
+}
+
+/// [`resolve_values`] over compressed values, which are decoded only over the
+/// range of codes `out` holds, from its smallest code to its largest, and only
+/// when that range spans at most twice as many values as `out` has rows. A
+/// sorted index column's codes ascend and span few values, so a read decodes
+/// those few once instead of unpacking each row's value on its own:
+///
+/// - a range of at most [`DICT_BLOCK`] values, in any order, is decoded once
+///   onto the stack;
+/// - ascending codes are decoded a FastLanes chunk at a time onto the stack,
+///   each the whole chunk holding the first code past the previous one (a
+///   read of more than a few dozen of a chunk's values unpacks all of it
+///   anyway), so no chunk is unpacked twice;
+/// - out-of-order codes over at most [`DICT_TABLE_MAX`] values are decoded
+///   once into one buffer, the only allocation a dictionary read makes;
+/// - any other read, and a range wider than twice the rows, unpacks each
+///   code's value on its own.
+fn resolve_compressed_values(values: &Node<'_>, out: &mut [u64]) {
+    let Some(&first) = out.first() else {
+        return;
+    };
+    let (mut low, mut high, mut ascending, mut previous) = (first, first, true, first);
+    for &code in out.iter() {
+        low = low.min(code);
+        high = high.max(code);
+        ascending &= code >= previous;
+        previous = code;
+    }
+    // A code is below the values' length (a construction invariant), so the
+    // range fits a `usize`.
+    let (low, high) = (low as usize, high as usize);
+    let range = high - low + 1;
+    if range <= out.len().saturating_mul(2) {
+        if range <= DICT_BLOCK {
+            let mut block = [0u64; DICT_BLOCK];
+            let block = &mut block[..range];
+            values.read_into(low, block);
             for o in out.iter_mut() {
-                *o = table[*o as usize];
+                *o = block[*o as usize - low];
+            }
+            return;
+        }
+        if ascending {
+            let mut chunk = [0u64; FL_CHUNK];
+            let (mut start, mut end) = (0, 0);
+            for o in out.iter_mut() {
+                let code = *o as usize;
+                if code >= end {
+                    start = code - code % FL_CHUNK;
+                    end = (start + FL_CHUNK).min(values.len());
+                    values.read_into(start, &mut chunk[..end - start]);
+                }
+                *o = chunk[code - start];
+            }
+            return;
+        }
+        if range <= DICT_TABLE_MAX {
+            let mut table = vec![0u64; range];
+            values.read_into(low, &mut table);
+            for o in out.iter_mut() {
+                *o = table[*o as usize - low];
+            }
+            return;
+        }
+    }
+    // Bit-packed values, a dictionary's usual compressed form, are unpacked
+    // without the node's dispatch on every code.
+    match values {
+        Node::BitPacked(p) => {
+            for o in out.iter_mut() {
+                *o = p.value_at(*o as usize);
             }
         }
         _ => {
