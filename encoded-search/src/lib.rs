@@ -3,9 +3,11 @@
 
 mod bitpacked;
 mod delta;
+mod dict;
 mod node;
 mod owned;
 mod resolve;
+mod runend;
 mod search;
 mod words;
 
@@ -255,7 +257,7 @@ impl<'a> SortedProbe<'a> {
             let first = indices[0];
             let last = *indices.last().expect("non-empty");
             assert!(last < self.len(), "index {last} out of bounds");
-            if indices.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+            if consecutive_run(indices) == indices.len() {
                 self.root.read_into(first, out);
             } else {
                 self.root.read_indices_into(indices, 0, out);
@@ -264,7 +266,7 @@ impl<'a> SortedProbe<'a> {
         }
         let mut i = 0;
         while i < indices.len() {
-            let run = consecutive_run(&indices[i..], |index| index + 1);
+            let run = consecutive_run(&indices[i..]);
             if run == 1 {
                 out[i] = self.value_at(indices[i]);
             } else {
@@ -283,12 +285,12 @@ impl<'a> SortedProbe<'a> {
     }
 }
 
-/// The length of the run of consecutive values `values` starts with, at least
-/// one: each value is `next` of the one before it.
-pub(crate) fn consecutive_run<T: Copy + PartialEq>(values: &[T], next: impl Fn(T) -> T) -> usize {
-    1 + values
+/// The length of the run of consecutive indices `indices` starts with, at
+/// least one: each index is one past the index before it.
+fn consecutive_run(indices: &[usize]) -> usize {
+    1 + indices
         .windows(2)
-        .take_while(|pair| pair[1] == next(pair[0]))
+        .take_while(|pair| pair[1] == pair[0] + 1)
         .count()
 }
 

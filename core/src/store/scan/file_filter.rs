@@ -25,6 +25,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_scans::{ScanDriver, split_window, strict_ids};
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
+use crate::store::scan::read_plan::ids_by_split;
 use crate::store::schema::{COL_G, COL_O, COL_O_VALUE, COL_P, COL_S, RowId};
 use crate::store::view::selection::RowSelection;
 use crate::zone_stats::file_maps::{FileTable, ZoneMaps};
@@ -418,33 +419,27 @@ pub(crate) fn split_filter_tasks(
 
 /// The natural file splits `selection` touches, each clamped to its bounds,
 /// in file order, beside the [`Selection`] that narrows each split's mask
-/// ([`split_bounds`]).
+/// ([`split_bounds`]). An id selection touches only the splits holding its
+/// ids ([`ids_by_split`]).
 fn selection_split_ranges(
     file: &NativeStoreFile,
     selection: &RowSelection,
 ) -> Result<(Selection, Vec<Range<u64>>)> {
     let (mask_selection, bounds) = split_bounds(selection, file.row_count());
-    // Sparse ids span splits that hold none of them; such a split's mask is
-    // empty, but building and evaluating it costs a task all the same.
-    let ids = match selection {
-        RowSelection::Ids(ids) => Some(ids.as_slice()),
-        _ => None,
+    let splits = file.splits()?;
+    let clamped = |split: &Range<u64>| {
+        let (start, end) = (split.start.max(bounds.start), split.end.min(bounds.end));
+        (start < end).then_some(start..end)
     };
-    let ranges = file
-        .splits()?
-        .iter()
-        .filter_map(|split| {
-            let start = split.start.max(bounds.start);
-            let end = split.end.min(bounds.end);
-            (start < end).then_some(start..end)
-        })
-        .filter(|range| {
-            ids.is_none_or(|ids| {
-                let first = ids.partition_point(|&id| id < range.start);
-                ids.get(first).is_some_and(|&id| id < range.end)
-            })
-        })
-        .collect();
+    let ranges = match selection {
+        // Sparse ids span splits that hold none of them; such a split's mask
+        // is empty, but building and evaluating it costs a task all the same.
+        RowSelection::Ids(ids) => ids_by_split(ids, &splits)
+            .map_while(|(split, _)| split)
+            .filter_map(clamped)
+            .collect(),
+        _ => splits.iter().filter_map(clamped).collect(),
+    };
     Ok((mask_selection, ranges))
 }
 
@@ -905,6 +900,30 @@ mod tests {
         assert!(cut_into_pieces(FIRST_PIECE_ROWS - 1));
         assert!(!cut_into_pieces(FIRST_PIECE_ROWS));
         assert!(!cut_into_pieces(usize::MAX));
+    }
+
+    /// An id selection evaluates only the splits holding its ids, each whole,
+    /// its mask narrowing it to the ids; a range evaluates the splits it
+    /// touches, clamped to its bounds; a whole-file selection, every split.
+    #[tokio::test]
+    async fn selection_split_ranges_skip_splits_holding_no_id() {
+        let quads = crate::tests::modular_quads(8 * 32, 3, 4);
+        let (_dir, path) = crate::tests::write_chunked_store_file(&quads, 32).await;
+        let file = crate::tests::open_mapped(&path).await;
+        let splits = file.splits().unwrap().to_vec();
+        assert_eq!(splits.len(), 8, "one split per 32-row leaf");
+        let ranges = |selection: RowSelection| selection_split_ranges(&file, &selection).unwrap().1;
+        let ids = Buffer::from_iter([33u64, 40, 70, 200]);
+        assert_eq!(
+            ranges(RowSelection::Ids(ids)),
+            [1, 2, 6].map(|k| splits[k].clone()),
+            "the splits holding an id, the one holding two once"
+        );
+        assert_eq!(
+            ranges(RowSelection::Range(40..100)),
+            [40..64, 64..96, 96..100]
+        );
+        assert_eq!(ranges(RowSelection::All), splits);
     }
 
     /// The prior holds until every conjunct has been tested; from then on the
