@@ -705,7 +705,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:45-51`](../core/src/store/query/matching/file.rs#L45-L51 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L224), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:52-65`](../core/src/store/query/matching/file.rs#L52-L65 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L498) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-91`](../core/src/store/query/matching/file.rs#L22-L91 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L256) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L252), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L831) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L256) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L252), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L826) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:171-186`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L205) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
@@ -754,7 +754,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When no index resolved anything and no subject range was found,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L831) runs one
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L826) runs one
 `pruning_evaluation` per filter conjunct over the whole file — statistics only,
 no row data — stopping at the first conjunct that leaves no row (the conjuncts
 after it are never bound), and collapses the surviving mask to its enclosing
@@ -783,7 +783,7 @@ every code without evaluating it: a zone whose bounds in each equality's
 column are both `c` cannot hold a differing row, the rule Vortex's pruning
 of `col != c` applies. Each split takes them off the quad table's zone maps
 for its own zones
-([`every_row_zones`](../core/src/store/scan/file_filter.rs#L252)): the maps
+([`every_row_zones`](../core/src/store/scan/file_filter.rs#L253)): the maps
 the file reads once per table and column
 ([`ZoneMaps`](../core/src/zone_stats/file_maps.rs#L62)), shared with the
 located runs, and the equalities' zone checks over them, built once per
