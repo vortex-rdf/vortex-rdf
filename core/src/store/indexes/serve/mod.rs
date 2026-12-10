@@ -229,20 +229,29 @@ impl ServedKeys {
         &self.order[pinned..]
     }
 
-    /// The column the view's rows are sorted by: the first
-    /// [`free`](Self::free) key. `None` when every key is pinned.
-    pub(crate) fn sorted(&self) -> Option<QuadColumn> {
-        self.free().first().copied()
+    /// What `column` is to the view's rows ([`KeyRole`]): pinned to one
+    /// code, the first [`free`](Self::free) key their run is sorted by, or a
+    /// free key behind it.
+    pub(crate) fn role(&self, column: QuadColumn) -> KeyRole {
+        if let Some(code) = self.pinned(column) {
+            KeyRole::Pinned(code)
+        } else if self.free().first() == Some(&column) {
+            KeyRole::Sorted
+        } else {
+            KeyRole::Behind
+        }
     }
 }
 
-/// The codes a search of a served view's sorted column looks for
-/// (`InMemoryServePlan::sorted_runs`, `FileServePlan::sorted_runs`): each
-/// code of a set (ascending and unique), or every code of a half-open range.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Needles<'a> {
-    Set(&'a [TermCode]),
-    Range(TermCode, TermCode),
+/// What a column is to a served view's rows ([`ServedKeys::role`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyRole {
+    /// The view's terms pin it: every row holds this code.
+    Pinned(TermCode),
+    /// The view's run is sorted by it: the first key its terms leave free.
+    Sorted,
+    /// A free key behind the one the run is sorted by, in no order over it.
+    Behind,
 }
 
 /// Rows of a plan's run in the index's order: each one's position in the

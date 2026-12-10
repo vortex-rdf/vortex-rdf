@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{Buffer, BufferMut};
 use vortex_mask::Mask;
 
-use super::{LiveRows, Needles, ServeDecode, ServedKeys, ServedRows, ServedSpan};
+use super::{LiveRows, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
@@ -148,58 +148,19 @@ impl InMemoryServePlan {
         }
     }
 
-    /// The component rows inside `window` (rows of the view's run, which
-    /// `column` sorts) whose `column` code is one of `needles`, as ascending
-    /// runs: each of a set's codes one search of the window through the
-    /// component's cached probe, after the previous code's run; a range two,
-    /// its lower bounds. `None` when no probe resolves `column`.
-    pub(crate) fn sorted_runs(
-        &self,
-        column: QuadColumn,
-        window: Range<u64>,
-        needles: Needles<'_>,
-    ) -> Option<Vec<Range<u64>>> {
-        let probe = self.component_probe(column.name())?;
-        let window = window.start as usize..window.end as usize;
-        let run = |rows: Range<usize>| rows.start as u64..rows.end as u64;
-        let mut runs = Vec::new();
-        match needles {
-            Needles::Range(lo, hi) => {
-                let (start, _) = probe.bounds_in(window.clone(), lo);
-                let (end, _) = probe.bounds_in(start..window.end, hi);
-                if start < end {
-                    runs.push(run(start..end));
-                }
-            }
-            Needles::Set(codes) => {
-                let mut from = window.start;
-                for &code in codes {
-                    let (lo, hi) = probe.bounds_in(from..window.end, code);
-                    if lo < hi {
-                        runs.push(run(lo..hi));
-                    }
-                    from = hi;
-                    if from >= window.end {
-                        break;
-                    }
-                }
-            }
-        }
-        Some(runs)
-    }
-
     /// The view's live rows inside `runs` (ascending runs of the component
-    /// inside the rows the view covers), in the component's order: a range
-    /// with nothing tombstoned as the one run it keeps, unlisted (none kept
-    /// is an empty range); else the rows listed, each beside its base row id
-    /// (a range's ids sliced off the run's, the `deleted` tombstones left
-    /// out; kept rows' their own).
+    /// inside `span`, the rows the view covers), in the component's order: a
+    /// range with nothing tombstoned as the one run it keeps, unlisted (none
+    /// kept is an empty range); else the rows listed, each beside its base
+    /// row id (a range's ids sliced off the run's, the `deleted` tombstones
+    /// left out; kept rows' their own).
     pub(crate) fn rows_in_runs(
         &self,
+        span: &ServedSpan,
         deleted: Option<&Mask>,
         runs: &[Range<u64>],
     ) -> Result<LiveRows> {
-        Ok(match &self.span {
+        Ok(match span {
             ServedSpan::Kept(kept) => LiveRows::Kept(kept.within_runs(runs)),
             ServedSpan::Range(range) => match (runs, deleted) {
                 ([], _) => LiveRows::Range(range.start..range.start),
@@ -221,80 +182,25 @@ impl InMemoryServePlan {
         })
     }
 
-    /// The component rows inside `window` (rows of the view's run) holding
-    /// the quads `keyed`, in the component's order: each quad its codes of
-    /// the view's free keys `free` ([`ServedKeys::free`]), in key order,
-    /// beside the base row id it was found at, the quads sorted by those
-    /// codes (a repeat adds nothing). A quad's rows are the run of its first
-    /// free code in the window, narrowed by each later one in turn through
-    /// the component's cached probes, the runs of the leading codes it shares
-    /// with the quad before it searched once; a quad the window does not hold
-    /// has none. One row mirrors the quad's own base row; more (a quad the
-    /// base holds more than once) have their ids read, the `deleted` ones
-    /// left out. `None` when a free key's column resolves no probe.
-    pub(crate) fn rows_of(
+    /// The component rows `range` with their base row ids (the rid column
+    /// read there through its cached probe), less the `deleted` tombstones,
+    /// in the component's order. `None` when no probe resolves the rid
+    /// column.
+    pub(crate) fn range_rows(
         &self,
         deleted: Option<&Mask>,
-        window: Range<u64>,
-        free: &[QuadColumn],
-        keyed: &[([TermCode; 4], RowId)],
+        range: Range<u64>,
     ) -> Option<ServedRows> {
-        if free.is_empty() {
-            return None;
-        }
-        let probes: Vec<&SortedProbe<'_>> = free
-            .iter()
-            .map(|column| self.component_probe(column.name()))
-            .collect::<Option<_>>()?;
-        let window = window.start as usize..window.end as usize;
-        let mut runs = vec![window.start..window.start; free.len()];
-        let mut previous: Option<&[TermCode; 4]> = None;
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
-        for (codes, rid) in keyed {
-            let shared = previous.map_or(0, |previous| {
-                (0..free.len())
-                    .take_while(|&k| previous[k] == codes[k])
-                    .count()
-            });
-            if shared == free.len() {
-                continue;
-            }
-            previous = Some(codes);
-            for k in shared..free.len() {
-                let within = if k == 0 {
-                    window.clone()
-                } else {
-                    runs[k - 1].clone()
-                };
-                let (lo, hi) = probes[k].bounds_in(within, codes[k]);
-                runs[k] = lo..hi;
-            }
-            let rows = runs.last()?.clone();
-            match rows.len() {
-                0 => {}
-                1 => {
-                    positions.push(rows.start as u64);
-                    rids.push(*rid);
-                }
-                // The quad's copies, each live one kept.
-                len => {
-                    let rid_probe = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
-                    let mut read = vec![0; len];
-                    rid_probe.read_into(rows.start, &mut read);
-                    for (position, rid) in rows.zip(read) {
-                        let rid = crate::store::indexes::base_row(rid);
-                        if deleted.is_none_or(|d| !d.value(rid as usize)) {
-                            positions.push(position as u64);
-                            rids.push(rid);
-                        }
-                    }
-                }
-            }
-        }
-        Some(ServedRows {
-            positions: Buffer::from(positions),
-            rids: Buffer::from(rids),
-        })
+        let rid = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
+        let len = (range.end - range.start) as usize;
+        let mut rids = vec![0; len];
+        rid.read_into(range.start as usize, &mut rids);
+        let rows = range.zip(rids.into_iter().map(crate::store::indexes::base_row));
+        Some(ServedRows::collect(rows, len, |(position, rid)| {
+            deleted
+                .is_none_or(|d| !d.value(rid as usize))
+                .then_some((position, rid))
+        }))
     }
 
     /// The view's live rows `admit` keeps, in the component's order: each

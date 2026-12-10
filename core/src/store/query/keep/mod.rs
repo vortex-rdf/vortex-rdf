@@ -11,11 +11,16 @@
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
 //! the rows the pending filter leaves. A served view's keep stays served
-//! (`query/served/keep.rs`).
+//! (`query/served/keep.rs`). Every keep that locates its rows by binary
+//! search searches through one handle, whichever backend holds the column
+//! ([`SortedColumn`]).
 
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
+mod sorted;
+
+pub(in crate::store::query) use sorted::SortedColumn;
 
 use std::ops::Range;
 
@@ -267,7 +272,7 @@ impl VortexRdfStore {
             return Ok(kept);
         }
         match &self.quads.backend {
-            Backend::InMemory(memory) => self.keep_in_memory(memory, column, keep),
+            Backend::InMemory(memory) => self.keep_in_memory(memory, column, keep).await,
             #[cfg(feature = "file-io")]
             Backend::File(base) => self.keep_file(base, column, keep).await,
         }

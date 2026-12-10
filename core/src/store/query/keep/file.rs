@@ -4,7 +4,7 @@
 //! any the location declines, is one pass over the view's splits: the
 //! pending filter, then the column read at the rows it left and tested.
 
-use super::Keep;
+use super::{Keep, SortedColumn};
 use crate::debug;
 use crate::error::Result;
 use crate::store::persist::native_file::NativeStoreFile;
@@ -143,7 +143,11 @@ impl VortexRdfStore {
                 .await?
                 .map(|run| selection.clone().intersect_range(run)),
             Keep::Set(codes) if set_is_located(codes.len(), selection.len(row_count)) => {
-                subject_runs::locate_subject_code_runs(file, codes.as_slice())
+                let Some(chunks) = subject_runs::sorted_subject_chunks(file) else {
+                    return Ok(None);
+                };
+                SortedColumn::File { chunks, file }
+                    .runs(0..row_count as u64, keep)
                     .await?
                     .map(|runs| selection.clone().intersect_runs(&runs))
             }
