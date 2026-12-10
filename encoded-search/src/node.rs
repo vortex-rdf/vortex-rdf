@@ -1,12 +1,20 @@
 //! The resolved probe tree. A [`Node`] mirrors one encoded array node,
 //! borrowing its buffers; every operation is a slice read, integer
 //! arithmetic or a bit-packed extraction (of one word, or of a 1024-value
-//! chunk onto the stack), with no `ExecutionCtx`, no decode and no
-//! allocation. The exception is [`DeltaNode`], whose values
-//! are running sums: it decodes a 1024-value block the first time one of its
-//! values is read, and keeps it. The leaves' word buffers are in
-//! [`crate::words`], bit-packed nodes and their unpacking in
-//! [`crate::bitpacked`], and the searches the nodes run in [`crate::search`].
+//! chunk onto the stack), with no `ExecutionCtx` and no decode. The
+//! exception is [`DeltaNode`], whose values are running sums: it decodes a
+//! 1024-value block the first time one of its values is read, and keeps it.
+//!
+//! Past those kept blocks, searches and single-value reads allocate nothing.
+//! Batched reads allocate in three cases only: a run-end or a chunked
+//! column read at scattered indices buffers the runs or the indices it
+//! looks up, and a dictionary read through compressed values decodes the
+//! whole values list into one buffer when it holds at most twice as many
+//! values as the read has rows ([`resolve_dict_values`]).
+//!
+//! The leaves' word buffers are in [`crate::words`], bit-packed nodes and
+//! their unpacking in [`crate::bitpacked`], and the searches the nodes run
+//! in [`crate::search`].
 
 use crate::bitpacked::PackedNode;
 use crate::delta::DeltaNode;

@@ -20,7 +20,11 @@ slice reads, integer arithmetic, and bit-packed extraction (one word for a
 point read, the covered parts of a 1,024-value chunk for a bulk read), with
 the search pushed into the encoding where it allows (a frame of reference
 shifts the needle, a run-end column bisects its run ends once). No
-`ExecutionCtx`, no scalars, no allocation per query.
+`ExecutionCtx` and no scalars. Searches and point reads allocate nothing
+(but for the blocks a delta column decodes and keeps), and batched reads
+allocate only in three cases: a run-end or chunked column read at scattered
+indices, and a dictionary read through compressed values, which decodes a
+values list no longer than twice the rows read whole.
 
 It is not RDF-specific: it is independent from
 [vortex-rdf](https://github.com/vortex-rdf/vortex-rdf), which uses it to probe

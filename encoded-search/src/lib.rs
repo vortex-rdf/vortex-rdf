@@ -232,10 +232,10 @@ impl<'a> SortedProbe<'a> {
     }
 
     /// The exact values at `indices`, in their order, into `out`: ascending
-    /// indices are read in one batched pass ([`Node::read_indices_into`], or
-    /// [`Self::read_into`] when contiguous), unpacking each touched FastLanes
-    /// chunk once instead of one scalar at a time; unsorted indices fall back
-    /// to consecutive runs and point reads.
+    /// indices are read in one batched pass (or [`Self::read_into`] when
+    /// contiguous), unpacking each touched FastLanes chunk once instead of
+    /// one scalar at a time; unsorted indices fall back to consecutive runs
+    /// and point reads.
     ///
     /// # Panics
     /// Panics if an index is `>= self.len()` or `out` is not as long as
