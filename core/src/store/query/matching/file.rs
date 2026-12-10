@@ -7,19 +7,16 @@ use std::ops::Range;
 use vortex_array::expr::{Expression, and};
 use web_time::Instant;
 
-use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids, graph_holds_every_row};
+use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids};
 use crate::debug;
 use crate::error::Result;
-use crate::observe::observe;
 use crate::store::indexes::{IndexResolution, ResolvedRowIds, resolve_indexes_file};
 use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::PushedFilter;
 use crate::store::scan::{file_exprs, file_filter, file_reads, subject_runs};
-use crate::store::schema::PRIMARY_COLUMNS;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
-use crate::zone_stats::zone_map::footer_bounds;
 
 impl VortexRdfStore {
     /// The file backend of [`match_base`](Self::match_base), `base` the
@@ -45,17 +42,6 @@ impl VortexRdfStore {
         let existing_filter = base.filter.over_selection();
         let existing_selection = &self.quads.selection;
         let mut pat = pattern;
-        // A graph that every quad of the file is in constrains nothing. Kept,
-        // it is a residual term of every index whose key does not start with
-        // the bound roles and the graph, which then scans its child under a
-        // filter rather than locating the run.
-        if let Some(graph) = pat.graph
-            && graph_holds_every_row(footer_bounds(file, PRIMARY_COLUMNS[3]), codes, graph)?
-        {
-            observe!(GraphImplied);
-            pat.graph = None;
-            debug::step!(t, "[match_pattern] File graph of every quad dropped");
-        }
         // A bound subject on a sorted file resolves to its exact row range
         // first, by binary-searching the subject column's encoded chunks (the
         // file mirror of the in-memory prefix probe; every index's `choose`

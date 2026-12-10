@@ -468,11 +468,12 @@ impl ColumnChunks {
 
     /// Exact values at global `rows`, in their order: each chunk leaf holding
     /// some of them fetched (and cached) once for the rows that follow one
-    /// another in it, and each run of consecutive rows read in one pass
-    /// through the leaf's probe ([`SortedProbe::read_into`]), a lone row
-    /// point-read, where [`Self::value_at`] finds a row's leaf and reads it
-    /// alone. Needs no sort order. `Ok(None)` when a leaf the rows reach
-    /// declines the probe.
+    /// another in it, and those rows read through the leaf's probe in one
+    /// pass when they are consecutive ([`SortedProbe::read_into`]), in one
+    /// batched pass when they ascend ([`SortedProbe::read_at`]), else run by
+    /// run, a lone row point-read, where [`Self::value_at`] finds a row's
+    /// leaf and reads it alone. Needs no sort order. `Ok(None)` when a leaf
+    /// the rows reach declines the probe.
     ///
     /// # Panics
     /// Panics if a row is `>= self.row_count()`.

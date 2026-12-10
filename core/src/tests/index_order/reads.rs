@@ -101,19 +101,12 @@ async fn streams_follow_index_order() {
 #[tokio::test]
 async fn graph_checked_runs_are_served() {
     let quads = graphed_quads(5_000);
-    let copy = || vec![IndexType::SecondaryByCopy];
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, copy()).await;
-    let stores = [
-        (
-            "built in memory",
-            built_store(quads.clone(), LayoutStrategy::Dictionary, copy()).await,
-        ),
-        (
-            "read into memory",
-            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
-        ),
-        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
-    ];
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
     let (p2, default) = (iri("p2"), GraphName::DefaultGraph);
     // Every third quad of the view, deleted when tombstoned.
     let doomed: Vec<Quad> = quads
@@ -189,19 +182,12 @@ async fn graph_checked_runs_are_served() {
 #[tokio::test]
 async fn a_checked_run_of_deleted_rows_is_empty() {
     let quads = graphed_quads(5_000);
-    let copy = || vec![IndexType::SecondaryByCopy];
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, copy()).await;
-    let stores = [
-        (
-            "built in memory",
-            built_store(quads.clone(), LayoutStrategy::Dictionary, copy()).await,
-        ),
-        (
-            "read into memory",
-            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
-        ),
-        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
-    ];
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
     let (p2, default, g1) = (iri("p2"), GraphName::DefaultGraph, iri_graph("g1"));
     let of_p2_in = |graph: &GraphName| -> Vec<Quad> {
         quads

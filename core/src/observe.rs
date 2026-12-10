@@ -121,8 +121,8 @@ pub(crate) enum Event {
     /// A served file run its index did not locate read once by row index,
     /// its rows' child positions and row ids.
     ServedRunLocated,
-    /// A bound graph left out of a file match, as every quad of the file is in
-    /// it.
+    /// A bound graph left out of a base match, as every quad of the base (a
+    /// file's, or an in-memory one) is in it.
     GraphImplied,
     /// A keep of a small, sparse file selection tested by point reads, this
     /// many rows.

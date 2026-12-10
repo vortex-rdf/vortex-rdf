@@ -48,7 +48,7 @@ pub(crate) use lazy_ids::{CheckedRun, ComponentRun, LazyRowIds};
 pub(crate) use serve::ServedSpan;
 #[cfg(feature = "file-io")]
 pub(crate) use serve::{FileServePlan, PlanRead};
-pub(crate) use serve::{InMemoryServePlan, LiveRows, Needles, ServedKeys, ServedRows};
+pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows};
 
 /// What `cell` holds, computed by `init` on the first call and kept; two
 /// callers racing on the first call may both compute, and whichever stores
@@ -466,25 +466,22 @@ pub(crate) enum ResolvedRowIds {
 /// declaration (preference) order. `Declined` when none applies, and the
 /// store falls back to a mask scan.
 ///
-/// `need` is the caller's use of the view: one only windowed (or capped)
-/// leaves the bound graph of a run whose ids do not ascend to the residual,
-/// and one read row by row has a serving run's checked rows of its graph
-/// found now and served, the `deleted` tombstones left out, as
-/// [`resolve::resolve_in_memory`] says.
+/// `windowed` says the caller only windows the view (or caps its count): a
+/// run whose ids do not ascend then leaves its bound graph to the residual,
+/// as [`resolve::resolve_in_memory`] says.
 pub(crate) fn resolve_indexes_in_memory(
     indexes: &[IndexType],
     components: &[IndexComponent],
     layout: &ResolvedLayout,
     pattern: QuadPattern<'_>,
     codes: &mut PatternCodes,
-    need: crate::store::IdsNeed,
-    deleted: Option<&vortex_mask::Mask>,
+    windowed: bool,
 ) -> Result<IndexResolution<InMemoryServePlan>> {
     for index in indexes {
         let Some(probe) = index.choose(pattern, layout) else {
             continue;
         };
-        match resolve::resolve_in_memory(probe, components, codes, need, deleted)? {
+        match resolve::resolve_in_memory(probe, components, codes, windowed)? {
             IndexResolution::Declined => continue,
             resolved => return Ok(resolved),
         }

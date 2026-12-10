@@ -15,7 +15,7 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_mask::Mask;
 
-use super::{LiveRows, Needles, ServeDecode, ServedKeys, ServedRows, ServedSpan};
+use super::{LiveRows, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -57,6 +57,8 @@ pub(crate) struct FileServePlan {
     child: ChildReader,
     /// The term equalities the matched rows hold, shared by every clone.
     constraints: Arc<[(&'static str, Scalar)]>,
+    /// The copy's sort keys beside the codes the term equalities pin.
+    keys: ServedKeys,
     /// What the plan fills on first use, shared across clones so the first
     /// reader's work serves them all ([`PlanCells`]): one allocation a plan.
     cells: Arc<PlanCells>,
@@ -145,10 +147,12 @@ impl FileServePlan {
         constraints: Vec<(&'static str, Scalar)>,
         row_range: Option<Range<u64>>,
     ) -> Self {
+        let keys = ServedKeys::new(decode.keys, &constraints);
         Self {
             decode,
             child,
             constraints: constraints.into(),
+            keys,
             cells: Arc::default(),
             run: row_range,
             narrowed: None,
@@ -186,10 +190,7 @@ impl FileServePlan {
     /// pins (its keys and residual terms), and what its rows are sorted by
     /// ([`ServedKeys`]).
     pub(crate) fn keys(&self) -> ServedKeys {
-        let pins = self.constraints.iter().filter_map(|(column, value)| {
-            QuadColumn::from_name(column).zip(crate::store::array::unsigned_value(value))
-        });
-        ServedKeys::new(self.decode.keys, pins)
+        self.keys
     }
 
     /// The child rows the view covers, when known without reading: what a
@@ -363,7 +364,7 @@ impl FileServePlan {
 
     /// The child rows `range` with their base row ids (the range's rid
     /// column read), less the `deleted` tombstones, in the child's order.
-    async fn range_rows(
+    pub(crate) async fn range_rows(
         &self,
         file: &NativeStoreFile,
         range: Range<u64>,
@@ -413,60 +414,6 @@ impl FileServePlan {
         })
     }
 
-    /// The child rows inside `window` (rows of the view's run, which
-    /// `column` sorts) whose `column` code is one of `needles`, as ascending
-    /// runs: each of a set's codes one search of the window through the
-    /// child's cached chunk probes, after the previous code's run; a range
-    /// two, its lower bounds. Reads only the leaves the searches cross.
-    /// `None` declines: `column` has no chunk probes, or a leaf declines.
-    pub(crate) async fn sorted_runs(
-        &self,
-        file: &NativeStoreFile,
-        column: QuadColumn,
-        window: Range<u64>,
-        needles: Needles<'_>,
-    ) -> Result<Option<Vec<Range<u64>>>> {
-        let Some(chunks) = file.component_column_chunks(self.child.name, column.name()) else {
-            return Ok(None);
-        };
-        let (source, session) = (file.segment_source(), file.session());
-        let mut runs = Vec::new();
-        match needles {
-            Needles::Range(lo, hi) => {
-                let Some(start) = chunks
-                    .bounds_in(window.clone(), lo, &source, session)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let within = start.start..window.end;
-                let Some(end) = chunks.bounds_in(within, hi, &source, session).await? else {
-                    return Ok(None);
-                };
-                if start.start < end.start {
-                    runs.push(start.start..end.start);
-                }
-            }
-            Needles::Set(codes) => {
-                let mut from = window.start;
-                for &code in codes {
-                    let within = from..window.end;
-                    let Some(rows) = chunks.bounds_in(within, code, &source, session).await? else {
-                        return Ok(None);
-                    };
-                    from = rows.end;
-                    if !rows.is_empty() {
-                        runs.push(rows);
-                    }
-                    if from >= window.end {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(Some(runs))
-    }
-
     /// The view's live rows inside `runs` (ascending runs of the child
     /// inside `span`, the rows the view covers), in the child's order: a
     /// range with nothing tombstoned as the one run it keeps, unlisted, while
@@ -505,85 +452,6 @@ impl FileServePlan {
                 }
             },
         })
-    }
-
-    /// The child rows inside `window` (rows of the view's run) holding the
-    /// quads `keyed`, in the child's order: each quad its codes of the
-    /// view's free keys `free` ([`ServedKeys::free`]), in key order, beside
-    /// the base row id it was found at, the quads sorted by those codes (a
-    /// repeat adds nothing). A quad's rows are the run of its first free code
-    /// in the window, narrowed by each later one in turn through the child's
-    /// cached chunk probes, the runs of the leading codes it shares with the
-    /// quad before it searched once; a quad the window does not hold has
-    /// none. One row mirrors the quad's own base row; more (a quad the base
-    /// holds more than once) have their rid column read, the `deleted` ones
-    /// left out. `None` declines: a free key's column has no chunk probes, or
-    /// a leaf declines.
-    pub(crate) async fn rows_of(
-        &self,
-        file: &NativeStoreFile,
-        deleted: Option<&Mask>,
-        window: Range<u64>,
-        free: &[QuadColumn],
-        keyed: &[([TermCode; 4], RowId)],
-    ) -> Result<Option<ServedRows>> {
-        if free.is_empty() {
-            return Ok(None);
-        }
-        let Some(chunks) = free
-            .iter()
-            .map(|column| file.component_column_chunks(self.child.name, column.name()))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        let (source, session) = (file.segment_source(), file.session());
-        let mut runs = vec![window.start..window.start; free.len()];
-        let mut previous: Option<&[TermCode; 4]> = None;
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
-        for (codes, rid) in keyed {
-            let shared = previous.map_or(0, |previous| {
-                (0..free.len())
-                    .take_while(|&k| previous[k] == codes[k])
-                    .count()
-            });
-            if shared == free.len() {
-                continue;
-            }
-            previous = Some(codes);
-            for k in shared..free.len() {
-                let within = if k == 0 {
-                    window.clone()
-                } else {
-                    runs[k - 1].clone()
-                };
-                let Some(rows) = chunks[k]
-                    .bounds_in(within, codes[k], &source, session)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                runs[k] = rows;
-            }
-            let rows = runs[free.len() - 1].clone();
-            match rows.end - rows.start {
-                0 => {}
-                1 => {
-                    positions.push(rows.start);
-                    rids.push(*rid);
-                }
-                // The quad's copies, each live one kept.
-                _ => {
-                    let copies = self.range_rows(file, rows, deleted).await?;
-                    positions.extend(copies.positions.iter().copied());
-                    rids.extend(copies.rids.iter().copied());
-                }
-            }
-        }
-        Ok(Some(ServedRows {
-            positions: Buffer::from(positions),
-            rids: Buffer::from(rids),
-        }))
     }
 
     /// The view's live rows where `holds` holds, in the child's order: what a
@@ -767,8 +635,8 @@ impl FileServePlan {
     /// child's chunk probes straight into code buffers, with no chunk built:
     /// a column the plan's terms pin filled with its code, not read, and the
     /// row id read only under `deleted` tombstones, to drop those rows.
-    /// `None` declines (a column or chunk without a probe, or a term that is
-    /// not a code): the caller reads the rows' chunk.
+    /// `None` declines (a column or chunk without a probe): the caller reads
+    /// the rows' chunk.
     async fn point_codes(
         &self,
         file: &NativeStoreFile,
@@ -777,19 +645,11 @@ impl FileServePlan {
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
         // Each quad column's code where the plan's terms pin it: every row
         // of the run holds it.
-        let mut pinned: [Option<TermCode>; 4] = [None; 4];
-        for (column, value) in self.constraints.iter() {
-            let Some(k) = CHILD_COLUMNS[..4].iter().position(|c| c == column) else {
-                continue;
-            };
-            let Some(code) = crate::store::array::unsigned_value(value) else {
-                return Ok(None);
-            };
-            pinned[k] = Some(code);
-        }
-        let mut read: Vec<&'static str> = (0..4)
-            .filter(|&k| pinned[k].is_none())
-            .map(|k| CHILD_COLUMNS[k])
+        let pinned = QuadColumn::ALL.map(|column| self.keys.pinned(column));
+        let mut read: Vec<&'static str> = QuadColumn::ALL
+            .into_iter()
+            .filter(|column| pinned[column.index()].is_none())
+            .map(QuadColumn::name)
             .collect();
         if deleted.is_some() {
             read.push(COL_RID);

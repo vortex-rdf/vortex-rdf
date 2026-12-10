@@ -12,7 +12,8 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
-use super::{Keep, KeepTest};
+use super::cost::{KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
+use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
@@ -20,13 +21,14 @@ use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
 use crate::store::resident::cached_code_primitive;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
-use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection, point_sized};
+use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
 use crate::store::{MemoryBase, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The in-memory backend of [`keep`](Self::keep), `memory` the view's
-    /// base.
-    pub(super) fn keep_in_memory(
+    /// base. Async only for its binary search, written once for both
+    /// backends ([`SortedColumn`]): nothing it awaits waits.
+    pub(super) async fn keep_in_memory(
         &self,
         memory: &MemoryBase,
         column: QuadColumn,
@@ -43,7 +45,8 @@ impl VortexRdfStore {
         }
         let struct_arr = into_struct_array(base.clone())?;
         let narrowed =
-            match Self::keep_sorted_run(&struct_arr, base, probes, &selection, column, keep) {
+            match Self::keep_sorted_run(&struct_arr, base, probes, &selection, column, keep).await?
+            {
                 Some(narrowed) => {
                     observe!(SortedRunKeep);
                     debug::step!(
@@ -75,25 +78,56 @@ impl VortexRdfStore {
     }
 
     /// The keep by binary search, when the rows it admits are runs of the
-    /// sorted base ([`located_runs`]) searched in a window: the selection
-    /// itself when it is a run that `column` orders (every earlier column of
-    /// the `(s, p, o, g)` order is constant over the run, every row of the
-    /// base counting as one run), or the whole base for a keep on `s` over an
-    /// id list, as the file backend locates a subject keep. The runs are
-    /// intersected with the selection. `None` declines to the row pass.
-    fn keep_sorted_run(
+    /// sorted base searched in a window ([`SortedColumn::runs`]): the
+    /// selection itself when it is a run that `column` orders (every earlier
+    /// column of the `(s, p, o, g)` order is constant over the run, every row
+    /// of the base counting as one run), or the whole base for a keep on `s`
+    /// over an id list, as the file backend locates a subject keep. The runs
+    /// are intersected with the selection. `None` declines to the row pass:
+    /// any other selection, or a set whose searches cost more than the pass
+    /// ([`searches_cost_less`]).
+    async fn keep_sorted_run(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
         probes: &StructProbes,
         selection: &RowSelection,
         column: QuadColumn,
         keep: &Keep,
-    ) -> Option<RowSelection> {
+    ) -> Result<Option<RowSelection>> {
+        let Some((window, selected)) =
+            Self::sorted_run_window(struct_arr, base, probes, selection, column)
+        else {
+            return Ok(None);
+        };
+        if !searches_cost_less(keep, &window, selected) {
+            return Ok(None);
+        }
+        let Some(probe) = probes.by_name(base, column.name()).flatten() else {
+            return Ok(None);
+        };
+        let window = window.start as u64..window.end as u64;
+        let runs = SortedColumn::Memory(probe.probe())
+            .runs(window, keep)
+            .await?;
+        Ok(runs.map(|runs| selection.clone().intersect_runs(&runs)))
+    }
+
+    /// The rows [`keep_sorted_run`](Self::keep_sorted_run) searches beside
+    /// how many of them `selection` selects: the selection itself when it is
+    /// a run that `column` orders, or the whole base for a keep on `s` over
+    /// an id list. `None` for any other selection, or a base not sorted.
+    fn sorted_run_window(
+        struct_arr: &vortex_array::arrays::StructArray,
+        base: &ArrayRef,
+        probes: &StructProbes,
+        selection: &RowSelection,
+        column: QuadColumn,
+    ) -> Option<(Range<usize>, usize)> {
         let s_col = struct_arr.unmasked_field_by_name(schema::COL_S).ok()?;
         if !column_is_sorted(s_col) {
             return None;
         }
-        let (window, selected) = match selection.as_rows(base.len()) {
+        match selection.as_rows(base.len()) {
             SelectedRows::Run(run) if !run.is_empty() => {
                 for earlier in &QuadColumn::ALL[..column.index()] {
                     let probe = probes.by_name(base, earlier.name()).flatten()?.probe();
@@ -102,14 +136,11 @@ impl VortexRdfStore {
                     }
                 }
                 let width = run.len();
-                (run, width)
+                Some((run, width))
             }
-            SelectedRows::Ids(ids) if column == QuadColumn::S => (0..base.len(), ids.len()),
-            _ => return None,
-        };
-        let probe = probes.by_name(base, column.name()).flatten()?.probe();
-        let runs = located_runs(probe, window, keep, selected)?;
-        Some(selection.clone().intersect_runs(&runs))
+            SelectedRows::Ids(ids) if column == QuadColumn::S => Some((0..base.len(), ids.len())),
+            _ => None,
+        }
     }
 
     /// The keep by one pass over the selected rows of `column`: read in place
@@ -154,54 +185,6 @@ impl VortexRdfStore {
     }
 }
 
-/// The rows of `window` whose code the keep admits, as ascending runs:
-/// `window` is a run of the sorted base that `probe`'s column orders, so a
-/// range is two lower bounds and a set one bounded search per code. `None`
-/// when a set's searches cost more than a pass over the `selected` rows they
-/// stand in for, in probe reads: a point-sized pass reads each row through
-/// the probe, a wider one decodes them, a probe read costing
-/// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows.
-fn located_runs(
-    probe: &SortedProbe<'_>,
-    window: Range<usize>,
-    keep: &Keep,
-    selected: usize,
-) -> Option<Vec<Range<u64>>> {
-    match keep {
-        Keep::Range(lo, hi) => {
-            let (start, _) = probe.bounds_in(window.clone(), *lo);
-            let (end, _) = probe.bounds_in(start..window.end, *hi);
-            Some(std::iter::once(start as u64..end as u64).collect())
-        }
-        Keep::Set(codes) => {
-            let searches = codes
-                .len()
-                .saturating_mul(window.len().max(1).ilog2() as usize + 1);
-            let pass = if point_sized(selected as u64) {
-                selected
-            } else {
-                selected / KEEP_DECODE_ROWS_PER_ID
-            };
-            if searches >= pass {
-                return None;
-            }
-            let mut runs = Vec::new();
-            let mut from = window.start;
-            for &code in codes.as_slice() {
-                let (lo, hi) = probe.bounds_in(from..window.end, code);
-                if lo < hi {
-                    runs.push(lo as u64..hi as u64);
-                }
-                from = hi;
-                if from >= window.end {
-                    break;
-                }
-            }
-            Some(runs)
-        }
-    }
-}
-
 /// The positions of `codes` the keep admits, as a mask over them.
 fn keep_mask(codes: &[TermCode], test: &KeepTest) -> vortex_mask::Mask {
     vortex_mask::Mask::from_indices(
@@ -230,12 +213,6 @@ const KEEP_PIECE_ROWS: usize = 1 << 16;
 /// through the column's probe whatever their density: so few probe reads
 /// cost less than a decode's fixed part (a slice, an execution, a buffer).
 const KEEP_POINT_IDS_PER_PIECE: usize = 16;
-
-/// Rows a decode reads per selected row, at most, for a piece to be decoded
-/// and compared rather than read row by row through the column's probe: one
-/// probe read costs as much as decoding many rows, so ids sparser than this
-/// are cheaper read in place.
-const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 
 /// Whether a piece with `selected` selected rows among the `span` rows from
 /// its first selected row to its last is decoded and compared rather than
@@ -552,7 +529,15 @@ mod tests {
         let (struct_arr, base, probes) = encoded_base(&codes, 2_000);
         let all = RowSelection::All;
         let search = |column: QuadColumn, keep: &Keep| {
-            VortexRdfStore::keep_sorted_run(&struct_arr, &base, &probes, &all, column, keep)
+            futures::executor::block_on(VortexRdfStore::keep_sorted_run(
+                &struct_arr,
+                &base,
+                &probes,
+                &all,
+                column,
+                keep,
+            ))
+            .expect("an in-memory search does not fail")
         };
         let last = codes[0][5_999];
         for keep in [

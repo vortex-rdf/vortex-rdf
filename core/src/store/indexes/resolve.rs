@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use vortex_array::IntoArray;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_mask::Mask;
+use vortex_array::scalar::Scalar;
 
 use super::components::{ComponentIdentity, IndexComponent};
 use super::graph_check::GraphCheck;
@@ -18,10 +18,9 @@ use super::{
     COL_RID, CheckedRun, ComponentRun, IndexResolution, LazyRowIds, ResolvedRoles, ResolvedRowIds,
 };
 use crate::error::Result;
-use crate::store::IdsNeed;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{PatternCodes, TermRef};
-use crate::store::schema::{QuadColumn, TermCode};
+use crate::store::schema::QuadColumn;
 use crate::zone_stats::rules::zones_enabled;
 
 /// What an index probes for a pattern shape it covers: the shared front half
@@ -81,31 +80,28 @@ pub(super) struct IndexProbe<'a> {
 ///
 /// A bound graph is checked inside the run where the component keeps its
 /// graph column's zone map and zones are on ([`GraphCheck`]), except on a
-/// view only windowed or capped (`need`) whose run's ids do not ascend (a
-/// copy family's): a window takes its matches in base order, which would
-/// find every match of such a run first, while the residual over the run's
-/// ids in base order reaches the window through the base's zones. A checked
-/// run's ids are its matching rows, left lazy for a count, a window or a
-/// keep; a view read row by row (`IdsNeed::Rows`) of a serving probe finds
-/// them now, as the ids would be, and its plan serves those of them the
-/// `deleted` tombstones leave live, in the component's order.
+/// view only `windowed` whose run's ids do not ascend (a copy family's): a
+/// window takes its matches in base order, which would find every match of
+/// such a run first, while the residual over the run's ids in base order
+/// reaches the window through the base's zones. A checked run's ids are its
+/// matching rows ([`CheckedRun`]), found when a consumer needs them; a
+/// serving probe's plan pins the graph too, and serves only once the match
+/// has found those rows ([`InMemoryServePlan::located`]).
 pub(super) fn resolve_in_memory(
     probe: IndexProbe<'_>,
     components: &[IndexComponent],
     codes: &mut PatternCodes,
-    need: IdsNeed,
-    deleted: Option<&Mask>,
+    windowed: bool,
 ) -> Result<IndexResolution<InMemoryServePlan>> {
-    // A view only windowed or capped reaches its rows in base order.
-    let windowed = matches!(need, IdsNeed::CountOrWindow { reach } if reach < usize::MAX);
     // Route through the index whenever the probed component exists.
     let Some(component) = IndexComponent::find(components, probe.identity.name) else {
         return Ok(IndexResolution::Declined);
     };
     let mut run: Option<Range<usize>> = None;
-    // The code each key pins over the run, under the Dictionary layout: what
-    // a keep of the served view answers without testing a row.
-    let mut pins: Vec<(QuadColumn, TermCode)> = Vec::with_capacity(probe.keys.len());
+    // The term equalities the run's rows hold: what the plan's keys pin
+    // ([`ServedKeys::new`](super::ServedKeys::new)), so that a keep of the
+    // served view answers them without testing a row.
+    let mut terms: Vec<(&'static str, Scalar)> = Vec::with_capacity(probe.keys.len() + 1);
     for &(column, term) in &probe.keys {
         // The term's native probe value (a string, or a dictionary code),
         // read off the match's resolution cache, as the terms are the
@@ -113,7 +109,6 @@ pub(super) fn resolve_in_memory(
         let Some(native) = codes.probe_scalar(term)? else {
             return Ok(IndexResolution::Empty);
         };
-        pins.extend(QuadColumn::from_name(column).zip(unsigned_value(&native)));
         // The run of rows equal to the term within the previous key's run, by
         // binary search (through the component's cached probe when the column
         // resolves one). The first search is a `from_bytes`-adopted
@@ -126,6 +121,7 @@ pub(super) fn resolve_in_memory(
             return Ok(IndexResolution::Empty);
         }
         run = Some(narrowed);
+        terms.push((column, native));
     }
     let run = run.expect("`IndexType::choose` hands out only probes with keys");
     let rows = component.rows()?;
@@ -142,10 +138,12 @@ pub(super) fn resolve_in_memory(
                 return Ok(IndexResolution::Empty);
             };
             match unsigned_value(&native) {
-                Some(code) => Some((
-                    code,
-                    GraphCheck::new(component, run.clone(), code, Arc::clone(zones))?,
-                )),
+                Some(code) => {
+                    let check = GraphCheck::new(component, run.clone(), code, Arc::clone(zones))?;
+                    // Every row a checked run keeps holds the graph.
+                    terms.push((QuadColumn::G.name(), native));
+                    Some(check)
+                }
                 None => None,
             }
         }
@@ -158,50 +156,24 @@ pub(super) fn resolve_in_memory(
     // The matched quads are the contiguous matched run of the serving
     // component, so a read can slice them straight from it instead of
     // gathering the primary columns at the row ids. The plan shares the run
-    // with the lazy ids: its ids decode once for both. A checked run keeps
-    // only some of the run's rows: a plan serves them, as a keep of the run
-    // would keep them, where they are read row by row.
-    let (ids, serve) = match (check, probe.serve) {
-        (Some((code, check)), Some(decode)) if need == IdsNeed::Rows => {
-            let live = check.live_rows(&rids, deleted)?;
-            // No live row of the run holds the graph.
-            if live.len() == 0 {
-                return Ok(IndexResolution::Empty);
-            }
-            // Every row of the view holds the graph.
-            pins.push((QuadColumn::G, code));
-            let plan = InMemoryServePlan::new(
-                decode,
-                component.identity.name,
-                rows.clone().into_array(),
-                run,
-                Arc::new(ComponentRun::new(rids, probe.rids_ascend)),
-                component.probes_arc(),
-                pins,
-            );
-            let (span, ids) =
-                live.into_span(|range| Ok(LazyRowIds::from_unsorted_ids(plan.range_rids(range)?)))?;
-            (ids, Some(plan.checked(span)))
+    // with the lazy ids: its ids decode once for both.
+    let run_ids = Arc::new(ComponentRun::new(rids.clone(), probe.rids_ascend));
+    let serve = probe.serve.map(|decode| {
+        InMemoryServePlan::new(
+            decode,
+            component.identity.name,
+            rows.clone().into_array(),
+            run,
+            Arc::clone(&run_ids),
+            component.probes_arc(),
+            &terms,
+        )
+    });
+    let ids = match check {
+        Some(check) => {
+            LazyRowIds::Checked(Arc::new(CheckedRun::new(rids, probe.rids_ascend, check)))
         }
-        (Some((_, check)), _) => (
-            LazyRowIds::Checked(Arc::new(CheckedRun::new(rids, probe.rids_ascend, check))),
-            None,
-        ),
-        (None, serve) => {
-            let ids = Arc::new(ComponentRun::new(rids, probe.rids_ascend));
-            let serve = serve.map(|decode| {
-                InMemoryServePlan::new(
-                    decode,
-                    component.identity.name,
-                    rows.clone().into_array(),
-                    run,
-                    Arc::clone(&ids),
-                    component.probes_arc(),
-                    pins,
-                )
-            });
-            (LazyRowIds::Component(ids), serve)
-        }
+        None => LazyRowIds::Component(run_ids),
     };
     Ok(IndexResolution::Resolved {
         row_ids: ResolvedRowIds::Lazy(ids),

@@ -470,6 +470,29 @@ pub(crate) async fn built_store(
     VortexRdfStore::from_built(built).unwrap()
 }
 
+/// `quads` under `layout` with `indexes` in each residency, beside its name:
+/// built in memory ([`built_store`]), written and read into memory, and read
+/// off that file. Keep the `TempDir` alive while the stores are used.
+async fn residencies(
+    quads: &[Quad],
+    layout: LayoutStrategy,
+    indexes: Indexes,
+) -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 3]) {
+    let (dir, path) = write_store_file(quads.to_vec(), layout, indexes.clone()).await;
+    let stores = [
+        (
+            "built in memory",
+            built_store(quads.to_vec(), layout, indexes).await,
+        ),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    (dir, stores)
+}
+
 /// The store [`VortexRdfStore::from_quads`] builds from `quads`, unwrapped:
 /// [`built_store`]'s counterpart through the crate's own entry point, which
 /// sorts through [`SortedStreamBuilder`] wherever a filesystem exists.
