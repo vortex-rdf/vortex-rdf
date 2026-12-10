@@ -3,9 +3,11 @@
 
 mod bitpacked;
 mod delta;
+mod dict;
 mod node;
 mod owned;
 mod resolve;
+mod runend;
 mod search;
 mod words;
 

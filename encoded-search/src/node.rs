@@ -10,17 +10,20 @@
 //! column read at scattered indices buffers the runs or the indices it
 //! looks up, and a dictionary read through compressed values decodes the
 //! whole values list into one buffer when it holds at most twice as many
-//! values as the read has rows ([`resolve_dict_values`]).
+//! values as the read has rows ([`crate::dict`]).
 //!
-//! The leaves' word buffers are in [`crate::words`], bit-packed nodes and
-//! their unpacking in [`crate::bitpacked`], and the searches the nodes run
-//! in [`crate::search`].
+//! The leaves' word buffers are in [`crate::words`] and the searches the
+//! nodes run in [`crate::search`]. Four encodings have a module of their
+//! own: bit-packed values in [`crate::bitpacked`], running sums in
+//! [`crate::delta`], runs in [`crate::runend`] and dictionaries in
+//! [`crate::dict`].
 
 use crate::bitpacked::PackedNode;
 use crate::delta::DeltaNode;
+use crate::dict::DictNode;
+use crate::runend::RunEndNode;
 use crate::search::{EqSink, partition, search_ascending, search_ascending_capped};
 use crate::words::Words;
-use std::ops::Range;
 
 /// Values per FastLanes chunk: the stride of a chunked FoR's references and
 /// of a run-length array's value offsets.
@@ -140,12 +143,8 @@ pub(crate) enum Node<'a> {
         multiplier: u64,
         len: usize,
     },
-    RunEnd {
-        ends: Box<Node<'a>>,
-        values: Box<Node<'a>>,
-        offset: usize,
-        len: usize,
-    },
+    /// `vortex.runend`: a value per run (see [`RunEndNode`]).
+    RunEnd(RunEndNode<'a>),
     FoR {
         reference: u64,
         child: Box<Node<'a>>,
@@ -170,13 +169,8 @@ pub(crate) enum Node<'a> {
         chunks: Vec<Chunk<'a>>,
         len: usize,
     },
-    /// `value_at(i) = values.value_at(codes.value_at(i))`. Dictionary values
-    /// are not order-preserving, so bounds searches probe the composed
-    /// logical values rather than the values child.
-    Dict {
-        codes: Box<Node<'a>>,
-        values: Box<Node<'a>>,
-    },
+    /// `vortex.dict`: codes into a list of values (see [`DictNode`]).
+    Dict(DictNode<'a>),
     /// FastLanes delta encoding, decoded one 1024-value block at a time on
     /// first touch (see [`DeltaNode`]).
     Delta(DeltaNode<'a>),
@@ -207,14 +201,14 @@ impl Node<'_> {
             Node::Primitive(w) => w.len(),
             Node::Constant { len, .. }
             | Node::Sequence { len, .. }
-            | Node::RunEnd { len, .. }
             | Node::Slice { len, .. }
             | Node::Chunked { len, .. }
             | Node::Sparse { len, .. }
             | Node::Rle { len, .. } => *len,
+            Node::RunEnd(r) => r.len(),
             Node::FoR { child, .. } | Node::ChunkedFoR { child, .. } => child.len(),
             Node::BitPacked(p) => p.len(),
-            Node::Dict { codes, .. } => codes.len(),
+            Node::Dict(d) => d.len(),
             Node::Delta(d) => d.len(),
         }
     }
@@ -227,16 +221,7 @@ impl Node<'_> {
             Node::Sequence {
                 base, multiplier, ..
             } => (u128::from(*base) + i as u128 * u128::from(*multiplier)) as u64,
-            Node::RunEnd {
-                ends,
-                values,
-                offset,
-                ..
-            } => {
-                let pos = (i + offset) as u64;
-                let run = partition(ends.len(), |r| ends.value_at(r) <= pos);
-                values.value_at(run)
-            }
+            Node::RunEnd(r) => r.value_at(i),
             Node::FoR { reference, child } => reference.saturating_add(child.value_at(i)),
             Node::ChunkedFoR {
                 references,
@@ -249,9 +234,7 @@ impl Node<'_> {
                 let c = partition(chunks.len(), |c| chunks[c].start <= i) - 1;
                 chunks[c].node.value_at(i - chunks[c].start)
             }
-            // A code is below the values' length (a construction invariant),
-            // so it fits a `usize`.
-            Node::Dict { codes, values } => values.value_at(codes.value_at(i) as usize),
+            Node::Dict(d) => d.value_at(i),
             Node::Delta(d) => d.value_at(i),
             Node::Sparse { fill, patches, .. } => patches.lookup(i).unwrap_or(*fill),
             // Offsets and indices point inside `values` (a construction
@@ -286,16 +269,7 @@ impl Node<'_> {
         match self {
             Node::Primitive(w) => w.read_into(start, out),
             Node::Constant { value, .. } => out.fill(*value),
-            Node::RunEnd {
-                ends,
-                values,
-                offset,
-                ..
-            } => {
-                for (run, value) in runs_in(ends, values, *offset, start, out.len()) {
-                    out[run].fill(value);
-                }
-            }
+            Node::RunEnd(r) => r.read_into(start, out),
             Node::FoR { reference, child } => {
                 child.read_into(start, out);
                 for o in out.iter_mut() {
@@ -321,12 +295,7 @@ impl Node<'_> {
                     node.read_into(from, &mut out[done..done + take]);
                 }
             }
-            // A code is below the values' length (a construction invariant),
-            // so it fits a `usize`.
-            Node::Dict { codes, values } => {
-                codes.read_into(start, out);
-                resolve_dict_values(values, out);
-            }
+            Node::Dict(d) => d.read_into(start, out),
             Node::Delta(d) => d.read_into(start, out),
             Node::Sparse { fill, patches, .. } => {
                 out.fill(*fill);
@@ -365,74 +334,7 @@ impl Node<'_> {
                     *o = (base + (base_offset + idx) as u128 * mult) as u64;
                 }
             }
-            Node::RunEnd {
-                ends,
-                values,
-                offset,
-                ..
-            } => {
-                let shift = offset + base_offset;
-                let first_pos = (shift + indices[0]) as u64;
-                let last_pos = (shift + *indices.last().expect("non-empty")) as u64;
-                let first_run = partition(ends.len(), |r| ends.value_at(r) <= first_pos);
-                let first_end = ends.value_at(first_run);
-                if last_pos < first_end {
-                    out.fill(values.value_at(first_run));
-                    return;
-                }
-                let last_run = first_run
-                    + 1
-                    + partition(ends.len() - (first_run + 1), |r| {
-                        ends.value_at(first_run + 1 + r) <= last_pos
-                    });
-                let span_runs = last_run - first_run + 1;
-                if span_runs <= indices.len().saturating_mul(4).max(64) && span_runs <= 65_536 {
-                    let mut ends_buf = vec![0u64; span_runs];
-                    ends.read_into(first_run, &mut ends_buf);
-                    let mut hit_runs: Vec<usize> = Vec::with_capacity(indices.len().min(span_runs));
-                    let mut slots: Vec<usize> = Vec::with_capacity(indices.len());
-                    let mut r = 0usize;
-                    for &idx in indices {
-                        let pos = (shift + idx) as u64;
-                        while ends_buf[r] <= pos {
-                            r += 1;
-                        }
-                        if hit_runs.last() != Some(&r) {
-                            hit_runs.push(r);
-                        }
-                        slots.push(hit_runs.len() - 1);
-                    }
-                    let mut hit_vals = vec![0u64; hit_runs.len()];
-                    values.read_indices_into(&hit_runs, first_run, &mut hit_vals);
-                    for (o, slot) in out.iter_mut().zip(slots) {
-                        *o = hit_vals[slot];
-                    }
-                } else {
-                    let mut run = first_run;
-                    let mut run_end = first_end;
-                    let mut run_val = values.value_at(run);
-                    let max_run = last_run;
-                    for (o, &idx) in out.iter_mut().zip(indices) {
-                        let pos = (shift + idx) as u64;
-                        if pos >= run_end {
-                            // Gallop from `run + 1` before bisecting so adjacent/nearby runs cost
-                            // O(1) instead of O(log N) over the whole column.
-                            let mut lo = run + 1;
-                            let mut step = 1usize;
-                            let mut hi = (lo + step).min(max_run);
-                            while hi < max_run && ends.value_at(hi) <= pos {
-                                lo = hi + 1;
-                                step <<= 1;
-                                hi = (lo + step).min(max_run);
-                            }
-                            run = lo + partition(hi + 1 - lo, |r| ends.value_at(lo + r) <= pos);
-                            run_end = ends.value_at(run);
-                            run_val = values.value_at(run);
-                        }
-                        *o = run_val;
-                    }
-                }
-            }
+            Node::RunEnd(r) => r.read_indices_into(indices, base_offset, out),
             Node::FoR { reference, child } => {
                 child.read_indices_into(indices, base_offset, out);
                 for o in out.iter_mut() {
@@ -502,10 +404,7 @@ impl Node<'_> {
                     i = end;
                 }
             }
-            Node::Dict { codes, values } => {
-                codes.read_indices_into(indices, base_offset, out);
-                resolve_dict_values(values, out);
-            }
+            Node::Dict(d) => d.read_indices_into(indices, base_offset, out),
             Node::Sparse { fill, patches, .. } => {
                 out.fill(*fill);
                 patches.overwrite_indices(indices, base_offset, out);
@@ -558,18 +457,7 @@ impl Node<'_> {
                     sink.run(at..at + 1);
                 }
             }
-            Node::RunEnd {
-                ends,
-                values,
-                offset,
-                ..
-            } => {
-                for (run, value) in runs_in(ends, values, *offset, start, len) {
-                    if value == needle {
-                        sink.run(base + run.start..base + run.end);
-                    }
-                }
-            }
+            Node::RunEnd(r) => r.eq_into(start, len, needle, base, sink),
             Node::FoR { reference, child } => {
                 if let Some(shifted) = needle.checked_sub(*reference) {
                     child.eq_into(start, len, shifted, base, sink);
@@ -583,19 +471,9 @@ impl Node<'_> {
                     node.eq_into(from, take, needle, base + done, sink);
                 }
             }
-            // A dictionary holding no more values than the window maps the
-            // needle to its code once, searching its values with this same
-            // search, then searches its codes for that code. A larger one, or
-            // a needle under several codes, reads the window: the first would
-            // search more values than the window holds, the second would
-            // interleave its codes' offsets.
-            Node::Dict { codes, values } if values.len() <= len => {
-                let mut code = CodeOf::None;
-                values.eq_into(0, values.len(), needle, 0, &mut code);
-                match code {
-                    CodeOf::None => {}
-                    CodeOf::One(code) => codes.eq_into(start, len, code as u64, base, sink),
-                    CodeOf::Several => self.eq_into_read(start, len, needle, base, sink),
+            Node::Dict(d) => {
+                if !d.eq_by_code(start, len, needle, base, sink) {
+                    self.eq_into_read(start, len, needle, base, sink);
                 }
             }
             Node::BitPacked(p) if p.patches().is_none() => {
@@ -649,16 +527,7 @@ impl Node<'_> {
                     clamp_to_len((needle - *base).div_ceil(*multiplier), *len)
                 }
             }
-            Node::RunEnd {
-                ends,
-                values,
-                offset,
-                len,
-            } => {
-                let (first, span) = window_runs(ends, *offset, *len);
-                let k = search_ascending(span, |k| values.value_at(first + k), needle);
-                run_start(ends, first + k, *offset, *len)
-            }
+            Node::RunEnd(r) => r.lower_bound(needle),
             Node::FoR { reference, child } => {
                 // Every stored value is `reference + encoded >= reference`.
                 if needle <= *reference {
@@ -683,9 +552,7 @@ impl Node<'_> {
                     chunks[c].start + chunks[c].node.lower_bound(needle)
                 }
             }
-            Node::Dict { codes, values } => partition(codes.len(), |i| {
-                values.value_at(codes.value_at(i) as usize) < needle
-            }),
+            Node::Dict(d) => d.lower_bound(needle),
             // A bisection touches O(log blocks) blocks, each decoded once.
             Node::Delta(d) => partition(d.len(), |i| d.value_at(i) < needle),
             Node::ChunkedFoR { .. } | Node::Sparse { .. } | Node::Rle { .. } => {
@@ -713,12 +580,7 @@ impl Node<'_> {
     #[inline]
     pub(crate) fn bounds(&self, needle: u64) -> (usize, usize) {
         match self {
-            Node::RunEnd {
-                ends,
-                values,
-                offset,
-                len,
-            } => runend_bounds(ends, values, *offset, *len, needle),
+            Node::RunEnd(r) => r.bounds(needle),
             // Every stored value is `reference + encoded`, so none lies below
             // the reference.
             Node::FoR { reference, child } => match needle.checked_sub(*reference) {
@@ -742,11 +604,7 @@ impl Node<'_> {
             Node::Primitive(_) => out.push(K::Primitive),
             Node::Constant { .. } => out.push(K::Constant),
             Node::Sequence { .. } => out.push(K::Sequence),
-            Node::RunEnd { ends, values, .. } => {
-                out.push(K::RunEnd);
-                ends.collect_kinds(out);
-                values.collect_kinds(out);
-            }
+            Node::RunEnd(r) => r.collect_kinds(out),
             Node::FoR { child, .. } => {
                 out.push(K::FoR);
                 child.collect_kinds(out);
@@ -792,11 +650,7 @@ impl Node<'_> {
                     c.node.collect_kinds(out);
                 }
             }
-            Node::Dict { codes, values } => {
-                out.push(K::Dict);
-                codes.collect_kinds(out);
-                values.collect_kinds(out);
-            }
+            Node::Dict(d) => d.collect_kinds(out),
             Node::Delta(d) => d.collect_kinds(out),
         }
     }
@@ -812,38 +666,6 @@ fn chunked_for_value_at(references: &Node<'_>, offset: usize, child: &Node<'_>, 
     child
         .value_at(i)
         .wrapping_add(references.value_at((offset + i) / FL_CHUNK))
-}
-
-/// The codes a dictionary holds a needle under, as an equality search over
-/// its values finds them: none, one, or several.
-enum CodeOf {
-    None,
-    One(usize),
-    Several,
-}
-
-impl CodeOf {
-    fn add(&mut self, code: usize) {
-        *self = match self {
-            CodeOf::None => CodeOf::One(code),
-            _ => CodeOf::Several,
-        };
-    }
-}
-
-impl EqSink for CodeOf {
-    fn run(&mut self, codes: Range<usize>) {
-        // Two codes settle it.
-        for code in codes.take(2) {
-            self.add(code);
-        }
-    }
-
-    fn matching<T: Copy + PartialEq>(&mut self, at: usize, values: &[T], needle: T) {
-        for (k, _) in values.iter().enumerate().filter(|&(_, &v)| v == needle) {
-            self.add(at + k);
-        }
-    }
 }
 
 /// The chunks of a [`Node::Chunked`] that the window `start..start + len`
@@ -868,44 +690,6 @@ fn chunk_windows<'n, 'a>(
     })
 }
 
-/// The runs of a [`Node::RunEnd`] that the window `start..start + len`
-/// reaches, in order, each as its offsets in the window and its value: the
-/// first run found once, the rest walked. A run whose end does not pass the
-/// window's position (ends out of order, which only a corrupt file holds)
-/// adds no rows, so no window runs backwards, and ends that no run carries
-/// to the window's end fail the walk.
-///
-/// # Panics
-/// Panics when the runs end before the window does.
-fn runs_in<'n>(
-    ends: &'n Node<'_>,
-    values: &'n Node<'_>,
-    offset: usize,
-    start: usize,
-    len: usize,
-) -> impl Iterator<Item = (Range<usize>, u64)> + 'n {
-    let (first, last) = ((start + offset) as u64, (start + offset + len) as u64);
-    let mut run = partition(ends.len(), |r| ends.value_at(r) <= first);
-    let mut at = first;
-    std::iter::from_fn(move || {
-        (at < last).then(|| {
-            // Ends that stop short of the window's end (a corrupt file's)
-            // would leave `at` short of `last` past the last run.
-            assert!(
-                run < ends.len(),
-                "corrupt run ends: no run reaches the window's end"
-            );
-            let end = ends.value_at(run).clamp(at, last);
-            // Run positions below `last` fit the window's `usize`.
-            let window = (at - first) as usize..(end - first) as usize;
-            let item = (window, values.value_at(run));
-            at = end;
-            run += 1;
-            item
-        })
-    })
-}
-
 /// Position `q` among `len` positions, clamped to `len`. A quotient the index
 /// type cannot hold lies past every position: on a 32-bit target a `u64`
 /// quotient above `u32::MAX` clamps rather than wrapping to its low bits.
@@ -914,156 +698,9 @@ fn clamp_to_len<I: TryFrom<u64> + Ord + Copy>(q: u64, len: I) -> I {
     I::try_from(q).map_or(len, |n| n.min(len))
 }
 
-/// [`Node::bounds`] of a RunEnd node: the needle's first run by one search of
-/// the window's run values, both bounds from `ends`.
-fn runend_bounds(
-    ends: &Node<'_>,
-    values: &Node<'_>,
-    offset: usize,
-    len: usize,
-    needle: u64,
-) -> (usize, usize) {
-    let (first, span) = window_runs(ends, offset, len);
-    let k = search_ascending(span, |k| values.value_at(first + k), needle);
-    // Adjacent runs may repeat a value, so the run past the needle's is
-    // searched for unless the next run already holds a larger value.
-    let past = if k == span || values.value_at(first + k) != needle {
-        k
-    } else if k + 1 == span || values.value_at(first + k + 1) > needle {
-        k + 1
-    } else {
-        k + 1
-            + partition(span - k - 1, |j| {
-                values.value_at(first + k + 1 + j) <= needle
-            })
-    };
-    (
-        run_start(ends, first + k, offset, len),
-        run_start(ends, first + past, offset, len),
-    )
-}
-
-/// The runs overlapping the window `[offset, offset + len)`, as
-/// `(first_run, run_count)`. Sortedness is asserted for the window only, so
-/// run searches must stay inside these runs: a sliced RunEnd keeps its full
-/// children, whose out-of-window values are in unspecified order.
-fn window_runs(ends: &Node<'_>, offset: usize, len: usize) -> (usize, usize) {
-    if len == 0 {
-        return (0, 0);
-    }
-    let nruns = ends.len();
-    // An unsliced node: its last run ends at its length, so every run lies in
-    // the window (the ends ascend).
-    if offset == 0 && nruns > 0 && ends.value_at(nruns - 1) == len as u64 {
-        return (0, nruns);
-    }
-    let first = partition(nruns, |r| ends.value_at(r) <= offset as u64);
-    let last = partition(nruns, |r| ends.value_at(r) <= (offset + len - 1) as u64);
-    (first, (last + 1).min(nruns) - first)
-}
-
-/// First row of run `run` in the sliced coordinate space: runs before it end at
-/// `ends[run - 1] - offset`, clamped into `[0, len]` so a moved offset or a
-/// shortened length (a sliced RunEnd keeps its full ends child) stays in range.
-fn run_start(ends: &Node<'_>, run: usize, offset: usize, len: usize) -> usize {
-    if run == 0 {
-        0
-    } else {
-        (ends.value_at(run - 1) as usize)
-            .saturating_sub(offset)
-            .min(len)
-    }
-}
-
-/// Resolve dictionary `codes` stored in-place in `out` through `values`:
-/// reads primitive or `FoR(Primitive)` values directly without per-element
-/// enum dispatch, and decodes small non-primitive value tables once into a
-/// flat buffer when `out` has enough lookups to amortize it.
-fn resolve_dict_values(values: &Node<'_>, out: &mut [u64]) {
-    let bulk_decode =
-        out.len() >= 16 && values.len() <= out.len().saturating_mul(2) && values.len() <= 65_536;
-    match values {
-        Node::Primitive(w) => {
-            for o in out.iter_mut() {
-                *o = w.get(*o as usize);
-            }
-        }
-        Node::Constant { value, .. } => out.fill(*value),
-        Node::FoR { reference, child } => match child.as_ref() {
-            Node::Primitive(w) => {
-                for o in out.iter_mut() {
-                    *o = reference.saturating_add(w.get(*o as usize));
-                }
-            }
-            _ if bulk_decode => {
-                let mut table = vec![0u64; values.len()];
-                values.read_into(0, &mut table);
-                for o in out.iter_mut() {
-                    *o = table[*o as usize];
-                }
-            }
-            _ => {
-                for o in out.iter_mut() {
-                    *o = values.value_at(*o as usize);
-                }
-            }
-        },
-        _ if bulk_decode => {
-            let mut table = vec![0u64; values.len()];
-            values.read_into(0, &mut table);
-            for o in out.iter_mut() {
-                *o = table[*o as usize];
-            }
-        }
-        _ => {
-            for o in out.iter_mut() {
-                *o = values.value_at(*o as usize);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Run ends that do not ascend (only a corrupt or crafted file holds
-    /// them; Vortex checks their order in debug builds only) never wrap a
-    /// count or a read: a run whose end does not pass the window's position
-    /// adds no rows.
-    /// Run ends that never reach the window's end, under nodes that read
-    /// past their length without a bounds check (constant ends and values,
-    /// only a corrupt file holds them), fail the walk instead of looping
-    /// on the same position forever.
-    #[test]
-    #[should_panic(expected = "corrupt run ends")]
-    fn run_ends_short_of_the_window_panic_rather_than_hang() {
-        let n = Node::RunEnd {
-            ends: Box::new(Node::Constant { value: 3, len: 2 }),
-            values: Box::new(Node::Constant { value: 1, len: 2 }),
-            offset: 5,
-            len: 5,
-        };
-        let mut c = crate::search::Count(0);
-        n.eq_into(0, 5, 1, 0, &mut c);
-    }
-
-    #[test]
-    fn run_ends_out_of_order_count_no_more_than_their_rows() {
-        let (ends, values) = ([9u64, 9, 9, 2, 30], [1u64; 5]);
-        let n = Node::RunEnd {
-            ends: Box::new(Node::Primitive(Words::U64(&ends))),
-            values: Box::new(Node::Primitive(Words::U64(&values))),
-            offset: 5,
-            len: 10,
-        };
-        let mut c = crate::search::Count(0);
-        n.eq_into(0, 10, 1, 0, &mut c);
-        assert_eq!(c.0, 10);
-        let mut out = [0u64; 10];
-        n.read_into(0, &mut out);
-        assert_eq!(out, [1; 10]);
-    }
 
     fn seq(base: u64, multiplier: u64, len: usize) -> Node<'static> {
         Node::Sequence {
@@ -1155,71 +792,6 @@ mod tests {
     }
 
     #[test]
-    fn runend_offset_clamp() {
-        // ends [4, 8, 10] over values [2, 5, 9]; sliced view offset=2 len=6
-        // logical rows: positions 2..8 -> [2, 2, 5, 5, 5, 5]
-        let ends = Node::Primitive(Words::U64(&[4, 8, 10]));
-        let values = Node::Primitive(Words::U64(&[2, 5, 9]));
-        let n = Node::RunEnd {
-            ends: Box::new(ends),
-            values: Box::new(values),
-            offset: 2,
-            len: 6,
-        };
-        assert_eq!((n.lower_bound(2), n.upper_bound(2)), (0, 2));
-        assert_eq!((n.lower_bound(5), n.upper_bound(5)), (2, 6));
-        assert_eq!((n.lower_bound(9), n.upper_bound(9)), (6, 6));
-        assert_eq!(n.value_at(0), 2);
-        assert_eq!(n.value_at(2), 5);
-        assert_eq!(n.value_at(5), 5);
-    }
-
-    #[test]
-    fn runend_bounds_search_once_and_cross_repeated_values() {
-        // ends [2, 3, 6, 7, 9, 12] over values [1, 4, 4, 4, 7, 9]: adjacent
-        // runs repeat 4, which a RunEnd may hold although a writer merges
-        // them. Logical rows: [1, 1, 4, 4, 4, 4, 4, 7, 7, 9, 9, 9].
-        let ends = [2u64, 3, 6, 7, 9, 12];
-        let values = [1u64, 4, 4, 4, 7, 9];
-        let rows: Vec<u64> = values
-            .iter()
-            .zip(ends.iter())
-            .scan(0u64, |start, (&v, &end)| {
-                let run = (*start..end).map(move |_| v);
-                *start = end;
-                Some(run)
-            })
-            .flatten()
-            .collect();
-        // Unsliced, then three windows (one a single run, one ending mid-run).
-        for (offset, len) in [(0usize, 12usize), (2, 6), (3, 4), (8, 1), (5, 0)] {
-            let n = Node::RunEnd {
-                ends: Box::new(Node::Primitive(Words::U64(&ends))),
-                values: Box::new(Node::Primitive(Words::U64(&values))),
-                offset,
-                len,
-            };
-            let window = &rows[offset..offset + len];
-            for needle in (0..=10).chain([u64::MAX]) {
-                let want = (
-                    window.partition_point(|&v| v < needle),
-                    window.partition_point(|&v| v <= needle),
-                );
-                assert_eq!(
-                    n.bounds(needle),
-                    want,
-                    "offset {offset} len {len} needle {needle}"
-                );
-                assert_eq!(
-                    (n.lower_bound(needle), n.upper_bound(needle)),
-                    want,
-                    "offset {offset} len {len} needle {needle}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn chunked_boundary_selection() {
         // chunks [1, 2, 2] and [2, 2, 3]: an equal run spans the boundary
         let a = Node::Primitive(Words::U32(&[1, 2, 2]));
@@ -1244,77 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn dict_bounds_through_permuted_values() {
-        // codes [1, 1, 3, 3, 0, 2, 2] over values [5, 1, 7, 2]
-        // -> logical [1, 1, 2, 2, 5, 7, 7] (sorted; values are not)
-        let codes = Node::Primitive(Words::U8(&[1, 1, 3, 3, 0, 2, 2]));
-        let values = Node::Primitive(Words::U32(&[5, 1, 7, 2]));
-        let n = Node::Dict {
-            codes: Box::new(codes),
-            values: Box::new(values),
-        };
-        assert_eq!(n.len(), 7);
-        assert_eq!((n.lower_bound(0), n.upper_bound(0)), (0, 0));
-        assert_eq!((n.lower_bound(1), n.upper_bound(1)), (0, 2));
-        assert_eq!((n.lower_bound(2), n.upper_bound(2)), (2, 4));
-        assert_eq!((n.lower_bound(3), n.upper_bound(3)), (4, 4));
-        assert_eq!((n.lower_bound(5), n.upper_bound(5)), (4, 5));
-        assert_eq!((n.lower_bound(7), n.upper_bound(7)), (5, 7));
-        assert_eq!((n.lower_bound(8), n.upper_bound(8)), (7, 7));
-        assert_eq!(n.value_at(4), 5);
-        assert_eq!(n.value_at(6), 7);
-    }
-
-    /// Reads sparse over a run-end column's runs take the galloping search
-    /// from the previous row's run rather than the walk over every end
-    /// between the first row and the last: a list spanning more runs than
-    /// four per row read (and at least 64), or more than 65,536 runs. Each
-    /// value is the row's own, for adjacent rows, repeated ones, jumps
-    /// across thousands of runs and the column's last row, at an offset and
-    /// shifted by a base offset.
-    #[test]
-    fn sparse_run_end_reads_find_each_rows_run() {
-        // 100,000 runs of three rows, each valued by its run's number.
-        let runs = 100_000u64;
-        let ends: Vec<u64> = (1..=runs).map(|run| 3 * run).collect();
-        let values: Vec<u64> = (0..runs).collect();
-        let node = Node::RunEnd {
-            ends: Box::new(Node::Primitive(Words::U64(&ends))),
-            values: Box::new(Node::Primitive(Words::U64(&values))),
-            offset: 2,
-            len: 3 * runs as usize - 2,
-        };
-        let last = node.len() - 1;
-        let lists: [(&str, Vec<usize>); 3] = [
-            // About 300 rows over every run: some 333 runs a row.
-            ("every 997th row", (0..=last).step_by(997).collect()),
-            // Ten rows over every run, the first ones in adjacent runs.
-            (
-                "a few rows",
-                vec![0, 1, 2, 3, 3, 3, 4, 10_000, 10_001, last - 4, last],
-            ),
-            // 30,000 rows, under four runs a row, over 70,000 runs.
-            ("every 7th row", (0..210_000).step_by(7).collect()),
-        ];
-        for (shape, indices) in &lists {
-            for base_offset in [0, 1] {
-                let indices: Vec<usize> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&index| index + base_offset <= last)
-                    .collect();
-                let mut out = vec![0u64; indices.len()];
-                node.read_indices_into(&indices, base_offset, &mut out);
-                let want: Vec<u64> = indices
-                    .iter()
-                    .map(|&index| node.value_at(base_offset + index))
-                    .collect();
-                assert_eq!(out, want, "{shape}, base offset {base_offset}");
-            }
-        }
-    }
-
-    #[test]
     fn read_indices_matches_value_at_across_node_kinds() {
         let check = |node: &Node<'_>, indices: &[usize]| {
             let mut out = vec![0u64; indices.len()];
@@ -1324,12 +825,12 @@ mod tests {
         };
 
         // RunEnd with offset
-        let re = Node::RunEnd {
-            ends: Box::new(Node::Primitive(Words::U32(&[3, 7, 10]))),
-            values: Box::new(Node::Primitive(Words::U32(&[10, 20, 30]))),
-            offset: 1,
-            len: 9,
-        };
+        let re = Node::RunEnd(RunEndNode::new(
+            Node::Primitive(Words::U32(&[3, 7, 10])),
+            Node::Primitive(Words::U32(&[10, 20, 30])),
+            1,
+            9,
+        ));
         check(&re, &[0, 1, 2, 5, 5, 6, 8]);
 
         // Sparse with patches
@@ -1347,13 +848,13 @@ mod tests {
         // FoR(Dict) + Slice + Chunked
         let dict = Node::FoR {
             reference: 100,
-            child: Box::new(Node::Dict {
-                codes: Box::new(Node::Primitive(Words::U8(&[0, 2, 1, 2, 0, 1, 2, 0]))),
-                values: Box::new(Node::FoR {
+            child: Box::new(Node::Dict(DictNode::new(
+                Node::Primitive(Words::U8(&[0, 2, 1, 2, 0, 1, 2, 0])),
+                Node::FoR {
                     reference: 5,
                     child: Box::new(Node::Primitive(Words::U32(&[10, 20, 30]))),
-                }),
-            }),
+                },
+            ))),
         };
         check(&dict, &[0, 1, 3, 3, 6, 7]);
         let sliced = Node::Slice {
