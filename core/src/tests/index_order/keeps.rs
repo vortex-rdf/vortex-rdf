@@ -2,6 +2,7 @@
 //! served, and compose with windows, partitions and each other.
 
 use super::*;
+use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 
 /// A keep of a served view filters its rows in the index's order and stays
 /// served: its count sorts no ids, its streams and quads read the kept rows
@@ -176,6 +177,40 @@ struct KeepPaths {
     passed: Vec<usize>,
 }
 
+impl KeepPaths {
+    /// One keep, answered by the pinned code.
+    fn pinned() -> Self {
+        Self {
+            pinned: 1,
+            ..Self::default()
+        }
+    }
+
+    /// One keep, which searched and kept `rows` rows.
+    fn searched(rows: usize) -> Self {
+        Self {
+            searched: vec![rows],
+            ..Self::default()
+        }
+    }
+
+    /// One keep, which located `rows` base rows.
+    fn located(rows: usize) -> Self {
+        Self {
+            located: vec![rows],
+            ..Self::default()
+        }
+    }
+
+    /// One keep, which tested `rows` rows.
+    fn passed(rows: usize) -> Self {
+        Self {
+            passed: vec![rows],
+            ..Self::default()
+        }
+    }
+}
+
 fn keep_paths(rec: &Recorder) -> KeepPaths {
     KeepPaths {
         pinned: rec.count(&Event::ServedKeepPinned),
@@ -204,6 +239,26 @@ async fn keep_recorded(
     let rec = Recorder::start();
     let kept = view.keep(column, keep).await.unwrap();
     (kept, keep_paths(&rec))
+}
+
+/// That a keep of a served view answered as `want` says (`paths`, from
+/// [`keep_recorded`]) and `kept` holds `expected`, the rows brute force
+/// keeps, in the view's order: read, counted, and served by `component`
+/// when it kept any.
+async fn assert_kept(
+    kept: &VortexRdfStore,
+    paths: KeepPaths,
+    want: KeepPaths,
+    expected: &[[TermCode; 4]],
+    component: &str,
+    tag: &str,
+) {
+    assert_eq!(paths, want, "{tag}: the access path");
+    assert_eq!(window_rows(kept).await, expected, "{tag}: the rows");
+    if !expected.is_empty() {
+        assert_eq!(served_component(kept), Some(component), "{tag}: served");
+        assert_eq!(kept.size().await.unwrap(), expected.len(), "{tag}: size");
+    }
 }
 
 /// The quads of `modular_quads(20_000, 7, 11)` (the [`served_stores`]' data)
@@ -259,19 +314,8 @@ async fn object_keeps_search_the_predicate_run() {
                     let tag = format!("{residency}, {written}, {shape}: {keep:?}");
                     let (kept, paths) = keep_recorded(&view, QuadColumn::O, &keep).await;
                     let expected = kept_of(&rows, QuadColumn::O, &keep);
-                    assert_eq!(
-                        paths,
-                        KeepPaths {
-                            searched: vec![expected.len()],
-                            ..KeepPaths::default()
-                        },
-                        "{tag}: searched, no row tested"
-                    );
-                    assert_eq!(window_rows(&kept).await, expected, "{tag}");
-                    if !expected.is_empty() {
-                        assert_eq!(served_component(&kept), Some("index:posg"), "{tag}");
-                        assert_eq!(kept.size().await.unwrap(), expected.len(), "{tag}");
-                    }
+                    let searched = KeepPaths::searched(expected.len());
+                    assert_kept(&kept, paths, searched, &expected, "index:posg", &tag).await;
                 }
             }
         }
@@ -338,20 +382,8 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
                     let expected = kept_of(&rows, QuadColumn::S, &keep);
                     // Every row of the predicate's subjects among the codes
                     // is located, in the view or not, deleted or not.
-                    let located = keep.set_len_in(&subjects);
-                    assert_eq!(
-                        paths,
-                        KeepPaths {
-                            located: vec![located],
-                            ..KeepPaths::default()
-                        },
-                        "{tag}: located, no row tested"
-                    );
-                    assert_eq!(window_rows(&kept).await, expected, "{tag}");
-                    if !expected.is_empty() {
-                        assert_eq!(served_component(&kept), Some("index:posg"), "{tag}");
-                        assert_eq!(kept.size().await.unwrap(), expected.len(), "{tag}");
-                    }
+                    let located = KeepPaths::located(keep.set_len_in(&subjects));
+                    assert_kept(&kept, paths, located, &expected, "index:posg", &tag).await;
                 }
             }
             // More codes than cost less to locate than testing the view's
@@ -359,19 +391,10 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
             // them) is tested.
             let many = Keep::set(subject_codes(&want).into_iter().step_by(2));
             let (kept, paths) = keep_recorded(&p, QuadColumn::S, &many).await;
-            assert_eq!(
-                paths,
-                KeepPaths {
-                    passed: vec![subjects.len()],
-                    ..KeepPaths::default()
-                },
-                "{residency}, {written}: a dense set is tested row by row"
-            );
-            assert_eq!(
-                window_rows(&kept).await,
-                kept_of(&want, QuadColumn::S, &many),
-                "{residency}, {written}: a dense set"
-            );
+            let tag = format!("{residency}, {written}: a dense set, tested row by row");
+            let expected = kept_of(&want, QuadColumn::S, &many);
+            let passed = KeepPaths::passed(subjects.len());
+            assert_kept(&kept, paths, passed, &expected, "index:posg", &tag).await;
         }
     }
 }
@@ -470,18 +493,8 @@ async fn subject_keeps_search_runs_sorted_by_subject() {
                 let tag = format!("{residency}, {shape}: {keep:?}");
                 let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
                 let expected = kept_of(&rows, QuadColumn::S, &keep);
-                assert_eq!(
-                    paths,
-                    KeepPaths {
-                        searched: vec![expected.len()],
-                        ..KeepPaths::default()
-                    },
-                    "{tag}: searched, no row tested"
-                );
-                assert_eq!(window_rows(&kept).await, expected, "{tag}");
-                if !expected.is_empty() {
-                    assert_eq!(served_component(&kept), Some(component), "{tag}");
-                }
+                let searched = KeepPaths::searched(expected.len());
+                assert_kept(&kept, paths, searched, &expected, component, &tag).await;
             }
         }
     }
@@ -502,18 +515,15 @@ async fn keeps_on_a_pinned_column_take_the_view_or_nothing() {
         ] {
             let tag = format!("{residency}: {keep:?}");
             let (kept, paths) = keep_recorded(&p, QuadColumn::P, &keep).await;
-            assert_eq!(
+            assert_kept(
+                &kept,
                 paths,
-                KeepPaths {
-                    pinned: 1,
-                    ..KeepPaths::default()
-                },
-                "{tag}"
-            );
-            assert_eq!(window_rows(&kept).await, expected, "{tag}");
-            if !expected.is_empty() {
-                assert_eq!(served_component(&kept), Some("index:posg"), "{tag}");
-            }
+                KeepPaths::pinned(),
+                &expected,
+                "index:posg",
+                &tag,
+            )
+            .await;
         }
     }
 }
@@ -569,19 +579,12 @@ fn catalogue_quads(products: usize) -> Vec<Quad> {
 #[tokio::test]
 async fn keeps_of_a_catalogue_follow_brute_force() {
     let quads = catalogue_quads(3_000);
-    let copy = || vec![IndexType::SecondaryByCopy];
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, copy()).await;
-    let stores = [
-        (
-            "built in memory",
-            built_store(quads.clone(), LayoutStrategy::Dictionary, copy()).await,
-        ),
-        (
-            "read into memory",
-            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
-        ),
-        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
-    ];
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
     let (feature, kind) = (iri("feature"), iri("type"));
     let f03 = plain_literal("feature 03");
     // Product 3's features: 21, 32, 03 and 14; its first is deleted.
@@ -665,8 +668,9 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                         Keep::Set(codes) => codes.len(),
                         Keep::Range(..) => 0,
                     };
-                    let searchable = codes * 512 <= size + 8192;
-                    let locatable = |lookups: usize| lookups * 2048 <= size + 8192;
+                    let searchable = cheaper_than_pass(codes, SEARCHED_CODE_ROWS, size);
+                    let locatable =
+                        |lookups: usize| cheaper_than_pass(lookups, LOCATED_CODE_ROWS, size);
                     let sorted = matches!(
                         (shape, column),
                         ("?s feature ?o", QuadColumn::O)

@@ -16,7 +16,7 @@
 //! ([`SortedColumn`]), and every rule that weighs a lookup against the pass
 //! is in `cost.rs`.
 
-pub(in crate::store::query) mod cost;
+pub(crate) mod cost;
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;

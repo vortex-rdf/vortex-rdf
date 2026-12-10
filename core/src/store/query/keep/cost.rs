@@ -18,13 +18,13 @@ const PASS_FIXED_ROWS: usize = 8192;
 /// What one code of a set costs searched in the view's run, in rows of the
 /// pass: a binary search of the run for each of its bounds, through the
 /// copy's probes.
-pub(in crate::store::query) const SEARCHED_CODE_ROWS: usize = 512;
+pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
 
 /// What one subject, and one of its located rows, costs located in the base
 /// and found in the copy, in rows of the pass: binary searches of the base
 /// for the subject and each pinned column, a point read of each free key,
 /// and a binary search of the run for each.
-pub(in crate::store::query) const LOCATED_CODE_ROWS: usize = 2048;
+pub(crate) const LOCATED_CODE_ROWS: usize = 2048;
 
 /// Whether `lookups` lookups costing `cost` rows of the pass each cost less
 /// than a pass over the view's `rows` rows, its fixed cost included. The
@@ -32,7 +32,7 @@ pub(in crate::store::query) const LOCATED_CODE_ROWS: usize = 2048;
 /// pass, over views of 1,000 to 32,000 rows in memory and on file, so a
 /// lookup taken beats the pass by a margin: a search allows 16 codes plus
 /// one per 512 rows, a location 4 plus one per 2,048.
-pub(in crate::store::query) fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
+pub(crate) fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
 }
 

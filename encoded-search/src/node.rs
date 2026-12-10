@@ -1265,6 +1265,55 @@ mod tests {
         assert_eq!(n.value_at(6), 7);
     }
 
+    /// Reads sparse over a run-end column's runs take the galloping search
+    /// from the previous row's run rather than the walk over every end
+    /// between the first row and the last: a list spanning more runs than
+    /// four per row read (and at least 64), or more than 65,536 runs. Each
+    /// value is the row's own, for adjacent rows, repeated ones, jumps
+    /// across thousands of runs and the column's last row, at an offset and
+    /// shifted by a base offset.
+    #[test]
+    fn sparse_run_end_reads_find_each_rows_run() {
+        // 100,000 runs of three rows, each valued by its run's number.
+        let runs = 100_000u64;
+        let ends: Vec<u64> = (1..=runs).map(|run| 3 * run).collect();
+        let values: Vec<u64> = (0..runs).collect();
+        let node = Node::RunEnd {
+            ends: Box::new(Node::Primitive(Words::U64(&ends))),
+            values: Box::new(Node::Primitive(Words::U64(&values))),
+            offset: 2,
+            len: 3 * runs as usize - 2,
+        };
+        let last = node.len() - 1;
+        let lists: [(&str, Vec<usize>); 3] = [
+            // About 300 rows over every run: some 333 runs a row.
+            ("every 997th row", (0..=last).step_by(997).collect()),
+            // Ten rows over every run, the first ones in adjacent runs.
+            (
+                "a few rows",
+                vec![0, 1, 2, 3, 3, 3, 4, 10_000, 10_001, last - 4, last],
+            ),
+            // 30,000 rows, under four runs a row, over 70,000 runs.
+            ("every 7th row", (0..210_000).step_by(7).collect()),
+        ];
+        for (shape, indices) in &lists {
+            for base_offset in [0, 1] {
+                let indices: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&index| index + base_offset <= last)
+                    .collect();
+                let mut out = vec![0u64; indices.len()];
+                node.read_indices_into(&indices, base_offset, &mut out);
+                let want: Vec<u64> = indices
+                    .iter()
+                    .map(|&index| node.value_at(base_offset + index))
+                    .collect();
+                assert_eq!(out, want, "{shape}, base offset {base_offset}");
+            }
+        }
+    }
+
     #[test]
     fn read_indices_matches_value_at_across_node_kinds() {
         let check = |node: &Node<'_>, indices: &[usize]| {
