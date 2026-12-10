@@ -8,8 +8,10 @@
 # own Cargo.lock, runs its tests, then benches. The crate declares no version,
 # so cargo never publishes it, and a release only refreshes that lock's entries
 # for the main workspace's crates (scripts/update-changelog.sh). A lock gone
-# stale against core's dependencies fails the lint job (scripts/ci-check.sh);
-# refresh it with `cargo update -w --manifest-path bench-compare/Cargo.toml`.
+# stale against core's dependencies, or one that puts bindgen on a different syn
+# from its prettyplease, fails the lint job
+# (scripts/check-bench-compare-lock.sh); refresh a stale one with
+# `cargo update -w --manifest-path bench-compare/Cargo.toml`.
 [workspace]
 
 [package]

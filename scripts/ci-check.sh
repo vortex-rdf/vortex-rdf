@@ -95,9 +95,9 @@ job_docs() {
 
 job_lint() {
   run cargo fmt --check
-  # Proves bench-compare's lock still resolves against core's dependencies; builds nothing.
-  info "cargo metadata --locked --manifest-path bench-compare/Cargo.toml --format-version 1"
-  cargo metadata --locked --manifest-path bench-compare/Cargo.toml --format-version 1 > /dev/null
+  # Proves bench-compare's lock still resolves against core's dependencies, and
+  # that its bindgen builds on prettyplease's syn; builds nothing.
+  run scripts/check-bench-compare-lock.sh
   run cargo clippy --workspace --all-targets -- -D warnings
   # Core's other build configuration: the wasm bindings take it without
   # `file-io`, a dead-code surface of its own (items only reachable through
