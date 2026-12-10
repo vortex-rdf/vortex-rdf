@@ -210,10 +210,26 @@ pub(crate) async fn point_filter_ids(
     let Some(eqs) = filter.eqs() else {
         return Ok(None);
     };
-    let splits = file.splits()?;
-    if !Footprint::of(ids, &splits).sparse(POINT_READ_ROWS) {
+    if !points_fit(file, ids)? {
         return Ok(None);
     }
+    eqs_at_points(file, eqs, ids).await
+}
+
+/// Whether `ids` (ascending) are few enough to read point by point: at most
+/// one per [`POINT_READ_ROWS`] rows of the splits holding them.
+fn points_fit(file: &NativeStoreFile, ids: &[RowId]) -> Result<bool> {
+    Ok(Footprint::of(ids, &file.splits()?).sparse(POINT_READ_ROWS))
+}
+
+/// The ids of `ids` whose rows hold every code of `eqs`, read point by point
+/// ([`point_filter_ids`] once [`points_fit`] holds). `None` when a column
+/// has no chunk probes.
+async fn eqs_at_points(
+    file: &NativeStoreFile,
+    eqs: &CodeEqs,
+    ids: &Buffer<RowId>,
+) -> Result<Option<Buffer<RowId>>> {
     let Some(checks) = eqs
         .iter()
         .map(|(col, code)| Some((file.column_chunks(col.as_ref())?, code)))
@@ -241,16 +257,20 @@ pub(crate) async fn kept_point_ids(
     column: &'static str,
     admits: impl Fn(TermCode) -> bool,
 ) -> Result<Option<Vec<RowId>>> {
-    let splits = file.splits()?;
-    if !Footprint::of(ids, &splits).sparse(POINT_READ_ROWS) {
+    if !points_fit(file, ids)? {
         return Ok(None);
     }
     let ids = match filter {
         None => ids.clone(),
-        Some(filter) => match point_filter_ids(file, filter, ids).await? {
-            Some(ids) => ids,
-            None => return Ok(None),
-        },
+        Some(filter) => {
+            let Some(eqs) = filter.eqs() else {
+                return Ok(None);
+            };
+            match eqs_at_points(file, eqs, ids).await? {
+                Some(ids) => ids,
+                None => return Ok(None),
+            }
+        }
     };
     if ids.is_empty() {
         return Ok(Some(Vec::new()));

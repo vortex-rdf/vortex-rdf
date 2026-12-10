@@ -59,29 +59,25 @@ impl VortexRdfStore {
             }
             None => {
                 let selected = selection.len(row_count);
-                let ids =
+                let (ids, how) =
                     match Self::keep_by_points(file, filter, &selection, column, keep, selected)
                         .await?
                     {
-                        Some(ids) => ids,
+                        Some(ids) => (ids, "read point by point at"),
                         None => {
-                            file_filter::kept_file_rows(
+                            let ids = file_filter::kept_file_rows(
                                 file,
                                 filter,
                                 &selection,
                                 column.name(),
                                 keep.chunk_test(selected),
                             )
-                            .await?
+                            .await?;
+                            (ids, "tested in one pass over")
                         }
                     };
                 let narrowed = selection.narrow_to_ids(ids, selected);
-                debug::step!(
-                    t,
-                    "[keep] {:?} tested in one pass over {} file rows",
-                    column,
-                    selected
-                );
+                debug::step!(t, "[keep] {:?} {} {} file rows", column, how, selected);
                 (FileFilter::None, narrowed)
             }
         };
