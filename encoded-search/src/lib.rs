@@ -181,7 +181,9 @@ impl<'a> SortedProbe<'a> {
     /// `out`: what [`Self::value_at`] reads at each index, with the work the
     /// indices share done once (a run-end column's first run found once and
     /// the runs walked, a patched column's patches searched once, a chunked
-    /// column's chunks found once each). Needs no sort order.
+    /// column's chunks found once each, a dictionary's compressed values
+    /// decoded once over the range of codes the read spans). Needs no sort
+    /// order.
     ///
     /// # Panics
     /// Panics if `start + out.len() > self.len()`.
