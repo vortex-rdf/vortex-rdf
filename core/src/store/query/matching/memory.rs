@@ -9,7 +9,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use web_time::Instant;
 
-use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids, graph_holds_every_row};
+use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids};
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
@@ -30,9 +30,7 @@ impl VortexRdfStore {
     /// the view's base: the prefix probe
     /// ([`prefix_probe`](Self::prefix_probe)), secondary-index routing and
     /// the residual column filter ([`residual_narrow`](Self::residual_narrow)),
-    /// each narrowing the selection in base row ids, after a bound graph
-    /// every quad of the base is in has left the pattern
-    /// ([`graph_holds_every_row`]). The ids are computed
+    /// each narrowing the selection in base row ids. The ids are computed
     /// here, except that an index resolution that is the view's sole
     /// restriction leaves them pending (`LazyRowIds`) when its plan serves
     /// the view's reads, or when the caller only counts or windows the view
@@ -77,23 +75,6 @@ impl VortexRdfStore {
         // The components still to be resolved. Each fast path below
         // clears the one it answers, since its ids already satisfy it.
         let mut pat = pattern;
-        // A graph that every quad of the base is in constrains nothing. Kept,
-        // it is checked inside a serving index's run or left to the residual,
-        // and either way the view loses the index's serve plan.
-        if let Some(graph) = pat.graph
-            && graph_holds_every_row(
-                memory
-                    .zones
-                    .of_column(schema::PRIMARY_COLUMNS[3])
-                    .and_then(|zones| zones.column_bounds()),
-                codes,
-                graph,
-            )?
-        {
-            observe!(GraphImplied);
-            pat.graph = None;
-            debug::step!(t, "[match_pattern] In-memory graph of every quad dropped");
-        }
         let (selection, prefix_narrowed) =
             Self::prefix_probe(&struct_arr, base, probes, codes, &mut pat, selection, t)?;
 

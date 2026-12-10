@@ -217,9 +217,27 @@ so its stages can only *define* a filter and a selection for the next scan
 ([§7](#7-the-file-path)), and the arm is async because its chunk probes and
 index locates may fetch segments.
 
+Before it dispatches, `match_base` drops **a graph every quad of the base is
+in** from the pattern: it constrains nothing. The backend keeps the exact
+bounds of the base's graph column
+([`column_bounds`](../core/src/store/view/mod.rs#L76): an in-memory base's
+zone map, a file's footer), and when both are the bound graph's code
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L321)), every row of the
+base is in that graph, whatever rows the view selects or its tombstones hide.
+Kept, the graph would be a term an index's run does not answer: in memory it
+is checked inside a serving index's run or compared by stage 3, which costs
+the view its serve plan ([§6.4](#64-keeping-or-dropping-the-serve-plan)); on
+file a copy's serve plan drops its `row_range` and filters the index child
+([§8.2](#82-secondarybycopy--two-sorted-quad-copies)). Every quad of the
+running example is in `""`, so there `(? a ? "")` is matched as `(? a ? ?)`
+and `(? ? ? "")` as `(? ? ? ?)`. The tail is matched with the whole pattern
+([§2](#2-top-level-base-and-tail-are-matched-independently)), so its quads of
+another graph stay out. The string layouts keep no bounds for their graph
+column, and keep the graph.
+
 ```mermaid
 flowchart LR
-    A["match_base"] --> B{"Backend"}
+    A["match_base"] --> G["drop a bound graph<br/>every base quad is in"] --> B{"Backend"}
     B -- "InMemory" --> C["match_base_in_memory (sync)"]
     B -- "File" --> D["match_base_file (async)"]
 ```
@@ -228,7 +246,7 @@ flowchart LR
 
 ## 6. The in-memory path
 
-[`match_base_in_memory`](../core/src/store/query/matching/memory.rs#L46) runs four stages
+[`match_base_in_memory`](../core/src/store/query/matching/memory.rs#L44) runs four stages
 over the base `StructArray`. Each one asks the same two questions — *can I answer
 part of this pattern cheaply?* and *which rows survive?* — narrowing the shared
 `RowSelection` and clearing whatever pattern components it answered, so the next
@@ -241,25 +259,9 @@ search them in place through the cached encoded-search probes. No stage
 decompresses a column; a match decodes nothing but the rows a mask scan has to
 compare ([§6.3](#63-residual-column-filtering)).
 
-**A graph every quad is in** constrains nothing, so the prelude drops it from
-the pattern: the graph column's zone map keeps the column's exact bounds
-([`column_bounds`](../core/src/zone_stats/zone_map.rs#L176)), and when both
-are the bound graph's code
-([`graph_holds_every_row`](../core/src/store/query/matching/mod.rs#L254)),
-every row of the base is in that graph, whatever rows the view selects or
-its tombstones hide. Kept, the graph would be checked inside a serving
-index's run or compared by stage 3, and either costs the view its serve plan
-([§6.4](#64-keeping-or-dropping-the-serve-plan)). Every quad of the running
-example is in `""`, so there `(? a ? "")` is matched as `(? a ? ?)` and
-`(? ? ? "")` as `(? ? ? ?)`. The tail is matched with the whole pattern
-([§2](#2-top-level-base-and-tail-are-matched-independently)), so its quads of
-another graph stay out. The string layouts keep no zone map, and keep the
-graph. A file match drops such a graph the same way, from the bounds the
-file's footer keeps ([§7](#7-the-file-path)).
-
 ```mermaid
 flowchart TD
-    S0["<b>Prelude</b> — take the base as a struct, materialize a chained view's deferred ids (those that name<br/>no pattern, §11), remember whether this view started unrestricted, and drop a bound graph<br/>every quad of the base is in"] --> S1
+    S0["<b>Prelude</b> — take the base as a struct, materialize a chained view's deferred ids (those that name<br/>no pattern, §11), and remember whether this view started unrestricted"] --> S1
 
     S1{"<b>Stage 1</b><br/>Is the subject bound?"}
     S1 -- "yes — binary-search its rows, then each further bound role in<br/>(p, o, g) order inside it, and keep only those rows" --> S2
@@ -287,11 +289,11 @@ Each stage in the code, and where the details are below:
 
 | Stage | Code | Details |
 |---|---|---|
-| Prelude | [`memory.rs:54-96`](../core/src/store/query/matching/memory.rs#L54-L96 "MemoryBase"), [`graph_holds_every_row`](../core/src/store/query/matching/mod.rs#L254) | [§6](#6-the-in-memory-path) |
-| 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L213), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
-| 2 · secondary-index routing | [`memory.rs:100-161`](../core/src/store/query/matching/memory.rs#L100-L161 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L474), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L234) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:163-179`](../core/src/store/query/matching/memory.rs#L163-L179 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L295), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L883) | [§6.3](#63-residual-column-filtering) |
-| 4 · finalize | [`memory.rs:181-188`](../core/src/store/query/matching/memory.rs#L181-L188 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
+| Prelude | [`memory.rs:52-78`](../core/src/store/query/matching/memory.rs#L52-L78 "MemoryBase") | [§6](#6-the-in-memory-path) |
+| 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L194), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
+| 2 · secondary-index routing | [`memory.rs:100-161`](../core/src/store/query/matching/memory.rs#L81-L142 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L474), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L250) | [§6.2](#62-secondary-index-routing) |
+| 3 · residual column filtering | [`memory.rs:163-179`](../core/src/store/query/matching/memory.rs#L144-L160 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L276), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L883) | [§6.3](#63-residual-column-filtering) |
+| 4 · finalize | [`memory.rs:181-188`](../core/src/store/query/matching/memory.rs#L162-L169 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
 
@@ -648,7 +650,7 @@ and never sorted ([§11](#11-chained-matches),
 
 ## 7. The file path
 
-[`match_base_file`](../core/src/store/query/matching/file.rs#L34) composes the same
+[`match_base_file`](../core/src/store/query/matching/file.rs#L31) composes the same
 restrictions as the in-memory path, but **leaves the rows to the next scan**:
 each stage decides what that scan will do, and the result is a filter
 expression plus a row selection. The match itself reads only what those
@@ -658,19 +660,9 @@ deferred), a chained view's pending ids (unless they name their pattern,
 [§11](#11-chained-matches)), the zone-map statistics that prune, and stage
 5's point reads.
 
-**A graph every quad is in** leaves the pattern first, as in memory
-([§6](#6-the-in-memory-path)): the file's footer keeps the graph column's
-exact bounds ([`footer_bounds`](../core/src/zone_stats/zone_map.rs#L335)),
-and when both are the bound graph's code
-([`graph_holds_every_row`](../core/src/store/query/matching/mod.rs#L254)) the
-prelude drops it. Kept, the graph is a term the located run does not answer:
-a copy's serve plan then drops its `row_range` and filters the index child
-([§8.2](#82-secondarybycopy--two-sorted-quad-copies)). On a one-graph file
-`?P?G` is matched as `?P??`.
-
 ```mermaid
 flowchart TD
-    F0["<b>Prelude</b> — take the filter, selection and tombstones this view already<br/>carries from earlier matches, and drop a bound graph every quad of the file is in;<br/>every stage below only adds to them"] --> F1
+    F0["<b>Prelude</b> — take the filter, selection and tombstones this view already<br/>carries from earlier matches; every stage below only adds to them"] --> F1
 
     F1{"<b>Stage 1</b><br/>Is the subject bound, on a sorted file, and does it probe as a code?"}
     F1 -- "yes — binary-search the subject column's encoded chunks for its exact<br/>row range, then each bound role behind it inside that range, and drop<br/>what was answered from the pattern" --> F2
@@ -708,12 +700,12 @@ Each stage in the code, and where the details are below:
 
 | Stage | Code | Details |
 |---|---|---|
-| Prelude | [`file.rs:42-58`](../core/src/store/query/matching/file.rs#L42-L58 "existing_filter"), [`graph_holds_every_row`](../core/src/store/query/matching/mod.rs#L254), [`footer_bounds`](../core/src/zone_stats/zone_map.rs#L335) | [§7](#7-the-file-path) |
-| 1 · subject chunk probe and prefix | [`file.rs:59-65`](../core/src/store/query/matching/file.rs#L59-L65 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L238), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L21), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L44) | [§7.1](#71-subject-chunk-probe) |
-| 2 · secondary-index routing | [`file.rs:66-79`](../core/src/store/query/matching/file.rs#L66-L79 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L501) | [§8](#8-the-index-resolvers) |
-| 3 · pushed-down filter | [`file.rs:25-105`](../core/src/store/query/matching/file.rs#L25-L105 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:84-85`](../core/src/store/query/matching/file.rs#L84-L85 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L234) and [`file.rs:169-183`](../core/src/store/query/matching/file.rs#L169-L183 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L266), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L831) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
-| 5 · filter at sparse ids | [`file.rs:185-200`](../core/src/store/query/matching/file.rs#L185-L200 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L205) | [§7.3](#73-what-ends-up-on-the-view) |
+| Prelude | [`file.rs:42-44`](../core/src/store/query/matching/file.rs#L42-L44 "existing_filter") | [§7](#7-the-file-path) |
+| 1 · subject chunk probe and prefix | [`file.rs:59-65`](../core/src/store/query/matching/file.rs#L45-L51 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L224), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L21), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L44) | [§7.1](#71-subject-chunk-probe) |
+| 2 · secondary-index routing | [`file.rs:66-79`](../core/src/store/query/matching/file.rs#L52-L65 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L501) | [§8](#8-the-index-resolvers) |
+| 3 · pushed-down filter | [`file.rs:25-105`](../core/src/store/query/matching/file.rs#L22-L91 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:84-85`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L250) and [`file.rs:169-183`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L252), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L831) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 5 · filter at sparse ids | [`file.rs:185-200`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L205) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
 stage narrows a `RowSelection` directly; here stage 3 can only *describe* the
@@ -1104,7 +1096,7 @@ indexes. `→` reads "then".
 | `S?O?` / `S??G` | prefix probe narrows by the subject; residual scan of `o` (or `g`) over the range — index routing skipped entirely if the range is < 4096 rows | same | same |
 
 A bound graph that every quad of the base is in leaves the pattern first
-([§6](#6-the-in-memory-path)): on a one-graph store `???G`, `?P?G`, `?POG`
+([§5](#5-stage-c--backend-dispatch)): on a one-graph store `???G`, `?P?G`, `?POG`
 and `??OG` are matched as `????`, `?P??`, `?PO?` and `??O?`, and `S??G` as
 `S???`.
 
@@ -1127,7 +1119,7 @@ and the object of a `TypedObject` store expands into 2–4 residual equalities.
 | `SP??` … `SPOG` | subject chunk probe, then the prefix behind it → exact `Range`, nothing residual; index routing skipped when the range is < 4096 rows | same | same |
 
 A bound graph that every quad of the file is in leaves the pattern first
-([§7](#7-the-file-path)): on a one-graph file `???G` and `?POG` are matched
+([§5](#5-stage-c--backend-dispatch)): on a one-graph file `???G` and `?POG` are matched
 as `????` and `?PO?`.
 
 Under the string layouts the subject chunk probe and both indexes' `locate_component_run`
@@ -1162,7 +1154,7 @@ or a stream reads its graph column.
   (`ViewSelection::Pending`'s `matches`; a narrower run costs less to compute than
   the pattern's terms cost to copy, `CHAIN_MIN_ROWS`). A match chained on such
   a view is **one match of both patterns** over every base row
-  ([`match_both`](../core/src/store/query/matching/mod.rs#L184)): the pending ids
+  ([`match_both`](../core/src/store/query/matching/mod.rs#L200)): the pending ids
   are never computed, and two roles one index orders together are one run of
   it. A view built for its rows gets the ids in base order with no serve plan,
   as a chained match on an un-narrowed view leaves them; one only counted or
@@ -1256,7 +1248,7 @@ instead: filling costs it a few thousand instructions, more than the values
 so few rows skip. A window over such a filter
 ([§16.2](#162-window-size_capped-exists)), whether it keeps the filter's
 masks or resolves the filter into its matches' ids, keeps the filter's
-equalities ([`FileFilter`](../core/src/store/view/mod.rs#L135)): its reads
+equalities ([`FileFilter`](../core/src/store/view/mod.rs#L151)): its reads
 by id, one-shot or streamed, read only the free columns and fill the pinned
 ones in the same way, a point read only from 64 rows. `quads_vec` and `shared_quads_vec` read and decode a take or a
 projection split by split, spawning the split reads when there is more than
@@ -1317,11 +1309,11 @@ file run) and a rid-only scan of the index child otherwise.
 
 | Constant | Value | Defined in | Meaning |
 |---|---|---|---|
-| `INDEX_ROUTING_MIN_ROWS` | 4096 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L284) | an already-narrowed view below this skips index routing |
+| `INDEX_ROUTING_MIN_ROWS` | 4096 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L277) | an already-narrowed view below this skips index routing |
 | `TYPED_EQ_MAX_ROWS` | 4096 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L216) | selection size above which the typed row loop declines to the vectorized mask scan for a lone residual equality |
 | `TYPED_PROBE_MAX_ROWS` | 256 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L225) | the same for any set that binds a column through an encoded-search probe, read a row at a time: the mask scan costs less from about 256 rows of a range and 512 of scattered ids |
 | `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L14) | the first piece of a residual compare left pending for a count or a window, and of a file filter's early-exit loop, each piece after four times the one before; a selection this wide or narrower is compared eagerly |
-| `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L278) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§11](#11-chained-matches)) |
+| `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L271) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§11](#11-chained-matches)) |
 
 The point-read thresholds (`POINT_GATHER_MAX_ROWS`, `POINT_READ_ROWS`,
 `POINT_KEEP_MAX_ROWS`, `POINT_IDS_PER_SPLIT`, `TAKE_ROWS`) are in [file-format.md §11](file-format.md#11-constants).
@@ -1404,7 +1396,7 @@ that installs a `log` logger sees the same lines; what each one means:
 |---|---|
 | `Prepared pattern codes` | [§3](#3-stage-a--prepare_pattern) — the witness is built, bound terms resolved |
 | `Layout proved the pattern unmatchable` | [§4](#4-stage-b--the-provable-emptiness-gate) — a term has no code; the match ends |
-| `In-memory graph of every quad dropped` / `File graph of every quad dropped` | [§6](#6-the-in-memory-path) / [§7](#7-the-file-path) — the bound graph constrains nothing |
+| `Graph of every base quad dropped` | [§5](#5-stage-c--backend-dispatch) — the bound graph constrains nothing |
 | `In-memory subject bounded by binary search` / `File subject bounded by chunk probe` | [§6.1](#61-prefix-probe) / [§7.1](#71-subject-chunk-probe) |
 | `File prefix of N more roles bounded by chunk probes` | [§7.1](#71-subject-chunk-probe) — `p`, `o`, `g` narrowed inside the subject run |
 | `In-memory prefix of N more roles bounded by binary search` | [§6.1](#61-prefix-probe) — `p`, `o`, `g` narrowed inside the subject run |

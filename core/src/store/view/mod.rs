@@ -69,6 +69,22 @@ pub(crate) enum Backend {
     File(FileBase),
 }
 
+impl Backend {
+    /// The exact `(min, max)` of the base's whole code column `column`: an
+    /// in-memory base's zone map keeps them, as a file's footer does. `None`
+    /// for a column without them (a string layout's).
+    pub(crate) fn column_bounds(&self, column: &str) -> Option<(u64, u64)> {
+        match self {
+            Backend::InMemory(memory) => memory
+                .zones
+                .of_column(column)
+                .and_then(|zones| zones.column_bounds()),
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => crate::zone_stats::zone_map::footer_bounds(&base.file, column),
+        }
+    }
+}
+
 /// An in-memory base: the array, the index components and probes held
 /// beside it, and the serve plan of a served view.
 #[derive(Clone)]
