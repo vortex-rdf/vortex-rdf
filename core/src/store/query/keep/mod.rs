@@ -13,8 +13,10 @@
 //! the rows the pending filter leaves. A served view's keep stays served
 //! (`query/served/keep.rs`). Every keep that locates its rows by binary
 //! search searches through one handle, whichever backend holds the column
-//! ([`SortedColumn`]).
+//! ([`SortedColumn`]), and every rule that weighs a lookup against the pass
+//! is in `cost.rs`.
 
+pub(in crate::store::query) mod cost;
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;

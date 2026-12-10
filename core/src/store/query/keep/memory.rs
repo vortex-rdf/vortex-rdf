@@ -12,6 +12,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
+use super::cost::{KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
 use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
 use crate::error::Result;
@@ -20,7 +21,7 @@ use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
 use crate::store::resident::cached_code_primitive;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
-use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection, point_sized};
+use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
 use crate::store::{MemoryBase, VortexRdfStore};
 
 impl VortexRdfStore {
@@ -184,28 +185,6 @@ impl VortexRdfStore {
     }
 }
 
-/// Whether searching `window` (a run of the sorted base that the keep's
-/// column orders) for the rows `keep` admits costs less than a pass over
-/// the `selected` rows they stand in for: a range is always two lower
-/// bounds; a set's searches, one bounded search per code, are counted in
-/// probe reads, against a pass that reads each row through the probe when
-/// point-sized and decodes them when wider, a probe read costing
-/// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows.
-fn searches_cost_less(keep: &Keep, window: &Range<usize>, selected: usize) -> bool {
-    let Keep::Set(codes) = keep else {
-        return true;
-    };
-    let searches = codes
-        .len()
-        .saturating_mul(window.len().max(1).ilog2() as usize + 1);
-    let pass = if point_sized(selected as u64) {
-        selected
-    } else {
-        selected / KEEP_DECODE_ROWS_PER_ID
-    };
-    searches < pass
-}
-
 /// The positions of `codes` the keep admits, as a mask over them.
 fn keep_mask(codes: &[TermCode], test: &KeepTest) -> vortex_mask::Mask {
     vortex_mask::Mask::from_indices(
@@ -234,12 +213,6 @@ const KEEP_PIECE_ROWS: usize = 1 << 16;
 /// through the column's probe whatever their density: so few probe reads
 /// cost less than a decode's fixed part (a slice, an execution, a buffer).
 const KEEP_POINT_IDS_PER_PIECE: usize = 16;
-
-/// Rows a decode reads per selected row, at most, for a piece to be decoded
-/// and compared rather than read row by row through the column's probe: one
-/// probe read costs as much as decoding many rows, so ids sparser than this
-/// are cheaper read in place.
-const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 
 /// Whether a piece with `selected` selected rows among the `span` rows from
 /// its first selected row to its last is decoded and compared rather than

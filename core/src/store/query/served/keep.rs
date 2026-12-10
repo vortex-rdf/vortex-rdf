@@ -16,6 +16,9 @@
 //! 4. Any other keep, and a set too large for its lookups to cost less than
 //!    the pass ([`cheaper_than_pass`]), tests every row the view covers
 //!    ([`Served::admitted`]).
+//!
+//! The rules that weigh a lookup against the pass are with every other
+//! keep's, in `query/keep/cost.rs`.
 
 use std::ops::Range;
 
@@ -27,32 +30,8 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedRows, ServedSpan};
 use crate::store::query::keep::Keep;
+use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 use crate::store::schema::{QuadColumn, RowId, TermCode};
-
-/// What testing every row a served view covers costs whatever its rows, in
-/// rows of the pass: setting up the column's read and building the test.
-const PASS_FIXED_ROWS: usize = 8192;
-
-/// What one code of a set costs searched in the view's run, in rows of the
-/// pass: a binary search of the run for each of its bounds, through the
-/// copy's probes.
-const SEARCHED_CODE_ROWS: usize = 512;
-
-/// What one subject, and one of its located rows, costs located in the base
-/// and found in the copy, in rows of the pass: binary searches of the base
-/// for the subject and each pinned column, a point read of each free key,
-/// and a binary search of the run for each.
-const LOCATED_CODE_ROWS: usize = 2048;
-
-/// Whether `lookups` lookups costing `cost` rows of the pass each cost less
-/// than a pass over the view's `rows` rows, its fixed cost included. The
-/// costs are about twice what a lookup was measured to cost against the
-/// pass, over views of 1,000 to 32,000 rows in memory and on file, so a
-/// lookup taken beats the pass by a margin: a search allows 16 codes plus
-/// one per 512 rows, a location 4 plus one per 2,048.
-fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
-    lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
-}
 
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a served view, served too: its rows whose
@@ -350,25 +329,5 @@ fn within_span(span: &ServedSpan, found: ServedRows) -> ServedRows {
     match span {
         ServedSpan::Range(_) => found,
         ServedSpan::Kept(kept) => found.among(kept),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A search takes up to 16 codes plus one per 512 rows of the view, a
-    /// location up to 4 plus one per 2,048.
-    #[test]
-    fn lookups_are_bounded_by_the_pass() {
-        assert!(cheaper_than_pass(16, SEARCHED_CODE_ROWS, 0));
-        assert!(!cheaper_than_pass(17, SEARCHED_CODE_ROWS, 0));
-        assert!(cheaper_than_pass(17, SEARCHED_CODE_ROWS, 512));
-        assert!(cheaper_than_pass(2_064, SEARCHED_CODE_ROWS, 1 << 20));
-        assert!(!cheaper_than_pass(2_065, SEARCHED_CODE_ROWS, 1 << 20));
-        assert!(cheaper_than_pass(4, LOCATED_CODE_ROWS, 0));
-        assert!(!cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_047));
-        assert!(cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_048));
-        assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
     }
 }
