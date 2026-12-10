@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
 use vortex_array::dtype::FieldNames;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{Buffer, BufferMut};
@@ -21,7 +22,7 @@ use crate::store::array::{batch_ranges, into_struct_array};
 use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
-use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
 use crate::store::view::selection::point_sized;
 use vortex_rdf_encoded_search::SortedProbe;
 
@@ -62,7 +63,7 @@ impl InMemoryServePlan {
     /// A plan serving the contiguous `range` of the rows `array` of the
     /// in-memory index component named `component`, decoded through
     /// `decode`; `ids` is the run's row ids, which the view's lazy ids share,
-    /// and `pins` the code each key the match searched pins.
+    /// and `terms` the term equalities its rows hold ([`ServedKeys::new`]).
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
         component: &'static str,
@@ -70,10 +71,10 @@ impl InMemoryServePlan {
         range: Range<usize>,
         ids: Arc<ComponentRun>,
         probes: Arc<StructProbes>,
-        pins: impl IntoIterator<Item = (QuadColumn, TermCode)>,
+        terms: &[(&str, Scalar)],
     ) -> Self {
         let run = range.start as u64..range.end as u64;
-        let keys = ServedKeys::new(decode.keys, pins);
+        let keys = ServedKeys::new(decode.keys, terms);
         Self {
             decode,
             component,

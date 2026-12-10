@@ -29,6 +29,7 @@ use std::sync::Arc;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
 use vortex_array::dtype::FieldNames;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
@@ -38,6 +39,7 @@ use super::{COL_RID, LazyRowIds};
 use crate::error::{Result, VortexRdfError};
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
+use crate::store::array::unsigned_value;
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
 
@@ -197,15 +199,16 @@ pub(crate) struct ServedKeys {
 }
 
 impl ServedKeys {
-    /// The keys of a view sorted by `order` whose terms pin each column of
-    /// `pins` to its code.
-    pub(crate) fn new(
-        order: [QuadColumn; 4],
-        pins: impl IntoIterator<Item = (QuadColumn, TermCode)>,
-    ) -> Self {
+    /// The keys of a view sorted by `order` whose rows hold the term
+    /// equalities `terms`, each a column beside its native probe value: a
+    /// code under the Dictionary layout, which pins its column; a term under
+    /// the string layouts, which pins none.
+    pub(crate) fn new(order: [QuadColumn; 4], terms: &[(&str, Scalar)]) -> Self {
         let mut pinned = [None; 4];
-        for (column, code) in pins {
-            pinned[column.index()] = Some(code);
+        for (column, value) in terms {
+            if let Some((column, code)) = QuadColumn::from_name(column).zip(unsigned_value(value)) {
+                pinned[column.index()] = Some(code);
+            }
         }
         Self { order, pinned }
     }

@@ -57,6 +57,8 @@ pub(crate) struct FileServePlan {
     child: ChildReader,
     /// The term equalities the matched rows hold, shared by every clone.
     constraints: Arc<[(&'static str, Scalar)]>,
+    /// The copy's sort keys beside the codes the term equalities pin.
+    keys: ServedKeys,
     /// What the plan fills on first use, shared across clones so the first
     /// reader's work serves them all ([`PlanCells`]): one allocation a plan.
     cells: Arc<PlanCells>,
@@ -145,10 +147,12 @@ impl FileServePlan {
         constraints: Vec<(&'static str, Scalar)>,
         row_range: Option<Range<u64>>,
     ) -> Self {
+        let keys = ServedKeys::new(decode.keys, &constraints);
         Self {
             decode,
             child,
             constraints: constraints.into(),
+            keys,
             cells: Arc::default(),
             run: row_range,
             narrowed: None,
@@ -186,10 +190,7 @@ impl FileServePlan {
     /// pins (its keys and residual terms), and what its rows are sorted by
     /// ([`ServedKeys`]).
     pub(crate) fn keys(&self) -> ServedKeys {
-        let pins = self.constraints.iter().filter_map(|(column, value)| {
-            QuadColumn::from_name(column).zip(crate::store::array::unsigned_value(value))
-        });
-        ServedKeys::new(self.decode.keys, pins)
+        self.keys
     }
 
     /// The child rows the view covers, when known without reading: what a
@@ -634,8 +635,8 @@ impl FileServePlan {
     /// child's chunk probes straight into code buffers, with no chunk built:
     /// a column the plan's terms pin filled with its code, not read, and the
     /// row id read only under `deleted` tombstones, to drop those rows.
-    /// `None` declines (a column or chunk without a probe, or a term that is
-    /// not a code): the caller reads the rows' chunk.
+    /// `None` declines (a column or chunk without a probe): the caller reads
+    /// the rows' chunk.
     async fn point_codes(
         &self,
         file: &NativeStoreFile,
@@ -644,19 +645,11 @@ impl FileServePlan {
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
         // Each quad column's code where the plan's terms pin it: every row
         // of the run holds it.
-        let mut pinned: [Option<TermCode>; 4] = [None; 4];
-        for (column, value) in self.constraints.iter() {
-            let Some(k) = CHILD_COLUMNS[..4].iter().position(|c| c == column) else {
-                continue;
-            };
-            let Some(code) = crate::store::array::unsigned_value(value) else {
-                return Ok(None);
-            };
-            pinned[k] = Some(code);
-        }
-        let mut read: Vec<&'static str> = (0..4)
-            .filter(|&k| pinned[k].is_none())
-            .map(|k| CHILD_COLUMNS[k])
+        let pinned = QuadColumn::ALL.map(|column| self.keys.pinned(column));
+        let mut read: Vec<&'static str> = QuadColumn::ALL
+            .into_iter()
+            .filter(|column| pinned[column.index()].is_none())
+            .map(QuadColumn::name)
             .collect();
         if deleted.is_some() {
             read.push(COL_RID);

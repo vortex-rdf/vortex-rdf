@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use vortex_array::IntoArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::scalar::Scalar;
 
 use super::components::{ComponentIdentity, IndexComponent};
 use super::graph_check::GraphCheck;
@@ -19,7 +20,7 @@ use super::{
 use crate::error::Result;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{PatternCodes, TermRef};
-use crate::store::schema::{QuadColumn, TermCode};
+use crate::store::schema::QuadColumn;
 use crate::zone_stats::rules::zones_enabled;
 
 /// What an index probes for a pattern shape it covers: the shared front half
@@ -97,9 +98,10 @@ pub(super) fn resolve_in_memory(
         return Ok(IndexResolution::Declined);
     };
     let mut run: Option<Range<usize>> = None;
-    // The code each key pins over the run, under the Dictionary layout: what
-    // a keep of the served view answers without testing a row.
-    let mut pins: Vec<(QuadColumn, TermCode)> = Vec::with_capacity(probe.keys.len());
+    // The term equalities the run's rows hold: what the plan's keys pin
+    // ([`ServedKeys::new`](super::ServedKeys::new)), so that a keep of the
+    // served view answers them without testing a row.
+    let mut terms: Vec<(&'static str, Scalar)> = Vec::with_capacity(probe.keys.len() + 1);
     for &(column, term) in &probe.keys {
         // The term's native probe value (a string, or a dictionary code),
         // read off the match's resolution cache, as the terms are the
@@ -107,7 +109,6 @@ pub(super) fn resolve_in_memory(
         let Some(native) = codes.probe_scalar(term)? else {
             return Ok(IndexResolution::Empty);
         };
-        pins.extend(QuadColumn::from_name(column).zip(unsigned_value(&native)));
         // The run of rows equal to the term within the previous key's run, by
         // binary search (through the component's cached probe when the column
         // resolves one). The first search is a `from_bytes`-adopted
@@ -120,6 +121,7 @@ pub(super) fn resolve_in_memory(
             return Ok(IndexResolution::Empty);
         }
         run = Some(narrowed);
+        terms.push((column, native));
     }
     let run = run.expect("`IndexType::choose` hands out only probes with keys");
     let rows = component.rows()?;
@@ -136,10 +138,12 @@ pub(super) fn resolve_in_memory(
                 return Ok(IndexResolution::Empty);
             };
             match unsigned_value(&native) {
-                Some(code) => Some((
-                    code,
-                    GraphCheck::new(component, run.clone(), code, Arc::clone(zones))?,
-                )),
+                Some(code) => {
+                    let check = GraphCheck::new(component, run.clone(), code, Arc::clone(zones))?;
+                    // Every row a checked run keeps holds the graph.
+                    terms.push((QuadColumn::G.name(), native));
+                    Some(check)
+                }
                 None => None,
             }
         }
@@ -149,10 +153,6 @@ pub(super) fn resolve_in_memory(
         Some(_) => probe.resolves.with_graph(),
         None => probe.resolves,
     };
-    // Every row a checked run keeps holds the graph.
-    if let Some((code, _)) = &check {
-        pins.push((QuadColumn::G, *code));
-    }
     // The matched quads are the contiguous matched run of the serving
     // component, so a read can slice them straight from it instead of
     // gathering the primary columns at the row ids. The plan shares the run
@@ -166,11 +166,11 @@ pub(super) fn resolve_in_memory(
             run,
             Arc::clone(&run_ids),
             component.probes_arc(),
-            pins,
+            &terms,
         )
     });
     let ids = match check {
-        Some((_, check)) => {
+        Some(check) => {
             LazyRowIds::Checked(Arc::new(CheckedRun::new(rids, probe.rids_ascend, check)))
         }
         None => LazyRowIds::Component(run_ids),
