@@ -56,6 +56,12 @@ impl IdsNeed {
         matches!(self, IdsNeed::CountOrWindow { .. } | IdsNeed::Count)
     }
 
+    /// Whether the view is only windowed or its count capped: it reaches
+    /// only its first rows, in base order.
+    fn windows(self) -> bool {
+        matches!(self, IdsNeed::CountOrWindow { reach } if reach < usize::MAX)
+    }
+
     /// Whether a residual compare over `rows` selected rows is left pending
     /// ([`PendingResidual`]): a count, or a window that needs fewer rows than
     /// the selection holds, and only over more rows than the first piece

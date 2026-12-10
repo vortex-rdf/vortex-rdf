@@ -18,7 +18,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
 use crate::store::array::{batch_ranges, into_struct_array};
-use crate::store::indexes::{COL_RID, ComponentRun};
+use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
@@ -124,27 +124,34 @@ impl InMemoryServePlan {
         self.narrowed
     }
 
-    /// This plan over `span`, the rows of its run that hold the match's bound
-    /// graph, as its check inside the run found them
-    /// ([`GraphCheck`](crate::store::indexes::graph_check::GraphCheck)): all
-    /// of the match's rows, so not a narrowing of them.
-    pub(in crate::store::indexes) fn checked(self, span: ServedSpan) -> Self {
-        Self { span, ..self }
+    /// This plan over the rows of its run that its match keeps, where a
+    /// graph check narrowed the match to them (`check`): those of the run's
+    /// rows that hold the graph the `deleted` tombstones leave live (a served
+    /// view's kept rows are live), found now, beside their row ids in the
+    /// component's order (a range's a slice of the run's). All of the match's
+    /// rows, so not a narrowing of them. `None` when no live row holds the
+    /// graph.
+    pub(crate) fn located(
+        self,
+        check: &CheckedRun,
+        deleted: Option<&Mask>,
+    ) -> Result<Option<(Self, LazyRowIds)>> {
+        let live = check.live_rows(deleted)?;
+        if live.len() == 0 {
+            return Ok(None);
+        }
+        let (span, ids) =
+            live.into_span(|range| Ok(LazyRowIds::from_unsorted_ids(self.range_rids(range)?)))?;
+        Ok(Some((Self { span, ..self }, ids)))
     }
 
     /// This plan over `span`, what a narrowing left of the view's rows.
     #[inline]
     pub(crate) fn with_span(&self, span: ServedSpan) -> Self {
         Self {
-            decode: self.decode.clone(),
-            component: self.component,
-            array: self.array.clone(),
-            run: self.run.clone(),
             span,
             narrowed: true,
-            ids: Arc::clone(&self.ids),
-            probes: Arc::clone(&self.probes),
-            keys: self.keys,
+            ..self.clone()
         }
     }
 
