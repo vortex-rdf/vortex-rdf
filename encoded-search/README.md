@@ -93,7 +93,8 @@ every query goes through.
 
 `Primitive`, `Constant`, `Sequence`, `RunEnd`, `FoR` (with one reference for
 the whole array, or one per 1,024-value chunk: the `fastlanes.for.v2` wire
-form), `BitPacked` (with one bit width, including its patches), `Delta`
+form), `BitPacked` (with one bit width, including its patches, which a read
+searches only between the first and last patched positions), `Delta`
 (FastLanes delta, decoded one 1,024-value block at a time on first touch),
 `Slice`, `Chunked`, `Dict`, `Sparse` (a fill value with patches) and FastLanes
 run-length (`fastlanes.rle`: per 1,024-value chunk, run values and an index
