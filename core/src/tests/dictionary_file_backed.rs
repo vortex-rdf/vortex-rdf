@@ -475,7 +475,9 @@ async fn test_file_backed_dictionary_serves_wide_run() {
     let served = matched_view(&fb, None, Some(&p1), None, None).await;
     assert_eq!(served_component(&served), Some("index:posg"));
     assert_eq!(served.size().await.unwrap(), 1_200);
-    assert!(served.size().await.unwrap() > crate::store::view::selection::POINT_GATHER_MAX_ROWS);
+    assert!(
+        served.size().await.unwrap() > crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
+    );
     let want = expected_strings(&quads, |i| i % 3 == 1);
     assert_eq!(view_strings(&served).await, want);
     assert_eq!(

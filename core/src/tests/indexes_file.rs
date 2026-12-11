@@ -11,7 +11,7 @@ use crate::store::test_hooks::ForcedPointCap;
 /// A point-read cap the reference tests force, below their fixtures' 300-row
 /// runs, so that their windows take the scan past the cap as well as the
 /// point reads within it: the production cap
-/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS))
+/// ([`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS))
 /// is wider than any of their runs.
 pub(super) const NARROW_CAP: usize = 256;
 

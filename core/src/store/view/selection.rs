@@ -679,30 +679,36 @@ const GALLOP_RATIO: usize = 32;
 /// Rows up to which rows already located are read point by point through
 /// encoded-search probes, on either backend, instead of a Vortex slice, take
 /// or scan, when a consumer asks for them: a served view's run, a located
-/// run's row ids and codes. A Vortex read costs a fixed amount per column
-/// (optimizer pass, execution context, decoding whole chunks) whatever the
-/// row count, a probe read a little per row per column, and batched probe
-/// reads cost less on every encoding up to this many rows. Reads that weigh
-/// other costs keep 256 rows under their own names: a file's exact ids
-/// ([`ExactRead`](crate::store::scan::read_plan::ExactRead)), a keep's row
-/// tests, a match's read of a located run's ids that no consumer may need
-/// (`EAGER_RID_READ_MAX_ROWS`), and a base gather's selection
-/// ([`SELECTION_POINT_READ_MAX_ROWS`](crate::store::scan::gather::SELECTION_POINT_READ_MAX_ROWS)).
-pub(crate) const POINT_GATHER_MAX_ROWS: usize = 1_024;
+/// run's row ids and codes ([`point_sized`]). A Vortex read costs a fixed
+/// amount per column (optimizer pass, execution context, decoding whole
+/// chunks) whatever the row count, a probe read a little per row per column,
+/// and batched probe reads cost less on every encoding up to this many rows.
+pub(crate) const LOCATED_POINT_READ_MAX_ROWS: usize = 1_024;
 
-/// Whether `rows` rows fit the point-read paths (see
-/// [`POINT_GATHER_MAX_ROWS`]).
+/// Rows up to which rows that may lie anywhere in a base, or that a probe
+/// reads one value a call, are read point by point rather than by one
+/// Vortex take, decode or scan: a base gather's selection
+/// ([`gather_by_point_reads`](crate::store::scan::gather::gather_by_point_reads)),
+/// a file's exact ids ([`ExactRead`](crate::store::scan::read_plan::ExactRead))
+/// and a keep's row tests. Each such row costs more than a located one
+/// ([`LOCATED_POINT_READ_MAX_ROWS`]): rows one to a leaf cost a fetch and a
+/// probe each, probes resolved for one read alone cost their resolving, and
+/// a value a call forgoes the batched reads.
+pub(crate) const SCATTERED_POINT_READ_MAX_ROWS: u64 = 256;
+
+/// Whether `rows` rows already located fit a point read (see
+/// [`LOCATED_POINT_READ_MAX_ROWS`]).
 pub(crate) fn point_sized(rows: u64) -> bool {
     rows <= point_cap() as u64
 }
 
-/// [`POINT_GATHER_MAX_ROWS`], or the cap a test forces in its place.
+/// [`LOCATED_POINT_READ_MAX_ROWS`], or the cap a test forces in its place.
 fn point_cap() -> usize {
     #[cfg(test)]
     if let Some(rows) = crate::store::test_hooks::forced_point_cap() {
         return rows;
     }
-    POINT_GATHER_MAX_ROWS
+    LOCATED_POINT_READ_MAX_ROWS
 }
 
 #[cfg(test)]

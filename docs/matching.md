@@ -845,7 +845,7 @@ handles like any other narrow selection.
 |---|---|---|---|
 | `(ex:alice ? ? ?)` | none | `Range [0, 2)` from the chunk probe | none (a subject range) |
 | `(ex:alice a ? ?)` | none — the prefix answered `p` | `Range [0, 1)` | none |
-| `(? a ? ?)` | none — the index answered `p` | `Ids [0, 2]`, **eager**: the located run is 2 rows, under `POINT_GATHER_MAX_ROWS`. On the 1M file `P`'s run is 31,776 rows and the ids stay `Pending` | over the `index:posg` run |
+| `(? a ? ?)` | none — the index answered `p` | `Ids [0, 2]`, **eager**: the located run is 2 rows, under `EAGER_RID_READ_MAX_ROWS`. On the 1M file `P`'s run is 31,776 rows and the ids stay `Pending` | over the `index:posg` run |
 | `(? a ? "")` | `g = 0` | `Ids [0, 2]` | **kept** — on file the plan carries the `g` equality itself; the in-memory twin drops it |
 | `(? ? ? "")` | `g = 0` | `All` — pruning excluded nothing | none |
 | `(? ? foaf:Person ?)` then `(? a ? ?)` on that view | `p = 4` ANDed onto nothing | the second match's `Ids [0, 2]` intersected into the first's | dropped: `existing_selection` was no longer `All` |
@@ -909,7 +909,7 @@ then a windowed second-key search), integers only. Then:
 The match reads these ids whether or not a consumer then needs them (a
 served read, a window or a count reads none), so it reads them at once only
 up to 256 rows, a quarter of the 1,024 rows that a read a consumer asks for
-takes point by point (`POINT_GATHER_MAX_ROWS`).
+takes point by point (`LOCATED_POINT_READ_MAX_ROWS`).
 
 The serve plan is built from *every* bound non-subject component (p, o, **g**).
 Its `row_range` is kept only when the graph is unbound, since the location
@@ -1223,8 +1223,8 @@ a one-shot read, `StreamedPlan` for a stream):
 | `nquad_line_chunks()` (the N-Triples/N-Quads export) | as `quads()`, in the index's order, each chunk written as N-Quads lines | as `quads()`, in base row order, each chunk written as N-Quads lines: gathered in memory; on file read by id or scanned as `ExactRead` chooses |
 
 An exact file selection is read the cheapest way
-([`ExactRead`](../core/src/store/scan/read_plan.rs#L48)): point by point
-through the chunk probes when it has at most 256 rows (`POINT_READ_MAX_IDS`),
+([`ExactRead`](../core/src/store/scan/read_plan.rs#L38)): point by point
+through the chunk probes when it has at most 256 rows (`SCATTERED_POINT_READ_MAX_ROWS`),
 or ids at most 16 per split they touch (`POINT_IDS_PER_SPLIT`), and every
 column has chunk probes; taken at its ids when they number at most one per 16
 rows of their splits (`TAKE_ROWS`) and no filter is pending — each column
@@ -1323,8 +1323,8 @@ file run) and a rid-only scan of the index child otherwise.
 | `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L14) | the first piece of a residual compare left pending for a count or a window, and of a file filter's early-exit loop, each piece after four times the one before; a selection this wide or narrower is compared eagerly |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L277) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§11](#11-chained-matches)) |
 
-The point-read thresholds (`POINT_GATHER_MAX_ROWS`, `EAGER_RID_READ_MAX_ROWS`,
-`SELECTION_POINT_READ_MAX_ROWS`, `POINT_READ_MAX_IDS`, `POINT_READ_ROWS`,
+The point-read thresholds (`LOCATED_POINT_READ_MAX_ROWS`,
+`SCATTERED_POINT_READ_MAX_ROWS`, `EAGER_RID_READ_MAX_ROWS`, `POINT_READ_ROWS`,
 `POINT_KEEP_MAX_ROWS`, `POINT_IDS_PER_SPLIT`, `TAKE_ROWS`) are in
 [file-format.md §11](file-format.md#11-constants).
 
@@ -1357,11 +1357,11 @@ How the paths' costs scale:
   reads serve the copy's contiguous run — on file through a range scan split
   by row count across the workers. Narrow runs are point-read either way.
 - **Wide reads are decode-bound**: their cost is per row decoded, served or
-  gathered. A run of at most `POINT_GATHER_MAX_ROWS` rows is point-read, as
-  are a served view's kept rows at any count on either backend, and a
-  selection of at most 256 rows (`SELECTION_POINT_READ_MAX_ROWS` in memory,
-  `POINT_READ_MAX_IDS` on file); on file, so are ids few per split, sparse
-  ids are taken and the rest scanned.
+  gathered. A run of at most `LOCATED_POINT_READ_MAX_ROWS` rows is
+  point-read, as are a served view's kept rows at any count on either
+  backend, and a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256)
+  rows, in memory or on file; on file, so are ids few per split, sparse ids
+  are taken and the rest scanned.
 - **A file adds fixed costs, not proportional ones**: the chunk probes of a
   location, a floor for any filtered scan, and on the first query after
   opening the leaves and statistics it reads.
@@ -1485,7 +1485,7 @@ that applies
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, over views of 1,000 to 32,000 rows
-in memory and on file ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L34)).
+in memory and on file ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L35)).
 
 | Keep on | How |
 |---|---|
@@ -1500,7 +1500,7 @@ Any other view is narrowed in the first way that applies:
 |---|---|---|
 | memory | the selection is a run of the sorted base that `column` orders — every earlier column of the `(s, p, o, g)` order is constant over it, as a subject-bound match leaves; every row of a base sorted by subject is one such run for a keep on `s` | binary search inside the run through the base's cached probe: two lower bounds for a range, one bounded sub-run per code for a small set |
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column, as above, the admitted runs then intersected with the ids: no selected row is read |
-| memory | anything else | one pass over the selected rows of the column: read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `KEEP_PROBE_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
+| memory | anything else | one pass over the selected rows of the column: read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
 | file | `s` of a file sorted by it: a range, or a set of at most one code per 16 selected rows | located: the admitted rows are runs of the sorted column, found by binary search through its chunk probes and intersected with the selection — no column is read, and a pending filter stays pending |
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L253)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | any other keep | one pass over the splits the view's rows touch, spawned onto the runtime's workers from two splits up: each split evaluates the view's pending filter (zone pruning, then its conjuncts), reads the column at the rows it left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |
@@ -1717,7 +1717,7 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | Layouts | [`core/src/store/layouts/mod.rs`](../core/src/store/layouts/mod.rs) |
 | `QuadPattern`, `PatternCodes`, `Constraints`, `prepare_pattern` | [`core/src/store/layouts/pattern.rs`](../core/src/store/layouts/pattern.rs) |
 | Dictionary residency and the async prelude | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs) |
-| `RowSelection` / `ViewSelection`, `POINT_GATHER_MAX_ROWS` | [`core/src/store/view/selection.rs`](../core/src/store/view/selection.rs) |
+| `RowSelection` / `ViewSelection`, `LOCATED_POINT_READ_MAX_ROWS`, `SCATTERED_POINT_READ_MAX_ROWS` | [`core/src/store/view/selection.rs`](../core/src/store/view/selection.rs) |
 | Gathering selected rows, point reads through cached probes | [`core/src/store/scan/gather.rs`](../core/src/store/scan/gather.rs) |
 | `IndexResolution`, `ResolvedRowIds`, planners | [`core/src/store/indexes/mod.rs`](../core/src/store/indexes/mod.rs) |
 | `LazyRowIds` and the in-memory `ComponentRun` they share with a serve plan | [`core/src/store/indexes/lazy_ids.rs`](../core/src/store/indexes/lazy_ids.rs) |

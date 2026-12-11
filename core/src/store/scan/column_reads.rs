@@ -92,12 +92,12 @@ pub(crate) async fn read_codes(
 }
 
 /// The codes of `column` at `rows` (ascending): read leaf by leaf through
-/// the leaves' probes for up to [`POINT_GATHER_MAX_ROWS`] rows, each leaf
+/// the leaves' probes for up to [`LOCATED_POINT_READ_MAX_ROWS`] rows, each leaf
 /// found once for the rows inside it, a leaf whose encoding declines its
 /// probe taken instead; more rows are taken from their leaves at once, a
 /// take's fixed cost then being the smaller.
 ///
-/// [`POINT_GATHER_MAX_ROWS`]: crate::store::view::selection::POINT_GATHER_MAX_ROWS
+/// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
 pub(crate) async fn take_codes(
     column: &ColumnChunks,
     rows: &[u64],

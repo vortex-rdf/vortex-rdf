@@ -646,7 +646,7 @@ async fn window_stores() -> Vec<FixtureStore> {
 /// The point-read cap the window tests that need a wide run read
 /// [`fixture_quads`] under: its widest runs (600 rows of a predicate, 429 of
 /// an object) are within the production cap
-/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS))
+/// ([`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS))
 /// and past this one.
 const WIDE_CAP: usize = 256;
 

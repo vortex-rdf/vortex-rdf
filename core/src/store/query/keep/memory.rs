@@ -12,7 +12,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
-use super::cost::{KEEP_DECODE_ROWS_PER_ID, KEEP_PROBE_MAX_ROWS, searches_cost_less};
+use super::cost::{KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
 use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
 use crate::error::Result;
@@ -21,7 +21,9 @@ use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
 use crate::store::resident::cached_code_primitive;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
-use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
+use crate::store::view::selection::{
+    RowSelection, SCATTERED_POINT_READ_MAX_ROWS, SelectedRows, ViewSelection,
+};
 use crate::store::{MemoryBase, VortexRdfStore};
 
 impl VortexRdfStore {
@@ -226,9 +228,9 @@ fn decodes_piece(selected: usize, span: usize) -> bool {
 /// The rows of `selection` (out of `base_len`) whose code in `column` the
 /// keep's `test` admits, as the selection they leave ([`survivors`]): the
 /// pass over a column with a probe and no canonical primitive. A selection
-/// of at most [`KEEP_PROBE_MAX_ROWS`] rows is read row by row through
-/// `probe`. Any other is taken a piece at a time, a piece being at most
-/// `piece_rows` rows of one of the column's chunks ([`code_chunks`]): a
+/// of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows is read row by row
+/// through `probe`. Any other is taken a piece at a time, a piece being at
+/// most `piece_rows` rows of one of the column's chunks ([`code_chunks`]): a
 /// piece whose selected rows are dense ([`decodes_piece`]) has the rows from
 /// its first selected row to its last decoded at once and compared, any
 /// other reads its selected rows one by one through `probe`. A piece's
@@ -244,7 +246,7 @@ fn keep_by_pieces(
     use vortex_array::VortexSessionExecute as _;
     use vortex_array::arrays::PrimitiveArray;
 
-    if selection.holds_at_most(KEEP_PROBE_MAX_ROWS as u64) {
+    if selection.holds_at_most(SCATTERED_POINT_READ_MAX_ROWS) {
         observe!(KeepRowsProbed(selection.len(base_len)));
         let kept = selection.filter_rows(base_len, |row| test.admits(probe.value_at(row)));
         return Ok(survivors(selection, base_len, kept));

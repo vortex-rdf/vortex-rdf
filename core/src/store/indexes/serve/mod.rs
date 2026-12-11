@@ -154,7 +154,7 @@ impl ServeDecode {
         )?
         .into_array();
         // A small run is point-read (`gather_by_point_reads` gates on
-        // `SELECTION_POINT_READ_MAX_ROWS`); a wider one decodes as sliced.
+        // `SCATTERED_POINT_READ_MAX_ROWS`); a wider one decodes as sliced.
         let rows = match crate::store::scan::gather::gather_by_point_reads(
             &rows,
             &crate::store::view::selection::RowSelection::Range(0..len as u64),

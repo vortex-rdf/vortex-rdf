@@ -23,7 +23,7 @@ use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 /// read, whether or not a consumer then needs the ids (a served read, a
 /// window or a count reads none), so it stays below the cap on reads of
 /// located rows a consumer asks for
-/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS)).
+/// ([`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS)).
 const EAGER_RID_READ_MAX_ROWS: u64 = 256;
 
 /// The `[lo, hi)` run of a sorted component column's rows equal to `native`,

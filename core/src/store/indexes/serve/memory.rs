@@ -347,7 +347,7 @@ impl InMemoryServePlan {
     /// The rows a point read of the view takes through the component's
     /// cached probes: the kept rows, which are live, whatever their count,
     /// as a file view reads its kept rows; else a range of at most
-    /// [`POINT_GATHER_MAX_ROWS`] rows, read whole when nothing is
+    /// [`LOCATED_POINT_READ_MAX_ROWS`] rows, read whole when nothing is
     /// tombstoned, else the positions of its live rows (tombstones are
     /// defined over primary row ids, and the rid column says which primary
     /// row each served row mirrors; only a tombstoned view pays for the
@@ -355,7 +355,7 @@ impl InMemoryServePlan {
     /// scans and this one slices, a rid column no probe resolves, or a row
     /// id no `usize` holds.
     ///
-    /// [`POINT_GATHER_MAX_ROWS`]: crate::store::view::selection::POINT_GATHER_MAX_ROWS
+    /// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
     fn point_rows(&self, deleted: Option<&Mask>) -> Option<PointRows> {
         let range = match &self.span {
             ServedSpan::Kept(kept) => return Some(PointRows::at(&kept.positions)),
@@ -443,18 +443,17 @@ impl InMemoryServePlan {
 
     /// The served rows' four [`TermCode`] columns, read off the index
     /// component's own columns: the code-payload counterpart of
-    /// [`decode`](Self::decode), in the index's order as `decode` serves
-    /// them. Under the Dictionary layout a copy holds the view's codes
-    /// contiguously, so no row id is materialized and no primary column
-    /// gathered: kept rows, and a run of at most [`POINT_GATHER_MAX_ROWS`]
-    /// rows, are read point by point through the component's cached probes,
-    /// and any other run is the component sliced to it, each column decoded
-    /// whole.
+    /// [`decode`](Self::decode), in the index's order as `decode` serves them.
+    /// Under the Dictionary layout a copy holds the view's codes contiguously,
+    /// so no row id is materialized and no primary column gathered: kept rows,
+    /// and a run of at most [`LOCATED_POINT_READ_MAX_ROWS`] rows, are read
+    /// point by point through the component's cached probes, and any other run
+    /// is the component sliced to it, each column decoded whole.
     ///
     /// Under a Dictionary decode layout only ([`ServeDecode::decodes_codes`]):
     /// the string layouts' copies hold terms, not codes.
     ///
-    /// [`POINT_GATHER_MAX_ROWS`]: crate::store::view::selection::POINT_GATHER_MAX_ROWS
+    /// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
     pub(crate) fn code_columns(&self, deleted: Option<&Mask>) -> Result<[Buffer<TermCode>; 4]> {
         if let Some(columns) = self.live_point_columns(deleted) {
             return Ok(columns);

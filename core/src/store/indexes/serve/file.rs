@@ -80,9 +80,9 @@ pub(crate) struct FileServePlan {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PlanRead {
     /// Point by point at these child rows: the kept rows, or a located range
-    /// of at most [`POINT_GATHER_MAX_ROWS`] rows.
+    /// of at most [`LOCATED_POINT_READ_MAX_ROWS`] rows.
     ///
-    /// [`POINT_GATHER_MAX_ROWS`]: crate::store::view::selection::POINT_GATHER_MAX_ROWS
+    /// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
     Points(Buffer<u64>),
     /// A wider located range by row range, split across the workers, or an
     /// unlocated run under the plan's filter.
@@ -523,7 +523,7 @@ impl FileServePlan {
     /// How the plan reads the view's rows, decided once from what it covers,
     /// beside the tombstones the read still drops of the view's `deleted`
     /// (none for kept rows, which are live): the kept rows, or a located
-    /// range of at most [`POINT_GATHER_MAX_ROWS`] rows, point by point; a
+    /// range of at most [`LOCATED_POINT_READ_MAX_ROWS`] rows, point by point; a
     /// wider located range by row range, split across the workers
     /// (`run_split_rows`); an unlocated run under the plan's filter. A
     /// scan's plan is bound before the read starts, so a bind failure fails
@@ -545,7 +545,7 @@ impl FileServePlan {
     /// exactly the constrained rows (the same fact `size` and the point reads
     /// rely on).
     ///
-    /// [`POINT_GATHER_MAX_ROWS`]: crate::store::view::selection::POINT_GATHER_MAX_ROWS
+    /// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
     pub(crate) fn read<'a>(
         &self,
         deleted: Option<&'a Mask>,

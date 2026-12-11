@@ -14,7 +14,7 @@ use vortex_rdf_encoded_search::SortedProbe;
 use crate::error::{Result, VortexRdfError};
 use crate::store::probes::StructProbes;
 use crate::store::schema::RowId;
-use crate::store::view::selection::{RowSelection, point_sized};
+use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS, point_sized};
 
 /// The rows of `base` that `selection` covers and `deleted` has not
 /// tombstoned: the one place the in-memory reads turn a view into rows, so
@@ -59,30 +59,24 @@ pub(crate) fn gather_rows_at(
     base.take(indices).map_err(VortexRdfError::Vortex)
 }
 
-/// Rows up to which [`gather_by_point_reads`] reads a selection point by
-/// point, below the cap on reads of located rows
-/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS)):
-/// a selection's rows can lie anywhere in the base (the ids of a match no
-/// index routes, or of a keep), and its probes may be resolved for this read
-/// alone (a served chunk's, or a store's on its first read after adopting
-/// bytes), so past this size one Vortex take or decode costs less.
-pub(crate) const SELECTION_POINT_READ_MAX_ROWS: u64 = 256;
-
-/// The live rows of a selection of at most [`SELECTION_POINT_READ_MAX_ROWS`]
-/// rows, read point by point through encoded-search probes into canonical
-/// columns, skipping the per-column slice/canonicalize pipeline whose fixed
-/// cost dominates tiny reads of a compressed base. `None` declines to the
-/// general pipeline: a wider or `All` selection, a non-struct base, or a
-/// child no probe resolves (a string column, say). The serve plans
-/// canonicalize their small chunks through it too (`Range(0..len)` over the
-/// sliced component rows).
+/// The live rows of a selection of at most
+/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, read point by point through
+/// encoded-search probes into canonical columns, skipping the per-column
+/// slice/canonicalize pipeline whose fixed cost dominates tiny reads of a
+/// compressed base: a selection's rows can lie anywhere in the base (the ids
+/// of a match no index routes, or of a keep), and its probes may be resolved
+/// for this read alone (a served chunk's, or a store's on its first read
+/// after adopting bytes). `None` declines to the general pipeline: a wider
+/// or `All` selection, a non-struct base, or a child no probe resolves (a
+/// string column, say). The serve plans canonicalize their small chunks
+/// through it too (`Range(0..len)` over the sliced component rows).
 pub(crate) fn gather_by_point_reads(
     base: &ArrayRef,
     selection: &RowSelection,
     deleted: Option<&Mask>,
     probes: Option<&StructProbes>,
 ) -> Result<Option<ArrayRef>> {
-    let Some(live) = selection.live_rows_up_to(SELECTION_POINT_READ_MAX_ROWS, deleted, base.len())
+    let Some(live) = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, deleted, base.len())
     else {
         return Ok(None);
     };

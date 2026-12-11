@@ -158,7 +158,7 @@ override_hook! {
 
     /// While alive, this thread's reads of located rows read at most `rows`
     /// rows point by point, in place of
-    /// [`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS):
+    /// [`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS):
     /// a fixture too small for a run past the production cap still has runs
     /// past this one.
     POINT_CAP: usize, forced_point_cap, ForcedPointCap;
