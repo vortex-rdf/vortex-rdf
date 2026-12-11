@@ -16,13 +16,13 @@
 //! kept on the store between calls: a window checks its run again, where a
 //! stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in four modules, compiled with the `file-io`
-//! feature: [`plan`] chooses the run that answers a pattern, [`run`] reads
-//! it, [`column`] searches and reads its tables' columns, a file's or an
-//! in-memory base's alike, and [`statistics`] asks the base's whole-column
-//! bounds and zone maps which of its rows its checks keep. Without
-//! `file-io` (wasm) no run is located, and every pattern takes the general
-//! match.
+//! The run itself lives in four modules: [`plan`] chooses the run that
+//! answers a pattern, [`run`] reads it, [`column`] searches and reads its
+//! tables' columns, a file's or an in-memory base's alike, and
+//! [`statistics`] asks the base's whole-column bounds and zone maps which
+//! of its rows its checks keep. Only their file variants need the
+//! `file-io` feature: without it (wasm) an in-memory store locates runs as
+//! a native one does.
 
 use vortex_buffer::Buffer;
 
@@ -37,7 +37,6 @@ use crate::{CodeChunkStream, DictReader, KindRanges, Probe, QuadColumn};
 /// [`VortexRdfStore::match_code_chunks`] reads a located run:
 /// `VORTEX_RDF_LOCATE=0` (an ablation switch, read once) makes them decline
 /// every pattern, so callers take the general match. Unset is on.
-#[cfg(feature = "file-io")]
 pub fn locate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VORTEX_RDF_LOCATE").as_deref() != Ok("0"))
@@ -128,7 +127,6 @@ impl VortexRdfStore {
         limit: Option<usize>,
     ) -> Result<[Buffer<TermCode>; 4]> {
         let dict = self.code_dictionary()?;
-        #[cfg(feature = "file-io")]
         if let Some(mut run) = self.located_run(pattern).await? {
             return run.window_rows(offset, limit).await;
         }
@@ -169,7 +167,6 @@ impl VortexRdfStore {
 
         check_batch(batch_rows)?;
         let dict = self.code_dictionary()?;
-        #[cfg(feature = "file-io")]
         if let Some(run) = self.located_run(pattern).await? {
             return Ok(run.chunks(batch_rows));
         }
@@ -210,10 +207,9 @@ impl VortexRdfStore {
     ///
     /// A run answers on a whole Dictionary-layout store, file-backed or in
     /// memory (no tail, tombstones or narrowing), the same run on either, so
-    /// a store answers alike however it was opened; a build without the
-    /// `file-io` feature (wasm) locates none. The bound slots are searched
-    /// as a prefix of a sorted table's key order: the quad table's
-    /// `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s
+    /// a store answers alike however it was opened, in any build. The bound
+    /// slots are searched as a prefix of a sorted table's key order: the
+    /// quad table's `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s
     /// `(p, o, s, g)` or `index:ospg`'s `(o, s, p, g)`, and rows come in
     /// that table's order. Bound slots past a free one (`s ? ? g`,
     /// `? p ? g`) are checked on the run of the longest bound prefix: by the
@@ -246,17 +242,9 @@ impl VortexRdfStore {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Option<LocatedCodes>> {
-        #[cfg(feature = "file-io")]
-        {
-            match self.located_run(pattern).await? {
-                Some(mut run) => run.window(offset, limit).await.map(Some),
-                None => Ok(None),
-            }
-        }
-        #[cfg(not(feature = "file-io"))]
-        {
-            let _ = (pattern, offset, limit);
-            Ok(None)
+        match self.located_run(pattern).await? {
+            Some(mut run) => run.window(offset, limit).await.map(Some),
+            None => Ok(None),
         }
     }
 }
@@ -307,14 +295,9 @@ fn holds(kinds: &KindRanges, slot: usize, code: TermCode) -> bool {
     }
 }
 
-#[cfg(feature = "file-io")]
 mod column;
-#[cfg(feature = "file-io")]
 mod plan;
-#[cfg(feature = "file-io")]
 mod run;
-#[cfg(feature = "file-io")]
 mod statistics;
 
-#[cfg(feature = "file-io")]
 pub(crate) use plan::LocatedTables;

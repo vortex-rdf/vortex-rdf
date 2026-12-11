@@ -23,6 +23,7 @@ use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout, StringLayout};
 use crate::store::probes::StructProbes;
+use crate::store::query::located::LocatedTables;
 use crate::store::read::live::Live;
 use crate::store::resident::CodeAccess;
 use crate::store::scan::gather::gather_live;
@@ -35,8 +36,6 @@ use crate::zone_stats::quad_zones::QuadZones;
 use crate::store::indexes::FileServePlan;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
-#[cfg(feature = "file-io")]
-use crate::store::query::located::LocatedTables;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_exprs::{CodeEqs, PushedFilter};
 #[cfg(feature = "file-io")]
@@ -121,7 +120,6 @@ pub(crate) struct MemoryBase {
     /// and reads ([`LocatedTables`]): `base`'s and its index components',
     /// each table resolved on its first search and shared by every view of
     /// this base, as a file keeps its own.
-    #[cfg(feature = "file-io")]
     pub(crate) located: Arc<LocatedTables>,
 }
 
@@ -449,7 +447,6 @@ impl QuadsSource {
                 zones: Arc::clone(&memory.zones),
                 code_access: memory.code_access,
                 serve,
-                #[cfg(feature = "file-io")]
                 located: Arc::clone(&memory.located),
             }),
         }

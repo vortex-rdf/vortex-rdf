@@ -8,8 +8,8 @@ use super::statistics::Statistics;
 use crate::CodeChunkStream;
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::indexes::StoreTable;
 use crate::store::schema::TermCode;
-use crate::zone_stats::file_maps::FileTable;
 use std::ops::Range;
 use vortex_buffer::Buffer;
 
@@ -46,14 +46,14 @@ pub(super) struct LocatedRun {
 pub(super) enum RunTable {
     /// A sorted table: the positions are its rows, which its `(s, p, o, g)`
     /// columns read.
-    Sorted { columns: Columns, table: FileTable },
+    Sorted { columns: Columns, table: StoreTable },
     /// A reference child: `rid` lists, ascending, the quad-table row at each
     /// position, which the quad table's `(s, p, o, g)` columns (`quads`,
     /// whether or not it is sorted) read.
     Reference {
         rid: Column,
         quads: Columns,
-        table: FileTable,
+        table: StoreTable,
     },
 }
 
@@ -68,7 +68,7 @@ impl RunTable {
     }
 
     /// The table the positions are in, whose zone maps class them.
-    pub(super) fn file_table(&self) -> FileTable {
+    pub(super) fn store_table(&self) -> StoreTable {
         match self {
             RunTable::Sorted { table, .. } | RunTable::Reference { table, .. } => *table,
         }

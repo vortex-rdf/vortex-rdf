@@ -182,7 +182,6 @@ impl VortexRdfStore {
                 zones,
                 code_access,
                 serve: None,
-                #[cfg(feature = "file-io")]
                 located: Default::default(),
             })),
             tail: None,

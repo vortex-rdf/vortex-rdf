@@ -8,12 +8,17 @@ use super::run::{Check, LocatedRun};
 use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::indexes::StoreTable;
+#[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::schema::{GRAPH_SLOT, PRIMARY_COLUMNS};
-use crate::zone_stats::file_maps::FileTable;
+use crate::store::schema::GRAPH_SLOT;
+#[cfg(feature = "file-io")]
+use crate::store::schema::PRIMARY_COLUMNS;
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::rules::zones_enabled;
-use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds, footer_bounds};
+#[cfg(feature = "file-io")]
+use crate::zone_stats::zone_map::footer_bounds;
+use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds};
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
 use std::sync::Arc;
 
@@ -39,6 +44,7 @@ pub(super) enum StatisticsSource {
     /// the zone maps of every table's ([`ZoneMaps`]), read on first use.
     ///
     /// [`ZoneMaps`]: crate::zone_stats::file_maps::ZoneMaps
+    #[cfg(feature = "file-io")]
     File(Arc<NativeStoreFile>),
     /// An in-memory base: its quad code columns' zone maps
     /// ([`QuadZones`]), whose whole bounds stand for a footer's, and the
@@ -60,6 +66,7 @@ impl StatisticsSource {
     /// where neither keeps them.
     fn column_bounds(&self, slot: usize) -> Option<(u64, u64)> {
         match self {
+            #[cfg(feature = "file-io")]
             StatisticsSource::File(file) => {
                 footer_bounds(file, PRIMARY_COLUMNS[slot]).filter(|_| file.row_count() > 0)
             }
@@ -70,11 +77,12 @@ impl StatisticsSource {
     /// The zone map of `table`'s column at `slot`: the file's, read on first
     /// use; in memory the base's for the quad table, and the component's
     /// graph zones for another table's `g`.
-    async fn zones(&self, table: FileTable, slot: usize) -> Result<Option<Arc<ColumnZones>>> {
+    async fn zones(&self, table: StoreTable, slot: usize) -> Result<Option<Arc<ColumnZones>>> {
         match self {
+            #[cfg(feature = "file-io")]
             StatisticsSource::File(file) => file.zone_maps().get(table, slot).await,
             StatisticsSource::Memory { quads, graph } => Ok(match table {
-                FileTable::Quads => quads.get(slot).cloned(),
+                StoreTable::Quads => quads.get(slot).cloned(),
                 _ if slot == GRAPH_SLOT => graph.clone(),
                 _ => None,
             }),
@@ -94,7 +102,7 @@ impl StatisticsSource {
 pub(super) async fn admit(mut run: LocatedRun, tables: &Tables<'_>) -> Result<Option<LocatedRun>> {
     let decidable = !run.checks.is_empty() && run.checks.iter().all(Check::is_positional);
     if decidable && zones_enabled() && run.len() >= STATISTICS_ROWS {
-        run.statistics = Statistics::Unasked(tables.statistics(run.table.file_table()));
+        run.statistics = Statistics::Unasked(tables.statistics(run.table.store_table()));
         if run.len() > gap_rows() {
             run.ask_statistics().await?;
         }
@@ -179,7 +187,7 @@ pub(super) async fn run_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
 ) -> Result<Option<ZoneSet>> {
-    let table = run.table.file_table();
+    let table = run.table.store_table();
     let mut checks = Vec::with_capacity(run.checks.len());
     for check in &run.checks {
         if !check.is_positional() {

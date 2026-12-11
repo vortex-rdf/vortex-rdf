@@ -12,21 +12,21 @@ use super::{CodePattern, locate_enabled};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::IndexComponent;
+use crate::store::indexes::{IndexComponent, StoreTable};
+#[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::schema::{GRAPH_SLOT, PRIMARY_COLUMNS, TermCode};
 use crate::store::view::{Backend, MemoryBase};
-use crate::zone_stats::file_maps::FileTable;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 /// The sorted tables whose key prefix a pattern's bound slots may be: the
 /// quad table and the copy indexes, each with its key order as
 /// `(s, p, o, g)` positions.
-const TABLES: [(FileTable, [usize; 4]); 3] = [
-    (FileTable::Quads, [0, 1, 2, 3]),
-    (FileTable::Posg, [1, 2, 0, 3]),
-    (FileTable::Ospg, [2, 0, 1, 3]),
+const TABLES: [(StoreTable, [usize; 4]); 3] = [
+    (StoreTable::Quads, [0, 1, 2, 3]),
+    (StoreTable::Posg, [1, 2, 0, 3]),
+    (StoreTable::Ospg, [2, 0, 1, 3]),
 ];
 
 /// The columns of the tables a located run is found in, each table's
@@ -56,6 +56,7 @@ pub(super) struct Tables<'a> {
 /// The base whose tables a located run reads.
 #[derive(Clone, Copy)]
 enum Base<'a> {
+    #[cfg(feature = "file-io")]
     File(&'a Arc<NativeStoreFile>),
     Memory(&'a MemoryBase),
 }
@@ -70,6 +71,7 @@ impl<'a> Tables<'a> {
             Backend::InMemory(memory) if memory.serve.is_none() => {
                 (&*memory.located, Base::Memory(memory))
             }
+            #[cfg(feature = "file-io")]
             Backend::File(base)
                 if base.serve.is_none() && base.filter.over_selection().is_none() =>
             {
@@ -121,8 +123,9 @@ impl<'a> Tables<'a> {
     /// The statistics that answer for a run in `table`
     /// ([`StatisticsSource`]): the file's, or the in-memory base's zone maps
     /// with those of `table`'s index component's graph column.
-    pub(super) fn statistics(&self, table: FileTable) -> StatisticsSource {
+    pub(super) fn statistics(&self, table: StoreTable) -> StatisticsSource {
         match self.base {
+            #[cfg(feature = "file-io")]
             Base::File(file) => StatisticsSource::File(Arc::clone(file)),
             Base::Memory(memory) => StatisticsSource::Memory {
                 quads: Arc::clone(&memory.zones),
@@ -139,8 +142,9 @@ impl Base<'_> {
     /// `table`'s column `name` through its probes: a file's chunk probes, or
     /// in memory the base's or the index component's probe. `None` when the
     /// base has no such table or column, or the column declines its probe.
-    fn column(self, table: FileTable, name: &str) -> Option<Column> {
+    fn column(self, table: StoreTable, name: &str) -> Option<Column> {
         match self {
+            #[cfg(feature = "file-io")]
             Base::File(file) => {
                 let chunks = match table.component() {
                     None => file.column_chunks(name),
@@ -183,10 +187,10 @@ impl VortexRdfStore {
         // The table whose key order starts with the most bound slots, when
         // none starts with all of them: a bound graph after a free slot.
         let mut gap: Option<(usize, usize, &Columns)> = None;
-        for (table, (file_table, order)) in TABLES.iter().enumerate() {
+        for (table, (store_table, order)) in TABLES.iter().enumerate() {
             let prefix = order.iter().take_while(|&&c| codes[c].is_some()).count();
             // A table no bound slot leads is neither searched nor resolved.
-            if prefix == 0 || (*file_table == FileTable::Quads && !quads_sorted) {
+            if prefix == 0 || (*store_table == StoreTable::Quads && !quads_sorted) {
                 continue;
             }
             let Some(columns) = tables.sorted(table) else {
@@ -203,7 +207,7 @@ impl VortexRdfStore {
             };
             let table = RunTable::Sorted {
                 columns: columns.clone(),
-                table: *file_table,
+                table: *store_table,
             };
             return Ok(Some(LocatedRun::new(codes, found, table, Vec::new())));
         }
@@ -267,7 +271,8 @@ impl VortexRdfStore {
 /// The reference indexes, each `(val, rid)` sorted by `val` then `rid`: a
 /// run of one code's `val` lists, ascending, the quad-table rows holding it
 /// at the `(s, p, o, g)` position given here.
-pub(super) const REFERENCES: [(FileTable, usize); 2] = [(FileTable::RefP, 1), (FileTable::RefO, 2)];
+pub(super) const REFERENCES: [(StoreTable, usize); 2] =
+    [(StoreTable::RefP, 1), (StoreTable::RefO, 2)];
 
 /// The run of each bound reference slot's code that `wanted` names, in its
 /// reference index's `val`, by [`REFERENCES`] index: `None` where the slot

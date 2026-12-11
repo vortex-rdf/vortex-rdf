@@ -10,13 +10,19 @@ use std::sync::Arc;
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_buffer::Buffer;
+#[cfg(feature = "file-io")]
 use vortex_layout::segments::SegmentSource;
-use vortex_rdf_encoded_search::{ColumnChunks, OwnedSortedProbe};
+#[cfg(feature = "file-io")]
+use vortex_rdf_encoded_search::ColumnChunks;
+use vortex_rdf_encoded_search::OwnedSortedProbe;
+#[cfg(feature = "file-io")]
 use vortex_session::VortexSession;
 
 use crate::error::Result;
 use crate::session::VORTEX_SESSION;
+#[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
+#[cfg(feature = "file-io")]
 use crate::store::scan::column_reads::{leaves_holding, listed_in, read_codes, take_codes};
 use crate::store::schema::TermCode;
 use crate::store::view::selection::point_sized;
@@ -27,6 +33,7 @@ pub(super) type Columns = [Column; 4];
 /// How many searches of a reference run's `rid`s cost about as much as
 /// reaching one more quad-table leaf to read a slot there (about 250 ns
 /// against 4 µs per leaf on WatDiv 100M's reference store, warm).
+#[cfg(feature = "file-io")]
 const SEARCHES_PER_LEAF: usize = 16;
 
 /// A code column of a table a located run reads, searched where the table
@@ -41,6 +48,7 @@ pub(super) struct Column(Arc<Probes>);
 enum Probes {
     /// A file column's chunk probes, with the segments and the session its
     /// reads fetch and decode leaves through.
+    #[cfg(feature = "file-io")]
     File {
         chunks: Arc<ColumnChunks>,
         source: Arc<dyn SegmentSource>,
@@ -52,6 +60,7 @@ enum Probes {
 
 impl Column {
     /// `file`'s column whose chunk probes are `chunks`.
+    #[cfg(feature = "file-io")]
     pub(super) fn of_file(chunks: Arc<ColumnChunks>, file: &NativeStoreFile) -> Self {
         Column(Arc::new(Probes::File {
             chunks,
@@ -70,6 +79,7 @@ impl Column {
     /// the search crosses has no probe.
     pub(super) async fn bounds(&self, code: TermCode) -> Result<Option<Range<u64>>> {
         match &*self.0 {
+            #[cfg(feature = "file-io")]
             Probes::File {
                 chunks,
                 source,
@@ -87,6 +97,7 @@ impl Column {
         code: TermCode,
     ) -> Result<Option<Range<u64>>> {
         match &*self.0 {
+            #[cfg(feature = "file-io")]
             Probes::File {
                 chunks,
                 source,
@@ -105,6 +116,7 @@ impl Column {
     /// memory sliced from the column and decoded.
     pub(super) async fn read(&self, rows: Range<u64>) -> Result<Buffer<TermCode>> {
         match &*self.0 {
+            #[cfg(feature = "file-io")]
             Probes::File {
                 chunks,
                 source,
@@ -137,6 +149,7 @@ impl Column {
     /// in-memory serve reads its kept rows.
     pub(super) async fn take(&self, rows: &[u64]) -> Result<Buffer<TermCode>> {
         match &*self.0 {
+            #[cfg(feature = "file-io")]
             Probes::File {
                 chunks,
                 source,
@@ -158,6 +171,7 @@ impl Column {
     /// [`SortedProbe::count_eq`]: vortex_rdf_encoded_search::SortedProbe::count_eq
     pub(super) async fn count_eq(&self, rows: Range<u64>, code: TermCode) -> Result<u64> {
         match &*self.0 {
+            #[cfg(feature = "file-io")]
             Probes::File {
                 chunks,
                 source,
@@ -186,6 +200,7 @@ impl Column {
         checked: &Column,
     ) -> Result<Option<Vec<u64>>> {
         match (&*self.0, &*checked.0) {
+            #[cfg(feature = "file-io")]
             (
                 Probes::File {
                     chunks,
@@ -196,7 +211,11 @@ impl Column {
             ) if rows.len() < SEARCHES_PER_LEAF * leaves_holding(read, rows) => {
                 listed_in(rows, chunks, run, source, session).await
             }
-            _ => Ok(None),
+            // The rows are read: in memory a read at them reaches no leaf.
+            _ => {
+                let _ = (rows, run);
+                Ok(None)
+            }
         }
     }
 }

@@ -22,7 +22,7 @@ use crate::io::file::{FileIdentity, OpenedFile};
 use crate::store::persist::open::{ComponentRoster, IndexChild};
 use crate::store::query::located::LocatedTables;
 use crate::store::schema;
-use crate::zone_stats::file_maps::{FileTable, TableColumns, ZoneMaps};
+use crate::zone_stats::file_maps::{TABLES, TableColumns, ZoneMaps};
 
 /// An opened native store file: the [`vortex_file::VortexFile`] plus its
 /// classified component roster and reader tree.
@@ -382,7 +382,7 @@ impl NativeStoreFile {
     /// The layouts of every table's code columns, as [`ZoneMaps`] reads
     /// them.
     pub(crate) fn zone_map_layouts(&self) -> TableColumns {
-        FileTable::ALL.map(|table| {
+        TABLES.map(|table| {
             schema::PRIMARY_COLUMNS
                 .map(|column| self.table_column_layout(table.component(), column))
         })

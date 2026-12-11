@@ -19,6 +19,7 @@ use vortex_scan::selection::Selection;
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::{available_parallelism, spawned_splits};
 use crate::observe::observe;
+use crate::store::indexes::StoreTable;
 #[cfg(test)]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::persist::native_file::NativeStoreFile;
@@ -28,7 +29,7 @@ use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::read_plan::ids_by_split;
 use crate::store::schema::{COL_G, COL_O, COL_O_VALUE, COL_P, COL_S, RowId};
 use crate::store::view::selection::RowSelection;
-use crate::zone_stats::file_maps::{FileTable, ZoneMaps};
+use crate::zone_stats::file_maps::ZoneMaps;
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
 
 /// Split a file view's [`RowSelection`] into the two knobs the per-split filter
@@ -205,7 +206,7 @@ impl EveryRow {
             .get_or_try_init(|| async {
                 let mut checks = Vec::with_capacity(self.columns.len());
                 for (bit, &(slot, code)) in self.columns.iter().enumerate() {
-                    let Some(zones) = self.maps.get(FileTable::Quads, slot).await? else {
+                    let Some(zones) = self.maps.get(StoreTable::Quads, slot).await? else {
                         return Ok(None);
                     };
                     checks.push(ZoneCheck {
