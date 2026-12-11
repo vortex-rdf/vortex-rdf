@@ -117,9 +117,10 @@ pub(crate) enum Event {
     /// has no probe), the base's code columns being encoded (a store read off
     /// a file), this many rows.
     ServedComponentChunk(usize),
-    /// A served in-memory view's rows at positions of its index component
-    /// (kept rows, or a tombstoned run's live ones) read point by point
-    /// through the component's probes, as a file view's are, this many rows.
+    /// A served in-memory view's rows read point by point through its index
+    /// component's probes, as a file view's are: rows at positions (kept
+    /// rows, or a tombstoned run's live ones), or a run a point read takes,
+    /// this many rows.
     ServedComponentPoints(usize),
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).

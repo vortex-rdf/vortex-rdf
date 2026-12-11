@@ -5,6 +5,7 @@
 //! before, and `sort_order` reports the order the reads follow.
 
 use super::*;
+use crate::store::view::selection::point_sized;
 
 /// Every stream of a served view reads its rows off the index, in its
 /// order, once off the plan with no read of the base chosen, a row at a
@@ -419,12 +420,13 @@ async fn encoded_memory_streams_read_off_the_component() {
     );
 }
 
-/// An in-memory view's kept rows read as a file view's do: point by point
-/// through the index component's probes whatever their count, a chunk of the
-/// stream's batch at a time, in the index's order, never taken off the
-/// component by Vortex. The one-shot code read too.
-#[tokio::test]
-async fn kept_rows_read_point_by_point_at_any_count() {
+/// Asserts that `view`, an in-memory view served off a Dictionary store's
+/// index component, reads its rows (`want`, in the index's order) as a file
+/// view reads them: point by point through the component's probes, never
+/// sliced or taken off the component by Vortex. Its code chunks and row
+/// chunks a chunk of the stream's batch at a time, its one-shot code read at
+/// once, and its decoded chunks a forced 64 rows at a time.
+async fn reads_point_by_point(view: &VortexRdfStore, want: &[[TermCode; 4]], tag: &str) {
     let pointed = |rec: &Recorder| {
         rec.picked(|e| match e {
             Event::ServedComponentPoints(rows) => Some(*rows),
@@ -437,9 +439,77 @@ async fn kept_rows_read_point_by_point_at_any_count() {
             _ => None,
         })
     };
+    for batch in [64, 512, 65_536] {
+        let rec = Recorder::start();
+        let (rows, sizes) = collect_code_chunks(view, &QuadColumn::ALL, batch).await;
+        assert_eq!(
+            rows, want,
+            "{tag}, batch {batch}: code chunks in the index's order"
+        );
+        assert_eq!(
+            pointed(&rec),
+            sizes,
+            "{tag}, batch {batch}: each code chunk point by point"
+        );
+        assert!(
+            taken(&rec).is_empty(),
+            "{tag}, batch {batch}: no code chunk off the component"
+        );
+        let rec = Recorder::start();
+        let chunks = collect_row_chunks(view, batch).await;
+        assert_eq!(
+            struct_chunk_codes(&chunks),
+            want,
+            "{tag}, batch {batch}: row chunks"
+        );
+        let lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+        assert_eq!(
+            pointed(&rec),
+            lens,
+            "{tag}, batch {batch}: each row chunk point by point"
+        );
+        assert!(
+            taken(&rec).is_empty(),
+            "{tag}, batch {batch}: no row chunk off the component"
+        );
+    }
+    let rec = Recorder::start();
+    let codes = view
+        .code_columns()
+        .unwrap()
+        .expect("a served Dictionary view reads codes");
+    assert_eq!(code_rows(&codes), want, "{tag}: the one-shot code read");
+    assert_eq!(
+        pointed(&rec),
+        vec![want.len()],
+        "{tag}: the one-shot code read, point by point"
+    );
+    assert!(
+        taken(&rec).is_empty(),
+        "{tag}: the one-shot code read, nothing off the component"
+    );
+    let quads = view.shared_quads_vec().await.unwrap();
+    let _forced = crate::store::test_hooks::ForcedChunkRows::set(64);
+    let rec = Recorder::start();
+    let chunks: Vec<Vec<_>> = view.shared_quad_chunks().collect().await;
+    let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(
+        pointed(&rec),
+        sizes,
+        "{tag}: each decoded chunk point by point"
+    );
+    let chunked: Vec<crate::store::SharedQuad> =
+        chunks.into_iter().flatten().map(|r| r.unwrap()).collect();
+    assert_eq!(chunked, quads, "{tag}: the decoded chunks");
+}
+
+/// An in-memory view's kept rows read as a file view's do: point by point
+/// through the index component's probes whatever their count
+/// ([`reads_point_by_point`]).
+#[tokio::test]
+async fn kept_rows_read_point_by_point_at_any_count() {
     let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
-    let p = matched_view(&store, None, Some(&iri("p2")), None, None).await;
-    let rows = posg(base_ordered_codes(&p).await);
+    let (p, rows) = p2_view(&store).await;
     let objects: Vec<TermCode> = objects_of(&rows).into_iter().step_by(2).collect();
     let kept = p
         .keep(QuadColumn::O, &Keep::set(objects.iter().copied()))
@@ -450,53 +520,53 @@ async fn kept_rows_read_point_by_point_at_any_count() {
         .filter(|row| objects.contains(&row[2]))
         .collect();
     assert!(
-        want.len() > crate::store::view::selection::POINT_GATHER_MAX_ROWS,
+        !point_sized(want.len() as u64),
         "{} kept rows: more than a point read",
         want.len()
     );
-    for batch in [64, 512, 65_536] {
-        let rec = Recorder::start();
-        let (rows, sizes) = collect_code_chunks(&kept, &QuadColumn::ALL, batch).await;
-        assert_eq!(
-            rows, want,
-            "batch {batch}: code chunks in the index's order"
-        );
-        assert_eq!(
-            pointed(&rec),
-            sizes,
-            "batch {batch}: each code chunk point by point"
-        );
-        assert!(taken(&rec).is_empty(), "batch {batch}: no code chunk taken");
-        let rec = Recorder::start();
-        let chunks = collect_row_chunks(&kept, batch).await;
-        assert_eq!(
-            struct_chunk_codes(&chunks),
-            want,
-            "batch {batch}: row chunks"
-        );
-        let lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
-        assert_eq!(
-            pointed(&rec),
-            lens,
-            "batch {batch}: each row chunk point by point"
-        );
-        assert!(taken(&rec).is_empty(), "batch {batch}: no row chunk taken");
-    }
-    let rec = Recorder::start();
-    let codes = kept
-        .code_columns()
-        .unwrap()
-        .expect("a served Dictionary view reads codes");
-    assert_eq!(code_rows(&codes), want, "the one-shot code read");
-    assert_eq!(
-        pointed(&rec),
-        vec![want.len()],
-        "the one-shot code read: point by point"
-    );
+    reads_point_by_point(&kept, &want, "kept rows").await;
+}
+
+/// An in-memory view of a run small enough to read point by point
+/// ([`point_sized`]) reads it as a file view does, through the index
+/// component's cached probes, in its streams too: each chunk off those
+/// probes, never sliced off the component, whose slice would resolve probes
+/// of its own a chunk at a time ([`reads_point_by_point`]).
+#[tokio::test]
+async fn point_sized_runs_read_point_by_point_in_their_streams() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let (p, rows) = p2_view(&store).await;
+    let window = p.window(100, 100).await.unwrap();
+    let want = slice_of(&rows, 100, 100);
+    assert!(point_sized(want.len() as u64), "{} rows", want.len());
+    reads_point_by_point(&window, &want, "a point-sized run").await;
+}
+
+/// A keep that locates one run of the view longer than a point read
+/// ([`point_sized`]), here a range of objects, reads in memory as on file:
+/// its rows listed and read point by point through the index component's
+/// probes ([`reads_point_by_point`]), where a range that long is sliced off
+/// the component.
+#[tokio::test]
+async fn one_run_keeps_read_point_by_point_past_a_point_read() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let (p, rows) = p2_view(&store).await;
+    let objects = objects_of(&rows);
+    let kept_objects = objects[0]..objects[objects.len() / 2];
+    let kept = p
+        .keep(QuadColumn::O, &Keep::range(kept_objects.clone()))
+        .await
+        .unwrap();
+    let want: Vec<[TermCode; 4]> = rows
+        .into_iter()
+        .filter(|row| kept_objects.contains(&row[2]))
+        .collect();
     assert!(
-        taken(&rec).is_empty(),
-        "the one-shot code read: nothing taken"
+        !point_sized(want.len() as u64),
+        "{} kept rows: more than a point read",
+        want.len()
     );
+    reads_point_by_point(&kept, &want, "a one-run keep").await;
 }
 
 /// What does not depend on order reads a narrowed served view as before:
