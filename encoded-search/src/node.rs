@@ -196,6 +196,28 @@ pub(crate) enum Node<'a> {
     },
 }
 
+impl<'a> Node<'a> {
+    /// The window `start..start + len` of `child`, `None` when the child
+    /// does not hold it (a slice Vortex would refuse). A run-end child reads
+    /// the window as its own, its offset moved and its children kept
+    /// ([`RunEndNode::window`]), so a search of the window searches the runs
+    /// it reaches; any other child keeps a [`Node::Slice`], which reads
+    /// through the window by position.
+    pub(crate) fn window(child: Node<'a>, start: usize, len: usize) -> Option<Node<'a>> {
+        if start.checked_add(len)? > child.len() {
+            return None;
+        }
+        Some(match child {
+            Node::RunEnd(runs) => Node::RunEnd(runs.window(start, len)),
+            child => Node::Slice {
+                child: Box::new(child),
+                start,
+                len,
+            },
+        })
+    }
+}
+
 impl Node<'_> {
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -790,6 +812,47 @@ mod tests {
         assert_eq!((n.lower_bound(5), n.upper_bound(5)), (2, 3));
         assert_eq!((n.lower_bound(9), n.upper_bound(9)), (3, 3));
         assert_eq!(n.value_at(2), 5);
+    }
+
+    /// A window reads its child's rows from its start, as its own: a
+    /// run-end child takes it as its offset, any other child keeps a slice
+    /// over it, and a window past the child's rows resolves to nothing.
+    #[test]
+    fn windows_fold_into_run_ends_and_decline_past_the_child() {
+        let runs = || {
+            // ends [4, 8, 10] over values [2, 5, 9]: [2, 2, 2, 2, 5, 5, 5, 5, 9, 9]
+            Node::RunEnd(RunEndNode::new(
+                Node::Primitive(Words::U64(&[4, 8, 10])),
+                Node::Primitive(Words::U64(&[2, 5, 9])),
+                0,
+                10,
+            ))
+        };
+        let window = Node::window(runs(), 3, 6).expect("a window inside the runs");
+        assert!(matches!(window, Node::RunEnd(_)));
+        assert_eq!(window.len(), 6);
+        let values: Vec<u64> = (0..6).map(|i| window.value_at(i)).collect();
+        assert_eq!(values, [2, 5, 5, 5, 5, 9]);
+        assert_eq!(window.bounds(5), (1, 5));
+        let nested = Node::window(window, 1, 4).expect("a window inside the window");
+        assert_eq!(nested.bounds(5), (0, 4));
+        assert_eq!(nested.value_at(3), 5);
+
+        let words = || Node::Primitive(Words::U32(&[1, 3, 5]));
+        assert!(matches!(
+            Node::window(words(), 1, 2),
+            Some(Node::Slice {
+                start: 1,
+                len: 2,
+                ..
+            })
+        ));
+        for (start, len) in [(9, 2), (11, 0), (usize::MAX, 2)] {
+            assert!(Node::window(runs(), start, len).is_none(), "{start}+{len}");
+        }
+        for (start, len) in [(2, 2), (4, 0), (usize::MAX, 2)] {
+            assert!(Node::window(words(), start, len).is_none(), "{start}+{len}");
+        }
     }
 
     #[test]

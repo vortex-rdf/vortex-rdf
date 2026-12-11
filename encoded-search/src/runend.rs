@@ -46,6 +46,18 @@ impl<'a> RunEndNode<'a> {
         self.len
     }
 
+    /// This node's positions `start..start + len`, which it holds, as a
+    /// node of their own: the offset moves and the children stay, as a
+    /// sliced RunEnd keeps its full children ([`Self::window_runs`]).
+    pub(crate) fn window(self, start: usize, len: usize) -> Self {
+        debug_assert!(start + len <= self.len, "a window the node holds");
+        Self {
+            offset: self.offset + start,
+            len,
+            ..self
+        }
+    }
+
     /// Exact value at `i`; requires `i < self.len()` but no sortedness.
     pub(crate) fn value_at(&self, i: usize) -> u64 {
         let run = run_from(&self.ends, 0, (i + self.offset) as u64);
