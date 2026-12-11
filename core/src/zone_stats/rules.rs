@@ -5,9 +5,9 @@
 //! applies it in every filtered scan; and the switches that turn the store's
 //! zone decisions off (`VORTEX_RDF_ZONES=0`).
 
-use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_error::VortexResult;
+use vortex_expr::BoundExpression;
 use vortex_session::VortexSession;
 
 /// `x = c` is false for every row of a zone whose recorded values
@@ -27,7 +27,7 @@ pub(crate) struct ValueCountsFalsifier;
 impl vortex_expr::stats::rewrite::StatsRewriteRule for ValueCountsFalsifier {
     fn scalar_fn_id(&self) -> ScalarFnId {
         use vortex_array::scalar_fn::ScalarFnVTable as _;
-        vortex_array::scalar_fn::fns::binary::Binary.id()
+        vortex_array::scalar_fn::builtin::compare::Compare.id()
     }
 
     fn falsify(
@@ -36,13 +36,14 @@ impl vortex_expr::stats::rewrite::StatsRewriteRule for ValueCountsFalsifier {
         _session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
         use vortex_array::dtype::{DType, Nullability, PType};
-        use vortex_array::expr::bound::{get_item, list_contains, not};
-        use vortex_array::scalar_fn::fns::binary::Binary;
-        use vortex_array::scalar_fn::fns::literal::Literal;
-        use vortex_array::scalar_fn::fns::operators::Operator;
+        use vortex_array::scalar_fn::builtin::compare::Compare;
+        use vortex_array::scalar_fn::builtin::literal::Literal;
+        use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+        use vortex_expr::bound::{get_item, not};
         use vortex_expr::stats::expr::bound::stat;
+        use vortex_functions::expr::bound_list_contains as list_contains;
 
-        if !zones_switch() || !matches!(expr.as_::<Binary>(), Operator::Eq) {
+        if !zones_switch() || expr.as_::<Compare>().operator() != CompareOperator::Eq {
             return Ok(None);
         }
         let (lhs, rhs) = (expr.child(0), expr.child(1));
@@ -122,8 +123,8 @@ mod tests {
     #[test]
     fn store_session_falsifier_carries_recorded_graphs() {
         use vortex_array::dtype::{DType, Nullability, PType};
-        use vortex_array::expr::{eq, lit, root};
         use vortex_expr::stats::rewrite::BoundExpressionPruneExt as _;
+        use vortex_expr::{eq, lit, root};
 
         let x = eq(root(), lit(5u64))
             .bind(&DType::Primitive(PType::U64, Nullability::NonNullable))

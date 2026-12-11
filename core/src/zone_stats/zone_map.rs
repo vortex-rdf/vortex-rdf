@@ -29,7 +29,7 @@ pub(crate) const ZONE_ROWS: usize = 8_192;
 /// them in place of the bounded string aggregates Vortex writes by default,
 /// which truncate long terms.
 pub(crate) fn exact_bound_aggregates() -> Arc<[AggregateFnRef]> {
-    use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+    use vortex_aggregates::{max::Max, min::Min};
     use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, NumericalAggregateOpts};
     Arc::from([
         Max.bind(NumericalAggregateOpts::skip_nans()),
@@ -50,26 +50,22 @@ impl ExactZoneMap {
     /// [`exact_bound_aggregates`].
     pub(crate) fn of(column: &LayoutRef) -> Option<Self> {
         let zoned = column.as_opt::<Zoned>()?;
-        let present = zoned.present_aggregates();
-        let exact = exact_bound_aggregates()
-            .iter()
-            .all(|aggregate| present.contains(&aggregate.to_string()));
-        // A zoned layout's zone table is its `zones` auxiliary child.
-        let table = exact
-            .then(|| {
-                (0..column.nslots()).find_map(|slot| match column.slot_type(slot) {
-                    Some(vortex_layout::LayoutChildType::Auxiliary(name))
-                        if name.as_ref() == "zones" =>
-                    {
-                        column.slot(slot).ok().flatten()
-                    }
-                    _ => None,
-                })
-            })
-            .flatten()?;
+        let wanted = exact_bound_aggregates();
+        // A zoned layout holds one zone map or more (a store file, written
+        // under the core edition, one), each with its own zone length and
+        // aggregates; the table of zone map `i` is the layout's child `i + 1`.
+        // A zone map whose zones are empty (some old files) bounds nothing.
+        let (index, spec) = zoned.zone_maps().iter().enumerate().find(|(_, spec)| {
+            let present: Vec<String> = spec.aggregate_fns().iter().map(|a| a.to_string()).collect();
+            spec.zone_len() > 0
+                && wanted
+                    .iter()
+                    .all(|aggregate| present.contains(&aggregate.to_string()))
+        })?;
+        let table = column.slot(index + 1).ok().flatten()?;
         Some(Self {
             table,
-            zone_len: zoned.zone_len(),
+            zone_len: spec.zone_len(),
         })
     }
 
@@ -334,7 +330,7 @@ pub(crate) fn eq_on_bounds(min: u64, max: u64, code: u64) -> Option<bool> {
 #[cfg(feature = "file-io")]
 pub(crate) fn footer_bounds(file: &vortex_file::VortexFile, column: &str) -> Option<(u64, u64)> {
     use vortex_array::dtype::FieldPath;
-    use vortex_array::expr::stats::Stat;
+    use vortex_array::stats::Stat;
 
     let (aggregates, dtype) = file
         .file_stats()?
@@ -466,8 +462,8 @@ mod tests {
         );
     }
     use vortex_array::dtype::{DType, Nullability, PType};
-    use vortex_array::expr::{eq, lit, root};
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt as _;
+    use vortex_expr::{eq, lit, root};
 
     /// Vortex's own zone map of zones with exact bounds `bounds`, `zone_len`
     /// rows each but the last, `row_count` rows in all: the map its scans

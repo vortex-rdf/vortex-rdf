@@ -15,7 +15,6 @@ use std::sync::LazyLock;
 use divan::Bencher;
 use divan::counter::ItemsCount;
 use vortex_array::arrays::{BoolArray, DictArray, PrimitiveArray};
-use vortex_array::expr::{BoundExpression, eq, lit, root};
 use vortex_array::scalar::Scalar;
 use vortex_array::search_sorted::{
     SearchSorted, SearchSortedArray, SearchSortedPrimitiveArray, SearchSortedSide,
@@ -23,6 +22,7 @@ use vortex_array::search_sorted::{
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_btrblocks::schemes::integer;
 use vortex_btrblocks::{BtrBlocksCompressor, BtrBlocksCompressorBuilder, Scheme, SchemeExt as _};
+use vortex_expr::{ArrayExprExt as _, BoundExpression, eq, lit, root};
 use vortex_rdf_encoded_search::{NodeKind, SortedProbe};
 
 const N: usize = 2_097_152;

@@ -113,9 +113,11 @@ impl LayoutStrategy for RdfStoreWriteStrategy {
             let child_sink = Arc::clone(&segment_sink);
             let child_session = session.clone();
             jobs.push(async move {
-                // The source's retained chunks count as writer-buffered memory
-                // until the job completes.
-                let _reserved = child_ctx.reserve_buffered_bytes(component.source.buffered_bytes());
+                // The source's retained chunks, not compressed yet, count as
+                // the write's pending bytes until the job completes.
+                let _reserved = child_ctx
+                    .backpressure()
+                    .reserve_pending(component.source.buffered_bytes());
                 let child_stream = component.source.open()?;
                 let layout = component
                     .strategy

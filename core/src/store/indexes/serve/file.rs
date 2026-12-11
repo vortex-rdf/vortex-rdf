@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use vortex_array::ArrayRef;
 use vortex_array::dtype::Nullability;
-use vortex_array::expr::{BoundExpression, col, pack, root, select};
 use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
+use vortex_expr::{BoundExpression, col, pack, root};
+use vortex_functions::expr::select;
 use vortex_layout::layouts::row_idx::row_idx;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;

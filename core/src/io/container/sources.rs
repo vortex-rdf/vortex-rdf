@@ -303,9 +303,7 @@ fn id_column_strategy(
 /// and null counts), and `vortexrdf.value_counts`, each zone's graphs with
 /// their rows ([`value_counts`](crate::zone_stats::value_counts::value_counts)).
 pub(crate) fn graph_column_aggregates() -> Arc<[vortex_array::aggregate_fn::AggregateFnRef]> {
-    use vortex_array::aggregate_fn::fns::{
-        max::Max, min::Min, nan_count::NanCount, null_count::NullCount,
-    };
+    use vortex_aggregates::{max::Max, min::Min, nan_count::NanCount, null_count::NullCount};
     use vortex_array::aggregate_fn::{
         AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts,
     };

@@ -45,16 +45,23 @@ pub(crate) static FOREIGN_LAYOUT_SESSION: LazyLock<VortexSession> = LazyLock::ne
 });
 
 /// The registries both sessions start from: arrays, layouts, scalar
-/// functions and the runtime, which natively runs on tokio. The store
-/// session adds its encodings, its layout and its write editions (and its
-/// runtime handle on wasm32-unknown-unknown), the placeholder session its
-/// reading of unknown layouts.
+/// functions and the runtime, which natively runs on tokio, with the
+/// expressions, scalar functions and runtime-built arrays of the crates that
+/// define them outside `vortex-array` (`vortex-expr`, `vortex-functions`,
+/// `vortex-layout`, `vortex-scan`), as Vortex's default session registers
+/// them. The store session adds its encodings, its layout and its write
+/// editions (and its runtime handle on wasm32-unknown-unknown), the
+/// placeholder session its reading of unknown layouts.
 fn registries() -> VortexSession {
     let session = VortexSession::empty()
         .with::<ArraySession>()
         .with::<LayoutSession>()
         .with::<ScalarFnSession>()
         .with::<RuntimeSession>();
+    vortex_expr::initialize(&session);
+    vortex_functions::initialize(&session);
+    vortex_layout::initialize(&session);
+    vortex_scan::initialize(&session);
     #[cfg(all(feature = "file-io", not(target_arch = "wasm32")))]
     let session = session.with_tokio();
     session
@@ -145,8 +152,13 @@ fn enable_write_editions(session: &VortexSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::aggregate_fn::session::AggregateFnSessionExt as _;
-    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_aggregates::bounded_max::BoundedMax;
+    use vortex_aggregates::bounded_min::BoundedMin;
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::nan_count::NanCount;
+    use vortex_aggregates::null_count::NullCount;
+    use vortex_array::aggregate_fn::AggregateFnVTable as _;
     use vortex_edition::{ComponentKind, EditionSessionExt as _};
 
     use crate::io::container::STORE_LAYOUT_ID;
@@ -198,6 +210,9 @@ mod tests {
             "fastlanes.for.v2",
             "fastlanes.bitpacked.v2",
             "vortex.patched",
+            "vortex.patched.bool",
+            "vortex.patched.float",
+            "vortex.patched.integer",
         ] {
             assert!(!arrays.contains(&id.to_string()), "{id} is admitted");
         }
@@ -229,28 +244,24 @@ mod tests {
     /// Every zone-map aggregate the file writer emits for the schema's column
     /// dtypes (utf8 strings and unsigned integer codes) is admitted, so no
     /// column type the store writes can fail the writer's edition check.
+    ///
+    /// The writer's zoned strategies leave the aggregates to Vortex, which
+    /// records bounded max and min on strings, max and min on other columns,
+    /// and NaN and null counts on every column (vortex-layout's
+    /// `default_zoned_aggregate_fns`, which it does not export).
     #[test]
     fn write_editions_cover_writer_zone_aggregates() {
         let enabled = ids(ComponentKind::Aggregate);
-        let dtypes = [
-            DType::Utf8(Nullability::NonNullable),
-            DType::Primitive(PType::U8, Nullability::NonNullable),
-            DType::Primitive(PType::U16, Nullability::NonNullable),
-            DType::Primitive(PType::U32, Nullability::NonNullable),
-            DType::Primitive(PType::U64, Nullability::NonNullable),
-        ];
-        for dtype in &dtypes {
-            for aggregate in VORTEX_SESSION
-                .aggregate_fns()
-                .zone_stat_defaults(dtype)
-                .iter()
-            {
-                let id = aggregate.id().to_string();
-                assert!(
-                    enabled.contains(&id),
-                    "zone aggregate {id} ({dtype}) is not admitted"
-                );
-            }
+        for id in [
+            BoundedMax.id(),
+            BoundedMin.id(),
+            Max.id(),
+            Min.id(),
+            NanCount.id(),
+            NullCount.id(),
+        ] {
+            let id = id.to_string();
+            assert!(enabled.contains(&id), "zone aggregate {id} is not admitted");
         }
     }
 

@@ -241,10 +241,9 @@ pub(super) fn strict_ids(ids: &Buffer<RowId>) -> StrictSortedBuffer<RowId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::expr::root;
-
     use crate::observe::{Event, Recorder};
     use crate::store::test_hooks::ForcedLimit;
+    use vortex_expr::root;
 
     use crate::store::persist::native_file::NativeStoreFile;
     use crate::store::scan::file_exprs::QUAD_SCOPE;
@@ -252,7 +251,7 @@ mod tests {
     use std::ops::Range;
     use vortex_array::VortexSessionExecute as _;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
-    use vortex_array::expr::{eq, get_item, lit};
+    use vortex_expr::{eq, get_item, lit};
     use vortex_layout::scan::split_by::SplitBy;
 
     use crate::store::schema;

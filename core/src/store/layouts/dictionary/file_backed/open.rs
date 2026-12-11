@@ -314,8 +314,10 @@ mod tests {
         let zoned = column
             .as_opt::<Zoned>()
             .expect("the term column is zone-mapped");
-        assert_eq!(zoned.nzones(), 6);
-        assert_eq!(zoned.zone_len(), 100);
+        let [zone_map] = zoned.zone_maps() else {
+            panic!("the term column has one zone map");
+        };
+        assert_eq!(zone_map.zone_len(), 100);
         // The zone table holds the maximum, then the minimum.
         let names: Vec<String> = exact_bound_aggregates()
             .iter()
@@ -328,7 +330,9 @@ mod tests {
                 "{name}"
             );
         }
+        // The zone table, child 1, holds one row per zone.
         let zones = column.slot(1).unwrap().unwrap();
+        assert_eq!(zones.row_count(), 6);
         let reader = zones
             .new_reader(
                 "zones".into(),
