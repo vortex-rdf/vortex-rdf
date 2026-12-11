@@ -24,6 +24,11 @@ use crate::store::view::selection::point_sized;
 /// A table's `(s, p, o, g)` columns.
 pub(super) type Columns = [Column; 4];
 
+/// How many searches of a reference run's `rid`s cost about as much as
+/// reaching one more quad-table leaf to read a slot there (about 250 ns
+/// against 4 µs per leaf on WatDiv 100M's reference store, warm).
+const SEARCHES_PER_LEAF: usize = 16;
+
 /// A code column of a table a located run reads, searched where the table
 /// sorts it. It holds no store, so a run's stream reads it after the store
 /// handle that found the run is gone. It is one pointer: a run and its
@@ -165,35 +170,33 @@ impl Column {
         }
     }
 
-    /// How many leaves a read of the column at `rows` (ascending) reaches,
-    /// each fetched and probed once: on file the leaves holding them, from
-    /// the layout ([`leaves_holding`]); in memory none, the column being one
-    /// probe already resolved, so a read at the rows costs less than any
-    /// search for them.
-    pub(super) fn leaves_reached(&self, rows: &[u64]) -> usize {
-        match &*self.0 {
-            Probes::File { chunks, .. } => leaves_holding(chunks, rows),
-            Probes::Memory(_) => 0,
-        }
-    }
-
     /// Of `rows` (ascending, not empty), those that the column's values at
-    /// `run` (ascending) list too, searched for leaf by leaf on file
-    /// ([`listed_in`]). `None` declines: a leaf declines its probe, or the
-    /// column is in memory, where reading the rows costs less
-    /// ([`leaves_reached`](Self::leaves_reached)).
+    /// `run` (ascending) list too, where searching for them costs less than
+    /// reading `checked`, the column they would be checked on, at the rows:
+    /// on file, a search a row against a fetch and a probe for each leaf of
+    /// `checked` the rows reach ([`leaves_holding`], [`SEARCHES_PER_LEAF`]),
+    /// so rows spread one or two to a leaf (a large file) are searched for
+    /// leaf by leaf ([`listed_in`]) and rows bunched in few leaves read.
+    /// `None` declines: reading costs less, a leaf declines its probe, or
+    /// the columns are in memory, where a read at the rows reaches no leaf.
     pub(super) async fn listed_in(
         &self,
         rows: &[u64],
         run: Range<u64>,
+        checked: &Column,
     ) -> Result<Option<Vec<u64>>> {
-        match &*self.0 {
-            Probes::File {
-                chunks,
-                source,
-                session,
-            } => listed_in(rows, chunks, run, source, session).await,
-            Probes::Memory(_) => Ok(None),
+        match (&*self.0, &*checked.0) {
+            (
+                Probes::File {
+                    chunks,
+                    source,
+                    session,
+                },
+                Probes::File { chunks: read, .. },
+            ) if rows.len() < SEARCHES_PER_LEAF * leaves_holding(read, rows) => {
+                listed_in(rows, chunks, run, source, session).await
+            }
+            _ => Ok(None),
         }
     }
 }

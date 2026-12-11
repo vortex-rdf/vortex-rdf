@@ -284,13 +284,11 @@ impl LocatedRun {
 
     /// Of a reference run's row ids `rows` (ascending), those holding
     /// `check`'s code. Where `other`, the other reference's run of the code,
-    /// is located, the rows it lists too: both lists ascend, so each row is
-    /// searched in what is left of the other's `rid`s, which sit together in
-    /// one index. Reading the quad table costs a leaf for each leaf the rows
-    /// reach ([`Column::leaves_reached`]), searching the other run a search
-    /// per row: rows spread one or two to a leaf (a large file) are searched,
-    /// rows bunched in few leaves read, as are rows whose search a leaf
-    /// declines, and rows in memory, which reach no leaf.
+    /// is located, the rows it lists too, where searching it costs less than
+    /// reading the quad table's column at the rows ([`Column::listed_in`]):
+    /// both lists ascend, so each row is searched in what is left of the
+    /// other's `rid`s, which sit together in one index. Rows the search
+    /// declines are read.
     async fn by_id(
         &self,
         check: &Check,
@@ -299,8 +297,10 @@ impl LocatedRun {
     ) -> Result<Vec<u64>> {
         let column = &self.table.columns()[check.slot];
         if let Some(other) = other
-            && rows.len() < SEARCHES_PER_LEAF * column.leaves_reached(&rows)
-            && let Some(listed) = other.rid.listed_in(&rows, other.run.clone()).await?
+            && let Some(listed) = other
+                .rid
+                .listed_in(&rows, other.run.clone(), column)
+                .await?
         {
             return Ok(listed);
         }
@@ -552,11 +552,6 @@ impl LocatedRun {
         .boxed()
     }
 }
-
-/// How many searches of a reference run's `rid`s cost about as much as
-/// reaching one more quad-table leaf to read a slot there (about 250 ns
-/// against 4 µs per leaf on WatDiv 100M's reference store, warm).
-pub(super) const SEARCHES_PER_LEAF: usize = 16;
 
 /// Rows of a checked run a window reads in its first block.
 pub(super) const FIRST_GAP_BLOCK: u64 = 1 << 12;
