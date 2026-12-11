@@ -408,14 +408,19 @@ impl RowSelection {
         }
     }
 
+    /// Whether the selection has at most `rows` rows; `All` never does.
+    pub(crate) fn holds_at_most(&self, rows: u64) -> bool {
+        match self {
+            RowSelection::All => false,
+            RowSelection::Range(range) => range.end - range.start <= rows,
+            RowSelection::Ids(ids) => ids.len() as u64 <= rows,
+        }
+    }
+
     /// Whether the selection has at most [`POINT_GATHER_MAX_ROWS`] rows, the
     /// point-read paths' size; `All` never does.
     pub(crate) fn is_point_sized(&self) -> bool {
-        match self {
-            RowSelection::All => false,
-            RowSelection::Range(range) => point_sized(range.end - range.start),
-            RowSelection::Ids(ids) => point_sized(ids.len() as u64),
-        }
+        self.holds_at_most(point_cap() as u64)
     }
 
     /// The base row ids this selection covers out of `base_len` that `keep`
@@ -676,18 +681,32 @@ fn intersect_sorted_ids(left: &[RowId], right: &[RowId]) -> Buffer<RowId> {
 /// a binary search costing about as much as this many merge steps.
 const GALLOP_RATIO: usize = 32;
 
-/// Selection size up to which a gather reads rows point by point through
-/// encoded-search probes instead of the slice/take pipeline
-/// ([`gather_by_point_reads`](crate::store::scan::gather::gather_by_point_reads)):
-/// the pipeline costs a fixed amount per column (optimizer pass, execution
-/// context, canonicalization) whatever the row count, point reads a little
-/// per row per column.
-pub(crate) const POINT_GATHER_MAX_ROWS: usize = 256;
+/// Rows up to which rows already located are read point by point through
+/// encoded-search probes, on either backend, instead of a Vortex slice, take
+/// or scan: a served view's run, a base gather's selection
+/// ([`gather_by_point_reads`](crate::store::scan::gather::gather_by_point_reads)),
+/// a located run's row ids and codes. A Vortex read costs a fixed amount per
+/// column (optimizer pass, execution context, decoding whole chunks)
+/// whatever the row count, a probe read a little per row per column, and
+/// batched probe reads cost less on every encoding up to this many rows.
+/// The reads that weigh where rows sit keep their own sizes: a file's exact
+/// ids ([`ExactRead`](crate::store::scan::read_plan::ExactRead)) and a
+/// keep's row tests.
+pub(crate) const POINT_GATHER_MAX_ROWS: usize = 1_024;
 
 /// Whether `rows` rows fit the point-read paths (see
 /// [`POINT_GATHER_MAX_ROWS`]).
 pub(crate) fn point_sized(rows: u64) -> bool {
-    rows <= POINT_GATHER_MAX_ROWS as u64
+    rows <= point_cap() as u64
+}
+
+/// [`POINT_GATHER_MAX_ROWS`], or the cap a test forces in its place.
+fn point_cap() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = crate::store::test_hooks::forced_point_cap() {
+        return rows;
+    }
+    POINT_GATHER_MAX_ROWS
 }
 
 #[cfg(test)]

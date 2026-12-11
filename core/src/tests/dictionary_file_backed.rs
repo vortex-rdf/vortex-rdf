@@ -457,7 +457,7 @@ async fn lookups_agree_with_a_resident_oracle_across_window_edges() {
 /// agreeing row for row with the resident open of the same file.
 #[tokio::test]
 async fn test_file_backed_dictionary_serves_wide_run() {
-    let quads = modular_quads(900, 3, 4);
+    let quads = modular_quads(3_600, 3, 4);
     let (_dir, path) = write_store_file(
         quads.clone(),
         LayoutStrategy::Dictionary,
@@ -469,12 +469,12 @@ async fn test_file_backed_dictionary_serves_wide_run() {
     assert!(fb.dict_reader().unwrap().is_file_backed());
     assert!(!resident.dict_reader().unwrap().is_file_backed());
 
-    // 300 rows per predicate: past the point-read cap, so the run is read
+    // 1,200 rows per predicate: past the point-read cap, so the run is read
     // by range.
     let p1 = iri("p1");
     let served = matched_view(&fb, None, Some(&p1), None, None).await;
     assert_eq!(served_component(&served), Some("index:posg"));
-    assert_eq!(served.size().await.unwrap(), 300);
+    assert_eq!(served.size().await.unwrap(), 1_200);
     assert!(served.size().await.unwrap() > crate::store::view::selection::POINT_GATHER_MAX_ROWS);
     let want = expected_strings(&quads, |i| i % 3 == 1);
     assert_eq!(view_strings(&served).await, want);
@@ -483,7 +483,7 @@ async fn test_file_backed_dictionary_serves_wide_run() {
         want
     );
     let shared = assert_shared_matches_quads(&served, "file-backed wide run").await;
-    assert_eq!(shared.len(), 300);
+    assert_eq!(shared.len(), 1_200);
 }
 
 /// A probe sorting below every dictionary term must come back absent rather

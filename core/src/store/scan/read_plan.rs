@@ -16,7 +16,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::PushedFilter;
 use crate::store::scan::file_filter::SplitMasks;
 use crate::store::schema::RowId;
-use crate::store::view::selection::{RowSelection, point_sized};
+use crate::store::view::selection::RowSelection;
 
 /// One point read costs about as much as a filtered scan spends on this many
 /// rows: the scan's filter evaluation decodes every row of each split it
@@ -33,6 +33,16 @@ const TAKE_ROWS: u64 = 16;
 /// a take through the chunk probes pays a fixed cost for every leaf it takes
 /// from, which reading this few ids one by one undercuts.
 const POINT_IDS_PER_SPLIT: u64 = 16;
+
+/// Exact ids at most this many, or a range of at most this many rows, are
+/// read point by point wherever they sit; more only when few to a split
+/// ([`POINT_IDS_PER_SPLIT`]). Smaller than the cap on reads of located rows
+/// ([`POINT_GATHER_MAX_ROWS`]): exact ids, such as a by-reference match's
+/// row ids, can sit one to a leaf, and every leaf a point read reaches costs
+/// it a fetch and a probe.
+///
+/// [`POINT_GATHER_MAX_ROWS`]: crate::store::view::selection::POINT_GATHER_MAX_ROWS
+const POINT_READ_MAX_IDS: u64 = 256;
 
 /// How the rows of an exact file selection are read, cheapest first.
 pub(crate) enum ExactRead {
@@ -96,15 +106,15 @@ impl ExactRead {
     /// Whether [`of`](Self::of) reads `columns` at `selection` with `filter`
     /// pending by the filter's masks first: the same choice, made without
     /// building an id list (tombstones never change it). A selection with no
-    /// filter, or a point-sized one, never does: it reads by id or by the
-    /// scan.
+    /// filter, or one of at most [`POINT_READ_MAX_IDS`] rows, never does: it
+    /// reads by id or by the scan.
     pub(crate) fn reads_masks(
         file: &NativeStoreFile,
         columns: &[&str],
         filter: Option<&PushedFilter>,
         selection: &RowSelection,
     ) -> Result<bool> {
-        if filter.is_none() || selection.is_point_sized() {
+        if filter.is_none() || selection.holds_at_most(POINT_READ_MAX_IDS) {
             return Ok(false);
         }
         Ok(ReadKind::of(file, columns, filter, selection)? == ReadKind::Masks)
@@ -122,12 +132,13 @@ enum ReadKind {
 
 impl ReadKind {
     /// The read of `columns` at `selection` with `filter` pending, cheapest
-    /// first: point reads for a point-sized selection or ids that fit them
-    /// ([`Footprint::points_fit`]), when they can check the filter on the
-    /// columns read ([`point_readable`]); a take for ids that fit one
-    /// ([`Footprint::take_fits`]) under no filter; past those, the filter's
-    /// masks first for a filter the point reads can check, and the scan
-    /// otherwise. Only an id list reads the file's splits.
+    /// first: point reads for a selection of at most [`POINT_READ_MAX_IDS`]
+    /// rows or ids that fit them ([`Footprint::points_fit`]), when they can
+    /// check the filter on the columns read ([`point_readable`]); a take for
+    /// ids that fit one ([`Footprint::take_fits`]) under no filter; past
+    /// those, the filter's masks first for a filter the point reads can
+    /// check, and the scan otherwise. Only an id list reads the file's
+    /// splits.
     fn of(
         file: &NativeStoreFile,
         columns: &[&str],
@@ -135,7 +146,7 @@ impl ReadKind {
         selection: &RowSelection,
     ) -> Result<Self> {
         let pointable = point_readable(file, columns, filter);
-        if pointable && selection.is_point_sized() {
+        if pointable && selection.holds_at_most(POINT_READ_MAX_IDS) {
             return Ok(ReadKind::Points);
         }
         if let RowSelection::Ids(ids) = selection {
@@ -257,10 +268,10 @@ impl Footprint {
         footprint
     }
 
-    /// Whether the ids fit point reads: point-sized, or at most
-    /// [`POINT_IDS_PER_SPLIT`] per split holding them.
+    /// Whether the ids fit point reads: at most [`POINT_READ_MAX_IDS`], or at
+    /// most [`POINT_IDS_PER_SPLIT`] per split holding them.
     fn points_fit(&self) -> bool {
-        point_sized(self.ids) || self.few_per_split(POINT_IDS_PER_SPLIT)
+        self.ids <= POINT_READ_MAX_IDS || self.few_per_split(POINT_IDS_PER_SPLIT)
     }
 
     /// Whether the ids fit a take: at most one per [`TAKE_ROWS`] rows of the

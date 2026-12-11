@@ -6,6 +6,14 @@
 use super::indexes::{ServeExpectations, copy_index_script_dataset, run_copy_index_serving_script};
 use super::matching::{above_gate_quads, run_subject_range_then_index_routing_above_gate};
 use super::*;
+use crate::store::test_hooks::ForcedPointCap;
+
+/// A point-read cap the reference tests force, below their fixtures' 300-row
+/// runs, so that their windows take the scan past the cap as well as the
+/// point reads within it: the production cap
+/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS))
+/// is wider than any of their runs.
+pub(super) const NARROW_CAP: usize = 256;
 
 // ─── Deletes over a file ───────────────────────────────────────────────
 
@@ -330,9 +338,9 @@ async fn test_copy_index_file_serves_code_columns_from_the_run() {
     let p1 = iri("p1");
     let o1 = plain_literal("o1");
     let o2 = plain_literal("o2");
-    // 9,000 rows: every run is wider than the point-read cap; 900 rows: the
-    // (p, o) runs are inside it.
-    for rows in [9_000, 900] {
+    // 24,000 rows: every run is wider than the point-read cap; 3,600 rows:
+    // the (p, o) runs are inside it.
+    for rows in [24_000, 3_600] {
         let quads = graph_modular_quads(rows, 4, 3, 7, &[GraphName::DefaultGraph]);
         let (_dir, path) = write_store_file(
             quads.clone(),
@@ -357,12 +365,13 @@ async fn test_copy_index_file_serves_code_columns_from_the_run() {
                     Some(component),
                     "{rows} {p:?} {o:?}"
                 );
-                // At 900 rows the (p, o) and o runs (43 and 129 rows, from
-                // child rows 343 and 258) are within the cap; p's (300) is not.
+                // At 3,600 rows the (p, o) and o runs (172 and 514 rows, from
+                // child rows 1,372 and 1,030) are within the cap; p's (1,200)
+                // is not.
                 let pending = selection_pending(&served);
                 assert_eq!(
                     pending,
-                    rows == 9_000 || o.is_none(),
+                    rows == 24_000 || o.is_none(),
                     "{rows} {p:?} {o:?}: only a run past the cap defers its ids"
                 );
                 let rec = Recorder::start();
@@ -473,8 +482,9 @@ async fn test_file_with_both_index_kinds() {
 /// shapes decline the location and answer through the pushed-down scan. Both
 /// must agree, row for row, with the in-memory store over the same quads.
 async fn run_reference_index_file_test(layout: LayoutStrategy, located: bool) {
-    // 900 quads: 300 per predicate (a run wider than the point-read cap) and
-    // ~129 per object (one narrow enough to point-read).
+    // 900 quads: 300 per predicate (a run wider than the point-read cap, here
+    // [`NARROW_CAP`]) and ~129 per object (one narrow enough to point-read).
+    let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
 
     let (_dir, path) =
@@ -781,8 +791,9 @@ async fn test_reference_index_file_checks_sparse_residual_by_point_reads() {
 /// - the row ids requested from the located run (the read counter) grow by
 ///   exactly the window's size — so by none for an empty window, which is no
 ///   limit, or an offset at or past the run's end;
-/// - a read within the point-read cap takes the run's ids by point reads, a
-///   wider one by one rid-only scan, wherever the run sits in its child;
+/// - a read within the point-read cap ([`point_sized`], which a test may
+///   force smaller) takes the run's ids by point reads, a wider one by one
+///   rid-only scan, wherever the run sits in its child;
 /// - the pending view the window is also taken beside keeps its own ids
 ///   unread;
 /// - a count, capped or not, asks for no id.
@@ -793,7 +804,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
     width: usize,
     windows: &[(usize, usize)],
 ) {
-    use crate::store::view::selection::POINT_GATHER_MAX_ROWS;
+    use crate::store::view::selection::point_sized;
     use crate::store::{IdsNeed, Probe};
     let reads = || store.debug_located_rid_reads().unwrap();
     let scans = || store.debug_located_rid_scans().unwrap();
@@ -810,7 +821,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
     assert_eq!(all[0].len(), width);
     assert_eq!(
         scans() - scans_before,
-        usize::from(width > POINT_GATHER_MAX_ROWS),
+        usize::from(!point_sized(width as u64)),
         "the run's {width} ids"
     );
 
@@ -853,7 +864,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
         );
         assert_eq!(
             scans() - scans_before,
-            usize::from(to - from > POINT_GATHER_MAX_ROWS),
+            usize::from(!point_sized((to - from) as u64)),
             "({offset}, {limit}) scans only past the point-read cap"
         );
         // The same window taken beside the pending view leaves its ids unread.
@@ -880,12 +891,14 @@ pub(super) async fn assert_windows_read_only_their_rows(
 /// A window of a located run asks for exactly its own rows from the run — a
 /// deep page costs its limit, one that reaches the run's end no more than
 /// its rows, and an empty one (no limit, or an offset at or past the end)
-/// none — point-read inside the 256-row cap and taken by a range scan
-/// beyond it. What the run's width cannot answer (a residual term, a
+/// none — point-read inside the point-read cap and taken by a range scan
+/// beyond it, under a cap of [`NARROW_CAP`] rows, which the fixture's runs
+/// straddle. What the run's width cannot answer (a residual term, a
 /// tombstone) reads the run.
 #[tokio::test]
 async fn test_reference_index_window_reads_only_its_rows() {
     use crate::store::Probe;
+    let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_store_file(
         quads.clone(),
@@ -897,7 +910,7 @@ async fn test_reference_index_window_reads_only_its_rows() {
     let p1 = iri("p1");
     let o2 = plain_literal("o2");
     // The 300-row predicate run: windows of 280 and 299 rows, and the whole
-    // run, are past the point-read cap.
+    // run, are past the cap.
     assert_windows_read_only_their_rows(
         &store,
         Some(&p1),
@@ -1226,10 +1239,11 @@ async fn test_a_counted_in_memory_view_cannot_be_streamed() {
 /// The reference children's columns written as several flat leaves — as a
 /// large file has them — change nothing for a located run that crosses a leaf
 /// boundary: its count is its width, and every window, whether it straddles a
-/// boundary or sits inside a leaf, point-read or range-scanned, holds its rows
-/// and asks for exactly them.
+/// boundary or sits inside a leaf, point-read or range-scanned (under a cap
+/// of [`NARROW_CAP`] rows), holds its rows and asks for exactly them.
 #[tokio::test]
 async fn test_reference_index_runs_across_rid_leaves() {
+    let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_chunked_reference_store_file(&quads, 128).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
@@ -1301,9 +1315,11 @@ async fn test_reference_index_runs_across_rid_leaves() {
 
 /// A run at the very start of a reference child (child row 0), and one that
 /// ends at its last row, count and window like any other — on a child of one
-/// leaf and on one of several.
+/// leaf and on one of several, the 300-row runs past a cap of [`NARROW_CAP`]
+/// rows.
 #[tokio::test]
 async fn test_reference_index_runs_at_the_children_edges() {
+    let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let single = write_store_file(
         quads.clone(),

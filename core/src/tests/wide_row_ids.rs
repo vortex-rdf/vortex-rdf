@@ -14,10 +14,11 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
+use super::indexes_file::NARROW_CAP;
 use super::*;
 use crate::store::array::field_as;
 use crate::store::builders::{BuildSizes, sorted_stream};
-use crate::store::test_hooks::RowIdBase;
+use crate::store::test_hooks::{ForcedPointCap, RowIdBase};
 use crate::store::{BuiltArray, Probe, RowId};
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::PrimitiveArray;
@@ -46,8 +47,8 @@ fn single_index_sets() -> impl Iterator<Item = Indexes> {
 
 /// 900 quads `s{i:04} p{i % 3} "o{i % 7}"`, alternating between the default
 /// graph and `g1`: quad `i` is row `i` (subjects are unique and sort as `i`),
-/// `p1` covers 300 rows (past the point-read cap), `"o2"` 129 (inside it),
-/// and both together 43.
+/// `p1` covers 300 rows (past the point-read cap the file tests force,
+/// [`NARROW_CAP`]), `"o2"` 129 (inside it), and both together 43.
 fn dataset() -> Vec<Quad> {
     graph_modular_quads(N, 4, 3, 7, &[GraphName::DefaultGraph, iri_graph("g1")])
 }
@@ -386,12 +387,14 @@ async fn row_ids_past_u32_round_trip_through_spilled_runs() {
 /// column is a u64 on the wire holding the ids past `u32::MAX`, and the
 /// mapped open, the loaded open and `from_bytes` read them — under the
 /// Dictionary layout through located runs, whose windows read exactly their
-/// own rows by point reads inside the cap and by a range scan beyond it.
+/// own rows by point reads inside the cap and by a range scan beyond it,
+/// under a cap of [`NARROW_CAP`] rows, which the runs straddle.
 #[tokio::test]
 async fn row_ids_past_u32_round_trip_through_a_file() {
     use vortex_array::dtype::{DType, Nullability, PType};
 
     let _base = RowIdBase::set(BASE);
+    let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = dataset();
     let p1 = iri("p1");
     let o2 = plain_literal("o2");
@@ -465,6 +468,7 @@ async fn row_ids_past_u32_round_trip_through_a_file() {
 #[tokio::test]
 async fn reference_children_keep_val_rid_order_across_u32_max() {
     let _base = RowIdBase::set(STRADDLE);
+    let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = dataset();
     for layout in LAYOUTS {
         let label = format!("{layout:?}");

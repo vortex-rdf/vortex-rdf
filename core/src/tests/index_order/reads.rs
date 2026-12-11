@@ -359,7 +359,7 @@ async fn encoded_memory_streams_read_off_the_component() {
     let tombstoned = delete_all(&store, &doomed).await;
     let t = matched_view(&tombstoned, None, Some(&p2), None, None).await;
     let t_want = posg(base_ordered_codes(&t).await);
-    let window = p.window(100, 1_000).await.unwrap();
+    let window = p.window(100, 2_000).await.unwrap();
     let kept = p
         .keep(
             QuadColumn::O,
@@ -370,7 +370,7 @@ async fn encoded_memory_streams_read_off_the_component() {
     let mut views = vec![
         ("plain", p.clone(), want.clone(), false),
         ("tombstoned", t, t_want, true),
-        ("window", window, slice_of(&want, 100, 1_000), false),
+        ("window", window, slice_of(&want, 100, 2_000), false),
     ];
     let kept_want = row_list(&kept).await;
     views.push(("keep", kept, kept_want, true));
@@ -733,7 +733,7 @@ async fn point_sized_served_runs_read_only_their_unpinned_codes() {
             assert!(served_component(&view).is_some(), "{tag}: served");
             let want = base_ordered_codes(&view).await;
             assert!(
-                !want.is_empty() && want.len() <= 256,
+                !want.is_empty() && point_sized(want.len() as u64),
                 "{tag}: a point-sized run"
             );
             let rec = Recorder::start();

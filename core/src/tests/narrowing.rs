@@ -3,6 +3,7 @@
 //! and over served, scanned and chained views.
 
 use super::*;
+use crate::store::test_hooks::ForcedPointCap;
 use crate::store::{Keep, QuadColumn, TermCode};
 
 /// The selected rows the keeps `rec` saw read one by one through a probe.
@@ -490,7 +491,7 @@ async fn test_keep_over_chunked_columns_decodes_dense_pieces() {
     let point = matched_view(&store, None, Some(&p1), Some(&o3), None).await;
     let rows = row_list(&point).await;
     assert!(
-        !rows.is_empty() && rows.len() <= 256,
+        !rows.is_empty() && crate::store::view::selection::point_sized(rows.len() as u64),
         "a point-sized view: {} rows",
         rows.len()
     );
@@ -642,6 +643,13 @@ async fn window_stores() -> Vec<FixtureStore> {
     stores
 }
 
+/// The point-read cap the window tests that need a wide run read
+/// [`fixture_quads`] under: its widest runs (600 rows of a predicate, 429 of
+/// an object) are within the production cap
+/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS))
+/// and past this one.
+const WIDE_CAP: usize = 256;
+
 /// A probe the window rules are checked with, beside what the fixture's
 /// stores make of it.
 struct WindowProbe {
@@ -655,9 +663,9 @@ struct WindowProbe {
     /// It binds the predicate and the object: the reference index resolves
     /// the object to a run and leaves the predicate a filter beside it.
     predicate_and_object: bool,
-    /// It matches more rows than a point read takes: on a mapped file the
-    /// copy index's served run of it keeps its ids unread, where a
-    /// point-sized run's are read at the match.
+    /// It matches more rows than a point read takes under a cap of
+    /// [`WIDE_CAP`] rows: on a mapped file the copy index's served run of it
+    /// keeps its ids unread, where a point-sized run's are read at the match.
     wide: bool,
     /// Its graph is left to a filter beside a located `(s, p)` run, pending
     /// on file.
@@ -869,6 +877,7 @@ async fn test_window_that_cuts_slices_the_match_order() {
 /// live rows.
 #[tokio::test]
 async fn test_window_that_cannot_cut_spans_tombstones_and_tail() {
+    let _cap = ForcedPointCap::set(WIDE_CAP);
     let quads = fixture_quads();
     // Every 11th row up to row 649: rows of `p1`, of `"o3"` and of both are
     // among them, and row 42, which `S`, `SP` and `SPG` match, is not.
