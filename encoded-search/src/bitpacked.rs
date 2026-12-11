@@ -26,6 +26,14 @@ fn unpacked(values: usize) {
     let _ = values;
 }
 
+/// The values this thread's unpacks unpacked while `f` ran.
+#[cfg(test)]
+pub(crate) fn unpacked_by(f: impl FnOnce()) -> usize {
+    let before = UNPACKED.with(std::cell::Cell::get);
+    f();
+    UNPACKED.with(std::cell::Cell::get) - before
+}
+
 /// Bit-packed words plus the packing parameters needed for point extraction.
 /// Every field is fixed at [`PackedNode::new`], which checks what the
 /// unchecked unpacks below rely on.
@@ -527,13 +535,6 @@ mod tests {
         assert!(new(&[], 0, 0, 2_048), "a zero width packs no words");
         let node = PackedNode::new(Words::U32(&words), 7, 0, 2_048, None).unwrap();
         assert_eq!(node.value_at(1_500), 1_500 % 100);
-    }
-
-    /// The values this thread's unpacks unpacked while `f` ran.
-    fn unpacked_by(f: impl FnOnce()) -> usize {
-        let before = UNPACKED.with(std::cell::Cell::get);
-        f();
-        UNPACKED.with(std::cell::Cell::get) - before
     }
 
     /// Counts and finds take each chunk part as a read does, by the read
