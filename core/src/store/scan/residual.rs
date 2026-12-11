@@ -405,7 +405,7 @@ impl ResidualCompare<'_> {
     /// [`count`](Self::count) of every match, by zones: the walk's steps
     /// ([`steps`](Self::steps)), a mixed zone counted unread where it can be
     /// ([`unread_plan`](Self::unread_plan)), summed; or the whole selection
-    /// compared once where the compares are fragmented ([`compares_whole`]).
+    /// compared once instead ([`compares_whole`](Self::compares_whole)).
     fn full_count(&self, set: &ZoneSet, span: Range<u64>) -> Result<usize> {
         let rows = self.selected_rows();
         let steps = self.steps(set, &rows, span, |zone, selected, bits| {
@@ -414,7 +414,7 @@ impl ResidualCompare<'_> {
                 None => Step::Compare(bits),
             }
         });
-        if compares_whole(&rows, &steps, self.work(), self.len()) {
+        if self.compares_whole(&rows, &steps, self.work()) {
             let every = every_eq(self.eqs.len());
             return Ok(self.live(&self.compare(self.selection.clone(), every)?));
         }
@@ -587,8 +587,8 @@ impl ResidualCompare<'_> {
     /// The matches of `selection`, zone by zone by `set`'s classes: the
     /// walk's steps ([`steps`](Self::steps)), "none" zones skipped, "all"
     /// zones taken uncompared and the rest compared on the equalities they
-    /// leave unsettled; or the whole selection compared once where the
-    /// compares are fragmented ([`compares_whole`]).
+    /// leave unsettled; or the whole selection compared once instead
+    /// ([`compares_whole`](Self::compares_whole)).
     fn rows_by(&self, set: &ZoneSet, selection: RowSelection) -> Result<RowSelection> {
         let len = self.len();
         let rows = selection.as_rows(len);
@@ -608,7 +608,7 @@ impl ResidualCompare<'_> {
             }
             return Ok(selection);
         }
-        if compares_whole(&rows, &steps, selection.len(len), len) {
+        if self.compares_whole(&rows, &steps, selection.len(len)) {
             return self.compare(selection, every_eq(self.eqs.len()));
         }
         if !self.table.component && steps.iter().any(|(_, step)| matches!(step, Step::Skip)) {
@@ -648,24 +648,31 @@ impl ResidualCompare<'_> {
             observe!(ResidualZoneTaken(_part.len(self.len()) as u64));
         }
     }
-}
 
-/// Whether the compares among `steps`, over the `selected` rows of `rows`
-/// (of a table of `len` rows), are one compare of the whole selection
-/// instead: several, holding more than half of it, as comparing every row
-/// once costs less than comparing such runs apart.
-fn compares_whole<C>(
-    rows: &SelectedRows<'_>,
-    steps: &[(Range<u64>, Step<C>)],
-    selected: usize,
-    len: usize,
-) -> bool {
-    let compares: Vec<usize> = steps
-        .iter()
-        .filter(|(_, step)| matches!(step, Step::Compare(_)))
-        .map(|(run, _)| part_of(rows, run.clone()).len(len))
-        .collect();
-    compares.len() > 1 && compares.iter().sum::<usize>().saturating_mul(2) > selected
+    /// Whether the compares among `steps`, over the `selected` rows of
+    /// `rows`, are one compare of the whole selection instead, where they
+    /// hold more than half of it: if they are several, as comparing every
+    /// row once costs less than comparing such runs apart, or if the
+    /// selection is every row of the base, as Vortex compares the whole base
+    /// on its encodings but decodes the bit-packed chunks of a run, a slice
+    /// of it, before comparing them. One run of a narrower selection, a
+    /// slice either way, or of a component, compared on its encoding either
+    /// way, is compared alone.
+    fn compares_whole<C>(
+        &self,
+        rows: &SelectedRows<'_>,
+        steps: &[(Range<u64>, Step<C>)],
+        selected: usize,
+    ) -> bool {
+        let compares: Vec<usize> = steps
+            .iter()
+            .filter(|(_, step)| matches!(step, Step::Compare(_)))
+            .map(|(run, _)| part_of(rows, run.clone()).len(self.len()))
+            .collect();
+        let whole_base = !self.table.component && selected == self.len();
+        (compares.len() > 1 || whole_base)
+            && compares.iter().sum::<usize>().saturating_mul(2) > selected
+    }
 }
 
 /// How a mixed zone's matches are counted without reading them

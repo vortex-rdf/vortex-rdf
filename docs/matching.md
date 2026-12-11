@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:56-82`](../core/src/store/query/matching/memory.rs#L56-L82 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L215), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:85-163`](../core/src/store/query/matching/memory.rs#L85-L163 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L499), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L256) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:165-181`](../core/src/store/query/matching/memory.rs#L165-L181 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L297), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L883) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:165-181`](../core/src/store/query/matching/memory.rs#L165-L181 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L297), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L890) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:183-190`](../core/src/store/query/matching/memory.rs#L183-L190 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -505,11 +505,15 @@ selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
 ([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L470)); when
-the runs to compare are several and hold more than half the selection, the
-whole selection is compared once instead. Each compare decides whether to
-decode its columns on the residual's whole selection, so a residual over
-every row decodes them once for all its runs. A residual left pending
-(below) keeps its classes, and counts and windows by them.
+the runs to compare hold more than half the selection, the whole selection is
+compared once instead if they are several, or if the selection is every row
+of the base: Vortex compares the whole base on its encodings, but decodes the
+bit-packed chunks of a run, a slice of it, before comparing them. One run of
+a range the sort prefix leaves, a slice either way, or of an index component,
+compared on its encoding either way, is compared alone. Each compare decides
+whether to decode its columns on the residual's whole selection, so a
+residual over every row decodes them once for all its runs. A residual left
+pending (below) keeps its classes, and counts and windows by them.
 
 With zones off (`VORTEX_RDF_ZONES=0`) only the bounds are read
 ([`unasked_classes`](../core/src/store/scan/residual.rs#L122)): past a zone's

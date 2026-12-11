@@ -424,9 +424,104 @@ async fn fragmented_zones_left_to_compare_compare_the_whole_selection() {
     let probe = Probe::new(None, Some(iri("p0")), None, Some(graphs[0].clone()));
     let rec = Recorder::start();
     assert_eq!(store.count_probe(&probe).await.unwrap(), want);
-    let compared: Vec<u64> = rec.picked(|e| match e {
+    assert_eq!(
+        compared_rows(&rec),
+        [6 * ZONE_ROWS as u64],
+        "one compare of every row"
+    );
+}
+
+/// The rows of each compare a recorder saw, in order.
+fn compared_rows(rec: &Recorder) -> Vec<u64> {
+    rec.picked(|e| match e {
         Event::ResidualCompared(rows) => Some(*rows),
         _ => None,
+    })
+}
+
+/// `(? p0 ? g1)` where g1 is in zones 0 to 3 but not 4 and 5: the zones to
+/// compare are one run holding more than half the store, so the count and
+/// the match each compare the whole selection once, as for several runs,
+/// rather than the run alone, a slice of the base that Vortex decodes
+/// before comparing it.
+#[tokio::test]
+async fn one_run_left_to_compare_holding_most_rows_compares_the_whole_selection() {
+    let _zones = ForcedZones::set(true);
+    let graphs = [iri_graph("g1"), iri_graph("g2"), iri_graph("g3")];
+    let holds_g1 = |i: usize| i / ZONE_ROWS < 4;
+    let graph = |i: usize| match holds_g1(i) {
+        true => graphs[i % 2].clone(),
+        false => graphs[1 + i % 2].clone(),
+    };
+    let store = built_store(six_zones(graph), LayoutStrategy::Dictionary, vec![]).await;
+    let want = (0..6 * ZONE_ROWS)
+        .filter(|&i| i.is_multiple_of(3) && holds_g1(i) && i.is_multiple_of(2))
+        .count();
+    let every_row = [6 * ZONE_ROWS as u64];
+
+    let probe = Probe::new(None, Some(iri("p0")), None, Some(graphs[0].clone()));
+    let rec = Recorder::start();
+    assert_eq!(store.count_probe(&probe).await.unwrap(), want);
+    assert_eq!(
+        compared_rows(&rec),
+        every_row,
+        "the count: one compare of every row"
+    );
+
+    let rec = Recorder::start();
+    let view = store
+        .match_pattern(None, Some(&iri("p0")), None, Some(&graphs[0]))
+        .await
+        .unwrap();
+    assert_eq!(row_list(&view).await.len(), want);
+    assert_eq!(
+        compared_rows(&rec),
+        every_row,
+        "the match: one compare of every row"
+    );
+}
+
+/// `(hub p0 ? g1)` where `hub`'s rows are the store's first six zones, with
+/// g1 in zones 0 to 3 but not 4 and 5: the one run to compare holds more
+/// than half the selection, but the selection is `hub`'s range, itself a
+/// slice of the base, so the match compares the run alone.
+#[tokio::test]
+async fn one_run_left_to_compare_in_a_range_compares_the_run_alone() {
+    let _zones = ForcedZones::set(true);
+    let graphs = [iri_graph("g1"), iri_graph("g2"), iri_graph("g3")];
+    let holds_g1 = |i: usize| i / ZONE_ROWS < 4;
+    let p0 = "http://example.org/p0";
+    let hub = (0..6 * ZONE_ROWS).map(|i| {
+        let graph = match holds_g1(i) {
+            true => graphs[i % 2].clone(),
+            false => graphs[1 + i % 2].clone(),
+        };
+        make_quad("http://example.org/hub", p0, &format!("o{i:06}"), graph)
     });
-    assert_eq!(compared, [6 * ZONE_ROWS as u64], "one compare of every row");
+    let others = (0..ZONE_ROWS).map(|i| {
+        let subject = format!("http://example.org/s{i:06}");
+        make_quad(&subject, p0, "o", graphs[1].clone())
+    });
+    let quads = hub.chain(others).collect();
+    let store = built_store(quads, LayoutStrategy::Dictionary, vec![]).await;
+    let want = (0..6 * ZONE_ROWS)
+        .filter(|&i| holds_g1(i) && i.is_multiple_of(2))
+        .count();
+
+    let rec = Recorder::start();
+    let view = store
+        .match_pattern(
+            Some(&iri_subject("hub")),
+            Some(&iri("p0")),
+            None,
+            Some(&graphs[0]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(row_list(&view).await.len(), want);
+    assert_eq!(
+        compared_rows(&rec),
+        [4 * ZONE_ROWS as u64],
+        "one compare of the run"
+    );
 }
