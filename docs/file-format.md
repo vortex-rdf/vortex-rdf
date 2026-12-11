@@ -421,7 +421,7 @@ row ids.
 On a file-backed store an index child is never lifted into memory. Under the
 `Dictionary` layout its run is located by binary-searching the child's
 encoded chunks through the chunk probes of [§4](#4-the-quad-table)
-([`locate_component_run`](../core/src/store/indexes/file.rs#L32)): a
+([`locate_component_run`](../core/src/store/indexes/file.rs#L39)): a
 located run of at most `POINT_GATHER_MAX_ROWS` rows is point-read, a wider
 one is read as a scan of exactly that row range. A run the probes cannot
 locate — a string-keyed child under the other layouts — is answered by a
@@ -717,7 +717,9 @@ open rather than being read around.
 | `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L22) |
 | `DICT_VERSION` | 2 | [`container/mod.rs`](../core/src/io/container/mod.rs#L47) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L51) |
-| `POINT_GATHER_MAX_ROWS` | 1,024 rows — rows already located at most this many, on either backend, are read point by point through the cached probes rather than sliced, taken or scanned, each run of consecutive rows in one pass: a served view's run, a base gather's selection (`gather_by_point_reads`), a located run's row ids and codes | [`selection.rs`](../core/src/store/view/selection.rs#L695) |
+| `POINT_GATHER_MAX_ROWS` | 1,024 rows — rows already located at most this many, on either backend, are read point by point through the cached probes rather than sliced, taken or scanned when a consumer asks for them, each run of consecutive rows in one pass: a served view's run, a located run's row ids and codes | [`selection.rs`](../core/src/store/view/selection.rs#L691) |
+| `EAGER_RID_READ_MAX_ROWS` | 256 rows — a file match of a by-copy index reads a located run's row ids at once, by point reads, only up to this many; it reads them whether or not a consumer needs them (a served read, a window or a count reads none), and a wider run's ids stay deferred ([matching.md §8.2](matching.md#82-secondarybycopy--two-sorted-quad-copies)) | [`indexes/file.rs`](../core/src/store/indexes/file.rs#L27) |
+| `SELECTION_POINT_READ_MAX_ROWS` | 256 rows — a base gather reads a selection at most this wide point by point (`gather_by_point_reads`), else one Vortex take or decode: a selection's rows can lie anywhere in the base, and its probes may be resolved for that read alone (a served chunk's, or a store's on its first read after adopting bytes) | [`gather.rs`](../core/src/store/scan/gather.rs#L69) |
 | `POINT_READ_MAX_IDS` | 256 ids — exact ids at most this many, or a range of at most this many rows, are read point by point wherever they sit; more only when few to a split (`POINT_IDS_PER_SPLIT`) ([matching.md §12](matching.md#12-what-the-derived-view-costs-at-read-time)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L45) |
 | `POINT_READ_ROWS` | 256 rows — exact row ids at most one per this many rows of the splits holding them check a pending filter by point reads, which cost about what a filtered scan spends on that many rows ([matching.md §7](matching.md#7-the-file-path)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L24) |
 | `POINT_KEEP_MAX_ROWS` | 4,096 rows — a keep tests a selection at most this wide, and sparse as `POINT_READ_ROWS` asks, by point reads at its rows rather than a pass over the splits they touch ([matching.md §16](matching.md#16-narrowing-beyond-a-pattern)) | [`cost.rs`](../core/src/store/query/keep/cost.rs#L97) |

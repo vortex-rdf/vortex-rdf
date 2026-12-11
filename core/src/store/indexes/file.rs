@@ -17,7 +17,14 @@ use super::{IndexResolution, LazyRowIds, ResolvedRoles, ResolvedRowIds};
 use crate::error::{Result, VortexRdfError};
 use crate::store::layouts::PatternCodes;
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
-use crate::store::view::selection::point_sized;
+
+/// Rows up to which a match reads a located run's row ids at once, by rid
+/// point reads, instead of deferring them. Every match of the run pays this
+/// read, whether or not a consumer then needs the ids (a served read, a
+/// window or a count reads none), so it stays below the cap on reads of
+/// located rows a consumer asks for
+/// ([`POINT_GATHER_MAX_ROWS`](crate::store::view::selection::POINT_GATHER_MAX_ROWS)).
+const EAGER_RID_READ_MAX_ROWS: u64 = 256;
 
 /// The `[lo, hi)` run of a sorted component column's rows equal to `native`,
 /// located by binary search over the column's cached chunk probes, reading
@@ -138,7 +145,7 @@ pub(super) async fn resolve_file(
     // handful of cached-chunk accesses, instead of deferring a whole child
     // scan that a count or a chained match would then pay for.
     let point_read = match &located {
-        Some(range) if point_sized(range.end - range.start) => {
+        Some(range) if range.end - range.start <= EAGER_RID_READ_MAX_ROWS => {
             rid_point_reads(file, &child, range.clone()).await?
         }
         _ => None,

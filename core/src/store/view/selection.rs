@@ -417,12 +417,6 @@ impl RowSelection {
         }
     }
 
-    /// Whether the selection has at most [`POINT_GATHER_MAX_ROWS`] rows, the
-    /// point-read paths' size; `All` never does.
-    pub(crate) fn is_point_sized(&self) -> bool {
-        self.holds_at_most(point_cap() as u64)
-    }
-
     /// The base row ids this selection covers out of `base_len` that `keep`
     /// admits, ascending: one loop per shape of its rows ([`SelectedRows`]),
     /// each compiled for the caller's own `keep`.
@@ -447,15 +441,16 @@ impl RowSelection {
         }
     }
 
-    /// The live base row ids of a point-sized selection out of `base_len`,
-    /// ascending, with the `deleted` tombstones dropped; `None` when the
-    /// selection is not point-sized.
-    pub(crate) fn point_sized_live_rows(
+    /// The live base row ids of a selection of at most `rows` rows out of
+    /// `base_len`, ascending, with the `deleted` tombstones dropped; `None`
+    /// for a wider selection.
+    pub(crate) fn live_rows_up_to(
         &self,
+        rows: u64,
         deleted: Option<&Mask>,
         base_len: usize,
     ) -> Option<Vec<u64>> {
-        self.is_point_sized()
+        self.holds_at_most(rows)
             .then(|| self.filter_rows(base_len, move |id| deleted.is_none_or(|d| !d.value(id))))
     }
 
@@ -683,15 +678,16 @@ const GALLOP_RATIO: usize = 32;
 
 /// Rows up to which rows already located are read point by point through
 /// encoded-search probes, on either backend, instead of a Vortex slice, take
-/// or scan: a served view's run, a base gather's selection
-/// ([`gather_by_point_reads`](crate::store::scan::gather::gather_by_point_reads)),
-/// a located run's row ids and codes. A Vortex read costs a fixed amount per
-/// column (optimizer pass, execution context, decoding whole chunks)
-/// whatever the row count, a probe read a little per row per column, and
-/// batched probe reads cost less on every encoding up to this many rows.
-/// The reads that weigh where rows sit keep their own sizes: a file's exact
-/// ids ([`ExactRead`](crate::store::scan::read_plan::ExactRead)) and a
-/// keep's row tests.
+/// or scan, when a consumer asks for them: a served view's run, a located
+/// run's row ids and codes. A Vortex read costs a fixed amount per column
+/// (optimizer pass, execution context, decoding whole chunks) whatever the
+/// row count, a probe read a little per row per column, and batched probe
+/// reads cost less on every encoding up to this many rows. Reads that weigh
+/// other costs keep 256 rows under their own names: a file's exact ids
+/// ([`ExactRead`](crate::store::scan::read_plan::ExactRead)), a keep's row
+/// tests, a match's read of a located run's ids that no consumer may need
+/// (`EAGER_RID_READ_MAX_ROWS`), and a base gather's selection
+/// ([`SELECTION_POINT_READ_MAX_ROWS`](crate::store::scan::gather::SELECTION_POINT_READ_MAX_ROWS)).
 pub(crate) const POINT_GATHER_MAX_ROWS: usize = 1_024;
 
 /// Whether `rows` rows fit the point-read paths (see

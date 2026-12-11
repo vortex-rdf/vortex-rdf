@@ -897,14 +897,19 @@ comparator makes the second column sorted inside each lead run). It returns:
   re-sorted only on demand) and **always a serve plan** over the matched run.
 
 **On file:** locates the run by binary-searching the child's cached chunk probes
-([`locate_component_run`](../core/src/store/indexes/file.rs#L32): lead,
+([`locate_component_run`](../core/src/store/indexes/file.rs#L39): lead,
 then a windowed second-key search), integers only. Then:
 
 | Located run | Row ids |
 |---|---|
 | empty | `IndexResolution::Empty` |
-| ≤ 1,024 rows (`POINT_GATHER_MAX_ROWS`) | **Eager**, via [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L35) |
+| ≤ 256 rows (`EAGER_RID_READ_MAX_ROWS`) | **Eager**, via [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L35) |
 | wider, or unlocated | **Lazy** — a deferred rid-only pushed-down scan |
+
+The match reads these ids whether or not a consumer then needs them (a
+served read, a window or a count reads none), so it reads them at once only
+up to 256 rows, a quarter of the 1,024 rows that a read a consumer asks for
+takes point by point (`POINT_GATHER_MAX_ROWS`).
 
 The serve plan is built from *every* bound non-subject component (p, o, **g**).
 Its `row_range` is kept only when the graph is unbound, since the location
@@ -921,7 +926,7 @@ point-read now (`Eager`) while the plan still serves the quads.
 `[0, 2)`, and resolves both roles in one probe. `(? ? foaf:Person ?)` goes to
 `index:ospg` — rids
 `1, 3, 0, 2` — where `o = 5` bounds `[2, 4)`, rids `0, 2`. On the 1M file
-`P`'s located run is 31,776 rows: over the point-read cap, so the ids become a
+`P`'s located run is 31,776 rows: past the ids a match reads at once, so they become a
 deferred rid-only pushed-down scan and reads stream the run through the plan
 — a scan of exactly that row range, no filter, split by row count into about
 two splits per worker rather than the single leaf-chunk split the child's own
@@ -948,7 +953,7 @@ a consumer needs them; a count takes the run's width, and a window cuts its
 own rows out of the run before decoding them (the rows of one value are in row
 id order). Declines when the component is absent or probe-incompatible.
 
-**On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L32)
+**On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L39)
 binary-searches the value column's chunk probes (an integer probe required;
 every index child is sorted by its keys). A located run's ids are `Lazy`
 ([`read_located_rids`](../core/src/store/indexes/rid_reads.rs#L100)): a count
@@ -1112,7 +1117,7 @@ and the object of a `TypedObject` store expands into 2–4 residual equalities.
 |---|---|---|---|
 | `????` | selection `All`, no filter | same | same |
 | `S???` | subject chunk probe → exact `Range`, no filter | same | same |
-| `?P??` | POSG located run → eager ids (≤ 1,024) or lazy ids **+ serve plan** | ref-p located run → lazy ids, materialized unless only counted or windowed; filter empty | filter `p = code` → pruning envelope |
+| `?P??` | POSG located run → eager ids (≤ 256) or lazy ids **+ serve plan** | ref-p located run → lazy ids, materialized unless only counted or windowed; filter empty | filter `p = code` → pruning envelope |
 | `??O?` | OSPG located run → same as above | ref-o located run → same as above | filter `o = code` → pruning envelope |
 | `???G` | filter `g = code` → pruning envelope, from the zones' bounds and their recorded graphs; per split, the zones of the graph alone taken unevaluated (§7.2) | same | same |
 | `?PO?` | POSG `(p, o)` windowed location → both resolved, **serve plan** | ref-o located run → ids; `p` read at them by point reads when they are sparse in their splits, else the filter keeps `p` | filter `p ∧ o` → pruning envelope |
@@ -1317,9 +1322,10 @@ file run) and a rid-only scan of the index child otherwise.
 | `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L14) | the first piece of a residual compare left pending for a count or a window, and of a file filter's early-exit loop, each piece after four times the one before; a selection this wide or narrower is compared eagerly |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L277) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§11](#11-chained-matches)) |
 
-The point-read thresholds (`POINT_GATHER_MAX_ROWS`, `POINT_READ_MAX_IDS`,
-`POINT_READ_ROWS`, `POINT_KEEP_MAX_ROWS`, `POINT_IDS_PER_SPLIT`, `TAKE_ROWS`)
-are in [file-format.md §11](file-format.md#11-constants).
+The point-read thresholds (`POINT_GATHER_MAX_ROWS`, `EAGER_RID_READ_MAX_ROWS`,
+`SELECTION_POINT_READ_MAX_ROWS`, `POINT_READ_MAX_IDS`, `POINT_READ_ROWS`,
+`POINT_KEEP_MAX_ROWS`, `POINT_IDS_PER_SPLIT`, `TAKE_ROWS`) are in
+[file-format.md §11](file-format.md#11-constants).
 
 ---
 
@@ -1351,8 +1357,10 @@ How the paths' costs scale:
   by row count across the workers. Narrow runs are point-read either way.
 - **Wide reads are decode-bound**: their cost is per row decoded, served or
   gathered. A run of at most `POINT_GATHER_MAX_ROWS` rows is point-read, as
-  are a served view's kept rows at any count on either backend; on file, so
-  are ids few per split, sparse ids are taken and the rest scanned.
+  are a served view's kept rows at any count on either backend, and a
+  selection of at most 256 rows (`SELECTION_POINT_READ_MAX_ROWS` in memory,
+  `POINT_READ_MAX_IDS` on file); on file, so are ids few per split, sparse
+  ids are taken and the rest scanned.
 - **A file adds fixed costs, not proportional ones**: the chunk probes of a
   location, a floor for any filtered scan, and on the first query after
   opening the leaves and statistics it reads.

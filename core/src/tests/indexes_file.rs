@@ -167,6 +167,34 @@ async fn run_copy_index_file_test(layout: LayoutStrategy, located: bool) {
     .await;
 }
 
+/// A match reads a located run's row ids at once only up to 256 rows, as it
+/// reads them whether or not a consumer needs them (a served read, a window
+/// or a count reads none): a 300-row run, within the reads of located rows'
+/// cap, stays deferred, and a 200-row one is read.
+#[tokio::test]
+async fn test_copy_index_file_match_reads_ids_of_runs_up_to_256_rows() {
+    for (rows, eager) in [(600, true), (900, false)] {
+        let quads = modular_quads(rows, 3, 7);
+        let (_dir, path) = write_store_file(
+            quads.clone(),
+            LayoutStrategy::Dictionary,
+            vec![IndexType::SecondaryByCopy],
+        )
+        .await;
+        let store = VortexRdfStore::from_file(&path).await.unwrap();
+        let by_p = matched_view(&store, None, Some(&iri("p1")), None, None).await;
+        assert_eq!(served_component(&by_p), Some("index:posg"), "{rows}");
+        assert!(by_p.debug_serve_row_range().is_some(), "{rows}: located");
+        assert_eq!(selection_pending(&by_p), !eager, "{rows}: ids deferred");
+        assert_eq!(by_p.size().await.unwrap(), rows / 3, "{rows}");
+        assert_eq!(
+            view_strings(&by_p).await,
+            expected_strings(&quads, |i| i % 3 == 1),
+            "{rows}"
+        );
+    }
+}
+
 /// A located run wider than the point-read cap keeps the deferred contract:
 /// the rid scan stays pending until a consumer needs the selection, and the
 /// served stream reads the run by range in several row-count splits — one
@@ -327,12 +355,13 @@ async fn test_copy_index_file_locates_dictionary_coded_columns() {
 }
 
 /// A served file view whose row ids are still deferred — a located run past
-/// the point-read cap — answers its code columns from the copy family's run,
-/// by a scan of exactly the run: the ids stay unread and no primary row is
-/// gathered. A smaller run, whose ids the match read, gathers its rows. Both
-/// answer the in-memory store's codes, tombstoned rows dropped. A run within
-/// the cap resolves at the match and serves its quads by point reads,
-/// wherever it sits in the child; a wider one by a scan of the run.
+/// the 256 ids a match reads at once — answers its code columns from the copy
+/// family's run: the ids stay unread and no primary row is gathered. A
+/// smaller run, whose ids the match read, gathers its rows. Both answer the
+/// in-memory store's codes, tombstoned rows dropped. A run within the
+/// point-read cap serves its quads by point reads, wherever it sits in the
+/// child, whether the match read its ids or not; a wider one by a scan of
+/// the run.
 #[tokio::test]
 async fn test_copy_index_file_serves_code_columns_from_the_run() {
     let p1 = iri("p1");
@@ -358,6 +387,15 @@ async fn test_copy_index_file_serves_code_columns_from_the_run() {
             (None, Some(&o2), "index:ospg"),
         ];
         for (p, o, component) in patterns {
+            // At 3,600 rows the (p, o) run (172 rows, from child row 1,372)
+            // has its ids read at the match, the o run (514 rows, from child
+            // row 1,030) defers them and is point-read all the same, and p's
+            // (1,200 rows) is scanned. At 24,000 rows every run is scanned.
+            let width = matched_view(&memory, None, p, o, None)
+                .await
+                .size()
+                .await
+                .unwrap();
             for (store, in_memory) in [(&file, &memory), (&deleted, &memory_deleted)] {
                 let served = matched_view(store, None, p, o, None).await;
                 assert_eq!(
@@ -365,20 +403,17 @@ async fn test_copy_index_file_serves_code_columns_from_the_run() {
                     Some(component),
                     "{rows} {p:?} {o:?}"
                 );
-                // At 3,600 rows the (p, o) and o runs (172 and 514 rows, from
-                // child rows 1,372 and 1,030) are within the cap; p's (1,200)
-                // is not.
                 let pending = selection_pending(&served);
                 assert_eq!(
                     pending,
-                    rows == 24_000 || o.is_none(),
-                    "{rows} {p:?} {o:?}: only a run past the cap defers its ids"
+                    width > 256,
+                    "{rows} {p:?} {o:?}: only a run past 256 rows defers its ids"
                 );
                 let rec = Recorder::start();
                 let strings = view_strings(&served).await;
                 assert_eq!(
                     rec.count(&Event::RowScan),
-                    usize::from(pending),
+                    usize::from(width > 1_024),
                     "{rows} {p:?} {o:?}: a run within the cap is served without a scan"
                 );
                 assert_eq!(
