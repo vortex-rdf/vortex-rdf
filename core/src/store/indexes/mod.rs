@@ -48,7 +48,7 @@ pub(crate) use lazy_ids::{CheckedRun, ComponentRun, LazyRowIds};
 pub(crate) use serve::ServedSpan;
 #[cfg(feature = "file-io")]
 pub(crate) use serve::{FileServePlan, PlanRead};
-pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows};
+pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows, is_live};
 
 /// What `cell` holds, computed by `init` on the first call and kept; two
 /// callers racing on the first call may both compute, and whichever stores
