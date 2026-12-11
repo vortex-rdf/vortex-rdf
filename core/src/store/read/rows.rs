@@ -2,6 +2,8 @@
 //! through ([`BaseRead`]), code columns, and the selected-rows plumbing the
 //! serialization and compaction paths share.
 
+use std::borrow::Cow;
+
 use crate::error::{Result, VortexRdfError};
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
@@ -303,9 +305,11 @@ impl VortexRdfStore {
     ///
     /// The read is over the exact selection: a served view's pending
     /// selection materializes here, since its plan orders the rows by the
-    /// index; a pending one without a plan sits only on a view built to be
-    /// counted or windowed, which is never read (`expect_exact`). In memory
-    /// the live selected rows are gathered, every primary column
+    /// index, and so does an in-memory compare left pending, compared once
+    /// and kept; deferred ids without a plan sit only on a view built to be
+    /// counted or windowed, which is never read
+    /// ([`unserved_rows`](crate::store::view::selection::ViewSelection::unserved_rows)).
+    /// In memory the live selected rows are gathered, every primary column
     /// ([`in_memory_base_rows`](Self::in_memory_base_rows)). On file it is a
     /// one-shot read's plan ([`collected_plan`](Self::collected_plan)): a
     /// filter's kept rows, a window's masks or a pending filter's evaluated
@@ -330,17 +334,13 @@ impl VortexRdfStore {
     /// [`base_read`](Self::base_read)) gathered with the tombstones dropped,
     /// point by point through the base's probes when the selection is small.
     pub(in crate::store) fn in_memory_base_rows(&self, memory: &MemoryBase) -> Result<ArrayRef> {
-        let materialized;
         let selection = match &memory.serve {
-            Some(_) => {
-                materialized = self.quads.selection.materialized()?;
-                &materialized
-            }
-            None => self.quads.selection.expect_exact(),
+            Some(_) => Cow::Owned(self.quads.selection.materialized()?),
+            None => self.quads.selection.unserved_rows()?,
         };
         gather_live(
             &memory.base,
-            selection,
+            &selection,
             self.quads.deleted.as_ref(),
             Some(&memory.probes),
         )

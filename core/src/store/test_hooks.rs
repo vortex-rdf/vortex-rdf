@@ -433,11 +433,11 @@ impl VortexRdfStore {
             .map(|base| base.file.count(FileCounter::ColumnStreams))
     }
 
-    /// Whether this view's selection is pending with no serve plan to read
-    /// through: the state only a view built to be counted or windowed may be
-    /// in, and none a caller gets back is.
+    /// Whether this view defers an index run's ids with no serve plan to
+    /// read through: the state only a view built to be counted or windowed
+    /// may be in, and none a caller gets back is.
     pub(crate) fn debug_pending_without_plan(&self) -> bool {
-        self.quads.is_pending_without_plan()
+        self.quads.defers_run_without_plan()
     }
 
     /// The base columns with zone bounds, of an in-memory view; none for any

@@ -10,6 +10,7 @@
 //! other, so a file scan gets a row range or row indices, never both (Vortex
 //! would read their intersection).
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -77,7 +78,7 @@ impl ViewSelection {
     }
 
     /// Whether every base row is selected. A pending selection never is: it
-    /// exists only on a view an index resolution restricted.
+    /// exists only on a view an index resolution or a compare restricted.
     pub(crate) fn is_all(&self) -> bool {
         matches!(self, ViewSelection::Exact(RowSelection::All))
     }
@@ -191,19 +192,18 @@ impl ViewSelection {
         }
     }
 
-    /// The exact selection, for consumers that never meet a pending one: a
-    /// pending selection rides with a serve plan or on a view that is only
-    /// counted or windowed, and these consumers run on neither. Unreachable
-    /// on a pending selection.
-    pub(crate) fn expect_exact(&self) -> &RowSelection {
+    /// The rows a read of a view with no serve plan covers: the exact
+    /// selection, or an in-memory compare left pending, compared once and
+    /// kept. Unreachable on deferred index ids, which ride with a serve plan
+    /// or on a view that is only counted or windowed, never read.
+    pub(crate) fn unserved_rows(&self) -> Result<Cow<'_, RowSelection>> {
         match self {
-            ViewSelection::Exact(selection) => selection,
-            ViewSelection::Pending { .. } | ViewSelection::Residual(_) => {
-                unreachable!(
-                    "a pending selection rides with a serve plan or on a count/window view; \
-                     consumers that stream rows only ever see an exact one"
-                )
-            }
+            ViewSelection::Exact(selection) => Ok(Cow::Borrowed(selection)),
+            ViewSelection::Residual(residual) => Ok(Cow::Owned(residual.materialized()?)),
+            ViewSelection::Pending { .. } => unreachable!(
+                "deferred ids ride with a serve plan or on a count/window view; \
+                 consumers that stream rows never meet them"
+            ),
         }
     }
 }

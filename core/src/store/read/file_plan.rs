@@ -135,7 +135,7 @@ impl VortexRdfStore {
                 let selection = match base.serve {
                     // Runs the deferred index-child read once, cached on the view.
                     Some(_) => Cow::Owned(self.quads.selection.materialized_async().await?),
-                    None => Cow::Borrowed(self.quads.selection.expect_exact()),
+                    None => self.quads.selection.unserved_rows()?,
                 };
                 let filter = filter.to_evaluate();
                 let by_id_columns = match filter {

@@ -162,12 +162,12 @@ async fn a_rare_code_compares_only_the_zones_that_may_hold_it() {
         for (shape, p, o, rows) in cases {
             let rec = Recorder::start();
             let view = matched_view(store, None, p, Some(o), None).await;
+            let got = view_strings(&view).await;
             assert_eq!(
                 rec.count(&Event::ZoneNarrowed),
                 1,
                 "{label} {shape}: narrowed by zone bounds"
             );
-            let got = view_strings(&view).await;
             assert_eq!(got.len(), rows, "{label} {shape}");
             let want = view_strings(&matched_view(&file, None, p, Some(o), None).await).await;
             assert_eq!(got, want, "{label} {shape}");
@@ -175,6 +175,7 @@ async fn a_rare_code_compares_only_the_zones_that_may_hold_it() {
         let common = plain_literal("o7");
         let rec = Recorder::start();
         let view = matched_view(store, None, None, Some(&common), None).await;
+        let got = view.quads_vec().await.unwrap().len();
         assert_eq!(
             rec.count(&Event::ZoneNarrowed),
             0,
@@ -183,7 +184,7 @@ async fn a_rare_code_compares_only_the_zones_that_may_hold_it() {
         let want = (0..ROWS)
             .filter(|i| i % 50 == 7 && !RARE.contains(i))
             .count();
-        assert_eq!(view.size().await.unwrap(), want, "{label}: a common object");
+        assert_eq!(got, want, "{label}: a common object");
     }
 }
 
@@ -199,6 +200,7 @@ async fn zones_off_skips_only_by_bounds() {
     for (label, store) in &stores {
         let rec = Recorder::start();
         let view = matched_view(store, None, None, Some(&rare), None).await;
+        let got = view.quads_vec().await.unwrap().len();
         let compared: u64 = rec.rows(|e| match e {
             Event::ResidualCompared(rows) => Some(*rows),
             _ => None,
@@ -206,7 +208,7 @@ async fn zones_off_skips_only_by_bounds() {
         let unread =
             rec.count_where(|e| matches!(e, Event::ZoneRecorded(_) | Event::ZoneCounted(_)));
         drop(rec);
-        assert_eq!(view.size().await.unwrap(), RARE.len(), "{label}");
+        assert_eq!(got, RARE.len(), "{label}");
         assert_eq!(
             compared,
             (ZONE_ROWS + 1_000) as u64,
@@ -346,7 +348,8 @@ async fn records_skip_zones_in_memory() {
         .match_pattern(None, None, None, Some(&g2))
         .await
         .unwrap();
-    assert_eq!(view.size().await.unwrap(), 2_000, "graph 2's rows");
+    let rows = view.quads_vec().await.unwrap();
+    assert_eq!(rows.len(), 2_000, "graph 2's rows");
     assert_eq!(rec.count(&Event::ZoneNarrowed), 1, "narrowed by zones");
     let compared: u64 = rec.rows(|e| match e {
         Event::ResidualCompared(rows) => Some(*rows),

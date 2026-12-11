@@ -314,38 +314,28 @@ async fn a_pending_compare_counts_only_live_rows() {
     }
 }
 
-/// A capped count or a window that reaches every row the selection holds
-/// compares the residual eagerly, as do a probe with keeps, a window with no
-/// limit and every match a caller reads row by row; and so does a selection
-/// no wider than the first piece. A count with no limit leaves it pending
-/// instead, counted by its zones with no row compared and no match
-/// materialized.
+/// Every match over more rows than the first piece holds leaves its compare
+/// pending, whatever its caller does next: counts with no limit, capped
+/// counts and windows that reach every row, a probe with keeps and a match
+/// a caller reads row by row, each with the eager match's answer. A count
+/// with no limit is counted by its zones, with no row compared. Only a
+/// selection no wider than the first piece compares its match at once.
 #[tokio::test]
-async fn a_count_or_window_reaching_every_row_compares_eagerly() {
+async fn only_a_selection_of_one_piece_compares_its_match_at_once() {
     let _zones_on = crate::store::test_hooks::ForcedZones::set(true);
     let (_dir, stores) = residual_stores().await;
     let p0 = probe(Some("p0"), None);
     let p0_rows = ROWS.div_ceil(3);
     for (label, store) in &stores {
         let count = |probe: Probe| async move { store.count_probe(&probe).await.unwrap() };
-        let counted = Recorder::start();
+        let rec = Recorder::start();
         assert_eq!(count(p0.clone()).await, p0_rows, "{label}: no limit");
         assert_eq!(
             count(p0.clone().window(3, None)).await,
             p0_rows - 3,
             "{label}: an offset alone"
         );
-        assert_eq!(
-            counted.count(&Event::ResidualDeferred),
-            2,
-            "{label}: counts with no limit left pending"
-        );
-        assert_eq!(
-            counted.count_where(|e| matches!(e, Event::ResidualCompared(_))),
-            0,
-            "{label}: counted by zones"
-        );
-        let deferred = Recorder::start();
+        assert!(compared_rows(&rec).is_empty(), "{label}: counted by zones");
         assert_eq!(
             count(p0.clone().window(0, Some(ROWS))).await,
             p0_rows,
@@ -374,7 +364,13 @@ async fn a_count_or_window_reaching_every_row_compares_eagerly() {
                 .unwrap(),
             "{label}: match_pattern"
         );
+        assert_eq!(
+            rec.count(&Event::ResidualDeferred),
+            7,
+            "{label}: each match left its compare pending"
+        );
         let narrow = store.window(0, FIRST_PIECE_ROWS).await.unwrap();
+        let one_piece = Recorder::start();
         assert_eq!(
             narrow
                 .count_probe(&p0.clone().window(0, Some(1)))
@@ -384,9 +380,9 @@ async fn a_count_or_window_reaching_every_row_compares_eagerly() {
             "{label}: a selection of one piece"
         );
         assert_eq!(
-            deferred.count(&Event::ResidualDeferred),
+            one_piece.count(&Event::ResidualDeferred),
             0,
-            "{label}: no compare left pending"
+            "{label}: compared at once"
         );
     }
 }
@@ -418,7 +414,11 @@ async fn a_pending_compare_run_to_the_end_keeps_its_matches() {
             .match_pattern_for(None, Some(&p0), None, None, need)
             .await
             .unwrap();
-        assert!(view.debug_pending_without_plan(), "{label}: pending");
+        assert_eq!(
+            view.debug_row_ids_materialized(),
+            Some(false),
+            "{label}: pending"
+        );
         let mut compared = Recorder::start();
         assert_eq!(
             view.size_capped(usize::MAX).await.unwrap(),
@@ -473,5 +473,128 @@ async fn reaching_every_row_takes_a_pending_compare_whole() {
             [ROWS as u64],
             "{label}: one compare of the whole selection"
         );
+    }
+}
+
+/// The quads of `quads` whose predicate is `p0`, in order.
+fn p0_quads(quads: impl IntoIterator<Item = Quad>) -> Vec<Quad> {
+    let p0 = iri("p0");
+    quads.into_iter().filter(|q| q.predicate == p0).collect()
+}
+
+/// A match read row by row leaves its compare pending over more rows than a
+/// piece holds: the match compares nothing, the first read compares the
+/// selection, and later reads take the kept matches.
+#[tokio::test]
+async fn a_match_leaves_its_compare_pending_until_a_read_needs_it() {
+    let (_dir, stores) = residual_stores().await;
+    let want = p0_quads(residual_quads());
+    for (label, store) in &stores {
+        let rec = Recorder::start();
+        let view = matched_view(store, None, Some(&iri("p0")), None, None).await;
+        assert_eq!(
+            rec.count(&Event::ResidualDeferred),
+            1,
+            "{label}: left pending"
+        );
+        assert!(
+            compared_rows(&rec).is_empty(),
+            "{label}: the match compares nothing"
+        );
+        assert_eq!(view.quads_vec().await.unwrap(), want, "{label}");
+        let after_read = compared_rows(&rec).len();
+        assert!(after_read > 0, "{label}: the read compares");
+        assert_eq!(view.quads_vec().await.unwrap(), want, "{label}: again");
+        assert_eq!(
+            compared_rows(&rec).len(),
+            after_read,
+            "{label}: the matches are kept"
+        );
+    }
+}
+
+/// Every read of a match whose compare is left pending answers as the eager
+/// compare: its rows, its count, a window, its partitions, its chunk streams
+/// and a chained match, over the store, with tombstones (every `p0` row with
+/// `"o0"`) and with a tail quad of `p0` (chunk streams aside, which a tailed
+/// Dictionary view does not serve).
+#[tokio::test]
+async fn every_read_of_a_pending_compare_answers_as_the_eager_match() {
+    use futures::StreamExt;
+    use std::num::NonZeroUsize;
+
+    let (_dir, stores) = residual_stores().await;
+    let (p0, o0, o7) = (iri("p0"), plain_literal("o0"), plain_literal("o7"));
+    let tail = make_quad(
+        "http://example.org/tail0",
+        "http://example.org/p0",
+        "o7",
+        GraphName::DefaultGraph,
+    );
+    for (label, store) in &stores {
+        let shapes = [
+            ("plain", store.clone(), p0_quads(residual_quads())),
+            (
+                "tombstoned",
+                store
+                    .delete_matching(None, Some(&p0), Some(&o0), None)
+                    .await
+                    .unwrap(),
+                p0_quads(residual_quads())
+                    .into_iter()
+                    .filter(|q| q.object != o0)
+                    .collect(),
+            ),
+            (
+                "tailed",
+                store.add_quads([tail.clone()]).await.unwrap(),
+                p0_quads(residual_quads().into_iter().chain([tail.clone()])),
+            ),
+        ];
+        for (shape, base, want) in &shapes {
+            let tag = format!("{label}, {shape}");
+            let view = || matched_view(base, None, Some(&p0), None, None);
+            assert_eq!(view().await.quads_vec().await.unwrap(), *want, "{tag}");
+            assert_eq!(view().await.size().await.unwrap(), want.len(), "{tag}");
+            let page = view().await.window(5, 10).await.unwrap();
+            assert_eq!(page.quads_vec().await.unwrap(), want[5..15], "{tag}");
+            for n in [1, 4] {
+                let parts = view()
+                    .await
+                    .partitions(NonZeroUsize::new(n).unwrap())
+                    .await
+                    .unwrap();
+                let mut read = Vec::new();
+                for part in &parts {
+                    read.extend(part.quads_vec().await.unwrap());
+                }
+                assert_eq!(read, *want, "{tag}: {n} partitions");
+            }
+            if *shape != "tailed" {
+                let mut rows = 0;
+                let mut chunks = view().await.row_chunks(1_000).unwrap();
+                while let Some(chunk) = chunks.next().await {
+                    rows += chunk.unwrap().len();
+                }
+                assert_eq!(rows, want.len(), "{tag}: row chunks");
+                let mut rows = 0;
+                let mut chunks = view().await.code_chunks(&QuadColumn::ALL, 1_000).unwrap();
+                while let Some(chunk) = chunks.next().await {
+                    rows += chunk.unwrap()[0].len();
+                }
+                assert_eq!(rows, want.len(), "{tag}: code chunks");
+            }
+            let chained = view()
+                .await
+                .match_pattern(None, None, Some(&o7), None)
+                .await
+                .unwrap();
+            let with_o7: Vec<Quad> = want.iter().filter(|q| q.object == o7).cloned().collect();
+            assert_eq!(
+                chained.quads_vec().await.unwrap(),
+                with_o7,
+                "{tag}: chained"
+            );
+        }
     }
 }

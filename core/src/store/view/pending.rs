@@ -1,29 +1,62 @@
 //! A view's selection left pending as a residual compare ([`PendingResidual`],
 //! [`ViewSelection::Residual`]): in memory, the equalities no prefix search or
-//! index answered, over a view built only to be counted or windowed short of
-//! its rows (`IdsNeed::CountOrWindow`), compared only as far as a count or a
-//! window needs ([`ResidualCompare`]). Where the base keeps zone maps, a count
-//! or a window goes zone by zone, from the zones' counts where they settle
-//! them; with zones off, or without zone maps, the selection is compared in
-//! pieces, a zone's rows first and four times as many each after. The
-//! bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe`
-//! with a limit) over a pattern no index serves stop at the first zone or
-//! piece that holds their rows, instead of comparing every row the pattern's
-//! other roles leave.
+//! index answered, over more rows than one piece holds, compared only when a
+//! read needs them ([`residual_selection`], [`ResidualCompare`]). A read of
+//! rows compares the whole selection once and keeps the matches; a count or
+//! a window compares only as far as it reaches. Where the base keeps zone
+//! maps, a count or a window goes zone by zone, from the zones' counts where
+//! they settle them; with zones off, or without zone maps, the selection is
+//! compared in pieces, a zone's rows first and four times as many each
+//! after. The bindings' ASK (`count_probe` at a limit of one) and `LIMIT`
+//! (`run_probe` with a limit) over a pattern no index serves stop at the
+//! first zone or piece that holds their rows, instead of comparing every row
+//! the pattern's other roles leave.
 //!
 //! [`ViewSelection::Residual`]: super::selection::ViewSelection::Residual
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use vortex_array::scalar::Scalar;
 use vortex_mask::Mask;
+use web_time::Instant;
 
+use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::MemoryBase;
 use crate::store::read::live::Live;
+use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
-use crate::store::view::selection::{RowSelection, SelectedRows};
+use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
+
+/// `rows` (of `memory`'s base) narrowed to the rows where every equality of
+/// `eqs` holds, walked as `classes` say: compared now when the rows fit the
+/// first piece ([`FIRST_PIECE_ROWS`]), where a count or a window would walk
+/// them whole anyway; otherwise left pending ([`PendingResidual`]) until a
+/// read needs it.
+pub(crate) fn residual_selection(
+    memory: &MemoryBase,
+    rows: RowSelection,
+    eqs: Vec<(&'static str, Scalar)>,
+    classes: Classes,
+    t: Option<Instant>,
+) -> Result<ViewSelection> {
+    if rows.len(memory.base.len()) > FIRST_PIECE_ROWS {
+        debug::step!(t, "[match_pattern] In-memory residual left pending");
+        let pending = PendingResidual::new(memory.clone(), rows, eqs, classes);
+        return Ok(ViewSelection::Residual(Arc::new(pending)));
+    }
+    let matches = ResidualCompare {
+        table: ResidualTable::base(memory),
+        selection: &rows,
+        eqs: &eqs,
+        classes: &classes,
+        deleted: None,
+        t,
+    }
+    .rows()?;
+    Ok(ViewSelection::Exact(matches))
+}
 
 /// A residual compare left pending: the rows of `rows` (of `memory`'s
 /// base) where every equality of `eqs` holds, walked as `classes` say
@@ -115,7 +148,9 @@ impl PendingResidual {
 
     /// How many rows match, once every one is known.
     pub(crate) fn len_if_known(&self) -> Option<usize> {
-        self.matches.get().map(|matches| matches.len(self.base_len()))
+        self.matches
+            .get()
+            .map(|matches| matches.len(self.base_len()))
     }
 
     /// `min(live matches, limit)`, `deleted` tombstoned: walked part by part
