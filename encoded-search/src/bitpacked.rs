@@ -469,12 +469,14 @@ const fn unpack_crossover<T>() -> usize {
 /// about seven, fastlanes' batch unpack
 /// ([`PackedNode::unpack_positions`]) costs more to set up than its single
 /// bit-width dispatch saves. Measured with the probe bench's `read_into_*`
-/// arms at 2, 4 and 8 values.
-const UNPACK_ONE_BY_ONE: usize = 6;
+/// arms at 2, 4 and 8 values. A dictionary over bit-packed values resolves
+/// this many of its codes in one chunk one by one too ([`crate::dict`]).
+pub(crate) const UNPACK_ONE_BY_ONE: usize = 6;
 
 /// The largest [`unpack_crossover`]: the most positions a bulk read unpacks
-/// from one chunk.
-const PART_MAX: usize = unpack_crossover::<u64>();
+/// from one chunk, whatever its word width. A dictionary reads the values
+/// at up to this many of its codes in one chunk ([`crate::dict`]).
+pub(crate) const PART_MAX: usize = unpack_crossover::<u64>();
 
 /// How a bulk read, count or find takes the values it wants from one
 /// FastLanes chunk.

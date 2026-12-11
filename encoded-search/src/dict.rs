@@ -3,6 +3,7 @@
 //! ([`resolve_values`]); an equality search maps the needle to its code
 //! once where the values are few ([`DictNode::eq_by_code`]).
 
+use crate::bitpacked;
 use crate::node::{FL_CHUNK, Node};
 use crate::search::{EqSink, partition};
 use std::ops::Range;
@@ -30,8 +31,8 @@ const DICT_WALK_ROW: usize = 1;
 /// The most values a walk over ascending codes decodes per code
 /// ([`Codes::ascending_pieces`]): each part of a walk reads at most its
 /// FastLanes chunk of values, and reads the values at its codes up to
-/// [`DICT_PART_MAX`] of them.
-const DICT_WALK_SPREAD: usize = FL_CHUNK / DICT_PART_MAX;
+/// [`bitpacked::PART_MAX`] of them.
+const DICT_WALK_SPREAD: usize = FL_CHUNK / bitpacked::PART_MAX;
 
 /// What walking each stretch of a dictionary read's codes read at once
 /// costs, beside its rows and the values it spans ([`DICT_WALK_ROW`]).
@@ -46,18 +47,6 @@ const DICT_TABLE_ROWS: usize = 8;
 /// The most values a dictionary read decodes into one buffer
 /// ([`resolve_compressed_values`]): 512 KiB of `u64`s.
 const DICT_TABLE_MAX: usize = 65_536;
-
-/// The most codes of a walk's part, the codes in one FastLanes chunk of
-/// values, that are read at their positions ([`resolve_ascending`]): past
-/// it, the part reads the values its codes span. Every word width's
-/// bit-packed read rule unpacks a whole chunk by then.
-const DICT_PART_MAX: usize = 128;
-
-/// The most codes of one read in one FastLanes chunk of values that a read
-/// with codes in no order resolves one by one ([`resolve_by_chunk`]): past
-/// it the whole chunk is unpacked once. The bit-packed read rule's
-/// one-by-one limit.
-const DICT_SPARSE_HITS: usize = 6;
 
 /// `value_at(i) = values.value_at(codes.value_at(i))`. Dictionary values
 /// are not order-preserving, so bounds searches probe the composed logical
@@ -364,14 +353,14 @@ fn resolve_block(values: &Node<'_>, out: &mut [u64], low: usize, range: usize) {
 /// positions of a part's codes, and the values a part's codes span, made
 /// when a part first reads its span.
 struct Walk {
-    positions: [usize; DICT_PART_MAX],
+    positions: [usize; bitpacked::PART_MAX],
     span: Option<[u64; FL_CHUNK]>,
 }
 
 impl Walk {
     fn new() -> Self {
         Self {
-            positions: [0; DICT_PART_MAX],
+            positions: [0; bitpacked::PART_MAX],
             span: None,
         }
     }
@@ -381,10 +370,11 @@ impl Walk {
 /// allocation. The codes that fall in one FastLanes chunk of the values, which
 /// follow one another, form a part, and a part is read at once: the values
 /// its codes span, where they number no more than its codes (codes that
-/// repeat) or its codes number more than [`DICT_PART_MAX`], and otherwise the
-/// values at its codes. Either read follows the values' own read rule (for
-/// bit-packed values, one by one, at their positions, or the whole chunk),
-/// so no part decodes more than its chunk.
+/// repeat) or more than the bit-packed read rule unpacks at their positions
+/// ([`bitpacked::PART_MAX`]), and otherwise the values at its codes. Either
+/// read follows the values' own read rule (for bit-packed values, one by
+/// one, at their positions, or the whole chunk), so no part decodes more
+/// than its chunk.
 fn resolve_ascending(values: &Node<'_>, out: &mut [u64], walk: &mut Walk) {
     let mut i = 0;
     while i < out.len() {
@@ -394,7 +384,7 @@ fn resolve_ascending(values: &Node<'_>, out: &mut [u64], walk: &mut Walk) {
         let part = &mut out[part];
         let (low, high) = (part[0] as usize, part[part.len() - 1] as usize);
         let span = high - low + 1;
-        if span <= part.len() || part.len() > DICT_PART_MAX {
+        if span <= part.len() || part.len() > bitpacked::PART_MAX {
             // Zeroed only for the first part that reads its span.
             let block = match &mut walk.span {
                 Some(block) => block,
@@ -437,8 +427,9 @@ fn resolve_pieces(values: &Node<'_>, out: &mut [u64]) {
 /// span `chunks` FastLanes chunks of the values from chunk `first`: the rows
 /// grouped by the chunk their code falls in (a counting sort, the read's one
 /// allocation), then each chunk read once, its codes resolved one by one up
-/// to [`DICT_SPARSE_HITS`] of them and from the whole chunk unpacked past
-/// that. Requires at most `u32::MAX` rows.
+/// to the bit-packed read rule's one-by-one limit
+/// ([`bitpacked::UNPACK_ONE_BY_ONE`]) and from the whole chunk unpacked past
+/// it. Requires at most `u32::MAX` rows.
 fn resolve_by_chunk(values: &Node<'_>, out: &mut [u64], first: usize, chunks: usize) {
     let rows = out.len();
     let chunk_of = |code: u64| code as usize / FL_CHUNK - first;
@@ -464,7 +455,7 @@ fn resolve_by_chunk(values: &Node<'_>, out: &mut [u64], first: usize, chunks: us
     for c in 0..chunks {
         let end = bounds.get(c + 1).map_or(rows, |&end| end as usize);
         let in_chunk = &by_chunk[bounds[c] as usize..end];
-        if in_chunk.len() <= DICT_SPARSE_HITS {
+        if in_chunk.len() <= bitpacked::UNPACK_ONE_BY_ONE {
             for &row in in_chunk {
                 let o = &mut out[row as usize];
                 *o = values.value_at(*o as usize);
