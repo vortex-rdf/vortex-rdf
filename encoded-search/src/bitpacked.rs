@@ -34,6 +34,23 @@ pub(crate) fn unpacked_by(f: impl FnOnce()) -> usize {
     UNPACKED.with(std::cell::Cell::get) - before
 }
 
+/// `values` as a node bit-packed at 16 bits into `words`, for tests that
+/// count what a search reads ([`unpacked_by`]): `words` is cleared, then
+/// holds each 1,024-value chunk, the last padded with zeros.
+#[cfg(test)]
+pub(crate) fn packed_16<'a>(values: &[u32], words: &'a mut Vec<u32>) -> PackedNode<'a> {
+    use fastlanes::BitPacking;
+    let mut padded = values.to_vec();
+    padded.resize(values.len().next_multiple_of(FL_CHUNK), 0);
+    words.clear();
+    words.resize(padded.len() / FL_CHUNK * 512, 0);
+    let chunks = padded.as_chunks::<1_024>().0;
+    for (chunk, out) in chunks.iter().zip(words.as_chunks_mut::<512>().0) {
+        u32::pack::<16, 512>(chunk, out);
+    }
+    PackedNode::new(Words::U32(words), 16, 0, values.len(), None).expect("16-bit words")
+}
+
 /// Bit-packed words plus the packing parameters needed for point extraction.
 /// Every field is fixed at [`PackedNode::new`], which checks what the
 /// unchecked unpacks below rely on.
