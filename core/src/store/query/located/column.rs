@@ -1,0 +1,204 @@
+//! A column a located run searches and reads, on file or in memory
+//! ([`Column`]): a file column's chunk probes, which fetch the leaves a read
+//! reaches through the file's segments, or an in-memory column's resolved
+//! probe, which reads its encoding in place. The run's planning and reads
+//! ask the same questions of either.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use vortex_array::VortexSessionExecute as _;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_buffer::Buffer;
+use vortex_layout::segments::SegmentSource;
+use vortex_rdf_encoded_search::{ColumnChunks, OwnedSortedProbe};
+use vortex_session::VortexSession;
+
+use crate::error::Result;
+use crate::session::VORTEX_SESSION;
+use crate::store::persist::native_file::NativeStoreFile;
+use crate::store::scan::column_reads::{leaves_holding, listed_in, read_codes, take_codes};
+use crate::store::schema::TermCode;
+use crate::store::view::selection::point_sized;
+
+/// A table's `(s, p, o, g)` columns.
+pub(super) type Columns = [Column; 4];
+
+/// A code column of a table a located run reads, searched where the table
+/// sorts it. It holds no store, so a run's stream reads it after the store
+/// handle that found the run is gone. It is one pointer: a run and its
+/// checks hold several columns and move with every future that reads them,
+/// so a wider handle would cost every read its copies.
+#[derive(Clone)]
+pub(super) struct Column(Arc<Probes>);
+
+/// Where a [`Column`] reads.
+enum Probes {
+    /// A file column's chunk probes, with the segments and the session its
+    /// reads fetch and decode leaves through.
+    File {
+        chunks: Arc<ColumnChunks>,
+        source: Arc<dyn SegmentSource>,
+        session: VortexSession,
+    },
+    /// An in-memory column's probe, resolved once per base and shared.
+    Memory(Arc<OwnedSortedProbe>),
+}
+
+impl Column {
+    /// `file`'s column whose chunk probes are `chunks`.
+    pub(super) fn of_file(chunks: Arc<ColumnChunks>, file: &NativeStoreFile) -> Self {
+        Column(Arc::new(Probes::File {
+            chunks,
+            source: file.segment_source(),
+            session: file.session().clone(),
+        }))
+    }
+
+    /// The in-memory column whose probe is `probe`.
+    pub(super) fn in_memory(probe: Arc<OwnedSortedProbe>) -> Self {
+        Column(Arc::new(Probes::Memory(probe)))
+    }
+
+    /// The rows holding `code`, the whole column sorted: empty, at the
+    /// insertion point, for a code it lacks. `None` declines: a file chunk
+    /// the search crosses has no probe.
+    pub(super) async fn bounds(&self, code: TermCode) -> Result<Option<Range<u64>>> {
+        match &*self.0 {
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => Ok(chunks.bounds(code, source, session).await?),
+            Probes::Memory(probe) => Ok(Some(rows(probe.probe().bounds(code)))),
+        }
+    }
+
+    /// The rows of `within`, which the column sorts, holding `code`, as
+    /// [`bounds`](Self::bounds) finds them in the whole column.
+    pub(super) async fn bounds_in(
+        &self,
+        within: Range<u64>,
+        code: TermCode,
+    ) -> Result<Option<Range<u64>>> {
+        match &*self.0 {
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => Ok(chunks.bounds_in(within, code, source, session).await?),
+            Probes::Memory(probe) => {
+                let within = within.start as usize..within.end as usize;
+                Ok(Some(rows(probe.probe().bounds_in(within, code))))
+            }
+        }
+    }
+
+    /// The codes at `rows`: a short run ([`point_sized`]) read through the
+    /// probe of the leaf holding it, or in memory the column's probe; any
+    /// other run taken from the leaves on file ([`read_codes`]), and in
+    /// memory sliced from the column and decoded.
+    pub(super) async fn read(&self, rows: Range<u64>) -> Result<Buffer<TermCode>> {
+        match &*self.0 {
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => read_codes(chunks, rows, source, session).await,
+            Probes::Memory(probe) => {
+                // A count's window, or a run past the end, reads nothing.
+                if rows.is_empty() {
+                    return Ok(Buffer::empty());
+                }
+                let (start, end) = (rows.start as usize, rows.end as usize);
+                if point_sized(rows.end - rows.start) {
+                    let mut codes = vec![0; end - start];
+                    probe.probe().read_into(start, &mut codes);
+                    return Ok(Buffer::from(codes));
+                }
+                let mut ctx = VORTEX_SESSION.create_execution_ctx();
+                let slice = probe.array().slice(start..end)?;
+                Ok(slice
+                    .execute::<PrimitiveArray>(&mut ctx)?
+                    .into_buffer::<TermCode>())
+            }
+        }
+    }
+
+    /// The codes at `rows` (ascending): on file leaf by leaf through the
+    /// leaves' probes, or taken at once past the point-read cap
+    /// ([`take_codes`]); in memory through the column's probe at any count,
+    /// each chunk of the column unpacked once for the rows inside it, as an
+    /// in-memory serve reads its kept rows.
+    pub(super) async fn take(&self, rows: &[u64]) -> Result<Buffer<TermCode>> {
+        match &*self.0 {
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => take_codes(chunks, rows, source, session).await,
+            Probes::Memory(probe) => {
+                let at: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
+                let mut codes = vec![0; at.len()];
+                probe.probe().read_at(&at, &mut codes);
+                Ok(Buffer::from(codes))
+            }
+        }
+    }
+
+    /// How many of the values at `rows` equal `code`, counted on the
+    /// encoding where it allows ([`ColumnChunks::count_eq`],
+    /// [`SortedProbe::count_eq`]).
+    ///
+    /// [`SortedProbe::count_eq`]: vortex_rdf_encoded_search::SortedProbe::count_eq
+    pub(super) async fn count_eq(&self, rows: Range<u64>, code: TermCode) -> Result<u64> {
+        match &*self.0 {
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => Ok(chunks.count_eq(rows, code, source, session).await?),
+            Probes::Memory(probe) => {
+                let (start, len) = (rows.start as usize, (rows.end - rows.start) as usize);
+                Ok(probe.probe().count_eq(start, len, code) as u64)
+            }
+        }
+    }
+
+    /// How many leaves a read of the column at `rows` (ascending) reaches,
+    /// each fetched and probed once: on file the leaves holding them, from
+    /// the layout ([`leaves_holding`]); in memory none, the column being one
+    /// probe already resolved, so a read at the rows costs less than any
+    /// search for them.
+    pub(super) fn leaves_reached(&self, rows: &[u64]) -> usize {
+        match &*self.0 {
+            Probes::File { chunks, .. } => leaves_holding(chunks, rows),
+            Probes::Memory(_) => 0,
+        }
+    }
+
+    /// Of `rows` (ascending, not empty), those that the column's values at
+    /// `run` (ascending) list too, searched for leaf by leaf on file
+    /// ([`listed_in`]). `None` declines: a leaf declines its probe, or the
+    /// column is in memory, where reading the rows costs less
+    /// ([`leaves_reached`](Self::leaves_reached)).
+    pub(super) async fn listed_in(
+        &self,
+        rows: &[u64],
+        run: Range<u64>,
+    ) -> Result<Option<Vec<u64>>> {
+        match &*self.0 {
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => listed_in(rows, chunks, run, source, session).await,
+            Probes::Memory(_) => Ok(None),
+        }
+    }
+}
+
+/// A probe's `(lo, hi)` bounds as a row range.
+fn rows((lo, hi): (usize, usize)) -> Range<u64> {
+    lo as u64..hi as u64
+}

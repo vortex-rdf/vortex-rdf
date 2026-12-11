@@ -1,7 +1,8 @@
-//! `locate_codes` against the term path: a located run over a file store
-//! answers every shape of the store's own codes as the term path does, by
-//! subject, by object and through the reference indexes, in pages and
-//! streams, under tombstones and narrowed views (which it declines); and the
+//! `locate_codes` against the term path: a located run over a file store or
+//! an in-memory one answers every shape of the store's own codes as the term
+//! path does, by subject, by object and through the reference indexes, in
+//! pages and streams, under tombstones and narrowed views (which it
+//! declines), each window of an in-memory store's run as its file's; and the
 //! planner's choices between its runs: the shorter of a subject's and an
 //! object's, the reference runs a gap run searches, and the gap run a capped
 //! reference run leaves to answer. With `VORTEX_RDF_LOCATE=0` no located run
@@ -225,11 +226,12 @@ async fn a_capped_reference_run_leaves_the_gap_run_to_answer() {
 }
 
 /// `locate_codes` answers exactly what the term path answers: for every bound
-/// subset of a store's own quads' codes, on every file open and index set
-/// (the suite's fixture, and [`multiplicity_quads`] and [`hub_quads`]
-/// mapped), the total is `size()` and the rows are the match's, in pages that
-/// cover them once. It declines (`None`) rather than answer a tombstoned or
-/// narrowed view; a code no quad holds matches nothing.
+/// subset of a store's own quads' codes, on every file open (mapped, loaded
+/// in memory, adopted from bytes) and index set (the suite's fixture, and
+/// [`multiplicity_quads`] and [`hub_quads`] mapped), the total is `size()`
+/// and the rows are the match's, in pages that cover them once. It declines
+/// (`None`) rather than answer a tombstoned or narrowed view; a code no quad
+/// holds matches nothing.
 #[tokio::test]
 async fn test_locate_codes_matches_the_term_path() {
     if !locate_enabled() {
@@ -338,6 +340,130 @@ async fn test_locate_codes_matches_the_term_path() {
     for pattern in [crate::CodePattern::default(), nothing] {
         let error = store.match_code_chunks(pattern, 0).await.err();
         assert!(error.is_some(), "{pattern:?}: batch_rows 0");
+    }
+}
+
+/// [`test_locate_codes_matches_the_term_path`] on stores built in memory:
+/// the fixture and [`multiplicity_quads`] under each index set, and
+/// [`hub_quads`] under the reference index, each answering as the term path
+/// does. A test of its own, run beside the file stores'.
+#[tokio::test]
+async fn built_in_memory_stores_locate_as_the_term_path_does() {
+    if !locate_enabled() {
+        return;
+    }
+    let mut stores = Vec::new();
+    for index in IndexConfig::ALL {
+        stores.push(("fixture", fixture_quads(), index, 97));
+        stores.push(("multiplicity", multiplicity_quads(), index, 3));
+    }
+    stores.push(("hub", hub_quads(), IndexConfig::Reference, 3));
+    for (name, quads, index, step) in stores {
+        let fixture = FixtureStore {
+            index,
+            open: None,
+            store: streamed_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await,
+            _dir: None,
+        };
+        check_locate_codes(&format!("{name}/{}", fixture.tag()), &fixture, &quads, step).await;
+    }
+}
+
+/// An in-memory store's located run is its file's: every bound subset of
+/// the fixture's quads' codes answers on the file loaded in memory and
+/// adopted from its bytes exactly as on the mapped file, or declines as it
+/// does, with the same rows in the same order, whole and in a window from
+/// the middle, so a caller paging through a match sees one order whichever
+/// way the store was opened.
+#[tokio::test]
+async fn in_memory_opens_locate_as_the_mapped_file_does() {
+    use crate::CodePattern;
+
+    if !locate_enabled() {
+        return;
+    }
+    let stores = file_stores().await;
+    for index in IndexConfig::ALL {
+        let opens: Vec<&FixtureStore> = stores.iter().filter(|f| f.index == index).collect();
+        let mapped = opens.iter().find(|f| f.mapped()).expect("a mapped open");
+        let all = row_list(&mapped.store).await;
+        for quad in all.iter().step_by(97) {
+            for mask in 1..16u8 {
+                let slot = |i: usize| (mask & (1 << i) != 0).then_some(quad[i]);
+                let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
+                let whole = mapped.store.locate_codes(pattern, 0, None).await.unwrap();
+                let middle = whole.as_ref().map(|run| run.total as usize / 2);
+                let window = match middle {
+                    Some(middle) => mapped
+                        .store
+                        .locate_codes(pattern, middle, Some(3))
+                        .await
+                        .unwrap(),
+                    None => None,
+                };
+                for fixture in opens.iter().filter(|f| !f.mapped()) {
+                    let tag = format!("{} {pattern:?}", fixture.tag());
+                    let store = &fixture.store;
+                    let got = store.locate_codes(pattern, 0, None).await.unwrap();
+                    assert_eq!(got, whole, "{tag}: the run");
+                    if let Some(middle) = middle {
+                        let got = store.locate_codes(pattern, middle, Some(3)).await.unwrap();
+                        assert_eq!(got, window, "{tag}: a window from the middle");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A window from the middle of a long in-memory run reads its own rows
+/// alone, as a file's does: a predicate's run of 5,000 quads, in
+/// `index:posg` by copy and in `index:ref-p` by reference, read one row at
+/// its middle reads one block of one row, the row the whole match holds
+/// there; and its count reads none.
+#[tokio::test]
+async fn a_window_of_a_long_in_memory_run_reads_its_own_rows() {
+    use crate::CodePattern;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads: Vec<Quad> = (0..5_000)
+        .map(|k| {
+            make_quad(
+                &format!("http://example.org/s{k:04}"),
+                "http://example.org/product",
+                &format!("http://example.org/item{}", k % 97),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    for index in [IndexConfig::Copy, IndexConfig::Reference] {
+        let tag = index.name();
+        let store = streamed_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await;
+        let product = code_of(&store, "<http://example.org/product>").await;
+        let pattern = CodePattern::new(None, Some(product), None, None);
+        let whole = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        let rows = code_rows::<4>(&whole);
+        assert_eq!(rows.len(), 5_000, "{tag}");
+        let rec = Recorder::start();
+        let middle = store
+            .match_code_pattern(pattern, 2_500, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            located_blocks(&rec),
+            [1u64],
+            "{tag}: the window's row alone"
+        );
+        drop(rec);
+        assert_eq!(code_rows::<4>(&middle), rows[2_500..2_501], "{tag}");
+        let rec = Recorder::start();
+        assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 5_000);
+        assert!(
+            located_blocks(&rec).is_empty(),
+            "{tag}: a count reads no row"
+        );
     }
 }
 
@@ -561,10 +687,9 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
             let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
             let located = store.locate_codes(pattern, 0, None).await.unwrap();
             // A stream reads from the located run exactly when a window does:
-            // checked for a declined pattern where a run can answer, a mapped
-            // file, on its first eight quads, as the general match's stream
-            // costs a scan.
-            if located.is_none() && (!fixture.mapped() || k >= 8) {
+            // checked for a declined pattern on its first eight quads, as the
+            // general match's stream costs a file a scan.
+            if located.is_none() && k >= 8 {
                 continue;
             }
             let rec = Recorder::start();
@@ -650,20 +775,18 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
             }
         }
     }
-    // Masks over (s, p, o, g) = bits 0..4. A mapped sorted file answers the
-    // subject prefixes; the copy index also the posg and ospg ones (`s?o`
-    // among them); the reference index every shape with `p` or `o` bound, the
-    // other bound slots checked at its rows; the no-index file none of the
-    // index-only shapes, and nothing answers `s??g`.
-    if fixture.mapped() {
-        for mask in [0b0001, 0b0011, 0b0111, 0b1111] {
-            assert!(
-                answered.contains(&mask),
-                "{tag}: mask {mask:04b} not answered"
-            );
-        }
+    // Masks over (s, p, o, g) = bits 0..4. A sorted quad table, on file or
+    // in memory, answers the subject prefixes; the copy index also the posg
+    // and ospg ones (`s?o` among them); the reference index every shape with
+    // `p` or `o` bound, the other bound slots checked at its rows; a store
+    // without an index none of the index-only shapes.
+    for mask in [0b0001, 0b0011, 0b0111, 0b1111] {
+        assert!(
+            answered.contains(&mask),
+            "{tag}: mask {mask:04b} not answered"
+        );
     }
-    if fixture.index == IndexConfig::Copy && fixture.mapped() {
+    if fixture.index == IndexConfig::Copy {
         for mask in [0b0010, 0b0110, 0b0100, 0b0101] {
             assert!(
                 answered.contains(&mask),
@@ -671,7 +794,7 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
             );
         }
     }
-    if fixture.index == IndexConfig::Reference && fixture.mapped() {
+    if fixture.index == IndexConfig::Reference {
         for mask in [0b0010, 0b0110, 0b0100, 0b0101, 0b1010, 0b1100, 0b1110] {
             assert!(
                 answered.contains(&mask),
@@ -688,17 +811,15 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
         }
     }
     // A bound graph after a free slot is the longest bound prefix's run,
-    // checked: `s??g` and `sp?g` on a mapped sorted file, and the shapes
-    // of the copy index's orders too.
-    if fixture.mapped() {
-        for mask in [0b1001, 0b1011] {
-            assert!(
-                answered.contains(&mask),
-                "{tag}: mask {mask:04b} not answered"
-            );
-        }
+    // checked: `s??g` and `sp?g` on a sorted quad table, and the shapes of
+    // the copy index's orders too.
+    for mask in [0b1001, 0b1011] {
+        assert!(
+            answered.contains(&mask),
+            "{tag}: mask {mask:04b} not answered"
+        );
     }
-    if fixture.index == IndexConfig::Copy && fixture.mapped() {
+    if fixture.index == IndexConfig::Copy {
         for mask in [0b1010, 0b1100, 0b1101, 0b1110] {
             assert!(
                 answered.contains(&mask),

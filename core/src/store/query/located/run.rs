@@ -3,38 +3,27 @@
 //! windows, counts and streams.
 
 use super::LocatedCodes;
+use super::column::{Column, Columns};
 use super::statistics::Statistics;
 use crate::CodeChunkStream;
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::scan::column_reads::{leaves_holding, listed_in, read_codes, take_codes};
 use crate::store::schema::TermCode;
 use crate::zone_stats::file_maps::FileTable;
 use std::ops::Range;
-use std::sync::Arc;
 use vortex_buffer::Buffer;
-use vortex_layout::segments::SegmentSource;
-use vortex_rdf_encoded_search::ColumnChunks;
-use vortex_session::VortexSession;
 
 use crate::counters::{self, note};
 use crate::store::read::live::WindowCursor;
 use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 
-/// A column's chunk-probe handle.
-pub(super) type Chunks = Arc<ColumnChunks>;
-
-/// A table's `(s, p, o, g)` chunk-probe handles.
-pub(super) type Columns = [Chunks; 4];
-
-/// The segments a file's reads fetch.
-pub(super) type Source = Arc<dyn SegmentSource>;
-
 /// The run answering a pattern, as [`located_run`](VortexRdfStore::located_run)
 /// finds it: its positions in a table ([`RunTable`]) and the checks a
-/// position passes to match ([`Check`]). It holds handles to the file's
-/// columns and nothing on the store, so a window or a stream of it reads only
-/// what it needs, and a stream of it outlives the store handle that found it.
+/// position passes to match ([`Check`]). It holds handles to its tables'
+/// columns ([`Column`]: a file's chunk probes, or an in-memory base's
+/// probes) and nothing on the store, so a window or a stream of it reads
+/// only what it needs, and a stream of it outlives the store handle that
+/// found it.
 pub(super) struct LocatedRun {
     /// The pattern's bound codes, `(s, p, o, g)`: a bound slot's column of
     /// the run's rows is its code repeated.
@@ -45,9 +34,7 @@ pub(super) struct LocatedRun {
     /// The checks a position passes to match, in order: those reading a
     /// column of the run's own table first, then those by row id.
     pub(super) checks: Vec<Check>,
-    source: Source,
-    session: VortexSession,
-    /// What the run knows of its file's statistics: to ask, until a read
+    /// What the run knows of its base's statistics: to ask, until a read
     /// needs them ([`ask_statistics`](Self::ask_statistics)); the zones of
     /// its positional checks over its table once asked, where zone maps
     /// decide them ([`run_zones`]); or nothing left to class, and every row
@@ -64,7 +51,7 @@ pub(super) enum RunTable {
     /// position, which the quad table's `(s, p, o, g)` columns (`quads`,
     /// whether or not it is sorted) read.
     Reference {
-        rid: Chunks,
+        rid: Column,
         quads: Columns,
         table: FileTable,
     },
@@ -99,7 +86,7 @@ pub(super) struct Check {
 pub(super) enum CheckKind {
     /// A column of the run's own table at its positions (a sorted table's
     /// column, or a reference child's own `g`): the run's zones decide it.
-    Positional { column: Chunks },
+    Positional { column: Column },
     /// The quad table's column at the row ids the positions list; `other`,
     /// the other reference index's run of the code, lists those rows where
     /// searching it costs less.
@@ -116,7 +103,7 @@ impl Check {
 /// The other reference index's run of a by-id [`Check`]'s code, which lists
 /// the rows holding it, in ascending order.
 pub(super) struct OtherReference {
-    pub(super) rid: Chunks,
+    pub(super) rid: Column,
     pub(super) run: Range<u64>,
 }
 
@@ -145,23 +132,19 @@ impl Rows {
 }
 
 impl LocatedRun {
-    /// The run at `positions` of `table`, its rows passing `checks`, read
-    /// through `source`; no statistics asked yet.
+    /// The run at `positions` of `table`, its rows passing `checks`; no
+    /// statistics asked yet.
     pub(super) fn new(
         codes: [Option<TermCode>; 4],
         positions: Range<u64>,
         table: RunTable,
         checks: Vec<Check>,
-        source: Source,
-        session: VortexSession,
     ) -> Self {
         Self {
             codes,
             positions,
             table,
             checks,
-            source,
-            session,
             statistics: Statistics::Settled,
         }
     }
@@ -212,11 +195,9 @@ impl LocatedRun {
                             note(counters::ZONE_ALL, part.end - part.start);
                             match &self.table {
                                 RunTable::Sorted { .. } => rows.extend(part),
-                                RunTable::Reference { rid, .. } => rows.extend(
-                                    read_codes(rid, part, &self.source, &self.session)
-                                        .await?
-                                        .iter(),
-                                ),
+                                RunTable::Reference { rid, .. } => {
+                                    rows.extend(rid.read(part).await?.iter())
+                                }
                             }
                         }
                         ZoneClass::Mixed { unsettled } => {
@@ -246,7 +227,7 @@ impl LocatedRun {
     /// over the span beside its check (its child's own `g`, the one column it
     /// holds) and picked in the same pass.
     async fn checked_rows(&self, span: Range<u64>, slots: u32) -> Result<Vec<u64>> {
-        let checks: Vec<(&Check, &Chunks)> = self
+        let checks: Vec<(&Check, &Column)> = self
             .checks
             .iter()
             .filter_map(|check| match &check.kind {
@@ -258,9 +239,7 @@ impl LocatedRun {
             .collect();
         let ids = match &self.table {
             RunTable::Sorted { .. } => None,
-            RunTable::Reference { rid, .. } => {
-                Some(read_codes(rid, span.clone(), &self.source, &self.session).await?)
-            }
+            RunTable::Reference { rid, .. } => Some(rid.read(span.clone()).await?),
         };
         let Some(&(first, column)) = checks.first() else {
             return Ok(match ids {
@@ -273,7 +252,7 @@ impl LocatedRun {
         }
         observe!(CheckRead(span.end - span.start));
         note(counters::CHECK_READ, span.end - span.start);
-        let values = read_codes(column, span.clone(), &self.source, &self.session).await?;
+        let values = column.read(span.clone()).await?;
         let start = span.start;
         if let (Some(ids), [_]) = (&ids, checks.as_slice()) {
             return Ok(ids
@@ -308,9 +287,10 @@ impl LocatedRun {
     /// is located, the rows it lists too: both lists ascend, so each row is
     /// searched in what is left of the other's `rid`s, which sit together in
     /// one index. Reading the quad table costs a leaf for each leaf the rows
-    /// reach, searching the other run a search per row: rows spread one or
-    /// two to a leaf (a large file) are searched, rows bunched in few leaves
-    /// read, as are rows whose search a leaf declines.
+    /// reach ([`Column::leaves_reached`]), searching the other run a search
+    /// per row: rows spread one or two to a leaf (a large file) are searched,
+    /// rows bunched in few leaves read, as are rows whose search a leaf
+    /// declines, and rows in memory, which reach no leaf.
     async fn by_id(
         &self,
         check: &Check,
@@ -319,15 +299,8 @@ impl LocatedRun {
     ) -> Result<Vec<u64>> {
         let column = &self.table.columns()[check.slot];
         if let Some(other) = other
-            && rows.len() < SEARCHES_PER_LEAF * leaves_holding(column, &rows)
-            && let Some(listed) = listed_in(
-                &rows,
-                &other.rid,
-                other.run.clone(),
-                &self.source,
-                &self.session,
-            )
-            .await?
+            && rows.len() < SEARCHES_PER_LEAF * column.leaves_reached(&rows)
+            && let Some(listed) = other.rid.listed_in(&rows, other.run.clone()).await?
         {
             return Ok(listed);
         }
@@ -339,10 +312,8 @@ impl LocatedRun {
     /// all, and for a mixed zone with one positional check unsettled there
     /// its recorded count of the check's code when the part is the whole
     /// zone ([`ZoneSet::recorded_in`]), else its rows counted on the
-    /// check's column's encoding ([`ColumnChunks::count_eq`]); a mixed zone
-    /// with more checks unsettled is checked.
-    ///
-    /// [`ColumnChunks::count_eq`]: ColumnChunks::count_eq
+    /// check's column's encoding ([`Column::count_eq`]); a mixed zone with
+    /// more checks unsettled is checked.
     pub(super) async fn zone_count(&self, zones: &ZoneSet, part: &ZonePart) -> Result<u64> {
         let rows = part.rows.clone();
         let unsettled = match zones.class(part.zone) {
@@ -367,15 +338,13 @@ impl LocatedRun {
             }
             observe!(ZoneCounted(rows.end - rows.start));
             note(counters::ZONE_COUNTED, rows.end - rows.start);
-            return Ok(column
-                .count_eq(rows, check.code, &self.source, &self.session)
-                .await?);
+            return column.count_eq(rows, check.code).await;
         }
         Ok(self.checked_rows(rows, unsettled).await?.len() as u64)
     }
 
     /// The positional check of `slot`, with its column.
-    fn positional(&self, slot: usize) -> Option<(&Check, &Chunks)> {
+    fn positional(&self, slot: usize) -> Option<(&Check, &Column)> {
         self.checks.iter().find_map(|check| match &check.kind {
             CheckKind::Positional { column } if check.slot == slot => Some((check, column)),
             _ => None,
@@ -431,13 +400,13 @@ impl LocatedRun {
 
     /// Of `rows` (ascending), those holding `check`'s code in `column`, read
     /// at them (counted as `check_read`).
-    async fn holding(&self, column: &Chunks, check: &Check, rows: Vec<u64>) -> Result<Vec<u64>> {
+    async fn holding(&self, column: &Column, check: &Check, rows: Vec<u64>) -> Result<Vec<u64>> {
         observe!(CheckTaken {
             slot: check.slot,
             rows: rows.len() as u64
         });
         note(counters::CHECK_READ, rows.len() as u64);
-        let values = take_codes(column, &rows, &self.source, &self.session).await?;
+        let values = column.take(&rows).await?;
         Ok(rows
             .into_iter()
             .zip(values.iter())
@@ -447,24 +416,20 @@ impl LocatedRun {
     }
 
     /// The `(s, p, o, g)` code columns of a block's `rows`: a bound slot is
-    /// its code repeated, a free one read from its chunk leaves
-    /// ([`read_codes`], [`take_codes`]).
+    /// its code repeated, a free one read from its column
+    /// ([`Column::read`], [`Column::take`]).
     pub(super) async fn columns(&self, rows: &Rows) -> Result<[Buffer<TermCode>; 4]> {
         let len = match rows {
             Rows::Run(run) => (run.end - run.start) as usize,
             Rows::Ids(ids) => ids.len(),
         };
-        let (source, session) = (&self.source, &self.session);
         let mut out: [Buffer<TermCode>; 4] = Default::default();
         for (slot, column) in out.iter_mut().enumerate() {
+            let read = &self.table.columns()[slot];
             *column = match (self.codes[slot], rows) {
                 (Some(code), _) => vortex_buffer::BufferMut::full(code, len).freeze(),
-                (None, Rows::Run(run)) => {
-                    read_codes(&self.table.columns()[slot], run.clone(), source, session).await?
-                }
-                (None, Rows::Ids(ids)) => {
-                    take_codes(&self.table.columns()[slot], ids, source, session).await?
-                }
+                (None, Rows::Run(run)) => read.read(run.clone()).await?,
+                (None, Rows::Ids(ids)) => read.take(ids).await?,
             };
         }
         Ok(out)
@@ -490,8 +455,9 @@ impl LocatedRun {
     /// without its count: the run checked from its start only as far as the
     /// window's last row. A first window that the run's first block
     /// ([`FIRST_GAP_BLOCK`] rows) fills is read from that block, row by row,
-    /// before the file's statistics are asked, which cost more than the
-    /// block (70 against 15 µs); a window the block leaves short asks them.
+    /// before the base's statistics are asked, which on file cost more than
+    /// the block (70 against 15 µs); a window the block leaves short asks
+    /// them.
     pub(super) async fn window_rows(
         &mut self,
         offset: usize,

@@ -36,6 +36,8 @@ use crate::store::indexes::FileServePlan;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
 #[cfg(feature = "file-io")]
+use crate::store::query::located::LocatedTables;
+#[cfg(feature = "file-io")]
 use crate::store::scan::file_exprs::{CodeEqs, PushedFilter};
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_filter::SplitMasks;
@@ -115,6 +117,12 @@ pub(crate) struct MemoryBase {
     /// the rows it kept), the selection staying pending beside it (see
     /// [`ViewSelection`]).
     pub(crate) serve: Option<InMemoryServePlan>,
+    /// The columns of the tables a located run of a code pattern searches
+    /// and reads ([`LocatedTables`]): `base`'s and its index components',
+    /// each table resolved on its first search and shared by every view of
+    /// this base, as a file keeps its own.
+    #[cfg(feature = "file-io")]
+    pub(crate) located: Arc<LocatedTables>,
 }
 
 /// A file base: the file handle, the filter a match pushed down to its
@@ -441,6 +449,8 @@ impl QuadsSource {
                 zones: Arc::clone(&memory.zones),
                 code_access: memory.code_access,
                 serve,
+                #[cfg(feature = "file-io")]
+                located: Arc::clone(&memory.located),
             }),
         }
     }

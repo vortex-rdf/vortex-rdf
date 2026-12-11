@@ -78,9 +78,9 @@ pub(crate) struct NativeStoreFile {
     /// The index components' chunk-probe handles, by component name and
     /// column, held and bounded as the quad table's are.
     component_chunks: ChunkMemo<String>,
-    /// The located-run tables' four code-column handles, resolved once (see
-    /// `located_tables`).
-    located: OnceLock<LocatedTables>,
+    /// The columns of the tables located runs read, each table resolved on
+    /// its first search (see `located_tables`).
+    located: LocatedTables,
     /// One bound tree per (scope, filter shape): see [`BoundExprMemo`].
     bound_exprs: Arc<BoundExprMemo>,
     /// Whether the file is read through a memory mapping, as the open found
@@ -244,7 +244,7 @@ impl NativeStoreFile {
             quad_chunks: ChunkMemo::default(),
             code_column_chunks: Default::default(),
             component_chunks: ChunkMemo::default(),
-            located: OnceLock::new(),
+            located: LocatedTables::default(),
             bound_exprs: Arc::new(BoundExprMemo::new()),
             mapped,
             identity,
@@ -336,9 +336,10 @@ impl NativeStoreFile {
         })
     }
 
-    /// The located-run tables' handles, built by `build` on first use.
-    pub(crate) fn located_tables(&self, build: impl FnOnce() -> LocatedTables) -> &LocatedTables {
-        self.located.get_or_init(build)
+    /// The columns of the tables located runs read, each table resolved on
+    /// its first search.
+    pub(crate) fn located_tables(&self) -> &LocatedTables {
+        &self.located
     }
 
     /// The quad table's natural splits, memoized. Shadows the inner file's

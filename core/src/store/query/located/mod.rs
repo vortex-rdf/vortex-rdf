@@ -16,9 +16,13 @@
 //! kept on the store between calls: a window checks its run again, where a
 //! stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in three file-only modules: [`plan`] chooses the
-//! run that answers a pattern, [`run`] reads it, and [`statistics`] asks
-//! the file's footer and zone maps which of its rows its checks keep.
+//! The run itself lives in four modules, compiled with the `file-io`
+//! feature: [`plan`] chooses the run that answers a pattern, [`run`] reads
+//! it, [`column`] searches and reads its tables' columns, a file's or an
+//! in-memory base's alike, and [`statistics`] asks the base's whole-column
+//! bounds and zone maps which of its rows its checks keep. Without
+//! `file-io` (wasm) no run is located, and every pattern takes the general
+//! match.
 
 use vortex_buffer::Buffer;
 
@@ -204,16 +208,20 @@ impl VortexRdfStore {
     /// [`run_probe`] instead, as
     /// [`match_code_pattern`](Self::match_code_pattern) does.
     ///
-    /// A run answers on a whole, file-backed Dictionary-layout store (no
-    /// tail, tombstones or narrowing). The bound slots are searched as a
-    /// prefix of a sorted table's key order: the quad table's `(s, p, o, g)`
-    /// (a `quads_sorted` file), `index:posg`'s `(p, o, s, g)` or
-    /// `index:ospg`'s `(o, s, p, g)`, and rows come in that table's order.
-    /// Bound slots past a free one (`s ? ? g`, `? p ? g`) are checked on the
-    /// run of the longest bound prefix: by the file's footer bounds for the
-    /// whole file, then zone by zone where the checked columns have zone
-    /// maps, and row by row otherwise, up to [`GAP_ROWS`]. A bound `p` or
-    /// `o` has a run in its reference index too (`index:ref-p`,
+    /// A run answers on a whole Dictionary-layout store, file-backed or in
+    /// memory (no tail, tombstones or narrowing), the same run on either, so
+    /// a store answers alike however it was opened; a build without the
+    /// `file-io` feature (wasm) locates none. The bound slots are searched
+    /// as a prefix of a sorted table's key order: the quad table's
+    /// `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s
+    /// `(p, o, s, g)` or `index:ospg`'s `(o, s, p, g)`, and rows come in
+    /// that table's order. Bound slots past a free one (`s ? ? g`,
+    /// `? p ? g`) are checked on the run of the longest bound prefix: by the
+    /// quad table's whole-column bounds (a file's footer, an in-memory
+    /// base's zone maps) for the whole table, then zone by zone where the
+    /// checked columns have zone maps (in memory, the quad table's and an
+    /// index's `g`), and row by row otherwise, up to [`GAP_ROWS`]. A bound
+    /// `p` or `o` has a run in its reference index too (`index:ref-p`,
     /// `index:ref-o`), which answers in the prefix run's place when it is
     /// strictly shorter (a hub subject's many quads give way to its rare
     /// object's few, `s ? o`), or alone when no prefix run does: its rows are
@@ -299,6 +307,8 @@ fn holds(kinds: &KindRanges, slot: usize, code: TermCode) -> bool {
     }
 }
 
+#[cfg(feature = "file-io")]
+mod column;
 #[cfg(feature = "file-io")]
 mod plan;
 #[cfg(feature = "file-io")]
