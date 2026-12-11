@@ -92,7 +92,7 @@ impl ViewSelection {
             ViewSelection::Pending { ids, .. } => {
                 Ok(RowSelection::Ids(ids.materialized_async().await?))
             }
-            ViewSelection::Residual(residual) => Ok(RowSelection::Ids(residual.materialized()?)),
+            ViewSelection::Residual(residual) => residual.materialized(),
         }
     }
 
@@ -103,7 +103,7 @@ impl ViewSelection {
         match self {
             ViewSelection::Exact(selection) => Ok(selection.clone()),
             ViewSelection::Pending { ids, .. } => Ok(RowSelection::Ids(ids.materialized()?)),
-            ViewSelection::Residual(residual) => Ok(RowSelection::Ids(residual.materialized()?)),
+            ViewSelection::Residual(residual) => residual.materialized(),
         }
     }
 
@@ -181,8 +181,7 @@ impl ViewSelection {
     ) -> Result<Option<(RowSelection, Live)>> {
         match (self, deleted) {
             (ViewSelection::Residual(residual), _) => {
-                let (ids, live) = residual.window(offset, limit, deleted)?;
-                Ok(Some((RowSelection::from_ids(ids), live)))
+                residual.window(offset, limit, deleted).map(Some)
             }
             (ViewSelection::Pending { ids, .. }, None) => Ok(ids
                 .window_with_live(offset, limit)

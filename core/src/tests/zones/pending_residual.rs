@@ -444,3 +444,34 @@ async fn a_pending_compare_run_to_the_end_keeps_its_matches() {
         );
     }
 }
+
+/// A window that reaches every row of a pending compare compares the whole
+/// selection once, as the eager compare does, rather than zone by zone; a
+/// capped count that reaches every row counts it by its zones, comparing
+/// none.
+#[tokio::test]
+async fn reaching_every_row_takes_a_pending_compare_whole() {
+    use crate::store::IdsNeed;
+
+    let _zones = ForcedZones::set(true);
+    let (_dir, stores) = residual_stores().await;
+    let p0 = iri("p0");
+    let p0_rows = ROWS.div_ceil(3);
+    for (label, store) in &stores {
+        let need = IdsNeed::CountOrWindow { reach: 1 };
+        let view = store
+            .match_pattern_for(None, Some(&p0), None, None, need)
+            .await
+            .unwrap();
+        let rec = Recorder::start();
+        assert_eq!(view.size_capped(ROWS).await.unwrap(), p0_rows, "{label}");
+        assert!(compared_rows(&rec).is_empty(), "{label}: counted by zones");
+        let page = view.window(0, ROWS).await.unwrap();
+        assert_eq!(page.size().await.unwrap(), p0_rows, "{label}");
+        assert_eq!(
+            compared_rows(&rec),
+            [ROWS as u64],
+            "{label}: one compare of the whole selection"
+        );
+    }
+}

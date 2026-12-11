@@ -429,14 +429,6 @@ async fn fragmented_zones_left_to_compare_compare_the_whole_selection() {
     );
 }
 
-/// The rows of each compare a recorder saw, in order.
-fn compared_rows(rec: &Recorder) -> Vec<u64> {
-    rec.picked(|e| match e {
-        Event::ResidualCompared(rows) => Some(*rows),
-        _ => None,
-    })
-}
-
 /// `(? p0 ? g1)` where g1 is in zones 0 to 3 but not 4 and 5: the zones to
 /// compare are one run holding more than half the store, so the count and
 /// the match each compare the whole selection once, as for several runs,

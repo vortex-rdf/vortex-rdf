@@ -389,6 +389,14 @@ async fn seven_row_leaves_store() -> ZoneStore {
     }
 }
 
+/// The rows of each residual compare a recorder saw, in order.
+pub(super) fn compared_rows(rec: &Recorder) -> Vec<u64> {
+    rec.picked(|e| match e {
+        Event::ResidualCompared(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
 /// The code of `term` (its N-Triples spelling) in `store`'s dictionary.
 pub(super) async fn code_of(store: &VortexRdfStore, term: &str) -> TermCode {
     store

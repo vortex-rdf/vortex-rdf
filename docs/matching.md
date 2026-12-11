@@ -565,7 +565,7 @@ windowed (`IdsNeed::CountOrWindow`: `count_probe` with a limit, and
 how many rows it needs, its window's offset and limit. When those are fewer
 than the rows the selection holds, and the selection holds more than one
 8,192-row piece, the compare is left pending
-([`PendingResidual`](../core/src/store/view/pending.rs#L37)) as the view's
+([`PendingResidual`](../core/src/store/view/pending.rs#L36)) as the view's
 selection (`ViewSelection::Residual`), as a deferred index run's ids are.
 With zone classes, `size_capped` counts the zones in base order until the
 cap, and `window` counts each zone unread where it can be (below), skips the
