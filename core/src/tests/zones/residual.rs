@@ -338,6 +338,13 @@ fn six_zones(graph: impl Fn(usize) -> GraphName) -> Vec<Quad> {
         .collect()
 }
 
+/// Row `i`'s graph: g1 and g2 in turn, row by row, where g1 is `held`; g2
+/// and g3 in turn elsewhere.
+fn alternating_graph(i: usize, held: bool) -> GraphName {
+    let first = if held { 1 } else { 2 };
+    iri_graph(&format!("g{}", first + i % 2))
+}
+
 /// What a recorder saw a residual compare: its compares, the probes bound
 /// to encoded columns, and the columns decoded into their caches.
 fn compare_work(rec: &Recorder) -> (usize, usize, usize) {
@@ -384,18 +391,13 @@ async fn a_residual_decodes_its_columns_for_all_its_zones() {
         return;
     }
     let _zones = ForcedZones::set(true);
-    let graphs = [iri_graph("g1"), iri_graph("g2"), iri_graph("g3")];
-    let graph = |i: usize| match (i / ZONE_ROWS).is_multiple_of(2) {
-        true => graphs[i % 2].clone(),
-        false => graphs[1 + i % 2].clone(),
-    };
+    let holds_g1 = |i: usize| (i / ZONE_ROWS).is_multiple_of(2);
+    let graph = |i: usize| alternating_graph(i, holds_g1(i));
     let store = built_store(six_zones(graph), LayoutStrategy::Dictionary, vec![]).await;
     let want = (0..6 * ZONE_ROWS)
-        .filter(|&i| {
-            i.is_multiple_of(3) && (i / ZONE_ROWS).is_multiple_of(2) && i.is_multiple_of(2)
-        })
+        .filter(|&i| i.is_multiple_of(3) && holds_g1(i) && i.is_multiple_of(2))
         .count();
-    let probe = Probe::new(None, Some(iri("p0")), None, Some(graphs[0].clone()));
+    let probe = Probe::new(None, Some(iri("p0")), None, Some(iri_graph("g1")));
     let rec = Recorder::start();
     assert_eq!(store.count_probe(&probe).await.unwrap(), want);
     assert_eq!(
@@ -411,17 +413,13 @@ async fn a_residual_decodes_its_columns_for_all_its_zones() {
 #[tokio::test]
 async fn fragmented_zones_left_to_compare_compare_the_whole_selection() {
     let _zones = ForcedZones::set(true);
-    let graphs = [iri_graph("g1"), iri_graph("g2"), iri_graph("g3")];
     let holds_g1 = |i: usize| !matches!(i / ZONE_ROWS, 2 | 5);
-    let graph = |i: usize| match holds_g1(i) {
-        true => graphs[i % 2].clone(),
-        false => graphs[1 + i % 2].clone(),
-    };
+    let graph = |i: usize| alternating_graph(i, holds_g1(i));
     let store = built_store(six_zones(graph), LayoutStrategy::Dictionary, vec![]).await;
     let want = (0..6 * ZONE_ROWS)
         .filter(|&i| i.is_multiple_of(3) && holds_g1(i) && i.is_multiple_of(2))
         .count();
-    let probe = Probe::new(None, Some(iri("p0")), None, Some(graphs[0].clone()));
+    let probe = Probe::new(None, Some(iri("p0")), None, Some(iri_graph("g1")));
     let rec = Recorder::start();
     assert_eq!(store.count_probe(&probe).await.unwrap(), want);
     assert_eq!(
@@ -447,19 +445,15 @@ fn compared_rows(rec: &Recorder) -> Vec<u64> {
 #[tokio::test]
 async fn one_run_left_to_compare_holding_most_rows_compares_the_whole_selection() {
     let _zones = ForcedZones::set(true);
-    let graphs = [iri_graph("g1"), iri_graph("g2"), iri_graph("g3")];
     let holds_g1 = |i: usize| i / ZONE_ROWS < 4;
-    let graph = |i: usize| match holds_g1(i) {
-        true => graphs[i % 2].clone(),
-        false => graphs[1 + i % 2].clone(),
-    };
+    let graph = |i: usize| alternating_graph(i, holds_g1(i));
     let store = built_store(six_zones(graph), LayoutStrategy::Dictionary, vec![]).await;
     let want = (0..6 * ZONE_ROWS)
         .filter(|&i| i.is_multiple_of(3) && holds_g1(i) && i.is_multiple_of(2))
         .count();
     let every_row = [6 * ZONE_ROWS as u64];
 
-    let probe = Probe::new(None, Some(iri("p0")), None, Some(graphs[0].clone()));
+    let probe = Probe::new(None, Some(iri("p0")), None, Some(iri_graph("g1")));
     let rec = Recorder::start();
     assert_eq!(store.count_probe(&probe).await.unwrap(), want);
     assert_eq!(
@@ -470,7 +464,7 @@ async fn one_run_left_to_compare_holding_most_rows_compares_the_whole_selection(
 
     let rec = Recorder::start();
     let view = store
-        .match_pattern(None, Some(&iri("p0")), None, Some(&graphs[0]))
+        .match_pattern(None, Some(&iri("p0")), None, Some(&iri_graph("g1")))
         .await
         .unwrap();
     assert_eq!(row_list(&view).await.len(), want);
@@ -488,19 +482,15 @@ async fn one_run_left_to_compare_holding_most_rows_compares_the_whole_selection(
 #[tokio::test]
 async fn one_run_left_to_compare_in_a_range_compares_the_run_alone() {
     let _zones = ForcedZones::set(true);
-    let graphs = [iri_graph("g1"), iri_graph("g2"), iri_graph("g3")];
     let holds_g1 = |i: usize| i / ZONE_ROWS < 4;
     let p0 = "http://example.org/p0";
     let hub = (0..6 * ZONE_ROWS).map(|i| {
-        let graph = match holds_g1(i) {
-            true => graphs[i % 2].clone(),
-            false => graphs[1 + i % 2].clone(),
-        };
+        let graph = alternating_graph(i, holds_g1(i));
         make_quad("http://example.org/hub", p0, &format!("o{i:06}"), graph)
     });
     let others = (0..ZONE_ROWS).map(|i| {
         let subject = format!("http://example.org/s{i:06}");
-        make_quad(&subject, p0, "o", graphs[1].clone())
+        make_quad(&subject, p0, "o", iri_graph("g2"))
     });
     let quads = hub.chain(others).collect();
     let store = built_store(quads, LayoutStrategy::Dictionary, vec![]).await;
@@ -514,7 +504,7 @@ async fn one_run_left_to_compare_in_a_range_compares_the_run_alone() {
             Some(&iri_subject("hub")),
             Some(&iri("p0")),
             None,
-            Some(&graphs[0]),
+            Some(&iri_graph("g1")),
         )
         .await
         .unwrap();
@@ -524,4 +514,45 @@ async fn one_run_left_to_compare_in_a_range_compares_the_run_alone() {
         [4 * ZONE_ROWS as u64],
         "one compare of the run"
     );
+}
+
+/// `(? p0 ? g1)` where every row holds p0, by copy and by reference: p0's
+/// run is every row of its component, with g1 in the component's zones 0 to
+/// 3 but not 4 and 5. The one run to compare holds more than half the
+/// selection, but a component compares a run on its encoding, so the match
+/// checks the run alone.
+#[tokio::test]
+async fn one_run_left_to_compare_in_a_component_compares_the_run_alone() {
+    let _zones = ForcedZones::set(true);
+    let holds_g1 = |i: usize| i / ZONE_ROWS < 4;
+    let quads: Vec<Quad> = (0..6 * ZONE_ROWS)
+        .map(|i| {
+            let subject = format!("http://example.org/s{i:06}");
+            let graph = alternating_graph(i, holds_g1(i));
+            make_quad(&subject, "http://example.org/p0", "o", graph)
+        })
+        .collect();
+    let want = (0..6 * ZONE_ROWS)
+        .filter(|&i| holds_g1(i) && i.is_multiple_of(2))
+        .count();
+
+    for index in [IndexConfig::Copy, IndexConfig::Reference] {
+        let name = index.name();
+        let store = built_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await;
+        let rec = Recorder::start();
+        let view = store
+            .match_pattern(None, Some(&iri("p0")), None, Some(&iri_graph("g1")))
+            .await
+            .unwrap();
+        assert_eq!(row_list(&view).await.len(), want, "{name}");
+        let checked = rec.picked(|e| match e {
+            Event::ComponentChecked(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(
+            checked,
+            [4 * ZONE_ROWS as u64],
+            "{name}: one check of the run"
+        );
+    }
 }
