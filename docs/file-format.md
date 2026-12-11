@@ -536,12 +536,14 @@ keep:
 | pruning envelopes per filter shape | 512 entries, cleared wholesale at the cap |
 | the zone maps of the columns located runs check and a file filter's every-row step reads (each zone's `max` and `min`) and, for a graph column (a reference child's `g` among them), each zone's recorded graphs with their rows (`vortexrdf.value_counts`, decoded once), read on first use | two `u64` per 8,192-row zone of each column read; for a graph column, up to 16 `(code, rows)` pairs of 16 bytes per zone and a 16-byte slot per zone, about 270 bytes a zone at most |
 | bound filter trees, one per filter shape, so Vortex's identity-keyed reader caches hit | 4,096 entries, cleared wholesale at the cap; a clear retires the reader tree, and the caches go with its readers once no view holds one |
+| the dictionary readers in the reader tree (vortex-layout's, one per dictionary layout a read reaches): each keeps its layout's values behind a `vortex.shared` wrapper, whose cache keeps their decoded copy once Vortex decodes the column, and, per filter expression evaluated on the column, that expression's result over the values | per dictionary layout, its values decoded, 8 bytes an entry and at most 65,535 entries a table, once Vortex has decoded the column (a probe read never does). It grows with the dictionary-encoded data the reads decode; nothing caps or reports it, and it goes with the reader tree |
 | the dictionary child's reader, the window leaf layouts, the dictionary's window bounds ([§5](#5-the-dictionary-child)) and its kind ranges | two terms per 65,536-term window and a handful of codes |
 | the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L16) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each plus [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L22) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 260 KiB, so about 15 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
 
 Keeps (`VALUES`, FILTER code sets) never become filter expressions, so the
-two memos only see a workload's pattern shapes. No count, decode or predicate
-result is cached.
+two memos only see a workload's pattern shapes. Apart from the dictionary
+readers' copies, which are Vortex's own, no count, decode or predicate result
+is cached.
 
 An in-memory store (`from_file_in_memory`, `from_bytes`, or a build) keeps
 the same statistics of its quad table beside its rows, built once: the zone
@@ -626,7 +628,7 @@ its layout:
 
 | In the file | In memory |
 |---|---|
-| `quad-source` child | `base: ArrayRef` — one struct, columns in the *compressed-resident* form: each `u64` code column `Constant`, `RunEnd` or bit-packed, behind a `vortex.shared` wrapper whose cache holds the decoded primitive once a bulk read needs it |
+| `quad-source` child | `base: ArrayRef` — one struct, columns in the *compressed-resident* form. A build's: each `u64` code column `Constant`, `RunEnd` or bit-packed, behind a `vortex.shared` wrapper whose cache holds the decoded primitive once a bulk read needs it. A load's (`from_file_in_memory`, `from_bytes`): the columns as the file's readers hand them out, in the file's encodings (`from_file_in_memory` decodes the integer columns no probe binds); a dictionary-encoded chunk's values stay behind the `vortex.shared` wrapper vortex-layout's dictionary reader puts them in, whose cache keeps their decoded copy for the store's lifetime once Vortex decodes the column ([§8](#8-reading-a-file)) |
 | `quads_sorted` | the `IsSorted` stamp on the `s` column |
 | `index:*` children | `components: Arc<[IndexComponent]>` — the same rows under the same column names, in their key order; adopted from bytes they stay deferred until first use |
 | `dictionary` child | `ResolvedLayout::Dictionary(DictAccess::Resident \| FileBacked)` — in memory, or read in place for a file store |
