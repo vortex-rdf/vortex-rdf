@@ -23,6 +23,7 @@ use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout, StringLayout};
 use crate::store::probes::StructProbes;
+use crate::store::query::located::LocatedTables;
 use crate::store::read::live::Live;
 use crate::store::resident::CodeAccess;
 use crate::store::scan::gather::gather_live;
@@ -115,6 +116,11 @@ pub(crate) struct MemoryBase {
     /// the rows it kept), the selection staying pending beside it (see
     /// [`ViewSelection`]).
     pub(crate) serve: Option<InMemoryServePlan>,
+    /// The columns of the tables a located run of a code pattern searches
+    /// and reads ([`LocatedTables`]): `base`'s and its index components',
+    /// each table resolved on its first search and shared by every view of
+    /// this base, as a file keeps its own.
+    pub(crate) located: Arc<LocatedTables>,
 }
 
 /// A file base: the file handle, the filter a match pushed down to its
@@ -441,6 +447,7 @@ impl QuadsSource {
                 zones: Arc::clone(&memory.zones),
                 code_access: memory.code_access,
                 serve,
+                located: Arc::clone(&memory.located),
             }),
         }
     }

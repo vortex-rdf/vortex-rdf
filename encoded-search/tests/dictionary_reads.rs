@@ -106,6 +106,21 @@ fn ascending_codes(distinct: usize) -> Vec<u16> {
         .collect()
 }
 
+/// Codes ascending over `distinct` values in `pieces` pieces of as many
+/// rows, each piece over its own share of the values and below the piece
+/// before it, as a read across runs of a sorted index meets them: the first
+/// piece holds the highest codes (the patched values among them).
+fn ascending_pieces_codes(distinct: usize, pieces: usize) -> Vec<u16> {
+    let (rows, share) = (ROWS / pieces, distinct / pieces);
+    (0..ROWS)
+        .map(|row| {
+            let (piece, at) = (row / rows, row % rows);
+            let first = distinct - (piece + 1) * share;
+            u16::try_from(first + at * share / rows).expect("a code")
+        })
+        .collect()
+}
+
 /// Codes in no order over `distinct` values.
 fn scattered_codes(distinct: usize) -> Vec<u16> {
     (0..ROWS as u64)
@@ -130,16 +145,25 @@ fn probe_of(distinct: usize, codes: &[u16]) -> (ArrayRef, Vec<u32>) {
 /// of 200 values read in any order (narrow windows span more than twice
 /// their rows, wider ones fit one block); ascending codes over 3,000 values
 /// (wider windows span more than a block) and over 65,535 values (codes
-/// step over values, so wide windows span more than twice their rows); and
-/// codes in no order over 3,000 values (wide windows span the whole
-/// dictionary).
+/// step over values, so wide windows span more than twice their rows);
+/// codes ascending in four pieces over 65,535 values (windows across pieces
+/// are walked a piece at a time, or have their range decoded); and codes in
+/// no order over 3,000 values (wide windows span the whole dictionary) and
+/// over 65,535 values (narrower windows group their codes by the chunk of
+/// values they fall in, wider ones decode their range).
 #[test]
 fn reads_through_compressed_dictionary_values() {
     let shapes = [
         ("200 values in no order", 200, scattered_codes(200)),
         ("3,000 values ascending", 3_000, ascending_codes(3_000)),
         ("65,535 values ascending", 65_535, ascending_codes(65_535)),
+        (
+            "65,535 values ascending in four pieces",
+            65_535,
+            ascending_pieces_codes(65_535, 4),
+        ),
         ("3,000 values in no order", 3_000, scattered_codes(3_000)),
+        ("65,535 values in no order", 65_535, scattered_codes(65_535)),
     ];
     for (name, distinct, codes) in shapes {
         let (array, plain) = probe_of(distinct, &codes);

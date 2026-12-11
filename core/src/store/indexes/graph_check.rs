@@ -135,15 +135,7 @@ impl GraphCheck {
         };
         let ids = self.ids_at(rids, &matched)?;
         let rows = positions.iter().copied().zip(ids.iter().copied());
-        Ok(LiveRows::Kept(ServedRows::collect(
-            rows,
-            ids.len(),
-            |(position, rid)| {
-                deleted
-                    .is_none_or(|d| !d.value(rid as usize))
-                    .then_some((position, rid))
-            },
-        )))
+        Ok(LiveRows::Kept(ServedRows::live(rows, ids.len(), deleted)))
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,

@@ -28,7 +28,7 @@ use super::Served;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedRows, ServedSpan};
+use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedRows, ServedSpan, is_live};
 use crate::store::query::keep::Keep;
 use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 use crate::store::schema::{QuadColumn, RowId, TermCode};
@@ -150,7 +150,7 @@ impl Served<'_> {
         let base_rows: Vec<u64> = runs
             .iter()
             .flat_map(Range::clone)
-            .filter(|&row| deleted.is_none_or(|d| !d.value(row as usize)))
+            .filter(|&row| is_live(deleted, row))
             .collect();
         let free = keys.free();
         let Some(values) = self.base_codes_at(free, &base_rows).await? else {

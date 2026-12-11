@@ -156,6 +156,13 @@ override_hook! {
     /// `rows` rows a chunk, in place of the production cap.
     CHUNK_ROWS: usize, forced_chunk_rows, ForcedChunkRows;
 
+    /// While alive, this thread's reads of located rows read at most `rows`
+    /// rows point by point, in place of
+    /// [`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS):
+    /// a fixture too small for a run past the production cap still has runs
+    /// past this one.
+    POINT_CAP: usize, forced_point_cap, ForcedPointCap;
+
     /// While alive, this thread's reads decide their checked rows zone by
     /// zone (`true`) or row by row (`false`), whatever `VORTEX_RDF_ZONES`
     /// says.

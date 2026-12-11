@@ -408,13 +408,12 @@ impl RowSelection {
         }
     }
 
-    /// Whether the selection has at most [`POINT_GATHER_MAX_ROWS`] rows, the
-    /// point-read paths' size; `All` never does.
-    pub(crate) fn is_point_sized(&self) -> bool {
+    /// Whether the selection has at most `rows` rows; `All` never does.
+    pub(crate) fn holds_at_most(&self, rows: u64) -> bool {
         match self {
             RowSelection::All => false,
-            RowSelection::Range(range) => point_sized(range.end - range.start),
-            RowSelection::Ids(ids) => point_sized(ids.len() as u64),
+            RowSelection::Range(range) => range.end - range.start <= rows,
+            RowSelection::Ids(ids) => ids.len() as u64 <= rows,
         }
     }
 
@@ -442,15 +441,16 @@ impl RowSelection {
         }
     }
 
-    /// The live base row ids of a point-sized selection out of `base_len`,
-    /// ascending, with the `deleted` tombstones dropped; `None` when the
-    /// selection is not point-sized.
-    pub(crate) fn point_sized_live_rows(
+    /// The live base row ids of a selection of at most `rows` rows out of
+    /// `base_len`, ascending, with the `deleted` tombstones dropped; `None`
+    /// for a wider selection.
+    pub(crate) fn live_rows_up_to(
         &self,
+        rows: u64,
         deleted: Option<&Mask>,
         base_len: usize,
     ) -> Option<Vec<u64>> {
-        self.is_point_sized()
+        self.holds_at_most(rows)
             .then(|| self.filter_rows(base_len, move |id| deleted.is_none_or(|d| !d.value(id))))
     }
 
@@ -676,18 +676,39 @@ fn intersect_sorted_ids(left: &[RowId], right: &[RowId]) -> Buffer<RowId> {
 /// a binary search costing about as much as this many merge steps.
 const GALLOP_RATIO: usize = 32;
 
-/// Selection size up to which a gather reads rows point by point through
-/// encoded-search probes instead of the slice/take pipeline
-/// ([`gather_by_point_reads`](crate::store::scan::gather::gather_by_point_reads)):
-/// the pipeline costs a fixed amount per column (optimizer pass, execution
-/// context, canonicalization) whatever the row count, point reads a little
-/// per row per column.
-pub(crate) const POINT_GATHER_MAX_ROWS: usize = 256;
+/// Rows up to which rows already located are read point by point through
+/// encoded-search probes, on either backend, instead of a Vortex slice, take
+/// or scan, when a consumer asks for them: a served view's run, a located
+/// run's row ids and codes ([`point_sized`]). A Vortex read costs a fixed
+/// amount per column (optimizer pass, execution context, decoding whole
+/// chunks) whatever the row count, a probe read a little per row per column,
+/// and batched probe reads cost less on every encoding up to this many rows.
+pub(crate) const LOCATED_POINT_READ_MAX_ROWS: usize = 1_024;
 
-/// Whether `rows` rows fit the point-read paths (see
-/// [`POINT_GATHER_MAX_ROWS`]).
+/// Rows up to which rows that may lie anywhere in a base, or that a probe
+/// reads one value a call, are read point by point rather than by one
+/// Vortex take, decode or scan: a base gather's selection
+/// ([`gather_by_point_reads`](crate::store::scan::gather::gather_by_point_reads)),
+/// a file's exact ids ([`ExactRead`](crate::store::scan::read_plan::ExactRead))
+/// and a keep's row tests. Each such row costs more than a located one
+/// ([`LOCATED_POINT_READ_MAX_ROWS`]): rows one to a leaf cost a fetch and a
+/// probe each, probes resolved for one read alone cost their resolving, and
+/// a value a call forgoes the batched reads.
+pub(crate) const SCATTERED_POINT_READ_MAX_ROWS: u64 = 256;
+
+/// Whether `rows` rows already located fit a point read (see
+/// [`LOCATED_POINT_READ_MAX_ROWS`]).
 pub(crate) fn point_sized(rows: u64) -> bool {
-    rows <= POINT_GATHER_MAX_ROWS as u64
+    rows <= point_cap() as u64
+}
+
+/// [`LOCATED_POINT_READ_MAX_ROWS`], or the cap a test forces in its place.
+fn point_cap() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = crate::store::test_hooks::forced_point_cap() {
+        return rows;
+    }
+    LOCATED_POINT_READ_MAX_ROWS
 }
 
 #[cfg(test)]

@@ -1,41 +1,168 @@
 //! Choosing the located run that answers a pattern of codes: an exact run
 //! of a sorted table's key prefix, the run of its longest bound prefix (the
 //! gap run) checked against the slots past it, or a bound `p`'s or `o`'s
-//! run in its reference index, whichever is shorter and answers.
+//! run in its reference index, whichever is shorter and answers. The
+//! tables are a file's or an in-memory base's ([`Tables`]), searched and
+//! read alike.
 
-use super::run::{Check, CheckKind, Chunks, Columns, LocatedRun, OtherReference, RunTable, Source};
-use super::statistics::{admit, gap_rows};
+use super::column::{Column, Columns};
+use super::run::{Check, CheckKind, LocatedRun, OtherReference, RunTable};
+use super::statistics::{StatisticsSource, admit, gap_rows};
 use super::{CodePattern, locate_enabled};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
+use crate::store::indexes::{IndexComponent, StoreTable};
+#[cfg(feature = "file-io")]
+use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::schema::{GRAPH_SLOT, PRIMARY_COLUMNS, TermCode};
-use crate::zone_stats::file_maps::FileTable;
+use crate::store::view::{Backend, MemoryBase};
 use std::ops::Range;
-use vortex_session::VortexSession;
+use std::sync::{Arc, OnceLock};
 
 /// The sorted tables whose key prefix a pattern's bound slots may be: the
 /// quad table and the copy indexes, each with its key order as
 /// `(s, p, o, g)` positions.
-const TABLES: [(FileTable, [usize; 4]); 3] = [
-    (FileTable::Quads, [0, 1, 2, 3]),
-    (FileTable::Posg, [1, 2, 0, 3]),
-    (FileTable::Ospg, [2, 0, 1, 3]),
+const TABLES: [(StoreTable, [usize; 4]); 3] = [
+    (StoreTable::Quads, [0, 1, 2, 3]),
+    (StoreTable::Posg, [1, 2, 0, 3]),
+    (StoreTable::Ospg, [2, 0, 1, 3]),
 ];
 
-/// The chunk-probe handles of the tables a located run is found in, resolved
-/// once per file ([`NativeStoreFile::located_tables`]); `None` where one
-/// declines or the file has no such table.
-///
-/// [`NativeStoreFile::located_tables`]: crate::store::persist::native_file::NativeStoreFile::located_tables
+/// The columns of the tables a located run is found in, each table's
+/// resolved on its first search and kept with its base: a file's
+/// ([`NativeStoreFile::located_tables`]) or an in-memory base's
+/// ([`MemoryBase::located`], which the views over it share). `None` where a
+/// column declines its probe or the base has no such table. A table no
+/// pattern searches is never resolved, so an in-memory index component
+/// adopted from bytes stays deferred until a run reads it.
+#[derive(Default)]
 pub(crate) struct LocatedTables {
     /// Per sorted table ([`TABLES`]), its `(s, p, o, g)` columns.
-    sorted: [Option<Columns>; 3],
+    sorted: [OnceLock<Option<Columns>>; 3],
     /// Per reference index ([`REFERENCES`]), its `(val, rid)`.
-    references: [Option<[Chunks; 2]>; 2],
+    references: [OnceLock<Option<[Column; 2]>>; 2],
     /// Per reference index, its child's `g` (each row's graph), `None` for a
     /// child written without it.
-    reference_graphs: [Option<Chunks>; 2],
+    reference_graphs: [OnceLock<Option<Column>>; 2],
+}
+
+/// A base's [`LocatedTables`], beside the base that resolves them.
+pub(super) struct Tables<'a> {
+    cache: &'a LocatedTables,
+    base: Base<'a>,
+}
+
+/// The base whose tables a located run reads.
+#[derive(Clone, Copy)]
+enum Base<'a> {
+    #[cfg(feature = "file-io")]
+    File(&'a Arc<NativeStoreFile>),
+    Memory(&'a MemoryBase),
+}
+
+impl<'a> Tables<'a> {
+    /// The tables of `store`'s base, when a located run may answer for its
+    /// view: one over its base's every row, neither served (a served view
+    /// reads its index's own run) nor filtered on file (whose rows are fewer
+    /// than its base's). The caller checks the selection and tombstones.
+    fn of(store: &'a VortexRdfStore) -> Option<Self> {
+        let (cache, base) = match &store.quads.backend {
+            Backend::InMemory(memory) if memory.serve.is_none() => {
+                (&*memory.located, Base::Memory(memory))
+            }
+            #[cfg(feature = "file-io")]
+            Backend::File(base)
+                if base.serve.is_none() && base.filter.over_selection().is_none() =>
+            {
+                (base.file.located_tables(), Base::File(&base.file))
+            }
+            _ => return None,
+        };
+        Some(Tables { cache, base })
+    }
+
+    /// The `(s, p, o, g)` columns of sorted table `table` (a [`TABLES`]
+    /// index).
+    fn sorted(&self, table: usize) -> Option<&'a Columns> {
+        let cache: &'a LocatedTables = self.cache;
+        cache.sorted[table]
+            .get_or_init(|| {
+                let column = |name| self.base.column(TABLES[table].0, name);
+                let [s, p, o, g] = PRIMARY_COLUMNS;
+                Some([column(s)?, column(p)?, column(o)?, column(g)?])
+            })
+            .as_ref()
+    }
+
+    /// The `(val, rid)` of reference index `index` (a [`REFERENCES`] index).
+    fn reference(&self, index: usize) -> Option<&'a [Column; 2]> {
+        let cache: &'a LocatedTables = self.cache;
+        cache.references[index]
+            .get_or_init(|| {
+                let table = REFERENCES[index].0;
+                Some([
+                    self.base.column(table, "val")?,
+                    self.base.column(table, "rid")?,
+                ])
+            })
+            .as_ref()
+    }
+
+    /// Reference index `index`'s own `g`, where its child holds one.
+    fn reference_graph(&self, index: usize) -> Option<&'a Column> {
+        let cache: &'a LocatedTables = self.cache;
+        cache.reference_graphs[index]
+            .get_or_init(|| {
+                self.base
+                    .column(REFERENCES[index].0, PRIMARY_COLUMNS[GRAPH_SLOT])
+            })
+            .as_ref()
+    }
+
+    /// The statistics that answer for a run in `table`
+    /// ([`StatisticsSource`]): the file's, or the in-memory base's zone maps
+    /// with those of `table`'s index component's graph column.
+    pub(super) fn statistics(&self, table: StoreTable) -> StatisticsSource {
+        match self.base {
+            #[cfg(feature = "file-io")]
+            Base::File(file) => StatisticsSource::File(Arc::clone(file)),
+            Base::Memory(memory) => StatisticsSource::Memory {
+                quads: Arc::clone(&memory.zones),
+                graph: table
+                    .component()
+                    .and_then(|name| IndexComponent::find(&memory.components, name))
+                    .and_then(|component| component.graph_zones().cloned()),
+            },
+        }
+    }
+}
+
+impl Base<'_> {
+    /// `table`'s column `name` through its probes: a file's chunk probes, or
+    /// in memory the base's or the index component's probe. `None` when the
+    /// base has no such table or column, or the column declines its probe.
+    fn column(self, table: StoreTable, name: &str) -> Option<Column> {
+        match self {
+            #[cfg(feature = "file-io")]
+            Base::File(file) => {
+                let chunks = match table.component() {
+                    None => file.column_chunks(name),
+                    Some(component) => file.component_column_chunks(component, name),
+                }?;
+                Some(Column::of_file(chunks, file))
+            }
+            Base::Memory(memory) => {
+                let probe = match table.component() {
+                    None => memory.probes.by_name(&memory.base, name).flatten().cloned(),
+                    Some(component) => {
+                        IndexComponent::find(&memory.components, component)?.probe(name)
+                    }
+                }?;
+                Some(Column::in_memory(probe))
+            }
+        }
+    }
 }
 
 impl VortexRdfStore {
@@ -48,76 +175,41 @@ impl VortexRdfStore {
         if !self.is_code_view() || self.quads.deleted.is_some() || !self.quads.selection.is_all() {
             return Ok(None);
         }
-        let Some(base) = self.quads.file() else {
+        let Some(tables) = Tables::of(self) else {
             return Ok(None);
         };
-        if base.filter.over_selection().is_some() || base.serve.is_some() {
-            return Ok(None);
-        }
-        let file = &base.file;
-        let (source, session) = (file.segment_source(), file.session());
         let codes = pattern.slots();
         let bound = codes.iter().filter(|c| c.is_some()).count();
         if bound == 0 {
             return Ok(None);
         }
-        let tables = file.located_tables(|| LocatedTables {
-            sorted: TABLES.map(|(table, _)| {
-                let handle = |column: &str| match table.component() {
-                    None => file.column_chunks(column),
-                    Some(name) => file.component_column_chunks(name, column),
-                };
-                Some([
-                    handle(PRIMARY_COLUMNS[0])?,
-                    handle(PRIMARY_COLUMNS[1])?,
-                    handle(PRIMARY_COLUMNS[2])?,
-                    handle(PRIMARY_COLUMNS[3])?,
-                ])
-            }),
-            references: REFERENCES.map(|(table, _)| {
-                let name = table.component()?;
-                Some([
-                    file.component_column_chunks(name, "val")?,
-                    file.component_column_chunks(name, "rid")?,
-                ])
-            }),
-            reference_graphs: REFERENCES
-                .map(|(table, _)| file.component_column_chunks(table.component()?, "g")),
-        });
+        let quads_sorted = self.quads.subject_sorted();
         // The table whose key order starts with the most bound slots, when
         // none starts with all of them: a bound graph after a free slot.
         let mut gap: Option<(usize, usize, &Columns)> = None;
-        for (table, ((file_table, order), columns)) in TABLES.iter().zip(&tables.sorted).enumerate()
-        {
+        for (table, (store_table, order)) in TABLES.iter().enumerate() {
             let prefix = order.iter().take_while(|&&c| codes[c].is_some()).count();
-            if *file_table == FileTable::Quads && !file.quads_sorted() {
+            // A table no bound slot leads is neither searched nor resolved.
+            if prefix == 0 || (*store_table == StoreTable::Quads && !quads_sorted) {
                 continue;
             }
-            let Some(columns) = columns else {
+            let Some(columns) = tables.sorted(table) else {
                 continue;
             };
             if prefix != bound {
-                if prefix > 0 && gap.is_none_or(|(_, longest, _)| prefix > longest) {
+                if gap.is_none_or(|(_, longest, _)| prefix > longest) {
                     gap = Some((table, prefix, columns));
                 }
                 continue;
             }
-            let Some(found) = locate_run(columns, order, prefix, &codes, &source, session).await?
-            else {
+            let Some(found) = locate_run(columns, order, prefix, &codes).await? else {
                 continue;
             };
             let table = RunTable::Sorted {
                 columns: columns.clone(),
-                table: *file_table,
+                table: *store_table,
             };
-            return Ok(Some(LocatedRun::new(
-                codes,
-                found,
-                table,
-                Vec::new(),
-                source,
-                session.clone(),
-            )));
+            return Ok(Some(LocatedRun::new(codes, found, table, Vec::new())));
         }
         // The bound reference slots' runs, each searched once and only for a
         // step that uses it: the gap step weighs the runs of the slots past
@@ -127,7 +219,7 @@ impl VortexRdfStore {
         let past_prefix = |slot: usize| {
             gap.is_none_or(|(table, prefix, _)| !TABLES[table].1[..prefix].contains(&slot))
         };
-        let mut runs = reference_runs(codes, tables, past_prefix, &source, session).await?;
+        let mut runs = reference_runs(codes, &tables, past_prefix).await?;
         // The run of the longest bound prefix, its rows checked against the
         // bound slots past it, in the table's order, unless a reference run
         // answers in its place: one strictly shorter and within the cap on a
@@ -141,7 +233,7 @@ impl VortexRdfStore {
                     rows < found.end - found.start && rows <= gap_rows()
                 })
             };
-            if let Some(found) = locate_run(columns, order, prefix, &codes, &source, session)
+            if let Some(found) = locate_run(columns, order, prefix, &codes)
                 .await?
                 .filter(|found| !shorter_reference(found))
             {
@@ -158,20 +250,19 @@ impl VortexRdfStore {
                     columns: columns.clone(),
                     table: TABLES[table].0,
                 };
-                let located =
-                    LocatedRun::new(codes, found, table, checks, source.clone(), session.clone());
-                if let Some(located) = admit(located, file).await? {
+                let located = LocatedRun::new(codes, found, table, checks);
+                if let Some(located) = admit(located, &tables).await? {
                     return Ok(Some(located));
                 }
             }
             // The prefix's slots' reference runs, for the lookup by reference.
-            let rest = reference_runs(codes, tables, |slot| !past_prefix(slot), &source, session);
+            let rest = reference_runs(codes, &tables, |slot| !past_prefix(slot));
             for (run, found) in runs.iter_mut().zip(rest.await?) {
                 *run = run.take().or(found);
             }
         }
-        match by_reference(codes, tables, runs, source, session) {
-            Some(located) => admit(located, file).await,
+        match by_reference(codes, &tables, runs) {
+            Some(located) => admit(located, &tables).await,
             None => Ok(None),
         }
     }
@@ -180,29 +271,30 @@ impl VortexRdfStore {
 /// The reference indexes, each `(val, rid)` sorted by `val` then `rid`: a
 /// run of one code's `val` lists, ascending, the quad-table rows holding it
 /// at the `(s, p, o, g)` position given here.
-pub(super) const REFERENCES: [(FileTable, usize); 2] = [(FileTable::RefP, 1), (FileTable::RefO, 2)];
+pub(super) const REFERENCES: [(StoreTable, usize); 2] =
+    [(StoreTable::RefP, 1), (StoreTable::RefO, 2)];
 
 /// The run of each bound reference slot's code that `wanted` names, in its
 /// reference index's `val`, by [`REFERENCES`] index: `None` where the slot
-/// is free or not wanted, the file holds no such index, or a leaf declines
+/// is free or not wanted, the base holds no such index, or a leaf declines
 /// the search.
 pub(super) async fn reference_runs(
     codes: [Option<TermCode>; 4],
-    tables: &LocatedTables,
+    tables: &Tables<'_>,
     wanted: impl Fn(usize) -> bool,
-    source: &Source,
-    session: &VortexSession,
 ) -> Result<[Option<Range<u64>>; 2]> {
     let mut runs: [Option<Range<u64>>; 2] = [None, None];
     for (i, &(_, slot)) in REFERENCES.iter().enumerate() {
-        let (Some(code), Some([val, _]), true) = (codes[slot], &tables.references[i], wanted(slot))
-        else {
+        let Some(code) = codes[slot].filter(|_| wanted(slot)) else {
+            continue;
+        };
+        let Some([val, _]) = tables.reference(i) else {
             continue;
         };
         observe!(ReferenceSearched { slot });
         // Boxed: a search's state would otherwise enlarge every lookup's
         // future, the sorted tables' too.
-        runs[i] = Box::pin(val.bounds(code, source, session)).await?;
+        runs[i] = Box::pin(val.bounds(code)).await?;
     }
     Ok(runs)
 }
@@ -218,19 +310,18 @@ pub(super) async fn reference_runs(
 /// answers in its place.
 pub(super) fn by_reference(
     codes: [Option<TermCode>; 4],
-    tables: &LocatedTables,
+    tables: &Tables<'_>,
     runs: [Option<Range<u64>>; 2],
-    source: Source,
-    session: &VortexSession,
 ) -> Option<LocatedRun> {
-    let quads = tables.sorted[0].as_ref()?;
     let (index, run) = (0..2)
         .filter_map(|i| Some((i, runs[i].clone()?)))
         .min_by_key(|(_, run)| run.end - run.start)?;
-    let [_, rid] = tables.references[index].as_ref()?;
+    let quads = tables.sorted(0)?;
+    let [_, rid] = tables.reference(index)?;
     let (table, key) = REFERENCES[index];
     // The graph in place, on the child's own `g`, first.
-    let own_graph = codes[GRAPH_SLOT].zip(tables.reference_graphs[index].clone());
+    let own_graph =
+        codes[GRAPH_SLOT].and_then(|code| Some((code, tables.reference_graph(index)?.clone())));
     let in_place = own_graph.is_some();
     let mut checks: Vec<Check> = own_graph
         .map(|(code, column)| Check {
@@ -247,15 +338,16 @@ pub(super) fn by_reference(
         if slot == key || (slot == GRAPH_SLOT && in_place) {
             continue;
         }
-        let other = (0..2).filter(|&i| i != index).find_map(|i| {
-            let (Some(run), Some([_, rid])) = (&runs[i], &tables.references[i]) else {
-                return None;
-            };
-            (REFERENCES[i].1 == slot).then(|| OtherReference {
-                rid: rid.clone(),
-                run: run.clone(),
-            })
-        });
+        let other = (0..2)
+            .filter(|&i| i != index && REFERENCES[i].1 == slot)
+            .find_map(|i| {
+                let run = runs[i].clone()?;
+                let [_, rid] = tables.reference(i)?;
+                Some(OtherReference {
+                    rid: rid.clone(),
+                    run,
+                })
+            });
         let kind = CheckKind::ById { other };
         checks.push(Check { slot, code, kind });
     }
@@ -264,14 +356,7 @@ pub(super) fn by_reference(
         quads: quads.clone(),
         table,
     };
-    Some(LocatedRun::new(
-        codes,
-        run,
-        table,
-        checks,
-        source,
-        session.clone(),
-    ))
+    Some(LocatedRun::new(codes, run, table, checks))
 }
 
 /// The run of a sorted table's rows holding `codes` in the first `prefix`
@@ -283,12 +368,10 @@ pub(super) async fn locate_run(
     order: &[usize; 4],
     prefix: usize,
     codes: &[Option<TermCode>; 4],
-    source: &Source,
-    session: &VortexSession,
 ) -> Result<Option<Range<u64>>> {
     let lead = order[0];
     let Some(mut run) = columns[lead]
-        .bounds(codes[lead].expect("a bound lead key"), source, session)
+        .bounds(codes[lead].expect("a bound lead key"))
         .await?
     else {
         return Ok(None);
@@ -298,7 +381,7 @@ pub(super) async fn locate_run(
             break;
         }
         let code = codes[key].expect("a bound key");
-        let Some(narrowed) = columns[key].bounds_in(run, code, source, session).await? else {
+        let Some(narrowed) = columns[key].bounds_in(run, code).await? else {
             return Ok(None);
         };
         run = narrowed;

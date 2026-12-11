@@ -101,7 +101,8 @@ pub(crate) enum Event {
     TailKeyed(usize),
     /// A file index child's row ids scanned.
     RidScan,
-    /// A served run read point by point.
+    /// A served view's rows read point by point in one read: its kept rows,
+    /// or a run within the point-read cap.
     ServePointRead,
     /// A served file view's codes read point by point straight into code
     /// buffers: the index child's columns read (those its terms do not pin,
@@ -111,10 +112,16 @@ pub(crate) enum Event {
     /// (where no probe reads the child's columns), bounded to these child
     /// rows: the splits Vortex plans for it lie inside them.
     ServedPositionsScanned(Range<u64>),
-    /// A served in-memory view's chunk read off its index component (a slice
-    /// of its run, or a take at its live rows), the base's code columns being
-    /// encoded (a store read off a file), this many rows.
+    /// A served in-memory view's chunk read off its index component by
+    /// Vortex (a slice of its run, or a take at its live rows where a column
+    /// has no probe), the base's code columns being encoded (a store read off
+    /// a file), this many rows.
     ServedComponentChunk(usize),
+    /// A served in-memory view's rows read point by point through its index
+    /// component's probes, as a file view's are: rows at positions (kept
+    /// rows, or a tombstoned run's live ones), or a run a point read takes,
+    /// this many rows.
+    ServedComponentPoints(usize),
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
     ServedRunChunks,

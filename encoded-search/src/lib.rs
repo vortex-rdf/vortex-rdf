@@ -327,7 +327,9 @@ pub enum NodeKind {
     BitPacked,
     /// The exception values riding beside a [`NodeKind::BitPacked`] node.
     Patches,
-    /// A window over a child, offsetting every index into it.
+    /// A window over a child, offsetting every index into it. A window over
+    /// a run-end child resolves to a [`NodeKind::RunEnd`] node reading the
+    /// window instead, whose searches stay searches of its runs.
     Slice,
     /// Chunks concatenated end to end, searched by each chunk's last value.
     Chunked,

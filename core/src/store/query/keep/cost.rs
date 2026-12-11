@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use super::Keep;
-use crate::store::view::selection::point_sized;
+use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 
 // ── A served view (`query/served/keep.rs`) ──────────────────────────────
 
@@ -48,8 +48,9 @@ pub(super) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 /// column orders) for the rows `keep` admits costs less than a pass over
 /// the `selected` rows they stand in for: a range is always two lower
 /// bounds; a set's searches, one bounded search per code, are counted in
-/// probe reads, against a pass that reads each row through the probe when
-/// point-sized and decodes them when wider, a probe read costing
+/// probe reads, against a pass that reads each row through the probe up to
+/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, one probe read (`value_at`) a
+/// row, and decodes them when wider, a probe read costing
 /// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows.
 pub(super) fn searches_cost_less(keep: &Keep, window: &Range<usize>, selected: usize) -> bool {
     let Keep::Set(codes) = keep else {
@@ -58,7 +59,7 @@ pub(super) fn searches_cost_less(keep: &Keep, window: &Range<usize>, selected: u
     let searches = codes
         .len()
         .saturating_mul(window.len().max(1).ilog2() as usize + 1);
-    let pass = if point_sized(selected as u64) {
+    let pass = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
         selected
     } else {
         selected / KEEP_DECODE_ROWS_PER_ID

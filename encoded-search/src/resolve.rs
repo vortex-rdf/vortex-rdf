@@ -206,11 +206,7 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
     if let Some(view) = arr.as_opt::<Slice>() {
         let child = resolve_node(slot(view.slots(), SliceSlots::CHILD)?)?;
         let range = view.data().slice_range();
-        return Some(Node::Slice {
-            child: Box::new(child),
-            start: range.start,
-            len: range.end - range.start,
-        });
+        return Node::window(child, range.start, range.end - range.start);
     }
 
     if let Some(view) = arr.as_opt::<Dict>() {
@@ -269,11 +265,7 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
                 }
                 chunks.push(Chunk::new(
                     start,
-                    Node::Slice {
-                        child: Box::new(resolve_node(parent)?),
-                        start: range.start,
-                        len: range.end - range.start,
-                    },
+                    Node::window(resolve_node(parent)?, range.start, range.end - range.start)?,
                 ));
                 i = j;
                 continue;

@@ -7,6 +7,7 @@
 use crate::node::Node;
 use crate::search::{EqSink, partition, search_ascending};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// A batched read buffers the ends of the runs its indices span, and walks
 /// them, when they number at most this many per index
@@ -30,6 +31,10 @@ pub(crate) struct RunEndNode<'a> {
     values: Box<Node<'a>>,
     offset: usize,
     len: usize,
+    /// The runs the window overlaps, found when a search first needs them,
+    /// then kept ([`Self::window_runs`]): a long-lived owned probe over a
+    /// window of many runs searches its ends for them once.
+    runs: OnceLock<(usize, usize)>,
 }
 
 impl<'a> RunEndNode<'a> {
@@ -39,11 +44,26 @@ impl<'a> RunEndNode<'a> {
             values: Box::new(values),
             offset,
             len,
+            runs: OnceLock::new(),
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// This node's positions `start..start + len`, which it holds, as a
+    /// node of their own: the offset moves and the children stay, as a
+    /// sliced RunEnd keeps its full children, and the window finds its own
+    /// runs ([`Self::window_runs`]).
+    pub(crate) fn window(self, start: usize, len: usize) -> Self {
+        debug_assert!(start + len <= self.len, "a window the node holds");
+        Self {
+            offset: self.offset + start,
+            len,
+            runs: OnceLock::new(),
+            ..self
+        }
     }
 
     /// Exact value at `i`; requires `i < self.len()` but no sortedness.
@@ -252,23 +272,27 @@ impl<'a> RunEndNode<'a> {
     }
 
     /// The runs overlapping the window `[offset, offset + len)`, as
-    /// `(first_run, run_count)`. Sortedness is asserted for the window only,
-    /// so run searches must stay inside these runs: a sliced RunEnd keeps its
-    /// full children, whose out-of-window values are in unspecified order.
+    /// `(first_run, run_count)`: two searches of the ends, run when a search
+    /// first needs them, then kept. Sortedness is asserted for the window
+    /// only, so run searches must stay inside these runs: a sliced RunEnd
+    /// keeps its full children, whose out-of-window values are in
+    /// unspecified order.
     fn window_runs(&self) -> (usize, usize) {
-        if self.len == 0 {
-            return (0, 0);
-        }
-        let ends = &*self.ends;
-        let runs = ends.len();
-        // An unsliced node: its last run ends at its length, so every run
-        // lies in the window (the ends ascend).
-        if self.offset == 0 && runs > 0 && ends.value_at(runs - 1) == self.len as u64 {
-            return (0, runs);
-        }
-        let first = run_from(ends, 0, self.offset as u64);
-        let last = run_from(ends, 0, (self.offset + self.len - 1) as u64);
-        (first, (last + 1).min(runs) - first)
+        *self.runs.get_or_init(|| {
+            if self.len == 0 {
+                return (0, 0);
+            }
+            let ends = &*self.ends;
+            let runs = ends.len();
+            // An unsliced node: its last run ends at its length, so every
+            // run lies in the window (the ends ascend).
+            if self.offset == 0 && runs > 0 && ends.value_at(runs - 1) == self.len as u64 {
+                return (0, runs);
+            }
+            let first = run_from(ends, 0, self.offset as u64);
+            let last = run_from(ends, 0, (self.offset + self.len - 1) as u64);
+            (first, (last + 1).min(runs) - first)
+        })
     }
 
     /// First row of run `run` in the sliced coordinate space: runs before it
@@ -400,6 +424,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A window finds the runs it overlaps when a search first needs them,
+    /// then keeps them: a long-lived probe's later searches read the ends
+    /// of the needle's own runs only, and a window taken of a searched node
+    /// answers for its own rows.
+    #[test]
+    fn a_window_finds_its_runs_once() {
+        use crate::bitpacked::{packed_16, unpacked_by};
+        // 2,048 runs of three rows, each valued by its run's number: value
+        // `v` holds rows `3v..3v + 3`.
+        let runs = 2_048u32;
+        let ends: Vec<u32> = (1..=runs).map(|run| 3 * run).collect();
+        let values: Vec<u64> = (0..u64::from(runs)).collect();
+        let mut words = Vec::new();
+        let column = run_end(
+            Node::BitPacked(packed_16(&ends, &mut words)),
+            Node::Primitive(Words::U64(&values)),
+            0,
+            3 * runs as usize,
+        );
+        // Rows 1,000..4,000: value `v` holds window rows `3v - 1,000` on.
+        let node = Node::window(column, 1_000, 3_000).expect("a window of the runs");
+        let first = unpacked_by(|| assert_eq!(node.bounds(500), (500, 503)));
+        for (needle, want) in [(500, (500, 503)), (334, (2, 5)), (1_332, (2_996, 2_999))] {
+            let later = unpacked_by(|| assert_eq!(node.bounds(needle), want));
+            // The ends of the needle's first run and of the run past it.
+            assert_eq!(later, 2, "needle {needle}");
+            assert!(first > later, "the first search finds the window's runs");
+        }
+        assert_eq!(unpacked_by(|| assert_eq!(node.lower_bound(700), 1_100)), 1);
+        assert_eq!(unpacked_by(|| assert_eq!(node.upper_bound(700), 1_103)), 1);
+        let nested = Node::window(node, 600, 900).expect("a window of the window");
+        assert_eq!(nested.bounds(700), (500, 503));
+        assert_eq!((nested.lower_bound(0), nested.upper_bound(2_048)), (0, 900));
     }
 
     /// Reads sparse over a run-end column's runs take the galloping search

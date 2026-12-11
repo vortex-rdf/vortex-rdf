@@ -14,7 +14,7 @@ use vortex_rdf_encoded_search::SortedProbe;
 use crate::error::{Result, VortexRdfError};
 use crate::store::probes::StructProbes;
 use crate::store::schema::RowId;
-use crate::store::view::selection::{RowSelection, point_sized};
+use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS, point_sized};
 
 /// The rows of `base` that `selection` covers and `deleted` has not
 /// tombstoned: the one place the in-memory reads turn a view into rows, so
@@ -59,20 +59,25 @@ pub(crate) fn gather_rows_at(
     base.take(indices).map_err(VortexRdfError::Vortex)
 }
 
-/// The live rows of a point-sized selection, read point by point through
+/// The live rows of a selection of at most
+/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, read point by point through
 /// encoded-search probes into canonical columns, skipping the per-column
 /// slice/canonicalize pipeline whose fixed cost dominates tiny reads of a
-/// compressed base. `None` declines to the general pipeline: a wide or `All`
-/// selection, a non-struct base, or a child no probe resolves (a string
-/// column, say). The serve plans canonicalize their small chunks through it
-/// too (`Range(0..len)` over the sliced component rows).
+/// compressed base: a selection's rows can lie anywhere in the base (the ids
+/// of a match no index routes, or of a keep), and its probes may be resolved
+/// for this read alone (a served chunk's, or a store's on its first read
+/// after adopting bytes). `None` declines to the general pipeline: a wider
+/// or `All` selection, a non-struct base, or a child no probe resolves (a
+/// string column, say). The serve plans canonicalize their small chunks
+/// through it too (`Range(0..len)` over the sliced component rows).
 pub(crate) fn gather_by_point_reads(
     base: &ArrayRef,
     selection: &RowSelection,
     deleted: Option<&Mask>,
     probes: Option<&StructProbes>,
 ) -> Result<Option<ArrayRef>> {
-    let Some(live) = selection.point_sized_live_rows(deleted, base.len()) else {
+    let Some(live) = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, deleted, base.len())
+    else {
         return Ok(None);
     };
     let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
@@ -279,6 +284,30 @@ mod tests {
             gather_by_point_reads(&base, &selection, None, Some(&probes))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// Up to 256 rows are read point by point; one more declines to Vortex's
+    /// take, which costs less for rows spread over the base (a match's ids
+    /// with no index to route it, or a keep's).
+    #[test]
+    fn gather_by_point_reads_declines_past_256_rows() {
+        let n = 1_024u32;
+        let s = Buffer::from_iter(0..n).into_array();
+        let base = StructArray::try_new(["s"].into(), vec![s], n as usize, Validity::NonNullable)
+            .unwrap()
+            .into_array();
+        let every_third =
+            |rows: u64| RowSelection::Ids(Buffer::from_iter((0..rows).map(|i| i * 3)));
+        let rows = gather_by_point_reads(&base, &every_third(256), None, None)
+            .unwrap()
+            .expect("256 rows are read point by point");
+        assert_eq!(column_u32(&rows, "s")[255], 765);
+        assert!(
+            gather_by_point_reads(&base, &every_third(257), None, None)
+                .unwrap()
+                .is_none(),
+            "257 rows are taken"
         );
     }
 

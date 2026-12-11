@@ -12,7 +12,9 @@
 //! child, its located run by row range, else under a pushed-down
 //! term-equality filter. Each backend's base (`MemoryBase`, `FileBase`)
 //! carries only its own plan type, and both plans decode through
-//! [`ServeDecode`], so tombstone handling is shared.
+//! [`ServeDecode`], so tombstone handling is shared, and read as
+//! [`RowsRead`] decides, so the choice between point reads and one Vortex
+//! read is too.
 //!
 //! A plan reproduces exactly the view's rows: the run the resolution's row
 //! ids name, or the part of it a window, keep, partition or chained match
@@ -42,6 +44,7 @@ use crate::store::SortOrder;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
+use crate::store::view::selection::point_sized;
 
 #[cfg(feature = "file-io")]
 mod file;
@@ -154,7 +157,7 @@ impl ServeDecode {
         )?
         .into_array();
         // A small run is point-read (`gather_by_point_reads` gates on
-        // `POINT_GATHER_MAX_ROWS`); a wider one decodes as sliced.
+        // `SCATTERED_POINT_READ_MAX_ROWS`); a wider one decodes as sliced.
         let rows = match crate::store::scan::gather::gather_by_point_reads(
             &rows,
             &crate::store::view::selection::RowSelection::Range(0..len as u64),
@@ -315,6 +318,22 @@ impl ServedRows {
         }
     }
 
+    /// The live ones of `rows` (at most `capacity` offered, each a position
+    /// beside the base row id it mirrors), in order: those the `deleted`
+    /// tombstones leave ([`is_live`]), kept as [`collect`](Self::collect)
+    /// keeps them. How a listing of an index's rows drops its tombstoned
+    /// ones.
+    #[inline]
+    pub(crate) fn live(
+        rows: impl IntoIterator<Item = (u64, RowId)>,
+        capacity: usize,
+        deleted: Option<&Mask>,
+    ) -> Self {
+        Self::collect(rows, capacity, |(position, rid)| {
+            is_live(deleted, rid).then_some((position, rid))
+        })
+    }
+
     /// Rows `range` of these, sharing their buffers.
     pub(crate) fn slice(&self, range: Range<usize>) -> Self {
         Self {
@@ -401,6 +420,84 @@ impl ServedSpan {
             },
         }
     }
+
+    /// How a read takes rows `window` of the span (positions in it): kept
+    /// rows point by point, a range's as the whole range is read
+    /// ([`RowsRead`]).
+    pub(crate) fn read(&self, window: Range<usize>) -> RowsRead {
+        match self {
+            ServedSpan::Range(range) => RowsRead::window(range, window),
+            ServedSpan::Kept(rows) => RowsRead::Listed(rows.positions.slice(window)),
+        }
+    }
+
+    /// The span's live rows inside `runs` (ascending runs of the index
+    /// inside the span) where no row id need be read: kept rows' own, none
+    /// as an empty range, and a range's one run as that range while nothing
+    /// is tombstoned and a read takes it point by point
+    /// ([`RowsRead::range`]). `None` for rows to list, each beside its base
+    /// row id, the tombstoned ones left out: a tombstoned range's, several
+    /// runs', or one run's past the point-read cap, which listed are read
+    /// point by point whatever their count: on file that measured faster
+    /// than the scan of the chunks the run crosses, and in memory, where the
+    /// run would be sliced, they read as a file view's do.
+    pub(crate) fn in_runs(&self, runs: &[Range<u64>], deleted: Option<&Mask>) -> Option<LiveRows> {
+        match self {
+            ServedSpan::Kept(kept) => Some(LiveRows::Kept(kept.within_runs(runs))),
+            ServedSpan::Range(range) => match (runs, deleted) {
+                ([], _) => Some(LiveRows::Range(range.start..range.start)),
+                ([run], None) => match RowsRead::range(run.clone()) {
+                    RowsRead::PointRange(run) => Some(LiveRows::Range(run)),
+                    _ => None,
+                },
+                _ => None,
+            },
+        }
+    }
+}
+
+/// How a read takes rows of a served view: the one decision both plans make
+/// between point reads through the index's probes and one Vortex read, for
+/// the view's span ([`ServedSpan::read`]), its live rows
+/// ([`LiveRows::read`]), or a range of its index ([`RowsRead::range`]).
+/// Listed rows (kept rows, or a tombstoned range's live ones) are read point
+/// by point whatever their count, and so is a range within the point-read
+/// cap ([`point_sized`]); a wider range is read by one Vortex read, a slice
+/// of the component in memory and a scan of the child's range on file. A
+/// window of a range is read as the whole range is, so every window of a
+/// stream of it reads alike.
+pub(crate) enum RowsRead {
+    /// Listed rows, each live, at these positions of the index (ascending).
+    Listed(Buffer<u64>),
+    /// Rows of a range a point read takes, tombstoned ones among them.
+    PointRange(Range<u64>),
+    /// Rows of a range a Vortex read takes, tombstoned ones among them.
+    VortexRange(Range<u64>),
+}
+
+impl RowsRead {
+    /// How a read takes the rows `rows` of the index, a range.
+    pub(crate) fn range(rows: Range<u64>) -> Self {
+        let len = (rows.end - rows.start) as usize;
+        Self::window(&rows, 0..len)
+    }
+
+    /// How a read takes rows `window` (positions in it) of the range
+    /// `range`: as the whole range is read.
+    fn window(range: &Range<u64>, window: Range<usize>) -> Self {
+        let rows = range.start + window.start as u64..range.start + window.end as u64;
+        if point_sized(range.end - range.start) {
+            RowsRead::PointRange(rows)
+        } else {
+            RowsRead::VortexRange(rows)
+        }
+    }
+}
+
+/// Whether the base row `rid` survives the `deleted` tombstones.
+#[inline]
+pub(crate) fn is_live(deleted: Option<&Mask>, rid: RowId) -> bool {
+    deleted.is_none_or(|d| !d.value(rid as usize))
 }
 
 /// A served view's live rows in its index's order, as its plan lists them
@@ -437,6 +534,18 @@ impl LiveRows {
             }
             LiveRows::Spanned(rows) => LiveRows::Spanned(rows.slice(piece)),
             LiveRows::Kept(rows) => LiveRows::Kept(rows.slice(piece)),
+        }
+    }
+
+    /// How a read takes rows `window` of these (positions in them): listed
+    /// rows point by point, a range's as the whole range is read
+    /// ([`RowsRead`]).
+    pub(crate) fn read(&self, window: Range<usize>) -> RowsRead {
+        match self {
+            LiveRows::Range(range) => RowsRead::window(range, window),
+            LiveRows::Spanned(rows) | LiveRows::Kept(rows) => {
+                RowsRead::Listed(rows.positions.slice(window))
+            }
         }
     }
 

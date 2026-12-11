@@ -16,7 +16,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::PushedFilter;
 use crate::store::scan::file_filter::SplitMasks;
 use crate::store::schema::RowId;
-use crate::store::view::selection::{RowSelection, point_sized};
+use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS};
 
 /// One point read costs about as much as a filtered scan spends on this many
 /// rows: the scan's filter evaluation decodes every row of each split it
@@ -96,15 +96,15 @@ impl ExactRead {
     /// Whether [`of`](Self::of) reads `columns` at `selection` with `filter`
     /// pending by the filter's masks first: the same choice, made without
     /// building an id list (tombstones never change it). A selection with no
-    /// filter, or a point-sized one, never does: it reads by id or by the
-    /// scan.
+    /// filter, or one of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows, never
+    /// does: it reads by id or by the scan.
     pub(crate) fn reads_masks(
         file: &NativeStoreFile,
         columns: &[&str],
         filter: Option<&PushedFilter>,
         selection: &RowSelection,
     ) -> Result<bool> {
-        if filter.is_none() || selection.is_point_sized() {
+        if filter.is_none() || selection.holds_at_most(SCATTERED_POINT_READ_MAX_ROWS) {
             return Ok(false);
         }
         Ok(ReadKind::of(file, columns, filter, selection)? == ReadKind::Masks)
@@ -122,7 +122,8 @@ enum ReadKind {
 
 impl ReadKind {
     /// The read of `columns` at `selection` with `filter` pending, cheapest
-    /// first: point reads for a point-sized selection or ids that fit them
+    /// first: point reads for a selection of at most
+    /// [`SCATTERED_POINT_READ_MAX_ROWS`] rows or ids that fit them
     /// ([`Footprint::points_fit`]), when they can check the filter on the
     /// columns read ([`point_readable`]); a take for ids that fit one
     /// ([`Footprint::take_fits`]) under no filter; past those, the filter's
@@ -135,7 +136,7 @@ impl ReadKind {
         selection: &RowSelection,
     ) -> Result<Self> {
         let pointable = point_readable(file, columns, filter);
-        if pointable && selection.is_point_sized() {
+        if pointable && selection.holds_at_most(SCATTERED_POINT_READ_MAX_ROWS) {
             return Ok(ReadKind::Points);
         }
         if let RowSelection::Ids(ids) = selection {
@@ -257,10 +258,11 @@ impl Footprint {
         footprint
     }
 
-    /// Whether the ids fit point reads: point-sized, or at most
-    /// [`POINT_IDS_PER_SPLIT`] per split holding them.
+    /// Whether the ids fit point reads: at most
+    /// [`SCATTERED_POINT_READ_MAX_ROWS`], or at most [`POINT_IDS_PER_SPLIT`]
+    /// per split holding them.
     fn points_fit(&self) -> bool {
-        point_sized(self.ids) || self.few_per_split(POINT_IDS_PER_SPLIT)
+        self.ids <= SCATTERED_POINT_READ_MAX_ROWS || self.few_per_split(POINT_IDS_PER_SPLIT)
     }
 
     /// Whether the ids fit a take: at most one per [`TAKE_ROWS`] rows of the

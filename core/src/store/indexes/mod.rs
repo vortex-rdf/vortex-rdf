@@ -48,7 +48,7 @@ pub(crate) use lazy_ids::{CheckedRun, ComponentRun, LazyRowIds};
 pub(crate) use serve::ServedSpan;
 #[cfg(feature = "file-io")]
 pub(crate) use serve::{FileServePlan, PlanRead};
-pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows};
+pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows, is_live};
 
 /// What `cell` holds, computed by `init` on the first call and kept; two
 /// callers racing on the first call may both compute, and whichever stores
@@ -68,6 +68,33 @@ pub(in crate::store::indexes) fn get_or_try_init<T: Clone>(
 /// own columns: the currency every resolution answers in, and the one column
 /// name the index families share.
 pub(crate) const COL_RID: &str = "rid";
+
+/// A table of a store whose code columns a read searches, or whose zone
+/// maps it asks for: the quad table, a copy index's child or a reference
+/// index's, on file or in memory alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreTable {
+    Quads,
+    Posg,
+    Ospg,
+    RefP,
+    RefO,
+}
+
+impl StoreTable {
+    /// The index child holding the table, by the name its index gives it;
+    /// `None` for the quad table.
+    pub(crate) fn component(self) -> Option<&'static str> {
+        let identity = match self {
+            StoreTable::Quads => return None,
+            StoreTable::Posg => copy::CopyFamily::Posg.identity(),
+            StoreTable::Ospg => copy::CopyFamily::Ospg.identity(),
+            StoreTable::RefP => reference::RefFamily::Predicate.identity(),
+            StoreTable::RefO => reference::RefFamily::Object.identity(),
+        };
+        Some(identity.name)
+    }
+}
 
 /// The row id an indexed build gives its first row: 0, unless the tests'
 /// `RowIdBase` hook offsets the ids (past `u32::MAX`, so a handful of quads

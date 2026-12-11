@@ -400,8 +400,8 @@ than let an id wrap onto row 0:
 
 | Where | Check | Refusal |
 |---|---|---|
-| in-memory builds, compaction's in-memory rebuild, `to_bytes` of a store with a tail | the row count, before any id is assigned ([`check_indexed_rows`](../core/src/store/indexes/mod.rs#L123)) | `Serialization`: the store *would exceed* `u64::MAX` quads |
-| the out-of-core merge, a file-backed compaction | each row as the merge numbers it ([`next_row_id`](../core/src/store/indexes/mod.rs#L137)); a refused file build leaves no file | the same |
+| in-memory builds, compaction's in-memory rebuild, `to_bytes` of a store with a tail | the row count, before any id is assigned ([`check_indexed_rows`](../core/src/store/indexes/mod.rs#L150)) | `Serialization`: the store *would exceed* `u64::MAX` quads |
+| the out-of-core merge, a file-backed compaction | each row as the merge numbers it ([`next_row_id`](../core/src/store/indexes/mod.rs#L164)); a refused file build leaves no file | the same |
 
 Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
@@ -582,7 +582,12 @@ tables, the graph column's recorded graphs included, read at open
 them, its components' the zone tables of their children's graph columns
 ([`read_graph_zones`](../core/src/zone_stats/quad_zones.rs#L236)); each keeps its column's whole bounds, as a build's
 does. Opening serialized bytes in memory is
-[file-format.md §8](file-format.md#8-reading-a-file).
+[file-format.md §8](file-format.md#8-reading-a-file). Either load,
+`from_file_in_memory` or `from_bytes`, holds a dictionary-encoded chunk's
+values as the file's dictionary reader hands them out, behind a
+`vortex.shared` wrapper: once Vortex decodes the column, the wrapper keeps
+the decoded values for the store's lifetime, as a file-backed store's reader
+tree keeps its own until it is retired.
 
 ---
 

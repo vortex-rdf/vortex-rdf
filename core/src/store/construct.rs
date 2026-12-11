@@ -182,6 +182,7 @@ impl VortexRdfStore {
                 zones,
                 code_access,
                 serve: None,
+                located: Default::default(),
             })),
             tail: None,
         })

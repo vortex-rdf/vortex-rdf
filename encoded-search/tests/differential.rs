@@ -398,6 +398,13 @@ fn probes_runend_bitpacked_children() {
         data.extend(std::iter::repeat_n(value, run));
         value += 1 + (rng.next() % 3) as u32;
     }
+    let arr = run_end_bitpacked(&data);
+    assert_probe(&arr, &data, &[NodeKind::RunEnd, NodeKind::BitPacked]);
+}
+
+/// `data` as a RunEnd array over bit-packed ends and values, whatever their
+/// order: one run per stretch of equal values.
+fn run_end_bitpacked(data: &[u32]) -> ArrayRef {
     let mut ends = Vec::new();
     let mut values = Vec::new();
     for (i, &v) in data.iter().enumerate() {
@@ -410,7 +417,7 @@ fn probes_runend_bitpacked_children() {
     let mut exec = ctx();
     let packed_ends = vortex_fastlanes::bitpack_compress::bitpack_encode(
         &PrimitiveArray::from_iter(ends.iter().copied()),
-        width(*ends.last().unwrap()),
+        width(ends.iter().copied().max().unwrap_or(0)),
         None,
         &mut exec,
     )
@@ -418,16 +425,15 @@ fn probes_runend_bitpacked_children() {
     .into_array();
     let packed_values = vortex_fastlanes::bitpack_compress::bitpack_encode(
         &PrimitiveArray::from_iter(values.iter().copied()),
-        width(*values.last().unwrap()),
+        width(values.iter().copied().max().unwrap_or(0)),
         None,
         &mut exec,
     )
     .unwrap()
     .into_array();
-    let arr = vortex_array::arrays::RunEnd::try_new(packed_ends, packed_values, &mut exec)
+    vortex_array::arrays::RunEnd::try_new(packed_ends, packed_values, &mut exec)
         .unwrap()
-        .into_array();
-    assert_probe(&arr, &data, &[NodeKind::RunEnd, NodeKind::BitPacked]);
+        .into_array()
 }
 
 #[test]
@@ -474,13 +480,26 @@ fn probes_constant() {
     assert_probe(&arr, &data, &[NodeKind::Constant]);
 }
 
+/// Asserts `arr` resolves with no [`NodeKind::Slice`] node: its windows were
+/// folded into the run-end nodes beneath them.
+fn assert_windows_folded(arr: &ArrayRef) {
+    let kinds = SortedProbe::resolve(arr).unwrap().node_kinds();
+    assert!(
+        !kinds.contains(&NodeKind::Slice),
+        "a window over a run-end column kept its Slice node: {kinds:?}"
+    );
+}
+
 #[test]
 fn probes_sliced_runend() {
     let (data, arr) = runend_sequence_22k();
     // Run boundary, mid-run, single-row, empty, and non-1024-aligned windows,
-    // each both as an explicit Slice wrapper and as `ArrayRef::slice`, which
-    // may keep the wrapper or push the window into the RunEnd's offset (so
-    // no kind assert on that shape).
+    // each both as an explicit Slice wrapper, which resolves to a run-end
+    // node reading the window (searched by its runs, not by position), and
+    // as `ArrayRef::slice`, which may keep the wrapper or push the window
+    // into the RunEnd's offset; then a wrapper over such a pushed window,
+    // whose offsets add up.
+    let mut nested_runs = 0;
     for range in [
         11..22_000usize,
         5..1000,
@@ -492,10 +511,23 @@ fn probes_sliced_runend() {
         12_345..12_346,
     ] {
         let wrapped = SliceArray::new(arr.clone(), range.clone()).into_array();
-        assert_probe(&wrapped, &data[range.clone()], &[NodeKind::Slice]);
+        assert_probe(&wrapped, &data[range.clone()], &[NodeKind::RunEnd]);
+        assert_windows_folded(&wrapped);
         let pushed = arr.slice(range.clone()).unwrap();
-        assert_probe(&pushed, &data[range], &[]);
+        assert_probe(&pushed, &data[range.clone()], &[]);
+        // A pushed window that stayed run-end (a short one may come back
+        // decoded) reads a window of it as its own too.
+        let runs = SortedProbe::resolve(&pushed).unwrap().node_kinds()[0] == NodeKind::RunEnd;
+        let inner = range.start + range.len() / 3..range.end - range.len() / 4;
+        let local = inner.start - range.start..inner.end - range.start;
+        let nested = SliceArray::new(pushed, local).into_array();
+        assert_probe(&nested, &data[inner], &[]);
+        if runs {
+            assert_windows_folded(&nested);
+            nested_runs += 1;
+        }
     }
+    assert!(nested_runs >= 4, "{nested_runs} nested run-end windows");
 }
 
 #[test]
@@ -524,15 +556,17 @@ fn probes_chunked_of_contiguous_slices() {
             .into_array()
     };
 
-    // Contiguous slices of one parent coalesce into a single window over it.
+    // Contiguous slices of one parent coalesce into a single window over it,
+    // which the parent's run-end node reads as its own.
     let arr = chunked(&[0..3000, 3000..5000, 5000..8000]);
     let kinds = SortedProbe::resolve(&arr).unwrap().node_kinds();
     assert!(
-        kinds.starts_with(&[NodeKind::Chunked, NodeKind::Slice, NodeKind::RunEnd])
-            && kinds.iter().filter(|k| **k == NodeKind::Slice).count() == 1,
+        kinds.starts_with(&[NodeKind::Chunked, NodeKind::RunEnd])
+            && kinds.iter().filter(|k| **k == NodeKind::RunEnd).count() == 1,
         "expected one merged window, got {kinds:?}"
     );
-    assert_probe(&arr, &data, &[NodeKind::Chunked, NodeKind::Slice]);
+    assert_windows_folded(&arr);
+    assert_probe(&arr, &data, &[NodeKind::Chunked, NodeKind::RunEnd]);
 
     // A gap between the windows keeps them as separate chunks.
     let arr = chunked(&[0..3000, 3500..8000]);
@@ -541,16 +575,17 @@ fn probes_chunked_of_contiguous_slices() {
         probe
             .node_kinds()
             .iter()
-            .filter(|k| **k == NodeKind::Slice)
+            .filter(|k| **k == NodeKind::RunEnd)
             .count(),
         2
     );
+    assert_windows_folded(&arr);
     let expected: Vec<u32> = data[0..3000]
         .iter()
         .chain(&data[3500..8000])
         .copied()
         .collect();
-    assert_probe(&arr, &expected, &[NodeKind::Chunked, NodeKind::Slice]);
+    assert_probe(&arr, &expected, &[NodeKind::Chunked, NodeKind::RunEnd]);
 }
 
 #[test]
@@ -830,17 +865,25 @@ fn probes_slice_of_piecewise_sorted() {
     for run in 0..24u32 {
         data.extend((0..run_len as u32).map(|i| i / 3 + (run % 5) * 40));
     }
+    // A run-end column reads the window as its own runs, searching only
+    // those; the others keep a Slice node, which reads through the window.
     let encodings = [
-        compress_with(&[&integer::RunEndScheme, &BITPACKING], &data),
-        compress_with(&[&BITPACKING], &data),
-        compress_with(&[&integer::IntDictScheme], &data),
+        (run_end_bitpacked(&data), NodeKind::RunEnd),
+        (compress_with(&[&BITPACKING], &data), NodeKind::Slice),
+        (
+            compress_with(&[&integer::IntDictScheme], &data),
+            NodeKind::Slice,
+        ),
     ];
-    for arr in &encodings {
+    for (arr, window_kind) in &encodings {
         for wstart in [0usize, 1000, 5000, 23_000] {
             let window = wstart..wstart + run_len;
             let wdata = &data[window.clone()];
             let wrapper = SliceArray::new(arr.clone(), window.clone()).into_array();
-            assert_probe(&wrapper, wdata, &[NodeKind::Slice]);
+            assert_probe(&wrapper, wdata, &[*window_kind]);
+            if *window_kind == NodeKind::RunEnd {
+                assert_windows_folded(&wrapper);
+            }
             let pushed = arr.slice(window.clone()).unwrap();
             assert_probe(&pushed, wdata, &[]);
 

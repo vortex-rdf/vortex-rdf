@@ -26,6 +26,31 @@ fn unpacked(values: usize) {
     let _ = values;
 }
 
+/// The values this thread's unpacks unpacked while `f` ran.
+#[cfg(test)]
+pub(crate) fn unpacked_by(f: impl FnOnce()) -> usize {
+    let before = UNPACKED.with(std::cell::Cell::get);
+    f();
+    UNPACKED.with(std::cell::Cell::get) - before
+}
+
+/// `values` as a node bit-packed at 16 bits into `words`, for tests that
+/// count what a search reads ([`unpacked_by`]): `words` is cleared, then
+/// holds each 1,024-value chunk, the last padded with zeros.
+#[cfg(test)]
+pub(crate) fn packed_16<'a>(values: &[u32], words: &'a mut Vec<u32>) -> PackedNode<'a> {
+    use fastlanes::BitPacking;
+    let mut padded = values.to_vec();
+    padded.resize(values.len().next_multiple_of(FL_CHUNK), 0);
+    words.clear();
+    words.resize(padded.len() / FL_CHUNK * 512, 0);
+    let chunks = padded.as_chunks::<1_024>().0;
+    for (chunk, out) in chunks.iter().zip(words.as_chunks_mut::<512>().0) {
+        u32::pack::<16, 512>(chunk, out);
+    }
+    PackedNode::new(Words::U32(words), 16, 0, values.len(), None).expect("16-bit words")
+}
+
 /// Bit-packed words plus the packing parameters needed for point extraction.
 /// Every field is fixed at [`PackedNode::new`], which checks what the
 /// unchecked unpacks below rely on.
@@ -444,12 +469,14 @@ const fn unpack_crossover<T>() -> usize {
 /// about seven, fastlanes' batch unpack
 /// ([`PackedNode::unpack_positions`]) costs more to set up than its single
 /// bit-width dispatch saves. Measured with the probe bench's `read_into_*`
-/// arms at 2, 4 and 8 values.
-const UNPACK_ONE_BY_ONE: usize = 6;
+/// arms at 2, 4 and 8 values. A dictionary over bit-packed values resolves
+/// this many of its codes in one chunk one by one too ([`crate::dict`]).
+pub(crate) const UNPACK_ONE_BY_ONE: usize = 6;
 
 /// The largest [`unpack_crossover`]: the most positions a bulk read unpacks
-/// from one chunk.
-const PART_MAX: usize = unpack_crossover::<u64>();
+/// from one chunk, whatever its word width. A dictionary reads the values
+/// at up to this many of its codes in one chunk ([`crate::dict`]).
+pub(crate) const PART_MAX: usize = unpack_crossover::<u64>();
 
 /// How a bulk read, count or find takes the values it wants from one
 /// FastLanes chunk.
@@ -527,13 +554,6 @@ mod tests {
         assert!(new(&[], 0, 0, 2_048), "a zero width packs no words");
         let node = PackedNode::new(Words::U32(&words), 7, 0, 2_048, None).unwrap();
         assert_eq!(node.value_at(1_500), 1_500 % 100);
-    }
-
-    /// The values this thread's unpacks unpacked while `f` ran.
-    fn unpacked_by(f: impl FnOnce()) -> usize {
-        let before = UNPACKED.with(std::cell::Cell::get);
-        f();
-        UNPACKED.with(std::cell::Cell::get) - before
     }
 
     /// Counts and finds take each chunk part as a read does, by the read

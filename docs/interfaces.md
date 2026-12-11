@@ -79,7 +79,7 @@ and raises `Cancelled` when the token is cancelled before the call or while
 the call waits for data.
 
 A `CodePattern` streams through
-[`match_code_chunks`](../core/src/store/query/located/mod.rs#L159):
+[`match_code_chunks`](../core/src/store/query/located/mod.rs#L161):
 `match_code_pattern`'s rows in its order, as chunks of all four code
 columns. A located run that answers the pattern is read a block of
 `batch_rows` of its rows at a time, the rows each block keeps checked as it
@@ -87,7 +87,7 @@ is read, so the run is read once and the stream holds only its place in it;
 any other pattern streams the general match's `code_chunks`. Java's
 `matchCodeChunks` is built on it. Two calls let a binding build its own
 chunked read of a pattern:
-[`code_probe`](../core/src/store/query/located/mod.rs#L187) turns a `CodePattern` into
+[`code_probe`](../core/src/store/query/located/mod.rs#L188) turns a `CodePattern` into
 the `Probe` that `match_code_pattern` runs when no located run answers it
 (`None` when no quad can match), for `run_probe` and then `code_chunks`;
 and [`decode_row_chunk`](../core/src/store/read/chunks.rs#L148) decodes one of
@@ -260,7 +260,9 @@ reading no rows either way, and checks its rows when two are; a window finds
 its first zone from those counts and reads from there. A graph column
 records each zone's graphs with their rows up to 16 of them (files written
 since the `vortexrdf 2026.11.0` edition); a zone of more, or a file written
-before, keeps its bounds alone.
+before, keeps its bounds alone. In memory the zone maps are those kept
+beside the base, of its quad columns, and beside each index component, of
+its graph column; a check of an index's other columns is made row by row.
 A run shorter than a zone checks its few rows directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
 only when a read needs them: a first window that the run's first 4,096 rows
@@ -279,7 +281,8 @@ checks every row instead, and leaves the general match's zone pruning to the
 bounds, without the recorded graphs.
 With `VORTEX_RDF_COUNTERS=1` the engine counters count a located run's
 decisions, not the general match's or the residual compare's: the slots the
-footer settles (`zone_column`), the zones settled none and all (`zone_none`,
+whole-column bounds settle (`zone_column`: a file's footer, an in-memory
+base's zone maps), the zones settled none and all (`zone_none`,
 `zone_all`), the mixed zones counted from their recorded graphs
 (`zone_recorded`) or on their encoding (`zone_counted`) and the rows read to
 check (`check_read`: a run's span at its first check, the rows kept so far at
@@ -287,8 +290,12 @@ each later one, and a reference run's rows at the quad table), each with its
 rows.
 
 `locate_codes(CodePattern, offset, limit)` is the located run alone: it
-answers only a whole file-backed Dictionary store (no tail, tombstones or
-narrowing) and returns `None` otherwise.
+answers only a whole Dictionary store (no tail, tombstones or narrowing),
+mapped from a file or held in memory, and returns `None` otherwise. Both
+locate the same run, so a store answers a pattern with the same rows in the
+same order however it was opened; in memory the run reads the base's and the
+index components' probes, and builds without the `file-io` feature (wasm)
+locate none.
 
 ## 5. Snapshots and mutation
 

@@ -143,17 +143,20 @@ impl<'a> Served<'a> {
     }
 
     /// The view's live rows inside `runs` (ascending runs of the index inside
-    /// `span`, the rows the view covers), in the index's order, as the plans
-    /// list them (their `rows_in_runs`).
+    /// `span`, the rows the view covers), in the index's order: as `span`
+    /// keeps them where no row id need be read
+    /// ([`in_runs`](ServedSpan::in_runs)), else the runs' rows listed beside
+    /// the base row ids the plans read there (their `runs_rows`).
     async fn rows_in_runs(&self, span: &ServedSpan, runs: &[Range<u64>]) -> Result<LiveRows> {
-        match &self.backend {
-            Backend::Memory { plan, .. } => plan.rows_in_runs(span, self.deleted(), runs),
-            #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => {
-                plan.rows_in_runs(&base.file, span, self.deleted(), runs)
-                    .await
-            }
+        let deleted = self.deleted();
+        if let Some(rows) = span.in_runs(runs, deleted) {
+            return Ok(rows);
         }
+        Ok(LiveRows::Kept(match &self.backend {
+            Backend::Memory { plan, .. } => plan.runs_rows(deleted, runs)?,
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => plan.runs_rows(&base.file, deleted, runs).await?,
+        }))
     }
 
     /// The live rows of the index rows `range`, each beside its base row id,

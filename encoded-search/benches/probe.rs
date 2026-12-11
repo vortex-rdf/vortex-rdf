@@ -438,12 +438,23 @@ fn mix(x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// One dictionary column of `N` rows per [`DICT_READ_SHAPES`] entry, over
-/// 65,535 ascending values bit-packed at the width all but the largest three
-/// need (those three patched), as a sorted index's object column stores
-/// them. Each 8,192-row read from a multiple of 8,192 starts at its own code
-/// and spans its shape's range of values.
+/// One dictionary column of `N` rows per [`DICT_READ_SHAPES`] entry
+/// ([`dict_read_column`]).
 static DICT_READ_FIXTURES: LazyLock<Vec<(&'static str, ArrayRef)>> = LazyLock::new(|| {
+    DICT_READ_SHAPES
+        .into_iter()
+        .map(|name| (name, dict_read_column(name, false)))
+        .collect()
+});
+
+/// The dictionary column of `N` rows of the [`DICT_READ_SHAPES`] entry
+/// `name`, over 65,535 ascending values bit-packed at the width all but the
+/// largest three need (those three patched), as a sorted index's object
+/// column stores them. Each 8,192-row read from a multiple of 8,192 starts at
+/// its own code and spans its shape's range of values. `shared` puts the
+/// values behind a `vortex.shared` wrapper, as a store read off a file into
+/// memory holds a values child its chunks share.
+fn dict_read_column(name: &str, shared: bool) -> ArrayRef {
     let mut values: Vec<u32> = (0..DICT_READ_VALUES as u32)
         .map(|k| 1_000 + 3 * k)
         .collect();
@@ -452,7 +463,7 @@ static DICT_READ_FIXTURES: LazyLock<Vec<(&'static str, ArrayRef)>> = LazyLock::n
     }
     let width = u8::try_from(u32::BITS - values[DICT_READ_VALUES - 4].leading_zeros()).unwrap();
     let mut ctx = common::session().create_execution_ctx();
-    let packed = vortex_fastlanes::bitpack_compress::bitpack_encode(
+    let mut packed = vortex_fastlanes::bitpack_compress::bitpack_encode(
         &PrimitiveArray::from_iter(values),
         width,
         None,
@@ -460,31 +471,26 @@ static DICT_READ_FIXTURES: LazyLock<Vec<(&'static str, ArrayRef)>> = LazyLock::n
     )
     .unwrap()
     .into_array();
-    DICT_READ_SHAPES
-        .into_iter()
-        .map(|name| {
-            let (order, span) = name.split_once('_').unwrap();
-            let span: usize = span.parse().unwrap();
-            let codes: Vec<u16> = (0..N)
-                .map(|row| {
-                    let (read, at) = (row / DICT_READ_ROWS, row % DICT_READ_ROWS);
-                    let first = read * 7_919 % (DICT_READ_VALUES - span + 1);
-                    let offset = if order == "ascending" {
-                        at * span / DICT_READ_ROWS
-                    } else {
-                        (mix(row as u64) % span as u64) as usize
-                    };
-                    u16::try_from(first + offset).unwrap()
-                })
-                .collect();
-            let codes = common::compress_with(&[&common::BITPACKING], &codes);
-            let array = DictArray::try_new(codes, packed.clone())
-                .unwrap()
-                .into_array();
-            (name, array)
+    if shared {
+        packed = vortex_layout::arrays::shared::Shared::new(packed).into_array();
+    }
+    let (order, span) = name.split_once('_').unwrap();
+    let span: usize = span.parse().unwrap();
+    let codes: Vec<u16> = (0..N)
+        .map(|row| {
+            let (read, at) = (row / DICT_READ_ROWS, row % DICT_READ_ROWS);
+            let first = read * 7_919 % (DICT_READ_VALUES - span + 1);
+            let offset = if order == "ascending" {
+                at * span / DICT_READ_ROWS
+            } else {
+                (mix(row as u64) % span as u64) as usize
+            };
+            u16::try_from(first + offset).unwrap()
         })
-        .collect()
-});
+        .collect();
+    let codes = common::compress_with(&[&common::BITPACKING], &codes);
+    DictArray::try_new(codes, packed).unwrap().into_array()
+}
 
 /// `read_into` of 8,192 rows of a dictionary column whose values are
 /// compressed, from every multiple of 8,192: counted per row read.
@@ -507,4 +513,133 @@ fn dict_read_into(bencher: Bencher, shape: &str) {
             divan::black_box(&out);
         }
     });
+}
+
+/// The widths of the reads timed against Vortex's own decode: a point-sized
+/// read up to a stream's 8,192-row batch, and past it.
+const DECODE_WIDTHS: [usize; 6] = [64, 256, 1024, 4096, 8192, 32768];
+
+/// The fixtures whose reads are timed against Vortex's own decode, by name:
+/// [`SHAPES`]' sorted run-end, frame-of-reference and small-dictionary
+/// columns, and a 65,535-value dictionary read over 847 values a batch
+/// ([`DICT_READ_FIXTURES`]), its values bare (every Vortex decode decodes
+/// them all) and behind a `vortex.shared` wrapper (Vortex decodes them once,
+/// into the wrapper's cache), as an in-memory store read off a file holds
+/// them.
+const DECODE_SHAPES: [&str; 5] = [
+    "runend_2m",
+    "for_bitpacked_2m",
+    "dict_2m",
+    "ascending_847",
+    "ascending_847_shared",
+];
+
+/// The [`DECODE_SHAPES`] fixture `shape`.
+fn decode_fixture(shape: &str) -> ArrayRef {
+    if let Some(fixture) = FIXTURES.iter().find(|f| f.name == shape) {
+        return fixture.encoded.clone();
+    }
+    match shape.strip_suffix("_shared") {
+        Some(name) => dict_read_column(name, true),
+        None => dict_read_column(shape, false),
+    }
+}
+
+/// 64 starts strided over a column of `N` rows, each with `width` rows after
+/// it, each a multiple of 8,192: a read of at most 8,192 rows of a
+/// [`DICT_READ_FIXTURES`] column then meets its shape's codes.
+fn decode_starts(width: usize) -> Vec<usize> {
+    (0..64)
+        .map(|i| (i * 3 * DICT_READ_ROWS) % (N - width) / DICT_READ_ROWS * DICT_READ_ROWS)
+        .collect()
+}
+
+/// `width` ascending rows from `start`, every fourth: the rows a keep leaves
+/// of a run.
+fn decode_positions(start: usize, width: usize) -> Vec<usize> {
+    (0..width).map(|k| start + 4 * k).collect()
+}
+
+/// `read_into` of `W` consecutive rows from 64 starts: counted per row read.
+#[divan::bench(args = DECODE_SHAPES, consts = DECODE_WIDTHS)]
+fn range_probe<const W: usize>(bencher: Bencher, shape: &str) {
+    let array = decode_fixture(shape);
+    let probe = SortedProbe::resolve(&array).unwrap();
+    let starts = decode_starts(W);
+    let mut out = vec![0u64; W];
+    bencher
+        .counter(ItemsCount::new(starts.len() * W))
+        .bench_local(|| {
+            for &start in &starts {
+                probe.read_into(start, &mut out);
+                divan::black_box(&out);
+            }
+        });
+}
+
+/// [`range_probe`]'s rows sliced off the column and decoded by Vortex.
+#[divan::bench(args = DECODE_SHAPES, consts = DECODE_WIDTHS)]
+fn range_vortex<const W: usize>(bencher: Bencher, shape: &str) {
+    let array = decode_fixture(shape);
+    let starts = decode_starts(W);
+    let mut ctx = common::session().create_execution_ctx();
+    bencher
+        .counter(ItemsCount::new(starts.len() * W))
+        .bench_local(|| {
+            for &start in &starts {
+                let rows = array
+                    .slice(start..start + W)
+                    .unwrap()
+                    .execute::<PrimitiveArray>(&mut ctx)
+                    .unwrap();
+                divan::black_box(rows);
+            }
+        });
+}
+
+/// `read_at` of `W` rows, every fourth from each of 64 starts: counted per
+/// row read.
+#[divan::bench(args = DECODE_SHAPES, consts = DECODE_WIDTHS)]
+fn positions_probe<const W: usize>(bencher: Bencher, shape: &str) {
+    let array = decode_fixture(shape);
+    let probe = SortedProbe::resolve(&array).unwrap();
+    let reads: Vec<Vec<usize>> = decode_starts(4 * W)
+        .into_iter()
+        .map(|start| decode_positions(start, W))
+        .collect();
+    let mut out = vec![0u64; W];
+    bencher
+        .counter(ItemsCount::new(reads.len() * W))
+        .bench_local(|| {
+            for positions in &reads {
+                probe.read_at(positions, &mut out);
+                divan::black_box(&out);
+            }
+        });
+}
+
+/// [`positions_probe`]'s rows taken from the column and decoded by Vortex.
+#[divan::bench(args = DECODE_SHAPES, consts = DECODE_WIDTHS)]
+fn positions_vortex<const W: usize>(bencher: Bencher, shape: &str) {
+    let array = decode_fixture(shape);
+    let reads: Vec<ArrayRef> = decode_starts(4 * W)
+        .into_iter()
+        .map(|start| {
+            PrimitiveArray::from_iter(decode_positions(start, W).into_iter().map(|p| p as u64))
+                .into_array()
+        })
+        .collect();
+    let mut ctx = common::session().create_execution_ctx();
+    bencher
+        .counter(ItemsCount::new(reads.len() * W))
+        .bench_local(|| {
+            for indices in &reads {
+                let rows = array
+                    .take(indices.clone())
+                    .unwrap()
+                    .execute::<PrimitiveArray>(&mut ctx)
+                    .unwrap();
+                divan::black_box(rows);
+            }
+        });
 }

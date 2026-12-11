@@ -3,7 +3,7 @@
 //! orders, else one pass over the column's selected rows, read in place from
 //! a canonical column, else a piece of a chunk at a time, decoded and
 //! compared where the selected rows are dense and read row by row through the
-//! column's probe where they are sparse or point-sized.
+//! column's probe where they are sparse or few.
 
 use std::ops::Range;
 
@@ -21,7 +21,9 @@ use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
 use crate::store::resident::cached_code_primitive;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
-use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
+use crate::store::view::selection::{
+    RowSelection, SCATTERED_POINT_READ_MAX_ROWS, SelectedRows, ViewSelection,
+};
 use crate::store::{MemoryBase, VortexRdfStore};
 
 impl VortexRdfStore {
@@ -225,14 +227,14 @@ fn decodes_piece(selected: usize, span: usize) -> bool {
 
 /// The rows of `selection` (out of `base_len`) whose code in `column` the
 /// keep's `test` admits, as the selection they leave ([`survivors`]): the
-/// pass over a column with a probe and no canonical primitive. A point-sized
-/// selection is read row by row through `probe`. Any other is taken a piece
-/// at a time, a piece being at most `piece_rows` rows of one of the column's
-/// chunks ([`code_chunks`]): a piece whose selected rows are dense
-/// ([`decodes_piece`]) has the rows from its first selected row to its last
-/// decoded at once and compared, any other reads its selected rows one by
-/// one through `probe`. A piece's decoded codes are dropped before the next
-/// piece is read.
+/// pass over a column with a probe and no canonical primitive. A selection
+/// of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows is read row by row
+/// through `probe`. Any other is taken a piece at a time, a piece being at
+/// most `piece_rows` rows of one of the column's chunks ([`code_chunks`]): a
+/// piece whose selected rows are dense ([`decodes_piece`]) has the rows from
+/// its first selected row to its last decoded at once and compared, any
+/// other reads its selected rows one by one through `probe`. A piece's
+/// decoded codes are dropped before the next piece is read.
 fn keep_by_pieces(
     column: &ArrayRef,
     probe: &SortedProbe<'_>,
@@ -244,7 +246,7 @@ fn keep_by_pieces(
     use vortex_array::VortexSessionExecute as _;
     use vortex_array::arrays::PrimitiveArray;
 
-    if selection.is_point_sized() {
+    if selection.holds_at_most(SCATTERED_POINT_READ_MAX_ROWS) {
         observe!(KeepRowsProbed(selection.len(base_len)));
         let kept = selection.filter_rows(base_len, |row| test.admits(probe.value_at(row)));
         return Ok(survivors(selection, base_len, kept));
@@ -497,9 +499,9 @@ mod tests {
 
     /// The selections the pass is checked over, each beside its name, out of
     /// 6,000 rows in 2,000-row chunks: every row, a range across two chunk
-    /// boundaries, a point-sized range, and id lists dense (seven rows in
+    /// boundaries, a small range, and id lists dense (seven rows in
     /// eight), sparse (one in 23), clustered (each chunk's first 300 rows
-    /// amid one in 29) and point-sized (one in 40).
+    /// amid one in 29) and few (one in 40).
     fn pass_selections() -> Vec<(&'static str, RowSelection)> {
         let ids = |admit: &dyn Fn(u64) -> bool| {
             RowSelection::Ids(Buffer::from_iter((0..6_000u64).filter(|&i| admit(i))))
@@ -507,14 +509,14 @@ mod tests {
         vec![
             ("every row", RowSelection::All),
             ("a range", RowSelection::Range(1_500..4_700)),
-            ("a point-sized range", RowSelection::Range(1_990..2_100)),
+            ("a small range", RowSelection::Range(1_990..2_100)),
             ("dense ids", ids(&|i: u64| !i.is_multiple_of(8))),
             ("sparse ids", ids(&|i: u64| i.is_multiple_of(23))),
             (
                 "clustered ids",
                 ids(&|i: u64| i % 2_000 < 300 || i.is_multiple_of(29)),
             ),
-            ("point-sized ids", ids(&|i: u64| i.is_multiple_of(40))),
+            ("few ids", ids(&|i: u64| i.is_multiple_of(40))),
         ]
     }
 
@@ -647,8 +649,8 @@ mod tests {
 
     /// The gate: every row and a range are decoded a piece at a time, one
     /// piece a chunk or several, with no row read through the probe; a sparse
-    /// id list (one row in 23), a point-sized range, dense as it is, and a
-    /// point-sized id set read every selected row through the probe and
+    /// id list (one row in 23), a small range, dense as it is, and a small id
+    /// set read every selected row through the probe and
     /// decode nothing; a list dense in each chunk's first 300 rows and sparse
     /// elsewhere decodes the first piece of each chunk and probes the rest.
     /// The column's shared cache stays empty.
@@ -700,7 +702,7 @@ mod tests {
         assert_eq!(
             run(&RowSelection::Range(2_000..2_200), KEEP_PIECE_ROWS),
             (0, 200),
-            "a point-sized range"
+            "a small range"
         );
         let point = ids(&|i: u64| i.is_multiple_of(40));
         assert_eq!(
@@ -709,7 +711,7 @@ mod tests {
                 KEEP_PIECE_ROWS
             ),
             (0, point.len()),
-            "a point-sized id set"
+            "a small id set"
         );
         let clustered = ids(&|i: u64| i % 2_000 < 300 || i.is_multiple_of(29));
         let in_first_pieces = clustered.iter().filter(|&&i| i % 2_000 < 500).count();

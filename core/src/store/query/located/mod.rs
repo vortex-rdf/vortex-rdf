@@ -16,9 +16,13 @@
 //! kept on the store between calls: a window checks its run again, where a
 //! stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in three file-only modules: [`plan`] chooses the
-//! run that answers a pattern, [`run`] reads it, and [`statistics`] asks
-//! the file's footer and zone maps which of its rows its checks keep.
+//! The run itself lives in four modules: [`plan`] chooses the run that
+//! answers a pattern, [`run`] reads it, [`column`] searches and reads its
+//! tables' columns, a file's or an in-memory base's alike, and
+//! [`statistics`] asks the base's whole-column bounds and zone maps which
+//! of its rows its checks keep. Only their file variants need the
+//! `file-io` feature: without it (wasm) an in-memory store locates runs as
+//! a native one does.
 
 use vortex_buffer::Buffer;
 
@@ -33,7 +37,6 @@ use crate::{CodeChunkStream, DictReader, KindRanges, Probe, QuadColumn};
 /// [`VortexRdfStore::match_code_chunks`] reads a located run:
 /// `VORTEX_RDF_LOCATE=0` (an ablation switch, read once) makes them decline
 /// every pattern, so callers take the general match. Unset is on.
-#[cfg(feature = "file-io")]
 pub fn locate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VORTEX_RDF_LOCATE").as_deref() != Ok("0"))
@@ -124,7 +127,6 @@ impl VortexRdfStore {
         limit: Option<usize>,
     ) -> Result<[Buffer<TermCode>; 4]> {
         let dict = self.code_dictionary()?;
-        #[cfg(feature = "file-io")]
         if let Some(mut run) = self.located_run(pattern).await? {
             return run.window_rows(offset, limit).await;
         }
@@ -165,7 +167,6 @@ impl VortexRdfStore {
 
         check_batch(batch_rows)?;
         let dict = self.code_dictionary()?;
-        #[cfg(feature = "file-io")]
         if let Some(run) = self.located_run(pattern).await? {
             return Ok(run.chunks(batch_rows));
         }
@@ -204,16 +205,19 @@ impl VortexRdfStore {
     /// [`run_probe`] instead, as
     /// [`match_code_pattern`](Self::match_code_pattern) does.
     ///
-    /// A run answers on a whole, file-backed Dictionary-layout store (no
-    /// tail, tombstones or narrowing). The bound slots are searched as a
-    /// prefix of a sorted table's key order: the quad table's `(s, p, o, g)`
-    /// (a `quads_sorted` file), `index:posg`'s `(p, o, s, g)` or
-    /// `index:ospg`'s `(o, s, p, g)`, and rows come in that table's order.
-    /// Bound slots past a free one (`s ? ? g`, `? p ? g`) are checked on the
-    /// run of the longest bound prefix: by the file's footer bounds for the
-    /// whole file, then zone by zone where the checked columns have zone
-    /// maps, and row by row otherwise, up to [`GAP_ROWS`]. A bound `p` or
-    /// `o` has a run in its reference index too (`index:ref-p`,
+    /// A run answers on a whole Dictionary-layout store, file-backed or in
+    /// memory (no tail, tombstones or narrowing), the same run on either, so
+    /// a store answers alike however it was opened, in any build. The bound
+    /// slots are searched as a prefix of a sorted table's key order: the
+    /// quad table's `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s
+    /// `(p, o, s, g)` or `index:ospg`'s `(o, s, p, g)`, and rows come in
+    /// that table's order. Bound slots past a free one (`s ? ? g`,
+    /// `? p ? g`) are checked on the run of the longest bound prefix: by the
+    /// quad table's whole-column bounds (a file's footer, an in-memory
+    /// base's zone maps) for the whole table, then zone by zone where the
+    /// checked columns have zone maps (in memory, the quad table's and an
+    /// index's `g`), and row by row otherwise, up to [`GAP_ROWS`]. A bound
+    /// `p` or `o` has a run in its reference index too (`index:ref-p`,
     /// `index:ref-o`), which answers in the prefix run's place when it is
     /// strictly shorter (a hub subject's many quads give way to its rare
     /// object's few, `s ? o`), or alone when no prefix run does: its rows are
@@ -238,17 +242,9 @@ impl VortexRdfStore {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Option<LocatedCodes>> {
-        #[cfg(feature = "file-io")]
-        {
-            match self.located_run(pattern).await? {
-                Some(mut run) => run.window(offset, limit).await.map(Some),
-                None => Ok(None),
-            }
-        }
-        #[cfg(not(feature = "file-io"))]
-        {
-            let _ = (pattern, offset, limit);
-            Ok(None)
+        match self.located_run(pattern).await? {
+            Some(mut run) => run.window(offset, limit).await.map(Some),
+            None => Ok(None),
         }
     }
 }
@@ -299,12 +295,9 @@ fn holds(kinds: &KindRanges, slot: usize, code: TermCode) -> bool {
     }
 }
 
-#[cfg(feature = "file-io")]
+mod column;
 mod plan;
-#[cfg(feature = "file-io")]
 mod run;
-#[cfg(feature = "file-io")]
 mod statistics;
 
-#[cfg(feature = "file-io")]
 pub(crate) use plan::LocatedTables;
