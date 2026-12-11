@@ -121,8 +121,9 @@ fn bounds_encoded(bencher: Bencher, shape: &str) {
 }
 
 /// Vortex's typed sorted search over each fixture: one bisection of point
-/// reads, each read through the array's probe as a `Scalar` (a run-end array
-/// bisects its ends on every read), its comparisons typed.
+/// reads, each read as a `Scalar` through one repeated probe the searcher
+/// keeps (a run-end array decodes its ends on its first read), its
+/// comparisons typed.
 #[divan::bench(args = SHAPES)]
 fn bounds_vortex_typed(bencher: Bencher, shape: &str) {
     let fixture = fixture(shape);
