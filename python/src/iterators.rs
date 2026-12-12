@@ -243,18 +243,17 @@ impl ColumnChunks {
             return Ok(None);
         };
         // Decoded outside the lock, so another thread can pull meanwhile.
-        let columns = match term_columns(py, chunk, self.dict.as_ref(), &self.columns, first_row) {
-            Ok(columns) => columns,
-            Err(err) => {
-                self.end(py);
-                return Err(err);
-            }
-        };
-        let lists = columns
-            .into_iter()
-            .map(|column| PyList::new(py, column))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, lists).map(Some)
+        // Whatever fails from here ends the stream, as a failed pull does.
+        term_columns(py, chunk, self.dict.as_ref(), &self.columns, first_row)
+            .and_then(|columns| {
+                let lists = columns
+                    .into_iter()
+                    .map(|column| PyList::new(py, column))
+                    .collect::<PyResult<Vec<_>>>()?;
+                PyTuple::new(py, lists)
+            })
+            .map(Some)
+            .inspect_err(|_| self.end(py))
     }
 
     /// The names of the columns each chunk holds, in order.
