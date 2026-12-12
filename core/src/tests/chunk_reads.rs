@@ -39,6 +39,18 @@ async fn decode_row_chunk_refuses_a_dictionary_store() {
     );
 }
 
+/// A whole read's rows: none for no column or no row, else the first
+/// column's length, or the quads'.
+#[test]
+fn quad_rows_count_their_rows() {
+    use crate::QuadRows;
+
+    assert!(QuadRows::Codes(Vec::new()).is_empty());
+    assert!(QuadRows::Terms(Vec::new()).is_empty());
+    let columns = vec![vortex_buffer::Buffer::from(vec![3u64, 4, 5]); 2];
+    assert_eq!(QuadRows::Codes(columns).len(), 3);
+}
+
 /// A probe's row chunks cover every view, in the order and with the rows of
 /// the probe read whole, each chunk of at most `batch_rows` rows: a
 /// Dictionary store's code columns, a string layout's decoded quads, and a
@@ -77,6 +89,8 @@ async fn probe_row_chunks_cover_every_view() {
                     .try_collect()
                     .await
                     .unwrap();
+                let rows: usize = chunks.iter().map(QuadRows::len).sum();
+                assert_eq!(rows, whole.len(), "{tag}: the chunks' rows");
                 match &whole {
                     QuadRows::Codes(whole) => {
                         let mut got: Vec<Vec<u64>> = vec![Vec::new(); 4];
@@ -84,7 +98,7 @@ async fn probe_row_chunks_cover_every_view() {
                             let QuadRows::Codes(columns) = chunk else {
                                 panic!("{tag}: a chunk of terms beside codes read whole");
                             };
-                            assert!((1..=batch_rows).contains(&columns[0].len()), "{tag}");
+                            assert!((1..=batch_rows).contains(&chunk.len()), "{tag}");
                             for (got, column) in got.iter_mut().zip(columns) {
                                 got.extend(column.iter().copied());
                             }
@@ -96,10 +110,10 @@ async fn probe_row_chunks_cover_every_view() {
                     QuadRows::Terms(whole) => {
                         let mut got = Vec::new();
                         for chunk in chunks {
+                            assert!((1..=batch_rows).contains(&chunk.len()), "{tag}");
                             let QuadRows::Terms(quads) = chunk else {
                                 panic!("{tag}: a chunk of codes beside terms read whole");
                             };
-                            assert!((1..=batch_rows).contains(&quads.len()), "{tag}");
                             got.extend(quads);
                         }
                         assert_eq!(&got, whole, "{tag}");

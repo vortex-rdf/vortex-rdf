@@ -169,6 +169,22 @@ pub enum QuadRows {
     Terms(Vec<SharedQuad>),
 }
 
+impl QuadRows {
+    /// The rows held: the code columns' length (none without a column),
+    /// or the quads'.
+    pub fn len(&self) -> usize {
+        match self {
+            QuadRows::Codes(columns) => columns.first().map_or(0, Buffer::len),
+            QuadRows::Terms(quads) => quads.len(),
+        }
+    }
+
+    /// Whether no row is held.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// A probe's rows in chunks ([`probe_row_chunks`](VortexRdfStore::probe_row_chunks)).
 pub type QuadRowsStream = BoxStream<'static, Result<QuadRows>>;
 
