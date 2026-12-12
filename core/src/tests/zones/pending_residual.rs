@@ -518,7 +518,7 @@ async fn a_located_keep_narrows_a_pending_compare_before_it_runs() {
         let o7 = Keep::set([code_of(store, "\"o7\"").await]);
         let kept = view.keep(QuadColumn::O, &o7).await.unwrap();
         assert_eq!(summed(&rec), ROWS as u64, "{label}: compared first");
-        let o7 = Term::from(plain_literal("o7"));
+        let o7 = plain_literal("o7");
         let want: Vec<Quad> = quads
             .iter()
             .filter(|quad| quad.predicate == p0 && quad.object == o7)
