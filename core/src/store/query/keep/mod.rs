@@ -240,7 +240,10 @@ impl VortexRdfStore {
     /// column's selected rows: read in place from a canonical column, else a
     /// piece of a chunk at a time, decoded and compared where the selected
     /// rows are dense and read row by row through the column's probe where
-    /// they are sparse or few. On file, a keep on
+    /// they are sparse or few. A match's compare left pending is narrowed by
+    /// that binary search to the rows it admits, and stays pending over them
+    /// (compared at once where they fit one piece), as a file view's pending
+    /// filter does; any other keep compares it first. On file, a keep on
     /// the subject column of a store sorted by it is located: the rows it
     /// admits are runs of that column, found in the mapped leaf metadata and
     /// intersected with the view's rows, so nothing is read and a pending

@@ -123,14 +123,14 @@ impl VortexRdfStore {
     /// The row count of one probe's view, its window included: with a limit,
     /// [`size_capped`](Self::size_capped) at `offset + limit`, which stops
     /// reading at the cap, less the offset; without one, [`size`](Self::size)
-    /// less the offset. The match knows the cap, so an in-memory compare it
-    /// may stop short of is left to the count.
+    /// less the offset. The view is only counted, so a located index run
+    /// leaves its ids to the count.
     pub async fn count_probe(&self, probe: &Probe) -> Result<usize> {
         let need = match probe.limit {
             Some(_) => IdsNeed::CountOrWindow {
                 reach: probe.reach(),
             },
-            None => IdsNeed::Count,
+            None => IdsNeed::CountOrWindow { reach: usize::MAX },
         };
         let view = self.run_pattern_and_keeps(probe, need).await?;
         match probe.limit {
@@ -168,8 +168,8 @@ impl VortexRdfStore {
         };
         // The view leaves the store's hands, and its rows may be streamed.
         debug_assert!(
-            !view.quads.is_pending_without_plan(),
-            "a probe's view is never pending without a serve plan: only a count or a window holds one"
+            !view.quads.defers_run_without_plan(),
+            "a probe's view never defers a run without a serve plan: only a count or a window does"
         );
         Ok(view)
     }
@@ -179,7 +179,7 @@ impl VortexRdfStore {
         // The keeps resolve the match's whole selection, whatever the window
         // takes of what they keep.
         let need = match need {
-            IdsNeed::CountOrWindow { .. } | IdsNeed::Count if !probe.keeps.is_empty() => {
+            IdsNeed::CountOrWindow { .. } if !probe.keeps.is_empty() => {
                 IdsNeed::CountOrWindow { reach: usize::MAX }
             }
             need => need,

@@ -55,9 +55,9 @@ impl VortexRdfStore {
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
     /// pending file filter evaluates its splits in file order and stops at
-    /// the first that reaches the cap, and an in-memory residual compare a
-    /// count left pending compares its pieces in base row order and stops at
-    /// the first that does. Available on every layout.
+    /// the first that reaches the cap, and an in-memory residual compare not
+    /// yet run walks its zones (or, without zone classes, its pieces) in base
+    /// row order and stops at the first that does. Available on every layout.
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
@@ -127,9 +127,20 @@ impl QuadsSource {
     /// them, given the selected rows ([`live_count`](Self::live_count) walks
     /// the tombstones, and decodes an in-memory pending run's ids);
     /// without tombstones they are the selected rows wherever those are
-    /// known.
+    /// known. An in-memory compare not yet run counts as a pending filter
+    /// does: the rows it compares, never running it.
     pub(crate) fn base_rows(&self, count_live: impl FnOnce(usize) -> bool) -> Result<BaseRows> {
         let base_len = self.base_len();
+        if let Some(rows) = self.selection.rows_to_compare() {
+            let selected = rows.len(base_len);
+            let live = match &self.deleted {
+                None => Some(selected),
+                Some(deleted) => {
+                    count_live(selected).then(|| rows.live_len(Some(deleted), base_len))
+                }
+            };
+            return Ok(BaseRows { live, selected });
+        }
         let known = self.selection.len_if_known(base_len);
         let selected = known.unwrap_or(base_len);
         let live = match self.evaluated_len() {
@@ -148,11 +159,12 @@ impl QuadsSource {
 pub(crate) struct BaseRows {
     /// The live base rows: the matches a window's kept masks hold, or the
     /// selection's rows less its tombstones. `None` when they take I/O or
-    /// were not counted. A pending filter is not applied: with one they bound
-    /// the view's base rows.
+    /// were not counted. A pending filter or compare is not applied: with
+    /// one they bound the view's base rows.
     pub(crate) live: Option<usize>,
-    /// The selection's rows before tombstones: a pending run's width, or
-    /// every base row while that is unknown.
+    /// The selection's rows before tombstones: a pending run's width, a
+    /// pending compare's rows to compare, or every base row while that is
+    /// unknown.
     pub(crate) selected: usize,
 }
 

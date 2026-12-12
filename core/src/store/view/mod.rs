@@ -279,12 +279,20 @@ impl QuadsSource {
         Some((&base.file, base.filter.to_evaluate()?))
     }
 
-    /// Whether the selection is pending with no serve plan: a view built only
-    /// to be counted or windowed (`IdsNeed::CountOrWindow`). Counting,
-    /// windowing or keeping resolves it; nothing that reads rows holds one,
-    /// so no view a caller gets back is in this state.
+    /// Whether the selection is pending with no serve plan: an index run's
+    /// ids deferred ([`defers_run_without_plan`](Self::defers_run_without_plan))
+    /// or an in-memory compare left pending, which a window resolves only as
+    /// far as it reaches.
     pub(crate) fn is_pending_without_plan(&self) -> bool {
         !matches!(self.selection, ViewSelection::Exact(_)) && self.served_component().is_none()
+    }
+
+    /// Whether an index run's ids are deferred with no serve plan: a view
+    /// built only to be counted or windowed (`IdsNeed::CountOrWindow`).
+    /// Counting, windowing or keeping resolves it; nothing that reads rows
+    /// holds one, so no view a caller gets back is in this state.
+    pub(crate) fn defers_run_without_plan(&self) -> bool {
+        matches!(self.selection, ViewSelection::Pending { .. }) && self.served_component().is_none()
     }
 
     /// Whether this source still covers every base row: no pushed-down
@@ -479,7 +487,7 @@ impl QuadsSource {
     /// the filter its rows must still pass, pending
     /// ([`FileFilter::derived`]). A pending `selection` keeps its deferred
     /// ids without a plan, which only a view built to be counted or windowed
-    /// may hold ([`is_pending_without_plan`](Self::is_pending_without_plan)).
+    /// may hold ([`defers_run_without_plan`](Self::defers_run_without_plan)).
     #[inline]
     pub(crate) fn with_selection(&self, selection: ViewSelection) -> Self {
         match &self.backend {

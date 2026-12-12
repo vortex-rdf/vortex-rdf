@@ -302,7 +302,13 @@ async fn graph_bound_views_report_exact_statistics() {
         let (ty, g1) = (iri("type"), numbered_graph(1));
         let tag = index.name();
         let counted = store
-            .match_pattern_for(None, Some(&ty), None, Some(&g1), IdsNeed::Count)
+            .match_pattern_for(
+                None,
+                Some(&ty),
+                None,
+                Some(&g1),
+                IdsNeed::CountOrWindow { reach: usize::MAX },
+            )
             .await
             .unwrap();
         assert_eq!(

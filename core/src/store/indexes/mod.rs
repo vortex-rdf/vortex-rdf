@@ -53,7 +53,7 @@ pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedR
 /// What `cell` holds, computed by `init` on the first call and kept; two
 /// callers racing on the first call may both compute, and whichever stores
 /// first wins.
-pub(in crate::store::indexes) fn get_or_try_init<T: Clone>(
+pub(in crate::store) fn get_or_try_init<T: Clone>(
     cell: &OnceLock<T>,
     init: impl FnOnce() -> Result<T>,
 ) -> Result<T> {

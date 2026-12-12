@@ -23,7 +23,7 @@ use crate::store::layouts::{Constraints, PatternCodes, QuadPattern, TermRef};
 use crate::store::probes::StructProbes;
 use crate::store::scan::residual;
 use crate::store::schema;
-use crate::store::view::pending::PendingResidual;
+use crate::store::view::pending::residual_selection;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, VortexRdfStore};
 
@@ -36,8 +36,8 @@ impl VortexRdfStore {
     /// here, except that an index resolution that is the view's sole
     /// restriction leaves them pending (`LazyRowIds`) when its plan serves
     /// the view's reads, or when the caller only counts or windows the view
-    /// (`need`), and a residual compare a count or a window may stop short of
-    /// is left pending too ([`PendingResidual`]).
+    /// (`need`), and a residual compare over more rows than one piece holds
+    /// is left pending until a read needs it ([`residual_selection`]).
     ///
     /// Tombstones are not consulted: every read applies them, so a match may
     /// name deleted rows the result never shows, and the mask scan's
@@ -171,8 +171,7 @@ impl VortexRdfStore {
         // bound.
         let (selection, residual_narrowed) = match selection {
             ViewSelection::Exact(exact) if !exact.is_empty(base_len) && pat.any_bound() => {
-                let Some(narrowed) = Self::residual_narrow(memory, exact, pat, codes, need, t)?
-                else {
+                let Some(narrowed) = Self::residual_narrow(memory, exact, pat, codes, t)? else {
                     return Ok(self.empty_view());
                 };
                 (narrowed, true)
@@ -289,17 +288,15 @@ impl VortexRdfStore {
 
     /// The residual column filter: `selection` narrowed to its rows matching
     /// every role the fast paths left bound in `pat`, compared column-wise
-    /// over those rows only ([`ResidualCompare`](residual::ResidualCompare)). A view
-    /// only counted or windowed short of the selection's rows (`need`) leaves
-    /// a compare over more rows than one piece holds pending instead
-    /// ([`PendingResidual`]), compared only as far as the count or the window
-    /// reaches. `None` when the residual compiles to `AlwaysFalse`.
+    /// over those rows only ([`ResidualCompare`](residual::ResidualCompare)),
+    /// and over more rows than one piece holds left pending until a read
+    /// needs it ([`residual_selection`]). `None` when the residual compiles
+    /// to `AlwaysFalse`.
     pub(super) fn residual_narrow(
         memory: &MemoryBase,
         selection: RowSelection,
         pat: QuadPattern<'_>,
         codes: &mut PatternCodes,
-        need: IdsNeed,
         t: Option<Instant>,
     ) -> Result<Option<ViewSelection>> {
         // The residual binds a subset of the roles the caller's gate
@@ -337,20 +334,8 @@ impl VortexRdfStore {
                 let classes = residual::unasked_classes(memory, &eqs);
                 (eqs, classes)
             };
-        if need.defers_residual(rows) {
-            debug::step!(t, "[match_pattern] In-memory residual left pending");
-            let pending = PendingResidual::new(memory.clone(), selection, eqs, classes);
-            return Ok(Some(ViewSelection::Residual(Arc::new(pending))));
-        }
-        let narrowed = residual::ResidualCompare {
-            table: residual::ResidualTable::base(memory),
-            selection: &selection,
-            eqs: &eqs,
-            classes: &classes,
-            deleted: None,
-            t,
-        }
-        .rows()?;
-        Ok(Some(ViewSelection::Exact(narrowed)))
+        Ok(Some(residual_selection(
+            memory, selection, eqs, classes, t,
+        )?))
     }
 }

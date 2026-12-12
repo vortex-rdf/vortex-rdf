@@ -3,13 +3,14 @@
 //! components' `rid` columns keep addressing them; and [`ViewSelection`],
 //! which adds the *pending* states: an index-resolved match whose ids the
 //! first consumer that needs them computes (serving reads never do, nor does
-//! a count of a located run), and an in-memory residual compare a count or a
-//! window runs only as far as it reaches.
+//! a count of a located run), and an in-memory residual compare a read runs
+//! once, keeping the matches, and a count or a window only as far as needed.
 //!
 //! A range and an id list are mutually exclusive: a selection is one or the
 //! other, so a file scan gets a row range or row indices, never both (Vortex
 //! would read their intersection).
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -28,16 +29,16 @@ use crate::store::schema::RowId;
 use crate::store::view::pending::PendingResidual;
 
 /// A view's base-row selection, exact or *pending*: an index resolution's
-/// uncomputed ids ([`LazyRowIds`]), or a residual compare not yet run
-/// ([`PendingResidual`]). A pending index run rides with a serve plan that
-/// reads without the ids (`serve: Some` on its `QuadsSource`), or sits alone
-/// over a located run of known width on a view built only to be counted or
-/// windowed (`IdsNeed::CountOrWindow`), where a pending residual sits too:
-/// such a view is counted, windowed or kept and never streamed. Every
-/// consumer either reads through the plan or materializes first, and a
-/// pending selection materializes to the ids the eager path would have
-/// produced, so laziness changes only when the ids are paid for, never what
-/// a view covers.
+/// uncomputed ids ([`LazyRowIds`]), or an in-memory residual compare not yet
+/// run ([`PendingResidual`]), which any view a match leaves may hold and any
+/// read runs. A pending index run rides with a serve plan that reads without
+/// the ids (`serve: Some` on its `QuadsSource`), or sits alone over a located
+/// run of known width on a view built only to be counted or windowed
+/// (`IdsNeed::CountOrWindow`): such a view is counted, windowed or kept and
+/// never streamed. Every consumer either reads through the plan or
+/// materializes first, and a pending selection materializes to the ids the
+/// eager path would have produced, so laziness changes only when the ids are
+/// paid for, never what a view covers.
 #[derive(Clone)]
 pub(crate) enum ViewSelection {
     Exact(RowSelection),
@@ -50,8 +51,8 @@ pub(crate) enum ViewSelection {
         ids: LazyRowIds,
         matches: Option<Arc<OwnedQuadPattern>>,
     },
-    /// An in-memory residual compare left pending on a view only counted or
-    /// windowed, compared only as far as the count or the window reaches.
+    /// An in-memory residual compare not yet run: a read compares it once
+    /// and keeps the matches, a count or a window only as far as it reaches.
     Residual(Arc<PendingResidual>),
 }
 
@@ -76,8 +77,17 @@ impl ViewSelection {
         }
     }
 
+    /// The rows an in-memory compare left pending still has to compare;
+    /// `None` once compared, and for any other selection.
+    pub(crate) fn rows_to_compare(&self) -> Option<&RowSelection> {
+        match self {
+            ViewSelection::Residual(residual) => residual.rows_to_compare(),
+            ViewSelection::Exact(_) | ViewSelection::Pending { .. } => None,
+        }
+    }
+
     /// Whether every base row is selected. A pending selection never is: it
-    /// exists only on a view an index resolution restricted.
+    /// exists only on a view an index resolution or a compare restricted.
     pub(crate) fn is_all(&self) -> bool {
         matches!(self, ViewSelection::Exact(RowSelection::All))
     }
@@ -92,7 +102,7 @@ impl ViewSelection {
             ViewSelection::Pending { ids, .. } => {
                 Ok(RowSelection::Ids(ids.materialized_async().await?))
             }
-            ViewSelection::Residual(residual) => Ok(RowSelection::Ids(residual.materialized()?)),
+            ViewSelection::Residual(residual) => residual.materialized(),
         }
     }
 
@@ -103,7 +113,7 @@ impl ViewSelection {
         match self {
             ViewSelection::Exact(selection) => Ok(selection.clone()),
             ViewSelection::Pending { ids, .. } => Ok(RowSelection::Ids(ids.materialized()?)),
-            ViewSelection::Residual(residual) => Ok(RowSelection::Ids(residual.materialized()?)),
+            ViewSelection::Residual(residual) => residual.materialized(),
         }
     }
 
@@ -164,7 +174,8 @@ impl ViewSelection {
     /// The rows `offset..offset + limit` of a pending selection, read
     /// without its other ids, beside the base's live rows as far as the
     /// window knows them ([`Live`]): a pending residual compared only as far
-    /// as the window's last live row ([`PendingResidual::window`]); with
+    /// as the window's last live row, or whole, its matches kept, where the
+    /// window reaches every row ([`PendingResidual::window`]); with
     /// nothing tombstoned, a run whose rids ascend cut by position, before
     /// its ids are decoded ([`LazyRowIds::window_with_live`]: a checked
     /// run's zones counted only until the window fills, a located file
@@ -181,8 +192,7 @@ impl ViewSelection {
     ) -> Result<Option<(RowSelection, Live)>> {
         match (self, deleted) {
             (ViewSelection::Residual(residual), _) => {
-                let (ids, live) = residual.window(offset, limit, deleted)?;
-                Ok(Some((RowSelection::from_ids(ids), live)))
+                residual.window(offset, limit, deleted).map(Some)
             }
             (ViewSelection::Pending { ids, .. }, None) => Ok(ids
                 .window_with_live(offset, limit)
@@ -192,19 +202,18 @@ impl ViewSelection {
         }
     }
 
-    /// The exact selection, for consumers that never meet a pending one: a
-    /// pending selection rides with a serve plan or on a view that is only
-    /// counted or windowed, and these consumers run on neither. Unreachable
-    /// on a pending selection.
-    pub(crate) fn expect_exact(&self) -> &RowSelection {
+    /// The rows a read of a view with no serve plan covers: the exact
+    /// selection, or an in-memory compare left pending, compared once and
+    /// kept. Unreachable on deferred index ids, which ride with a serve plan
+    /// or on a view that is only counted or windowed, never read.
+    pub(crate) fn unserved_rows(&self) -> Result<Cow<'_, RowSelection>> {
         match self {
-            ViewSelection::Exact(selection) => selection,
-            ViewSelection::Pending { .. } | ViewSelection::Residual(_) => {
-                unreachable!(
-                    "a pending selection rides with a serve plan or on a count/window view; \
-                     consumers that stream rows only ever see an exact one"
-                )
-            }
+            ViewSelection::Exact(selection) => Ok(Cow::Borrowed(selection)),
+            ViewSelection::Residual(residual) => Ok(Cow::Owned(residual.materialized()?)),
+            ViewSelection::Pending { .. } => unreachable!(
+                "deferred ids ride with a serve plan or on a count/window view; \
+                 consumers that stream rows never meet them"
+            ),
         }
     }
 }
