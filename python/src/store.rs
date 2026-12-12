@@ -145,7 +145,9 @@ pub(crate) fn shared_columns(
     if columns == QuadColumn::ALL {
         // Every position in order, as every read but a chunked one naming
         // fewer columns asks: one pass over the rows, a row's four terms in
-        // turn, cheaper per term than four passes.
+        // turn. The passes below would give the same columns; this branch is
+        // only faster, by 0.2-0.5% of a Default-layout read's instructions
+        // (1,024-row predicate scans, against the four passes).
         let mut out: [Vec<Py<PyString>>; 4] =
             std::array::from_fn(|_| Vec::with_capacity(rows.len()));
         for row in rows {

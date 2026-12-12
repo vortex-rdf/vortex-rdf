@@ -341,7 +341,8 @@ class ColumnChunks:
     Each `__next__` pulls one chunk with the GIL released and returns one
     list of N-Triples strings per name in `columns`, in that order. The end
     of the match, an error or a cancelled `CancelToken` (`Cancelled`) ends
-    the iteration; every later `__next__` raises ``StopIteration``."""
+    the iteration; every later `__next__` raises ``StopIteration``. Several
+    threads may pull one iterator: each chunk goes to one of them."""
 
     def __iter__(self) -> "ColumnChunks": ...
     def __next__(self) -> Tuple[List[str], ...]: ...
@@ -368,12 +369,15 @@ class CancelToken:
     """A cancel token for one query's long calls: passed as ``cancel=`` to
     `VortexRdfStore.match_codes`, `count_quads`, `match_codes_many`,
     `count_quads_many`, `match_code_chunks`, `iter_quads` and
-    `match_column_chunks`, it stops them from any thread. A call or pull still in progress when the token is cancelled
-    stops at its next wait for data (on file, the next split boundary) and
-    raises `Cancelled`; one that finishes without waiting again (in memory,
-    a chunk's or a probe's gather) returns its result, and the next call or
-    pull given the token raises `Cancelled`. Cancelling is final. Without a
-    token those calls run on the calling thread, unraced."""
+    `match_column_chunks`, it stops them from any thread. A call or pull
+    still in progress when the token is cancelled stops at its next wait
+    for data (on file, the next split boundary) and raises `Cancelled`; one
+    that finishes without waiting again (in memory, a chunk's or a probe's
+    gather) returns its result, and the next call or pull given the token
+    raises `Cancelled`. `iter_quads` and `match_column_chunks` turn a
+    pulled chunk into strings unraced, so a cancel then is raised by the
+    next pull. Cancelling is final. Without a token those calls run on the
+    calling thread, unraced."""
 
     def __init__(self) -> None: ...
     def cancel(self) -> None:

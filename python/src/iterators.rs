@@ -391,8 +391,8 @@ impl QuadIterator {
     }
 }
 
-/// The default `columns` of `match_code_chunks`: all four, in
-/// `(s, p, o, g)` order.
+/// The default `columns` of `match_code_chunks` and `match_column_chunks`:
+/// all four, in `(s, p, o, g)` order.
 pub(crate) fn every_column() -> Vec<String> {
     QuadColumn::ALL
         .iter()
