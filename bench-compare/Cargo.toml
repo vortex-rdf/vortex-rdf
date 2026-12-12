@@ -41,7 +41,7 @@ tokio = { version = "1.53", features = ["full"] }
 # The libraries under comparison.
 oxigraph = { version = "0.5.9", default-features = false, features = ["rocksdb"] }
 sophia = "0.10"
-hdt = { version = "0.7", features = ["nt"] }
+hdt = { version = "0.8", features = ["nt"] }
 
 # glibc's mallinfo2: the live bytes of the C and C++ allocations (RocksDB's) that
 # the counter cannot see.

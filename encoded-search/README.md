@@ -4,15 +4,18 @@
 Bounds search and point access over compressed [Vortex](https://github.com/spiraldb/vortex)
 arrays, without decoding them.
 
-Vortex's `search_sorted` is correct for every encoding, but in Vortex 0.93 it
-is one bisection over point reads: each read goes through the array's probe
-with an `ExecutionCtx` and comes back as a `Scalar` (the typed
-`SearchSortedPrimitiveArray` compares values as their type but reads them the
-same way), and the encoding answers every read on its own: a run-end array
-bisects its run ends on each one, a delta array decodes a 1,024-value block.
-When the column is a sorted, non-nullable unsigned integer column (a
-dictionary code column, a row-id column, an index key), that adds significant
-overhead to queries like "where does value `v` start and end".
+Vortex's `search_sorted` is correct for every encoding, but it is one
+bisection over point reads: each read goes through the array's probe with an
+`ExecutionCtx` and comes back as a `Scalar`. Since Vortex 0.97 a searcher
+(the typed `SearchSortedPrimitiveArray` or the by-`Scalar` `SearchSortedArray`)
+reads through one `RepeatedArrayProbe`, which keeps what an encoding prepares
+on its first read for the reads that follow (a run-end array decodes its run
+ends once rather than bisecting them on every read; a delta array sums one
+lane's deltas per read and keeps the last block it decoded), but every read
+still builds a `Scalar`. When the column is a sorted, non-nullable
+unsigned integer column (a dictionary code column, a row-id column, an index
+key), that adds significant overhead to queries like "where does value `v`
+start and end".
 
 This crate resolves such an array once into a borrowed tree of typed probe
 nodes, then answers queries against the compressed representation directly:
@@ -90,7 +93,8 @@ every query goes through.
 
 `Primitive`, `Constant`, `Sequence`, `RunEnd`, `FoR` (with one reference for
 the whole array, or one per 1,024-value chunk: the `fastlanes.for.v2` wire
-form), `BitPacked` (with one bit width, including its patches), `Delta`
+form), `BitPacked` (with one bit width, including its patches, which a read
+searches only between the first and last patched positions), `Delta`
 (FastLanes delta, decoded one 1,024-value block at a time on first touch),
 `Slice`, `Chunked`, `Dict`, `Sparse` (a fill value with patches) and FastLanes
 run-length (`fastlanes.rle`: per 1,024-value chunk, run values and an index
@@ -185,9 +189,9 @@ a probe. One query, on a 4-core VM:
 
 | Fixture | Probe | Vortex, typed | Vortex, `Scalar` | `partition_point` on decoded values |
 |---|---|---|---|---|
-| `runend_2m` | 0.04 µs | 4.7 ms | 4.8 ms | 0.21 µs |
-| `for_bitpacked_2m` | 0.25 µs | 268 µs | 270 µs | 0.19 µs |
-| `dict_2m` | 0.47 µs | 9.2 µs | 7.7 µs | 0.17 µs |
+| `runend_2m` | 0.04 µs | 14.6 µs | 13.2 µs | 0.18 µs |
+| `for_bitpacked_2m` | 0.28 µs | 20.8 µs | 18.7 µs | 0.17 µs |
+| `dict_2m` | 0.46 µs | 7.83 µs | 6.57 µs | 0.30 µs |
 
 ```console
 cargo bench -p vortex-rdf-encoded-search --bench probe
@@ -195,7 +199,7 @@ cargo bench -p vortex-rdf-encoded-search --bench probe
 
 ## Compatibility
 
-Built against Vortex `0.93`.
+Built against Vortex `0.97`.
 
 Minimum supported Rust version: 1.95 (edition 2024).
 

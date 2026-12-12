@@ -55,7 +55,6 @@ where
     S: Stream<Item = Result<RawQuad>> + Unpin + Send + 'static,
     W: VortexWrite + Unpin + Send,
 {
-    refuse_experimental_patches()?;
     let start = debug::timer();
 
     let built =
@@ -72,10 +71,8 @@ where
 /// Drive a built chunk stream into `writer`: the primary chunks as the
 /// transparent root child, each component and the dictionary as auxiliary
 /// children. Every store write ends here (`to_bytes` with a store's parts as
-/// one chunk, the two file writers and compaction with a builder's stream), so
-/// every write refuses here while the experimental patched-array switch is on
-/// ([`refuse_experimental_patches`]). The memory bound is
-/// `RdfStoreWriteStrategy::write_stream`'s.
+/// one chunk, the two file writers and compaction with a builder's stream).
+/// The memory bound is `RdfStoreWriteStrategy::write_stream`'s.
 pub(crate) async fn built_stream_to_vortex_writer<W>(
     built: BuiltStream,
     mut writer: W,
@@ -83,7 +80,6 @@ pub(crate) async fn built_stream_to_vortex_writer<W>(
 where
     W: VortexWrite + Unpin + Send,
 {
-    refuse_experimental_patches()?;
     let mut components = (built.components.into_iter())
         .map(ChildStream::into_write)
         .collect::<Result<Vec<_>>>()?;
@@ -186,18 +182,4 @@ pub(crate) async fn write_sorted_store(
     pending
         .write(|writer| built_stream_to_vortex_writer(built, writer))
         .await
-}
-
-/// Refuse a store write while Vortex's experimental patched-array switch is
-/// on: its compressor then emits an array no store edition admits, and the
-/// write would fail at the first chunk that holds one.
-pub(crate) fn refuse_experimental_patches() -> Result<()> {
-    if vortex_array::arrays::patched::use_experimental_patches() {
-        return Err(VortexRdfError::Serialization(
-            "VORTEX_EXPERIMENTAL_PATCHED_ARRAY=1 makes Vortex's compressor emit the \
-             experimental patched array, which no store file may hold; unset it to write a store"
-                .to_string(),
-        ));
-    }
-    Ok(())
 }

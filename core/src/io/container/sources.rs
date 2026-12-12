@@ -208,20 +208,30 @@ pub(crate) fn child_strategy_with(
 }
 
 /// An id column's leaf pipeline: the per-column pipeline
-/// `WriteStrategyBuilder::build` assembles (vortex-file 0.93, `strategy.rs`)
+/// `WriteStrategyBuilder::build` assembles (vortex-file 0.97, `strategy.rs`)
 /// step for step (repartition into 8 Ki-row blocks, zone statistics per block,
 /// dictionary encoding or its fallback, coalescing, compression, buffering,
 /// one flat leaf per chunk), with the coalescing target split in two:
 /// `codes_target` for the codes of a column that dictionary-encodes,
 /// `fallback_target` for a column that does not.
 ///
+/// Two stock steps are left out on purpose. A column with one value in every
+/// row (a triples-only store's graph column) is written as any other, not as
+/// the one unzoned constant leaf the stock pipeline writes first, so its
+/// zones still record its graph. And the fallback compresses as the codes
+/// do, without integer dictionaries: the stock fallback may encode a chunk
+/// the dictionary step turned down as one, ordered by descending frequency,
+/// so a sorted column's codes would no longer ascend with its rows, and the
+/// probes' dictionary reads would lose the walk they take over ascending
+/// codes (as delta is left out of [`store_compressor`] for the probes).
+///
 /// [`child_strategy`] passes 1 MiB and 2 MiB. A dictionary's codes are as
 /// wide as its cardinality needs, so they keep the stock 1 MiB; a plain `u64`
 /// column (a term-code column that does not dictionary-encode, or a row-id
 /// column, whose ids are unique) takes 2 MiB, 262,144 rows per leaf. 1 MiB
-/// twice gives the stock pipeline exactly, which a test pins by writing
-/// columns both ways, so a Vortex upgrade that changes the stock pipeline
-/// fails it.
+/// twice gives the stock pipeline for every other column, which tests pin by
+/// writing columns both ways (the two steps left out included), so a Vortex
+/// upgrade that changes the stock pipeline fails them.
 fn id_column_strategy(
     codes_target: u64,
     fallback_target: u64,
@@ -303,9 +313,7 @@ fn id_column_strategy(
 /// and null counts), and `vortexrdf.value_counts`, each zone's graphs with
 /// their rows ([`value_counts`](crate::zone_stats::value_counts::value_counts)).
 pub(crate) fn graph_column_aggregates() -> Arc<[vortex_array::aggregate_fn::AggregateFnRef]> {
-    use vortex_array::aggregate_fn::fns::{
-        max::Max, min::Min, nan_count::NanCount, null_count::NullCount,
-    };
+    use vortex_aggregates::{max::Max, min::Min, nan_count::NanCount, null_count::NullCount};
     use vortex_array::aggregate_fn::{
         AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts,
     };

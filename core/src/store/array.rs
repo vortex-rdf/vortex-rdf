@@ -12,7 +12,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{BoolArray, Struct, StructArray, VarBinViewArray};
 use vortex_array::dtype::FieldName;
-use vortex_array::expr::stats::{Precision, Stat, StatsProvider};
+use vortex_array::stats::{Precision, Stat, StatsProvider};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Executable, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_mask::Mask;

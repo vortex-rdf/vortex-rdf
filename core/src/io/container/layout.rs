@@ -2,15 +2,15 @@
 //! native root, delegating its scan to the transparent quad-source child, and
 //! addressing the auxiliary components by their slot in the inventory.
 
+use std::any::Any;
 use std::sync::Arc;
 
-use vortex_array::RawMetadata;
 use vortex_array::dtype::DType;
-use vortex_error::{VortexResult, vortex_ensure_eq};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure_eq};
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::{
-    Layout, LayoutChildType, LayoutDeserializeArgs, LayoutId, LayoutPlugin, LayoutReaderContext,
-    LayoutReaderRef, LayoutRef, VTable,
+    DynLayout, Layout, LayoutBuildContext, LayoutChildType, LayoutDeserialization, LayoutId,
+    LayoutPlugin, LayoutReaderContext, LayoutReaderRef, LayoutRef, LayoutSerialization, VTable,
 };
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -35,51 +35,26 @@ pub(crate) struct RdfStoreLayoutData {
     pub(crate) components: Arc<[StoreComponentDescriptor]>,
 }
 
+/// What the verbose layout tree prints as the root's metadata.
+impl std::fmt::Display for RdfStoreLayoutData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "quads_sorted: {}, components: [", self.quads_sorted)?;
+        for (index, component) in self.components.iter().enumerate() {
+            if index > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", component.name)?;
+        }
+        write!(f, "]")
+    }
+}
+
 impl VTable for RdfStoreLayoutVTable {
     type LayoutData = RdfStoreLayoutData;
-    type Metadata = RawMetadata;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new(STORE_LAYOUT_ID);
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        RawMetadata(
-            encode_store_metadata(layout.data().quads_sorted, &layout.data().components)
-                .expect("validated store metadata must serialize"),
-        )
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &Vec<u8>,
-    ) -> VortexResult<Self::LayoutData> {
-        let (quads_sorted, components) = decode_store_metadata(metadata)?;
-        vortex_ensure_eq!(
-            args.children.nchildren(),
-            1 + components.len(),
-            "store root child count does not match its component inventory"
-        );
-        let quads = args.children.child(QUAD_SOURCE_CHILD, args.dtype)?;
-        vortex_ensure_eq!(
-            quads.row_count(),
-            args.row_count,
-            "quad-source row count must match the store root"
-        );
-        for (index, component) in components.iter().enumerate() {
-            let child = args.children.child(index + 1, &component.dtype)?;
-            vortex_ensure_eq!(
-                child.dtype(),
-                &component.dtype,
-                "store component dtype does not match its descriptor"
-            );
-        }
-        Ok(RdfStoreLayoutData {
-            quads_sorted,
-            components: components.into(),
-        })
     }
 
     fn child_dtype(layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -116,6 +91,80 @@ impl VTable for RdfStoreLayoutVTable {
         // The root's scan is the quad-source scan; the components stay
         // addressable through `component_child`.
         quad_source(layout)?.new_reader(name, segment_source, session, ctx)
+    }
+
+    /// A planner-driven (V2) scan of the root is the quad-source child's, as
+    /// the classic scan's reader is: an engine opening a store file through
+    /// Vortex's own V2 scan reads the quad table.
+    fn new_plan(layout: &Layout<Self>) -> VortexResult<vortex_scan::plan::PlanRef> {
+        quad_source(layout)?.new_plan()
+    }
+}
+
+/// The root's wire form: the store metadata (`encode_store_metadata`) under
+/// the root's one id, and the checks a read of it makes against the children.
+impl LayoutPlugin for RdfStoreLayoutVTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn id(&self) -> LayoutId {
+        VTable::id(self)
+    }
+
+    fn serialize(
+        &self,
+        layout: &dyn DynLayout,
+        _session: &VortexSession,
+    ) -> VortexResult<LayoutSerialization> {
+        let Some(layout) = layout.as_opt::<Self>() else {
+            vortex_bail!("the store root plugin cannot serialize another layout");
+        };
+        Ok(LayoutSerialization {
+            serialized_id: LayoutPlugin::id(self),
+            metadata: encode_store_metadata(layout.data().quads_sorted, &layout.data().components)?,
+        })
+    }
+
+    fn deserialize(
+        &self,
+        parts: LayoutDeserialization<'_>,
+        _ctx: &LayoutBuildContext<'_>,
+    ) -> VortexResult<LayoutRef> {
+        vortex_ensure_eq!(
+            parts.serialized_id,
+            LayoutPlugin::id(self),
+            "the store root plugin does not recognize the serialized id"
+        );
+        let (quads_sorted, components) = decode_store_metadata(parts.metadata)?;
+        vortex_ensure_eq!(
+            parts.children.nchildren(),
+            1 + components.len(),
+            "store root child count does not match its component inventory"
+        );
+        let quads = parts.children.child(QUAD_SOURCE_CHILD, parts.dtype)?;
+        vortex_ensure_eq!(
+            quads.row_count(),
+            parts.row_count,
+            "quad-source row count must match the store root"
+        );
+        for (index, component) in components.iter().enumerate() {
+            let child = parts.children.child(index + 1, &component.dtype)?;
+            vortex_ensure_eq!(
+                child.dtype(),
+                &component.dtype,
+                "store component dtype does not match its descriptor"
+            );
+        }
+        let data = RdfStoreLayoutData {
+            quads_sorted,
+            components: components.into(),
+        };
+        Ok(parts.into_layout(self, data))
+    }
+
+    fn is_indivisible(&self) -> bool {
+        VTable::is_indivisible(self)
     }
 }
 

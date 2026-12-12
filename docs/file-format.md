@@ -81,9 +81,9 @@ self-describing.
 
 The writer is limited to three editions:
 
-- Vortex's frozen `core` edition `CORE_2026_08_3` ([`CORE_EDITION`](../core/src/session.rs#L72)): every encoding, layout, extension dtype and Vortex zone-map aggregate a store file may hold;
-- the store edition `vortexrdf2026.10.0` ([`STORE_EDITION`](../core/src/session.rs#L83)), whose one member is the root layout;
-- the value-counts edition `vortexrdf2026.11.0` ([`VALUE_COUNTS_EDITION`](../core/src/session.rs#L89)), whose one member is the graph columns' zone aggregate `vortexrdf.value_counts` (§3).
+- Vortex's frozen `core` edition `CORE_2026_08_3` ([`CORE_EDITION`](../core/src/session.rs#L79)): every encoding, layout, extension dtype and Vortex zone-map aggregate a store file may hold;
+- the store edition `vortexrdf2026.10.0` ([`STORE_EDITION`](../core/src/session.rs#L90)), whose one member is the root layout;
+- the value-counts edition `vortexrdf2026.11.0` ([`VALUE_COUNTS_EDITION`](../core/src/session.rs#L96)), whose one member is the graph columns' zone aggregate `vortexrdf.value_counts` (§3).
 
 A file of the value-counts edition needs a reader that registers the
 aggregate. vortex-rdf 0.14 and earlier refuse it, naming
@@ -110,7 +110,7 @@ store writer ever wrote per-block widths, which the probes decline.
 ## 3. The store root: `vortex-rdf.store.v2`
 
 The root layout is registered in the crate's Vortex session on every target
-([`register`](../core/src/io/container/layout.rs#L124)); its stable
+([`register`](../core/src/io/container/layout.rs#L173)); its stable
 id is [`STORE_LAYOUT_ID`](../core/src/io/container/mod.rs#L28). A file whose
 root is any other layout the session registers is refused as "not a
 vortex-rdf store file". A file written before 0.12 fails to open inside Vortex
@@ -189,7 +189,7 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 
 On open the layout checks that the child count is `1 + components.len()`,
 that child 0 has the root's row count, and that every component child's dtype
-matches its descriptor ([`deserialize`](../core/src/io/container/layout.rs#L54));
+matches its descriptor ([`deserialize`](../core/src/io/container/layout.rs#L129));
 [`classify_component`](../core/src/store/persist/open.rs#L87) then turns each
 descriptor into the dictionary, a known index, or a skip — an index child by
 its implementation slug alone, whatever its name. The open classifies the
@@ -263,7 +263,7 @@ What the store reads from this structure:
   checks, taken only as the store writes them: as many counts as graphs, the
   graphs strictly ascending, the counts summing to the block's rows. A block
   whose record is otherwise is read as recording none
-  ([`decode_states`](../core/src/zone_stats/zone_map.rs#L370));
+  ([`decode_states`](../core/src/zone_stats/zone_map.rs#L366));
 - the **chunk leaves** of the `u64` code and row-id columns as *chunk probes*
   ([`ColumnChunks`](../encoded-search/src/layout.rs)): a leaf's segment is
   fetched and its array rebuilt in the wire encoding — not decompressed — and
@@ -301,7 +301,7 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 The column is FSST-compressed **at the source**, in independent windows of
 65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L37))
 that share one symbol table trained on the whole column. The child is written
-through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L339)):
+through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L347)):
 a Struct over a Zoned layout whose data is a Chunked layout of Flat leaves,
 **one leaf per window, written verbatim** — no sampling, no re-encoding. The
 zone map holds **one zone per window** with the exact aggregates
@@ -524,7 +524,7 @@ a call is working on and the bounded structures below. Residency is the
 kernel's decision; no segment cache sits in between.
 
 What a file store keeps for its lifetime, and what bounds it. The opened handle
-([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L38)) and the file-backed
+([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L39)) and the file-backed
 dictionary handle
 ([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L166))
 keep:

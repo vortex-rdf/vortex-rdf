@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt, future, stream};
-use vortex_array::expr::{BoundExpression, Expression, get_item, root};
 use vortex_array::{ArrayRef, ExecutionCtx, MaskFuture, VortexSessionExecute as _};
 use vortex_buffer::Buffer;
 use vortex_expr::forms::conjuncts;
+use vortex_expr::{BoundExpression, Expression, get_item, root};
 use vortex_layout::LayoutReader;
 use vortex_mask::{AllOr, Mask};
 use vortex_scan::selection::Selection;
@@ -873,8 +873,7 @@ pub(crate) async fn row_range_from_pruning(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::expr::{and, eq, get_item, lit, root};
-
+    use vortex_expr::{and, eq, get_item, lit, root};
     /// A filter of code equalities orders its conjuncts by column rank, ties
     /// in the filter's order; any other filter keeps its order.
     #[test]

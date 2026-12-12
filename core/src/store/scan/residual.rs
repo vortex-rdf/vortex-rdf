@@ -32,7 +32,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
@@ -899,9 +899,9 @@ pub(crate) fn mask_for(array: &ArrayRef, eqs: &[(&'static str, Scalar)]) -> Resu
         // `o_kind` compares against a scalar of its type and nullability.
         let scalar = value.cast(col.dtype())?;
         let rhs = ConstantArray::new(scalar, col.len()).into_array();
-        let m = col.binary(rhs, Operator::Eq)?;
+        let m = col.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
         mask = Some(match mask.take() {
-            Some(prev) => prev.binary(m, Operator::And)?,
+            Some(prev) => prev.boolean(m, BooleanOperator::And)?,
             None => m,
         });
     }

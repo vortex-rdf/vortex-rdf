@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustc_hash::FxHashMap;
-use vortex_array::expr::{BoundExpression, Expression};
 use vortex_error::VortexResult;
+use vortex_expr::{BoundExpression, Expression};
 
 /// A column's chunk-probe handle, `None` memoizing a decline.
 pub(super) type ColumnHandle = Option<Arc<vortex_rdf_encoded_search::ColumnChunks>>;
@@ -170,8 +170,7 @@ impl<K: std::hash::Hash + Eq, V: Clone> BoundedMemo<K, V> {
 mod tests {
     use super::*;
     use vortex_array::dtype::{DType, Nullability, PType, StructFields};
-    use vortex_array::expr::{ExactBoundExpr, eq, get_item, lit, root};
-
+    use vortex_expr::{ExactBoundExpr, eq, get_item, lit, root};
     /// Reaching the cap clears the memo before the next insert, so it never
     /// holds more than `cap` entries.
     #[test]

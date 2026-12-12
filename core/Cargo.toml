@@ -22,6 +22,8 @@ vortex-mask.workspace = true
 vortex-layout.workspace = true
 vortex-edition.workspace = true
 vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-aggregates.workspace = true
 vortex-file.workspace = true
 vortex-scan.workspace = true
 vortex-buffer.workspace = true
@@ -105,9 +107,6 @@ harness = false
 
 [[test]]
 name = "bench_dataset"
-
-[[test]]
-name = "experimental_patched"
 
 [[test]]
 name = "replace_mapped_store"
