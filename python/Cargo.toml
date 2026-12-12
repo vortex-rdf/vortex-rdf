@@ -28,6 +28,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 futures = { workspace = true }
 pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }
 vortex-buffer.workspace = true
+# Fast hasher for the address-keyed map that shares a decoded chunk's
+# repeated terms as one Python string, as core hashes its code-keyed maps.
+rustc-hash = "2.1.3"
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"

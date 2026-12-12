@@ -72,11 +72,11 @@ split at its mask. The streams read such a view the same way, a split at a
 time as they are pulled. The chunk stream is the form for a match consumed
 incrementally or of unknown size, and the bindings reach it through
 `match_code_chunks` (Python) and `matchCodeChunks` (JS and Java), and
-Java's `iterateQuads`, Python's `iter_quads` and JS's `match()` as terms, a
-chunk decoded at a time. A Python `match_codes` call given a cancel token
-returns its result when its gather completes before the cancel is observed,
-and raises `Cancelled` when the token is cancelled before the call or while
-the call waits for data.
+Java's `iterateQuads`, Python's `iter_quads` and `match_column_chunks` and
+JS's `match()` as terms, a chunk decoded at a time. A Python `match_codes`
+call given a cancel token returns its result when its gather completes
+before the cancel is observed, and raises `Cancelled` when the token is
+cancelled before the call or while the call waits for data.
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes), and streams through
