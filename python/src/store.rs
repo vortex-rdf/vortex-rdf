@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::num::NonZero;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -6,17 +5,19 @@ use std::sync::{Arc, LazyLock};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
+use rustc_hash::FxHashMap;
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{
-    DictReader, SharedQuad, TermCode, VortexRdfError as CoreError, VortexRdfStore as CoreStore,
+    DictReader, QuadColumn, SharedQuad, TermCode, VortexRdfError as CoreError,
+    VortexRdfStore as CoreStore,
 };
 
 use crate::batch::Batch;
 use crate::cancel::Token;
 use crate::dict::{TermDict, decode_slice};
 use crate::iterators::{
-    Answers, CodeChunks, CodeColumns, ProbeAnswers, ProbeColumns, QuadIterator, chunk_columns,
-    code_columns, every_column,
+    Answers, CodeChunks, CodeColumns, ColumnChunks, ProbeAnswers, ProbeColumns, QuadIterator,
+    chunk_columns, code_columns, every_column,
 };
 use crate::probes::{narrowed_probe, parse_probes};
 use crate::{CancelToken, RUNTIME, VortexRdfError, cancelled, detached, py_err, raced, settled};
@@ -80,71 +81,133 @@ type StringColumns = (
 /// A `None` term is a matched row carrying a code the store's dictionary
 /// cannot resolve; unequal column lengths are a match that produced ragged
 /// columns. Both indicate an inconsistent store, and either would otherwise
-/// surface as a silently wrong result set.
-fn resolve_columns(columns: [Vec<Option<Py<PyString>>>; 4]) -> PyResult<[Vec<Py<PyString>>; 4]> {
-    let rows = columns[0].len();
+/// surface as a silently wrong result set. `first_row` is the match's row
+/// of the columns' first, so the error names a row of the whole match.
+fn resolve_columns(
+    columns: Vec<Vec<Option<Py<PyString>>>>,
+    first_row: usize,
+) -> PyResult<Vec<Vec<Py<PyString>>>> {
+    let rows = columns.first().map_or(0, Vec::len);
     if columns.iter().any(|c| c.len() != rows) {
         return Err(VortexRdfError::new_err(format!(
             "matched code columns have unequal lengths: {:?}",
             columns.iter().map(Vec::len).collect::<Vec<_>>()
         )));
     }
-    let resolved = |column: Vec<Option<Py<PyString>>>| {
-        column
-            .into_iter()
-            .enumerate()
-            .map(|(row, term)| {
-                term.ok_or_else(|| {
-                    VortexRdfError::new_err(format!(
-                        "matched row {row} has a term code outside the store dictionary"
-                    ))
+    columns
+        .into_iter()
+        .map(|column| {
+            column
+                .into_iter()
+                .enumerate()
+                .map(|(row, term)| {
+                    term.ok_or_else(|| {
+                        VortexRdfError::new_err(format!(
+                            "matched row {} has a term code outside the store dictionary",
+                            first_row + row
+                        ))
+                    })
                 })
-            })
-            .collect::<PyResult<Vec<_>>>()
-    };
-    let [s, p, o, g] = columns;
-    Ok([resolved(s)?, resolved(p)?, resolved(o)?, resolved(g)?])
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .collect()
 }
 
 /// A chunk of matched code columns decoded through `reader` into Python
-/// strings, a column each; a code outside the dictionary, or columns of
-/// unequal length, raise (see [`resolve_columns`]).
+/// strings, a column per buffer, in order; a code outside the dictionary, or
+/// columns of unequal length, raise (see [`resolve_columns`]), naming the
+/// row from `first_row`, the match's row of the chunk's first.
 pub(crate) fn decoded_columns(
     py: Python<'_>,
     reader: &DictReader,
-    codes: &[Buffer<TermCode>; 4],
-) -> PyResult<[Vec<Py<PyString>>; 4]> {
-    resolve_columns([
-        decode_slice(py, reader, &codes[0])?,
-        decode_slice(py, reader, &codes[1])?,
-        decode_slice(py, reader, &codes[2])?,
-        decode_slice(py, reader, &codes[3])?,
-    ])
+    codes: &[Buffer<TermCode>],
+    first_row: usize,
+) -> PyResult<Vec<Vec<Py<PyString>>>> {
+    resolve_columns(
+        codes
+            .iter()
+            .map(|column| decode_slice(py, reader, column))
+            .collect::<PyResult<_>>()?,
+        first_row,
+    )
 }
 
-/// Shared-string rows as Python strings, a column each, one Python string
-/// for every row that shares a term.
-pub(crate) fn shared_columns(py: Python<'_>, rows: &[SharedQuad]) -> [Vec<Py<PyString>>; 4] {
+/// Shared-string rows as Python strings, a column per entry of `columns`, in
+/// order, one Python string for every row and column that shares a term.
+pub(crate) fn shared_columns(
+    py: Python<'_>,
+    rows: &[SharedQuad],
+    columns: &[QuadColumn],
+) -> Vec<Vec<Py<PyString>>> {
     // Intern by `Arc` address: `rows` holds every `Arc` for the whole
-    // loop, so an address identifies one term. A strong count of one means
-    // no other row shares the term, so it skips the map.
-    let mut interned: HashMap<usize, Py<PyString>> = HashMap::new();
-    let mut out: [Vec<Py<PyString>>; 4] = std::array::from_fn(|_| Vec::with_capacity(rows.len()));
-    for row in rows {
-        for (column, term) in out.iter_mut().zip([&row.s, &row.p, &row.o, &row.g]) {
-            if Arc::strong_count(term) == 1 {
-                column.push(PyString::new(py, term).unbind());
-                continue;
+    // loop, so an address identifies one term.
+    let mut interned: FxHashMap<usize, Py<PyString>> = FxHashMap::default();
+    if columns == QuadColumn::ALL {
+        // Every position in order, as every read but a chunked one naming
+        // fewer columns asks: one pass over the rows, a row's four terms in
+        // turn. The passes below would give the same columns; this branch is
+        // only faster, by 0.2-0.5% of a Default-layout read's instructions
+        // (1,024-row predicate scans, against the four passes).
+        let mut out: [Vec<Py<PyString>>; 4] =
+            std::array::from_fn(|_| Vec::with_capacity(rows.len()));
+        for row in rows {
+            for (column, term) in out.iter_mut().zip([&row.s, &row.p, &row.o, &row.g]) {
+                column.push(shared_term(py, &mut interned, term));
             }
-            let key = Arc::as_ptr(term) as *const u8 as usize;
-            let py_term = interned
-                .entry(key)
-                .or_insert_with(|| PyString::new(py, term).unbind())
-                .clone_ref(py);
-            column.push(py_term);
         }
+        return out.into();
     }
-    out
+    // Any other choice a column at a time, by a loop that knows its
+    // position, so no term pays for picking it.
+    columns
+        .iter()
+        .map(|column| match column {
+            QuadColumn::S => shared_column(py, rows, &mut interned, |row| &row.s),
+            QuadColumn::P => shared_column(py, rows, &mut interned, |row| &row.p),
+            QuadColumn::O => shared_column(py, rows, &mut interned, |row| &row.o),
+            QuadColumn::G => shared_column(py, rows, &mut interned, |row| &row.g),
+        })
+        .collect()
+}
+
+/// The terms `term` picks out of `rows`, as Python strings interned in
+/// `interned` (see [`shared_columns`]).
+fn shared_column(
+    py: Python<'_>,
+    rows: &[SharedQuad],
+    interned: &mut FxHashMap<usize, Py<PyString>>,
+    term: impl Fn(&SharedQuad) -> &Arc<str>,
+) -> Vec<Py<PyString>> {
+    rows.iter()
+        .map(|row| shared_term(py, interned, term(row)))
+        .collect()
+}
+
+/// `term` as a Python string: a new one when no other row or column holds
+/// its `Arc` (a strong count of one), so it skips the map, else the one
+/// `interned` keeps for its address.
+#[inline(always)]
+fn shared_term(
+    py: Python<'_>,
+    interned: &mut FxHashMap<usize, Py<PyString>>,
+    term: &Arc<str>,
+) -> Py<PyString> {
+    if Arc::strong_count(term) == 1 {
+        return PyString::new(py, term).unbind();
+    }
+    let key = Arc::as_ptr(term) as *const u8 as usize;
+    interned
+        .entry(key)
+        .or_insert_with(|| PyString::new(py, term).unbind())
+        .clone_ref(py)
+}
+
+/// `columns` as the four columns of `(s, p, o, g)`, which the caller asked
+/// for; any other count is a bug.
+pub(crate) fn four_columns<T>(columns: Vec<T>) -> [T; 4] {
+    columns
+        .try_into()
+        .unwrap_or_else(|columns: Vec<T>| panic!("{} columns, not four", columns.len()))
 }
 
 /// `batch_rows` as a chunk's most rows; zero raises `ValueError`.
@@ -200,10 +263,9 @@ impl VortexRdfStore {
         // file; the match itself still decides, so fall through when it
         // declines.
         if let Some(reader) = self.store.dict_reader()
-            && let Some([subjects, predicates, objects, graphs]) =
-                detached(py, || probe_codes(&self.store, &probe))?
+            && let Some(codes) = detached(py, || probe_codes(&self.store, &probe))?
         {
-            return decoded_columns(py, &reader, &[subjects, predicates, objects, graphs]);
+            return decoded_columns(py, &reader, &codes, 0).map(four_columns);
         }
 
         // The matched quads with shared-string terms: each distinct term of a
@@ -211,7 +273,7 @@ impl VortexRdfStore {
         let rows = detached(py, || async {
             self.store.run_probe(&probe).await?.shared_quads_vec().await
         })?;
-        Ok(shared_columns(py, &rows))
+        Ok(four_columns(shared_columns(py, &rows, &QuadColumn::ALL)))
     }
 }
 
@@ -447,6 +509,52 @@ impl VortexRdfStore {
     ) -> PyResult<StringColumns> {
         let [subjects, predicates, objects, graphs] = self.matched_columns(py, s, p, o, g)?;
         Ok((subjects, predicates, objects, graphs))
+    }
+
+    /// [`Self::match_columns`] in chunks: an iterator ([`ColumnChunks`])
+    /// whose `__next__` pulls the next chunk of at most `batch_rows` rows, in
+    /// `match_columns`' order and spelling, as a tuple of one list of
+    /// N-Triples strings per name in `columns` (`"s"`, `"p"`, `"o"`, `"g"`,
+    /// in the order given), so it holds about one chunk's terms. Like
+    /// `match_columns` it is available on every layout: a Dictionary store's
+    /// chunks are the named code columns decoded through its dictionary, any
+    /// other store's rows are decoded to terms and the named columns taken
+    /// from them. This call matches the pattern; each chunk is read when the
+    /// iteration reaches it. With a `cancel` token this call and every pull
+    /// race it ([`CancelToken`]). `batch_rows == 0`, no column, an unknown
+    /// name or a malformed term raises `ValueError`.
+    // The parameters are the Python signature: a pattern and the chunk shape.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        s=None, p=None, o=None, g=None, *, columns=every_column(), batch_rows=65536, cancel=None
+    ))]
+    fn match_column_chunks(
+        &self,
+        py: Python<'_>,
+        s: Option<&str>,
+        p: Option<&str>,
+        o: Option<&str>,
+        g: Option<&str>,
+        columns: Vec<String>,
+        batch_rows: usize,
+        cancel: Option<&Bound<'_, CancelToken>>,
+    ) -> PyResult<ColumnChunks> {
+        let probe = Probe::parse(s, p, o, g).map_err(py_err)?;
+        let columns = chunk_columns(&columns)?;
+        check_batch_rows(batch_rows)?;
+        let token = token_of(cancel)?;
+        let store = self.store.clone();
+        let dict = store.dict_reader();
+        let pulls = token.clone();
+        raced(py, token.as_ref(), async move {
+            ColumnChunks::open(
+                store.run_probe(&probe).await?,
+                dict,
+                columns,
+                batch_rows,
+                pulls,
+            )
+        })
     }
 
     /// The store's term dictionary, or `None` for a non-Dictionary layout. A

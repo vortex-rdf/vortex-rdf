@@ -335,6 +335,26 @@ class CodeChunks:
         """The most rows a chunk holds."""
         ...
 
+class ColumnChunks:
+    """The chunks of `VortexRdfStore.match_column_chunks`: `match_columns`'
+    rows, in its order and spelling, in chunks of at most `batch_rows` rows.
+    Each `__next__` pulls one chunk with the GIL released and returns one
+    list of N-Triples strings per name in `columns`, in that order. The end
+    of the match, an error or a cancelled `CancelToken` (`Cancelled`) ends
+    the iteration; every later `__next__` raises ``StopIteration``. Several
+    threads may pull one iterator: each chunk goes to one of them."""
+
+    def __iter__(self) -> "ColumnChunks": ...
+    def __next__(self) -> Tuple[List[str], ...]: ...
+    @property
+    def columns(self) -> Tuple[str, ...]:
+        """The names of the columns each chunk holds, in order."""
+        ...
+    @property
+    def batch_rows(self) -> int:
+        """The most rows a chunk holds."""
+        ...
+
 class QuadIterator:
     """The quads of `VortexRdfStore.iter_quads`: `get_quads`' rows, in its order and spelling, read a
     chunk of at most `batch_rows` rows at a time. A `__next__` that has used up its chunk pulls the next
@@ -348,13 +368,16 @@ class QuadIterator:
 class CancelToken:
     """A cancel token for one query's long calls: passed as ``cancel=`` to
     `VortexRdfStore.match_codes`, `count_quads`, `match_codes_many`,
-    `count_quads_many`, `match_code_chunks` and `iter_quads`, it stops them from any
-    thread. A call or pull still in progress when the token is cancelled
-    stops at its next wait for data (on file, the next split boundary) and
-    raises `Cancelled`; one that finishes without waiting again (in memory,
-    a chunk's or a probe's gather) returns its result, and the next call or
-    pull given the token raises `Cancelled`. Cancelling is final. Without a
-    token those calls run on the calling thread, unraced."""
+    `count_quads_many`, `match_code_chunks`, `iter_quads` and
+    `match_column_chunks`, it stops them from any thread. A call or pull
+    still in progress when the token is cancelled stops at its next wait
+    for data (on file, the next split boundary) and raises `Cancelled`; one
+    that finishes without waiting again (in memory, a chunk's or a probe's
+    gather) returns its result, and the next call or pull given the token
+    raises `Cancelled`. `iter_quads` and `match_column_chunks` turn a
+    pulled chunk into strings unraced, so a cancel then is raised by the
+    next pull. Cancelling is final. Without a token those calls run on the
+    calling thread, unraced."""
 
     def __init__(self) -> None: ...
     def cancel(self) -> None:
@@ -541,6 +564,31 @@ class VortexRdfStore:
         g: Optional[str] = None,
     ) -> Tuple[List[str], List[str], List[str], List[str]]:
         """The same rows as `get_quads`, as four parallel columns."""
+        ...
+    def match_column_chunks(
+        self,
+        s: Optional[str] = None,
+        p: Optional[str] = None,
+        o: Optional[str] = None,
+        g: Optional[str] = None,
+        *,
+        columns: Sequence[str] = ("s", "p", "o", "g"),
+        batch_rows: int = 65536,
+        cancel: Optional[CancelToken] = None,
+    ) -> ColumnChunks:
+        """`match_columns` in chunks: an iterator (`ColumnChunks`) of at most
+        `batch_rows` rows a chunk, in `match_columns`' order and spelling,
+        each chunk one list of N-Triples strings per name in `columns`
+        (``"s"``, ``"p"``, ``"o"``, ``"g"``, in the order given; a name given
+        twice is read once, into two lists of the same strings). A chunk's
+        lists keep all its strings until the chunk is let go, so at the same
+        `batch_rows` a read peaks up to about twice as high as `iter_quads`';
+        ``batch_rows=16384`` peaks below `iter_quads` at its default.
+        Available on every layout, as `match_columns` is. This call matches
+        the pattern; each chunk is read when the iteration reaches it. With a
+        `cancel` token this call and every pull race it (`CancelToken`).
+        ``batch_rows=0``, no column, an unknown name or a malformed term
+        raises ``ValueError``."""
         ...
 
 def engine_counters() -> Dict[str, int]:
