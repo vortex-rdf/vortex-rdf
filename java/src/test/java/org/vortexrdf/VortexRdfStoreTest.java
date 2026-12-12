@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -122,7 +123,7 @@ class VortexRdfStoreTest {
 				kinds += r.end() - r.start();
 			}
 			assertEquals(dict.encode(""), ranges.defaultGraph());
-			assertEquals(terms, kinds + (ranges.defaultGraph() == VortexRdfStore.NONE ? 0 : 1));
+			assertEquals(terms, kinds + (ranges.defaultGraph() == VortexRdfStore.ABSENT ? 0 : 1));
 
 			Set<String> distinct = new TreeSet<>();
 			for (String[] q : quads) {
@@ -133,14 +134,14 @@ class VortexRdfStoreTest {
 			for (int i = 0; i < codes.length; i++) {
 				String t = spellings.get(i);
 				codes[i] = dict.encode(t);
-				assertNotEquals(VortexRdfStore.NONE, codes[i], t);
+				assertNotEquals(VortexRdfStore.ABSENT, codes[i], t);
 				assertEquals(t, dict.decode(codes[i]));
 				TermDictionary.CodeRange kind = t.startsWith("\"") ? ranges.literals()
 						: t.startsWith("_:") ? ranges.blanks() : ranges.iris();
 				assertEquals(!t.isEmpty(), kind.contains(codes[i]), t);
 			}
 			assertArrayEquals(spellings.toArray(new String[0]), dict.decodeMany(codes));
-			assertEquals(VortexRdfStore.NONE, dict.encode("<http://example.org/absent>"));
+			assertEquals(VortexRdfStore.ABSENT, dict.encode("<http://example.org/absent>"));
 			assertNull(dict.decode(terms + 5));
 			assertNull(dict.decode(VortexRdfStore.NONE));
 			assertArrayEquals(new String[] { spellings.get(0), null, null },
@@ -151,9 +152,8 @@ class VortexRdfStoreTest {
 				Set<String> want = scan(p);
 				long[] pattern = new long[4];
 				for (int i = 0; i < 4; i++) {
-					// An absent term: a code past the dictionary, not NONE, which would free the position.
-					long code = p[i] == null ? VortexRdfStore.NONE : dict.encode(p[i]);
-					pattern[i] = p[i] != null && code == VortexRdfStore.NONE ? terms + 7 : code;
+					// An absent term's code is ABSENT, which matches nothing.
+					pattern[i] = p[i] == null ? VortexRdfStore.NONE : dict.encode(p[i]);
 				}
 				String tag = name + " " + Arrays.toString(p);
 				assertEquals(want.size(), store.countCodes(pattern[0], pattern[1], pattern[2], pattern[3]), tag);
@@ -200,7 +200,7 @@ class VortexRdfStoreTest {
 				assertEquals(emoji, row[2]);
 			}
 			long code = store.dictionary().get().encode(emoji);
-			assertNotEquals(VortexRdfStore.NONE, code);
+			assertNotEquals(VortexRdfStore.ABSENT, code);
 			assertEquals(emoji, store.dictionary().get().decode(code));
 		}
 	}
@@ -236,16 +236,16 @@ class VortexRdfStoreTest {
 	@Test
 	void callersMistakesAreReportedNotAnswered() {
 		try (VortexRdfStore store = open("dictionary", false); VortexRdfStore flat = open("default", false)) {
-			VortexException subject = assertThrows(VortexException.class,
+			IllegalArgumentException subject = assertThrows(IllegalArgumentException.class,
 					() -> store.count("\"a literal\"", null, null, null));
 			assertTrue(subject.getMessage().contains("pattern subject"), subject.getMessage());
-			VortexException predicate = assertThrows(VortexException.class,
+			IllegalArgumentException predicate = assertThrows(IllegalArgumentException.class,
 					() -> store.quads(null, "not a term", null, null));
 			assertTrue(predicate.getMessage().contains("pattern predicate"), predicate.getMessage());
 
 			assertTrue(flat.dictionary().isEmpty());
 			VortexException none = assertThrows(VortexException.class,
-					() -> flat.countCodes(VortexRdfStore.NONE, VortexRdfStore.NONE, VortexRdfStore.NONE, VortexRdfStore.NONE));
+					() -> flat.countCodes(0, VortexRdfStore.NONE, VortexRdfStore.NONE, VortexRdfStore.NONE));
 			assertTrue(none.getMessage().contains("no term dictionary"), none.getMessage());
 
 			// A literal's code as a subject cannot match: no rows, no error.
@@ -264,7 +264,7 @@ class VortexRdfStoreTest {
 			ByteBuffer good = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
 			assertThrows(IllegalArgumentException.class, () -> store.matchCodes(-1, -1, -1, -1, -1, good, 2));
 		}
-		assertThrows(VortexException.class, () -> VortexRdfStore.open(fixtures.resolve("missing.vortex")));
+		assertThrows(UncheckedIOException.class, () -> VortexRdfStore.open(fixtures.resolve("missing.vortex")));
 	}
 
 	@Test

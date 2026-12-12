@@ -157,7 +157,7 @@ async fn test_dict_reader_survives_from_bytes() {
         "the snapshot and the reader are handles on one dictionary"
     );
 
-    let gathered = adopted.code_columns_gathered().await.unwrap().unwrap();
+    let gathered = adopted.code_columns_gathered().await.unwrap();
     let mut rows = decoded_rows(&gathered, &dict).await;
     rows.sort();
     assert_eq!(rows, expected_rows(&quads, |_| true));
@@ -167,7 +167,7 @@ async fn test_dict_reader_survives_from_bytes() {
     let p0 = iri("p0");
     let matched = matched_view(&adopted, None, Some(&p0), None, None).await;
     assert_eq!(served_component(&matched), Some("index:posg"));
-    let matched_codes = matched.code_columns_gathered().await.unwrap().unwrap();
+    let matched_codes = matched.code_columns_gathered().await.unwrap();
     let mut rows = decoded_rows(&matched_codes, &dict).await;
     rows.sort();
     assert_eq!(rows, expected_rows(&quads, |i| quads[i].predicate == p0));

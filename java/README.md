@@ -5,7 +5,7 @@ Java bindings for [Vortex-RDF](https://github.com/vortex-rdf/vortex-rdf), a colu
 
 They are a thin layer over the Rust core, for any JVM program that wants to query a store: a JNI library (`libvortex_rdf_jni`, this crate) and the small `org.vortexrdf` API on top of it. They are not tied to a query engine; `vortex-qendpoint`, a separate repository, is one integration built on them: it serves a store through qEndpoint (RDF4J) in place of an HDT file.
 
-Requires Java 17 or later. The API is `org.vortexrdf.VortexRdfStore`, with `TermDictionary` for term codes and `QuadIterator` and `CodeChunks` for streaming a match; every class is documented in its Javadoc.
+Requires Java 17 or later. The API is `org.vortexrdf.VortexRdfStore`, read by `Probe`s, with `TermDictionary` for term codes and `QuadIterator` and `CodeChunks` for streaming a match; every class is documented in its Javadoc.
 
 ## Install
 
@@ -65,7 +65,7 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
 
 ## Reading quads
 
-A pattern has four positions, `(s, p, o, g)`; a `null` position is free. Terms are N-Triples spellings (`<iri>`, `_:b0`, `"lit"@en`, `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`); the graph of a quad in the default graph is the empty string `""`, which is also how a pattern selects it. A malformed term raises `VortexException` whose message names the position (`pattern subject: …`); a store that does not open or read, or a call its layout cannot serve, raises the same.
+A pattern has four positions, `(s, p, o, g)`; a `null` position is free. Terms are N-Triples spellings (`<iri>`, `_:b0`, `"lit"@en`, `"3"^^<http://www.w3.org/2001/XMLSchema#integer>`); the graph of a quad in the default graph is the empty string `""`, which is also how a pattern selects it.
 
 ```java
 store.layout();                      // "dictionary" | "default" | "typed-object"
@@ -77,53 +77,77 @@ store.iterateQuads(s, p, o, g);      // QuadIterator: the same rows, read a chun
 
 They work on every layout, with identical results. `quads` is served from the term-code columns where the store has them and from the matched quads otherwise. Each row is its own `String[4]`, which the caller may change; terms cross from the native library in chunks of up to 65,536 rows, and the rows of a chunk that hold the same term share one `String`.
 
+Failures are unchecked and typed by their cause:
+
+- A malformed argument raises `IllegalArgumentException`: a malformed term among them, whose message names its position (`pattern subject: …`).
+- A file that cannot be opened or read raises `UncheckedIOException`, its cause the `IOException`.
+- A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as does a file that is not a valid store.
+
+## Probes
+
+Every read takes a `Probe`: the pattern, each position free, a term or a term code ([below](#term-codes-low-level)), and what to keep of its match. The pattern forms above are a probe of four terms. A probe is a value: each method answers a new one, so one probe can be shared and reused.
+
+```java
+import org.vortexrdf.Probe;
+import org.vortexrdf.Probe.Position;
+
+Probe names = Probe.of(null, "<http://xmlns.com/foaf/0.1/name>", null, null);
+store.count(names);                                     // the same reads take a probe
+store.quads(names.offset(20).limit(10));                // rows 20 to 29 of the match, in its order
+store.count(names.limit(1)) > 0;                        // whether any quad matches, reading at most one row
+store.countMany(List.of(names, Probe.of(alice, null, null, null)));  // long[], counted together
+```
+
+- `offset(rows)` and `limit(rows)` cut the match after its keeps: the rows of one probe come in the same order on every call, so windows page through it.
+- `keep(position, codes...)` keeps the rows whose code at that position is one of the codes, and `keepRange(position, start, end)` those whose code is from `start` to `end`, exclusive: a term kind (`TermDictionary.ranges()`) is one such range. Keeps need a store with a term dictionary and apply in order.
+- `countMany` counts several probes in one call, each as a task of its own on the library's threads, so a file store overlaps their reads. Every probe is checked before any is counted. At most a lookahead of them run at a time, twice the processors and at least 64 by default; `countMany(probes, lookahead, cancel)` sets a smaller one for heavy scan probes.
+
 ## Term codes (low-level)
 
-A store of the `dictionary` layout keeps each term once in a sorted dictionary and its columns hold integer **term codes**. A query engine that holds codes (a join's per-binding lookup, say) can ask for a pattern of codes and skip the terms altogether.
+A store of the `dictionary` layout keeps each term once in a sorted dictionary and its columns hold integer **term codes**. A query engine that holds codes (a join's per-binding lookup, say) can bind a probe's positions to codes and skip the term lookups altogether; a probe may mix terms and codes.
 
-- A code is a non-negative `long`.
-- `VortexRdfStore.NONE` (`-1`) is a free position of a pattern.
-- `encode` answers that same `NONE` for a term the store lacks. Check its answer before putting it into a pattern: there `NONE` is a free position, so an absent term would match every quad.
+- A code is a non-negative `long`; a negative one, such as `VortexRdfStore.NONE` (`-1`), is a free position.
+- `encode` answers `VortexRdfStore.ABSENT` for a term the store lacks: a code past every dictionary, which matches nothing, so it can go into a probe as it is.
 
-These calls raise `VortexException` on a store without a dictionary, which `store.dictionary()` tells in advance.
+A code or a keep raises `VortexException` on a store without a dictionary, which `store.dictionary()` tells in advance; so do `matchCodes` and `matchCodeChunks`, which hand out codes. A count of a pattern with every position free reads no code, and answers on every layout.
 
 ```java
 TermDictionary dict = store.dictionary().orElseThrow();       // absent for other layouts
-long name = dict.encode("<http://xmlns.com/foaf/0.1/name>");  // code of a term, or NONE
+long name = dict.encode("<http://xmlns.com/foaf/0.1/name>");  // code of a term, or ABSENT
 dict.decode(name);                                            // N-Triples spelling, or null past the dictionary
 dict.decodeMany(codes);                                       // a whole column, its distinct terms once a chunk
 dict.ranges().literals().contains(code);                      // a code's term kind: literals, IRIs or blank nodes
 
-if (name != VortexRdfStore.NONE) {                            // the store holds the term
-    long n = store.countCodes(VortexRdfStore.NONE, name, VortexRdfStore.NONE, VortexRdfStore.NONE);
+Probe byName = Probe.of(null, null, null, null).with(Position.PREDICATE, name);  // or Probe.ofCodes(NONE, name, NONE, NONE)
+long n = store.count(byName);
 
-    ByteBuffer rows = ByteBuffer.allocateDirect(4096 * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
-    int got = store.matchCodes(VortexRdfStore.NONE, name, VortexRdfStore.NONE, VortexRdfStore.NONE, 0, rows, 4096);
-    for (int i = 0; i < got; i++) {
-        long s = rows.getLong(i * VortexRdfStore.ROW_BYTES), o = rows.getLong(i * VortexRdfStore.ROW_BYTES + 16);
-    }
+ByteBuffer rows = ByteBuffer.allocateDirect(4096 * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
+int got = store.matchCodes(byName, rows, 4096);                // the first 4096 rows at most
+for (int i = 0; i < got; i++) {
+    long s = rows.getLong(i * VortexRdfStore.ROW_BYTES), o = rows.getLong(i * VortexRdfStore.ROW_BYTES + 16);
+}
 
-    try (CodeChunks chunks = store.matchCodeChunks(VortexRdfStore.NONE, name, VortexRdfStore.NONE, VortexRdfStore.NONE)) {
-        for (int n; (n = chunks.next(rows, 4096)) > 0; ) {          // the whole match, up to 4096 rows a call
-            // rows 0 .. n-1 of the buffer, as above
-        }
+try (CodeChunks chunks = store.matchCodeChunks(byName)) {
+    for (int k; (k = chunks.next(rows, 4096)) > 0; ) {         // the whole match, up to 4096 rows a call
+        // rows 0 .. k-1 of the buffer, as above
     }
 }
 ```
 
-`matchCodes` fills a reusable, writable direct buffer with `(s, p, o, g)` codes, four longs per row, from its start.
+`matchCodes` fills a reusable, writable direct buffer with `(s, p, o, g)` codes, four longs per row, from its start: the probe's rows, at most as many as the call asks for.
 
-- A match can be read in windows by passing the offset. Every window of one pattern comes in the same row order, but each call finds its window anew.
+- A match can be read in windows by the probe's offset. Every window of one probe comes in the same row order, but each call finds its window anew.
 - `matchCodeChunks` reads a whole match into the same kind of buffer, the next rows each call, with no offset to keep, and reads each row once; close it, or drain it, when done. Read a long match this way rather than in windows.
-- A pattern that cannot match gives no rows, not an error: a code past the dictionary, or a literal in the subject position.
+- A pattern that cannot match gives no rows, not an error: `ABSENT`, a code past the dictionary, or a literal in the subject position.
+- `countCodes(s, p, o, g)`, `matchCodes(s, p, o, g, offset, out, maxRows)` and `matchCodeChunks(s, p, o, g)` read the probe `Probe.ofCodes(s, p, o, g)`.
 
-When a file store can locate the pattern's rows by binary search (a prefix of the quad table's `(s, p, o, g)` order, or with `secondary-by-copy` the predicate- and object-led orders), a code lookup is one located run with no dictionary search; it takes the general path otherwise, and returns the same rows. A pattern with a bound slot past the located prefix (a bound graph after a free position) checks the run's rows against it, a zone at a time: the file's statistics settle most zones whole (none of their rows hold the graph, or all do), so a count reads only the zones holding the graph among other graphs, on their encoding, and a window reads only those zones' rows. A first window that the run's first 4,096 rows fill, such as a 64-row first page, is read from those rows without asking the statistics. Every `matchCodes` window still finds its place anew, while `matchCodeChunks` reads each row it checks once.
+When a store can locate a probe's rows by binary search, a probe binding codes alone, with no keep, is one located run with no dictionary search: a prefix of the quad table's `(s, p, o, g)` order, or with `secondary-by-copy` the predicate- and object-led orders, in a file or in memory. Any other probe takes the general match, which returns the same rows. A pattern with a bound slot past the located prefix (a bound graph after a free position) checks the run's rows against it, a zone at a time: the store's statistics settle most zones whole (none of their rows hold the graph, or all do), so a count reads only the zones holding the graph among other graphs, on their encoding, and a window reads only those zones' rows. A first window that the run's first 4,096 rows fill, such as a 64-row first page, is read from those rows without asking the statistics. Every `matchCodes` window still finds its place anew, while `matchCodeChunks` reads each row it checks once.
 
-For measurements, three switches are read once when the native library loads: `VORTEX_RDF_LOCATE=0` makes every code lookup take the general path, `VORTEX_RDF_ZONES=0` makes a located run check every row instead of deciding zones from the file's statistics, and leaves the general match's zone pruning to the bounds, without the recorded graphs, and `VORTEX_RDF_COUNTERS=1` makes `VortexRdfStore.engineCounters()` count the encoded-search work (leaves searched encoded or decoded, probes, gathers, equality scans), a located run's zone decisions (`zone_column`, `zone_none`, `zone_all`, `zone_recorded`, `zone_counted`) and the rows it reads to check (`check_read`); all zero without it.
+For measurements, three switches are read once when the native library loads: `VORTEX_RDF_LOCATE=0` makes every probe of codes take the general match, `VORTEX_RDF_ZONES=0` makes a located run check every row instead of deciding zones from the store's statistics, and leaves the general match's zone pruning to the bounds, without the recorded graphs, and `VORTEX_RDF_COUNTERS=1` makes `VortexRdfStore.engineCounters()` count the encoded-search work (leaves searched encoded or decoded, probes, gathers, equality scans), a located run's zone decisions (`zone_column`, `zone_none`, `zone_all`, `zone_recorded`, `zone_counted`) and the rows it reads to check (`check_read`); all zero without it.
 
 ## Streaming a match
 
-`quads` returns a whole match at once. `iterateQuads` reads it a chunk at a time instead, so a long match never sits in memory whole and a caller that stops early reads no more of it:
+`quads` returns a whole match at once, read to the end. `iterateQuads` reads it a chunk at a time instead, so a long match never sits in memory whole and a caller that stops early reads no more of it:
 
 ```java
 try (QuadIterator rows = store.iterateQuads(null, "<http://xmlns.com/foaf/0.1/name>", null, null)) {
@@ -137,9 +161,24 @@ try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  /
 }
 ```
 
-The pattern is checked and matched when `iterateQuads` is called, so a malformed term raises there; the rows are read as the iterator is pulled, at most `batchRows` at a time: a smaller batch brings the first rows sooner, at the cost of more native calls over the whole match. `matchCodeChunks`, shown under [Term codes](#term-codes-low-level), does the same for a pattern of codes: each `next(out, maxRows)` writes the next rows into the buffer as `matchCodes` writes them, and returns 0 once the match is spent.
+The probe is checked and matched when `iterateQuads` is called, so a malformed term raises there; the rows are read as the iterator is pulled, at most `batchRows` at a time: a smaller batch brings the first rows sooner, at the cost of more native calls over the whole match. `matchCodeChunks`, shown under [Term codes](#term-codes-low-level), does the same for the rows' codes: each `next(out, maxRows)` writes the next rows into the buffer as `matchCodes` writes them, and returns 0 once the match is spent.
 
-Both read a match in the order `quads` and `matchCodes` return it: base row order, `(s, p, o, g)`, except on a pattern a `secondary-by-copy` index serves, read in that index's order (a predicate's rows by object, then subject). The order is the same on every call.
+Both read a match in the order `quads` and `matchCodes` return it: base row order, `(s, p, o, g)`, except on a pattern a `secondary-by-copy` index serves, read in that index's order (a predicate's rows by object, then subject). The order is the same on every call, and a probe's keeps and window apply to it.
+
+## Cancelling reads
+
+```java
+import org.vortexrdf.CancelToken;
+
+CancelToken cancel = new CancelToken();
+long[] counts = store.countMany(probes, 64, cancel);       // every read a query makes can share one token
+try (QuadIterator rows = store.iterateQuads(names, 65_536, cancel)) {
+    // ...
+}
+cancel.cancel();                                         // from any thread: the reads racing it stop
+```
+
+`count`, `countMany`, `matchCodes`, `iterateQuads` and `matchCodeChunks` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
 
 ## Threads, memory and lifetime
 

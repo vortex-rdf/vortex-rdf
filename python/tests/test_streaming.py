@@ -226,6 +226,29 @@ def test_iter_quads_reads_a_chunk_at_a_time(backend):
             next(quads)
 
 
+def test_iter_quads_pulled_from_two_threads(store):
+    """Two threads draining one iterator get every row once between them,
+    neither raising nor waiting forever on the other."""
+    quads = store.iter_quads(batch_rows=1)
+    pulled = [[], []]
+    raised = []
+
+    def drain(out):
+        try:
+            out.extend(quads)
+        except Exception as error:  # noqa: BLE001 - the test reports it
+            raised.append(error)
+
+    threads = [threading.Thread(target=drain, args=(out,)) for out in pulled]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads)
+    assert raised == []
+    assert sorted(pulled[0] + pulled[1]) == sorted(store.get_quads())
+
+
 def test_iter_quads_cancelled_before_its_first_pull(store):
     """A token cancelled after the call and before the first pull raises
     `Cancelled` there, and the iterator is then spent."""

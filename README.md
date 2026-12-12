@@ -99,6 +99,8 @@ vortex-rdf-cli deserialize -i data.vortex -o data.nq                            
 
 # Match graph patterns over Vortex-RDF stores
 vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows"       # matches to stdout as N-Quads
+vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows" --offset 10 --limit 5   # a window of them
+vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows" --count                # how many match
 # --layout: default | typed-object | dictionary    --indexes (repeatable): secondary-by-copy | secondary-by-reference
 
 # Any command takes RUST_LOG for detailed debug logs timing the path used to resolve

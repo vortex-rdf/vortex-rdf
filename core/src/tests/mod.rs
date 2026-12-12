@@ -16,6 +16,7 @@ mod builders;
 mod chained;
 mod chunk_reads;
 mod chunks;
+mod code_probes;
 mod dictionary;
 mod dictionary_file_backed;
 mod dictionary_handle;
@@ -1299,11 +1300,7 @@ fn code_rows<const N: usize>(columns: &[vortex_buffer::Buffer<TermCode>]) -> Vec
 
 /// The row tuples of a view's gathered codes, in the order gathered.
 async fn row_list(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
-    let cols = view
-        .code_columns_gathered()
-        .await
-        .unwrap()
-        .expect("a Dictionary-layout view without a tail gathers codes");
+    let cols = view.code_columns_gathered().await.unwrap();
     code_rows(&cols)
 }
 

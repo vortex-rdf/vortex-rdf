@@ -3,6 +3,7 @@ package org.vortexrdf;
 import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.function.LongFunction;
 
 /**
@@ -14,8 +15,6 @@ import java.util.function.LongFunction;
  * interleave rows but never reach a freed stream. Lock order: the store's lock, then this.
  */
 final class NativeStream {
-	private static final Cleaner CLEANER = Cleaner.create();
-
 	private final VortexRdfStore store;
 	private long handle;
 	private Cleaner.Cleanable cleanable;
@@ -29,7 +28,7 @@ final class NativeStream {
 
 	/** Frees this stream when {@code iterator}, which reads it, becomes unreachable unclosed. */
 	void freeWith(Object iterator) {
-		cleanable = CLEANER.register(iterator, this::free);
+		cleanable = Native.CLEANER.register(iterator, this::free);
 	}
 
 	/**
@@ -60,13 +59,17 @@ final class NativeStream {
 	/**
 	 * What {@code next} reads off the native stream, the store held open meanwhile; {@code end}, which ends the
 	 * iteration, at its end or once it was freed. A failed read ends the iteration too, whatever was thrown (an
-	 * {@link Error} as well: the native stream may have moved past the rows it failed to hand over); a store closed
-	 * meanwhile does not, so the iteration goes on refusing.
+	 * {@link Error} as well: the native stream may have moved past the rows it failed to hand over), a cancel through
+	 * its {@link CancelToken} included; a store closed meanwhile does not, so the iteration goes on refusing.
 	 */
 	private <T> T pull(LongFunction<T> next, T end) {
 		T read;
 		try {
 			read = store.call(h -> read(next, end));
+		} catch (CancellationException cancelled) {
+			// An IllegalStateException too, yet a failed read: it ends the iteration.
+			close();
+			throw cancelled;
 		} catch (IllegalStateException closed) {
 			throw closed;
 		} catch (Throwable failed) {

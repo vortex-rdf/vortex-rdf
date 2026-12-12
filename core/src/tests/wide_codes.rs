@@ -104,7 +104,7 @@ async fn code(store: &VortexRdfStore, terms: &[String], term: &str) -> TermCode 
 /// The rows of `view` as quads decoded from its gathered code columns,
 /// asserting every code is past `u32::MAX`.
 async fn decoded_row_set(view: &VortexRdfStore) -> BTreeSet<String> {
-    let cols = view.code_columns_gathered().await.unwrap().unwrap();
+    let cols = view.code_columns_gathered().await.unwrap();
     for code in cols.iter().flat_map(|column| column.as_slice()) {
         assert!(*code > TermCode::from(u32::MAX), "code {code} fits 32 bits");
     }
@@ -383,7 +383,7 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
         );
     }
     let matched = store.run_probe(&probes[0]).await.unwrap();
-    let [_, _, o, _] = matched.code_columns_gathered().await.unwrap().unwrap();
+    let [_, _, o, _] = matched.code_columns_gathered().await.unwrap();
     assert_eq!(o.as_slice(), &[bob], "{label}");
     let views = store.match_many(&probes).await.unwrap();
     let bob_name = Term::Literal(Literal::new_language_tagged_literal("Bob", "en").unwrap());
@@ -401,7 +401,7 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
     assert_eq!(views[3].size().await.unwrap(), 2, "{label}: match_many");
 
     // ── the column kernels over wide codes ──────────────────────────────
-    let [s, p, _, _] = store.code_columns_gathered().await.unwrap().unwrap();
+    let [s, p, _, _] = store.code_columns_gathered().await.unwrap();
     let distinct = crate::columns::distinct_first_seen(s.as_slice());
     assert!(distinct.as_slice().iter().all(|&c| c >= BASE));
     let (values, counts) = crate::columns::value_counts(p.as_slice());

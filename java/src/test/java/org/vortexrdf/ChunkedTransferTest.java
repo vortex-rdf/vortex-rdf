@@ -44,9 +44,10 @@ class ChunkedTransferTest {
 			try (VortexRdfStore store = VortexRdfStoreTest.open(name, inMemory)) {
 				for (String[] p : VortexRdfStoreTest.patterns()) {
 					String tag = name + " inMemory=" + inMemory + " " + Arrays.toString(p);
-					List<String> whole = joined(store.quads(p[0], p[1], p[2], p[3]));
-					assertEquals(whole, joined(store.quads(p[0], p[1], p[2], p[3], 1, 64, 16)), tag + " a row a chunk");
-					assertEquals(whole, joined(store.quads(p[0], p[1], p[2], p[3], 7, 256, 64)), tag + " 7 rows a chunk");
+					Probe probe = Probe.of(p[0], p[1], p[2], p[3]);
+					List<String> whole = joined(store.quads(probe));
+					assertEquals(whole, joined(store.quads(probe, 1, 64, 16)), tag + " a row a chunk");
+					assertEquals(whole, joined(store.quads(probe, 7, 256, 64)), tag + " 7 rows a chunk");
 				}
 			}
 		}
@@ -58,7 +59,7 @@ class ChunkedTransferTest {
 		try (VortexRdfStore store = VortexRdfStoreTest.open(name, false)) {
 			List<String> whole = joined(store.quads(null, null, null, null));
 			// Every term over 16 bytes (most of them) crosses on its own.
-			List<String> large = joined(store.quads(null, null, null, null, Payload.CHUNK_ROWS, 64, 16));
+			List<String> large = joined(store.quads(Probe.of(null, null, null, null), Payload.CHUNK_ROWS, 64, 16));
 			assertEquals(whole, large, name);
 			assertEquals(new TreeSet<>(VortexRdfStoreTest.inOracleOrder(new String[4])), new TreeSet<>(large), name);
 			// The hard spellings: escapes, and characters outside ASCII and outside the BMP.
@@ -141,9 +142,10 @@ class ChunkedTransferTest {
 				store.quads(p[0], p[1], p[2], p[3]);
 				assertEquals(0, Native.openHandles(), Arrays.toString(p));
 			}
-			assertEquals(VortexRdfStoreTest.quads.size(), store.quads(null, null, null, null, 1, 64, 16).size());
+			assertEquals(VortexRdfStoreTest.quads.size(),
+					store.quads(Probe.of(null, null, null, null), 1, 64, 16).size());
 			assertEquals(0, Native.openHandles(), "after a read of a row a chunk");
-			assertThrows(VortexException.class, () -> store.quads(null, "not a term", null, null));
+			assertThrows(IllegalArgumentException.class, () -> store.quads(null, "not a term", null, null));
 			assertEquals(0, Native.openHandles(), "after a malformed term");
 			store.dictionary().get().decodeMany(new long[] { 0, 1, 2, 3, 4 });
 			assertEquals(0, Native.openHandles(), "after decodeMany");

@@ -183,10 +183,15 @@ async fn older_reference_children_read_as_before() {
             .is_some()
     );
     assert_eq!(
-        store.count_code_pattern(pattern).await.unwrap(),
+        store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
         want.len() as u64
     );
-    let mut got = code_rows::<4>(&store.match_code_pattern(pattern, 0, None).await.unwrap());
+    let mut got = code_rows::<4>(
+        &store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap(),
+    );
     got.sort_unstable();
     assert_eq!(got, want);
 }
@@ -316,7 +321,7 @@ async fn reference_runs_read_their_own_graphs() {
             );
             let rec = Recorder::start();
             assert_eq!(
-                store.count_code_pattern(pattern).await.unwrap(),
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
                 want,
                 "{tag}"
             );

@@ -1,8 +1,6 @@
 //! A per-query cancel token and the pull that races it: a blocking wait on
 //! the bindings' runtime that a cancel from any thread stops at its next
 //! await.
-//!
-//! Free of Python types, so `tests/cancel.rs` compiles this file as it is.
 
 use std::future::Future;
 use std::pin::pin;
@@ -16,7 +14,7 @@ use tokio::sync::Notify;
 /// A cancel flag shared by the pulls of one query: set once, from any
 /// thread, and never cleared. Clones share the flag.
 #[derive(Clone, Default)]
-pub(crate) struct Token(Arc<Flag>);
+pub struct Token(Arc<Flag>);
 
 #[derive(Default)]
 struct Flag {
@@ -26,23 +24,23 @@ struct Flag {
 }
 
 impl Token {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Sets the flag: a pull racing the token stops at its next await, and
     /// a pull started later stops before its first.
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
         self.0.wake.notify_waiters();
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
     }
 
     /// Completes once the token is cancelled.
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         // Created before the flag is read: `notify_waiters` wakes every
         // `Notified` created before it, so a cancel landing after the read
         // still completes this wait.
@@ -55,7 +53,7 @@ impl Token {
 
 /// How a pull ended: its future's output, or its token's cancel.
 #[derive(Debug)]
-pub(crate) enum Pulled<T> {
+pub enum Pulled<T> {
     Done(T),
     Cancelled,
 }
@@ -63,7 +61,7 @@ pub(crate) enum Pulled<T> {
 impl<T> Pulled<T> {
     /// The pull's output passed through `f`; a cancelled pull stays
     /// cancelled.
-    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Pulled<U> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Pulled<U> {
         match self {
             Pulled::Done(output) => Pulled::Done(f(output)),
             Pulled::Cancelled => Pulled::Cancelled,
@@ -79,7 +77,7 @@ impl<T> Pulled<T> {
 /// `fut` waits at an await ends the pull there, dropping `fut` on the
 /// runtime; a `fut` that has completed is returned whatever the token says
 /// since. A panic in `fut` is re-raised on the calling thread.
-pub(crate) fn pull<F>(runtime: &Runtime, token: Option<&Token>, fut: F) -> Pulled<F::Output>
+pub fn pull<F>(runtime: &Runtime, token: Option<&Token>, fut: F) -> Pulled<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -108,7 +106,7 @@ where
 /// `slot` when it ends with an item or with the stream's end; a cancelled
 /// pull has dropped it, leaving `slot` empty. An empty `slot` answers
 /// `Done(None)`.
-pub(crate) fn pull_next<S>(
+pub fn pull_next<S>(
     runtime: &Runtime,
     token: Option<&Token>,
     slot: &mut Option<S>,

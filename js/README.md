@@ -59,7 +59,7 @@ const store = VortexRdfStore.empty();
 
 ### Querying
 
-`match` implements the RDF/JS [`Source.match`](https://rdf.js.org/stream-spec/#source-interface) contract. It takes a `(subject, predicate, object, graph)` pattern — `null`/`undefined` or an RDF/JS `Variable` for a wildcard position, a bare string for a NamedNode IRI (in a pattern only, never inside a quad) — and returns **synchronously** an RDF/JS `Stream<Quad>`:
+`match` implements the RDF/JS [`Source.match`](https://rdf.js.org/stream-spec/#source-interface) contract. It takes a `(subject, predicate, object, graph)` pattern — `null`/`undefined` or an RDF/JS `Variable` for a wildcard position, a bare string for a NamedNode IRI (in a pattern only, never inside a quad), a number for a term's code (see [Term codes](#term-codes-low-level)) — and returns **synchronously** an RDF/JS `Stream<Quad>`:
 
 ```javascript
 store.match(null, myPredicate, null, null)
@@ -75,7 +75,7 @@ for await (const quad of store.match(null, myPredicate, null, null)) {
 }
 ```
 
-The stream is incremental: it reads the match 8,192 rows at a time, in `getQuads`' order, and reads the next chunk only once the last one's quads are taken (by `data` events, `read()` or `for await`). It reads the store as it was when `match` was called, so a mutation made while the stream is consumed does not change the quads it yields. A read that fails later is the stream's `error` event, and so is freeing the store before the stream ends; leaving a `for await` early releases the stream. `end` arrives once the quads are consumed, through `data` events, `read()` or `for await`, so a stream nobody reads never ends. A stream holds its match, the store as it was when `match` was called, until it is consumed, `destroy()`ed or garbage-collected; `destroy()` is a method of the returned stream object, though `@rdfjs/types`' `Stream` type does not declare it.
+The stream is incremental: it reads the match 8,192 rows at a time, in `getQuads`' order, and reads the next chunk only once the last one's quads are taken (by `data` events, `read()` or `for await`); a `dictionary` store with added quads pending in its tail reads its match whole at the first. It reads the store as it was when `match` was called, so neither a mutation nor `free()` while the stream is consumed changes the quads it yields. A read that fails later is the stream's `error` event; leaving a `for await` early releases the stream. `end` arrives once the quads are consumed, through `data` events, `read()` or `for await`, so a stream nobody reads never ends. A stream holds its match, the store as it was when `match` was called, until it is consumed, `destroy()`ed or garbage-collected; `destroy()` is a method of the returned stream object, though `@rdfjs/types`' `Stream` type does not declare it.
 
 `getQuads` is the array-returning counterpart (synchronous — no read path performs I/O, so there is nothing to await), and `countQuads` answers from the match's row selection without materializing a quad:
 
@@ -83,6 +83,8 @@ The stream is incremental: it reads the match 8,192 rows at a time, in `getQuads
 const quads = store.getQuads(null, myPredicate, null, null);
 const n = store.countQuads(null, myPredicate, null, null);
 ```
+
+`match`, `getQuads` and `countQuads` take an optional fifth argument, `{ keep, offset, limit }`, that narrows the match inside the store before any quad is read: `store.getQuads(null, myPredicate, null, null, { limit: 10 })` reads the match's first ten quads. A window works on every layout; a `keep` selects rows by term code ([Term codes](#term-codes-low-level)).
 
 **Quads are lazy and zero-copy.** `match`/`getQuads` hand back quads backed by the store's columnar data. A term's string is decoded only when you read `.value`/`.termType`, and then interned, so iterating, counting, filtering, and `.equals` never materialize strings you don't use. Under the default `dictionary` layout, `.equals` between terms of the same store is an integer code compare (no decoding at all).
 
@@ -97,7 +99,9 @@ if (store.has(myQuad)) {
 console.log(store.size());
 ```
 
-An invalid pattern term, or a malformed quad object given to `has`, throws an `Error`; a malformed quad object given to a mutation or to `fromQuads` rejects with one. Every quad entry point (`has`, `addQuad`, `addQuads`, `deleteQuad`, and `fromQuads` on an array or a stream) validates a quad by one rule: each term must be an RDF/JS term object (a bare string is not one) of its position's kind, and its IRI, blank-node label, language tag or datatype IRI must be valid. An absent graph is the default graph. `addQuads` and `fromQuads` name a malformed quad by its index in the array, or by its position in a stream.
+An invalid pattern term, or a malformed quad object given to `has`, throws a `TypeError`; a malformed quad object given to a mutation or to `fromQuads` rejects with one. Every quad entry point (`has`, `addQuad`, `addQuads`, `deleteQuad`, and `fromQuads` on an array or a stream) validates a quad by one rule: each term must be an RDF/JS term object (a bare string is not one) of its position's kind, and its IRI, blank-node label, language tag or datatype IRI must be valid. An absent graph is the default graph. `addQuads` and `fromQuads` name a malformed quad by its index in the array, or by its position in a stream.
+
+Errors follow Node's convention: a `TypeError` for an argument of the wrong kind or shape (a term, quad or option of the wrong type, or a format, layout or index name the store does not know), a `RangeError` for a number outside its argument's range (a term code, a row count), and an `Error` for what the store cannot do, such as reading a code on a store whose rows aren't code-addressable or opening bytes that are no store.
 
 ### Mutation
 
@@ -121,7 +125,7 @@ const turtle = await store.toRdf('turtle');   // any supported format name
 
 ## Term codes (low-level)
 
-Under the default `dictionary` layout, terms are stored as `u64` codes into a sorted term dictionary. Codes cross into JS as plain numbers, exact up to `Number.MAX_SAFE_INTEGER` (2^53 − 1): `decode` throws for a value that is no such integer, and a code past it throws rather than rounding. `termDict()` is the one door to code↔term translation: it returns an immutable `TermDict` handle, or `undefined` when the store's rows aren't code-addressable (a non-dictionary layout, or added quads pending in the in-memory tail):
+Under the default `dictionary` layout, terms are stored as `u64` codes into a sorted term dictionary. Codes cross into JS as plain numbers, exact up to `Number.MAX_SAFE_INTEGER` (2^53 − 1): `decode` throws a `TypeError` for a value that is not a number and a `RangeError` for one that is no such integer, and a code past it throws rather than rounding. `termDict()` is the one door to code↔term translation: it returns an immutable `TermDict` handle, or `undefined` when the store's rows aren't code-addressable (a non-dictionary layout, or added quads pending in the in-memory tail):
 
 ```javascript
 const dict = store.termDict();   // TermDict | undefined
@@ -135,6 +139,8 @@ if (dict) {
 
 `decode`/`encode` speak N-Triples term strings — `<iri>`, `_:blank`, `"lit"@lang`, `"lit"^^<dt>`, and `''` for the default graph. `encode` also takes the variant spellings of those — an IRI without angle brackets, an `xsd:string`-typed literal, an upper-case language tag, `default` or `[]` for the default graph — and returns the stored form's code; a malformed term throws. The handle is a snapshot: it keeps decoding correctly after the store is mutated, because it retains the dictionary its codes address. It is a wasm-side handle — call `free()` when done (also wired to `Symbol.dispose`, so `using` disposes it automatically).
 
+A pattern position takes a code as a plain number, so code-space joins can probe the store without decoding: `store.countQuads(subjectCode, null, null, null)`. A code past the dictionary, or one no quad holds at that position, matches nothing, and a number that is no code (negative, fractional, past 2^53 − 1) throws a `RangeError`. `encode`'s `undefined` for an absent term is a wildcard as a position, so test it first, as above: an absent term matches no quad. A code needs code-addressable rows: without them `getQuads` and `countQuads` throw for a code, `match`'s stream errors, and the code reads below answer `null`.
+
 `matchCodes` is its pattern-matching counterpart: it resolves a pattern to the matched rows' raw term codes — four columnar `Float64Array`s `{ s, p, o, g }` of exact integer codes plus a `length` — without materializing any term strings, and returns `null` under the same conditions `termDict()` returns `undefined`:
 
 ```javascript
@@ -146,7 +152,7 @@ if (cols) {
 
 `match`/`getQuads` are the supported way to read quads; `matchCodes` is the low-level path for callers that join, count and de-duplicate in code space and decode each distinct term once.
 
-`matchCodes` and `countQuads` take an optional fifth argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes of any length but two — or in a code range, a two-element array `[lo, hi]` holding the codes `lo <= code < hi`. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them `matchCodes` answers `null` as always, and `countQuads` throws for a keep. A window works on every layout:
+Every read (`match`, `getQuads`, `countQuads`, `matchCodes` and `matchCodeChunks`) takes an optional fifth argument that narrows the match inside the store, before any row is gathered. `keep` keeps, per position, the rows whose code is in a code set — a `Float64Array` (a column `matchCodes` returned, say) or an array of codes — or in a code range, an object `{ start, end }` holding the codes `start <= code < end`. `offset` and `limit` then window the kept rows: a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base row order), while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading) returns the match as it is, in the order the call without a limit returns. `countQuads(…, { limit: 1 })` is an existence test. A keep needs code-addressable rows: without them the code reads answer `null` as always, `getQuads` and `countQuads` throw for a keep, and `match`'s stream errors. A window works on every layout:
 
 ```javascript
 const people = store.matchCodes(null, rdfType, foafPerson, null);
@@ -164,7 +170,7 @@ for (const chunk of store.matchCodeChunks(null, foafKnows, null, null, { columns
 }
 ```
 
-`matchCodesMany` answers a batch of probes, each an array `[s, p, o, g]` or an object `{ s, p, o, g, keep, limit, offset }`, as an iterable of per-probe `{ s, p, o, g, length }` columns in input order (`null` for each where `matchCodes` answers `null`, and then no probe runs); `countQuadsMany` returns the probes' counts as an array, on every layout. Every probe is parsed before any runs and the probes run one after another: the batch saves boundary crossings and parsing. A chunk or batch iterable holds its store, which stays alive until the iterable is done; once the store is freed with `free()`, `next()` throws.
+`matchCodesMany` answers a batch of probes, each an array `[s, p, o, g]` or an object `{ s, p, o, g, keep, limit, offset }`, as an iterable of per-probe `{ s, p, o, g, length }` columns in input order (`null` for each where `matchCodes` answers `null`, and then no probe runs); `countQuadsMany` returns the probes' counts as an array, on every layout. Every probe is parsed before any runs, and each `next()` answers one probe, so the work stops when the pulls stop. A chunk or batch iterable reads the store as it was when the call was made, mutated or freed since or not, and holds the store's rows until it is done.
 
 ## Build options
 
@@ -206,9 +212,9 @@ const vortex = await serializeRdf(turtleText, 'turtle', { layout: 'dictionary' }
 const nquads = await deserializeRdf(vortex, 'nquads');
 ```
 
-`toBytes` writes the same exchange format the CLI and the Python bindings read, so a buffer can be written to disk as a `.vortex` file or handed across bindings.
+`toBytes` writes the same exchange format the CLI and the Python bindings read, so a buffer can be written to disk as a `.vortex` file or handed across bindings. `fromBytes` trusts its input as any `.vortex` reader does: it takes stored terms as UTF-8 and their offsets as written, unchecked, so open only bytes a trusted writer produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
 
-A `VortexRdfStore` is a wasm-side handle: call `free()` when you are done with it, or declare it with `using` (`free` is wired to `Symbol.dispose`); an unfreed store is reclaimed only when its JS wrapper is garbage-collected.
+A `VortexRdfStore` is a wasm-side handle: call `free()` when you are done with it, or declare it with `using` (`free` is wired to `Symbol.dispose`); an unfreed store is reclaimed only when its JS wrapper is garbage-collected. Freeing a store does not cut short the reads under way: a `match` stream or a chunk or batch iterable keeps reading the store as it was, and holds its rows until it is done.
 
 ## TypeScript
 

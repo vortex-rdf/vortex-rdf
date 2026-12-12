@@ -1,10 +1,7 @@
-//! The dictionary handle ([`TermDict`]) and the batch decode it shares with
-//! the string matchers ([`decode_slice`]): a repeated code is decoded once
-//! while a small cache still holds it, and no per-occurrence term string is
-//! built. With the zero-copy code columns ([`U64Column`]) it mirrors the JS
-//! bindings' lazy payload (`js/src/store.rs::match_payload`).
-
-use std::ops::Range;
+//! The dictionary handle ([`TermDict`]) and its batch decode
+//! ([`decode_slice`]): a repeated code is decoded once while a small cache
+//! still holds it, and no per-occurrence term string is built. A match's
+//! code rows are spelled the same way ([`crate::decode`]).
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -12,56 +9,10 @@ use pyo3::types::PyString;
 use vortex_rdf_core::VortexRdfError as CoreError;
 use vortex_rdf_core::{CaseMap, DictReader, TermCode, TermPredicate, TextOptions, distinct_codes};
 
+use crate::decode::PackedTerms;
 use crate::kernels::U64Column;
 use crate::u64s::extract_u64s;
 use crate::{detached, py_err};
-
-/// Bytes of text a [`PackedTerms`] reserves per position up front: a short
-/// IRI or literal is longer, so the buffer grows only a few times.
-const PACKED_TEXT_PER_POSITION: usize = 32;
-
-/// The most a [`PackedTerms`] reserves up front however long the batch. The
-/// buffer grows from there as terms are written, so a batch of mostly
-/// out-of-range codes does not reserve text it never fills.
-const PACKED_TEXT_RESERVE_MAX: usize = 1 << 20;
-
-/// Terms decoded GIL-released, packed into one buffer and indexed by the
-/// position of their code in the batch. A term is a range of `text`; a
-/// position holding none (an out-of-range code) has no range. Positions may
-/// be filled in any order.
-struct PackedTerms {
-    text: String,
-    ranges: Vec<Option<Range<usize>>>,
-}
-
-impl PackedTerms {
-    fn new(len: usize) -> Self {
-        let reserve = len
-            .saturating_mul(PACKED_TEXT_PER_POSITION)
-            .min(PACKED_TEXT_RESERVE_MAX);
-        Self {
-            text: String::with_capacity(reserve),
-            ranges: vec![None; len],
-        }
-    }
-
-    /// Store position `i`'s term, copying its bytes into `text`.
-    fn set(&mut self, i: usize, term: Option<&str>) {
-        self.ranges[i] = term.map(|term| {
-            let start = self.text.len();
-            self.text.push_str(term);
-            start..self.text.len()
-        });
-    }
-
-    fn len(&self) -> usize {
-        self.ranges.len()
-    }
-
-    fn get(&self, i: usize) -> Option<&str> {
-        self.ranges[i].clone().map(|range| &self.text[range])
-    }
-}
 
 /// An immutable handle on a store's term dictionary, resident or left in
 /// its file. Decodes term codes to their N-Triples strings. A handle on a
@@ -78,8 +29,7 @@ pub struct TermDict {
 /// Decodes `codes` through `reader` GIL-released into Python strings, a
 /// repeated code sharing its string while the cache below still holds it.
 /// `codes` is Rust-owned memory, never a view borrowed from a Python buffer,
-/// which cannot cross the GIL release: callers pass a column's buffer or the
-/// buffer [`extract_u64s`] returns.
+/// which cannot cross the GIL release: the buffer [`extract_u64s`] returns.
 ///
 /// The distinct codes are found as every binding finds them
 /// ([`distinct_codes`]): a direct-mapped cache of recent codes, indexed by
@@ -97,7 +47,7 @@ pub struct TermDict {
 /// slice of that buffer and clone a reference per occurrence. When
 /// nothing was shared those indices are the identity, and the strings are
 /// built straight from the decode order.
-pub(crate) fn decode_slice(
+fn decode_slice(
     py: Python<'_>,
     reader: &DictReader,
     codes: &[TermCode],
@@ -149,7 +99,9 @@ impl TermDict {
     }
 
     /// The code of the term `term`, or `None` when this dictionary does not
-    /// hold it. The inverse of [`decode`](Self::decode), tolerant of
+    /// hold it. `None` as a pattern position is a wildcard, so test the
+    /// answer before binding a position to it: a term the dictionary lacks
+    /// matches no quad. The inverse of [`decode`](Self::decode), tolerant of
     /// spelling: an IRI with or without angle brackets, a literal with
     /// escape variants or an explicit `xsd:string` type, an upper-case
     /// language tag, and the default graph as `""`, `default` or `[]` all

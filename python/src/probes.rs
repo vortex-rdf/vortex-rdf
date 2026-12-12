@@ -1,35 +1,83 @@
-//! Probe and keep specifications from Python objects: the narrowing
-//! keywords of `match_codes`/`count_quads` and the probe list of the
-//! `*_many` calls. Everything is parsed before any evaluation, so a
-//! malformed probe raises `ValueError` before the store is touched.
+//! Probe and keep specifications from Python objects: a pattern's four
+//! positions, the narrowing keywords of the reads, and the probe list of
+//! the `*_many` calls. Everything is parsed before any evaluation, so a
+//! malformed probe raises before the store is touched.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
-use vortex_rdf_core::{Keep, Probe, QuadColumn, TermCode};
+use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
+use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot, TermCode};
 
 use crate::py_err;
 use crate::u64s::extract_u64s;
 
-/// A probe from a pattern's four term spellings and its narrowing: the
-/// keywords of `match_codes`/`count_quads`, or the keys of a dict probe.
-/// `keep` is read by [`parse_keeps`]; absent or `None`, it keeps every row.
+/// One bound pattern position as Python passes it: a term's N-Triples
+/// string, or an int, the code of a term in the store's dictionary. A free
+/// position is `None`, the `Option` around it.
+pub(crate) enum Position {
+    Term(String),
+    Code(TermCode),
+}
+
+impl FromPyObject<'_, '_> for Position {
+    type Error = PyErr;
+
+    /// A `str` is a term and an int a code, an int being anything with
+    /// `__index__` (a NumPy integer too) but a `bool`: `ValueError` for an
+    /// int outside 0 to 2**64 - 1, `TypeError` for anything else.
+    fn extract(obj: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
+        if let Ok(term) = obj.cast::<PyString>() {
+            return Ok(Position::Term(term.to_str()?.to_owned()));
+        }
+        if !obj.is_instance_of::<PyBool>() {
+            match obj.extract() {
+                Ok(code) => return Ok(Position::Code(code)),
+                Err(e) if e.is_instance_of::<PyOverflowError>(obj.py()) => {
+                    return Err(PyValueError::new_err(format!(
+                        "a term code is an int from 0 to 2**64 - 1, not {}",
+                        *obj
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+        Err(PyTypeError::new_err(format!(
+            "a pattern position is a term string, a term code (an int) or None, not {}",
+            obj.get_type().name()?
+        )))
+    }
+}
+
+/// A pattern's positions, `(s, p, o, g)`.
+pub(crate) type Pattern = [Option<Position>; 4];
+
+/// A probe from a pattern and its narrowing: the keywords of the reads, or
+/// the keys of a dict probe. Each term is parsed as `Probe::parse` parses
+/// it, and each code bound as it is. `keep` is read by [`parse_keeps`];
+/// absent or `None`, it keeps every row.
 pub(crate) fn narrowed_probe(
-    s: Option<&str>,
-    p: Option<&str>,
-    o: Option<&str>,
-    g: Option<&str>,
+    pattern: Pattern,
     keep: Option<&Bound<'_, PyAny>>,
     limit: Option<usize>,
     offset: usize,
 ) -> PyResult<Probe> {
-    let mut probe = Probe::parse(s, p, o, g).map_err(py_err)?;
+    let term = |i: usize| match &pattern[i] {
+        Some(Position::Term(term)) => Some(term.as_str()),
+        _ => None,
+    };
+    let mut probe = Probe::parse(term(0), term(1), term(2), term(3)).map_err(py_err)?;
+    let [s, p, o, g] = pattern.map(|position| match position {
+        Some(Position::Code(code)) => Some(code),
+        _ => None,
+    });
+    probe.subject = s.map(Slot::Code).or(probe.subject.take());
+    probe.predicate = p.map(Slot::Code).or(probe.predicate.take());
+    probe.object = o.map(Slot::Code).or(probe.object.take());
+    probe.graph = g.map(Slot::Code).or(probe.graph.take());
     if let Some(keep) = keep.filter(|k| !k.is_none()) {
         probe.keeps = parse_keeps(keep)?;
     }
-    probe.limit = limit;
-    probe.offset = offset;
-    Ok(probe)
+    Ok(probe.window(offset, limit))
 }
 
 /// Every probe of a `*_many` call, parsed before any evaluation.
@@ -44,7 +92,7 @@ pub(crate) fn parse_probes(probes: &Bound<'_, PyAny>) -> PyResult<Vec<Probe>> {
 /// keys `s`, `p`, `o`, `g`, `keep`, `limit`, `offset` (each optional; any
 /// other key is an error).
 fn parse_probe(obj: &Bound<'_, PyAny>) -> PyResult<Probe> {
-    let mut terms: [Option<String>; 4] = [None, None, None, None];
+    let mut pattern: Pattern = [None, None, None, None];
     let mut keep = None;
     let mut limit = None;
     let mut offset = 0usize;
@@ -59,7 +107,7 @@ fn parse_probe(obj: &Bound<'_, PyAny>) -> PyResult<Probe> {
                 continue;
             }
             if let Some(column) = QuadColumn::from_name(&key) {
-                terms[column.index()] = Some(value.extract()?);
+                pattern[column.index()] = Some(value.extract()?);
                 continue;
             }
             match key.as_str() {
@@ -80,8 +128,8 @@ fn parse_probe(obj: &Bound<'_, PyAny>) -> PyResult<Probe> {
             list.iter().collect()
         } else {
             return Err(PyValueError::new_err(
-                "a probe is a (s, p, o, g) tuple of optional term strings or a dict with keys \
-                 s, p, o, g, keep, limit, offset",
+                "a probe is a (s, p, o, g) tuple of optional terms or term codes, or a dict \
+                 with keys s, p, o, g, keep, limit, offset",
             ));
         };
         if items.len() != 4 {
@@ -90,22 +138,13 @@ fn parse_probe(obj: &Bound<'_, PyAny>) -> PyResult<Probe> {
                 items.len()
             )));
         }
-        for (slot, item) in terms.iter_mut().zip(&items) {
+        for (slot, item) in pattern.iter_mut().zip(&items) {
             if !item.is_none() {
                 *slot = Some(item.extract()?);
             }
         }
     }
-    let [s, p, o, g] = terms;
-    narrowed_probe(
-        s.as_deref(),
-        p.as_deref(),
-        o.as_deref(),
-        g.as_deref(),
-        keep.as_ref(),
-        limit,
-        offset,
-    )
+    narrowed_probe(pattern, keep.as_ref(), limit, offset)
 }
 
 /// A non-negative row count (`limit`, `offset`).

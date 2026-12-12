@@ -10,6 +10,7 @@ use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{IndexType, LayoutStrategy, Probe, RawQuad, VortexRdfStore};
 use vortex_rdf_jni::payload::{Limits, Payload};
 use vortex_rdf_jni::streams::TermStream;
+use vortex_rdf_pull::Pulled;
 
 pub type Quad = [String; 4];
 
@@ -196,12 +197,14 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
             })
             .clone();
         runtime.block_on(async {
-            let [s, p, o, g] = pattern;
-            let probe = Probe::parse(s, p, o, g).expect("parse the pattern");
-            let view = store.run_probe(&probe).await.expect("run the probe");
+            let view = store
+                .run_probe(&probe(pattern))
+                .await
+                .expect("run the probe");
             if let Some(dict) = store.dict_reader()
-                && let Some(columns) = view.code_columns_gathered().await.expect("gather codes")
+                && view.is_code_view()
             {
+                let columns = view.code_columns_gathered().await.expect("gather codes");
                 let mut decoded = Vec::with_capacity(4);
                 for column in &columns {
                     decoded.push(dict.decode_many(column).await.expect("decode a column"));
@@ -268,17 +271,27 @@ pub fn payload_rows(payload: &Payload) -> Vec<Quad> {
         .collect()
 }
 
+/// The answer of a read raced with no token, or with one never cancelled.
+pub fn done<T>(pulled: Pulled<T>) -> T {
+    match pulled {
+        Pulled::Done(answer) => answer,
+        Pulled::Cancelled => panic!("a read no one cancelled was cancelled"),
+    }
+}
+
 /// Every row a term stream opened with `limits` sends, each payload holding whole rows, at least one and at
 /// most `limits.rows`; checks that an ended stream stays ended.
 pub fn drain(mut stream: TermStream, limits: Limits) -> Vec<Quad> {
     let mut rows = Vec::new();
-    while let Some(payload) = stream.next_payload().expect("read a payload") {
+    while let Some(payload) = done(stream.next_payload()).expect("read a payload") {
         let held = payload.positions() / 4;
         assert!((1..=limits.rows).contains(&held), "{held} rows");
         rows.extend(payload_rows(&payload));
     }
     assert!(
-        stream.next_payload().expect("read past the end").is_none(),
+        done(stream.next_payload())
+            .expect("read past the end")
+            .is_none(),
         "an ended stream stays ended"
     );
     rows
@@ -325,4 +338,10 @@ pub fn patterns(quads: &[Quad]) -> Vec<[Option<String>; 4]> {
 
 pub fn as_refs(pattern: &[Option<String>; 4]) -> [Option<&str>; 4] {
     std::array::from_fn(|i| pattern[i].as_deref())
+}
+
+/// The probe of a pattern of spellings, with no narrowing.
+pub fn probe(pattern: [Option<&str>; 4]) -> Probe {
+    let [s, p, o, g] = pattern;
+    Probe::parse(s, p, o, g).expect("parse the pattern")
 }

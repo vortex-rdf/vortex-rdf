@@ -1,14 +1,7 @@
-//! The bounded batch driver of the Python bindings, compiled without Python
-//! (the crate's own test target is off: it would need to link libpython),
-//! together with the cancellable pull it answers through.
+//! The bounded batch driver, with the cancellable pull it answers through.
 //!
 //! Each probe is a future whose completion order the test fixes with
 //! notifications, so which result the batch reports never depends on timing.
-
-#[path = "../src/batch.rs"]
-mod batch;
-#[path = "../src/cancel.rs"]
-mod cancel;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -18,8 +11,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use vortex_rdf_core::VortexRdfError;
 
-use batch::Batch;
-use cancel::{Pulled, Token};
+use vortex_rdf_pull::{Batch, Pulled, Token};
 
 fn runtime() -> Runtime {
     Builder::new_multi_thread()

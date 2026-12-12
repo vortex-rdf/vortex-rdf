@@ -338,7 +338,7 @@ async fn test_chunks_in_memory_match_gathered() {
             let exact = assert_chunks_match(&view, &tag).await;
             assert!(exact, "{tag}: exact in memory");
         }
-        let [s, ..] = store.code_columns_gathered().await.unwrap().unwrap();
+        let [s, ..] = store.code_columns_gathered().await.unwrap();
         let mut chunks = store.code_chunks(&[QuadColumn::S], usize::MAX).unwrap();
         let chunk = chunks.next().await.unwrap().unwrap();
         assert!(chunks.next().await.is_none(), "one chunk under the cap");

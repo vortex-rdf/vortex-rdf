@@ -12,7 +12,7 @@ use oxrdf::NamedOrBlankNode;
 use crate::error::{Result, VortexRdfError};
 use crate::store::layouts::{PatternCodes, QuadPattern, TermRef};
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::schema::{self, TermCode};
+use crate::store::schema::{self, Slot, TermCode};
 
 /// The exact row range of `subject`'s run in a sorted file, by binary search
 /// over the subject column's encoded chunks (the column's codes ascend, as
@@ -23,7 +23,7 @@ use crate::store::schema::{self, TermCode};
 pub(crate) async fn locate_subject_run(
     file: &NativeStoreFile,
     codes: &mut PatternCodes,
-    subject: &NamedOrBlankNode,
+    subject: Slot<&NamedOrBlankNode>,
 ) -> Result<Option<Range<u64>>> {
     if !file.quads_sorted() {
         return Ok(None);

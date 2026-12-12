@@ -1,27 +1,37 @@
-//! Batched probes: many patterns, each with its own keeps and window, matched
-//! in one call and answered in input order; a file-backed store overlaps the
-//! probes' I/O.
+//! Probes: a pattern of terms or term codes ([`Slot`]), each with its own
+//! keeps and window, counted, matched to a view, or read as the bindings
+//! read them (code columns, or rows decoded to terms, whole or in chunks);
+//! batches of them answered in input order, a file-backed store overlapping
+//! the probes' I/O. A probe binding codes alone, with no keep, is answered
+//! from a located run when one answers its pattern (`query::located`).
 
+use futures::StreamExt as _;
 use futures::future::try_join_all;
+use futures::stream::BoxStream;
 use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Term};
+use vortex_buffer::Buffer;
 
 use crate::common::terms::{self, Trust, at};
 use crate::error::Result;
+use crate::store::layouts::QuadPattern;
 use crate::store::query::keep::Keep;
-use crate::store::schema::QuadColumn;
+use crate::store::read::chunks::check_batch;
+use crate::store::schema::{QuadColumn, Slot, TermCode};
+use crate::{CodeChunkStream, CodePattern, LayoutStrategy, SharedQuad};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
 
-/// One probe of a batch: a pattern (`None` = free, as for
-/// [`match_pattern`](VortexRdfStore::match_pattern)) with the narrowing to
-/// apply to its match: keeps per column, then a window.
+/// One probe: a pattern (`None` = free, as for
+/// [`match_pattern`](VortexRdfStore::match_pattern)), each bound position a
+/// term or its code in the store's dictionary ([`Slot`]), with the
+/// narrowing to apply to its match: keeps per column, then a window.
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
-    pub subject: Option<NamedOrBlankNode>,
-    pub predicate: Option<NamedNode>,
-    pub object: Option<Term>,
-    pub graph: Option<GraphName>,
+    pub subject: Option<Slot<NamedOrBlankNode>>,
+    pub predicate: Option<Slot<NamedNode>>,
+    pub object: Option<Slot<Term>>,
+    pub graph: Option<Slot<GraphName>>,
     /// Keeps applied to the match, in order (see
     /// [`keep_many`](VortexRdfStore::keep_many)).
     pub keeps: Vec<(QuadColumn, Keep)>,
@@ -32,8 +42,21 @@ pub struct Probe {
     pub limit: Option<usize>,
 }
 
+/// A probe of `pattern`'s codes, with no narrowing.
+impl From<CodePattern> for Probe {
+    fn from(pattern: CodePattern) -> Self {
+        Self {
+            subject: pattern.subject.map(Slot::Code),
+            predicate: pattern.predicate.map(Slot::Code),
+            object: pattern.object.map(Slot::Code),
+            graph: pattern.graph.map(Slot::Code),
+            ..Self::default()
+        }
+    }
+}
+
 impl Probe {
-    /// A probe of `pattern` with no narrowing.
+    /// A probe of a pattern of terms, with no narrowing.
     pub fn new(
         subject: Option<NamedOrBlankNode>,
         predicate: Option<NamedNode>,
@@ -41,18 +64,18 @@ impl Probe {
         graph: Option<GraphName>,
     ) -> Self {
         Self {
-            subject,
-            predicate,
-            object,
-            graph,
+            subject: subject.map(Slot::Term),
+            predicate: predicate.map(Slot::Term),
+            object: object.map(Slot::Term),
+            graph: graph.map(Slot::Term),
             ..Self::default()
         }
     }
 
     /// A probe, with no narrowing, of a quad pattern spelled as text: the four
-    /// optional term spellings the string-typed frontends (Python and the CLI)
-    /// accept. The subject is a named or blank node, the predicate a named
-    /// node, the object any term (a bare IRI, without angle brackets,
+    /// optional term spellings the string-typed frontends (Python, Java and
+    /// the CLI) accept. The subject is a named or blank node, the predicate a
+    /// named node, the object any term (a bare IRI, without angle brackets,
     /// included), the graph a named or blank node or a default-graph spelling
     /// (`""`, `default`, `[]`); a `None` slot stays free.
     ///
@@ -102,14 +125,75 @@ impl Probe {
         self.limit
             .map_or(usize::MAX, |limit| self.offset.saturating_add(limit))
     }
+
+    /// The probe's pattern, as the match takes it.
+    fn pattern(&self) -> QuadPattern<'_> {
+        QuadPattern {
+            subject: self.subject.as_ref().map(Slot::as_ref),
+            predicate: self.predicate.as_ref().map(Slot::as_ref),
+            object: self.object.as_ref().map(Slot::as_ref),
+            graph: self.graph.as_ref().map(Slot::as_ref),
+        }
+    }
+
+    /// The probe's pattern as codes, when it binds no term: what a located
+    /// run is asked for.
+    pub(crate) fn code_pattern(&self) -> Option<CodePattern> {
+        fn code<T>(slot: &Option<Slot<T>>) -> Option<Option<TermCode>> {
+            match slot {
+                None => Some(None),
+                Some(Slot::Code(code)) => Some(Some(*code)),
+                Some(Slot::Term(_)) => None,
+            }
+        }
+        Some(CodePattern::new(
+            code(&self.subject)?,
+            code(&self.predicate)?,
+            code(&self.object)?,
+            code(&self.graph)?,
+        ))
+    }
 }
+
+/// A probe's rows as the bindings read them: a store whose rows are all in
+/// its term dictionary (a Dictionary layout without a tail) hands out their
+/// codes, any other its rows decoded to terms.
+#[derive(Clone, Debug)]
+pub enum QuadRows {
+    /// The rows' code columns: the four of `(s, p, o, g)` read whole
+    /// ([`probe_rows`](VortexRdfStore::probe_rows)), the columns asked for, in
+    /// that order, read in chunks
+    /// ([`probe_row_chunks`](VortexRdfStore::probe_row_chunks)).
+    Codes(Vec<Buffer<TermCode>>),
+    /// The rows decoded to terms, every position.
+    Terms(Vec<SharedQuad>),
+}
+
+impl QuadRows {
+    /// The rows held: the code columns' length (none without a column),
+    /// or the quads'.
+    pub fn len(&self) -> usize {
+        match self {
+            QuadRows::Codes(columns) => columns.first().map_or(0, Buffer::len),
+            QuadRows::Terms(quads) => quads.len(),
+        }
+    }
+
+    /// Whether no row is held.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A probe's rows in chunks ([`probe_row_chunks`](VortexRdfStore::probe_row_chunks)).
+pub type QuadRowsStream = BoxStream<'static, Result<QuadRows>>;
 
 impl VortexRdfStore {
     /// The view each probe narrows this store to, in input order:
-    /// [`match_pattern`](Self::match_pattern), then the probe's keeps, then
-    /// its window. The probes are joined concurrently on the calling task, so
-    /// a file-backed store overlaps their reads, while in memory each probe's
-    /// match is CPU work that runs in turn. The first error ends the batch.
+    /// [`run_probe`](Self::run_probe) of each. The probes are joined
+    /// concurrently on the calling task, so a file-backed store overlaps
+    /// their reads, while in memory each probe's match is CPU work that runs
+    /// in turn. The first error ends the batch.
     pub async fn match_many(&self, probes: &[Probe]) -> Result<Vec<Self>> {
         try_join_all(probes.iter().map(|probe| self.run_probe(probe))).await
     }
@@ -120,17 +204,20 @@ impl VortexRdfStore {
         try_join_all(probes.iter().map(|probe| self.count_probe(probe))).await
     }
 
-    /// The row count of one probe's view, its window included: with a limit,
+    /// The row count of one probe's match, its window included. A probe of
+    /// codes alone, with no keep, counts the located run answering its
+    /// pattern when one does: with a limit, the window's rows, the run
+    /// checked no further than its last; without one, the whole run less the
+    /// offset. Any other is counted as its view: with a limit,
     /// [`size_capped`](Self::size_capped) at `offset + limit`, which stops
     /// reading at the cap, less the offset; without one, [`size`](Self::size)
-    /// less the offset. The view is only counted, so a located index run
-    /// leaves its ids to the count.
+    /// less the offset, a located index run leaving its ids to the count.
     pub async fn count_probe(&self, probe: &Probe) -> Result<usize> {
-        let need = match probe.limit {
-            Some(_) => IdsNeed::CountOrWindow {
-                reach: probe.reach(),
-            },
-            None => IdsNeed::CountOrWindow { reach: usize::MAX },
+        if let Some(count) = self.located_count(probe).await? {
+            return Ok(count);
+        }
+        let need = IdsNeed::CountOrWindow {
+            reach: probe.reach(),
         };
         let view = self.run_pattern_and_keeps(probe, need).await?;
         match probe.limit {
@@ -143,7 +230,9 @@ impl VortexRdfStore {
         }
     }
 
-    /// One probe's view: its pattern, keeps and window.
+    /// One probe's view: its pattern, keeps and window, through the general
+    /// match (a view is what a caller chains on and reads its own way; the
+    /// reads below answer a probe of codes from a located run instead).
     pub async fn run_probe(&self, probe: &Probe) -> Result<Self> {
         // A windowed match is only windowed, which resolves what the window
         // reaches, so its ids may wait; an unwindowed one is read row by row.
@@ -174,8 +263,108 @@ impl VortexRdfStore {
         Ok(view)
     }
 
-    /// One probe's view before its window: the pattern and the keeps.
+    /// The `(s, p, o, g)` code columns of one probe's rows: a located run's
+    /// window, in its table's order, for a probe of codes alone with no keep
+    /// whose pattern a run answers (the run checked from its start only as
+    /// far as the window's last row); otherwise
+    /// [`code_columns_gathered`](Self::code_columns_gathered) of its view, in
+    /// the view's order. Which of the two answers depends on the store and
+    /// the probe alone, so every window of one probe comes in the same order.
+    /// An [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
+    /// store whose rows are not all in its term dictionary.
+    pub async fn probe_codes(&self, probe: &Probe) -> Result<[Buffer<TermCode>; 4]> {
+        self.ensure_code_view("probe_codes")?;
+        if let Some(columns) = self.located_codes(probe).await? {
+            return Ok(columns);
+        }
+        self.run_probe(probe).await?.code_columns_gathered().await
+    }
+
+    /// [`probe_codes`](Self::probe_codes)' rows, in its order, as a stream of
+    /// chunks of at most `batch_rows` rows, each the code columns `columns`
+    /// in that order: a located run read `batch_rows` of its rows at a time,
+    /// each row of it up to the window's last read once; any other probe's
+    /// view's [`code_chunks`](Self::code_chunks). The probe is matched now and
+    /// its rows read as the stream is pulled; a read error is a stream item.
+    /// Errors: `batch_rows == 0` or no columns (invalid input, checked first),
+    /// and as [`probe_codes`](Self::probe_codes).
+    pub async fn probe_code_chunks(
+        &self,
+        probe: &Probe,
+        columns: &[QuadColumn],
+        batch_rows: usize,
+    ) -> Result<CodeChunkStream> {
+        check_batch(batch_rows)?;
+        check_columns(columns)?;
+        self.ensure_code_view("probe_code_chunks")?;
+        if let Some(chunks) = self.located_chunks(probe, columns, batch_rows).await? {
+            return Ok(chunks);
+        }
+        self.run_probe(probe)
+            .await?
+            .code_chunks(columns, batch_rows)
+    }
+
+    /// One probe's rows, read whole: on a store whose rows are all in its
+    /// term dictionary their four code columns
+    /// ([`probe_codes`](Self::probe_codes)), on any other its view's rows
+    /// decoded ([`shared_quads_vec`](Self::shared_quads_vec)).
+    pub async fn probe_rows(&self, probe: &Probe) -> Result<QuadRows> {
+        if self.is_code_view() {
+            return Ok(QuadRows::Codes(self.probe_codes(probe).await?.into()));
+        }
+        let view = self.run_probe(probe).await?;
+        Ok(QuadRows::Terms(view.shared_quads_vec().await?))
+    }
+
+    /// [`probe_rows`](Self::probe_rows)' rows, in its order, as a stream of
+    /// chunks of at most `batch_rows` rows: on a store whose rows are all in
+    /// its term dictionary each chunk's code columns `columns`, in that order
+    /// ([`probe_code_chunks`](Self::probe_code_chunks)); on any other each
+    /// chunk's rows decoded, every position (a string layout's
+    /// [`row_chunks`](Self::row_chunks), each decoded by
+    /// [`decode_row_chunk`](Self::decode_row_chunk); a Dictionary view with
+    /// an append tail, which `row_chunks` cannot cut, read whole by
+    /// [`shared_quads_vec`](Self::shared_quads_vec) and then cut). The probe
+    /// is matched now and its rows read as the stream is pulled; a read error
+    /// is a stream item. Errors: `batch_rows == 0` or no columns (invalid
+    /// input, checked first).
+    pub async fn probe_row_chunks(
+        &self,
+        probe: &Probe,
+        columns: &[QuadColumn],
+        batch_rows: usize,
+    ) -> Result<QuadRowsStream> {
+        check_batch(batch_rows)?;
+        check_columns(columns)?;
+        if self.is_code_view() {
+            let chunks = self.probe_code_chunks(probe, columns, batch_rows).await?;
+            return Ok(chunks.map(|chunk| chunk.map(QuadRows::Codes)).boxed());
+        }
+        let view = self.run_probe(probe).await?;
+        if view.layout() == LayoutStrategy::Dictionary {
+            let mut quads = view.shared_quads_vec().await?.into_iter();
+            let chunks = std::iter::from_fn(move || {
+                let chunk: Vec<SharedQuad> = quads.by_ref().take(batch_rows).collect();
+                (!chunk.is_empty()).then_some(Ok(QuadRows::Terms(chunk)))
+            });
+            return Ok(futures::stream::iter(chunks).boxed());
+        }
+        let chunks = view.row_chunks(batch_rows)?;
+        // The view decodes its own chunks, so the stream holds it.
+        Ok(chunks
+            .map(move |chunk| view.decode_row_chunk(&chunk?).map(QuadRows::Terms))
+            .boxed())
+    }
+
+    /// One probe's view before its window: the pattern and the keeps. A
+    /// code slot needs a store whose rows are all in its term dictionary,
+    /// which is checked before anything is matched.
     async fn run_pattern_and_keeps(&self, probe: &Probe, need: IdsNeed) -> Result<Self> {
+        let pattern = probe.pattern();
+        if pattern.binds_codes() {
+            self.ensure_code_view("a code slot")?;
+        }
         // The keeps resolve the match's whole selection, whatever the window
         // takes of what they keep.
         let need = match need {
@@ -184,20 +373,22 @@ impl VortexRdfStore {
             }
             need => need,
         };
-        let matched = self
-            .match_pattern_for(
-                probe.subject.as_ref(),
-                probe.predicate.as_ref(),
-                probe.object.as_ref(),
-                probe.graph.as_ref(),
-                need,
-            )
-            .await?;
+        let matched = self.match_slots(pattern, need).await?;
         if probe.keeps.is_empty() {
             return Ok(matched);
         }
         matched.keep_many(&probe.keeps).await
     }
+}
+
+/// `InvalidInput` for a read of no column.
+fn check_columns(columns: &[QuadColumn]) -> Result<()> {
+    if columns.is_empty() {
+        return Err(crate::VortexRdfError::InvalidInput(
+            "a probe's read needs at least one column".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -235,23 +426,23 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&probe.subject, Some(NamedOrBlankNode::BlankNode(b)) if b.as_str() == "b0")
+            matches!(&probe.subject, Some(Slot::Term(NamedOrBlankNode::BlankNode(b))) if b.as_str() == "b0")
         );
         assert_eq!(
             probe.predicate,
-            Some(NamedNode::new("http://example.org/p").unwrap())
+            Some(Slot::Term(NamedNode::new("http://example.org/p").unwrap()))
         );
         assert_eq!(
             probe.object,
-            Some(Term::Literal(
+            Some(Slot::Term(Term::Literal(
                 Literal::new_language_tagged_literal("v", "en").unwrap()
-            ))
+            )))
         );
         assert_eq!(
             probe.graph,
-            Some(GraphName::NamedNode(
+            Some(Slot::Term(GraphName::NamedNode(
                 NamedNode::new("http://example.org/g").unwrap()
-            ))
+            )))
         );
         assert!(probe.keeps.is_empty() && probe.offset == 0 && probe.limit.is_none());
 
@@ -259,15 +450,15 @@ mod tests {
         let probe = Probe::parse(None, None, Some("http://example.org/x"), None).unwrap();
         assert_eq!(
             probe.object,
-            Some(Term::NamedNode(
+            Some(Slot::Term(Term::NamedNode(
                 NamedNode::new("http://example.org/x").unwrap()
-            ))
+            )))
         );
 
         // A `None` slot stays free; "default" names the default graph.
         let probe = Probe::parse(None, None, None, Some("default")).unwrap();
         assert!(probe.subject.is_none() && probe.predicate.is_none() && probe.object.is_none());
-        assert_eq!(probe.graph, Some(GraphName::DefaultGraph));
+        assert_eq!(probe.graph, Some(Slot::Term(GraphName::DefaultGraph)));
     }
 
     /// Pattern slots are user-typed, so an invalid term in any slot must

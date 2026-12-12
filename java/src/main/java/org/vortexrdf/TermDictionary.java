@@ -27,10 +27,10 @@ public final class TermDictionary {
 	}
 
 	/**
-	 * {@return the code of a term, or {@link VortexRdfStore#NONE} when the dictionary lacks it} In a code pattern,
-	 * {@code NONE} is a free position: check for it before putting the code into one. The spelling is tolerated: an
-	 * IRI with or without angle brackets, a literal with an explicit {@code xsd:string} type or an upper-case language
-	 * tag, and the default graph as {@code ""} all resolve to the stored form's code.
+	 * {@return the code of a term, or {@link VortexRdfStore#ABSENT} when the dictionary lacks it} {@code ABSENT} matches
+	 * nothing, so the answer can go into a probe as it is. The spelling is tolerated: an IRI with or without angle
+	 * brackets, a literal with an explicit {@code xsd:string} type or an upper-case language tag, and the default graph
+	 * as {@code ""} all resolve to the stored form's code.
 	 *
 	 * @param term the term's N-Triples spelling
 	 */
@@ -95,7 +95,7 @@ public final class TermDictionary {
 		private final CodeRange iris;
 		private final CodeRange blanks;
 
-		/** From the native layout {@code {defaultGraph or -1, literals, iris, blanks}}, each range start then end. */
+		/** From the native layout {@code {defaultGraph or ABSENT, literals, iris, blanks}}, each range start then end. */
 		private Ranges(long[] r) {
 			defaultGraph = r[0];
 			literals = new CodeRange(r[1], r[2]);
@@ -104,7 +104,7 @@ public final class TermDictionary {
 		}
 
 		/**
-		 * {@return the code of {@code ""}, the default graph's name, or {@link VortexRdfStore#NONE} when it is not a
+		 * {@return the code of {@code ""}, the default graph's name, or {@link VortexRdfStore#ABSENT} when it is not a
 		 * term}
 		 */
 		public long defaultGraph() {

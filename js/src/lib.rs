@@ -74,7 +74,7 @@ pub(crate) fn resolve_now<T>(
 
     read.now_or_never()
         .ok_or_else(|| error::js_err("read suspended: no wasm read path performs I/O"))?
-        .map_err(error::js_err)
+        .map_err(error::core_err)
 }
 
 /// Bench builds only: counts live heap bytes for the dashboard's memory panels

@@ -88,6 +88,18 @@ impl VortexRdfStore {
         need: IdsNeed,
     ) -> Result<Self> {
         let pattern = QuadPattern::new(subject, predicate, object, graph);
+        self.match_slots(pattern, need).await
+    }
+
+    /// [`match_pattern_for`](Self::match_pattern_for) of a pattern whose
+    /// bound positions may be codes as well as terms (a probe's); a code
+    /// needs the term dictionary of a store with no tail, which the caller
+    /// has checked.
+    pub(crate) async fn match_slots(
+        &self,
+        pattern: QuadPattern<'_>,
+        need: IdsNeed,
+    ) -> Result<Self> {
         let mut matched = self.match_base(pattern, need).await?;
         // The tail is matched whatever the base concluded: a term the base's
         // dictionary has never seen proves nothing about rows appended since

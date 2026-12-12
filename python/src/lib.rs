@@ -6,8 +6,7 @@
 //! Unlike the wasm bindings, this crate keeps core's `file-io` feature on:
 //! stores are opened lazily from `.vortex` files and queried in place.
 
-mod batch;
-mod cancel;
+mod decode;
 mod dict;
 mod iterators;
 mod kernels;
@@ -23,8 +22,7 @@ use std::sync::LazyLock;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use vortex_rdf_core::VortexRdfError as CoreError;
-
-use crate::cancel::{Pulled, Token, pull};
+use vortex_rdf_pull::{Pulled, Token, pull};
 
 // Each exception's module is the extension's import path, as each class's is:
 // pickle finds the exception there, and a traceback names it as it is imported.

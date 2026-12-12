@@ -3570,6 +3570,16 @@ dependencies = [
  "tokio",
  "vortex-buffer",
  "vortex-rdf-core",
+ "vortex-rdf-pull",
+]
+
+[[package]]
+name = "vortex-rdf-pull"
+version = "0.15.0"
+dependencies = [
+ "futures",
+ "tokio",
+ "vortex-rdf-core",
 ]
 
 [[package]]
@@ -3583,6 +3593,7 @@ dependencies = [
  "tokio",
  "vortex-buffer",
  "vortex-rdf-core",
+ "vortex-rdf-pull",
 ]
 
 [[package]]
