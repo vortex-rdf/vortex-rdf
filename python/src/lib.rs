@@ -8,6 +8,7 @@
 
 mod batch;
 mod cancel;
+mod decode;
 mod dict;
 mod iterators;
 mod kernels;
