@@ -24,9 +24,10 @@ use crate::{RUNTIME, settled};
 
 /// A stream pulled an item at a time from Python, each pull on the
 /// bindings' runtime, GIL-released and raced with the call's cancel token
-/// if it passed one. The end of the stream, an error or a cancel drops it,
-/// and every later pull answers `None`. Pulls from several threads take
-/// turns.
+/// if it passed one, and each item made into its Python value as it is
+/// pulled. The end of the stream, an error, a cancel or a failure to make
+/// an item drops it, and every later pull answers `None`. Pulls from
+/// several threads take turns.
 pub(crate) struct Pulls<S> {
     /// The stream; `None` once it has ended, failed or been cancelled.
     stream: Mutex<Option<S>>,
@@ -46,9 +47,10 @@ where
         }
     }
 
-    /// The stream's next item, or `None` once it has ended, failed or been
-    /// cancelled.
-    fn next(&self, py: Python<'_>) -> PyResult<Option<T>> {
+    /// The stream's next item, made by `make` with the GIL held, or `None`
+    /// once the stream has ended, failed or been cancelled. A failed `make`
+    /// ends the stream as a failed pull does.
+    fn next<U>(&self, py: Python<'_>, make: impl FnOnce(T) -> PyResult<U>) -> PyResult<Option<U>> {
         // The lock is taken GIL-released, so a thread waiting on it holds
         // no GIL the pulling thread needs back.
         let pulled = py.detach(|| {
@@ -59,7 +61,13 @@ where
             }
             pulled
         });
-        settled(pulled.map(Option::transpose))
+        let Some(item) = settled(pulled.map(Option::transpose))? else {
+            return Ok(None);
+        };
+        // Made outside the lock, so another thread can pull meanwhile.
+        make(item).map(Some).inspect_err(|_| {
+            py.detach(|| *self.stream.lock().unwrap_or_else(PoisonError::into_inner) = None);
+        })
     }
 }
 
@@ -98,10 +106,9 @@ impl CodeChunks {
     }
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.pulls
-            .next(py)?
-            .map(|chunk| PyTuple::new(py, chunk.into_iter().map(U64Column::from)))
-            .transpose()
+        self.pulls.next(py, |chunk| {
+            PyTuple::new(py, chunk.into_iter().map(U64Column::from))
+        })
     }
 
     /// The names of the columns each chunk holds, in order.
@@ -212,9 +219,7 @@ impl ColumnChunks {
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
         self.pulls
-            .next(py)?
-            .map(|chunk| self.columns.tuple(py, chunk.into_columns(py)))
-            .transpose()
+            .next(py, |chunk| self.columns.tuple(py, chunk.into_columns(py)))
     }
 
     /// The names of the columns each chunk holds, in order.
@@ -269,10 +274,10 @@ impl QuadIterator {
             if let Some(quad) = quads.next() {
                 return Ok(Some(quad));
             }
-            let Some(chunk) = self.pulls.next(py)? else {
+            let Some(next) = self.pulls.next(py, |chunk| Ok(chunk.into_quads(py)))? else {
                 return Ok(None);
             };
-            *quads = chunk.into_quads(py).into_iter();
+            *quads = next.into_iter();
         }
     }
 }
