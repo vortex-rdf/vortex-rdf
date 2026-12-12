@@ -139,6 +139,7 @@ class CancelTokenTest {
 				rows.next();
 				quadsToken.cancel();
 				assertThrows(CancellationException.class, rows::hasNext);
+				assertEquals(0, Native.openHandles(), "the cancel freed the iteration's stream");
 				assertFalse(rows.hasNext(), "a cancelled iteration has ended");
 
 				CancelToken codesToken = new CancelToken();
@@ -147,7 +148,9 @@ class CancelTokenTest {
 				assertEquals(1, chunks.next(out, ROWS));
 				codesToken.cancel();
 				assertThrows(CancellationException.class, () -> chunks.next(out, ROWS));
-				assertEquals(0, chunks.next(out, ROWS), "a cancelled read of codes has ended");
+				assertEquals(0, Native.openHandles(), "the cancel freed the read's stream");
+				store.close();
+				assertEquals(0, chunks.next(out, ROWS), "a cancelled read of codes has ended, its store closed or not");
 			}
 		}
 		assertEquals(0, Native.openHandles());
