@@ -80,22 +80,26 @@ cancelled before the call or while the call waits for data.
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L275):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L291):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe of codes alone, with no keep, that a located run answers reads a
 block of `batch_rows` of the run's rows at a time, the rows each block
 keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
-streams its view's `code_chunks`. Java's `matchCodeChunks` is built on it.
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L316) reads a probe of
+streams its view's `code_chunks`. Every binding's code chunks are built on
+it (`match_code_chunks`, `matchCodeChunks`).
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L332) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns, any other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
 [`decode_row_chunk`](../core/src/store/read/chunks.rs#L148), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
-store's chunks hold codes, which `dict_reader` decodes). Java's
-`iterateQuads` is built on it, and its `quads` on `probe_rows`, the same
-rows read whole, which takes a short match faster than chunks do.
+store's chunks hold codes, which `dict_reader` decodes). The bindings'
+chunked term reads are built on it (Java's `iterateQuads`, Python's
+`iter_quads` and `match_column_chunks`, JS's `match()`), and their whole
+term reads on `probe_rows` (Java's `quads`, Python's `get_quads` and
+`match_columns`, JS's `getQuads`), the same rows read whole, which takes a
+short match faster than chunks do.
 
 **To Arrow.** vortex converts a chunk through its own session:
 `vortex_session().arrow().execute_arrow(chunk, None, &mut ctx)` (the
@@ -299,7 +303,7 @@ mapped from a file or held in memory, and returns `None` otherwise. Both
 locate the same run, so a store answers a pattern with the same rows in the
 same order however it was opened; in memory the run reads the base's and the
 index components' probes, and builds without the `file-io` feature (wasm)
-locate none.
+locate in memory as native ones do.
 
 ## 5. Snapshots and mutation
 
