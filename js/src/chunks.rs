@@ -59,9 +59,11 @@ pub(crate) fn probe_codes(store: &CoreStore, probe: &Probe) -> Result<JsValue, J
 /// answer of `matchCodes`, and with the store's `LazyDict` beside it the code
 /// payload of `match` and `getQuads`.
 pub(crate) fn code_columns(matched: &CoreStore) -> Result<Option<JsValue>, JsValue> {
-    resolve_now(matched.code_columns_gathered())?
-        .map(|columns| columns_object(&QuadColumn::ALL, &columns))
-        .transpose()
+    if !matched.is_code_view() {
+        return Ok(None);
+    }
+    let columns = resolve_now(matched.code_columns_gathered())?;
+    columns_object(&QuadColumn::ALL, &columns).map(Some)
 }
 
 /// The error a handle's `next()` throws once the store it reads is freed.

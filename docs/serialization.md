@@ -391,7 +391,7 @@ Term columns use the layout's encoding — strings under `Default` and
 `TypedObject` (a `TypedObject` object is recomposed to its full N-Triples term
 for the index), `u64` codes under `Dictionary` — and `rid` is always the `u64`
 position of the quad in the sorted primary rows
-([`RowId`](../core/src/store/schema.rs#L37)).
+([`RowId`](../core/src/store/schema.rs#L77)).
 
 **Row ids never wrap.** A `u64` row id numbers more rows than any store holds,
 so row ids do not limit a store. Every build still numbers rows with checked
@@ -621,14 +621,14 @@ parts are:
 | tailed, or tombstoned with indexes | live base rows + live tail rows, **re-sorted** into `(s, p, o, g)` order | **rebuilt** over the merged rows | **fresh** under Dictionary — the tail may hold terms the old dictionary never coded |
 | narrowed (a `match_pattern` result) | its selected rows only | none — its rows are renumbered, and rebuilding indexes for an arbitrary view is compaction's job | the store's own |
 
-The rebuild ([`rebuilt_parts`](../core/src/store/write/compaction.rs#L85),
+The rebuild ([`rebuilt_parts`](../core/src/store/write/compaction.rs#L83),
 the one compaction runs too) works on codes under the Dictionary layout with
 its dictionary in memory: the live base rows are read as codes, only the
 distinct terms they use are decoded, once each, and merged with the tail's
 into the fresh dictionary, and the rows sort as integers once their codes are
 remapped ([`rebuild_from_codes`](../core/src/store/layouts/dictionary/ingest.rs#L97)).
 Under the string layouts, or a dictionary left in its file, the re-sort
-([`sorted_live_raw_quads`](../core/src/store/write/compaction.rs#L108)) sorts
+([`sorted_live_raw_quads`](../core/src/store/write/compaction.rs#L105)) sorts
 the small tail alone and merges it into the already-sorted base in a linear
 pass; only a base that never carried the stamp pays a full sort. Both give the
 same parts, so the written artifact always claims `quads_sorted` truthfully.

@@ -206,11 +206,11 @@ async fn a_pending_compare_answers_as_the_eager_match() {
             GraphName::DefaultGraph,
         ),
     ];
-    let probes = [
-        probe(Some("p0"), None),
-        probe(None, Some("o7")),
-        probe(Some("p1"), Some("o7")),
-        Probe::new(None, None, None, Some(GraphName::DefaultGraph)),
+    let patterns: [(Option<NamedNode>, Option<Term>, Option<GraphName>); 4] = [
+        (Some(iri("p0")), None, None),
+        (None, Some(plain_literal("o7")), None),
+        (Some(iri("p1")), Some(plain_literal("o7")), None),
+        (None, None, Some(GraphName::DefaultGraph)),
     ];
     for ((label, store), on) in stores
         .iter()
@@ -235,24 +235,17 @@ async fn a_pending_compare_answers_as_the_eager_match() {
             ("tailed", store.add_quads(tail_quads.clone()).await.unwrap()),
         ];
         for (shape, view) in &views {
-            for probe in &probes {
+            for (p, o, g) in &patterns {
+                let probe = Probe::new(None, p.clone(), o.clone(), g.clone());
                 let eager = view
-                    .match_pattern(
-                        None,
-                        probe.predicate.as_ref(),
-                        probe.object.as_ref(),
-                        probe.graph.as_ref(),
-                    )
+                    .match_pattern(None, p.as_ref(), o.as_ref(), g.as_ref())
                     .await
                     .unwrap()
                     .quads_vec()
                     .await
                     .unwrap();
                 let n = eager.len();
-                let tag = format!(
-                    "{label}, {shape}, ({:?}, {:?}, {:?})",
-                    probe.predicate, probe.object, probe.graph
-                );
+                let tag = format!("{label}, {shape}, ({p:?}, {o:?}, {g:?})");
                 for (offset, limit) in [
                     (0, 1),
                     (0, 64),

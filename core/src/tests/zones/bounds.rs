@@ -387,9 +387,12 @@ async fn array_statistics_settle_a_whole_column() {
         .await
         .unwrap();
     assert_eq!(view.size().await.unwrap(), rows, "every row");
-    assert_eq!(store.count_code_pattern(every).await.unwrap(), rows as u64);
+    assert_eq!(
+        store.count_probe(&Probe::from(every)).await.unwrap() as u64,
+        rows as u64
+    );
     let page = store
-        .match_code_pattern(every, 18_000, Some(4_096))
+        .probe_codes(&Probe::from(every).window(18_000, Some(4_096)))
         .await
         .unwrap();
     let base = row_list(&store).await;

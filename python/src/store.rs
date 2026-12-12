@@ -23,9 +23,12 @@ use crate::{CancelToken, RUNTIME, VortexRdfError, cancelled, detached, py_err, r
 use vortex_rdf_core::Probe;
 
 /// The rows `probe` matches as `(s, p, o, g)` term-code columns, gathered,
-/// or `None` when the match declines the code path.
+/// or `None` when the store's rows are not all in its term dictionary.
 async fn probe_codes(store: &CoreStore, probe: &Probe) -> Result<ProbeColumns, CoreError> {
-    store.run_probe(probe).await?.code_columns_gathered().await
+    if !store.is_code_view() {
+        return Ok(None);
+    }
+    store.probe_codes(probe).await.map(Some)
 }
 
 /// A batch's `lookahead` when the call names none: twice the machine's

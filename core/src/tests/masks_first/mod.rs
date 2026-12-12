@@ -217,9 +217,10 @@ enum ReadRows {
 }
 
 async fn read_rows(view: &VortexRdfStore) -> ReadRows {
-    match view.code_columns_gathered().await.unwrap() {
-        Some(c) => ReadRows::Codes(code_rows(&c)),
-        None => ReadRows::Quads(view.quads_vec().await.unwrap()),
+    if view.dict_reader().is_some() {
+        ReadRows::Codes(code_rows(&view.code_columns_gathered().await.unwrap()))
+    } else {
+        ReadRows::Quads(view.quads_vec().await.unwrap())
     }
 }
 

@@ -9,7 +9,7 @@ use crate::CodeChunkStream;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::StoreTable;
-use crate::store::schema::TermCode;
+use crate::store::schema::{QuadColumn, TermCode};
 use std::ops::Range;
 use vortex_buffer::Buffer;
 
@@ -116,9 +116,30 @@ pub(super) enum Rows {
 
 impl Rows {
     pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn len(&self) -> u64 {
         match self {
-            Rows::Run(run) => run.is_empty(),
-            Rows::Ids(ids) => ids.is_empty(),
+            Rows::Run(run) => run.end - run.start,
+            Rows::Ids(ids) => ids.len() as u64,
+        }
+    }
+
+    /// The rows left of these, the next in a window's order, once `skip`
+    /// rows are passed over and at most `take` kept (`None`: every row),
+    /// both counted down by what this block uses of them.
+    fn windowed(self, skip: &mut u64, take: &mut Option<u64>) -> Rows {
+        let len = self.len();
+        let from = (*skip).min(len);
+        let to = take.map_or(len, |take| from.saturating_add(take).min(len));
+        *skip -= from;
+        if let Some(take) = take {
+            *take -= to - from;
+        }
+        match self {
+            Rows::Run(run) => Rows::Run(run.start + from..run.start + to),
+            Rows::Ids(ids) => Rows::Ids(ids[from as usize..to as usize].to_vec()),
         }
     }
 
@@ -415,24 +436,39 @@ impl LocatedRun {
             .collect())
     }
 
-    /// The `(s, p, o, g)` code columns of a block's `rows`: a bound slot is
-    /// its code repeated, a free one read from its column
-    /// ([`Column::read`], [`Column::take`]).
+    /// The `(s, p, o, g)` code columns of a block's `rows`
+    /// ([`column`](Self::column)).
     pub(super) async fn columns(&self, rows: &Rows) -> Result<[Buffer<TermCode>; 4]> {
-        let len = match rows {
-            Rows::Run(run) => (run.end - run.start) as usize,
-            Rows::Ids(ids) => ids.len(),
-        };
         let mut out: [Buffer<TermCode>; 4] = Default::default();
         for (slot, column) in out.iter_mut().enumerate() {
-            let read = &self.table.columns()[slot];
-            *column = match (self.codes[slot], rows) {
-                (Some(code), _) => vortex_buffer::BufferMut::full(code, len).freeze(),
-                (None, Rows::Run(run)) => read.read(run.clone()).await?,
-                (None, Rows::Ids(ids)) => read.take(ids).await?,
-            };
+            *column = self.column(slot, rows).await?;
         }
         Ok(out)
+    }
+
+    /// The code columns `wanted` of a block's `rows`, in that order
+    /// ([`column`](Self::column)): no other column is read.
+    async fn columns_of(
+        &self,
+        rows: &Rows,
+        wanted: &[QuadColumn],
+    ) -> Result<Vec<Buffer<TermCode>>> {
+        let mut out = Vec::with_capacity(wanted.len());
+        for column in wanted {
+            out.push(self.column(column.index(), rows).await?);
+        }
+        Ok(out)
+    }
+
+    /// Slot `slot`'s codes at a block's `rows`: a bound slot's code repeated,
+    /// a free one's read from its column ([`Column::read`], [`Column::take`]).
+    async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
+        let read = &self.table.columns()[slot];
+        Ok(match (self.codes[slot], rows) {
+            (Some(code), _) => vortex_buffer::BufferMut::full(code, rows.len() as usize).freeze(),
+            (None, Rows::Run(run)) => read.read(run.clone()).await?,
+            (None, Rows::Ids(ids)) => read.take(ids).await?,
+        })
     }
 
     /// The window `offset..offset + limit` (`None`: to the last) of the
@@ -452,17 +488,37 @@ impl LocatedRun {
     }
 
     /// The `(s, p, o, g)` code columns of [`window`](Self::window)'s rows,
-    /// without its count: the run checked from its start only as far as the
-    /// window's last row. A first window that the run's first block
-    /// ([`FIRST_GAP_BLOCK`] rows) fills is read from that block, row by row,
-    /// before the base's statistics are asked, which on file cost more than
-    /// the block (70 against 15 µs); a window the block leaves short asks
-    /// them.
+    /// without its count ([`window_ids`](Self::window_ids)).
     pub(super) async fn window_rows(
         &mut self,
         offset: usize,
         limit: Option<usize>,
     ) -> Result<[Buffer<TermCode>; 4]> {
+        let rows = self.window_ids(offset, limit).await?;
+        self.columns(&rows).await
+    }
+
+    /// How many of the run's matches the window `offset..offset + limit`
+    /// holds (`None`: to the last): with a limit its rows, found as
+    /// [`window_rows`](Self::window_rows) finds them and none read; without
+    /// one the whole run's count, as [`window`](Self::window) counts it, less
+    /// the offset.
+    pub(super) async fn count(&mut self, offset: usize, limit: Option<usize>) -> Result<u64> {
+        if limit.is_some() {
+            return Ok(self.window_ids(offset, limit).await?.len());
+        }
+        self.ask_statistics().await?;
+        let (total, _) = self.window_of_matches(0, Some(0), true).await?;
+        Ok(total.saturating_sub(offset as u64))
+    }
+
+    /// The rows of [`window`](Self::window), without its count: the run
+    /// checked from its start only as far as the window's last row. A first
+    /// window that the run's first block ([`FIRST_GAP_BLOCK`] rows) fills is
+    /// taken from that block, row by row, before the base's statistics are
+    /// asked, which on file cost more than the block (70 against 15 µs); a
+    /// window the block leaves short asks them.
+    async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
         if matches!(self.statistics, Statistics::Unasked(_))
             && offset == 0
             && let Some(limit) = limit.filter(|&limit| limit as u64 <= FIRST_GAP_BLOCK)
@@ -473,12 +529,12 @@ impl LocatedRun {
                 .into_ids();
             if kept.len() >= limit {
                 kept.truncate(limit);
-                return self.columns(&Rows::Ids(kept)).await;
+                return Ok(Rows::Ids(kept));
             }
         }
         self.ask_statistics().await?;
         let (_, rows) = self.window_of_matches(offset, limit, false).await?;
-        self.columns(&rows).await
+        Ok(rows)
     }
 
     /// The rows of the window `offset..offset + limit` of the run's matches,
@@ -526,29 +582,45 @@ impl LocatedRun {
         Ok((live.at_least() as u64, Rows::Ids(window)))
     }
 
-    /// The run's matches as chunks of their four code columns, a block of
-    /// `batch_rows` rows of the run read per chunk (blocks keeping no row
-    /// skipped), so a chunk holds at most `batch_rows` rows and every row of
-    /// the run is read once; the stream holds the run and its position in it.
-    pub(super) fn chunks(self, batch_rows: usize) -> CodeChunkStream {
+    /// The window `offset..offset + limit` (`None`: to the last) of the
+    /// run's matches as chunks of their code columns `wanted`, in that
+    /// order, a block of `batch_rows` rows of the run read per chunk (blocks
+    /// keeping no row of the window skipped), so a chunk holds at most
+    /// `batch_rows` rows, every row of the run up to the window's last is
+    /// read once, and none past it; the stream holds the run and its
+    /// position in it.
+    pub(super) fn chunks(
+        self,
+        wanted: Vec<QuadColumn>,
+        batch_rows: usize,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> CodeChunkStream {
         use futures::StreamExt as _;
 
         let batch = batch_rows as u64;
-        futures::stream::try_unfold((self, 0u64), move |(mut run, mut at)| async move {
-            run.ask_statistics().await?;
-            let len = run.len();
-            while at < len {
-                let next = at.saturating_add(batch).min(len);
-                let rows = run.block(at..next).await?;
-                at = next;
-                if rows.is_empty() {
-                    continue;
+        let window = (offset as u64, limit.map(|limit| limit as u64));
+        futures::stream::try_unfold(
+            (self, 0u64, window),
+            move |(mut run, mut at, (mut skip, mut take))| {
+                let wanted = wanted.clone();
+                async move {
+                    run.ask_statistics().await?;
+                    let len = run.len();
+                    while at < len && take != Some(0) {
+                        let next = at.saturating_add(batch).min(len);
+                        let rows = run.block(at..next).await?.windowed(&mut skip, &mut take);
+                        at = next;
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        let columns = run.columns_of(&rows, &wanted).await?;
+                        return Ok(Some((columns, (run, at, (skip, take)))));
+                    }
+                    Ok(None)
                 }
-                let columns = run.columns(&rows).await?;
-                return Ok(Some((Vec::from(columns), (run, at))));
-            }
-            Ok(None)
-        })
+            },
+        )
         .boxed()
     }
 }

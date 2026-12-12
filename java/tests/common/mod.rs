@@ -200,8 +200,9 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
             let probe = Probe::parse(s, p, o, g).expect("parse the pattern");
             let view = store.run_probe(&probe).await.expect("run the probe");
             if let Some(dict) = store.dict_reader()
-                && let Some(columns) = view.code_columns_gathered().await.expect("gather codes")
+                && view.is_code_view()
             {
+                let columns = view.code_columns_gathered().await.expect("gather codes");
                 let mut decoded = Vec::with_capacity(4);
                 for column in &columns {
                     decoded.push(dict.decode_many(column).await.expect("decode a column"));

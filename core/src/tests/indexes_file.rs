@@ -705,13 +705,13 @@ async fn test_reference_index_counts_located_runs_from_width() {
         // The public match still computes its ids: its rows may be streamed.
         let matched = matched_view(&store, None, Some(&p1), None, None).await;
         assert!(!selection_pending(&matched));
-        let all = matched.code_columns_gathered().await.unwrap().unwrap();
+        let all = matched.code_columns_gathered().await.unwrap();
         for (offset, limit) in [(0usize, 5usize), (7, 20), (295, 10), (300, 3)] {
             let windowed = store
                 .run_probe(&by_p.clone().window(offset, Some(limit)))
                 .await
                 .unwrap();
-            let cols = windowed.code_columns_gathered().await.unwrap().unwrap();
+            let cols = windowed.code_columns_gathered().await.unwrap();
             let end = (offset + limit).min(300);
             assert_eq!(
                 cols[0].as_slice(),
@@ -851,7 +851,6 @@ pub(super) async fn assert_windows_read_only_their_rows(
         .await
         .code_columns_gathered()
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(all[0].len(), width);
     assert_eq!(
@@ -911,7 +910,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
         );
         for view in [&window, &beside] {
             assert_eq!(view.size().await.unwrap(), to - from, "({offset}, {limit})");
-            let cols = view.code_columns_gathered().await.unwrap().unwrap();
+            let cols = view.code_columns_gathered().await.unwrap();
             for (col, whole) in cols.iter().zip(&all) {
                 assert_eq!(
                     col.as_slice(),
@@ -1035,7 +1034,6 @@ async fn test_reference_index_pending_run_composes() {
             .await
             .code_columns_gathered()
             .await
-            .unwrap()
             .unwrap();
 
         // A keep reads the pending run's ids, then narrows like any other.
@@ -1070,7 +1068,7 @@ async fn test_reference_index_pending_run_composes() {
             .keep(QuadColumn::O, &Keep::set([o_code]))
             .await
             .unwrap();
-        let kept_cols = kept.code_columns_gathered().await.unwrap().unwrap();
+        let kept_cols = kept.code_columns_gathered().await.unwrap();
         for (col, whole) in kept_cols.iter().zip(&all) {
             let want: Vec<TermCode> = kept_rows.iter().map(|&i| whole[i]).collect();
             assert_eq!(col.as_slice(), want.as_slice());
@@ -1449,7 +1447,7 @@ async fn test_reference_index_counts_with_named_graphs() {
                 // The row path.
                 let rows = matched_view(&store, None, p, o, graph).await;
                 assert_eq!(rows.size().await.unwrap(), want, "{label}");
-                let all = rows.code_columns_gathered().await.unwrap().unwrap();
+                let all = rows.code_columns_gathered().await.unwrap();
 
                 // Counted: the run's width while the graph is free; once the
                 // graph is bound, on file the run's ids (a residual the child
@@ -1497,7 +1495,7 @@ async fn test_reference_index_counts_with_named_graphs() {
                         .unwrap();
                     let (from, to) = (offset.min(want), (offset + limit).min(want));
                     assert_eq!(window.size().await.unwrap(), to - from, "{label}");
-                    let cols = window.code_columns_gathered().await.unwrap().unwrap();
+                    let cols = window.code_columns_gathered().await.unwrap();
                     for (col, whole) in cols.iter().zip(&all) {
                         assert_eq!(
                             col.as_slice(),

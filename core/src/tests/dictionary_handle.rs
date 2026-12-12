@@ -622,11 +622,7 @@ async fn test_dict_reader_file_backed_matches_resident() {
         ),
         ("whole", fb.clone()),
     ] {
-        let columns = view
-            .code_columns_gathered()
-            .await
-            .unwrap()
-            .unwrap_or_else(|| panic!("{tag}: codes are the store's vocabulary"));
+        let columns = view.code_columns_gathered().await.unwrap();
         let mut got = decoded_rows(&columns, &reader).await;
         got.sort();
         let held = view.quads_vec().await.unwrap();

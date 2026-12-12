@@ -432,7 +432,7 @@ async fn zone_patterns(store: &VortexRdfStore, g: usize) -> Vec<crate::CodePatte
     patterns
 }
 
-/// The rows [`match_code_chunks`](VortexRdfStore::match_code_chunks) streams
+/// The rows [`probe_code_chunks`](VortexRdfStore::probe_code_chunks) streams
 /// for `pattern`, in the stream's order, each chunk its four code columns of
 /// `batch` rows or fewer, none empty.
 pub(super) async fn streamed(
@@ -441,7 +441,7 @@ pub(super) async fn streamed(
     batch: usize,
 ) -> Vec<[TermCode; 4]> {
     let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = store
-        .match_code_chunks(pattern, batch)
+        .probe_code_chunks(&Probe::from(pattern), &QuadColumn::ALL, batch)
         .await
         .unwrap()
         .try_collect()
@@ -595,7 +595,7 @@ struct CodeAnswers {
 /// through `locate_codes`, each with the run's count beside it, which must
 /// be the count.
 async fn code_answers(store: &VortexRdfStore, pattern: crate::CodePattern) -> CodeAnswers {
-    let total = store.count_code_pattern(pattern).await.unwrap();
+    let total = store.count_probe(&Probe::from(pattern)).await.unwrap() as u64;
     if let Some(located) = store.locate_codes(pattern, 0, Some(0)).await.unwrap() {
         assert_eq!(located.total, total, "{pattern:?}: the located count");
     }
@@ -621,7 +621,7 @@ async fn code_answers(store: &VortexRdfStore, pattern: crate::CodePattern) -> Co
     let mut windows = Vec::new();
     for (offset, limit) in reads {
         let columns = store
-            .match_code_pattern(pattern, offset, Some(limit))
+            .probe_codes(&Probe::from(pattern).window(offset, Some(limit)))
             .await
             .unwrap();
         windows.push(code_rows::<4>(&columns));
@@ -653,18 +653,19 @@ struct ProbeAnswers {
 /// The rows of `view`, in the order its reads yield them: their codes, or
 /// for a view with a tail (which has none to gather) its quads.
 async fn quads_of(view: &VortexRdfStore) -> Vec<String> {
-    match view.code_columns_gathered().await.unwrap() {
-        Some(columns) => code_rows::<4>(&columns)
+    if view.dict_reader().is_some() {
+        let columns = view.code_columns_gathered().await.unwrap();
+        code_rows::<4>(&columns)
             .iter()
             .map(|row| format!("{row:?}"))
-            .collect(),
-        None => view
-            .quads_vec()
+            .collect()
+    } else {
+        view.quads_vec()
             .await
             .unwrap()
             .iter()
             .map(ToString::to_string)
-            .collect(),
+            .collect()
     }
 }
 
@@ -788,7 +789,7 @@ async fn zone_files_are_written_once_per_key() {
         let taxon = code_of(&store, "\"Taxon\"").await;
         let g1 = code_of(&store, "<http://example.org/g1>").await;
         let pattern = CodePattern::new(None, Some(ty), Some(taxon), Some(g1));
-        counts.push(store.count_code_pattern(pattern).await.unwrap());
+        counts.push(store.count_probe(&Probe::from(pattern)).await.unwrap() as u64);
     }
     assert_eq!(counts[0], counts[1], "the cached file and a fresh write");
     assert_eq!(counts[0], RUN as u64 / 2, "graph 1 holds half the run");
@@ -839,7 +840,7 @@ async fn zone_files_are_written_apart_from_the_asking_thread() {
     let g3 = code_of(&store, "<http://example.org/g3>").await;
     let pattern = CodePattern::new(None, Some(ty), Some(taxon), Some(g3));
     assert_eq!(
-        store.count_code_pattern(pattern).await.unwrap(),
+        store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
         RUN as u64 / 2,
         "graph 3 holds the second half of the run, read without the override"
     );

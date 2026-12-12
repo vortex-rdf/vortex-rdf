@@ -115,7 +115,7 @@ async fn a_pending_residual_classes_once() {
     let window = || async {
         code_rows::<4>(
             &store
-                .match_code_pattern(pattern, 30_000, Some(64))
+                .probe_codes(&Probe::from(pattern).window(30_000, Some(64)))
                 .await
                 .unwrap(),
         )
@@ -185,7 +185,7 @@ async fn residual_counts_settle_zones() {
     let rec = Recorder::start();
     let every = crate::CodePattern::new(None, None, None, Some(g1));
     assert_eq!(
-        store.count_code_pattern(every).await.unwrap(),
+        store.count_probe(&Probe::from(every)).await.unwrap() as u64,
         (RUN / 2) as u64
     );
     let (taken, recorded, counted, compared) = zone_rows_seen(&rec);
@@ -200,7 +200,7 @@ async fn residual_counts_settle_zones() {
     let rec = Recorder::start();
     let hubs = crate::CodePattern::new(Some(hub), None, None, Some(g1));
     assert_eq!(
-        store.count_code_pattern(hubs).await.unwrap(),
+        store.count_probe(&Probe::from(hubs)).await.unwrap() as u64,
         (RUN / 4) as u64
     );
     let (_, recorded, counted, compared) = zone_rows_seen(&rec);
@@ -260,7 +260,7 @@ async fn residual_counts_respect_tombstones() {
     }
     let code = code_of(&store, "<http://example.org/g1>").await;
     let pattern = crate::CodePattern::new(None, None, None, Some(code));
-    let count = || async { deleted.count_code_pattern(pattern).await.unwrap() };
+    let count = || async { deleted.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
     let (count, rec) = zones_agree("the count", count).await;
     assert_eq!(count, (RUN - 2) as u64, "graph 1's rows, two deleted");
     let (taken, recorded, _, compared) = zone_rows_seen(&rec);
@@ -305,7 +305,7 @@ async fn residual_windows_jump_by_zone_counts() {
     let window = || async {
         code_rows::<4>(
             &store
-                .match_code_pattern(pattern, 10_000, Some(64))
+                .probe_codes(&Probe::from(pattern).window(10_000, Some(64)))
                 .await
                 .unwrap(),
         )

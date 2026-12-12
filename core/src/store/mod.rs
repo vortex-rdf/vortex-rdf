@@ -30,7 +30,7 @@ pub use layouts::dictionary::{
     TextPredicate, Verdict, distinct_codes,
 };
 pub use persist::export::export_rdf;
-pub use query::batch::Probe;
+pub use query::batch::{Probe, QuadRows, QuadRowsStream};
 pub use query::keep::Keep;
 pub use query::located::{CodePattern, LocatedCodes};
 pub(crate) use query::matching::IdsNeed;
@@ -38,7 +38,7 @@ pub use read::chunks::{CodeChunkStream, RowChunkStream};
 pub use read::metadata::{
     IndexComponentInfo, RowCountHint, SelectionKind, SortOrder, ViewStatistics,
 };
-pub use schema::{QuadColumn, RowId, TermCode};
+pub use schema::{QuadColumn, RowId, Slot, TermCode};
 // The quads are RDF text, so they live in `common`; the crate root re-exports
 // them from here with the store's types.
 pub use crate::common::quad::{RawQuad, SharedQuad};
@@ -114,8 +114,11 @@ impl VortexRdfStore {
 
     /// Whether this view's rows are code-addressable: the Dictionary layout
     /// with an empty append tail (tail rows hold terms as strings, which have
-    /// no codes in the dictionary).
-    pub(crate) fn is_code_view(&self) -> bool {
+    /// no codes in the dictionary). Only such a view reads code columns
+    /// ([`probe_codes`](Self::probe_codes),
+    /// [`code_columns_gathered`](Self::code_columns_gathered),
+    /// [`code_chunks`](Self::code_chunks)) or binds a code ([`Slot`]).
+    pub fn is_code_view(&self) -> bool {
         self.layout.strategy() == LayoutStrategy::Dictionary && self.tail_len() == 0
     }
 
@@ -125,7 +128,7 @@ impl VortexRdfStore {
         if self.layout.strategy() != LayoutStrategy::Dictionary {
             return Err(VortexRdfError::InvalidOperation(format!(
                 "{operation} needs the Dictionary layout: this store's {:?} layout stores terms \
-                 as strings, which have no codes to keep",
+                 as strings and has no term dictionary",
                 self.layout.strategy()
             )));
         }

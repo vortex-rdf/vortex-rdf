@@ -207,7 +207,7 @@ impl CodeStream {
     }
 }
 
-/// Chunks of all four code columns, as `code_chunks(&QuadColumn::ALL, ..)` and `match_code_chunks` yield them, each
+/// Chunks of all four code columns, as `code_chunks(&QuadColumn::ALL, ..)` and `probe_code_chunks` yield them, each
 /// as its four columns.
 fn four_columns(chunks: CodeChunkStream) -> BoxStream<'static, Result<Codes>> {
     chunks

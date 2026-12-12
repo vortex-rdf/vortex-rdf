@@ -6,7 +6,7 @@
 //! starting at 0.
 
 use vortex_rdf_core::{
-    CodePattern, DictReader, KindRanges, Probe, Result, VortexRdfError, VortexRdfStore,
+    CodePattern, DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
 };
 
 use crate::RUNTIME;
@@ -92,8 +92,9 @@ impl Store {
         let probe = Probe::parse(s, p, o, g)?;
         let view = RUNTIME.block_on(self.store.run_probe(&probe))?;
         if let Some(dict) = &self.dict
-            && let Some(columns) = RUNTIME.block_on(view.code_columns_gathered())?
+            && view.is_code_view()
         {
+            let columns = RUNTIME.block_on(view.code_columns_gathered())?;
             let rows = columns[0].len();
             return Ok((TermStream::codes(dict.clone(), columns, limits), rows));
         }
@@ -171,20 +172,26 @@ impl Store {
 
     /// The quads matching a code pattern as a stream of their codes, the rows of [`match_codes`](Self::match_codes)
     /// in its order (a `secondary-by-copy` index's for a pattern it serves, else base row order), read in chunks of
-    /// at most `batch_rows` rows ([`CodeStream`], from core's `match_code_chunks`): a located run's rows are read
+    /// at most `batch_rows` rows ([`CodeStream`], from core's `probe_code_chunks`): a located run's rows are read
     /// once, a block at a time, where each `match_codes` window checks a run with other bound slots again from its
     /// start.
-    /// Empty for a pattern no quad can match (a code past the dictionary, or one in a position its term's kind
-    /// cannot take).
+    /// Empty for a pattern no quad holds (a code past the dictionary, or one in a position no quad holds it at).
     pub fn code_stream(&self, pattern: CodePattern, batch_rows: usize) -> Result<CodeStream> {
         check_batch_rows(batch_rows)?;
-        let chunks = RUNTIME.block_on(self.store.match_code_chunks(pattern, batch_rows))?;
+        self.dict()?;
+        let probe = Probe::from(pattern);
+        let chunks = RUNTIME.block_on(self.store.probe_code_chunks(
+            &probe,
+            &QuadColumn::ALL,
+            batch_rows,
+        ))?;
         Ok(CodeStream::pulling(chunks))
     }
 
     /// The number of quads matching a code pattern, exact and without reading rows.
     pub fn count_codes(&self, pattern: CodePattern) -> Result<u64> {
-        RUNTIME.block_on(self.store.count_code_pattern(pattern))
+        self.dict()?;
+        Ok(RUNTIME.block_on(self.store.count_probe(&Probe::from(pattern)))? as u64)
     }
 
     /// Up to `out.len()` quads matching a code pattern after `offset`, one row of `out` each: the
@@ -195,11 +202,8 @@ impl Store {
         offset: u64,
         out: &mut [[u8; ROW_BYTES]],
     ) -> Result<usize> {
-        let columns = RUNTIME.block_on(self.store.match_code_pattern(
-            pattern,
-            offset as usize,
-            Some(out.len()),
-        ))?;
+        let probe = Probe::from(pattern).window(offset as usize, Some(out.len()));
+        let columns = RUNTIME.block_on(self.store.probe_codes(&probe))?;
         Ok(write_rows(&columns, 0, out))
     }
 }
