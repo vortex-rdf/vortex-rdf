@@ -16,8 +16,8 @@ use crate::batch::Batch;
 use crate::cancel::Token;
 use crate::dict::{TermDict, decode_slice};
 use crate::iterators::{
-    Answers, CodeChunks, CodeColumns, ProbeAnswers, ProbeColumns, QuadIterator, chunk_columns,
-    code_columns, every_column,
+    Answers, CodeChunks, CodeColumns, ColumnChunks, ProbeAnswers, ProbeColumns, QuadIterator,
+    chunk_columns, code_columns, every_column,
 };
 use crate::probes::{narrowed_probe, parse_probes};
 use crate::{CancelToken, RUNTIME, VortexRdfError, cancelled, detached, py_err, raced, settled};
@@ -480,6 +480,52 @@ impl VortexRdfStore {
     ) -> PyResult<StringColumns> {
         let [subjects, predicates, objects, graphs] = self.matched_columns(py, s, p, o, g)?;
         Ok((subjects, predicates, objects, graphs))
+    }
+
+    /// [`Self::match_columns`] in chunks: an iterator ([`ColumnChunks`])
+    /// whose `__next__` pulls the next chunk of at most `batch_rows` rows, in
+    /// `match_columns`' order and spelling, as a tuple of one list of
+    /// N-Triples strings per name in `columns` (`"s"`, `"p"`, `"o"`, `"g"`,
+    /// in the order given), so it holds about one chunk's terms. Like
+    /// `match_columns` it is available on every layout: a Dictionary store's
+    /// chunks are the named code columns decoded through its dictionary, any
+    /// other store's rows are decoded to terms and the named columns taken
+    /// from them. This call matches the pattern; each chunk is read when the
+    /// iteration reaches it. With a `cancel` token this call and every pull
+    /// race it ([`CancelToken`]). `batch_rows == 0`, no column, an unknown
+    /// name or a malformed term raises `ValueError`.
+    // The parameters are the Python signature: a pattern and the chunk shape.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        s=None, p=None, o=None, g=None, *, columns=every_column(), batch_rows=65536, cancel=None
+    ))]
+    fn match_column_chunks(
+        &self,
+        py: Python<'_>,
+        s: Option<&str>,
+        p: Option<&str>,
+        o: Option<&str>,
+        g: Option<&str>,
+        columns: Vec<String>,
+        batch_rows: usize,
+        cancel: Option<&Bound<'_, CancelToken>>,
+    ) -> PyResult<ColumnChunks> {
+        let probe = Probe::parse(s, p, o, g).map_err(py_err)?;
+        let columns = chunk_columns(&columns)?;
+        check_batch_rows(batch_rows)?;
+        let token = token_of(cancel)?;
+        let store = self.store.clone();
+        let dict = store.dict_reader();
+        let pulls = token.clone();
+        raced(py, token.as_ref(), async move {
+            ColumnChunks::open(
+                store.run_probe(&probe).await?,
+                dict,
+                columns,
+                batch_rows,
+                pulls,
+            )
+        })
     }
 
     /// The store's term dictionary, or `None` for a non-Dictionary layout. A

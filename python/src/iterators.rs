@@ -1,7 +1,8 @@
-//! The iterators of the code path, each `__next__` one pull on the bindings'
+//! The bindings' iterators, each `__next__` one pull on the bindings'
 //! runtime, GIL-released and raced with the call's cancel token if it passed
 //! one: a match's term-code columns in chunks from core's chunk stream
-//! ([`CodeChunks`]), a match's quads as terms, a chunk decoded at a time
+//! ([`CodeChunks`]), a match's string columns in chunks, decoded a chunk at
+//! a time ([`ColumnChunks`]), a match's quads as terms, likewise
 //! ([`QuadIterator`]), and a batch's answers in input order
 //! ([`ProbeAnswers`]).
 
@@ -11,7 +12,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::VortexRdfError as CoreError;
 use vortex_rdf_core::{
@@ -144,6 +145,105 @@ fn term_columns(
         (TermChunk::Codes(codes), Some(dict)) => decoded_columns(py, dict, &codes),
         (TermChunk::Shared(rows), _) => Ok(shared_columns(py, &rows, columns)),
         (TermChunk::Codes(_), None) => unreachable!("code chunks come with a dictionary"),
+    }
+}
+
+/// A match's terms as N-Triples strings in chunks of at most `batch_rows`
+/// rows, a list per requested column, in `match_columns`' order and
+/// spelling (`VortexRdfStore.match_column_chunks`). Each `__next__` pulls
+/// one chunk on the bindings' runtime, GIL-released and raced with the
+/// call's cancel token if it passed one, then decodes it: a Dictionary
+/// store's code columns through its dictionary, any other store's rows to
+/// terms. The end of the match, an error or a cancel drops the stream, and
+/// every later `__next__` stops the iteration.
+#[pyclass(frozen, module = "vortex_rdf._native")]
+pub struct ColumnChunks {
+    /// The chunk stream; `None` once it has ended, failed or been
+    /// cancelled.
+    stream: Mutex<Option<TermChunkStream>>,
+    /// The store's dictionary: `Some` exactly when the chunks are codes.
+    dict: Option<DictReader>,
+    /// The token every pull races, when the call passed one.
+    token: Option<Token>,
+    /// The columns of each chunk, in order.
+    columns: Vec<QuadColumn>,
+    /// The most rows a chunk holds.
+    batch_rows: usize,
+}
+
+impl ColumnChunks {
+    /// The `columns` of `view`'s rows, pulled in chunks of at most
+    /// `batch_rows` (at least 1): code chunks decoded through `dict` when it
+    /// is the store's dictionary, rows decoded to terms otherwise.
+    pub(crate) fn open(
+        view: CoreStore,
+        dict: Option<DictReader>,
+        columns: Vec<QuadColumn>,
+        batch_rows: usize,
+        token: Option<Token>,
+    ) -> Result<Self, CoreError> {
+        let stream = term_chunks(view, dict.is_some(), &columns, batch_rows)?;
+        Ok(ColumnChunks {
+            stream: Mutex::new(Some(stream)),
+            dict,
+            token,
+            columns,
+            batch_rows,
+        })
+    }
+
+    /// Drop the stream, so every later `__next__` stops the iteration. The
+    /// lock is taken GIL-released, as a pull takes it.
+    fn end(&self, py: Python<'_>) {
+        py.detach(|| *self.stream.lock().unwrap_or_else(PoisonError::into_inner) = None);
+    }
+}
+
+#[pymethods]
+impl ColumnChunks {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        // The lock is taken GIL-released, so a thread waiting on it holds
+        // no GIL the pulling thread needs back.
+        let pulled = py.detach(|| {
+            let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+            let pulled = pull_next(&RUNTIME, self.token.as_ref(), &mut stream);
+            if !matches!(pulled, Pulled::Done(Some(Ok(_)))) {
+                *stream = None;
+            }
+            pulled
+        });
+        let Some(chunk) = settled(pulled.map(Option::transpose))? else {
+            return Ok(None);
+        };
+        // Decoded outside the lock, so another thread can pull meanwhile.
+        let columns = match term_columns(py, chunk, self.dict.as_ref(), &self.columns) {
+            Ok(columns) => columns,
+            Err(err) => {
+                self.end(py);
+                return Err(err);
+            }
+        };
+        let lists = columns
+            .into_iter()
+            .map(|column| PyList::new(py, column))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, lists).map(Some)
+    }
+
+    /// The names of the columns each chunk holds, in order.
+    #[getter]
+    fn columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.columns.iter().map(|column| column.name()))
+    }
+
+    /// The most rows a chunk holds.
+    #[getter]
+    fn batch_rows(&self) -> usize {
+        self.batch_rows
     }
 }
 

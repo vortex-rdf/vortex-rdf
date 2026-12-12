@@ -1,13 +1,22 @@
-"""The code chunk iterator, the quad iterator and the per-query cancel token:
-a match's chunks concatenate to its one-shot `match_codes` columns on every
-backend, `iter_quads` yields `get_quads`' rows a chunk at a time, and a
-cancelled token stops chunk pulls, batch pulls and the one-shot calls."""
+"""The code chunk iterator, the quad iterator, the column chunk iterator and
+the per-query cancel token: a match's chunks concatenate to its one-shot
+`match_codes` columns on every backend, `iter_quads` yields `get_quads`' rows
+a chunk at a time, `match_column_chunks`' chunks concatenate to
+`match_columns`' columns, and a cancelled token stops chunk pulls, batch
+pulls and the one-shot calls."""
 
 import threading
 
 import pytest
 
-from vortex_rdf import CancelToken, Cancelled, QuadIterator, VortexRdfError, VortexRdfStore
+from vortex_rdf import (
+    CancelToken,
+    Cancelled,
+    ColumnChunks,
+    QuadIterator,
+    VortexRdfError,
+    VortexRdfStore,
+)
 
 from conftest import PATTERNS, serialized, u64_rows, u64s
 
@@ -125,13 +134,15 @@ def test_a_shared_token_ends_chunks_and_batch(store):
     token = CancelToken()
     chunks = store.match_code_chunks(p=P3, batch_rows=7, cancel=token)
     answers = store.match_codes_many([(None, P3, None, None)] * 4, cancel=token)
+    columns = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
     next(chunks)
     next(answers)
+    next(columns)
     canceller = threading.Thread(target=token.cancel)
     canceller.start()
     canceller.join()
     assert token.cancelled
-    for pulled in (chunks, answers):
+    for pulled in (chunks, answers, columns):
         with pytest.raises(Cancelled):
             next(pulled)
         with pytest.raises(StopIteration):
@@ -146,6 +157,9 @@ def test_one_shot_calls_race_a_token(store):
     assert store.count_quads(p=P3, cancel=live) == store.count_quads(p=P3)
     assert store.count_quads_many(probes, cancel=live) == store.count_quads_many(probes)
     assert list(store.iter_quads(p=P3, cancel=live)) == store.get_quads(p=P3)
+    assert concatenated(store.match_column_chunks(p=P3, cancel=live), 4, 65536) == list(
+        store.match_columns(p=P3)
+    )
 
     cancelled = CancelToken()
     cancelled.cancel()
@@ -155,6 +169,7 @@ def test_one_shot_calls_race_a_token(store):
         lambda: store.count_quads_many(probes, cancel=cancelled),
         lambda: store.match_code_chunks(p=P3, cancel=cancelled),
         lambda: store.iter_quads(p=P3, cancel=cancelled),
+        lambda: store.match_column_chunks(p=P3, cancel=cancelled),
     ):
         with pytest.raises(Cancelled):
             call()
@@ -227,3 +242,167 @@ def test_iter_quads_refuses_a_zero_batch(files, store):
     for each in (store, VortexRdfStore(files["default"])):
         with pytest.raises(ValueError, match="batch_rows must be at least 1"):
             each.iter_quads(batch_rows=0)
+
+
+#: Column choices: all four, one, two out of order, one repeated.
+COLUMN_CHOICES = (("s", "p", "o", "g"), ("o",), ("g", "s"), ("o", "o"))
+POSITION = {"s": 0, "p": 1, "o": 2, "g": 3}
+
+
+def projected(columns, names):
+    """`match_columns`' columns picked by name, in the order named."""
+    return [columns[POSITION[name]] for name in names]
+
+
+def concatenated(chunks, width, batch_rows):
+    """The chunks joined column by column, each chunk checked: a tuple of
+    `width` lists of one length, at most `batch_rows`."""
+    joined = [[] for _ in range(width)]
+    for chunk in chunks:
+        assert isinstance(chunk, tuple) and len(chunk) == width
+        assert all(isinstance(column, list) for column in chunk)
+        assert len({len(column) for column in chunk}) == 1
+        assert len(chunk[0]) <= batch_rows
+        for column, part in zip(joined, chunk):
+            column.extend(part)
+    return joined
+
+
+@pytest.mark.parametrize("batch_rows", [7, 65536])
+def test_column_chunks_concatenate_to_match_columns(backend, batch_rows):
+    """On every backend and chunk size, any choice of columns concatenates
+    to `match_columns`' columns picked in that order, and the iterator stays
+    stopped once spent."""
+    name, store = backend
+    for pattern in QUAD_PATTERNS:
+        whole = store.match_columns(**pattern)
+        for names in COLUMN_CHOICES:
+            chunks = store.match_column_chunks(**pattern, columns=names, batch_rows=batch_rows)
+            assert isinstance(chunks, ColumnChunks) and iter(chunks) is chunks
+            assert chunks.columns == names and chunks.batch_rows == batch_rows
+            assert concatenated(chunks, len(names), batch_rows) == projected(whole, names), (
+                name,
+                pattern,
+                names,
+            )
+            for _ in range(2):
+                with pytest.raises(StopIteration):
+                    next(chunks)
+
+
+def test_column_chunks_on_every_layout(layout, vortex_files, quad_files, indexed_files):
+    """Every layout, file or in-memory or adopted bytes, chunks
+    `match_columns`' columns, all four or two out of order."""
+    for path in (vortex_files[layout], quad_files[layout], indexed_files[(layout, "secondary-by-copy")]):
+        for store in (VortexRdfStore(path), VortexRdfStore(path, in_memory=True),
+                      VortexRdfStore.from_bytes(path.read_bytes())):
+            for pattern in PATTERNS:
+                whole = store.match_columns(**pattern)
+                for names in (("s", "p", "o", "g"), ("g", "o")):
+                    chunks = store.match_column_chunks(**pattern, columns=names, batch_rows=2)
+                    assert concatenated(chunks, len(names), 2) == projected(whole, names), (
+                        path.name,
+                        pattern,
+                        names,
+                    )
+
+
+def distinct_objects(columns):
+    """The number of distinct string objects in each column."""
+    return [len(set(map(id, column))) for column in columns]
+
+
+def test_column_chunks_share_terms_as_match_columns_does(files):
+    """A chunk holding the whole match shares its terms' Python strings as
+    `match_columns` does, on the code path and the string path."""
+    for key in ("dictionary", "default"):
+        for in_memory in (False, True):
+            store = VortexRdfStore(files[key], in_memory=in_memory)
+            for pattern in ({}, {"p": P3}):
+                whole = store.match_columns(**pattern)
+                (chunk,) = list(store.match_column_chunks(**pattern))
+                assert distinct_objects(chunk) == distinct_objects(whole), (key, in_memory, pattern)
+
+
+def test_column_chunks_take_columns_as_any_sequence(store):
+    """`columns` may be a list; the iterator reports it as a tuple."""
+    chunks = store.match_column_chunks(p=P3, columns=["o", "s"])
+    assert chunks.columns == ("o", "s")
+    assert concatenated(chunks, 2, 65536) == projected(store.match_columns(p=P3), ("o", "s"))
+
+
+def test_column_chunks_pulled_from_two_threads(store):
+    """Two threads draining one iterator get every chunk once between them,
+    and neither waits forever on the other."""
+    chunks = store.match_column_chunks(columns=("o",), batch_rows=7)
+    pulled = [[], []]
+
+    def drain(out):
+        for (objects,) in chunks:
+            out.extend(objects)
+
+    threads = [threading.Thread(target=drain, args=(out,)) for out in pulled]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads)
+    assert sorted(pulled[0] + pulled[1]) == sorted(store.match_columns()[2])
+
+
+def test_column_chunks_cancelled_before_the_first_pull(store):
+    """A token cancelled after the call and before the first pull raises
+    `Cancelled` there, and the iterator is then spent."""
+    token = CancelToken()
+    chunks = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
+    token.cancel()
+    with pytest.raises(Cancelled):
+        next(chunks)
+    with pytest.raises(StopIteration):
+        next(chunks)
+
+
+def test_column_chunks_read_a_chunk_at_a_time(backend):
+    """A cancel after a chunk was pulled leaves that chunk whole; the next
+    pull raises, and the iterator is then spent."""
+    name, store = backend
+    token = CancelToken()
+    chunks = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
+    first = next(chunks)
+    token.cancel()
+    with pytest.raises(Cancelled):
+        next(chunks)
+    rows = len(first[0])
+    assert list(first) == [column[:rows] for column in store.match_columns(p=P3)]
+    if name in ("in-memory", "bytes"):
+        assert rows == 7
+    else:
+        assert 1 <= rows <= 7, rows
+    for _ in range(2):
+        with pytest.raises(StopIteration):
+            next(chunks)
+
+
+def test_column_chunks_stop_after_exhaustion_whatever_the_token(store):
+    """A spent iterator stays stopped when its token is cancelled after."""
+    token = CancelToken()
+    chunks = store.match_column_chunks(p=P3, batch_rows=7, cancel=token)
+    assert sum(len(chunk[0]) for chunk in chunks) == store.count_quads(p=P3)
+    token.cancel()
+    with pytest.raises(StopIteration):
+        next(chunks)
+
+
+def test_column_chunks_refuse_bad_arguments(files, store):
+    """`batch_rows=0`, no column, an unknown column and a malformed term
+    raise `ValueError` on a Dictionary and a Default store."""
+    default = VortexRdfStore(files["default"])
+    for each in (store, default):
+        with pytest.raises(ValueError, match="batch_rows must be at least 1"):
+            each.match_column_chunks(batch_rows=0)
+        with pytest.raises(ValueError, match="columns names no column"):
+            each.match_column_chunks(columns=())
+        with pytest.raises(ValueError, match="unknown column"):
+            each.match_column_chunks(columns=("x",))
+        with pytest.raises(ValueError, match="pattern subject"):
+            each.match_column_chunks(s="<not an iri>")
