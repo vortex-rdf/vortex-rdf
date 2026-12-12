@@ -294,7 +294,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:56-82`](../core/src/store/query/matching/memory.rs#L56-L82 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L214), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:85-163`](../core/src/store/query/matching/memory.rs#L85-L163 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L499), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L233) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:165-181`](../core/src/store/query/matching/memory.rs#L165-L181 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L295), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L891) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:165-181`](../core/src/store/query/matching/memory.rs#L165-L181 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L295), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L908) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:182-189`](../core/src/store/query/matching/memory.rs#L182-L189 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -506,7 +506,7 @@ otherwise (a test pins the classes to Vortex's falsifier on each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L471)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L488)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -583,12 +583,12 @@ A count or a window compares only as far as it reaches. Once the matches
 are kept, counts and windows read them. Before, a window whose offset and
 limit reach every selected row takes the compare whole, as a read does, and
 so does a count at such a cap without zone classes; with them it counts zone
-by zone, as a count without a limit does (below), and keeps nothing. Short
-of every row, with zone classes, `size_capped` counts the zones in base
-order until the cap, and `window` counts each zone unread where it can be
-(below), skips the zones before the window and those counted empty, then
-reads the matches from the zone holding its first to its last
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L444)); a
+by zone, as a count without a limit does (below). Short of every row, with
+zone classes, `size_capped` counts the zones in base order until the cap, and
+`window` counts each zone unread where it can be (below), skips the zones
+before the window and those counted empty, then reads the matches from the
+zone holding its first to its last
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L462)); a
 window of no rows reads nothing. Without zone classes (zones off, or no zone
 map for its columns), both compare the selection in pieces, in base row
 order, a zone's rows first and four times as many each piece after, and stop
@@ -600,16 +600,19 @@ compares the first piece, not the store; the first piece is above the typed
 residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` and
-`count_code_pattern` too) counts a compare not yet run zone by zone, with no
-match materialized
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L383)): a
+`count_code_pattern` too) counts a compare not yet run zone by zone
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L381)): a
 "none" zone counts nothing, an "all" zone its selected live rows, and a mixed
 zone with one column left to compare and no tombstone among its selected rows
 counts from the zone's recorded graphs when the selection holds the whole
 zone, else on the column's encoding over contiguous rows (the store's probe's
 `count_eq`); any other zone is compared, adjacent ones on the same columns as
-one run. With zones off, or without zone maps, the count compares the whole
-selection once.
+one run. When the runs to compare hold more than half the selection, the
+count compares the whole selection once instead, as a read does, if they are
+several or if the selection is every row of the base, and it keeps the
+matches, so a later count or read compares nothing; otherwise it materializes
+no match. With zones off, or without zone maps, the count compares the whole
+selection once and keeps the matches.
 
 **Examples** (no index unless stated):
 

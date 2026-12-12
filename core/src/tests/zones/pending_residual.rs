@@ -642,6 +642,32 @@ async fn reaching_every_row_takes_a_pending_compare_whole() {
     }
 }
 
+/// A count that compares the whole selection by zones (no zone counted
+/// unread: both equalities are left to compare in every zone) keeps the
+/// matches it found, so a second count and a read compare nothing more.
+#[tokio::test]
+async fn a_count_that_compares_every_row_keeps_the_matches() {
+    let _zones = ForcedZones::set(true);
+    let (_dir, stores) = residual_stores().await;
+    let (p0, o7) = (iri("p0"), plain_literal("o7"));
+    let want: Vec<Quad> = residual_quads()
+        .into_iter()
+        .filter(|quad| quad.predicate == p0 && quad.object == o7)
+        .collect();
+    for (label, store) in &stores {
+        let view = matched_view(store, None, Some(&p0), Some(&o7), None).await;
+        let rec = Recorder::start();
+        assert_eq!(view.size().await.unwrap(), want.len(), "{label}: a count");
+        assert_eq!(view.size().await.unwrap(), want.len(), "{label}: again");
+        assert_eq!(view.quads_vec().await.unwrap(), want, "{label}: a read");
+        assert_eq!(
+            compared_rows(&rec),
+            [ROWS as u64],
+            "{label}: the first count's compare alone"
+        );
+    }
+}
+
 /// The quads of `quads` whose predicate is `p0`, in order.
 fn p0_quads(quads: impl IntoIterator<Item = Quad>) -> Vec<Quad> {
     let p0 = iri("p0");

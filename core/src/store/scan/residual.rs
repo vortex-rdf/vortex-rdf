@@ -374,40 +374,56 @@ impl ResidualCompare<'_> {
     }
 
     /// How many live rows match, stopping once `cap` are counted (`None`:
-    /// every one): the count, or at least `cap` and never more than the
-    /// count. A capped count goes part by part, each counted unread where
-    /// it can be ([`unread`](Self::unread)) and compared otherwise, as it may
-    /// stop at its first. A full count by zones plans every zone first
-    /// ([`full_count`](Self::full_count)); one in pieces compares the whole
-    /// selection once.
+    /// every one, [`full_count`](Self::full_count)): the count, or at least
+    /// `cap` and never more than the count. A capped count goes part by
+    /// part, each counted unread where it can be ([`unread`](Self::unread))
+    /// and compared otherwise, as it may stop at its first.
     pub(crate) fn count(&self, cap: Option<usize>) -> Result<usize> {
+        let Some(cap) = cap else {
+            return Ok(self.full_count()?.0);
+        };
         let Some(span) = span(&self.selected_rows()) else {
             return Ok(0);
         };
-        match (cap, self.classes) {
-            (None, Classes::Zoned(set)) => self.full_count(set, span),
-            (None, Classes::Pieces { .. }) => Ok(self.live(&self.rows()?)),
-            (Some(cap), _) => {
-                let mut count = 0;
-                for part in self.parts(span, cap) {
-                    if count >= cap {
-                        break;
-                    }
-                    count += match self.unread(&part) {
-                        Some(matches) => matches,
-                        None => self.live(&self.matched(&part)?),
-                    };
-                }
-                Ok(count)
+        let mut count = 0;
+        for part in self.parts(span, cap) {
+            if count >= cap {
+                break;
+            }
+            count += match self.unread(&part) {
+                Some(matches) => matches,
+                None => self.live(&self.matched(&part)?),
+            };
+        }
+        Ok(count)
+    }
+
+    /// How many live rows match, beside every match where the count
+    /// compared the whole selection once to find them, for a caller that
+    /// keeps them: in pieces always; by zones, which plan every zone first
+    /// ([`zone_count`](Self::zone_count)), where their compares would hold
+    /// enough of it ([`compares_whole`](Self::compares_whole)). The matches,
+    /// tombstoned rows among them, are [`rows`](Self::rows)'.
+    pub(crate) fn full_count(&self) -> Result<(usize, Option<RowSelection>)> {
+        let Some(span) = span(&self.selected_rows()) else {
+            return Ok((0, None));
+        };
+        match self.classes {
+            Classes::Zoned(set) => self.zone_count(set, span),
+            Classes::Pieces { .. } => {
+                let matches = self.rows()?;
+                Ok((self.live(&matches), Some(matches)))
             }
         }
     }
 
-    /// [`count`](Self::count) of every match, by zones: the walk's steps
+    /// [`full_count`](Self::full_count) by zones: the walk's steps
     /// ([`steps`](Self::steps)), a mixed zone counted unread where it can be
     /// ([`unread_plan`](Self::unread_plan)), summed; or the whole selection
-    /// compared once instead ([`compares_whole`](Self::compares_whole)).
-    fn full_count(&self, set: &ZoneSet, span: Range<u64>) -> Result<usize> {
+    /// compared once instead ([`compares_whole`](Self::compares_whole)),
+    /// its matches handed back. Where this compares whole, so does
+    /// [`rows_by`](Self::rows_by), its steps comparing every mixed zone.
+    fn zone_count(&self, set: &ZoneSet, span: Range<u64>) -> Result<(usize, Option<RowSelection>)> {
         let rows = self.selected_rows();
         let steps = self.steps(set, &rows, span, |zone, selected, bits| {
             match self.unread_plan(set, zone, selected, bits) {
@@ -417,7 +433,8 @@ impl ResidualCompare<'_> {
         });
         if self.compares_whole(&rows, &steps, self.work()) {
             let every = every_eq(self.eqs.len());
-            return Ok(self.live(&self.compare(self.selection.clone(), every)?));
+            let matches = self.compare(self.selection.clone(), every)?;
+            return Ok((self.live(&matches), Some(matches)));
         }
         let mut count = 0;
         for (run, step) in steps {
@@ -432,7 +449,7 @@ impl ResidualCompare<'_> {
                 Step::Compare(bits) => self.live(&self.compare(part_of(&rows, run), bits)?),
             };
         }
-        Ok(count)
+        Ok((count, None))
     }
 
     /// The live matches `offset..offset + limit`, in table order, beside the

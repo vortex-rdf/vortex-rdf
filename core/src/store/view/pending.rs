@@ -135,10 +135,16 @@ impl PendingResidual {
     }
 
     /// How many live rows match (`deleted` tombstoned): by zones, with no
-    /// match materialized; in pieces, every match compared once and kept.
+    /// match materialized unless the count compares the whole selection to
+    /// find them, when it keeps them ([`ResidualCompare::full_count`]); in
+    /// pieces, every match compared once and kept.
     pub(crate) fn count(&self, deleted: Option<&Mask>) -> Result<usize> {
         if self.matches.get().is_none() && matches!(self.classes, Classes::Zoned(_)) {
-            return self.compare(deleted).count(None);
+            let (count, matches) = self.compare(deleted).full_count()?;
+            if let Some(matches) = matches {
+                self.matches.get_or_init(|| matches);
+            }
+            return Ok(count);
         }
         Ok(self.every_match()?.live_len(deleted, self.base_len()))
     }
