@@ -26,7 +26,8 @@ _U64s = Union["U64Column", Sequence[int], Buffer]
 _KeepSpec = Dict[Union[str, int], Union[_U64s, range, Tuple[int, int]]]
 # A bound pattern position: a term's N-Triples string, or an int, the code
 # of a term in the store's dictionary (as `TermDict.encode` gives it). None
-# is a wildcard.
+# is a wildcard, and so is `TermDict.encode`'s None for a term the dictionary
+# lacks: test it before binding a position to it.
 _Position = Union[str, int]
 # A probe of the batch calls: ``(s, p, o, g)`` or a dict with keys s, p, o,
 # g, keep, limit, offset.
@@ -64,7 +65,9 @@ class TermDict:
         ...
     def encode(self, term: str) -> Optional[int]:
         """The code of the term `term`, or None when the dictionary does not
-        hold it; the inverse of `decode`.
+        hold it; the inverse of `decode`. None as a pattern position is a
+        wildcard, so test the answer before binding a position to it: a term
+        the dictionary lacks matches no quad.
 
         Tolerant of spelling: an IRI with or without angle brackets, a
         literal with escape variants or an explicit ``xsd:string`` type, an

@@ -166,10 +166,12 @@ export type Probe =
  * builders, mutations and serializers return promises.
  *
  * A pattern position (`PatternTerm`) is a wildcard when it is
- * `null`/`undefined` or an RDF/JS `Variable` term; a number is the code of the
- * term there, and a code no quad holds there, or past the dictionary, matches
- * nothing; a bare string is read as a NamedNode IRI; any other value that is
- * not a valid term of that position's kind throws `Invalid <position> term`.
+ * `null`/`undefined` or an RDF/JS `Variable` term, so `TermDict.encode`'s
+ * `undefined` for an absent term must be tested before it binds a position; a
+ * number is the code of the term there, and a code no quad holds there, or
+ * past the dictionary, matches nothing; a bare string is read as a NamedNode
+ * IRI; any other value that is not a valid term of that position's kind throws
+ * `Invalid <position> term`.
  * A code needs code-addressable rows (Dictionary layout, no pending appends):
  * on a store without them a read with one throws, `match`'s stream errors,
  * and the code reads (`matchCodes`, `matchCodeChunks`, `matchCodesMany`)
@@ -189,6 +191,12 @@ export type Probe =
  */
 export class VortexRdfStore {
     static empty(): VortexRdfStore;
+    /**
+     * Open the exchange format `toBytes` writes. Trusts its input as any
+     * `.vortex` reader does: stored terms are taken as UTF-8 and their
+     * offsets as written, unchecked, so open only bytes a trusted writer
+     * produced ([file format §10](https://github.com/vortex-rdf/vortex-rdf/blob/main/docs/file-format.md#10-what-a-file-must-satisfy)).
+     */
     static fromBytes(bytes: Uint8Array): Promise<VortexRdfStore>;
     static fromString(input: string, format: RdfFormatName, options?: BuildOptions): Promise<VortexRdfStore>;
     /** `quads` may be an array, or an RDF/JS `Stream<Quad>` (a Node-style event emitter). */
@@ -338,12 +346,13 @@ export class TermDict {
     decode(code: number): string | undefined;
     /**
      * Encode a term to its code (inverse of `decode`), or `undefined` when the
-     * term is absent. Tolerant of spelling: an IRI with or without angle
-     * brackets, a literal with escape variants, an `xsd:string` typing, an
-     * upper-case language tag, or `'default'` / `'[]'` for the default graph
-     * all find the stored form's code. Throws a `TypeError` for a malformed
-     * term, and an `Error` for a code past `Number.MAX_SAFE_INTEGER`, which no
-     * number holds exactly.
+     * term is absent: a wildcard as a pattern position, so test it before
+     * binding a position to it (an absent term matches no quad). Tolerant of
+     * spelling: an IRI with or without angle brackets, a literal with escape
+     * variants, an `xsd:string` typing, an upper-case language tag, or
+     * `'default'` / `'[]'` for the default graph all find the stored form's
+     * code. Throws a `TypeError` for a malformed term, and an `Error` for a
+     * code past `Number.MAX_SAFE_INTEGER`, which no number holds exactly.
      */
     encode(term: string): number | undefined;
     /** Release the wasm-side handle (also invoked by `Symbol.dispose`). */
