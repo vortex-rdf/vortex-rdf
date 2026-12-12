@@ -1,14 +1,14 @@
-//! A residual compare left pending: an in-memory match that a count or a
-//! window may stop short of (`count_probe` with a limit, `run_probe` with a
-//! window) leaves its residual compare pending. With zones off (or no zone
-//! map for its columns) it compares the selection in pieces, a zone's rows
-//! first and four times as many each after, only until the count or the
-//! window has its live rows: the pins of those pieces run with zones off.
-//! With zones on it counts and windows by its zone classes
+//! A residual compare left pending: an in-memory match over more rows than
+//! the first piece holds leaves its residual compare pending until a read
+//! needs it, and a keep a binary search locates narrows its rows first. A
+//! count or a window compares only as far as it needs: with zones off (or no
+//! zone map for its columns) in pieces, a zone's rows first and four times as
+//! many each after, only until it has its live rows (the pins of those pieces
+//! run with zones off); with zones on by its zone classes
 //! (`tests::zones::residual`). Its answers are the eager compare's, over
 //! every kind of selection, under tombstones and with a tail, either way; a
-//! capped count or a window that reaches every row, and every other use of a
-//! match, compares eagerly.
+//! count or a window that reaches every row takes the compare whole, and a
+//! read of rows compares it once and keeps the matches.
 
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
@@ -442,6 +442,89 @@ async fn a_pending_compare_run_to_the_end_keeps_its_matches() {
             pieces(&mut compared).is_empty(),
             "{label}: the kept matches answer"
         );
+    }
+}
+
+/// The code of subject `s{i:06}` of [`residual_quads`] in `store`.
+async fn subject_code(store: &VortexRdfStore, i: usize) -> TermCode {
+    code_of(store, &format!("<http://example.org/s{i:06}>")).await
+}
+
+/// A keep a binary search locates in the rows a pending compare still has to
+/// compare narrows those rows before the compare runs: a few subjects compare
+/// only their rows, a range of subjects leaves the compare pending over the
+/// range alone, and subjects whose rows the compare drops leave no row. A
+/// keep no search locates (on the object) compares the whole selection first.
+#[tokio::test]
+async fn a_located_keep_narrows_a_pending_compare_before_it_runs() {
+    let (_dir, stores) = residual_stores().await;
+    let p0 = iri("p0");
+    let quads = residual_quads();
+    let summed = |rec: &Recorder| compared_rows(rec).iter().sum::<u64>();
+    for (label, store) in &stores {
+        let view = matched_view(store, None, Some(&p0), None, None).await;
+
+        let rec = Recorder::start();
+        let mut few = Vec::new();
+        for i in [0, 3, 4] {
+            few.push(subject_code(store, i).await);
+        }
+        let kept = view.keep(QuadColumn::S, &Keep::set(few)).await.unwrap();
+        let subjects: Vec<NamedOrBlankNode> = kept
+            .quads_vec()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|quad| quad.subject)
+            .collect();
+        assert_eq!(
+            subjects,
+            [iri_subject("s000000"), iri_subject("s000003")],
+            "{label}: a few subjects"
+        );
+        assert_eq!(summed(&rec), 3, "{label}: their rows alone compared");
+
+        let rec = Recorder::start();
+        let range =
+            Keep::range(subject_code(store, 2_000).await..subject_code(store, 30_000).await);
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        assert_eq!(
+            rec.count(&Event::ResidualDeferred),
+            1,
+            "{label}: a range of subjects left pending"
+        );
+        assert_eq!(summed(&rec), 0, "{label}: nothing compared yet");
+        let want: Vec<Quad> = quads[2_000..30_000]
+            .iter()
+            .filter(|quad| quad.predicate == p0)
+            .cloned()
+            .collect();
+        assert_eq!(kept.quads_vec().await.unwrap(), want, "{label}: the range");
+        assert_eq!(
+            summed(&rec),
+            28_000,
+            "{label}: the range's rows alone compared"
+        );
+
+        let dropped = Keep::set([subject_code(store, 1).await, subject_code(store, 2).await]);
+        let kept = view.keep(QuadColumn::S, &dropped).await.unwrap();
+        assert_eq!(
+            kept.size().await.unwrap(),
+            0,
+            "{label}: rows the compare drops"
+        );
+
+        let rec = Recorder::start();
+        let o7 = Keep::set([code_of(store, "\"o7\"").await]);
+        let kept = view.keep(QuadColumn::O, &o7).await.unwrap();
+        assert_eq!(summed(&rec), ROWS as u64, "{label}: compared first");
+        let o7 = Term::from(plain_literal("o7"));
+        let want: Vec<Quad> = quads
+            .iter()
+            .filter(|quad| quad.predicate == p0 && quad.object == o7)
+            .cloned()
+            .collect();
+        assert_eq!(kept.quads_vec().await.unwrap(), want, "{label}: an object");
     }
 }
 

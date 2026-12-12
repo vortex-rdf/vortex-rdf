@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:56-82`](../core/src/store/query/matching/memory.rs#L56-L82 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L214), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:85-163`](../core/src/store/query/matching/memory.rs#L85-L163 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L499), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L233) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:165-181`](../core/src/store/query/matching/memory.rs#L165-L181 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L295), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L890) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:165-181`](../core/src/store/query/matching/memory.rs#L165-L181 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L295), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L891) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:182-189`](../core/src/store/query/matching/memory.rs#L182-L189 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -496,7 +496,7 @@ that compresses a build's codes or read from the zone tables of the file a
 store is loaded from (`from_file_in_memory`, `from_bytes`), so no query pays
 for them. A base without them (the string layouts) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
-equalities left ([`Classes`](../core/src/store/scan/residual.rs#L155),
+equalities left ([`Classes`](../core/src/store/scan/residual.rs#L156),
 [`ColumnZones::eq_holds`](../core/src/zone_stats/zone_map.rs#L198)): "none"
 where a code lies outside a zone's bounds or the zone's recorded graphs lack
 it, "all" where every bound column's zone bounds are its code, mixed
@@ -504,7 +504,7 @@ otherwise (a test pins the classes to Vortex's falsifier on each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L470)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L471)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -576,7 +576,7 @@ window of no rows reads nothing. Without zone classes (zones off, or no zone
 map for its columns), both compare the selection in pieces, in base row
 order, a zone's rows first and four times as many each piece after, and stop
 at the piece that brings the live rows they need
-([`Classes::Pieces`](../core/src/store/scan/residual.rs#L168)); a selection
+([`Classes::Pieces`](../core/src/store/scan/residual.rs#L169)); a selection
 no wider than that count is one piece, compared at once and its matches kept
 as the view's ids. Any other consumer compares the whole selection at once:
 a window that reaches every row, a probe with keeps and `match_pattern`. An
@@ -587,7 +587,7 @@ compares it.
 A count without a limit (`IdsNeed::Count`: `size` through `count_probe` and
 `count_code_pattern`) leaves the compare pending too and counts it zone by
 zone, with no match materialized
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L382)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L383)): a
 "none" zone counts nothing, an "all" zone its selected live rows, and a mixed
 zone with one column left to compare and no tombstone among its selected rows
 counts from the zone's recorded graphs when the selection holds the whole

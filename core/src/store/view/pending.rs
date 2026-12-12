@@ -146,6 +146,25 @@ impl PendingResidual {
         Ok(count_live(&self.every_match()?, deleted, self.base_len()))
     }
 
+    /// The rows the compare still has to compare: `None` once every match
+    /// is known.
+    pub(crate) fn rows_to_compare(&self) -> Option<&RowSelection> {
+        self.matches.get().is_none().then_some(&self.rows)
+    }
+
+    /// This compare over `rows`, part of the rows it still has to compare
+    /// (those a keep located): left pending again, or compared now where
+    /// they fit the first piece ([`residual_selection`]).
+    pub(crate) fn narrowed(&self, rows: RowSelection) -> Result<ViewSelection> {
+        residual_selection(
+            &self.memory,
+            rows,
+            self.eqs.clone(),
+            self.classes.clone(),
+            None,
+        )
+    }
+
     /// How many rows match, once every one is known.
     pub(crate) fn len_if_known(&self) -> Option<usize> {
         self.matches

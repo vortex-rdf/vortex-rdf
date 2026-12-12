@@ -3,7 +3,9 @@
 //! orders, else one pass over the column's selected rows, read in place from
 //! a canonical column, else a piece of a chunk at a time, decoded and
 //! compared where the selected rows are dense and read row by row through the
-//! column's probe where they are sparse or few.
+//! column's probe where they are sparse or few. A compare left pending is
+//! narrowed by the binary search before it runs, and compared first for the
+//! pass.
 
 use std::ops::Range;
 
@@ -38,14 +40,35 @@ impl VortexRdfStore {
     ) -> Result<Self> {
         let t = debug::timer();
         let MemoryBase { base, probes, .. } = memory;
-        // A pending view's deferred ids are needed now: the keep narrows exact
-        // row ids, and a serve plan's run no longer describes its result.
-        let selection = self.quads.selection.materialized()?;
         let base_len = base.len();
+        let struct_arr = into_struct_array(base.clone())?;
+        // A compare left pending keeps only the rows a binary search locates
+        // in those it still has to compare, and stays pending over them, as a
+        // file view's pending filter waits on the rows a keep locates.
+        if let ViewSelection::Residual(pending) = &self.quads.selection
+            && let Some(rows) = pending.rows_to_compare()
+            && let Some(located) =
+                Self::keep_sorted_run(&struct_arr, base, probes, rows, column, keep).await?
+        {
+            observe!(SortedRunKeep);
+            debug::step!(
+                t,
+                "[keep] {:?} located by binary search before a pending compare",
+                column
+            );
+            let selection = pending.narrowed(located)?;
+            if selection.len_if_known(base_len) == Some(0) {
+                return Ok(self.empty_view());
+            }
+            return Ok(self.derived(self.quads.with_selection(selection), self.tail.clone()));
+        }
+        // A pending view's deferred ids (or its compare) are needed now: the
+        // keep narrows exact row ids, and a serve plan's run no longer
+        // describes its result.
+        let selection = self.quads.selection.materialized()?;
         if selection.is_empty(base_len) {
             return Ok(self.empty_view());
         }
-        let struct_arr = into_struct_array(base.clone())?;
         let narrowed =
             match Self::keep_sorted_run(&struct_arr, base, probes, &selection, column, keep).await?
             {

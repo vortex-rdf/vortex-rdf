@@ -152,6 +152,7 @@ fn unzoned(eqs: usize, checks: &[ZoneCheck]) -> u32 {
 
 /// How a residual's selection is walked ([`ask_statistics`],
 /// [`unasked_classes`]).
+#[derive(Clone)]
 pub(crate) enum Classes {
     /// Zone by zone: each equality whose column has a zone map is a check,
     /// named by its place among the residual's equalities, the rest
