@@ -1,13 +1,9 @@
-//! The cancellable pull of the Python bindings, compiled without Python
-//! (the crate's own test target is off: it would need to link libpython).
+//! The cancellable pull.
 //!
 //! A pull waits at an await nobody completes, as a file read waits at a
 //! split boundary, so where a cancel lands never depends on timing. Whether
 //! a pulled future runs as a task is read inside it, through
 //! `tokio::task::try_id`, which is `None` outside every task.
-
-#[path = "../src/cancel.rs"]
-mod cancel;
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -18,7 +14,7 @@ use futures::stream::{self, StreamExt};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 
-use cancel::{Pulled, Token, pull, pull_next};
+use vortex_rdf_pull::{Pulled, Token, pull, pull_next};
 
 fn runtime() -> Arc<Runtime> {
     Arc::new(

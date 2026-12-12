@@ -1,14 +1,11 @@
-use std::num::NonZero;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use vortex_rdf_core::{Probe, QuadColumn, VortexRdfStore as CoreStore};
+use vortex_rdf_pull::{Batch, Token, default_lookahead};
 
-use crate::batch::Batch;
-use crate::cancel::Token;
 use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_chunks};
 use crate::dict::TermDict;
 use crate::iterators::{
@@ -20,14 +17,7 @@ use crate::{CancelToken, RUNTIME, cancelled, detached, raced, settled};
 
 /// A batch's `lookahead` when the call names none: twice the machine's
 /// parallelism, and at least 64.
-static DEFAULT_LOOKAHEAD: LazyLock<usize> = LazyLock::new(|| {
-    std::thread::available_parallelism()
-        .map_or(1, NonZero::get)
-        .saturating_mul(2)
-        .max(64)
-});
-
-/// A batch call's `lookahead`, or [`DEFAULT_LOOKAHEAD`] for `None`; zero
+/// A batch call's `lookahead`, or [`default_lookahead`] for `None`; zero
 /// raises `ValueError`.
 fn batch_lookahead(lookahead: Option<usize>) -> PyResult<usize> {
     match lookahead {
@@ -36,7 +26,7 @@ fn batch_lookahead(lookahead: Option<usize>) -> PyResult<usize> {
              answers it keeps waiting",
         )),
         Some(lookahead) => Ok(lookahead),
-        None => Ok(*DEFAULT_LOOKAHEAD),
+        None => Ok(default_lookahead()),
     }
 }
 

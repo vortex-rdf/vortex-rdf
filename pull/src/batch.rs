@@ -1,15 +1,14 @@
 //! A batch of probes run on the bindings' runtime through a bounded,
 //! ordered window that a driver task keeps full: at most 2 × `lookahead`
 //! probes are running or answered but not yet pulled, and the answers come
-//! back in input order, each pulled as `cancel.rs` pulls, with or without a
-//! cancel token. The calls default `lookahead` to twice the
-//! machine's parallelism, and at least 64 (`DEFAULT_LOOKAHEAD`, `store.rs`).
-//!
-//! Free of Python types, so `tests/batch.rs` compiles this file (with
-//! `cancel.rs`) as it is.
+//! back in input order, each pulled as [`pull_next`] pulls, with or without
+//! a cancel token. A binding's batch calls default `lookahead` to
+//! [`default_lookahead`].
 
 use std::future::Future;
+use std::num::NonZero;
 use std::pin::{Pin, pin};
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
 use futures::stream::{self, BoxStream, StreamExt};
@@ -19,6 +18,19 @@ use tokio::task::{JoinError, JoinHandle};
 use vortex_rdf_core::VortexRdfError as CoreError;
 
 use crate::cancel::{Pulled, Token, pull, pull_next};
+
+/// The `lookahead` a binding's batch call takes when its caller names none:
+/// twice the machine's parallelism, and at least 64, so a file-backed batch
+/// keeps enough reads in flight to overlap them on a small machine too.
+pub fn default_lookahead() -> usize {
+    static DEFAULT: LazyLock<usize> = LazyLock::new(|| {
+        std::thread::available_parallelism()
+            .map_or(1, NonZero::get)
+            .saturating_mul(2)
+            .max(64)
+    });
+    *DEFAULT
+}
 
 /// A spawned task's handle, which aborts the task when dropped before the
 /// task has finished.
@@ -56,7 +68,7 @@ type Joined<T> = Result<Result<T, CoreError>, JoinError>;
 /// dropping the window. Dropping the batch, or cancelling a pull's token,
 /// closes the channel and aborts the driver, which drops the window and
 /// aborts the probes in it at once.
-pub(crate) struct Batch<T> {
+pub struct Batch<T> {
     /// The answers the driver forwards, in input order; `None` once the
     /// batch is over.
     answers: Option<BoxStream<'static, Joined<T>>>,
@@ -70,7 +82,7 @@ impl<T: Send + 'static> Batch<T> {
     /// A batch running `task` on `runtime` for each probe, with `shared`
     /// cloned into every task and at most `lookahead` probes (at least one)
     /// in flight. The driver starts at once, spawning the first window.
-    pub(crate) fn spawn<S, P, F, Fut>(
+    pub fn spawn<S, P, F, Fut>(
         runtime: &Runtime,
         shared: &S,
         probes: Vec<P>,
@@ -125,7 +137,7 @@ impl<T: Send + 'static> Batch<T> {
     /// `None`. A cancelled pull ends it the same way, the channel dropped
     /// with the pull. A probe that panics ends the batch, then re-raises its
     /// panic, as it would from a single call.
-    pub(crate) fn next(
+    pub fn next(
         &mut self,
         runtime: &Runtime,
         token: Option<&Token>,
@@ -151,7 +163,7 @@ impl<T: Send + 'static> Batch<T> {
     /// order that fails. The answers are collected by a task of their own
     /// beside the driver, and the calling thread waits for that task on
     /// `runtime` in one pull with `token`, rather than once per answer.
-    pub(crate) fn collect(
+    pub fn collect(
         self,
         runtime: &Runtime,
         token: Option<&Token>,

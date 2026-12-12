@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 # js/bench/memory-stats is a member, so `cargo test --workspace` runs its host tests.
-members = ["core", "encoded-search", "js", "js/bench/memory-stats", "cli", "python", "java"]
+members = ["core", "encoded-search", "js", "js/bench/memory-stats", "cli", "python", "java", "pull"]
 # The comparative benchmark harness is a workspace of its own (see
 # bench-compare/Cargo.toml), kept out of this one's build and test surface.
 exclude = ["bench-compare"]
 # The python crate is a PyO3 extension module built by maturin; keep it out of
 # the default cargo build/test surface.
-default-members = ["core", "encoded-search", "js", "js/bench/memory-stats", "cli", "java"]
+default-members = ["core", "encoded-search", "js", "js/bench/memory-stats", "cli", "java", "pull"]
 
 [workspace.package]
 version = "0.15.0"
@@ -24,6 +24,8 @@ categories = ["database-implementations", "encoding", "data-structures"]
 [workspace.dependencies]
 vortex-rdf-core = { path = "core", version = "0.15.0" }
 vortex-rdf-encoded-search = { path = "encoded-search", version = "0.15.0" }
+# Unpublished: the native bindings' cancellable pulls and probe batches.
+vortex-rdf-pull = { path = "pull" }
 vortex = { version = "0.97.0", default-features = false }
 vortex-array = { version = "0.97.0" }
 vortex-btrblocks = "0.97.0"
