@@ -3579,6 +3579,7 @@ dependencies = [
  "futures",
  "libc",
  "pyo3",
+ "rustc-hash",
  "tokio",
  "vortex-buffer",
  "vortex-rdf-core",
