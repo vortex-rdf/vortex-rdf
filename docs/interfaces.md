@@ -87,7 +87,7 @@ block of `batch_rows` of the run's rows at a time, the rows each block
 keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Java's `matchCodeChunks` is built on it.
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L315) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L316) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns, any other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by

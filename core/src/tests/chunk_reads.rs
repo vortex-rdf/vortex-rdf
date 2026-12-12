@@ -39,6 +39,83 @@ async fn decode_row_chunk_refuses_a_dictionary_store() {
     );
 }
 
+/// A probe's row chunks cover every view, in the order and with the rows of
+/// the probe read whole, each chunk of at most `batch_rows` rows: a
+/// Dictionary store's code columns, a string layout's decoded quads, and a
+/// Dictionary view with an append tail (whose tail has no codes) decoded too.
+#[tokio::test]
+async fn probe_row_chunks_cover_every_view() {
+    use crate::{QuadRows, Slot};
+    use futures::TryStreamExt as _;
+
+    let tail = [Quad::new(
+        iri_subject("tail0"),
+        iri("p1"),
+        plain_literal("tail object"),
+        GraphName::DefaultGraph,
+    )];
+    let probe = Probe {
+        predicate: Some(Slot::Term(iri("p1"))),
+        ..Probe::default()
+    };
+    for layout in [
+        LayoutStrategy::Dictionary,
+        LayoutStrategy::Default,
+        LayoutStrategy::TypedObject,
+    ] {
+        let (_dir, path) = write_store_file(modular_quads(200, 3, 5), layout, vec![]).await;
+        let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+        let tailed = store.add_quads(tail.clone()).await.unwrap();
+        for (view, what) in [(&store, "whole"), (&tailed, "tailed")] {
+            let whole = view.probe_rows(&probe).await.unwrap();
+            for batch_rows in [1, 7, 65_536] {
+                let tag = format!("{layout:?} {what} at {batch_rows}");
+                let chunks: Vec<QuadRows> = view
+                    .probe_row_chunks(&probe, &QuadColumn::ALL, batch_rows)
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                match &whole {
+                    QuadRows::Codes(whole) => {
+                        let mut got: Vec<Vec<u64>> = vec![Vec::new(); 4];
+                        for chunk in &chunks {
+                            let QuadRows::Codes(columns) = chunk else {
+                                panic!("{tag}: a chunk of terms beside codes read whole");
+                            };
+                            assert!((1..=batch_rows).contains(&columns[0].len()), "{tag}");
+                            for (got, column) in got.iter_mut().zip(columns) {
+                                got.extend(column.iter().copied());
+                            }
+                        }
+                        let want: Vec<Vec<u64>> =
+                            whole.iter().map(|column| column.to_vec()).collect();
+                        assert_eq!(got, want, "{tag}");
+                    }
+                    QuadRows::Terms(whole) => {
+                        let mut got = Vec::new();
+                        for chunk in chunks {
+                            let QuadRows::Terms(quads) = chunk else {
+                                panic!("{tag}: a chunk of codes beside terms read whole");
+                            };
+                            assert!((1..=batch_rows).contains(&quads.len()), "{tag}");
+                            got.extend(quads);
+                        }
+                        assert_eq!(&got, whole, "{tag}");
+                        assert!(
+                            got.iter()
+                                .any(|quad| quad.s.as_ref() == "<http://example.org/tail0>")
+                                == (what == "tailed"),
+                            "{tag}: the tail's quad"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The patterns the stream matrix reads on the Dictionary [`stock_file`], each beside whether a by-copy index serves it: one
 /// subject, a predicate and an object each bound alone, the default graph (every row), the predicate and object
 /// together, the subject with its predicate, and nothing bound.

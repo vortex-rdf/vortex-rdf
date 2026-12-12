@@ -17,7 +17,7 @@ use crate::store::layouts::QuadPattern;
 use crate::store::query::keep::Keep;
 use crate::store::read::chunks::check_batch;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
-use crate::{CodeChunkStream, CodePattern, SharedQuad};
+use crate::{CodeChunkStream, CodePattern, LayoutStrategy, SharedQuad};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
@@ -305,13 +305,14 @@ impl VortexRdfStore {
     /// chunks of at most `batch_rows` rows: on a store whose rows are all in
     /// its term dictionary each chunk's code columns `columns`, in that order
     /// ([`probe_code_chunks`](Self::probe_code_chunks)); on any other each
-    /// chunk's rows decoded, every position (its view's
+    /// chunk's rows decoded, every position (a string layout's
     /// [`row_chunks`](Self::row_chunks), each decoded by
-    /// [`decode_row_chunk`](Self::decode_row_chunk)). The probe is matched now
-    /// and its rows read as the stream is pulled; a read error is a stream
-    /// item. Errors: `batch_rows == 0` or no columns (invalid input, checked
-    /// first), and a Dictionary view with a non-empty tail (an invalid
-    /// operation, as [`row_chunks`](Self::row_chunks) says).
+    /// [`decode_row_chunk`](Self::decode_row_chunk); a Dictionary view with
+    /// an append tail, which `row_chunks` cannot cut, read whole by
+    /// [`shared_quads_vec`](Self::shared_quads_vec) and then cut). The probe
+    /// is matched now and its rows read as the stream is pulled; a read error
+    /// is a stream item. Errors: `batch_rows == 0` or no columns (invalid
+    /// input, checked first).
     pub async fn probe_row_chunks(
         &self,
         probe: &Probe,
@@ -325,6 +326,14 @@ impl VortexRdfStore {
             return Ok(chunks.map(|chunk| chunk.map(QuadRows::Codes)).boxed());
         }
         let view = self.run_probe(probe).await?;
+        if view.layout() == LayoutStrategy::Dictionary {
+            let mut quads = view.shared_quads_vec().await?.into_iter();
+            let chunks = std::iter::from_fn(move || {
+                let chunk: Vec<SharedQuad> = quads.by_ref().take(batch_rows).collect();
+                (!chunk.is_empty()).then_some(Ok(QuadRows::Terms(chunk)))
+            });
+            return Ok(futures::stream::iter(chunks).boxed());
+        }
         let chunks = view.row_chunks(batch_rows)?;
         // The view decodes its own chunks, so the stream holds it.
         Ok(chunks
