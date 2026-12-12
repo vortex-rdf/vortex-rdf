@@ -528,6 +528,27 @@ async fn a_located_keep_narrows_a_pending_compare_before_it_runs() {
     }
 }
 
+/// A keep a binary search locates in no row at all (a code no subject holds)
+/// leaves no row and compares nothing: the compare over the rows it located,
+/// none, runs at once.
+#[tokio::test]
+async fn a_located_keep_that_admits_no_row_compares_nothing() {
+    let (_dir, stores) = residual_stores().await;
+    let p0 = iri("p0");
+    for (label, store) in &stores {
+        let view = matched_view(store, None, Some(&p0), None, None).await;
+        let rec = Recorder::start();
+        let absent = Keep::set([code_of(store, "\"o7\"").await]);
+        let kept = view.keep(QuadColumn::S, &absent).await.unwrap();
+        assert_eq!(kept.size().await.unwrap(), 0, "{label}: no row");
+        assert_eq!(
+            compared_rows(&rec).iter().sum::<u64>(),
+            0,
+            "{label}: nothing compared"
+        );
+    }
+}
+
 /// A match's compare not yet run is described as a pending filter is: the
 /// rows it compares bound the count (their live rows under tombstones), and
 /// the selection is theirs; nothing is compared to describe it. Once a read
