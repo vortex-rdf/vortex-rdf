@@ -21,7 +21,7 @@ use vortex_rdf_core::{
 use crate::batch::Batch;
 use crate::cancel::{Pulled, Token, pull_next};
 use crate::kernels::U64Column;
-use crate::store::{PyQuad, decoded_columns, shared_columns};
+use crate::store::{PyQuad, decoded_columns, four_columns, shared_columns};
 use crate::{RUNTIME, settled};
 
 /// A match's term-code columns in chunks of at most `batch_rows` rows, in
@@ -96,15 +96,56 @@ impl CodeChunks {
     }
 }
 
-/// One chunk of a match, as the stream of a [`QuadIterator`] yields it.
-pub(crate) enum QuadChunk {
-    /// A Dictionary store's chunk: its four code columns.
-    Codes([Buffer<TermCode>; 4]),
+/// One chunk of a match, as [`term_chunks`] yields it.
+pub(crate) enum TermChunk {
+    /// A Dictionary store's chunk: its requested code columns, in order.
+    Codes(Vec<Buffer<TermCode>>),
     /// Any other store's chunk, its rows decoded to terms.
     Shared(Vec<SharedQuad>),
 }
 
-type QuadChunkStream = BoxStream<'static, Result<QuadChunk, CoreError>>;
+type TermChunkStream = BoxStream<'static, Result<TermChunk, CoreError>>;
+
+/// The chunks of `view`'s rows, of at most `batch_rows` (at least 1) rows
+/// each: with `codes` (a Dictionary store) each chunk's `columns` as term
+/// codes, in order; otherwise each chunk's rows decoded to terms, every
+/// position, which [`term_columns`] then picks `columns` from.
+fn term_chunks(
+    view: CoreStore,
+    codes: bool,
+    columns: &[QuadColumn],
+    batch_rows: usize,
+) -> Result<TermChunkStream, CoreError> {
+    if codes {
+        return Ok(view
+            .code_chunks(columns, batch_rows)?
+            .map(|chunk| chunk.map(TermChunk::Codes))
+            .boxed());
+    }
+    let chunks = view.row_chunks(batch_rows)?;
+    // The view decodes its own chunks, so the stream holds it.
+    Ok(chunks
+        .map(move |chunk| view.decode_row_chunk(&chunk?).map(TermChunk::Shared))
+        .boxed())
+}
+
+/// A chunk of [`term_chunks`] as Python strings, a column per entry of
+/// `columns`: code columns decoded through `dict`, the store's dictionary
+/// (which a code chunk always comes with), or the columns picked from
+/// decoded rows. A code outside the dictionary raises (see
+/// `decoded_columns`).
+fn term_columns(
+    py: Python<'_>,
+    chunk: TermChunk,
+    dict: Option<&DictReader>,
+    columns: &[QuadColumn],
+) -> PyResult<Vec<Vec<Py<PyString>>>> {
+    match (chunk, dict) {
+        (TermChunk::Codes(codes), Some(dict)) => decoded_columns(py, dict, &codes),
+        (TermChunk::Shared(rows), _) => Ok(shared_columns(py, &rows, columns)),
+        (TermChunk::Codes(_), None) => unreachable!("code chunks come with a dictionary"),
+    }
+}
 
 /// A match's quads as `(s, p, o, g)` strings, in `get_quads`' order and
 /// spelling, read a chunk of at most `batch_rows` rows at a time
@@ -118,7 +159,7 @@ pub struct QuadIterator {
     /// The chunk stream; `None` once it has ended, failed or been
     /// cancelled. The `Mutex` only makes it `Sync`; it is read with
     /// `get_mut`.
-    chunks: Mutex<Option<QuadChunkStream>>,
+    chunks: Mutex<Option<TermChunkStream>>,
     /// The current chunk's rows not yet yielded, a column each.
     rows: [std::vec::IntoIter<Py<PyString>>; 4],
     /// The store's dictionary: `Some` exactly when the chunks are codes.
@@ -137,23 +178,7 @@ impl QuadIterator {
         batch_rows: usize,
         token: Option<Token>,
     ) -> Result<Self, CoreError> {
-        let chunks: QuadChunkStream = if dict.is_some() {
-            view.code_chunks(&QuadColumn::ALL, batch_rows)?
-                .map(|columns| {
-                    columns.map(|columns| {
-                        QuadChunk::Codes(columns.try_into().unwrap_or_else(|columns: Vec<_>| {
-                            panic!("{} code columns, not four", columns.len())
-                        }))
-                    })
-                })
-                .boxed()
-        } else {
-            let chunks = view.row_chunks(batch_rows)?;
-            // The view decodes its own chunks, so the stream holds it.
-            chunks
-                .map(move |chunk| view.decode_row_chunk(&chunk?).map(QuadChunk::Shared))
-                .boxed()
-        };
+        let chunks = term_chunks(view, dict.is_some(), &QuadColumn::ALL, batch_rows)?;
         Ok(QuadIterator {
             chunks: Mutex::new(Some(chunks)),
             rows: std::array::from_fn(|_| Vec::new().into_iter()),
@@ -187,13 +212,8 @@ impl QuadIterator {
             let Some(chunk) = settled(pulled.map(Option::transpose))? else {
                 return Ok(None);
             };
-            let columns = match (chunk, &self.dict) {
-                (QuadChunk::Codes(codes), Some(dict)) => decoded_columns(py, dict, &codes),
-                (QuadChunk::Shared(rows), _) => Ok(shared_columns(py, &rows)),
-                (QuadChunk::Codes(_), None) => unreachable!("code chunks come with a dictionary"),
-            };
-            match columns {
-                Ok(columns) => self.rows = columns.map(Vec::into_iter),
+            match term_columns(py, chunk, self.dict.as_ref(), &QuadColumn::ALL) {
+                Ok(columns) => self.rows = four_columns(columns).map(Vec::into_iter),
                 Err(err) => {
                     *self
                         .chunks
