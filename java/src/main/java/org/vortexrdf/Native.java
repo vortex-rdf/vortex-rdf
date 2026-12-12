@@ -30,33 +30,47 @@ final class Native {
 
 	static native String[] indexes(long handle);
 
-	/** Terms are N-Triples spellings; null is a free position, "" the default graph. */
-	static native long count(long handle, String s, String p, String o, String g);
+	/**
+	 * Each probe's count, in their order. Probes cross as {@link Probe#terms(java.util.List)} and
+	 * {@link Probe#specs(java.util.List)} give them: four terms per probe (N-Triples spellings; null unless that
+	 * position binds a term, "" the default graph), or no array when none binds one, beside the specs, one after
+	 * another.
+	 */
+	static native long[] countMany(long handle, String[] terms, long[] specs);
 
 	/**
-	 * A read of every quad matching a pattern as its first chunk ({@link Payload}), whose last slot is
-	 * {@code {stream, rows}}: the term stream of the chunks left ({@link #termStreamNext}), 0 when none are, and the
-	 * read's rows. A chunk holds at most {@code chunkRows} rows and {@code chunkBytes} bytes of terms; terms over
-	 * {@code largeTerm} bytes cross on their own. The caller frees the stream within the call that opened it.
+	 * One probe's count. A probe a read takes alone crosses as its four terms, as {@link #countMany} takes them (no
+	 * array when it binds none), its four codes ({@code s}, {@code p}, {@code o}, {@code g}; negative where it binds
+	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps; no array when it narrows nothing).
 	 */
-	static native Object[] quadsOpen(long handle, String s, String p, String o, String g, int chunkRows,
-			int chunkBytes, int largeTerm);
+	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing);
 
 	/** The native objects held by handle and not yet freed, in this process: term and code streams. */
 	static native long openHandles();
 
 	/**
-	 * A read of the matching quads as a stream of chunks of at most {@code batchRows} rows, sent as {@link #quadsOpen}
-	 * sends its chunks; its handle.
+	 * A read of the rows one probe ({@link #count}) keeps as a stream of chunks of at most {@code batchRows} rows, sent
+	 * as packed chunks ({@link Payload}) of at most {@code chunkRows} rows and {@code chunkBytes} bytes of terms, terms
+	 * over {@code largeTerm} bytes crossing on their own; its handle.
 	 */
-	static native long termStreamOpen(long handle, String s, String p, String o, String g, int batchRows,
+	static native long termStreamOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			int batchRows, int chunkRows, int chunkBytes, int largeTerm);
+
+	/**
+	 * The rows of {@link #termStreamOpen} read whole now, then sent as it sends them: a term stream's handle.
+	 */
+	static native long quadsOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			int chunkRows, int chunkBytes, int largeTerm);
 
 	/** A term stream's next chunk ({@link Payload}, its last slot null); null at the end. */
 	static native Object[] termStreamNext(long stream);
 
-	/** A read of the quads matching a pattern of codes (-1 is free) as a stream of their codes; its handle. */
-	static native long codeStreamOpen(long handle, long s, long p, long o, long g, int batchRows);
+	/**
+	 * A read of the rows one probe ({@link #count}) keeps as a stream of their codes, {@code batchRows} at most at a
+	 * time; its handle.
+	 */
+	static native long codeStreamOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			int batchRows);
 
 	/** Writes a code stream's next rows, up to {@code maxRows}, as {@link #matchCodes} does; 0 at the end. */
 	static native int codeStreamNext(long stream, ByteBuffer out, int maxRows);
@@ -74,9 +88,10 @@ final class Native {
 
 	static native String[] engineCounterNames();
 
-	/** {defaultGraph or -1, literals start, end, iris start, end, blanks start, end}; null without a dictionary. */
+	/** {defaultGraph or ABSENT, literals start, end, iris start, end, blanks start, end}. */
 	static native long[] ranges(long handle);
 
+	/** A term's code; {@link VortexRdfStore#ABSENT} when the dictionary lacks it. */
 	static native long encode(long handle, String term);
 
 	static native String decode(long handle, long code);
@@ -91,9 +106,10 @@ final class Native {
 	 */
 	static native Object[] decodeMany(long handle, long[] codes, int from, int count, int chunkBytes, int largeTerm);
 
-	/** Codes are non-negative; -1 is a free position. */
-	static native long countCodes(long handle, long s, long p, long o, long g);
-
-	/** Writes {@code (s, p, o, g)} codes, native byte order, from the start of the direct buffer. */
-	static native int matchCodes(long handle, long s, long p, long o, long g, ByteBuffer out, long offset, int maxRows);
+	/**
+	 * Writes the first {@code maxRows} rows one probe keeps, at most, as {@code (s, p, o, g)} codes in native byte order,
+	 * from the start of the direct buffer; the rows written.
+	 */
+	static native int matchCodes(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			ByteBuffer out, int maxRows);
 }

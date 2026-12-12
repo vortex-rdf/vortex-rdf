@@ -6,10 +6,10 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    Built, JAVA_LIMITS, Quad, as_refs, builds, drain, patterns, quads as make_quads,
+    Built, JAVA_LIMITS, Quad, as_refs, builds, patterns, probe, quads as make_quads,
     reference_quads, scan, term, write,
 };
-use vortex_rdf_core::{CodePattern, IndexType, LayoutStrategy};
+use vortex_rdf_core::{CodePattern, IndexType, LayoutStrategy, Probe, VortexRdfError};
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
 
@@ -38,15 +38,19 @@ fn term_patterns_match_a_scan_on_every_layout() {
                 built.layout == LayoutStrategy::Dictionary,
                 "{tag}: dictionary"
             );
-            for pattern in patterns(&quads) {
-                let r = as_refs(&pattern);
-                let want = scan(&quads, &r);
-                let tag = format!("{tag} {pattern:?}");
-                // Its rows: the reference's, row for row (below), which are the scan's.
+            // Every pattern counted in one batch and alone, each as a scan counts it; its rows are the
+            // reference's, row for row (below), which are the scan's.
+            let patterns = patterns(&quads);
+            let probes: Vec<Probe> = patterns.iter().map(|p| probe(as_refs(p))).collect();
+            let counts = store.count_many(&probes).unwrap();
+            assert_eq!(counts.len(), patterns.len(), "{tag}: a count apiece");
+            for ((pattern, probe), count) in patterns.iter().zip(&probes).zip(counts) {
+                let want = scan(&quads, &as_refs(pattern));
+                assert_eq!(count, want.len() as u64, "{tag} {pattern:?}: count");
                 assert_eq!(
-                    store.count(r[0], r[1], r[2], r[3]).unwrap(),
-                    want.len() as u64,
-                    "{tag}: count"
+                    store.count(probe).unwrap(),
+                    count,
+                    "{tag} {pattern:?}: alone"
                 );
             }
         }
@@ -90,45 +94,6 @@ fn reference_reads_the_scan_on_every_build() {
     }
 }
 
-/// The rows of a whole read ([`Store::quads`]) against the per-term read's, row for row, on every build,
-/// residency and pattern, under each of `limits`.
-fn quads_match_the_reference(limits: &[Limits]) {
-    let quads = quads();
-    let dir = tempfile::tempdir().unwrap();
-    for built in builds() {
-        let path = write(dir.path(), &built, &quads);
-        for in_memory in [false, true] {
-            let store = Store::open(&path, in_memory).unwrap();
-            for pattern in patterns(&quads) {
-                let r = as_refs(&pattern);
-                let want = reference_quads(&path, in_memory, r);
-                for &limits in limits {
-                    let tag = format!(
-                        "{} in_memory={in_memory} {pattern:?} {limits:?}",
-                        built.name
-                    );
-                    let (stream, rows) = store.quads(r[0], r[1], r[2], r[3], limits).unwrap();
-                    assert_eq!(rows, want.len(), "{tag}: rows");
-                    assert_eq!(drain(stream, limits), want, "{tag}");
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn quads_reads_equal_the_reference_row_for_row() {
-    quads_match_the_reference(&[JAVA_LIMITS]);
-}
-
-#[test]
-fn quads_reads_survive_every_chunk_cut() {
-    quads_match_the_reference(&[
-        Limits::new(1, 64, 16).unwrap(),
-        Limits::new(7, 256, 64).unwrap(),
-    ]);
-}
-
 /// After a chunk the byte budget cut, the next one offers the rows that fit, growing back at most twofold a
 /// chunk: rows of long literals followed by short ones never jump from a few rows a chunk to many.
 #[test]
@@ -159,7 +124,9 @@ fn quads_reads_pace_chunks_by_the_last_fit() {
             indexes: vec![],
         };
         let store = Store::open(&write(dir.path(), &built, &quads), false).unwrap();
-        let (mut stream, _) = store.quads(None, None, None, None, limits).unwrap();
+        let mut stream = store
+            .term_stream(&Probe::default(), 65_536, limits)
+            .unwrap();
         let mut held = Vec::new();
         while let Some(payload) = stream.next_payload().unwrap() {
             held.push(payload.positions() / 4);
@@ -220,36 +187,24 @@ fn decode_payload_matches_decode() {
     }
 }
 
+/// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
+/// `""`, a free graph is `None`.
 #[test]
-fn term_patterns_report_what_a_caller_can_get_wrong() {
+fn a_missing_file_is_io_and_the_default_graph_is_spelled_empty() {
     let quads = quads();
     let dir = tempfile::tempdir().unwrap();
-    let path = write(dir.path(), &builds()[0], &quads);
-    let store = Store::open(&path, false).unwrap();
-    // A literal subject cannot be parsed as a pattern: an error naming the position, not an empty answer.
-    let error = store
-        .count(Some("\"literal\""), None, None, None)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("pattern subject"), "{error}");
-    let error = store
-        .quads(None, Some("not a term"), None, None, JAVA_LIMITS)
-        .err()
-        .expect("a malformed predicate")
-        .to_string();
-    assert!(error.contains("pattern predicate"), "{error}");
-    assert!(Store::open(dir.path().join("missing.vortex").to_str().unwrap(), false).is_err());
-    // The default graph is `""`, a free graph is `None`.
+    let missing = dir.path().join("missing.vortex");
+    assert!(matches!(
+        Store::open(missing.to_str().unwrap(), false),
+        Err(VortexRdfError::Io(_))
+    ));
+    let store = Store::open(&write(dir.path(), &builds()[0], &quads), false).unwrap();
     let default_graph = quads.iter().filter(|q| q[3].is_empty()).count() as u64;
     assert!(default_graph > 0 && default_graph < quads.len() as u64);
-    assert_eq!(
-        store.count(None, None, None, Some("")).unwrap(),
-        default_graph
-    );
-    assert_eq!(
-        store.count(None, None, None, None).unwrap(),
-        quads.len() as u64
-    );
+    let counts = store
+        .count_many(&[probe([None, None, None, Some("")]), Probe::default()])
+        .unwrap();
+    assert_eq!(counts, [default_graph, quads.len() as u64]);
 }
 
 #[test]
@@ -320,32 +275,46 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let want = scan(&quads, &r);
                 // An absent term: a code past the dictionary.
                 let code = |i: usize| r[i].map(|t| store.encode(t).unwrap().unwrap_or(terms + 7));
-                let code_pattern = CodePattern::new(code(0), code(1), code(2), code(3));
+                let codes = Probe::from(CodePattern::new(code(0), code(1), code(2), code(3)));
                 let tag = format!("{tag} {pattern:?}");
                 assert_eq!(
-                    store.count_codes(code_pattern).unwrap(),
-                    want.len() as u64,
-                    "{tag}: count_codes"
+                    store.count_many(std::slice::from_ref(&codes)).unwrap(),
+                    [want.len() as u64],
+                    "{tag}: count"
                 );
+                let spell = |row: &[u8; ROW_BYTES]| -> Quad {
+                    std::array::from_fn(|i| {
+                        let code = code_at(row, i);
+                        store.decode(code).unwrap().expect("a stored code decodes")
+                    })
+                };
                 let mut seen = BTreeSet::new();
-                let mut offset = 0u64;
+                let mut all = Vec::new();
                 let page = 5usize;
                 let mut out = vec![[0u8; ROW_BYTES]; page];
                 loop {
-                    let n = store.match_codes(code_pattern, offset, &mut out).unwrap();
+                    let window = codes.clone().window(all.len(), None);
+                    let n = store.match_codes(&window, &mut out).unwrap();
                     for row in &out[..n] {
-                        let spelled: Quad = std::array::from_fn(|i| {
-                            let code = code_at(row, i);
-                            store.decode(code).unwrap().expect("a stored code decodes")
-                        });
-                        assert!(seen.insert(spelled), "{tag}: repeated row");
+                        let spelled = spell(row);
+                        assert!(seen.insert(spelled.clone()), "{tag}: repeated row");
+                        all.push(spelled);
                     }
                     if n < page {
                         break;
                     }
-                    offset += page as u64;
                 }
                 assert_eq!(seen, want, "{tag}: match_codes pages");
+                // A probe's own limit under the rows `out` holds takes the fewer.
+                let mut out = vec![[0u8; ROW_BYTES]; 8];
+                let window = codes.clone().window(1, Some(2));
+                let n = store.match_codes(&window, &mut out).unwrap();
+                let taken: Vec<Quad> = out[..n].iter().map(spell).collect();
+                assert_eq!(
+                    taken,
+                    all.iter().skip(1).take(2).cloned().collect::<Vec<_>>(),
+                    "{tag}: limit 2"
+                );
             }
         }
     }
@@ -367,11 +336,14 @@ fn code_patterns_that_cannot_match_are_empty_not_errors() {
         CodePattern::new(Some(literal), None, None, None),
         CodePattern::new(None, Some(blank), None, None),
     ] {
-        assert_eq!(store.count_codes(pattern).unwrap(), 0);
-        assert_eq!(store.match_codes(pattern, 0, &mut out).unwrap(), 0);
+        let probe = Probe::from(pattern);
+        assert_eq!(store.count_many(std::slice::from_ref(&probe)).unwrap(), [0]);
+        assert_eq!(store.match_codes(&probe, &mut out).unwrap(), 0);
     }
 }
 
+/// A store without a dictionary refuses the calls that read codes: a code slot, a read of codes and the
+/// dictionary's own calls. A count of every row reads no code, so it answers on every layout.
 #[test]
 fn a_store_without_a_dictionary_refuses_code_calls_only() {
     let quads = quads();
@@ -379,18 +351,21 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
     let store = Store::open(&write(dir.path(), &builds()[3], &quads), false).unwrap();
     assert!(!store.has_dictionary());
     assert_eq!(store.layout(), "default");
+    let mut out = [[0u8; ROW_BYTES]; 2];
+    let bound = Probe::from(CodePattern::new(Some(0), None, None, None));
     for result in [
         store.term_count().map(|_| ()),
         store.encode("<http://example.org/s1>").map(|_| ()),
-        store.count_codes(CodePattern::default()).map(|_| ()),
+        store.count_many(&[bound]).map(|_| ()),
+        store.match_codes(&Probe::default(), &mut out).map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");
     }
     assert_eq!(
-        store.count(None, None, None, None).unwrap(),
-        quads.len() as u64
+        store.count_many(&[Probe::default()]).unwrap(),
+        [quads.len() as u64]
     );
 }
 

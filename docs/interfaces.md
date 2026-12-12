@@ -93,7 +93,9 @@ dictionary as code columns, any other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
 [`decode_row_chunk`](../core/src/store/read/chunks.rs#L148), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
-store's chunks hold codes, which `dict_reader` decodes).
+store's chunks hold codes, which `dict_reader` decodes). Java's
+`iterateQuads` is built on it, and its `quads` on `probe_rows`, the same
+rows read whole, which takes a short match faster than chunks do.
 
 **To Arrow.** vortex converts a chunk through its own session:
 `vortex_session().arrow().execute_arrow(chunk, None, &mut ctx)` (the

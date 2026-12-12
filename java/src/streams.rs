@@ -1,11 +1,11 @@
 //! A match read a chunk at a time, for the Java side: sent as packed payloads ([`TermStream`]) or as rows of codes
-//! ([`CodeStream`]), each taking its rows through a [`Cursor`]. A stream owns what it reads (the chunks of the view
-//! it pulls, or a read already done), so it lives on after the store handle that opened it is dropped.
+//! ([`CodeStream`]), each taking its rows through a [`Cursor`]. A stream owns what it reads (the chunks of core's
+//! probe read), so it lives on after the store handle that opened it is dropped.
 
 use futures::stream::{BoxStream, StreamExt};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{
-    CodeChunkStream, DictReader, QuadColumn, Result, SharedQuad, TermCode, VortexRdfStore,
+    CodeChunkStream, DictReader, QuadRows, QuadRowsStream, Result, TermCode, VortexRdfError,
 };
 
 use crate::RUNTIME;
@@ -17,7 +17,7 @@ type Codes = [Buffer<TermCode>; 4];
 /// Rows taken a chunk at a time: the chunk being taken and its first row not taken yet, beside the chunks not pulled
 /// yet. Once every row was taken it holds nothing.
 struct Cursor<C> {
-    /// The chunks not pulled yet; `None` once the last was, or for a read already done.
+    /// The chunks not pulled yet; `None` once the last was.
     chunks: Option<BoxStream<'static, Result<C>>>,
     /// The chunk being taken.
     chunk: Option<C>,
@@ -36,9 +36,12 @@ impl Rows for Codes {
     }
 }
 
-impl Rows for Vec<SharedQuad> {
+impl Rows for QuadRows {
     fn rows(&self) -> usize {
-        self.len()
+        match self {
+            QuadRows::Codes(columns) => columns.first().map_or(0, Buffer::len),
+            QuadRows::Terms(quads) => quads.len(),
+        }
     }
 }
 
@@ -52,7 +55,7 @@ impl<C: Rows> Cursor<C> {
         }
     }
 
-    /// The rows of one chunk read already.
+    /// The rows of `chunk`, read already.
     fn of(chunk: C) -> Self {
         Cursor {
             chunks: None,
@@ -97,89 +100,61 @@ impl<C: Rows> Cursor<C> {
     }
 }
 
-/// A match's terms in the match's order, a payload a call under the limits it was opened with: a Dictionary
-/// store's codes encoded with [`encode_codes`], any other store's quads with [`encode_shared`]. The rows come
-/// from core's chunk streams, pulled a chunk at a time ([`open`](Self::open)), or from a read already done, one
-/// chunk ([`codes`](Self::codes), [`shared`](Self::shared)); a chunk larger than one payload is sent over
-/// several calls.
+/// A match's rows in the match's order, a payload a call under the limits it was opened with: a Dictionary store's
+/// codes encoded with [`encode_codes`], spelled through its dictionary, any other store's quads with
+/// [`encode_shared`]. The rows come from core's probe reads: `probe_row_chunks`' chunks, pulled one at a time, or
+/// `probe_rows`' rows, read already; a chunk larger than one payload is sent over several calls.
 pub struct TermStream {
-    terms: Terms,
+    rows: Cursor<QuadRows>,
+    /// The store's dictionary, which spells its code chunks; `None` for a store of terms.
+    dict: Option<DictReader>,
     /// The rows the next payload offers.
     pace: Pace,
 }
 
-/// A term stream's rows.
-enum Terms {
-    /// A Dictionary store's codes, and the dictionary that spells them.
-    Codes {
-        dict: DictReader,
-        codes: Cursor<Codes>,
-    },
-    /// Quads' terms.
-    Shared(Cursor<Vec<SharedQuad>>),
-}
-
 impl TermStream {
-    /// A stream of `view`'s rows, pulled in chunks of at most `batch_rows` (at least 1) and sent under
-    /// `limits`: its codes when `dict` is the store's dictionary, its terms otherwise.
-    pub(crate) fn open(
-        view: VortexRdfStore,
+    /// A stream of the chunks `chunks` yields, sent under `limits`; `dict` is the store's dictionary.
+    pub(crate) fn pulling(
+        chunks: QuadRowsStream,
         dict: Option<DictReader>,
-        batch_rows: usize,
         limits: Limits,
-    ) -> Result<Self> {
-        let terms = match dict {
-            Some(dict) => Terms::Codes {
-                dict,
-                codes: Cursor::pulling(four_columns(
-                    view.code_chunks(&QuadColumn::ALL, batch_rows)?,
-                )),
-            },
-            None => {
-                let chunks = view.row_chunks(batch_rows)?;
-                // The view decodes its own chunks, so the stream holds it.
-                let terms = chunks.map(move |chunk| view.decode_row_chunk(&chunk?));
-                Terms::Shared(Cursor::pulling(terms.boxed()))
-            }
-        };
-        Ok(Self::new(terms, limits))
+    ) -> Self {
+        Self::new(Cursor::pulling(chunks), dict, limits)
     }
 
-    /// A stream of rows read already: a Dictionary store's codes, a column each.
-    pub(crate) fn codes(dict: DictReader, columns: Codes, limits: Limits) -> Self {
-        let codes = Cursor::of(columns);
-        Self::new(Terms::Codes { dict, codes }, limits)
+    /// A stream of `rows`, read already, sent under `limits`; `dict` is the store's dictionary.
+    pub(crate) fn whole(rows: QuadRows, dict: Option<DictReader>, limits: Limits) -> Self {
+        Self::new(Cursor::of(rows), dict, limits)
     }
 
-    /// A stream of rows read already: quads' terms.
-    pub(crate) fn shared(rows: Vec<SharedQuad>, limits: Limits) -> Self {
-        Self::new(Terms::Shared(Cursor::of(rows)), limits)
-    }
-
-    fn new(terms: Terms, limits: Limits) -> Self {
+    fn new(rows: Cursor<QuadRows>, dict: Option<DictReader>, limits: Limits) -> Self {
         TermStream {
-            terms,
+            rows,
+            dict,
             pace: Pace::new(limits),
         }
     }
 
     /// The next payload; `None` once every row was sent.
     pub fn next_payload(&mut self) -> Result<Option<Payload>> {
-        let pace = &mut self.pace;
+        let (dict, pace) = (&self.dict, &mut self.pace);
         let limits = pace.limits();
-        match &mut self.terms {
-            Terms::Codes { dict, codes } => codes.take(|columns, at| {
-                let rest = std::array::from_fn(|c| &columns[c][at..]);
-                let (payload, held) = RUNTIME.block_on(encode_codes(dict, rest, limits))?;
-                pace.learn(columns.rows() - at, held, payload.bytes());
-                Ok((payload, held))
-            }),
-            Terms::Shared(quads) => quads.take(|rows, at| {
-                let (payload, held) = encode_shared(&rows[at..], limits);
-                pace.learn(rows.len() - at, held, payload.bytes());
-                Ok((payload, held))
-            }),
-        }
+        self.rows.take(|chunk, at| {
+            let (payload, held) = match chunk {
+                QuadRows::Codes(columns) => {
+                    let dict = dict.as_ref().ok_or_else(|| {
+                        VortexRdfError::InvalidOperation(
+                            "code rows read without a term dictionary".into(),
+                        )
+                    })?;
+                    let rest = std::array::from_fn(|c| &columns[c][at..]);
+                    RUNTIME.block_on(encode_codes(dict, rest, limits))?
+                }
+                QuadRows::Terms(quads) => encode_shared(&quads[at..], limits),
+            };
+            pace.learn(chunk.rows() - at, held, payload.bytes());
+            Ok((payload, held))
+        })
     }
 }
 
@@ -207,8 +182,8 @@ impl CodeStream {
     }
 }
 
-/// Chunks of all four code columns, as `code_chunks(&QuadColumn::ALL, ..)` and `probe_code_chunks` yield them, each
-/// as its four columns.
+/// Chunks of all four code columns, as `probe_code_chunks(.., &QuadColumn::ALL, ..)` yields them, each as its four
+/// columns.
 fn four_columns(chunks: CodeChunkStream) -> BoxStream<'static, Result<Codes>> {
     chunks
         .map(|columns| {

@@ -196,9 +196,10 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
             })
             .clone();
         runtime.block_on(async {
-            let [s, p, o, g] = pattern;
-            let probe = Probe::parse(s, p, o, g).expect("parse the pattern");
-            let view = store.run_probe(&probe).await.expect("run the probe");
+            let view = store
+                .run_probe(&probe(pattern))
+                .await
+                .expect("run the probe");
             if let Some(dict) = store.dict_reader()
                 && view.is_code_view()
             {
@@ -326,4 +327,10 @@ pub fn patterns(quads: &[Quad]) -> Vec<[Option<String>; 4]> {
 
 pub fn as_refs(pattern: &[Option<String>; 4]) -> [Option<&str>; 4] {
     std::array::from_fn(|i| pattern[i].as_deref())
+}
+
+/// The probe of a pattern of spellings, with no narrowing.
+pub fn probe(pattern: [Option<&str>; 4]) -> Probe {
+    let [s, p, o, g] = pattern;
+    Probe::parse(s, p, o, g).expect("parse the pattern")
 }

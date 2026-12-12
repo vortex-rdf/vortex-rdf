@@ -19,31 +19,39 @@ import java.util.function.LongUnaryOperator;
 
 /**
  * A read-only <a href="https://github.com/vortex-rdf/vortex-rdf">Vortex-RDF</a> store opened from a
- * {@code .vortex} file and queried in place: by <b>terms</b> (N-Triples spellings), for every layout, or by
- * <b>term codes</b> (the store's own integers), for a store with a term dictionary.
+ * {@code .vortex} file and queried in place by {@link Probe}s: patterns whose positions are free, bound to
+ * <b>terms</b> (N-Triples spellings), for every layout, or bound to <b>term codes</b> (the store's own integers), for a
+ * store with a term dictionary; each with what to keep of its match. Each read also takes a plain pattern of four terms
+ * or four codes.
  *
- * <p>A pattern has four positions, {@code (s, p, o, g)}; a {@code null} position is free. Terms are N-Triples
+ * <p>A pattern has four positions, {@code (s, p, o, g)}; a {@code null} term is a free position. Terms are N-Triples
  * spellings ({@code <iri>}, {@code _:b0}, {@code "lit"@en}, {@code "3"^^<http://www.w3.org/2001/XMLSchema#integer>});
- * the default graph is the empty string {@code ""}, which is also how a pattern selects it. A malformed term raises
- * {@link VortexException} naming the position.
+ * the default graph is the empty string {@code ""}, which is also how a pattern selects it.
  *
- * <p>A term code is a non-negative {@code long}; {@link #NONE} ({@code -1}) is a free position of a code pattern, and
- * also what {@link TermDictionary#encode} answers for a term the store lacks: check that answer before putting it into
- * a pattern, where it would match every quad. Codes are the ones the Python and JavaScript bindings call term codes.
- * Which store has a dictionary is told by {@link #dictionary()} ({@code dictionary} layout); a code call on another
- * store raises {@link VortexException}.
+ * <p>A term code is a non-negative {@code long}; a negative one, such as {@link #NONE}, is a free position. A term the
+ * store lacks has the code {@link #ABSENT}, which {@link TermDictionary#encode} answers and which matches nothing.
+ * Codes are the ones the Python and JavaScript bindings call term codes. Which store has a dictionary is told by
+ * {@link #dictionary()} ({@code dictionary} layout).
+ *
+ * <p>Failures are unchecked and typed by their cause: a malformed argument, a malformed term included (its message
+ * names the position, as {@code pattern subject: ...}), raises {@link IllegalArgumentException}; a file that cannot be
+ * opened or read raises {@link java.io.UncheckedIOException}; a call the store cannot serve, such as a code or a keep on
+ * a store without a term dictionary, and any other failure of the native library raise {@link VortexException}.
  *
  * <p>Thread safe: any number of threads may query one store. {@link #close()} waits for the calls in progress and
  * later calls raise {@link IllegalStateException}. The native library is located as described in {@code Native}.
  */
 public final class VortexRdfStore implements AutoCloseable {
-	/**
-	 * "No code": a free position of a code pattern, and what {@link TermDictionary#encode} answers for an unknown term.
-	 * Check {@code encode}'s answer before putting it into a pattern, where {@code NONE} matches every quad.
-	 */
+	/** "No code": a free position of a pattern of codes ({@link Probe#ofCodes}), as is any negative code. */
 	public static final long NONE = -1;
 
-	/** Bytes per row written by {@link #matchCodes(long, long, long, long, long, ByteBuffer, int)}: four longs. */
+	/**
+	 * The code of a term the store lacks: what {@link TermDictionary#encode} answers for one. Past every dictionary, so
+	 * in a pattern or a keep it matches nothing.
+	 */
+	public static final long ABSENT = Long.MAX_VALUE;
+
+	/** Bytes per row written by {@link #matchCodes(Probe, ByteBuffer, int)}: four longs. */
 	public static final int ROW_BYTES = 32;
 
 	/** The most rows {@link #iterateQuads} and {@link #matchCodeChunks} read at a time, unless told otherwise. */
@@ -210,87 +218,146 @@ public final class VortexRdfStore implements AutoCloseable {
 		return Optional.ofNullable(dictionary);
 	}
 
-	// ---- term patterns ----
+	// ---- reads ----
 
 	/**
-	 * {@return the number of quads matching a pattern of terms, counted without reading any term}
+	 * {@return the number of rows a probe keeps of its match, within its window, counted without reading any term}
+	 * {@code count(probe.limit(1))} tells whether any quad matches.
 	 *
-	 * @param s the subject, or {@code null} for any
-	 * @param p the predicate, or {@code null} for any
-	 * @param o the object, or {@code null} for any
-	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 * @param probe the pattern and what to keep of its match
 	 */
-	public long count(String s, String p, String o, String g) {
-		return callLong(h -> Native.count(h, s, p, o, g));
+	public long count(Probe probe) {
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		return callLong(h -> Native.count(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				narrowing));
 	}
 
 	/**
-	 * {@return every quad matching a pattern of terms, as {@code {s, p, o, g}} spellings, in base row order
-	 * ({@code (s, p, o, g)}) except on a pattern a {@code secondary-by-copy} index serves, read in that index's order}
+	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted, and
+	 * they are counted together: a file store reads what they need at once.
 	 *
-	 * @param s the subject, or {@code null} for any
-	 * @param p the predicate, or {@code null} for any
-	 * @param o the object, or {@code null} for any
-	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 * @param probes the probes; none null
 	 */
-	public List<String[]> quads(String s, String p, String o, String g) {
-		return quads(s, p, o, g, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES, Payload.LARGE_TERM);
+	public long[] countMany(List<Probe> probes) {
+		List<Probe> checked = List.copyOf(probes);
+		String[] terms = Probe.terms(checked);
+		long[] specs = Probe.specs(checked);
+		return call(h -> Native.countMany(h, terms, specs));
 	}
 
 	/**
-	 * {@link #quads(String, String, String, String)} with the chunk limits the rows cross in, which tests set small to
-	 * cut every chunk. The read's stream lives within this call: freed before it returns or throws.
+	 * {@return the rows a probe keeps of its match, within its window, as {@code {s, p, o, g}} spellings, in the match's
+	 * order: base row order ({@code (s, p, o, g)}) except on a pattern a {@code secondary-by-copy} index serves, read in
+	 * that index's order} The rows of {@link #iterateQuads(Probe)}, read in one go, which takes a short match faster
+	 * than a read by chunks; read a long one with {@code iterateQuads}, which holds a chunk at a time.
+	 *
+	 * @param probe the pattern and what to keep of its match
 	 */
-	List<String[]> quads(String s, String p, String o, String g, int chunkRows, int chunkBytes, int largeTerm) {
-		return call(h -> {
-			Object[] first = Native.quadsOpen(h, s, p, o, g, chunkRows, chunkBytes, largeTerm);
-			long stream = Payload.stream(first);
-			try {
-				List<String[]> rows = new ArrayList<>(Payload.rows(first));
-				Payload.addQuads(first, rows);
-				Object[] next;
-				while (stream != 0 && (next = Native.termStreamNext(stream)) != null) {
-					Payload.addQuads(next, rows);
-				}
-				return rows;
-			} finally {
-				if (stream != 0) {
-					Native.streamClose(stream);
-				}
-			}
-		});
+	public List<String[]> quads(Probe probe) {
+		return quads(probe, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES, Payload.LARGE_TERM);
 	}
 
 	/**
-	 * {@link #iterateQuads(String, String, String, String, int)} {@link #DEFAULT_BATCH_ROWS} rows at a time.
-	 *
-	 * @param s the subject, or {@code null} for any
-	 * @param p the predicate, or {@code null} for any
-	 * @param o the object, or {@code null} for any
-	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
-	 * @return an iterator over the matching quads; close it, or drain it, when done
+	 * {@link #quads(Probe)} with the chunk limits the rows cross in, which tests set small to cut every chunk. The read's
+	 * stream lives within this call: freed before it returns or throws.
 	 */
-	public QuadIterator iterateQuads(String s, String p, String o, String g) {
-		return iterateQuads(s, p, o, g, DEFAULT_BATCH_ROWS);
+	List<String[]> quads(Probe probe, int chunkRows, int chunkBytes, int largeTerm) {
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		List<String[]> rows = new ArrayList<>();
+		try (QuadIterator quads = new QuadIterator(openStream(h -> Native.quadsOpen(h, terms, probe.code(0),
+				probe.code(1), probe.code(2), probe.code(3), narrowing, chunkRows, chunkBytes, largeTerm)))) {
+			quads.forEachRemaining(rows::add);
+		}
+		return rows;
 	}
 
 	/**
-	 * The quads matching a pattern of terms, read at most {@code batchRows} rows at a time: the rows of
-	 * {@link #quads(String, String, String, String)} in its order, base row order ({@code (s, p, o, g)}) except on a
-	 * pattern a {@code secondary-by-copy} index serves, read in that index's order. The pattern is checked and matched
-	 * now; the rows are read as the iterator is pulled. Close the iterator, or drain it, when done.
+	 * {@link #iterateQuads(Probe, int)} {@link #DEFAULT_BATCH_ROWS} rows at a time.
 	 *
-	 * @param s the subject, or {@code null} for any
-	 * @param p the predicate, or {@code null} for any
-	 * @param o the object, or {@code null} for any
-	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 * @param probe the pattern and what to keep of its match
+	 * @return an iterator over the rows kept; close it, or drain it, when done
+	 */
+	public QuadIterator iterateQuads(Probe probe) {
+		return iterateQuads(probe, DEFAULT_BATCH_ROWS);
+	}
+
+	/**
+	 * The rows a probe keeps of its match, within its window, read at most {@code batchRows} rows at a time: the rows of
+	 * {@link #quads(Probe)} in its order. The probe is checked and matched now; the rows are read as the iterator is
+	 * pulled. Close the iterator, or drain it, when done.
+	 *
+	 * @param probe the pattern and what to keep of its match
 	 * @param batchRows the most rows read at a time, at least 1
-	 * @return an iterator over the matching quads
+	 * @return an iterator over the rows kept
 	 */
-	public QuadIterator iterateQuads(String s, String p, String o, String g, int batchRows) {
+	public QuadIterator iterateQuads(Probe probe, int batchRows) {
 		checkBatchRows(batchRows);
-		return new QuadIterator(openStream(h -> Native.termStreamOpen(h, s, p, o, g, batchRows, Payload.CHUNK_ROWS,
-				Payload.CHUNK_BYTES, Payload.LARGE_TERM)));
+		return iterate(probe, batchRows, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES, Payload.LARGE_TERM);
+	}
+
+	private QuadIterator iterate(Probe probe, int batchRows, int chunkRows, int chunkBytes, int largeTerm) {
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		return new QuadIterator(openStream(h -> Native.termStreamOpen(h, terms, probe.code(0), probe.code(1),
+				probe.code(2), probe.code(3), narrowing, batchRows, chunkRows, chunkBytes, largeTerm)));
+	}
+
+	/**
+	 * {@link #matchCodeChunks(Probe, int)} {@link #DEFAULT_BATCH_ROWS} rows at a time.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @return the codes of the rows kept, a chunk at a time; close them, or drain them, when done
+	 */
+	public CodeChunks matchCodeChunks(Probe probe) {
+		return matchCodeChunks(probe, DEFAULT_BATCH_ROWS);
+	}
+
+	/**
+	 * The rows a probe keeps of its match, within its window, as their codes, read at most {@code batchRows} rows at a
+	 * time: the rows of {@link #matchCodes(Probe, ByteBuffer, int)} in its order, base row order except on a pattern a
+	 * {@code secondary-by-copy} index serves, read in that index's order. Each row is read once, the chunks holding their
+	 * place in the match until they are closed: read a long match this way rather than paging {@code matchCodes} through
+	 * it, whose every call finds its window anew. Needs a store with a term dictionary. Close the chunks, or drain them,
+	 * when done.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param batchRows the most rows read at a time, at least 1
+	 * @return the codes of the rows kept, a chunk at a time
+	 */
+	public CodeChunks matchCodeChunks(Probe probe, int batchRows) {
+		checkBatchRows(batchRows);
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, terms, probe.code(0), probe.code(1),
+				probe.code(2), probe.code(3), narrowing, batchRows)));
+	}
+
+	/**
+	 * Writes the rows a probe keeps of its match, within its window, at most {@code maxRows} of them, as
+	 * {@code (s, p, o, g)} codes of eight bytes each ({@link #ROW_BYTES} per row), from the start of {@code out} (its
+	 * position and limit are neither read nor changed), and returns the rows written. Needs a store with a term
+	 * dictionary. Each call finds its window anew, reading the match's rows before it again (on a match whose rows are
+	 * checked against a bound position, as a bound graph after a free one is, checking them): paging a long match this
+	 * way reads it again for every page, where {@link #matchCodeChunks(Probe, int)} reads it once.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param out a writable direct buffer in native byte order
+	 *            ({@code ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())}) of at least
+	 *            {@code maxRows * ROW_BYTES} bytes; reuse one across calls
+	 * @param maxRows the most rows to write, not negative
+	 * @return the number of rows written
+	 */
+	public int matchCodes(Probe probe, ByteBuffer out, int maxRows) {
+		checkCodeBuffer(out, maxRows);
+		if (maxRows < 0) {
+			throw new IllegalArgumentException("maxRows must not be negative");
+		}
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		return callInt(h -> Native.matchCodes(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				narrowing, out, maxRows));
 	}
 
 	private static void checkBatchRows(int batchRows) {
@@ -299,10 +366,74 @@ public final class VortexRdfStore implements AutoCloseable {
 		}
 	}
 
-	// ---- term codes ----
+	// ---- the same reads of a pattern: of terms, or of codes ----
 
 	/**
-	 * {@link #matchCodeChunks(long, long, long, long, int)} {@link #DEFAULT_BATCH_ROWS} rows at a time.
+	 * {@return {@link #count(Probe)} of {@link Probe#of}{@code (s, p, o, g)}}
+	 *
+	 * @param s the subject, or {@code null} for any
+	 * @param p the predicate, or {@code null} for any
+	 * @param o the object, or {@code null} for any
+	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 */
+	public long count(String s, String p, String o, String g) {
+		return count(Probe.of(s, p, o, g));
+	}
+
+	/**
+	 * {@return {@link #quads(Probe)} of {@link Probe#of}{@code (s, p, o, g)}}
+	 *
+	 * @param s the subject, or {@code null} for any
+	 * @param p the predicate, or {@code null} for any
+	 * @param o the object, or {@code null} for any
+	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 */
+	public List<String[]> quads(String s, String p, String o, String g) {
+		return quads(Probe.of(s, p, o, g));
+	}
+
+	/**
+	 * {@link #iterateQuads(Probe)} of {@link Probe#of}{@code (s, p, o, g)}.
+	 *
+	 * @param s the subject, or {@code null} for any
+	 * @param p the predicate, or {@code null} for any
+	 * @param o the object, or {@code null} for any
+	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 * @return an iterator over the matching quads; close it, or drain it, when done
+	 */
+	public QuadIterator iterateQuads(String s, String p, String o, String g) {
+		return iterateQuads(Probe.of(s, p, o, g));
+	}
+
+	/**
+	 * {@link #iterateQuads(Probe, int)} of {@link Probe#of}{@code (s, p, o, g)}.
+	 *
+	 * @param s the subject, or {@code null} for any
+	 * @param p the predicate, or {@code null} for any
+	 * @param o the object, or {@code null} for any
+	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 * @param batchRows the most rows read at a time, at least 1
+	 * @return an iterator over the matching quads; close it, or drain it, when done
+	 */
+	public QuadIterator iterateQuads(String s, String p, String o, String g, int batchRows) {
+		return iterateQuads(Probe.of(s, p, o, g), batchRows);
+	}
+
+	/**
+	 * {@return {@link #count(Probe)} of {@link Probe#ofCodes}{@code (s, p, o, g)}} With every position free it is the
+	 * store's size, on every layout.
+	 *
+	 * @param s the subject's code, or negative (such as {@link #NONE}) for any
+	 * @param p the predicate's code, or negative for any
+	 * @param o the object's code, or negative for any
+	 * @param g the graph's code, or negative for any
+	 */
+	public long countCodes(long s, long p, long o, long g) {
+		return count(Probe.ofCodes(s, p, o, g));
+	}
+
+	/**
+	 * {@link #matchCodeChunks(Probe)} of {@link Probe#ofCodes}{@code (s, p, o, g)}.
 	 *
 	 * @param s the subject's code, or negative (such as {@link #NONE}) for any
 	 * @param p the predicate's code, or negative for any
@@ -311,66 +442,38 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the matching quads' codes, a chunk at a time; close them, or drain them, when done
 	 */
 	public CodeChunks matchCodeChunks(long s, long p, long o, long g) {
-		return matchCodeChunks(s, p, o, g, DEFAULT_BATCH_ROWS);
+		return matchCodeChunks(Probe.ofCodes(s, p, o, g));
 	}
 
 	/**
-	 * The quads matching a pattern of codes (negative is free) as their codes, read at most {@code batchRows} rows at
-	 * a time: the rows of {@link #matchCodes(long, long, long, long, long, ByteBuffer, int)} in its order, base row
-	 * order except on a pattern a {@code secondary-by-copy} index serves, read in that index's order. A code that
-	 * cannot match gives no rows. Each row is read once, the chunks holding their place in the match until they are
-	 * closed: read a long match this way rather than paging {@code matchCodes} through it, whose every call finds its
-	 * window anew. Close the chunks, or drain them, when done.
+	 * {@link #matchCodeChunks(Probe, int)} of {@link Probe#ofCodes}{@code (s, p, o, g)}.
 	 *
 	 * @param s the subject's code, or negative (such as {@link #NONE}) for any
 	 * @param p the predicate's code, or negative for any
 	 * @param o the object's code, or negative for any
 	 * @param g the graph's code, or negative for any
 	 * @param batchRows the most rows read at a time, at least 1
-	 * @return the matching quads' codes, a chunk at a time
+	 * @return the matching quads' codes, a chunk at a time; close them, or drain them, when done
 	 */
 	public CodeChunks matchCodeChunks(long s, long p, long o, long g, int batchRows) {
-		checkBatchRows(batchRows);
-		return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, s, p, o, g, batchRows)));
+		return matchCodeChunks(Probe.ofCodes(s, p, o, g), batchRows);
 	}
 
 	/**
-	 * {@return the number of quads matching a pattern of codes, exact and without reading rows}
-	 *
-	 * @param s the subject's code, or negative (such as {@link #NONE}) for any
-	 * @param p the predicate's code, or negative for any
-	 * @param o the object's code, or negative for any
-	 * @param g the graph's code, or negative for any
-	 */
-	public long countCodes(long s, long p, long o, long g) {
-		return callLong(h -> Native.countCodes(h, s, p, o, g));
-	}
-
-	/**
-	 * Writes up to {@code maxRows} quads matching a pattern of codes, after {@code offset} rows of the match, as
-	 * {@code (s, p, o, g)} codes of eight bytes each ({@link #ROW_BYTES} per row), from the start of {@code out}
-	 * (its position and limit are neither read nor changed), and returns the rows written; negative is free. A code
-	 * that cannot match (past the dictionary, or a term in a position it cannot take) gives no rows. Each call finds
-	 * its window anew, reading the match's rows before it again (on a match whose rows are checked against a bound
-	 * position, as a bound graph after a free one is, checking them): paging a long match this way reads it again
-	 * for every page, where {@link #matchCodeChunks(long, long, long, long, int)} reads it once.
+	 * {@link #matchCodes(Probe, ByteBuffer, int)} of {@link Probe#ofCodes}{@code (s, p, o, g)} after {@code offset}
+	 * rows of its match.
 	 *
 	 * @param s the subject's code, or negative (such as {@link #NONE}) for any
 	 * @param p the predicate's code, or negative for any
 	 * @param o the object's code, or negative for any
 	 * @param g the graph's code, or negative for any
 	 * @param offset the rows of the match to skip, not negative
-	 * @param out a writable direct buffer in native byte order
-	 *            ({@code ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder())}) of at least
-	 *            {@code maxRows * ROW_BYTES} bytes; reuse one across calls
+	 * @param out a writable direct buffer in native byte order of at least {@code maxRows * ROW_BYTES} bytes
 	 * @param maxRows the most rows to write, not negative
 	 * @return the number of rows written
 	 */
 	public int matchCodes(long s, long p, long o, long g, long offset, ByteBuffer out, int maxRows) {
-		Objects.requireNonNull(out, "out");
-		checkWindow(offset, maxRows);
-		checkCodeBuffer(out, maxRows);
-		return callInt(h -> Native.matchCodes(h, s, p, o, g, out, offset, maxRows));
+		return matchCodes(Probe.ofCodes(s, p, o, g).offset(offset), out, maxRows);
 	}
 
 	/** Refuses a buffer codes cannot be written into: not writable, direct and native-order, or under maxRows rows. */
@@ -380,12 +483,6 @@ public final class VortexRdfStore implements AutoCloseable {
 				|| out.capacity() < (long) maxRows * ROW_BYTES) {
 			throw new IllegalArgumentException("out must be a writable, direct, native-order buffer of at least maxRows * "
 					+ ROW_BYTES + " bytes");
-		}
-	}
-
-	private static void checkWindow(long offset, int rows) {
-		if (offset < 0 || rows < 0) {
-			throw new IllegalArgumentException("offset and maxRows must not be negative");
 		}
 	}
 }

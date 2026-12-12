@@ -1,27 +1,16 @@
-//! The binding's logic without JNI: a read-only Vortex-RDF store, queried by term patterns (N-Triples
-//! spellings) for every layout and by term codes for a Dictionary-layout store.
+//! The binding's logic without JNI: a read-only Vortex-RDF store, read by core's [`Probe`]s (patterns whose
+//! positions are free, terms or term codes, with keeps and a window), and its term dictionary.
 //!
-//! A pattern has four positions, `(s, p, o, g)`; a free position is `None`. As in the Python bindings the
-//! default graph is spelled `""`, which is also how a pattern selects it. A term code is the store's own,
-//! starting at 0.
+//! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
+//! code is the store's own, starting at 0.
 
 use vortex_rdf_core::{
-    CodePattern, DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
+    DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
 };
 
 use crate::RUNTIME;
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
 use crate::streams::{CodeStream, TermStream};
-
-/// `InvalidInput` for a chunk of no rows: checked before a stream's pattern is matched.
-fn check_batch_rows(batch_rows: usize) -> Result<()> {
-    if batch_rows == 0 {
-        return Err(VortexRdfError::InvalidInput(
-            "batch_rows must be at least 1: the most rows a chunk holds".into(),
-        ));
-    }
-    Ok(())
-}
 
 pub struct Store {
     store: VortexRdfStore,
@@ -63,63 +52,65 @@ impl Store {
             .collect()
     }
 
-    // ---- term patterns, every layout ----
+    // ---- probes ----
 
-    /// The number of quads matching a pattern of N-Triples spellings, counted without reading terms.
-    pub fn count(
-        &self,
-        s: Option<&str>,
-        p: Option<&str>,
-        o: Option<&str>,
-        g: Option<&str>,
-    ) -> Result<u64> {
-        let probe = Probe::parse(s, p, o, g)?;
-        Ok(RUNTIME.block_on(self.store.count_probe(&probe))? as u64)
+    /// A probe's count: the rows it keeps of its match, within its window, counted without reading terms.
+    pub fn count(&self, probe: &Probe) -> Result<u64> {
+        Ok(RUNTIME.block_on(self.store.count_probe(probe))? as u64)
     }
 
-    /// The quads matching a pattern of N-Triples spellings, read now, in the match's order (a
-    /// `secondary-by-copy` index's for a pattern it serves, else base row order), beside their number: a stream
-    /// that sends them in packed payloads under `limits` ([`TermStream`]), of a Dictionary store's matched codes,
-    /// gathered, or of the matched quads' terms otherwise.
-    pub fn quads(
-        &self,
-        s: Option<&str>,
-        p: Option<&str>,
-        o: Option<&str>,
-        g: Option<&str>,
-        limits: Limits,
-    ) -> Result<(TermStream, usize)> {
-        let probe = Probe::parse(s, p, o, g)?;
-        let view = RUNTIME.block_on(self.store.run_probe(&probe))?;
-        if let Some(dict) = &self.dict
-            && view.is_code_view()
-        {
-            let columns = RUNTIME.block_on(view.code_columns_gathered())?;
-            let rows = columns[0].len();
-            return Ok((TermStream::codes(dict.clone(), columns, limits), rows));
-        }
-        let quads = RUNTIME.block_on(view.shared_quads_vec())?;
-        let rows = quads.len();
-        Ok((TermStream::shared(quads, limits), rows))
+    /// Each probe's [`count`](Self::count), in their order; a file-backed store overlaps the probes' reads.
+    pub fn count_many(&self, probes: &[Probe]) -> Result<Vec<u64>> {
+        let counts = RUNTIME.block_on(self.store.count_many(probes))?;
+        Ok(counts.into_iter().map(|count| count as u64).collect())
     }
 
-    /// The quads matching a pattern of N-Triples spellings as a stream, in the match's order (a
-    /// `secondary-by-copy` index's for a pattern it serves, else base row order), read in chunks of at most
-    /// `batch_rows` rows and sent as packed payloads under `limits` ([`TermStream`]). The pattern is parsed and
-    /// matched now; the rows are read as the stream is pulled.
+    /// The rows a probe keeps as a stream, in the match's order (a `secondary-by-copy` index's for a pattern it
+    /// serves, else base row order), read in chunks of at most `batch_rows` rows and sent as packed payloads under
+    /// `limits` ([`TermStream`]): a Dictionary store's codes spelled through its dictionary, any other store's
+    /// terms. The probe is matched now; the rows are read as the stream is pulled.
     pub fn term_stream(
         &self,
-        s: Option<&str>,
-        p: Option<&str>,
-        o: Option<&str>,
-        g: Option<&str>,
+        probe: &Probe,
         batch_rows: usize,
         limits: Limits,
     ) -> Result<TermStream> {
-        check_batch_rows(batch_rows)?;
-        let probe = Probe::parse(s, p, o, g)?;
-        let view = RUNTIME.block_on(self.store.run_probe(&probe))?;
-        TermStream::open(view, self.dict.clone(), batch_rows, limits)
+        let chunks = RUNTIME.block_on(self.store.probe_row_chunks(
+            probe,
+            &QuadColumn::ALL,
+            batch_rows,
+        ))?;
+        Ok(TermStream::pulling(chunks, self.dict.clone(), limits))
+    }
+
+    /// The rows of [`term_stream`](Self::term_stream), in its order, read whole now (core's `probe_rows`) and sent
+    /// as packed payloads under `limits`: one read, which a short match takes faster than the chunked one.
+    pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<TermStream> {
+        let rows = RUNTIME.block_on(self.store.probe_rows(probe))?;
+        Ok(TermStream::whole(rows, self.dict.clone(), limits))
+    }
+
+    /// The rows a probe keeps as a stream of their codes, the rows of [`match_codes`](Self::match_codes) in its
+    /// order, read in chunks of at most `batch_rows` rows ([`CodeStream`], from core's `probe_code_chunks`): a
+    /// located run's rows are read once, a block at a time, where each `match_codes` window checks a run with other
+    /// bound slots again from its start. Empty for a pattern no quad holds (a code past the dictionary, or one in a
+    /// position no quad holds it at). Needs a Dictionary store.
+    pub fn code_stream(&self, probe: &Probe, batch_rows: usize) -> Result<CodeStream> {
+        let chunks = RUNTIME.block_on(self.store.probe_code_chunks(
+            probe,
+            &QuadColumn::ALL,
+            batch_rows,
+        ))?;
+        Ok(CodeStream::pulling(chunks))
+    }
+
+    /// The rows a probe keeps, at most `out.len()` of them, one row of `out` each: the `(s, p, o, g)` codes,
+    /// eight native-endian bytes apiece. Returns the rows written. Needs a Dictionary store.
+    pub fn match_codes(&self, probe: &Probe, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
+        let limit = probe.limit.map_or(out.len(), |limit| limit.min(out.len()));
+        let probe = probe.clone().window(probe.offset, Some(limit));
+        let columns = RUNTIME.block_on(self.store.probe_codes(&probe))?;
+        Ok(write_rows(&columns, 0, out))
     }
 
     // ---- term codes, Dictionary layout ----
@@ -168,42 +159,5 @@ impl Store {
     /// (at least one, unless `codes` is empty). A code outside the dictionary holds no term.
     pub fn decode_payload(&self, codes: &[u64], limits: Limits) -> Result<(Payload, usize)> {
         RUNTIME.block_on(encode_lookup(self.dict()?, codes, limits))
-    }
-
-    /// The quads matching a code pattern as a stream of their codes, the rows of [`match_codes`](Self::match_codes)
-    /// in its order (a `secondary-by-copy` index's for a pattern it serves, else base row order), read in chunks of
-    /// at most `batch_rows` rows ([`CodeStream`], from core's `probe_code_chunks`): a located run's rows are read
-    /// once, a block at a time, where each `match_codes` window checks a run with other bound slots again from its
-    /// start.
-    /// Empty for a pattern no quad holds (a code past the dictionary, or one in a position no quad holds it at).
-    pub fn code_stream(&self, pattern: CodePattern, batch_rows: usize) -> Result<CodeStream> {
-        check_batch_rows(batch_rows)?;
-        self.dict()?;
-        let probe = Probe::from(pattern);
-        let chunks = RUNTIME.block_on(self.store.probe_code_chunks(
-            &probe,
-            &QuadColumn::ALL,
-            batch_rows,
-        ))?;
-        Ok(CodeStream::pulling(chunks))
-    }
-
-    /// The number of quads matching a code pattern, exact and without reading rows.
-    pub fn count_codes(&self, pattern: CodePattern) -> Result<u64> {
-        self.dict()?;
-        Ok(RUNTIME.block_on(self.store.count_probe(&Probe::from(pattern)))? as u64)
-    }
-
-    /// Up to `out.len()` quads matching a code pattern after `offset`, one row of `out` each: the
-    /// `(s, p, o, g)` codes, eight native-endian bytes apiece. Returns the rows written.
-    pub fn match_codes(
-        &self,
-        pattern: CodePattern,
-        offset: u64,
-        out: &mut [[u8; ROW_BYTES]],
-    ) -> Result<usize> {
-        let probe = Probe::from(pattern).window(offset as usize, Some(out.len()));
-        let columns = RUNTIME.block_on(self.store.probe_codes(&probe))?;
-        Ok(write_rows(&columns, 0, out))
     }
 }
