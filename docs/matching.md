@@ -563,11 +563,11 @@ struct canonicalization — are exactly the per-call cost the gate avoids.
 
 **Left pending until a read needs it.** A compare over more rows than one
 8,192-row piece holds is left pending
-([`PendingResidual`](../core/src/store/view/pending.rs#L69)) as the view's
+([`PendingResidual`](../core/src/store/view/pending.rs#L70)) as the view's
 selection (`ViewSelection::Residual`), whatever the caller does next, as a
 file view's filter is pushed down and left pending; a selection no wider
 than one piece is compared at once and its matches kept as the view's ids
-([`residual_selection`](../core/src/store/view/pending.rs#L37)). A keep a
+([`residual_selection`](../core/src/store/view/pending.rs#L38)). A keep a
 binary search locates in the rows still to compare
 ([§16.1](#161-keep--a-code-set-or-range-per-column)) narrows them and leaves
 the compare pending over them, compared at once where they fit a piece; any

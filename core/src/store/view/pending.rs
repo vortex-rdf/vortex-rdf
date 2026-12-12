@@ -24,10 +24,11 @@ use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::MemoryBase;
+use crate::store::indexes::get_or_try_init;
 use crate::store::read::live::Live;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
-use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
+use crate::store::view::selection::{RowSelection, ViewSelection};
 
 /// `rows` (of `memory`'s base) narrowed to the rows where every equality of
 /// `eqs` holds, walked as `classes` say: compared now when the rows fit the
@@ -130,11 +131,7 @@ impl PendingResidual {
     /// Every match: the whole selection compared at once on first need,
     /// the compare's own selection kept.
     pub(crate) fn materialized(&self) -> Result<RowSelection> {
-        if let Some(matches) = self.matches.get() {
-            return Ok(matches.clone());
-        }
-        let matches = self.compare(None).rows()?;
-        Ok(self.matches.get_or_init(|| matches).clone())
+        get_or_try_init(&self.matches, || self.compare(None).rows())
     }
 
     /// How many live rows match (`deleted` tombstoned): by zones, with no
@@ -143,7 +140,7 @@ impl PendingResidual {
         if self.matches.get().is_none() && matches!(self.classes, Classes::Zoned(_)) {
             return self.compare(deleted).count(None);
         }
-        Ok(count_live(&self.every_match()?, deleted, self.base_len()))
+        Ok(self.every_match()?.live_len(deleted, self.base_len()))
     }
 
     /// The rows the compare still has to compare: `None` once every match
@@ -205,7 +202,7 @@ impl PendingResidual {
         }
         let matches = self.every_match()?;
         let base_len = self.base_len();
-        let live = Live::Exact(count_live(&matches, deleted, base_len));
+        let live = Live::Exact(matches.live_len(deleted, base_len));
         Ok((matches.window(offset, limit, deleted, base_len), live))
     }
 
@@ -214,20 +211,5 @@ impl PendingResidual {
     #[cfg(test)]
     pub(crate) fn debug_materialized(&self) -> bool {
         self.matches.get().is_some()
-    }
-}
-
-/// How many of `matches` (of a base of `base_len` rows) are not tombstoned
-/// in `deleted`.
-fn count_live(matches: &RowSelection, deleted: Option<&Mask>, base_len: usize) -> usize {
-    match deleted {
-        None => matches.len(base_len),
-        Some(deleted) => match matches.as_rows(base_len) {
-            SelectedRows::Run(run) => run.filter(|&row| !deleted.value(row)).count(),
-            SelectedRows::Ids(ids) => ids
-                .iter()
-                .filter(|&&id| !deleted.value(id as usize))
-                .count(),
-        },
     }
 }
