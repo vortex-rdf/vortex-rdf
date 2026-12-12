@@ -195,14 +195,18 @@ impl PendingResidual {
     /// tombstoned), in base row order, beside the base's live matches as far
     /// as they are known ([`Live`]): walked part by part only until the
     /// window's last row, or taken from every match where the window reaches
-    /// every selected row or the matches are kept.
+    /// every selected row or the matches are kept. A window of no rows walks
+    /// wherever it starts, so it reads nothing: its offset alone may reach
+    /// every selected row, but it takes no row there.
     pub(crate) fn window(
         &self,
         offset: usize,
         limit: usize,
         deleted: Option<&Mask>,
     ) -> Result<(RowSelection, Live)> {
-        if self.matches.get().is_none() && !self.reaches_every_row(offset.saturating_add(limit)) {
+        if self.matches.get().is_none()
+            && (limit == 0 || !self.reaches_every_row(offset.saturating_add(limit)))
+        {
             let (ids, live) = self.compare(deleted).window(offset, limit)?;
             return Ok((RowSelection::from_ids(ids), live));
         }

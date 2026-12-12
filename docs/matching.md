@@ -579,25 +579,25 @@ the compare as a pending filter's: `pending_filter`, the rows it compares
 as the bound
 ([interfaces §3](interfaces.md#3-what-a-view-promises-before-it-is-read)).
 
-A count or a window compares only as far as it reaches. Once the matches
-are kept, counts and windows read them. Before, a window whose offset and
-limit reach every selected row takes the compare whole, as a read does, and
-so does a count at such a cap without zone classes; with them it counts zone
-by zone, as a count without a limit does (below). Short of every row, with
-zone classes, `size_capped` counts the zones in base order until the cap, and
-`window` counts each zone unread where it can be (below), skips the zones
-before the window and those counted empty, then reads the matches from the
-zone holding its first to its last
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L462)); a
-window of no rows reads nothing. Without zone classes (zones off, or no zone
-map for its columns), both compare the selection in pieces, in base row
-order, a zone's rows first and four times as many each piece after, and stop
-at the piece that brings the live rows they need
-([`Classes::Pieces`](../core/src/store/scan/residual.rs#L169)). The
-bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe`
-with a limit) go through these: an ASK over a pattern every zone holds
-compares the first piece, not the store; the first piece is above the typed
-residual's caps, so the mask scan compares it.
+A count or a window compares only as far as it reaches. Once the matches are
+kept, counts and windows read them. Before, a window of one row or more whose
+offset and limit reach every selected row takes the compare whole, as a read
+does, and so does a count at such a cap without zone classes; with them it
+counts zone by zone, as a count without a limit does (below). A window of no
+rows reads nothing, wherever it starts. Short of every row, with zone classes,
+`size_capped` counts the zones in base order until the cap, and `window`
+counts each zone unread where it can be (below), skips the zones before the
+window and those counted empty, then reads the matches from the zone holding
+its first to its last
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L462)).
+Without zone classes (zones off, or no zone map for its columns), both compare
+the selection in pieces, in base row order, a zone's rows first and four times
+as many each piece after, and stop at the piece that brings the live rows they
+need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L169)). The
+bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe` with
+a limit) go through these: an ASK over a pattern every zone holds compares the
+first piece, not the store; the first piece is above the typed residual's
+caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` and
 `count_code_pattern` too) counts a compare not yet run zone by zone

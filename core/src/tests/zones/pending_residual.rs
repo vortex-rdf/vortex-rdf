@@ -146,7 +146,9 @@ async fn a_window_compares_only_the_pieces_it_reaches() {
 /// A window of no rows reads nothing on every route of a pending compare:
 /// by zones (zones on), by pieces whose compares skip zones by their bounds
 /// (zones off), and by pieces over columns without zone maps (the Default
-/// layout's strings), at the matches' start and past it. It holds no row.
+/// layout's strings), at the matches' start, past it, and at and past the
+/// last selected row, where a window of one row or more would take the
+/// compare whole. It holds no row.
 #[tokio::test]
 async fn limit_zero_windows_read_nothing_on_every_route() {
     let (_dir, mut stores) = residual_stores().await;
@@ -157,7 +159,7 @@ async fn limit_zero_windows_read_nothing_on_every_route() {
     for zones in [true, false] {
         let _zones = ForcedZones::set(zones);
         for (label, store) in &stores {
-            for offset in [0, 5] {
+            for offset in [0, 5, ROWS, ROWS + 1] {
                 let window = probe(Some("p0"), None).window(offset, Some(0));
                 let rec = Recorder::start();
                 let page = store.run_probe(&window).await.unwrap();
