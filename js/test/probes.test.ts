@@ -24,7 +24,7 @@ describe('a number in a pattern position is a term code', () => {
         test(`${name}: every read answers a code pattern as the term pattern it spells`, async () => {
             const store = await nquadsStore(options);
             const dict = store.termDict()!;
-            const code = (term: string) => dict.encode(term)!;
+            const code = (term: string) => dict.encode(term);
             const iri = (local: string) => code(`<http://example.org/${local}>`);
             const pairs: [Pattern, Pattern][] = [
                 [[ex('s2'), null, null, null], [iri('s2'), null, null, null]],
@@ -64,7 +64,7 @@ describe('a number in a pattern position is a term code', () => {
 
     test('a code no quad holds there, or past the dictionary, matches nothing', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const s1 = store.termDict()!.encode('<http://example.org/s1>')!;
+        const s1 = store.termDict()!.encode('<http://example.org/s1>');
         for (const pattern of [[2 ** 40, null, null, null], [null, s1, null, null], [null, null, null, s1]] as Pattern[]) {
             const label = pattern.join(', ');
             expect(store.countQuads(...pattern), label).toBe(0);
@@ -133,8 +133,8 @@ describe('match and getQuads take the read options', () => {
     test('a keep narrows a match before its window', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
-        const p1 = dict.encode('<http://example.org/p1>')!;
-        const o1 = dict.encode('<http://example.org/o1>')!;
+        const p1 = dict.encode('<http://example.org/p1>');
+        const o1 = dict.encode('<http://example.org/o1>');
         const all = store.getQuads();
         const kept = keys(all.filter((q) => q.predicate.value === 'http://example.org/p1'));
         const keep = { p: [p1] };

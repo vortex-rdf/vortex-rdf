@@ -38,7 +38,7 @@ describe('lazy terms outliving a dictionary rebuild', () => {
         // *different* term — which is precisely what a lazy quad decoding
         // against the live store would hand back.
         expect(store.termDict()!.encode(PROBE)).not.toBe(codeBefore);
-        expect(store.termDict()!.decode(codeBefore!)).not.toBe(PROBE);
+        expect(store.termDict()!.decode(codeBefore)).not.toBe(PROBE);
 
         expect(held[0].subject.value).toBe('http://example.org/s3');
         expect(held[0].predicate.value).toBe('http://example.org/p3');

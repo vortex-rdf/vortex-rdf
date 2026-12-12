@@ -22,7 +22,7 @@ use crate::chunks::{
     CodeChunks, ProbeAnswers, QuadChunks, columns_object, finished_iterable, handle_iterable,
     rows_payload,
 };
-use crate::codes::{code_from_js, code_to_js};
+use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
 use crate::ingest::{
     js_array_to_dictionary_array, js_array_to_quads, js_array_to_raw_quads, rdfjs_stream_to_quads,
@@ -145,19 +145,25 @@ impl TermDict {
         Ok(self.snapshot.decode(code))
     }
 
-    /// Core's [`DictSnapshot::encode`], whose code must also fit a JS number.
-    pub fn encode(&self, term: &str) -> Result<Option<f64>, JsValue> {
-        self.snapshot
-            .encode(term)
-            .map_err(core_err)?
-            .map(code_to_js)
-            .transpose()
-            .map_err(js_err)
+    /// Core's [`DictSnapshot::encode`], whose code must also fit a JS number,
+    /// or [`ABSENT`] for a term the dictionary lacks.
+    pub fn encode(&self, term: &str) -> Result<f64, JsValue> {
+        match self.snapshot.encode(term).map_err(core_err)? {
+            Some(code) => code_to_js(code).map_err(js_err),
+            None => Ok(ABSENT),
+        }
     }
 }
 
 #[wasm_bindgen]
 impl VortexRdfStore {
+    /// `VortexRdfStore.ABSENT`, the code `TermDict.encode` answers for a term
+    /// the dictionary lacks ([`ABSENT`]).
+    #[wasm_bindgen(getter = ABSENT)]
+    pub fn absent() -> f64 {
+        ABSENT
+    }
+
     pub fn empty() -> VortexRdfStore {
         VortexRdfStore::wrap(CoreStore::empty())
     }

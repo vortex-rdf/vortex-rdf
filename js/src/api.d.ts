@@ -166,11 +166,11 @@ export type Probe =
  * builders, mutations and serializers return promises.
  *
  * A pattern position (`PatternTerm`) is a wildcard when it is
- * `null`/`undefined` or an RDF/JS `Variable` term, so `TermDict.encode`'s
- * `undefined` for an absent term must be tested before it binds a position; a
- * number is the code of the term there, and a code no quad holds there, or
- * past the dictionary, matches nothing; a bare string is read as a NamedNode
- * IRI; any other value that is not a valid term of that position's kind throws
+ * `null`/`undefined` or an RDF/JS `Variable` term; a number is the code of the
+ * term there, and a code no quad holds there, or past the dictionary (as
+ * `VortexRdfStore.ABSENT` is, `TermDict.encode`'s code for a term the store
+ * lacks), matches nothing; a bare string is read as a NamedNode IRI; any other
+ * value that is not a valid term of that position's kind throws
  * `Invalid <position> term`.
  * A code needs code-addressable rows (Dictionary layout, no pending appends):
  * on a store without them a read with one throws, `match`'s stream errors,
@@ -190,6 +190,13 @@ export type Probe =
  * (`Invalid quad object at index 70000`), or by its position in a stream.
  */
 export class VortexRdfStore {
+    /**
+     * The code `TermDict.encode` answers for a term the store lacks:
+     * `Number.MAX_SAFE_INTEGER` (2^53 - 1), the largest code a number holds
+     * exactly, past every dictionary, so at a pattern position or in a keep
+     * it matches nothing and `encode`'s answer can be bound as it is.
+     */
+    static readonly ABSENT: number;
     static empty(): VortexRdfStore;
     /**
      * Open the exchange format `toBytes` writes. Trusts its input as any
@@ -345,16 +352,17 @@ export class TermDict {
      */
     decode(code: number): string | undefined;
     /**
-     * Encode a term to its code (inverse of `decode`), or `undefined` when the
-     * term is absent: a wildcard as a pattern position, so test it before
-     * binding a position to it (an absent term matches no quad). Tolerant of
-     * spelling: an IRI with or without angle brackets, a literal with escape
-     * variants, an `xsd:string` typing, an upper-case language tag, or
-     * `'default'` / `'[]'` for the default graph all find the stored form's
-     * code. Throws a `TypeError` for a malformed term, and an `Error` for a
-     * code past `Number.MAX_SAFE_INTEGER`, which no number holds exactly.
+     * Encode a term to its code (inverse of `decode`), or to
+     * `VortexRdfStore.ABSENT` when the dictionary lacks the term: a code past
+     * every dictionary, so the answer can be bound to a pattern position as
+     * it is, where an absent term matches no quad. Tolerant of spelling: an
+     * IRI with or without angle brackets, a literal with escape variants, an
+     * `xsd:string` typing, an upper-case language tag, or `'default'` /
+     * `'[]'` for the default graph all find the stored form's code. Throws a
+     * `TypeError` for a malformed term, and an `Error` for a code past
+     * `Number.MAX_SAFE_INTEGER`, which no number holds exactly.
      */
-    encode(term: string): number | undefined;
+    encode(term: string): number;
     /** Release the wasm-side handle (also invoked by `Symbol.dispose`). */
     free(): void;
     [Symbol.dispose](): void;

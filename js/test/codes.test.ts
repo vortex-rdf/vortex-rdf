@@ -2,7 +2,14 @@
 // options, the chunk and batch iterables, and countQuadsMany.
 import { describe, test, expect } from 'vitest';
 import type { Quad, Term } from '@rdfjs/types';
-import type { ChunkOptions, CodeColumns, CodeKeep, Probe, ReadOptions } from '@vortex-rdf/vortex-rdf-store';
+import {
+    VortexRdfStore,
+    type ChunkOptions,
+    type CodeColumns,
+    type CodeKeep,
+    type Probe,
+    type ReadOptions,
+} from '@vortex-rdf/vortex-rdf-store';
 import { NEW_QUAD, columnArrays, df, drainChunks, ex, nquadsStore } from './support.js';
 
 /** The rows of code columns as `[s, p, o, g]` tuples, in column order. */
@@ -60,14 +67,14 @@ describe('matchCodes / termDict gates', () => {
         expect(store.getQuads(null, p1, null, null).length).toBe(3);
     });
 
-    test('TermDict edges: out-of-range decode and unknown encode are undefined', async () => {
+    test('TermDict edges: out-of-range decode is undefined, unknown encode is ABSENT', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
         expect(dict.decode(2 ** 31)).toBeUndefined();
-        expect(dict.encode('<http://example.org/nope>')).toBeUndefined();
+        expect(dict.encode('<http://example.org/nope>')).toBe(VortexRdfStore.ABSENT);
         // The default graph is the empty string in this vocabulary.
         expect(typeof dict.encode('')).toBe('number');
-        const code = dict.encode('<http://example.org/s1>')!;
+        const code = dict.encode('<http://example.org/s1>');
         expect(dict.decode(code)).toBe('<http://example.org/s1>');
     });
 
@@ -83,12 +90,29 @@ describe('matchCodes / termDict gates', () => {
         ];
         for (const [variant, stored] of spellings) {
             const code = dict.encode(stored);
-            expect(code, stored).toBeDefined();
+            expect(code, stored).not.toBe(VortexRdfStore.ABSENT);
             expect(dict.encode(variant), variant).toBe(code);
         }
-        // An absent variant is still `undefined`; a malformed term throws.
-        expect(dict.encode('http://example.org/nope')).toBeUndefined();
+        // An absent variant is still ABSENT; a malformed term throws.
+        expect(dict.encode('http://example.org/nope')).toBe(VortexRdfStore.ABSENT);
         expect(() => dict.encode('"unterminated')).toThrow(/Invalid input/);
+    });
+
+    test('a term the store lacks encodes to VortexRdfStore.ABSENT, which matches nothing', async () => {
+        // The largest code a JS number holds: past every dictionary.
+        expect(VortexRdfStore.ABSENT).toBe(Number.MAX_SAFE_INTEGER);
+        const store = await nquadsStore({ layout: 'dictionary' });
+        const dict = store.termDict()!;
+        const nope = dict.encode('<http://example.org/nope>');
+        expect(nope).toBe(VortexRdfStore.ABSENT);
+        expect(dict.decode(nope)).toBeUndefined();
+        // Bound unchecked, the answer reads as the term would: no quad holds
+        // it, at a position or in a keep.
+        expect(store.countQuads(nope, null, null, null)).toBe(0);
+        expect(store.matchCodes(null, null, nope, null)!.length).toBe(0);
+        expect(store.getQuads(null, nope, null, null)).toEqual([]);
+        expect(store.countQuads(null, null, null, null, { keep: { s: [nope] } })).toBe(0);
+        expect(store.countQuadsMany([[null, null, null, nope]])).toEqual([0]);
     });
 
     // Codes are u64 and cross as JS numbers, exact up to 2^53 - 1. A code
@@ -98,7 +122,7 @@ describe('matchCodes / termDict gates', () => {
     test('TermDict takes codes past u32::MAX without wrapping them', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
-        const code = dict.encode('<http://example.org/s1>')!;
+        const code = dict.encode('<http://example.org/s1>');
         expect(dict.decode(code)).toBe('<http://example.org/s1>');
         expect(dict.decode(2 ** 32 + code)).toBeUndefined();
         expect(dict.decode(2 ** 40 + code)).toBeUndefined();
@@ -147,7 +171,7 @@ describe('matchCodes / termDict gates', () => {
     test('keep, limit and offset narrow matchCodes and countQuads as filtering matchCodes() does', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
-        const code = (term: string) => dict.encode(term)!;
+        const code = (term: string) => dict.encode(term);
         const [p1c, p2c, p4c] = ['p1', 'p2', 'p4'].map((p) => code(`<http://example.org/${p}>`));
         const o1c = code('<http://example.org/o1>');
         const o2c = code('<http://example.org/o2>');
@@ -229,7 +253,7 @@ describe('matchCodes / termDict gates', () => {
 
     test('matchCodeChunks yields the columns asked for, narrowed as matchCodes narrows', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
+        const o1c = store.termDict()!.encode('<http://example.org/o1>');
         const narrowings: ReadOptions[] = [{}, { keep: { o: { start: o1c, end: o1c + 1 } } }, { limit: 2, offset: 1 }];
         for (const narrowing of narrowings) {
             const whole = store.matchCodes(null, null, null, null, narrowing)!;
@@ -278,7 +302,7 @@ describe('matchCodes / termDict gates', () => {
 
     test('matchCodesMany answers each probe in input order, as matchCodes does', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
+        const o1c = store.termDict()!.encode('<http://example.org/o1>');
         const probes: Probe[] = [
             [null, p1, null, null],
             ['http://example.org/s1', null, null, null],
@@ -334,7 +358,7 @@ describe('matchCodes / termDict gates', () => {
             expect(store.countQuadsMany([]), layout).toEqual([]);
         }
         const store = await nquadsStore({ layout: 'dictionary' });
-        const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
+        const o1c = store.termDict()!.encode('<http://example.org/o1>');
         const kept: Probe = { keep: { o: { start: o1c, end: o1c + 1 } } };
         expect(store.countQuadsMany([kept, { ...kept, limit: 1 }])).toEqual([2, 1]);
         // On a store without codes, the first probe with a keep makes the call throw.
