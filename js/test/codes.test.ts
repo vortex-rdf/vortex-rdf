@@ -153,21 +153,24 @@ describe('matchCodes / termDict gates', () => {
         const o2c = code('<http://example.org/o2>');
         const litc = code('"lit"');
         const all = codeRows(store.matchCodes()!);
-        // A two-element array is a half-open range [lo, hi); a Float64Array,
-        // or an array of any other length, is a set.
+        // An array or a Float64Array is a code set, whatever its length; an
+        // object { start, end } is the half-open code range [start, end).
         const cases: [CodeKeep, (row: number[]) => boolean][] = [
             [{ p: Float64Array.of(p1c, p2c) }, (r) => r[1] === p1c || r[1] === p2c],
             [{ o: Float64Array.of(litc, o2c) }, (r) => r[2] === litc || r[2] === o2c],
-            [{ o: [litc, o2c] }, (r) => litc <= r[2] && r[2] < o2c],
+            [{ o: [litc, o2c] }, (r) => r[2] === litc || r[2] === o2c],
+            [{ o: [o2c, litc] }, (r) => r[2] === litc || r[2] === o2c],
+            [{ o: { start: litc, end: o2c } }, (r) => litc <= r[2] && r[2] < o2c],
             [{ p: [p4c, p1c, p1c] }, (r) => r[1] === p1c || r[1] === p4c],
             [{ p: [p1c] }, (r) => r[1] === p1c],
-            [{ o: [o1c, o1c + 1] }, (r) => r[2] === o1c],
-            [{ o: [o1c + 1, o1c] }, () => false],
-            [{ s: [0, Number.MAX_SAFE_INTEGER] }, () => true],
+            [{ o: { start: o1c, end: o1c + 1 } }, (r) => r[2] === o1c],
+            [{ o: { start: o1c + 1, end: o1c } }, () => false],
+            [{ s: { start: 0, end: Number.MAX_SAFE_INTEGER } }, () => true],
+            [{ s: [0, Number.MAX_SAFE_INTEGER] }, (r) => r[0] === 0],
             [{ g: [code('')] }, (r) => r[3] === code('')],
             [{ s: [] }, () => false],
             [{ p: [2 ** 40] }, () => false],
-            [{ p: [p1c], o: [o1c, o1c + 1] }, (r) => r[1] === p1c && r[2] === o1c],
+            [{ p: [p1c], o: { start: o1c, end: o1c + 1 } }, (r) => r[1] === p1c && r[2] === o1c],
         ];
         for (const [keep, admits] of cases) {
             const want = all.filter(admits);
@@ -186,7 +189,7 @@ describe('matchCodes / termDict gates', () => {
         }
         // The keep applies to the pattern's match, and the window to the kept rows.
         const kept = all.filter((r) => r[1] === p1c && r[2] === o1c);
-        const narrowed: ReadOptions = { keep: { o: [o1c, o1c + 1] }, offset: 1, limit: 1 };
+        const narrowed: ReadOptions = { keep: { o: { start: o1c, end: o1c + 1 } }, offset: 1, limit: 1 };
         expect(codeRows(store.matchCodes(null, p1, null, null, narrowed)!)).toEqual(kept.slice(1, 2));
         expect(store.countQuads(null, p1, null, null, narrowed)).toBe(1);
     });
@@ -204,6 +207,12 @@ describe('matchCodes / termDict gates', () => {
             [{ keep: { p: [1.5] } }, RangeError],
             [{ keep: { p: Float64Array.of(NaN) } }, RangeError],
             [{ keep: { p: [0, 2 ** 53] } }, RangeError],
+            [{ keep: { p: { start: 1 } } }, TypeError],
+            [{ keep: { p: { start: 1, end: 2, step: 1 } } }, TypeError],
+            [{ keep: { p: { start: '1', end: 2 } } }, TypeError],
+            [{ keep: { p: { start: -1, end: 2 } } }, RangeError],
+            [{ keep: { p: { start: 0, end: 2 ** 53 } } }, RangeError],
+            [{ keep: { p: 1 } }, TypeError],
             [{ limit: -1 }, RangeError],
             [{ offset: 1.5 }, RangeError],
             [{ limit: '2' }, TypeError],
@@ -221,7 +230,7 @@ describe('matchCodes / termDict gates', () => {
     test('matchCodeChunks yields the columns asked for, narrowed as matchCodes narrows', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
-        const narrowings: ReadOptions[] = [{}, { keep: { o: [o1c, o1c + 1] } }, { limit: 2, offset: 1 }];
+        const narrowings: ReadOptions[] = [{}, { keep: { o: { start: o1c, end: o1c + 1 } } }, { limit: 2, offset: 1 }];
         for (const narrowing of narrowings) {
             const whole = store.matchCodes(null, null, null, null, narrowing)!;
             for (const batchRows of [1, 2, 8192]) {
@@ -274,7 +283,7 @@ describe('matchCodes / termDict gates', () => {
             [null, p1, null, null],
             ['http://example.org/s1', null, null, null],
             { s: ex('nobody') },
-            { p: p1, keep: { o: [o1c, o1c + 1] }, limit: 1, offset: 1 },
+            { p: p1, keep: { o: { start: o1c, end: o1c + 1 } }, limit: 1, offset: 1 },
             { s: ex('s2'), limit: 1 },
             {},
         ];
@@ -326,7 +335,7 @@ describe('matchCodes / termDict gates', () => {
         }
         const store = await nquadsStore({ layout: 'dictionary' });
         const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
-        const kept: Probe = { keep: { o: [o1c, o1c + 1] } };
+        const kept: Probe = { keep: { o: { start: o1c, end: o1c + 1 } } };
         expect(store.countQuadsMany([kept, { ...kept, limit: 1 }])).toEqual([2, 1]);
         // On a store without codes, the first probe with a keep makes the call throw.
         const strings = await nquadsStore({ layout: 'default' });

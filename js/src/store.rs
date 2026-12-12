@@ -1,5 +1,4 @@
-//! The `VortexRdfStore` and `TermDict` wasm bindings, and the columnar
-//! payload construction behind `getQuads` (`match_payload`).
+//! The `VortexRdfStore` and `TermDict` wasm bindings.
 //!
 //! Every `pub` method here is exported to JS under its `js_name`, or under
 //! its own name without one. api.d.ts, the published type surface, documents
@@ -9,23 +8,22 @@
 
 use std::cell::RefCell;
 use std::io::Cursor;
-use std::rc::Rc;
 
-use futures::{FutureExt, Stream, StreamExt, stream};
-use js_sys::{Array, Object, Reflect};
+use futures::{Stream, stream};
+use js_sys::{Array, Object};
 use vortex_rdf_core::common::{formats::format_from_name, terms::parse_quads_from_reader};
 use vortex_rdf_core::{
-    DictSnapshot, LayoutStrategy, Probe, RawQuad, Result as CoreResult,
+    DictSnapshot, LayoutStrategy, QuadColumn, RawQuad, Result as CoreResult,
     VortexRdfStore as CoreStore, export_rdf,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::chunks::{
-    CodeChunks, ProbeAnswers, QuadChunks, TermColumns, code_columns, finished_iterable,
-    handle_iterable, probe_codes,
+    CodeChunks, ProbeAnswers, QuadChunks, columns_object, finished_iterable, handle_iterable,
+    rows_payload,
 };
 use crate::codes::{code_from_js, code_to_js};
-use crate::error::{js_err, js_err_ctx};
+use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
 use crate::ingest::{
     js_array_to_dictionary_array, js_array_to_quads, js_array_to_raw_quads, rdfjs_stream_to_quads,
 };
@@ -61,10 +59,6 @@ pub struct VortexRdfStore {
     // Dictionary-layout read and shared by every LazyTerm this store produces
     // (their `.equals` fast path keys on its identity). Not exposed to JS.
     dict_view: RefCell<Option<JsValue>>,
-    // Dropped with this handle when it is freed: the iterators the store
-    // hands out (`CodeChunks`, `ProbeAnswers`, `QuadChunks`) hold a `Weak` of
-    // it and refuse to pull once it is gone.
-    alive: Rc<()>,
 }
 
 impl VortexRdfStore {
@@ -72,7 +66,6 @@ impl VortexRdfStore {
         Self {
             inner,
             dict_view: RefCell::new(None),
-            alive: Rc::new(()),
         }
     }
 
@@ -86,7 +79,7 @@ impl VortexRdfStore {
     ) -> Result<Self, JsValue> {
         let inner = CoreStore::from_quads(quads, config.layout, config.indexes)
             .await
-            .map_err(|e| js_err_ctx("Vortex build error", e))?;
+            .map_err(|e| core_err_ctx("Vortex build error", e))?;
         Ok(Self::wrap(inner))
     }
 
@@ -101,8 +94,8 @@ impl VortexRdfStore {
 
     /// The store's `LazyDict`, which decodes a match's code columns, built
     /// once over a snapshot and cached; `None` when the code path does not
-    /// apply (see [`dict_snapshot`](Self::dict_snapshot)), and reads it
-    /// declines fall back to the always-correct term path.
+    /// apply (see [`dict_snapshot`](Self::dict_snapshot)), where core reads
+    /// a match's rows as terms.
     ///
     /// The `LazyDict` holds a [`DictSnapshot`] and decodes each code the first
     /// time it is observed, interning the result — so a query pays one boundary
@@ -142,13 +135,13 @@ impl TermDict {
     /// `'1'` or `[1]` as code 1.
     pub fn decode(&self, code: JsValue) -> Result<Option<String>, JsValue> {
         let number = code.as_f64().ok_or_else(|| {
-            js_err(format!(
+            js_type_err(format!(
                 "a term code is a number, an integer from 0 to 2^53 - 1 \
                  (Number.MAX_SAFE_INTEGER), got {}",
                 code.js_typeof().as_string().unwrap_or_default()
             ))
         })?;
-        let code = code_from_js(number).map_err(js_err)?;
+        let code = code_from_js(number).map_err(js_range_err)?;
         Ok(self.snapshot.decode(code))
     }
 
@@ -156,7 +149,7 @@ impl TermDict {
     pub fn encode(&self, term: &str) -> Result<Option<f64>, JsValue> {
         self.snapshot
             .encode(term)
-            .map_err(js_err)?
+            .map_err(core_err)?
             .map(code_to_js)
             .transpose()
             .map_err(js_err)
@@ -173,7 +166,7 @@ impl VortexRdfStore {
     /// `Uint8Array`, so the load holds a single copy of the bytes.
     #[wasm_bindgen(js_name = fromBytes)]
     pub async fn from_bytes(bytes: Vec<u8>) -> Result<VortexRdfStore, JsValue> {
-        let inner = CoreStore::from_bytes_owned(bytes).await.map_err(js_err)?;
+        let inner = CoreStore::from_bytes_owned(bytes).await.map_err(core_err)?;
         Ok(VortexRdfStore::wrap(inner))
     }
 
@@ -183,7 +176,7 @@ impl VortexRdfStore {
         format_name: &str,
         options: JsValue,
     ) -> Result<VortexRdfStore, JsValue> {
-        let format = format_from_name(format_name).map_err(js_err)?;
+        let format = format_from_name(format_name).map_err(core_err)?;
         let config = parse_build_options(options)?;
         Self::build(parse_quads_from_reader(Cursor::new(input), format), config).await
     }
@@ -199,7 +192,7 @@ impl VortexRdfStore {
         // interning sink so no `Vec<RawQuad>` of the whole array is ever built.
         if config.layout == LayoutStrategy::Dictionary {
             let built = js_array_to_dictionary_array(&quads, config.indexes)?;
-            return Ok(Self::wrap(CoreStore::from_built(built).map_err(js_err)?));
+            return Ok(Self::wrap(CoreStore::from_built(built).map_err(core_err)?));
         }
         let quads = js_array_to_raw_quads(&quads)?;
         Self::build(stream::iter(quads.into_iter().map(Ok)), config).await
@@ -228,17 +221,17 @@ impl VortexRdfStore {
         self.inner
             .to_bytes()
             .await
-            .map_err(|e| js_err_ctx("Vortex serialization error", e))
+            .map_err(|e| core_err_ctx("Vortex serialization error", e))
     }
 
     #[wasm_bindgen(js_name = toRdf)]
     pub async fn to_rdf(&self, format_name: &str) -> Result<String, JsValue> {
-        let format = format_from_name(format_name).map_err(js_err)?;
+        let format = format_from_name(format_name).map_err(core_err)?;
         let mut buffer = Vec::new();
         export_rdf(self.inner.clone(), &mut buffer, format)
             .await
-            .map_err(|e| js_err_ctx("RDF serialization error", e))?;
-        String::from_utf8(buffer).map_err(|e| js_err_ctx("UTF-8 error", e))
+            .map_err(|e| core_err_ctx("RDF serialization error", e))?;
+        String::from_utf8(buffer).map_err(|e| js_err(format!("UTF-8 error: {e}")))
     }
 
     pub fn size(&self) -> Result<usize, JsValue> {
@@ -254,7 +247,7 @@ impl VortexRdfStore {
     /// `add*`/`delete*` replace `self.inner` with the result (RDF/JS
     /// `DatasetCore` mutates in place).
     async fn owned(&self) -> Result<CoreStore, JsValue> {
-        self.inner.owned().await.map_err(js_err)
+        self.inner.owned().await.map_err(core_err)
     }
 
     /// Apply one core mutation to the owned store and install the result.
@@ -268,7 +261,7 @@ impl VortexRdfStore {
         op: impl AsyncFnOnce(&CoreStore) -> CoreResult<CoreStore>,
     ) -> Result<(), JsValue> {
         let owned = self.owned().await?;
-        self.inner = op(&owned).await.map_err(js_err)?;
+        self.inner = op(&owned).await.map_err(core_err)?;
         self.dict_view.replace(None);
         Ok(())
     }
@@ -291,7 +284,7 @@ impl VortexRdfStore {
         self.mutate(async |s| s.delete_quad(&quad).await).await
     }
 
-    /// The pattern is parsed now; the match is read by the pulls of a
+    /// The probe is parsed now; the match is read by the pulls of a
     /// [`QuadChunks`] handle, which lazy-rdf.js's `makeLazyQuadStream` serves
     /// as the RDF/JS stream.
     #[wasm_bindgen(js_name = match)]
@@ -301,24 +294,24 @@ impl VortexRdfStore {
         predicate: JsValue,
         object: JsValue,
         graph: JsValue,
+        options: Option<Object>,
     ) -> Result<JsValue, JsValue> {
-        // Parsed now, so that an invalid pattern throws from this call; a
-        // read that fails later is the stream's 'error' event.
-        let probe = pattern_probe(subject, predicate, object, graph)?;
+        // Parsed now, so that an invalid probe throws from this call; a read
+        // that fails later is the stream's 'error' event.
+        let probe = read_probe(
+            pattern_probe(subject, predicate, object, graph)?,
+            options.as_deref(),
+        )?;
         // The store's rows and its `LazyDict` as they are now: the snapshot
         // the stream reads, which a later mutation leaves alone.
-        let chunks = QuadChunks::new(
-            self.inner.clone(),
-            probe,
-            self.lazy_dict(),
-            Rc::downgrade(&self.alive),
-        );
+        let chunks = QuadChunks::new(self.inner.clone(), probe, self.lazy_dict());
         Ok(make_lazy_quad_stream(chunks))
     }
 
-    /// The match's payload (`match_payload`), built now and made lazy quads
-    /// by lazy-rdf.js's `buildLazyQuads`; [`match`](Self::match_pattern)
-    /// streams the same quads in the same order, a chunk at a time.
+    /// Core's [`probe_rows`](CoreStore::probe_rows) as one payload
+    /// ([`rows_payload`]), made lazy quads by lazy-rdf.js's
+    /// `buildLazyQuads`; [`match`](Self::match_pattern) streams the same
+    /// quads in the same order, a chunk at a time.
     #[wasm_bindgen(js_name = getQuads)]
     pub fn get_quads(
         &self,
@@ -326,9 +319,14 @@ impl VortexRdfStore {
         predicate: JsValue,
         object: JsValue,
         graph: JsValue,
+        options: Option<Object>,
     ) -> Result<js_sys::Array, JsValue> {
-        let probe = pattern_probe(subject, predicate, object, graph)?;
-        let payload = match_payload(&self.inner, self.lazy_dict(), &probe)?;
+        let probe = read_probe(
+            pattern_probe(subject, predicate, object, graph)?,
+            options.as_deref(),
+        )?;
+        let rows = resolve_now(self.inner.probe_rows(&probe))?;
+        let payload = rows_payload(rows, self.lazy_dict().as_ref())?;
         Ok(build_lazy_quads(&payload))
     }
 
@@ -379,7 +377,8 @@ impl VortexRdfStore {
         if self.dict_snapshot().is_none() {
             return Ok(JsValue::NULL);
         }
-        probe_codes(&self.inner, &probe)
+        let codes = resolve_now(self.inner.probe_codes(&probe))?;
+        columns_object(&QuadColumn::ALL, &codes)
     }
 
     #[wasm_bindgen(js_name = matchCodeChunks)]
@@ -401,11 +400,12 @@ impl VortexRdfStore {
         if shape.signal.aborted {
             return Ok(finished_iterable());
         }
-        let matched = resolve_now(self.inner.run_probe(&probe))?;
-        let stream = matched
-            .code_chunks(&shape.columns, shape.batch_rows)
-            .map_err(js_err)?;
-        let chunks = CodeChunks::new(stream, shape.columns, Rc::downgrade(&self.alive));
+        let stream = resolve_now(self.inner.probe_code_chunks(
+            &probe,
+            &shape.columns,
+            shape.batch_rows,
+        ))?;
+        let chunks = CodeChunks::new(stream, shape.columns);
         Ok(handle_iterable(chunks, &shape.signal.value))
     }
 
@@ -421,7 +421,7 @@ impl VortexRdfStore {
             return Ok(finished_iterable());
         }
         let store = self.dict_snapshot().map(|_| self.inner.clone());
-        let answers = ProbeAnswers::new(store, probes, Rc::downgrade(&self.alive));
+        let answers = ProbeAnswers::new(store, probes);
         Ok(handle_iterable(answers, &signal.value))
     }
 
@@ -431,41 +431,4 @@ impl VortexRdfStore {
         let snapshot = self.dict_snapshot()?;
         Some(TermDict { snapshot })
     }
-}
-
-/// Resolve a pattern and pack the matched rows into the columnar payload the JS
-/// lazy read model consumes: `getQuads`' payload, in the shape each chunk of
-/// `match`'s stream takes ([`QuadChunks`]).
-///
-/// With the store's `LazyDict` (`dict` is `Some`), the payload is the matched
-/// rows' code columns as `matchCodes` answers them ([`code_columns`]) plus
-/// `dict`: no term strings are touched. Otherwise, or when codes are not the
-/// matched view's vocabulary, it is the [`term_payload`].
-fn match_payload(
-    store: &CoreStore,
-    dict: Option<JsValue>,
-    probe: &Probe,
-) -> Result<JsValue, JsValue> {
-    let matched = resolve_now(store.run_probe(probe))?;
-    if let Some(dict) = dict
-        && let Some(payload) = code_columns(&matched)?
-    {
-        Reflect::set(&payload, &"dict".into(), &dict)?;
-        return Ok(payload);
-    }
-    term_payload(&matched)
-}
-
-/// A matched view's rows as packed N-Triples term columns ([`TermColumns`]).
-/// The always-correct path, taken whenever the rows cannot be described as
-/// codes against the store's cached dictionary.
-fn term_payload(matched: &CoreStore) -> Result<JsValue, JsValue> {
-    let mut columns = TermColumns::new();
-    let mut chunks = matched.shared_quad_chunks();
-    while let Some(chunk) = resolve_now(chunks.next().map(Ok))? {
-        for row in chunk {
-            columns.push(&row.map_err(js_err)?);
-        }
-    }
-    columns.into_payload()
 }

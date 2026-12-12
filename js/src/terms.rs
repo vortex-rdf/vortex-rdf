@@ -4,16 +4,18 @@
 //! decoders build every term through these: the packed cursor in `ingest.rs`,
 //! and the reflection reader here, which reads `termType`/`value`/`language`/
 //! `datatype` off JS objects. So does the four-position match pattern, also
-//! built here, which alone also reads a bare string as a NamedNode IRI.
+//! built here, which alone also reads a bare string as a NamedNode IRI and a
+//! number as a term code.
 
 use std::thread::LocalKey;
 
 use js_sys::Reflect;
 use oxrdf::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
-use vortex_rdf_core::Probe;
+use vortex_rdf_core::{Probe, Slot};
 use wasm_bindgen::prelude::*;
 
-use crate::error::js_err;
+use crate::codes::code_from_js;
+use crate::error::{js_range_err, js_type_err};
 
 /// The kind of an RDF/JS term, numbered as `pack-quads.js` tags terms in the
 /// packed quad buffer.
@@ -232,50 +234,59 @@ pub(crate) fn js_to_quad(val: &JsValue) -> Option<Quad> {
 }
 
 /// The quad argument of `has`, `addQuad` and `deleteQuad`, or the
-/// `Invalid quad object` error each reports for a malformed one.
+/// `Invalid quad object` `TypeError` each reports for a malformed one.
 pub(crate) fn quad_arg(val: &JsValue) -> Result<Quad, JsValue> {
-    js_to_quad(val).ok_or_else(|| js_err("Invalid quad object"))
+    js_to_quad(val).ok_or_else(|| js_type_err("Invalid quad object"))
 }
 
 /// A four-position match pattern as a core [`Probe`] with no narrowing,
 /// parsed from the JS arguments of `match`, `getQuads`, `countQuads`,
 /// `matchCodes` and `matchCodeChunks`, or from a probe of `matchCodesMany`
-/// and `countQuadsMany`. A slot is a wildcard when it is `null`/`undefined`
-/// or an RDF/JS `Variable` term; any other value must parse as a term of the
-/// position's kind (a bare string is a NamedNode IRI), or the whole pattern
-/// is rejected with `Invalid {position} term`.
+/// and `countQuadsMany`. A position is a wildcard when it is
+/// `null`/`undefined` or an RDF/JS `Variable` term, and the code of the term
+/// there when it is a number; any other value must parse as a term of the
+/// position's kind (a bare string is a NamedNode IRI). Otherwise the whole
+/// pattern is rejected: a number that is no code with a `RangeError`,
+/// anything else with the `TypeError` `Invalid {position} term`.
 pub(crate) fn pattern_probe(
     s: JsValue,
     p: JsValue,
     o: JsValue,
     g: JsValue,
 ) -> Result<Probe, JsValue> {
-    Ok(Probe::new(
-        pattern_slot(s, "subject", subject)?,
-        pattern_slot(p, "predicate", predicate)?,
-        pattern_slot(o, "object", object)?,
-        pattern_slot(g, "graph", graph)?,
-    ))
+    Ok(Probe {
+        subject: pattern_slot(s, "subject", subject)?,
+        predicate: pattern_slot(p, "predicate", predicate)?,
+        object: pattern_slot(o, "object", object)?,
+        graph: pattern_slot(g, "graph", graph)?,
+        ..Probe::default()
+    })
 }
 
-/// One pattern slot: `Ok(None)` for a wildcard, `Ok(Some)` for a term of the
-/// slot's kind, `Err` for a present value that is not one. A bare string is
-/// a NamedNode IRI here, and nowhere else: a quad holds RDF/JS terms only.
+/// One pattern position: `Ok(None)` for a wildcard, a code for a number
+/// ([`code_from_js`]), a term of the position's kind for anything else, and
+/// `Err` for a present value that is neither. A bare string is a NamedNode
+/// IRI here, and nowhere else: a quad holds RDF/JS terms only.
 fn pattern_slot<T>(
     val: JsValue,
     position: &str,
     build: impl FnOnce(TermKind, String, String) -> Option<T>,
-) -> Result<Option<T>, JsValue> {
+) -> Result<Option<Slot<T>>, JsValue> {
     if val.is_null_or_undefined() {
         return Ok(None);
+    }
+    if let Some(number) = val.as_f64() {
+        let code = code_from_js(number)
+            .map_err(|cause| js_range_err(format!("Invalid {position} code: {cause}")))?;
+        return Ok(Some(Slot::Code(code)));
     }
     let parts = match val.as_string() {
         Some(iri) => Some((TermKind::NamedNode, iri, String::new())),
         None => term_parts(&val),
     };
     match parts.and_then(|(kind, value, extra)| build(kind, value, extra)) {
-        Some(term) => Ok(Some(term)),
+        Some(term) => Ok(Some(Slot::Term(term))),
         None if term_type_of(&val).as_deref() == Some("Variable") => Ok(None),
-        None => Err(js_err(format!("Invalid {position} term"))),
+        None => Err(js_type_err(format!("Invalid {position} term"))),
     }
 }

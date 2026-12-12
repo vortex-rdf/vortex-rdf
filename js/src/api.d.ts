@@ -57,31 +57,36 @@ export interface BuildOptions {
 }
 
 /**
- * The term codes a code read keeps, per position, applied inside the store
- * before any row is gathered: a code set (a `Float64Array`, or an array of
- * codes of any length but two; what a `matchCodes` column holds) or a code
- * range (a two-element array `[lo, hi]`, the half-open codes
- * `lo <= code < hi`). A two-element array is always a range; a two-code set
- * is a `Float64Array`. A code is an integer from 0 to
- * `Number.MAX_SAFE_INTEGER`. A keep needs code-addressable rows: on a store
- * without them, a count with a keep throws.
+ * The term codes a read keeps at one position: a code set (an array or a
+ * `Float64Array` of codes, whatever its length; what a `matchCodes` column
+ * holds) or a code range (`{ start, end }`, the half-open codes
+ * `start <= code < end`). A code is an integer from 0 to
+ * `Number.MAX_SAFE_INTEGER`.
+ */
+export type CodeSelection = Float64Array | number[] | { start: number; end: number };
+
+/**
+ * The term codes a read keeps, per position, applied inside the store
+ * before any row is gathered. A keep needs code-addressable rows: on a store
+ * without them, a read with a keep throws (`match`'s stream errors), and
+ * `matchCodes` answers `null` as always.
  */
 export type CodeKeep = {
-    s?: Float64Array | number[] | [number, number];
-    p?: Float64Array | number[] | [number, number];
-    o?: Float64Array | number[] | [number, number];
-    g?: Float64Array | number[] | [number, number];
+    s?: CodeSelection;
+    p?: CodeSelection;
+    o?: CodeSelection;
+    g?: CodeSelection;
 };
 
 /**
- * How `matchCodes`, `countQuads` and `matchCodeChunks` narrow a pattern's
- * match: `keep` first, then a window of the kept rows. A window that cuts
- * rows takes them in the match's order: a `secondary-by-copy` index's for a
- * pattern it serves, else base row order. A `limit` that cannot cut a row
- * (no `offset`, and at least the match's row count, or a bound on it, known
- * without reading) leaves the match as it is, which `matchCodes` and
- * `matchCodeChunks` read in the order they read the match without a limit.
- * A value of the wrong type or an unknown key throws a `TypeError`, a number
+ * How every read of a pattern (`match`, `getQuads`, `countQuads`,
+ * `matchCodes`, `matchCodeChunks`) narrows its match: `keep` first, then a
+ * window of the kept rows. A window that cuts rows takes them in the
+ * match's order: a `secondary-by-copy` index's for a pattern it serves, else
+ * base row order. A `limit` that cannot cut a row (no `offset`, and at least
+ * the match's row count, or a bound on it, known without reading) leaves the
+ * match as it is, read in the order the read without a limit reads it. A
+ * value of the wrong type or an unknown key throws a `TypeError`, a number
  * outside its range a `RangeError`.
  */
 export interface ReadOptions {
@@ -122,18 +127,26 @@ export interface CodeChunk {
 }
 
 /**
+ * A pattern position: a wildcard (`null`, `undefined` or an RDF/JS
+ * `Variable`), an RDF/JS term of the position's kind, a bare string (a
+ * NamedNode IRI), or a number, the code of the term there in the store's
+ * term dictionary (`TermDict.encode`, or a `matchCodes` column).
+ */
+export type PatternTerm = Term | string | number | null;
+
+/**
  * One probe of `matchCodesMany` or `countQuadsMany`: a pattern as an array
  * `[s, p, o, g]`, or an object whose `s`, `p`, `o`, `g` are its pattern
- * terms (absent ones wildcards) and whose `keep`, `limit` and `offset`
+ * positions (absent ones wildcards) and whose `keep`, `limit` and `offset`
  * narrow it as `ReadOptions` do. Any other key throws.
  */
 export type Probe =
-    | [Term | string | null, Term | string | null, Term | string | null, Term | string | null]
+    | [PatternTerm, PatternTerm, PatternTerm, PatternTerm]
     | {
-        s?: Term | string | null;
-        p?: Term | string | null;
-        o?: Term | string | null;
-        g?: Term | string | null;
+        s?: PatternTerm;
+        p?: PatternTerm;
+        o?: PatternTerm;
+        g?: PatternTerm;
         keep?: CodeKeep;
         limit?: number;
         offset?: number;
@@ -141,19 +154,26 @@ export type Probe =
 
 /**
  * A wasm-side store handle. Every method that fails rejects (or, for the
- * synchronous read family, throws) with an `Error`. An argument the Rust
- * core refuses (a format, layout or index name) rejects with
- * `Invalid input: …`.
+ * synchronous read family, throws): with a `TypeError` for an argument of
+ * the wrong kind or shape (a term, quad, option or code of the wrong type,
+ * or a name or spelling the Rust core refuses, `Invalid input: …`), with a
+ * `RangeError` for a number outside its argument's range (a term code, a
+ * row count), and with an `Error` for what the store cannot do.
  *
  * The read family — `match`, `getQuads`, `countQuads`, `countQuadsMany`,
  * `matchCodes`, `matchCodeChunks`, `matchCodesMany`, `size` and `has` — is
  * synchronous: no read path performs I/O, so there is nothing to await. The
  * builders, mutations and serializers return promises.
  *
- * A pattern position is a wildcard when it is `null`/`undefined` or an RDF/JS
- * `Variable` term; a bare string is read as a NamedNode IRI; any other value
- * that is not a valid term of that position's kind throws `Invalid <position>
- * term`.
+ * A pattern position (`PatternTerm`) is a wildcard when it is
+ * `null`/`undefined` or an RDF/JS `Variable` term; a number is the code of the
+ * term there, and a code no quad holds there, or past the dictionary, matches
+ * nothing; a bare string is read as a NamedNode IRI; any other value that is
+ * not a valid term of that position's kind throws `Invalid <position> term`.
+ * A code needs code-addressable rows (Dictionary layout, no pending appends):
+ * on a store without them a read with one throws, `match`'s stream errors,
+ * and the code reads (`matchCodes`, `matchCodeChunks`, `matchCodesMany`)
+ * answer `null` as always.
  *
  * A quad given to `has`, `addQuad`, `addQuads`, `deleteQuad` or `fromQuads`
  * holds RDF/JS term objects only: a bare string is a NamedNode in a pattern,
@@ -179,7 +199,9 @@ export class VortexRdfStore {
      * also wired to `Symbol.dispose`, so `using store = await
      * VortexRdfStore.fromBytes(b)` disposes it automatically. Unfreed stores
      * are reclaimed by a FinalizationRegistry only when the JS wrapper is
-     * collected.
+     * collected. A read under way, a `match` stream or a chunk or batch
+     * iterable, keeps reading the store as it was, and holds its rows until
+     * it is done.
      */
     free(): void;
     [Symbol.dispose](): void;
@@ -205,12 +227,14 @@ export class VortexRdfStore {
      * an RDF/JS `Stream<Quad>` (`.on('data'|'end'|'error', …)`, `.read()`) of
      * lazy `Quad`s: a term's string is decoded from the columnar data only when
      * its `.value`/`.termType` is read, and never eagerly. The stream is
-     * incremental: it reads the match 8,192 rows at a time, in `getQuads`'
+     * incremental: it hands the match out 8,192 rows at a time, in `getQuads`'
      * order, the next chunk only once the last one's quads are taken (by
      * `data` events, `read()` or `for await`), from the store as it was when
-     * `match` was called. A read that fails later is the stream's `error`
-     * event, and so is freeing the store before the stream ends; leaving a
-     * `for await` early releases the stream. `end` arrives once the quads are
+     * `match` was called; each chunk is read when it is handed out, but for a
+     * Dictionary store with pending appends, whose match is read whole at the
+     * first. `options` narrow the match (`ReadOptions`). A read that fails is
+     * the stream's `error` event; leaving a `for await` early releases the
+     * stream. `end` arrives once the quads are
      * consumed, through `data` events, `read()` or `for await`, so a stream
      * nobody reads never ends. A stream holds its match, the store as it was
      * when `match` was called, until it is consumed, `destroy()`ed or
@@ -218,23 +242,24 @@ export class VortexRdfStore {
      * object, though `@rdfjs/types`' `Stream` type does not declare it. The
      * stream also implements `Symbol.asyncIterator`, so it can be consumed
      * with `for await` (cast to `AsyncIterable<Quad>` in typed code). An
-     * invalid pattern term throws synchronously.
+     * invalid pattern position or option throws synchronously.
      */
-    match(subject?: Term | string | null, predicate?: Term | string | null, object?: Term | string | null, graph?: Term | string | null): Stream<Quad>;
+    match(subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ReadOptions): Stream<Quad>;
     /**
      * Materialize the quads matching a pattern into an array of lazy `Quad`s —
      * the array-returning counterpart of `match`. Returns synchronously: no
      * read path performs I/O, so there is nothing to await. The returned
-     * `Quad`s still decode their term strings lazily on access.
+     * `Quad`s still decode their term strings lazily on access. `options`
+     * narrow the match (`ReadOptions`).
      */
-    getQuads(subject?: Term | string | null, predicate?: Term | string | null, object?: Term | string | null, graph?: Term | string | null): Quad[];
+    getQuads(subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ReadOptions): Quad[];
     /**
      * Number of quads matching a pattern — counted from the match's row
      * selection alone, no term string materialized. `options` narrow the
      * match (`ReadOptions`); with a `limit` the count stops once that many
      * rows are known to exist (`limit: 1` is an existence test).
      */
-    countQuads(subject?: Term | string | null, predicate?: Term | string | null, object?: Term | string | null, graph?: Term | string | null, options?: ReadOptions): number;
+    countQuads(subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ReadOptions): number;
     /**
      * `countQuads` for each probe, in input order, in one call. Every probe
      * is parsed before any is counted, so a malformed one throws first; the
@@ -247,12 +272,12 @@ export class VortexRdfStore {
      * materialized. Codes are u64 and every one is an exact integer number;
      * a code past `Number.MAX_SAFE_INTEGER` (2^53 - 1) throws rather than
      * rounding. `null` unless the store's rows are code-addressable
-     * (Dictionary layout, no pending appends, resident dictionary); decode
-     * codes through `termDict()`. `options` narrow the match (`ReadOptions`).
-     * An invalid pattern term or option throws whether or not the rows are
+     * (Dictionary layout, no pending appends); decode codes through
+     * `termDict()`. `options` narrow the match (`ReadOptions`). An invalid
+     * pattern position or option throws whether or not the rows are
      * code-addressable.
      */
-    matchCodes(subject?: Term | string | null, predicate?: Term | string | null, object?: Term | string | null, graph?: Term | string | null, options?: ReadOptions): CodeColumns | null;
+    matchCodes(subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ReadOptions): CodeColumns | null;
     /**
      * Low-level. `matchCodes` in chunks: an iterable whose items hold at most
      * `options.batchRows` rows (8,192 by default) in `matchCodes`' order, each a
@@ -264,30 +289,29 @@ export class VortexRdfStore {
      * `[Symbol.dispose]` (`using`) free its wasm handle, as does its end; an
      * aborted `options.signal` ends the iteration at the next `next()`, and
      * a signal already aborted makes the call return a finished iterable
-     * without resolving the match. The iterable holds its store, which stays
-     * alive until the iterable is done; once the store is freed with
-     * `free()`, `next()` throws. `batchRows` below 1, an empty `columns` or
-     * an unknown column name throws.
+     * without resolving the match. The iterable reads the store as it was
+     * when the call was made, freed since or not. `batchRows` below 1, an
+     * empty `columns` or an unknown column name throws.
      */
-    matchCodeChunks(subject?: Term | string | null, predicate?: Term | string | null, object?: Term | string | null, graph?: Term | string | null, options?: ChunkOptions): (Iterable<CodeChunk> & Disposable) | null;
+    matchCodeChunks(subject?: PatternTerm, predicate?: PatternTerm, object?: PatternTerm, graph?: PatternTerm, options?: ChunkOptions): (Iterable<CodeChunk> & Disposable) | null;
     /**
      * Low-level. `matchCodes` for each probe: an iterable answering one probe
      * per `next()`, in input order — its `CodeColumns`, or `null` for every
      * probe when the store's rows are not code-addressable, in which case no
      * probe runs. Every probe is parsed before any runs, so a malformed one
      * throws from this call; the first probe that fails throws from its
-     * `next()` and ends the iteration. The probes run one by one, on the
-     * calling thread; the batch saves the boundary crossings and the
-     * parsing. Disposal, `options.signal` (an already aborted one runs no
-     * probe) and the store's lifetime work as for `matchCodeChunks`.
+     * `next()` and ends the iteration. The probes run one per `next()`, on
+     * the calling thread. Disposal, `options.signal` (an already aborted one
+     * runs no probe) and the store's lifetime work as for
+     * `matchCodeChunks`.
      */
     matchCodesMany(probes: Probe[], options?: { signal?: AbortSignal }): Iterable<CodeColumns | null> & Disposable;
     /**
      * Low-level. An immutable handle on this store's term dictionary — the one
      * door to code↔term translation. `undefined` unless the store's rows are
-     * code-addressable (Dictionary layout, no pending appends, resident
-     * dictionary). The handle keeps decoding correctly after the store is
-     * mutated: it retains the dictionary its codes address.
+     * code-addressable (Dictionary layout, no pending appends). The handle
+     * keeps decoding correctly after the store is mutated or freed: it
+     * retains the dictionary its codes address.
      */
     termDict(): TermDict | undefined;
     /** Serialize to Vortex file bytes; read back with `VortexRdfStore.fromBytes` or write to disk as a `.vortex` file. */
@@ -307,8 +331,9 @@ export class VortexRdfStore {
 export class TermDict {
     /**
      * Decode a term code, or `undefined` when it is out of range. Throws when
-     * `code` is no code: not a number (nothing is coerced, so `null` or `'1'`
-     * throws), or not an integer from 0 to `Number.MAX_SAFE_INTEGER`.
+     * `code` is no code: a `TypeError` when it is not a number (nothing is
+     * coerced, so `null` or `'1'` throws), a `RangeError` when it is not an
+     * integer from 0 to `Number.MAX_SAFE_INTEGER`.
      */
     decode(code: number): string | undefined;
     /**
@@ -316,8 +341,9 @@ export class TermDict {
      * term is absent. Tolerant of spelling: an IRI with or without angle
      * brackets, a literal with escape variants, an `xsd:string` typing, an
      * upper-case language tag, or `'default'` / `'[]'` for the default graph
-     * all find the stored form's code. Throws for a malformed term, and for a
-     * code past `Number.MAX_SAFE_INTEGER`, which no number holds exactly.
+     * all find the stored form's code. Throws a `TypeError` for a malformed
+     * term, and an `Error` for a code past `Number.MAX_SAFE_INTEGER`, which no
+     * number holds exactly.
      */
     encode(term: string): number | undefined;
     /** Release the wasm-side handle (also invoked by `Symbol.dispose`). */
@@ -328,7 +354,7 @@ export class TermDict {
 /**
  * The wasm handle under `matchCodeChunks`'s iterable, which pulls it; not
  * used directly. `next()` returns the next chunk, or `undefined` once the
- * match is exhausted, and throws once its store is freed.
+ * match is exhausted.
  */
 export class CodeChunks {
     next(): CodeChunk | undefined;
@@ -339,7 +365,7 @@ export class CodeChunks {
 /**
  * The wasm handle under `matchCodesMany`'s iterable, which pulls it; not
  * used directly. `next()` returns the next probe's answer, or `undefined`
- * once every probe has answered, and throws once its store is freed.
+ * once every probe has answered.
  */
 export class ProbeAnswers {
     next(): CodeColumns | null | undefined;
@@ -350,7 +376,7 @@ export class ProbeAnswers {
 /**
  * The wasm handle under `match`'s stream, which pulls it; not used directly.
  * `next()` returns the next chunk of at most 8,192 rows, or `undefined` once
- * the match is exhausted, and throws once its store is freed.
+ * the match is exhausted.
  */
 export class QuadChunks {
     next(): object | undefined;

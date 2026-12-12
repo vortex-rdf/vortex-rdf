@@ -5,7 +5,7 @@ import { describe, test, expect } from 'vitest';
 import { TermDict, VortexRdfStore } from '@vortex-rdf/vortex-rdf-store';
 // The wasm iterator handles, which the package entries do not re-export.
 import { CodeChunks, ProbeAnswers, QuadChunks } from '../pkg/web/vortex_rdf.js';
-import { nquadsStore } from './support.js';
+import { columnArrays, drainChunks, nquadsStore } from './support.js';
 
 describe('disposal', () => {
     test('a freed store throws on use', async () => {
@@ -36,16 +36,19 @@ describe('disposal', () => {
         expect(QuadChunks.prototype[Symbol.dispose]).toBe(QuadChunks.prototype.free);
     });
 
-    test('an iterable over a freed store throws on its next pull, then ends', async () => {
+    test('an iterable keeps reading its store as it was once the store is freed', async () => {
         const store = await nquadsStore();
+        const whole = drainChunks(store.matchCodeChunks(null, null, null, null, { batchRows: 2 })!);
+        const answersBefore = [...store.matchCodesMany([{}, {}])].map((cols) => columnArrays(cols!));
         const chunks = store.matchCodeChunks(null, null, null, null, { batchRows: 2 })![Symbol.iterator]();
         const answers = store.matchCodesMany([{}, {}])[Symbol.iterator]();
-        expect(chunks.next().done).toBe(false);
-        expect(answers.next().done).toBe(false);
+        const first = chunks.next();
+        expect(answers.next().value).not.toBeNull();
         store.free();
-        expect(() => chunks.next()).toThrow(/VortexRdfStore .*freed/);
-        expect(() => answers.next()).toThrow(/VortexRdfStore .*freed/);
-        expect(chunks.next()).toEqual({ done: true, value: undefined });
+        const rest = drainChunks({ [Symbol.iterator]: () => chunks });
+        expect([first.value.length, ...rest.sizes]).toEqual(whole.sizes);
+        expect([...first.value.s, ...rest.cols.s!]).toEqual(whole.cols.s);
+        expect(columnArrays(answers.next().value!)).toEqual(answersBefore[1]);
         expect(answers.next()).toEqual({ done: true, value: undefined });
     });
 

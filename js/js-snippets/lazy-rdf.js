@@ -178,12 +178,11 @@ const NO_QUADS = [];
 // chunk pulled (`_pull`), by a `data` drain, `read()` or the async iterator.
 // The handle's end ends the stream and a throw fails it, each emitting `end`
 // or `error` in a microtask; `destroy()` stops it without either. All three
-// free the handle and drop the buffered chunk and `_store`, the store it reads
-// (the package entries set it), and nothing is pulled after them.
+// free the handle and drop the buffered chunk, and nothing is pulled after
+// them.
 class QuadStream {
     constructor(chunks) {
         this._chunks = chunks;
-        this._store = undefined;
         this._listeners = { data: [], end: [], error: [], readable: [] };
         this._buffer = NO_QUADS;
         this._pos = 0;
@@ -303,11 +302,10 @@ class QuadStream {
         this._release();
         queueMicrotask(() => this._emit(event, ...args));
     }
-    // Free the handle, once, and drop the buffered chunk and the store it reads.
+    // Free the handle, once, and drop the buffered chunk.
     _release() {
         const chunks = this._chunks;
         this._chunks = undefined;
-        this._store = undefined;
         this._buffer = NO_QUADS;
         this._pos = 0;
         chunks?.free();
@@ -321,14 +319,11 @@ class QuadStream {
 // handle is freed at the end, at the first error, on `return()` (a `for…of`
 // left early) and on `[Symbol.dispose]` (`using`). An aborted `signal` ends
 // the iteration at the next `next()`, before the handle is pulled; with no
-// handle the iteration has already finished. `_store` holds the store the
-// handle reads (the package entries set it), so the store stays reachable
-// until the handle is freed.
+// handle the iteration has already finished.
 class HandleIterator {
     constructor(handle, signal) {
         this._handle = handle;
         this._signal = signal;
-        this._store = undefined;
     }
     [Symbol.iterator]() { return this; }
     next() {
@@ -350,7 +345,6 @@ class HandleIterator {
     _free() {
         const handle = this._handle;
         this._handle = undefined;
-        this._store = undefined;
         handle?.free();
     }
 }
