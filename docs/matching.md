@@ -1653,26 +1653,25 @@ they finish.
 window per probe and answers in input order. It builds every probe's future
 at once and joins them (`try_join_all`): a file-backed store overlaps their
 reads, an in-memory match is CPU work and runs probe by probe. The JS
-bindings' `countQuadsMany` and the Java bindings' `countMany` count a batch
-through `count_many`, Java's in one blocking call; no binding calls
-`match_many`. `run_probe` and `count_probe` are the one-probe forms, and
-`count_many` maps over `count_probe`. `Probe::parse` builds a probe from the
-four term spellings a person types, and a spelling it refuses is an
+bindings' `countQuadsMany` counts a batch through `count_many`; no binding
+calls `match_many`. `run_probe` and `count_probe` are the one-probe forms,
+and `count_many` maps over `count_probe`. `Probe::parse` builds a probe from
+the four term spellings a person types, and a spelling it refuses is an
 `InvalidInput` error naming the slot (`pattern subject: …`).
 
 The other batches drive the one-probe forms themselves. Their futures are
-`Send`, so the Python bindings spawn one task per probe onto their runtime,
-through a bounded window: a driver task, spawned with the call, keeps an
-ordered window of `lookahead` probes running and forwards their answers in
-input order into a channel of `lookahead` answers, so at most 2 ×
-`lookahead` probes are running or answered but not yet pulled (`lookahead`
-defaults to twice the machine's parallelism, and at least 64).
-`match_codes_many` answers through an iterator, one probe's answer per pull,
-and `count_quads_many` as a list. The JS bindings run a batch sequentially on
+`Send`, so the Python and Java bindings spawn one task per probe onto their
+runtime, through a bounded window (`Batch`, in the `vortex-rdf-pull` crate
+they share): a driver task, spawned with the call, keeps an ordered window
+of `lookahead` probes running and forwards their answers in input order into
+a channel of `lookahead` answers, so at most 2 × `lookahead` probes are
+running or answered but not yet pulled (`lookahead` defaults to twice the
+machine's parallelism, and at least 64). `match_codes_many` answers through
+an iterator, one probe's answer per pull, `count_quads_many` as a list and
+Java's `countMany` as an array. The JS bindings run a batch sequentially on
 wasm's single thread: `matchCodesMany` answers one probe per pull of its
-iterable, checking the `AbortSignal` its options may carry before each
-pull, and `countQuadsMany` answers an array, the counts joined in input
-order.
+iterable, checking the `AbortSignal` its options may carry before each pull,
+and `countQuadsMany` answers an array, the counts joined in input order.
 
 ### 16.4 Predicates and the dictionary handle
 

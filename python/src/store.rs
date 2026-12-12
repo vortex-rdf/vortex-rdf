@@ -15,8 +15,6 @@ use crate::iterators::{
 use crate::probes::{Position, narrowed_probe, parse_probes};
 use crate::{CancelToken, RUNTIME, cancelled, detached, raced, settled};
 
-/// A batch's `lookahead` when the call names none: twice the machine's
-/// parallelism, and at least 64.
 /// A batch call's `lookahead`, or [`default_lookahead`] for `None`; zero
 /// raises `ValueError`.
 fn batch_lookahead(lookahead: Option<usize>) -> PyResult<usize> {

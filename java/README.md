@@ -178,7 +178,7 @@ try (QuadIterator rows = store.iterateQuads(names, 65_536, cancel)) {
 cancel.cancel();                                         // from any thread: the reads racing it stop
 ```
 
-`count`, `countMany`, `matchCodes`, `iterateQuads` and `matchCodeChunks` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read runs on the calling thread, unraced.
+`count`, `countMany`, `matchCodes`, `iterateQuads` and `matchCodeChunks` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read is not raced, and it runs on the calling thread, except `countMany`'s probes, which always run as tasks of their own.
 
 ## Threads, memory and lifetime
 

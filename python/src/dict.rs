@@ -99,7 +99,9 @@ impl TermDict {
     }
 
     /// The code of the term `term`, or `None` when this dictionary does not
-    /// hold it. The inverse of [`decode`](Self::decode), tolerant of
+    /// hold it. `None` as a pattern position is a wildcard, so test the
+    /// answer before binding a position to it: a term the dictionary lacks
+    /// matches no quad. The inverse of [`decode`](Self::decode), tolerant of
     /// spelling: an IRI with or without angle brackets, a literal with
     /// escape variants or an explicit `xsd:string` type, an upper-case
     /// language tag, and the default graph as `""`, `default` or `[]` all
