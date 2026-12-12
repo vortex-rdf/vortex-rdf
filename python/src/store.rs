@@ -81,8 +81,12 @@ type StringColumns = (
 /// A `None` term is a matched row carrying a code the store's dictionary
 /// cannot resolve; unequal column lengths are a match that produced ragged
 /// columns. Both indicate an inconsistent store, and either would otherwise
-/// surface as a silently wrong result set.
-fn resolve_columns(columns: Vec<Vec<Option<Py<PyString>>>>) -> PyResult<Vec<Vec<Py<PyString>>>> {
+/// surface as a silently wrong result set. `first_row` is the match's row
+/// of the columns' first, so the error names a row of the whole match.
+fn resolve_columns(
+    columns: Vec<Vec<Option<Py<PyString>>>>,
+    first_row: usize,
+) -> PyResult<Vec<Vec<Py<PyString>>>> {
     let rows = columns.first().map_or(0, Vec::len);
     if columns.iter().any(|c| c.len() != rows) {
         return Err(VortexRdfError::new_err(format!(
@@ -99,7 +103,8 @@ fn resolve_columns(columns: Vec<Vec<Option<Py<PyString>>>>) -> PyResult<Vec<Vec<
                 .map(|(row, term)| {
                     term.ok_or_else(|| {
                         VortexRdfError::new_err(format!(
-                            "matched row {row} has a term code outside the store dictionary"
+                            "matched row {} has a term code outside the store dictionary",
+                            first_row + row
                         ))
                     })
                 })
@@ -110,17 +115,20 @@ fn resolve_columns(columns: Vec<Vec<Option<Py<PyString>>>>) -> PyResult<Vec<Vec<
 
 /// A chunk of matched code columns decoded through `reader` into Python
 /// strings, a column per buffer, in order; a code outside the dictionary, or
-/// columns of unequal length, raise (see [`resolve_columns`]).
+/// columns of unequal length, raise (see [`resolve_columns`]), naming the
+/// row from `first_row`, the match's row of the chunk's first.
 pub(crate) fn decoded_columns(
     py: Python<'_>,
     reader: &DictReader,
     codes: &[Buffer<TermCode>],
+    first_row: usize,
 ) -> PyResult<Vec<Vec<Py<PyString>>>> {
     resolve_columns(
         codes
             .iter()
             .map(|column| decode_slice(py, reader, column))
             .collect::<PyResult<_>>()?,
+        first_row,
     )
 }
 
@@ -255,7 +263,7 @@ impl VortexRdfStore {
         if let Some(reader) = self.store.dict_reader()
             && let Some(codes) = detached(py, || probe_codes(&self.store, &probe))?
         {
-            return decoded_columns(py, &reader, &codes).map(four_columns);
+            return decoded_columns(py, &reader, &codes, 0).map(four_columns);
         }
 
         // The matched quads with shared-string terms: each distinct term of a

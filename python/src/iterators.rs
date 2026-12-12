@@ -6,6 +6,7 @@
 //! ([`QuadIterator`]), and a batch's answers in input order
 //! ([`ProbeAnswers`]).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use futures::StreamExt;
@@ -105,6 +106,16 @@ pub(crate) enum TermChunk {
     Shared(Vec<SharedQuad>),
 }
 
+impl TermChunk {
+    /// The rows the chunk holds.
+    fn rows(&self) -> usize {
+        match self {
+            TermChunk::Codes(codes) => codes.first().map_or(0, |column| column.len()),
+            TermChunk::Shared(rows) => rows.len(),
+        }
+    }
+}
+
 type TermChunkStream = BoxStream<'static, Result<TermChunk, CoreError>>;
 
 /// The chunks of `view`'s rows, of at most `batch_rows` (at least 1) rows
@@ -134,15 +145,17 @@ fn term_chunks(
 /// `columns`: code columns decoded through `dict`, the store's dictionary
 /// (which a code chunk always comes with), or the columns picked from
 /// decoded rows. A code outside the dictionary raises (see
-/// `decoded_columns`).
+/// `decoded_columns`), naming its row from `first_row`, the match's row of
+/// the chunk's first.
 fn term_columns(
     py: Python<'_>,
     chunk: TermChunk,
     dict: Option<&DictReader>,
     columns: &[QuadColumn],
+    first_row: usize,
 ) -> PyResult<Vec<Vec<Py<PyString>>>> {
     match (chunk, dict) {
-        (TermChunk::Codes(codes), Some(dict)) => decoded_columns(py, dict, &codes),
+        (TermChunk::Codes(codes), Some(dict)) => decoded_columns(py, dict, &codes, first_row),
         (TermChunk::Shared(rows), _) => Ok(shared_columns(py, &rows, columns)),
         (TermChunk::Codes(_), None) => unreachable!("code chunks come with a dictionary"),
     }
@@ -167,6 +180,9 @@ pub struct ColumnChunks {
     token: Option<Token>,
     /// The columns of each chunk, in order.
     columns: Vec<QuadColumn>,
+    /// The rows of the chunks pulled so far, counted under the stream's
+    /// lock, so a chunk's first row in the match is known.
+    pulled_rows: AtomicUsize,
     /// The most rows a chunk holds.
     batch_rows: usize,
 }
@@ -188,6 +204,7 @@ impl ColumnChunks {
             dict,
             token,
             columns,
+            pulled_rows: AtomicUsize::new(0),
             batch_rows,
         })
     }
@@ -208,19 +225,25 @@ impl ColumnChunks {
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
         // The lock is taken GIL-released, so a thread waiting on it holds
         // no GIL the pulling thread needs back.
-        let pulled = py.detach(|| {
+        let (pulled, first_row) = py.detach(|| {
             let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
             let pulled = pull_next(&RUNTIME, self.token.as_ref(), &mut stream);
-            if !matches!(pulled, Pulled::Done(Some(Ok(_)))) {
-                *stream = None;
+            // The lock orders the pulls, so the count orders the chunks.
+            let first_row = self.pulled_rows.load(Ordering::Relaxed);
+            match &pulled {
+                Pulled::Done(Some(Ok(chunk))) => {
+                    self.pulled_rows
+                        .store(first_row + chunk.rows(), Ordering::Relaxed);
+                }
+                _ => *stream = None,
             }
-            pulled
+            (pulled, first_row)
         });
         let Some(chunk) = settled(pulled.map(Option::transpose))? else {
             return Ok(None);
         };
         // Decoded outside the lock, so another thread can pull meanwhile.
-        let columns = match term_columns(py, chunk, self.dict.as_ref(), &self.columns) {
+        let columns = match term_columns(py, chunk, self.dict.as_ref(), &self.columns, first_row) {
             Ok(columns) => columns,
             Err(err) => {
                 self.end(py);
@@ -266,6 +289,9 @@ pub struct QuadIterator {
     dict: Option<DictReader>,
     /// The token every pull races, when the call passed one.
     token: Option<Token>,
+    /// The rows of the chunks pulled so far: the match's row of the next
+    /// chunk's first.
+    pulled_rows: usize,
 }
 
 impl QuadIterator {
@@ -284,6 +310,7 @@ impl QuadIterator {
             rows: std::array::from_fn(|_| Vec::new().into_iter()),
             dict,
             token,
+            pulled_rows: 0,
         })
     }
 }
@@ -312,7 +339,9 @@ impl QuadIterator {
             let Some(chunk) = settled(pulled.map(Option::transpose))? else {
                 return Ok(None);
             };
-            match term_columns(py, chunk, self.dict.as_ref(), &QuadColumn::ALL) {
+            let first_row = self.pulled_rows;
+            self.pulled_rows += chunk.rows();
+            match term_columns(py, chunk, self.dict.as_ref(), &QuadColumn::ALL, first_row) {
                 Ok(columns) => self.rows = four_columns(columns).map(Vec::into_iter),
                 Err(err) => {
                     *self
