@@ -5,6 +5,7 @@ a chunk at a time, `match_column_chunks`' chunks concatenate to
 `match_columns`' columns, and a cancelled token stops chunk pulls, batch
 pulls and the one-shot calls."""
 
+import gc
 import threading
 
 import pytest
@@ -339,6 +340,21 @@ def test_column_chunks_read_a_column_named_twice_once(files):
                 assert first is not again
                 assert all(a is b for a, b in zip(first, again, strict=True)), (key, in_memory)
             assert concatenated(chunks, 3, 300) == [objects, subjects, objects], (key, in_memory)
+
+
+def test_column_chunks_let_go_mid_scan_leave_the_store_whole(files):
+    """An iterator let go after its first chunk of a file-backed store ends
+    its scan: the store then answers in full, a new iterator included."""
+    for key in ("dictionary", "default"):
+        store = VortexRdfStore(files[key])
+        whole = store.match_columns()
+        chunks = store.match_column_chunks(batch_rows=7)
+        next(chunks)
+        del chunks
+        gc.collect()
+        assert store.match_columns() == whole
+        assert store.count_quads() == ROWS
+        assert concatenated(store.match_column_chunks(batch_rows=7), 4, 7) == list(whole)
 
 
 def test_column_chunks_take_columns_as_any_sequence(store):
