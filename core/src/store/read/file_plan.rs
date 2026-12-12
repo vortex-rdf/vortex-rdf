@@ -22,8 +22,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
-use vortex_array::expr::{root, select};
 use vortex_buffer::Buffer;
+use vortex_expr::root;
+use vortex_functions::expr::select;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_mask::Mask;
 

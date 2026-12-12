@@ -592,6 +592,54 @@ mod tests {
         }
     }
 
+    /// The shape Vortex 0.97 writes for a full leaf's run ends: ascending
+    /// values bit-packed at the width of all but the last, which is one bit
+    /// wider and rides as the only patch, its value a constant as Vortex
+    /// stores constant patch values. Reads before the last position, and a
+    /// search whose probes stay there, search no patches; every read and
+    /// bound is exact.
+    #[test]
+    fn a_patch_at_the_last_position_leaves_the_reads_before_it_unsearched() {
+        use crate::node::{Node, PatchProbe, patch_searches_by};
+        let mut values: Vec<u32> = (1..3_000u32).map(|i| 20 * i).collect();
+        values.push(65_536);
+        let last = values.len() - 1;
+        // The packed words hold 0 at the patched position.
+        let mut packed = values.clone();
+        packed[last] = 0;
+        let mut words = Vec::new();
+        packed_16(&packed, &mut words);
+        let patches = PatchProbe::new(
+            Node::Primitive(Words::U16(&[2_999])),
+            Node::Constant {
+                value: 65_536,
+                len: 1,
+            },
+            0,
+        );
+        let node = Node::BitPacked(
+            PackedNode::new(Words::U32(&words), 16, 0, values.len(), Some(patches))
+                .expect("16-bit words"),
+        );
+
+        let searches = patch_searches_by(|| {
+            for (i, &v) in values[..last].iter().enumerate() {
+                assert_eq!(node.value_at(i), u64::from(v), "value_at({i})");
+            }
+        });
+        assert_eq!(searches, 0, "reads before the patched position");
+        let searches = patch_searches_by(|| assert_eq!(node.value_at(last), 65_536));
+        assert_eq!(searches, 1, "the patched position");
+
+        for needle in [0u64, 20, 21, 59_980, 59_981, 65_536, 65_537] {
+            let lo = values.partition_point(|&v| u64::from(v) < needle);
+            let hi = values.partition_point(|&v| u64::from(v) <= needle);
+            assert_eq!(node.bounds(needle), (lo, hi), "bounds({needle})");
+        }
+        let searches = patch_searches_by(|| assert_eq!(node.lower_bound(20), 0));
+        assert_eq!(searches, 0, "a search that stays before the patch");
+    }
+
     /// The read rule's tiers at their edges, per word width.
     #[test]
     fn the_read_rule_by_word_width() {

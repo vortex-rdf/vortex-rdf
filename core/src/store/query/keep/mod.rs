@@ -118,9 +118,10 @@ impl Keep {
         use std::sync::Arc;
 
         use vortex_array::arrays::{BoolArray, PrimitiveArray};
-        use vortex_array::expr::{between, lit, root};
-        use vortex_array::scalar_fn::fns::between::{BetweenOptions, StrictComparison};
         use vortex_buffer::BitBuffer;
+        use vortex_expr::{ArrayExprExt as _, lit, root};
+        use vortex_functions::between::{BetweenOptions, StrictComparison};
+        use vortex_functions::expr::between;
         use vortex_mask::Mask;
 
         match self {

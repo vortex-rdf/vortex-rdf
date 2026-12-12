@@ -398,13 +398,37 @@ fn probes_runend_bitpacked_children() {
         data.extend(std::iter::repeat_n(value, run));
         value += 1 + (rng.next() % 3) as u32;
     }
-    let arr = run_end_bitpacked(&data);
+    let arr = run_end_bitpacked(&data, 0);
     assert_probe(&arr, &data, &[NodeKind::RunEnd, NodeKind::BitPacked]);
 }
 
+#[test]
+fn probes_runend_ends_with_the_last_end_patched() {
+    // The shape Vortex 0.97 writes for a full leaf's run ends: bit-packed at
+    // the width of all but the last end, which equals the row count and is
+    // one bit wider, so it rides as the only patch. Run searches read ends
+    // on both sides of the patched position.
+    let mut rng = Lcg(7);
+    let mut data = Vec::new();
+    let mut value = 0u32;
+    while data.len() < 32_768 {
+        let run = 1 + (rng.next() % 64) as usize * (rng.next().is_multiple_of(4) as usize * 40 + 1);
+        data.extend(std::iter::repeat_n(value, run));
+        value += 1 + (rng.next() % 3) as u32;
+    }
+    data.truncate(32_768);
+    let arr = run_end_bitpacked(&data, 1);
+    assert_probe(
+        &arr,
+        &data,
+        &[NodeKind::RunEnd, NodeKind::BitPacked, NodeKind::Patches],
+    );
+}
+
 /// `data` as a RunEnd array over bit-packed ends and values, whatever their
-/// order: one run per stretch of equal values.
-fn run_end_bitpacked(data: &[u32]) -> ArrayRef {
+/// order: one run per stretch of equal values. The ends are packed
+/// `ends_bits_short` bits narrower than their widest, the wider ones patched.
+fn run_end_bitpacked(data: &[u32], ends_bits_short: u8) -> ArrayRef {
     let mut ends = Vec::new();
     let mut values = Vec::new();
     for (i, &v) in data.iter().enumerate() {
@@ -417,7 +441,7 @@ fn run_end_bitpacked(data: &[u32]) -> ArrayRef {
     let mut exec = ctx();
     let packed_ends = vortex_fastlanes::bitpack_compress::bitpack_encode(
         &PrimitiveArray::from_iter(ends.iter().copied()),
-        width(ends.iter().copied().max().unwrap_or(0)),
+        width(ends.iter().copied().max().unwrap_or(0)) - ends_bits_short,
         None,
         &mut exec,
     )
@@ -868,7 +892,7 @@ fn probes_slice_of_piecewise_sorted() {
     // A run-end column reads the window as its own runs, searching only
     // those; the others keep a Slice node, which reads through the window.
     let encodings = [
-        (run_end_bitpacked(&data), NodeKind::RunEnd),
+        (run_end_bitpacked(&data, 0), NodeKind::RunEnd),
         (compress_with(&[&BITPACKING], &data), NodeKind::Slice),
         (
             compress_with(&[&integer::IntDictScheme], &data),

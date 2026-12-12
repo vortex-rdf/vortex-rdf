@@ -116,11 +116,11 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         let slots = view.slots();
         return Some(Node::Sparse {
             fill: u64::try_from(data.fill_scalar()).ok()?,
-            patches: PatchProbe {
-                indices: Box::new(resolve_node(slot(slots, SparseSlots::PATCH_INDICES)?)?),
-                values: Box::new(resolve_node(slot(slots, SparseSlots::PATCH_VALUES)?)?),
-                offset: data.offset(),
-            },
+            patches: PatchProbe::new(
+                resolve_node(slot(slots, SparseSlots::PATCH_INDICES)?)?,
+                resolve_node(slot(slots, SparseSlots::PATCH_VALUES)?)?,
+                data.offset(),
+            ),
             len: arr.len(),
         });
     }
@@ -168,13 +168,13 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         let patch_values = slot(slots, BitPackedSlots::PATCH_VALUES);
         let patches = match (patch_indices, patch_values) {
             (None, None) => None,
-            (Some(indices), Some(values)) => Some(PatchProbe {
-                indices: Box::new(resolve_node(indices)?),
-                values: Box::new(resolve_node(values)?),
-                // Patch indices hold absolute positions; the chunk-offsets
-                // slot is only a lookup acceleration and needs no handling.
-                offset: view.patches()?.offset(),
-            }),
+            // Patch indices hold absolute positions; the chunk-offsets slot
+            // is only a lookup acceleration and needs no handling.
+            (Some(indices), Some(values)) => Some(PatchProbe::new(
+                resolve_node(indices)?,
+                resolve_node(values)?,
+                view.patches()?.offset(),
+            )),
             _ => return None,
         };
         return PackedNode::new(

@@ -71,15 +71,15 @@
     "author": "Julián Rojas",
     "license": "MIT",
     "devDependencies": {
-        "@codspeed/tinybench-plugin": "^6.1.0",
-        "@types/node": "^26.1.2",
-        "rdf-data-factory": "^2.0.2",
-        "rdf-stores": "^2.2.0",
-        "tinybench": "^6.1.2",
-        "tsx": "^4.23.4",
+        "@codspeed/tinybench-plugin": "^6.1.1",
+        "@types/node": "^26.6.12",
+        "rdf-data-factory": "^2.1.0",
+        "rdf-stores": "^2.11.0",
+        "tinybench": "^6.2.5",
+        "tsx": "^4.23.15",
         "typescript": "^7.0.2",
-        "vitest": "^5.0.5",
-        "wasm-pack": "^0.15.0"
+        "vitest": "^5.1.2",
+        "wasm-pack": "^0.15.1"
     },
     "dependencies": {
         "@rdfjs/types": "^2.0.1"

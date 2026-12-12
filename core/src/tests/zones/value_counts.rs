@@ -235,7 +235,7 @@ fn expected_zones(
 
 /// The zones of the quad table that Vortex's pruning of `g = code` keeps.
 async fn kept_zones(store: &VortexRdfStore, code: u64) -> Vec<usize> {
-    use vortex_array::expr::{eq, get_item, lit, root};
+    use vortex_expr::{eq, get_item, lit, root};
     let file = store.debug_native_file().unwrap();
     let reader = file.layout_reader().unwrap();
     let rows = file.row_count();

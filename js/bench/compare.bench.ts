@@ -310,7 +310,7 @@ function provenance(oxigraphVersion: string): string {
         `${N_TRIPLES.toLocaleString()} quads over ${SHAPE.nGraph} named graphs ` +
         `(${SHAPE.terms.toLocaleString()} terms; hdt reads their triples projection), ` +
         `MUT_BATCH=${MUT_BATCH.toLocaleString()} · tinybench ${depVersion('tinybench')}, wall-clock · ` +
-        `vortex-rdf-store ${require('../package.json').version}, rdf-stores ${depVersion('rdf-stores')}, oxigraph ${oxigraphVersion} (built from source), hdt 0.7 (wasm, read-only) · ` +
+        `vortex-rdf-store ${require('../package.json').version}, rdf-stores ${depVersion('rdf-stores')}, oxigraph ${oxigraphVersion} (built from source), hdt 0.8 (wasm, read-only) · ` +
         `one adapter per process, isolated`
     );
 }

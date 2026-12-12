@@ -57,19 +57,82 @@ impl<'a> Chunk<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The searches of patch indices this thread's reads made: what the
+    /// patch range check saves, for its tests.
+    static PATCH_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a search of patch indices in tests; nothing otherwise.
+#[inline(always)]
+fn patch_searched() {
+    #[cfg(test)]
+    PATCH_SEARCHES.with(|searches| searches.set(searches.get() + 1));
+}
+
+/// The searches of patch indices this thread's reads made while `f` ran.
+#[cfg(test)]
+pub(crate) fn patch_searches_by(f: impl FnOnce()) -> usize {
+    let before = PATCH_SEARCHES.with(std::cell::Cell::get);
+    f();
+    PATCH_SEARCHES.with(std::cell::Cell::get) - before
+}
+
 /// Exception values of a bit-packed array, resolved as probe nodes: `indices`
 /// holds strictly increasing patched positions (searchable), `values` the
 /// replacement values (point access only, so its sort order never matters).
+///
+/// A read searches `indices` only for positions between the first and last
+/// patched ones, read once at resolution: no patch lies outside them, which
+/// a compare finds, as Vortex's own patch take checks before it searches.
+/// Vortex 0.97 bit-packs run ends whole, and a full leaf's last end, its row
+/// count, is one bit wider than the others: the only patch, which every run
+/// search would otherwise search for at each probe of the ends.
 pub(crate) struct PatchProbe<'a> {
     pub(crate) indices: Box<Node<'a>>,
     pub(crate) values: Box<Node<'a>>,
     pub(crate) offset: usize,
+    /// The first and last patched positions as stored, `(u64::MAX, 0)` when
+    /// none is: a range no position falls in.
+    first: u64,
+    last: u64,
+}
+
+impl<'a> PatchProbe<'a> {
+    /// The probe of the replacement `values` at the strictly increasing
+    /// stored positions `indices`, logical index `i` stored at `i + offset`.
+    pub(crate) fn new(indices: Node<'a>, values: Node<'a>, offset: usize) -> Self {
+        let (first, last) = match indices.len() {
+            0 => (u64::MAX, 0),
+            len => (indices.value_at(0), indices.value_at(len - 1)),
+        };
+        Self {
+            indices: Box::new(indices),
+            values: Box::new(values),
+            offset,
+            first,
+            last,
+        }
+    }
 }
 
 impl PatchProbe<'_> {
     /// Replacement value for logical index `i`, if that position is patched.
+    #[inline]
     pub(crate) fn lookup(&self, i: usize) -> Option<u64> {
         let key = (i + self.offset) as u64;
+        if key < self.first || key > self.last {
+            return None;
+        }
+        self.search(key)
+    }
+
+    /// Replacement value at stored position `key`, searched for: out of
+    /// line, so a read the range check answers stays small.
+    #[inline(never)]
+    fn search(&self, key: u64) -> Option<u64> {
+        patch_searched();
         let at = self.indices.lower_bound(key);
         (at < self.indices.len() && self.indices.value_at(at) == key)
             .then(|| self.values.value_at(at))
@@ -81,6 +144,10 @@ impl PatchProbe<'_> {
     pub(crate) fn overwrite(&self, start: usize, out: &mut [u64]) {
         let first = (start + self.offset) as u64;
         let end = first + out.len() as u64;
+        if end <= self.first || first > self.last {
+            return;
+        }
+        patch_searched();
         let mut at = self.indices.lower_bound(first);
         while at < self.indices.len() {
             let key = self.indices.value_at(at);
@@ -102,6 +169,10 @@ impl PatchProbe<'_> {
         let shift = base_offset + self.offset;
         let first = (shift + indices[0]) as u64;
         let last = (shift + *indices.last().expect("non-empty")) as u64;
+        if last < self.first || first > self.last {
+            return;
+        }
+        patch_searched();
         let mut at = self.indices.lower_bound(first);
         let mut j = 0;
         let plen = self.indices.len();
@@ -769,6 +840,64 @@ mod tests {
         assert_eq!(clamp_to_len(4, 7usize), 4);
     }
 
+    /// A patch probe searches its indices only for a position between its
+    /// first and last patched ones: no patch sits outside them, which a
+    /// compare finds. A full leaf's run ends, as Vortex 0.97 writes them,
+    /// carry their last end as the only patch, so every run search reads
+    /// positions outside the range.
+    #[test]
+    fn patch_searches_happen_only_between_the_first_and_last_patched_positions() {
+        // Stored positions 5 and 9 under offset 2: logical 3 and 7.
+        let probe = PatchProbe::new(
+            Node::Primitive(Words::U32(&[5, 9])),
+            Node::Primitive(Words::U32(&[50, 90])),
+            2,
+        );
+        for i in [0, 1, 2, 8, 9, 100] {
+            let searches = patch_searches_by(|| assert_eq!(probe.lookup(i), None, "lookup({i})"));
+            assert_eq!(searches, 0, "lookup({i})");
+        }
+        assert_eq!(probe.lookup(3), Some(50));
+        assert_eq!(probe.lookup(7), Some(90));
+        let searches = patch_searches_by(|| assert_eq!(probe.lookup(5), None));
+        assert_eq!(searches, 1, "an unpatched position inside the range");
+
+        // Bulk writes: a window wholly before the range (stored 2..5, ending
+        // where the first patch sits) or after it (stored 10..14) searches
+        // nothing; a window across it writes both patches.
+        let mut before = [0u64; 3];
+        assert_eq!(patch_searches_by(|| probe.overwrite(0, &mut before)), 0);
+        assert_eq!(before, [0; 3]);
+        let mut after = [0u64; 4];
+        assert_eq!(patch_searches_by(|| probe.overwrite(8, &mut after)), 0);
+        assert_eq!(after, [0; 4]);
+        let mut across = [0u64; 8];
+        probe.overwrite(1, &mut across);
+        assert_eq!(across, [0, 0, 50, 0, 0, 0, 90, 0]);
+
+        let mut out = [0u64; 2];
+        assert_eq!(
+            patch_searches_by(|| probe.overwrite_indices(&[0, 1], 0, &mut out)),
+            0
+        );
+        assert_eq!(
+            patch_searches_by(|| probe.overwrite_indices(&[8, 20], 0, &mut out)),
+            0
+        );
+        assert_eq!(out, [0; 2]);
+        let mut out = [0u64; 3];
+        probe.overwrite_indices(&[3, 4, 7], 0, &mut out);
+        assert_eq!(out, [50, 0, 90]);
+
+        // No patches: no position is patched, none searched.
+        let empty = PatchProbe::new(
+            Node::Primitive(Words::U32(&[])),
+            Node::Primitive(Words::U32(&[])),
+            0,
+        );
+        assert_eq!(patch_searches_by(|| assert_eq!(empty.lookup(0), None)), 0);
+    }
+
     #[test]
     fn sequence_value_at_wide_domain() {
         let n = seq(u64::MAX - 10, 2, 6);
@@ -900,11 +1029,11 @@ mod tests {
         // Sparse with patches
         let sp = Node::Sparse {
             fill: 99,
-            patches: PatchProbe {
-                indices: Box::new(Node::Primitive(Words::U32(&[2, 5, 8]))),
-                values: Box::new(Node::Primitive(Words::U32(&[11, 22, 33]))),
-                offset: 0,
-            },
+            patches: PatchProbe::new(
+                Node::Primitive(Words::U32(&[2, 5, 8])),
+                Node::Primitive(Words::U32(&[11, 22, 33])),
+                0,
+            ),
             len: 10,
         };
         check(&sp, &[0, 2, 2, 4, 5, 7, 8, 9]);

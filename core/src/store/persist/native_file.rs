@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vortex_array::ArrayRef;
-use vortex_array::expr::{BoundExpression, Expression, root, select};
 use vortex_error::VortexResult;
+use vortex_expr::{BoundExpression, Expression, root};
+use vortex_functions::expr::select;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::{Layout, LayoutReaderRef, LayoutRef};
 
@@ -538,8 +539,7 @@ impl NativeStoreFile {
 mod tests {
     use super::*;
     use crate::store::persist::memo::BIND_MEMO_MAX;
-    use vortex_array::expr::{eq, get_item, lit, root};
-
+    use vortex_expr::{eq, get_item, lit, root};
     /// Chunk-probe handles are memoized, one per quad column and one per
     /// (index component, column): every call hands out the same handle, so
     /// the leaves it fetched stay probed between calls, and a column that

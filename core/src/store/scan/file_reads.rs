@@ -10,10 +10,11 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt, stream};
 use vortex_array::dtype::DType;
-use vortex_array::expr::{root, select};
 use vortex_array::{ArrayRef, MaskFuture};
 use vortex_buffer::Buffer;
 use vortex_error::{VortexError, VortexResult};
+use vortex_expr::root;
+use vortex_functions::expr::select;
 use vortex_mask::{AllOr, Mask};
 
 use crate::error::{Result, VortexRdfError};

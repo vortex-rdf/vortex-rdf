@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use vortex_array::expr::{Expression, and};
+use vortex_expr::{Expression, and};
 use web_time::Instant;
 
 use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids};

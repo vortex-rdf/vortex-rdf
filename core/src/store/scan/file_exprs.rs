@@ -8,11 +8,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldName;
-use vortex_array::expr::{Expression, and_collect, eq, get_item, lit, root};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray as _};
 use vortex_buffer::Buffer;
 use vortex_expr::forms::conjuncts;
+use vortex_expr::{Expression, and_collect, eq, get_item, lit, root};
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::array::named_struct;
@@ -105,16 +105,16 @@ impl CodeEqs {
     /// term equalities): such a filter cannot be applied as per-row equality
     /// tests.
     pub(crate) fn of(filter: &Expression) -> Option<Self> {
-        use vortex_array::scalar_fn::fns::binary::Binary;
-        use vortex_array::scalar_fn::fns::get_item::GetItem;
-        use vortex_array::scalar_fn::fns::literal::Literal;
-        use vortex_array::scalar_fn::fns::operators::Operator;
+        use vortex_array::scalar_fn::builtin::compare::Compare;
+        use vortex_array::scalar_fn::builtin::get_item::GetItem;
+        use vortex_array::scalar_fn::builtin::literal::Literal;
+        use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 
         let pairs = conjuncts(filter)
             .iter()
             .map(|c| {
-                let op = c.as_opt::<Binary>()?;
-                if *op != Operator::Eq {
+                let op = c.as_opt::<Compare>()?;
+                if op.operator() != CompareOperator::Eq {
                     return None;
                 }
                 let field = c.child(0).as_opt::<GetItem>()?;
@@ -250,8 +250,7 @@ impl CodeEqs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::expr::and;
-
+    use vortex_expr::and;
     /// Only a conjunction of `field == literal` over root fields decodes to
     /// `(column, code)` pairs; any other shape declines.
     #[test]
