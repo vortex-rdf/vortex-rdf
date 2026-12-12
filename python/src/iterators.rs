@@ -178,8 +178,13 @@ pub struct ColumnChunks {
     dict: Option<DictReader>,
     /// The token every pull races, when the call passed one.
     token: Option<Token>,
-    /// The columns of each chunk, in order.
+    /// The columns of each chunk, in order, as the call named them.
     columns: Vec<QuadColumn>,
+    /// The columns the stream reads, each once, in the order first named.
+    read: Vec<QuadColumn>,
+    /// For each of `columns`, its index in `read`; `None` when no column is
+    /// named twice, so `read` is `columns`.
+    picks: Option<Vec<usize>>,
     /// The rows of the chunks pulled so far, counted under the stream's
     /// lock, so a chunk's first row in the match is known.
     pulled_rows: AtomicUsize,
@@ -198,15 +203,53 @@ impl ColumnChunks {
         batch_rows: usize,
         token: Option<Token>,
     ) -> Result<Self, CoreError> {
-        let stream = term_chunks(view, dict.is_some(), &columns, batch_rows)?;
+        // A column named twice is read and decoded once; its second list
+        // takes the first's strings.
+        let mut read: Vec<QuadColumn> = Vec::with_capacity(columns.len());
+        let picks: Vec<usize> = columns
+            .iter()
+            .map(|column| {
+                read.iter()
+                    .position(|named| named == column)
+                    .unwrap_or_else(|| {
+                        read.push(*column);
+                        read.len() - 1
+                    })
+            })
+            .collect();
+        let picks = (read.len() < columns.len()).then_some(picks);
+        let stream = term_chunks(view, dict.is_some(), &read, batch_rows)?;
         Ok(ColumnChunks {
             stream: Mutex::new(Some(stream)),
             dict,
             token,
             columns,
+            read,
+            picks,
             pulled_rows: AtomicUsize::new(0),
             batch_rows,
         })
+    }
+
+    /// A chunk's tuple of lists, in the order the call named its columns,
+    /// from `read`, the chunk's columns in [`Self::read`]'s order: a column
+    /// named twice is the same strings in separate lists.
+    fn chunk_tuple<'py>(
+        &self,
+        py: Python<'py>,
+        read: Vec<Vec<Py<PyString>>>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let lists = match &self.picks {
+            None => read
+                .into_iter()
+                .map(|column| PyList::new(py, column))
+                .collect::<PyResult<Vec<_>>>()?,
+            Some(picks) => picks
+                .iter()
+                .map(|&i| PyList::new(py, read[i].iter().map(|term| term.clone_ref(py))))
+                .collect::<PyResult<Vec<_>>>()?,
+        };
+        PyTuple::new(py, lists)
     }
 
     /// Drop the stream, so every later `__next__` stops the iteration. The
@@ -244,14 +287,8 @@ impl ColumnChunks {
         };
         // Decoded outside the lock, so another thread can pull meanwhile.
         // Whatever fails from here ends the stream, as a failed pull does.
-        term_columns(py, chunk, self.dict.as_ref(), &self.columns, first_row)
-            .and_then(|columns| {
-                let lists = columns
-                    .into_iter()
-                    .map(|column| PyList::new(py, column))
-                    .collect::<PyResult<Vec<_>>>()?;
-                PyTuple::new(py, lists)
-            })
+        term_columns(py, chunk, self.dict.as_ref(), &self.read, first_row)
+            .and_then(|read| self.chunk_tuple(py, read))
             .map(Some)
             .inspect_err(|_| self.end(py))
     }

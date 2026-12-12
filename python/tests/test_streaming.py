@@ -324,6 +324,23 @@ def test_column_chunks_share_terms_as_match_columns_does(files):
                 assert distinct_objects(chunk) == distinct_objects(whole), (key, in_memory, pattern)
 
 
+def test_column_chunks_read_a_column_named_twice_once(files):
+    """A column named twice is read once: its two lists are separate, and
+    hold the same strings, `match_columns`' own, on the code path and the
+    string path."""
+    for key in ("dictionary", "default"):
+        for in_memory in (False, True):
+            store = VortexRdfStore(files[key], in_memory=in_memory)
+            subjects, _, objects, _ = store.match_columns()
+            chunks = store.match_column_chunks(columns=("o", "s", "o"), batch_rows=300)
+            assert chunks.columns == ("o", "s", "o")
+            chunks = list(chunks)
+            for first, _, again in chunks:
+                assert first is not again
+                assert all(a is b for a, b in zip(first, again, strict=True)), (key, in_memory)
+            assert concatenated(chunks, 3, 300) == [objects, subjects, objects], (key, in_memory)
+
+
 def test_column_chunks_take_columns_as_any_sequence(store):
     """`columns` may be a list; the iterator reports it as a tuple."""
     chunks = store.match_column_chunks(p=P3, columns=["o", "s"])

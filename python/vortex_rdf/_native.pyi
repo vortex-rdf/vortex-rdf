@@ -575,7 +575,8 @@ class VortexRdfStore:
         """`match_columns` in chunks: an iterator (`ColumnChunks`) of at most
         `batch_rows` rows a chunk, in `match_columns`' order and spelling,
         each chunk one list of N-Triples strings per name in `columns`
-        (``"s"``, ``"p"``, ``"o"``, ``"g"``, in the order given). A chunk's
+        (``"s"``, ``"p"``, ``"o"``, ``"g"``, in the order given; a name given
+        twice is read once, into two lists of the same strings). A chunk's
         lists keep all its strings until the chunk is let go, so at the same
         `batch_rows` a read peaks up to about twice as high as `iter_quads`';
         ``batch_rows=16384`` peaks below `iter_quads` at its default.
