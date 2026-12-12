@@ -104,6 +104,19 @@ struct MatchArgs {
     /// Graph pattern
     #[arg(long)]
     graph: Option<String>,
+
+    /// Skip this many matches, in the order the matches are exported
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    /// Export at most this many matches (after --offset)
+    #[arg(long)]
+    limit: Option<usize>,
+
+    /// Print how many quads match (after --offset and --limit) instead of
+    /// exporting them
+    #[arg(long)]
+    count: bool,
 }
 
 #[tokio::main]

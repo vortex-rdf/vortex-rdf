@@ -1,6 +1,7 @@
 //! The `match` command's pattern flags: each filters on its own position, and
-//! a malformed one is refused under the hint for that flag. And the flags of
-//! `serialize` that choose the store's layout and indexes.
+//! a malformed one is refused under the hint for that flag; its window flags
+//! (`--offset`, `--limit`) and `--count`. And the flags of `serialize` that
+//! choose the store's layout and indexes.
 
 mod common;
 
@@ -52,6 +53,72 @@ fn each_flag_filters_its_own_position() {
                 String::from_utf8(result.stdout).unwrap(),
                 want,
                 "{input:?} {name} {value}"
+            );
+        }
+    }
+}
+
+/// `match -i input args..`.
+fn matching_with(input: &Path, args: &[&str]) -> Output {
+    let mut all = vec![Path::new("match"), Path::new("-i"), input];
+    all.extend(args.iter().map(Path::new));
+    cli(&all, &[])
+}
+
+/// `--offset` and `--limit` window the matches in the order the unwindowed
+/// match exports them, and `--count` prints how many quads the window holds
+/// instead of exporting them: windows inside the matches, past their end and
+/// reaching it, over a store and over its RDF source.
+#[test]
+fn window_flags_narrow_the_matches_and_count_prints_their_number() {
+    let scratch = Scratch::new("window-flags");
+    let quads: String = (0..5)
+        .map(|i| format!("<http://example.org/s{i}> <http://example.org/p> \"o{i}\" .\n"))
+        .collect();
+    let rdf = scratch.file("data.nq", &format!("{quads}{IN_G1}"));
+    let store = scratch.path("data.vortex");
+    assert!(run("serialize", &rdf, &store).status.success());
+    let pattern = ["--predicate", "http://example.org/p"];
+    for input in [&store, &rdf] {
+        let all = matching_with(input, &pattern);
+        assert!(all.status.success(), "{input:?}: {all:?}");
+        let all = String::from_utf8(all.stdout).unwrap();
+        let all: Vec<&str> = all.lines().collect();
+        assert_eq!(all.len(), 5, "{input:?}: every match");
+        for (offset, limit) in [
+            (0, Some(2)),
+            (1, Some(3)),
+            (3, None),
+            (4, Some(9)),
+            (6, Some(1)),
+            (0, Some(0)),
+        ] {
+            let (offset_text, limit_text) = (offset.to_string(), limit.map(|l| l.to_string()));
+            let mut args = pattern.to_vec();
+            args.extend(["--offset", offset_text.as_str()]);
+            if let Some(limit) = &limit_text {
+                args.extend(["--limit", limit.as_str()]);
+            }
+            let end = limit
+                .map_or(all.len(), |limit| offset + limit)
+                .min(all.len());
+            let want = &all[offset.min(all.len())..end.max(offset.min(all.len()))];
+            let tag = format!("{input:?} offset {offset} limit {limit:?}");
+            let exported = matching_with(input, &args);
+            assert!(exported.status.success(), "{tag}: {exported:?}");
+            let exported = String::from_utf8(exported.stdout).unwrap();
+            assert_eq!(
+                exported.lines().collect::<Vec<_>>(),
+                want,
+                "{tag}: the quads"
+            );
+            args.push("--count");
+            let counted = matching_with(input, &args);
+            assert!(counted.status.success(), "{tag}: {counted:?}");
+            assert_eq!(
+                String::from_utf8(counted.stdout).unwrap(),
+                format!("{}\n", want.len()),
+                "{tag}: the count"
             );
         }
     }

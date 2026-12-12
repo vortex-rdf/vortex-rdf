@@ -1,9 +1,11 @@
 //! The `match` arm (named `matching` because `match` is a keyword): filter a
-//! store by a quad pattern and export the matches as RDF text.
+//! store by a quad pattern, window the matches, and export them as RDF text
+//! or print their count.
 
 use anyhow::{Context, Result};
 use log::{debug, info};
 use std::fs::File;
+use std::io::{Write, stdout};
 use std::time::Instant;
 
 use vortex_rdf_core::common::terms::parse_quads_from_reader;
@@ -60,6 +62,9 @@ pub async fn run(args: MatchArgs) -> Result<()> {
         predicate,
         object,
         graph,
+        offset,
+        limit,
+        count,
     } = args;
 
     let start = Instant::now();
@@ -72,7 +77,8 @@ pub async fn run(args: MatchArgs) -> Result<()> {
         object.as_deref(),
         graph.as_deref(),
     )
-    .map_err(flag_error)?;
+    .map_err(flag_error)?
+    .window(offset, limit);
 
     let output_format = output_format(explicit_format, output.as_deref());
 
@@ -96,6 +102,21 @@ pub async fn run(args: MatchArgs) -> Result<()> {
     };
 
     let match_start = Instant::now();
+    if count {
+        let matches = store
+            .count_probe(&probe)
+            .await
+            .context("Failed to count matches")?;
+        debug!("Counting the matches took {:?}", match_start.elapsed());
+        let mut output: Box<dyn Write> = match output.as_deref() {
+            Some(p) => Box::new(File::create(p).context("Failed to create output file")?),
+            None => Box::new(stdout().lock()),
+        };
+        writeln!(output, "{matches}").context("Failed to write the count")?;
+        output.flush().context("Failed to write the count")?;
+        info!("Full matching operation took {:?}", start.elapsed());
+        return Ok(());
+    }
     let filtered = store
         .run_probe(&probe)
         .await
