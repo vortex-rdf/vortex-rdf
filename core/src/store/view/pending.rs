@@ -152,6 +152,12 @@ impl PendingResidual {
         self.matches.get().is_none().then_some(&self.rows)
     }
 
+    /// The rows the compare knows: its matches once compared, else the rows
+    /// it compares.
+    pub(crate) fn known_rows(&self) -> &RowSelection {
+        self.matches.get().unwrap_or(&self.rows)
+    }
+
     /// This compare over `rows`, part of the rows it still has to compare
     /// (those a keep located): left pending again, or compared now where
     /// they fit the first piece ([`residual_selection`]).

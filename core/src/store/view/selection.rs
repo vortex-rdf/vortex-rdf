@@ -77,6 +77,15 @@ impl ViewSelection {
         }
     }
 
+    /// The rows an in-memory compare left pending still has to compare;
+    /// `None` once compared, and for any other selection.
+    pub(crate) fn rows_to_compare(&self) -> Option<&RowSelection> {
+        match self {
+            ViewSelection::Residual(residual) => residual.rows_to_compare(),
+            ViewSelection::Exact(_) | ViewSelection::Pending { .. } => None,
+        }
+    }
+
     /// Whether every base row is selected. A pending selection never is: it
     /// exists only on a view an index resolution or a compare restricted.
     pub(crate) fn is_all(&self) -> bool {

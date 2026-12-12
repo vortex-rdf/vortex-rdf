@@ -528,6 +528,68 @@ async fn a_located_keep_narrows_a_pending_compare_before_it_runs() {
     }
 }
 
+/// A match's compare not yet run is described as a pending filter is: the
+/// rows it compares bound the count (their live rows under tombstones), and
+/// the selection is theirs; nothing is compared to describe it. Once a read
+/// compares it, the count is exact and the selection the matches'.
+#[tokio::test]
+async fn a_pending_compare_is_described_as_a_pending_filter() {
+    let (_dir, stores) = residual_stores().await;
+    let p0 = iri("p0");
+    let stats = |view: &VortexRdfStore| {
+        let stats = view.view_statistics().unwrap();
+        (stats.rows, stats.selection, stats.pending_filter)
+    };
+    for (label, store) in &stores {
+        let o0 = plain_literal("o0");
+        let deleted = store
+            .delete_matching(None, Some(&p0), Some(&o0), None)
+            .await
+            .unwrap();
+        let rec = Recorder::start();
+        let view = matched_view(store, None, Some(&p0), None, None).await;
+        assert_eq!(
+            stats(&view),
+            (RowCountHint::at_most(ROWS), SelectionKind::All, true),
+            "{label}"
+        );
+        let ranged = store
+            .window(0, 3 * ZONE_ROWS)
+            .await
+            .unwrap()
+            .match_pattern(None, Some(&p0), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            stats(&ranged),
+            (
+                RowCountHint::at_most(3 * ZONE_ROWS),
+                SelectionKind::Range,
+                true
+            ),
+            "{label}: a window's match"
+        );
+        let tombstoned = matched_view(&deleted, None, Some(&p0), None, None).await;
+        let live = ROWS - ROWS.div_ceil(150);
+        assert_eq!(
+            stats(&tombstoned),
+            (RowCountHint::at_most(live), SelectionKind::All, true),
+            "{label}: the live rows to compare"
+        );
+        assert!(compared_rows(&rec).is_empty(), "{label}: nothing compared");
+        view.quads_vec().await.unwrap();
+        assert_eq!(
+            stats(&view),
+            (
+                RowCountHint::exact(ROWS.div_ceil(3)),
+                SelectionKind::Ids,
+                false
+            ),
+            "{label}: compared"
+        );
+    }
+}
+
 /// A window that reaches every row of a pending compare compares the whole
 /// selection once, as the eager compare does, rather than zone by zone; a
 /// capped count that reaches every row counts it by its zones, comparing
