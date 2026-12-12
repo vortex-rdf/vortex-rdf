@@ -2,7 +2,7 @@
 
 import os
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -25,9 +25,9 @@ _U64s = Union["U64Column", Sequence[int], Buffer]
 # set: pass ``list(codes)``, not ``tuple(codes)``, for a set.
 _KeepSpec = Dict[Union[str, int], Union[_U64s, range, Tuple[int, int]]]
 # A bound pattern position: a term's N-Triples string, or an int, the code
-# of a term in the store's dictionary (as `TermDict.encode` gives it). None
-# is a wildcard, and so is `TermDict.encode`'s None for a term the dictionary
-# lacks: test it before binding a position to it.
+# of a term in the store's dictionary (as `TermDict.encode` gives it; for a
+# term the dictionary lacks, `VortexRdfStore.ABSENT`, which matches nothing).
+# None is a wildcard.
 _Position = Union[str, int]
 # A probe of the batch calls: ``(s, p, o, g)`` or a dict with keys s, p, o,
 # g, keep, limit, offset.
@@ -63,11 +63,11 @@ class TermDict:
         this dictionary's range. A code is an int from 0 to 2**64 - 1: a
         negative one, or one of 2**64 or more, raises ``OverflowError``."""
         ...
-    def encode(self, term: str) -> Optional[int]:
-        """The code of the term `term`, or None when the dictionary does not
-        hold it; the inverse of `decode`. None as a pattern position is a
-        wildcard, so test the answer before binding a position to it: a term
-        the dictionary lacks matches no quad.
+    def encode(self, term: str) -> int:
+        """The code of the term `term`, or `VortexRdfStore.ABSENT` when the
+        dictionary does not hold it: a code past every dictionary, so the
+        answer can be bound to a position as it is, where a term the
+        dictionary lacks matches no quad. The inverse of `decode`.
 
         Tolerant of spelling: an IRI with or without angle brackets, a
         literal with escape variants or an explicit ``xsd:string`` type, an
@@ -75,7 +75,7 @@ class TermDict:
         ``default`` or ``[]`` resolve to the stored form's code. A malformed
         term raises ``ValueError``."""
         ...
-    def encode_many(self, terms: Sequence[str]) -> List[Optional[int]]:
+    def encode_many(self, terms: Sequence[str]) -> List[int]:
         """`encode` over a sequence of terms, in order, in one GIL-released
         call; a malformed term raises ``ValueError``."""
         ...
@@ -401,6 +401,10 @@ class CancelToken:
         ...
 
 class VortexRdfStore:
+    # The code `TermDict.encode` answers for a term the store lacks, the same
+    # as Java's `VortexRdfStore.ABSENT` (2**63 - 1): past every dictionary, so
+    # at a position or in a keep it matches nothing.
+    ABSENT: ClassVar[int]
     def __init__(self, path: _StrPath, *, in_memory: bool = False) -> None:
         """Open a `.vortex` file memory-mapped, or load it whole with
         ``in_memory=True``. A file store is memory-mapped: replace its file by

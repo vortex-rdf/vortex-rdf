@@ -14,6 +14,11 @@ use crate::kernels::U64Column;
 use crate::u64s::extract_u64s;
 use crate::{detached, py_err};
 
+/// The code [`TermDict::encode`] answers for a term the dictionary lacks,
+/// `VortexRdfStore.ABSENT`: 2^63 - 1, as Java's, past every dictionary, so
+/// at a position or in a keep it matches nothing.
+pub(crate) const ABSENT: TermCode = i64::MAX as TermCode;
+
 /// An immutable handle on a store's term dictionary, resident or left in
 /// its file. Decodes term codes to their N-Triples strings. A handle on a
 /// file-backed dictionary keeps the file's mapping alive.
@@ -98,29 +103,33 @@ impl TermDict {
         detached(py, || self.reader.decode(code))
     }
 
-    /// The code of the term `term`, or `None` when this dictionary does not
-    /// hold it. `None` as a pattern position is a wildcard, so test the
-    /// answer before binding a position to it: a term the dictionary lacks
-    /// matches no quad. The inverse of [`decode`](Self::decode), tolerant of
-    /// spelling: an IRI with or without angle brackets, a literal with
-    /// escape variants or an explicit `xsd:string` type, an upper-case
-    /// language tag, and the default graph as `""`, `default` or `[]` all
-    /// resolve to the stored form's code. A malformed term raises
-    /// `ValueError`.
-    fn encode(&self, py: Python<'_>, term: &str) -> PyResult<Option<TermCode>> {
-        if let Some(snapshot) = self.reader.snapshot() {
-            return snapshot.encode(term).map_err(py_err);
-        }
-        detached(py, || self.reader.encode(term))
+    /// The code of the term `term`, or [`ABSENT`] when this dictionary does
+    /// not hold it: a code past every dictionary, so the answer can be bound
+    /// to a position as it is, where a term the dictionary lacks matches no
+    /// quad. The inverse of [`decode`](Self::decode), tolerant of spelling:
+    /// an IRI with or without angle brackets, a literal with escape variants
+    /// or an explicit `xsd:string` type, an upper-case language tag, and the
+    /// default graph as `""`, `default` or `[]` all resolve to the stored
+    /// form's code. A malformed term raises `ValueError`.
+    fn encode(&self, py: Python<'_>, term: &str) -> PyResult<TermCode> {
+        let code = match self.reader.snapshot() {
+            Some(snapshot) => snapshot.encode(term).map_err(py_err)?,
+            None => detached(py, || self.reader.encode(term))?,
+        };
+        Ok(code.unwrap_or(ABSENT))
     }
 
     /// [`encode`](Self::encode) over a sequence of terms, in order, in one
     /// GIL-released call. A malformed term raises `ValueError` before any
     /// lookup.
-    fn encode_many(&self, py: Python<'_>, terms: Vec<String>) -> PyResult<Vec<Option<TermCode>>> {
+    fn encode_many(&self, py: Python<'_>, terms: Vec<String>) -> PyResult<Vec<TermCode>> {
         detached(py, || async {
             let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-            self.reader.encode_many(&refs).await
+            let codes = self.reader.encode_many(&refs).await?;
+            Ok(codes
+                .into_iter()
+                .map(|code| code.unwrap_or(ABSENT))
+                .collect())
         })
     }
 

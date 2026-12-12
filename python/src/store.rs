@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use vortex_rdf_core::{Probe, QuadColumn, VortexRdfStore as CoreStore};
+use vortex_rdf_core::{Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
 use vortex_rdf_pull::{Batch, Token, default_lookahead};
 
 use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_chunks};
@@ -113,6 +113,12 @@ impl VortexRdfStore {
 
 #[pymethods]
 impl VortexRdfStore {
+    /// The code `TermDict.encode` answers for a term the store lacks, the
+    /// same as Java's `VortexRdfStore.ABSENT` (2**63 - 1): past every
+    /// dictionary, so at a position or in a keep it matches nothing.
+    #[classattr]
+    const ABSENT: TermCode = crate::dict::ABSENT;
+
     /// Open `path`. A file store is memory-mapped: what stays in RAM is the
     /// operating system's page cache (counted as file-backed RSS) plus at
     /// most 4 MiB of rebuilt dictionary windows per store (anonymous memory),

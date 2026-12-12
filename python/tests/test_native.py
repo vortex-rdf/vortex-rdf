@@ -89,7 +89,7 @@ def test_encode_inverts_decode(vortex_files):
             term = dictionary.decode(code)
             assert term is not None
             assert dictionary.encode(term) == code
-    assert dictionary.encode("<http://ex.org/nobody>") is None
+    assert dictionary.encode("<http://ex.org/nobody>") == VortexRdfStore.ABSENT
     # The default graph is the empty string, a term of the dictionary too.
     assert dictionary.decode(dictionary.encode("")) == ""
 
