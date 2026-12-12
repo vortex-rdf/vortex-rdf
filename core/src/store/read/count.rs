@@ -55,9 +55,9 @@ impl VortexRdfStore {
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
     /// pending file filter evaluates its splits in file order and stops at
-    /// the first that reaches the cap, and an in-memory residual compare a
-    /// count left pending compares its pieces in base row order and stops at
-    /// the first that does. Available on every layout.
+    /// the first that reaches the cap, and an in-memory residual compare not
+    /// yet run walks its zones (or, without zone classes, its pieces) in base
+    /// row order and stops at the first that does. Available on every layout.
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
