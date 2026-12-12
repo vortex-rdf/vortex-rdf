@@ -294,7 +294,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let mut out = vec![[0u8; ROW_BYTES]; page];
                 loop {
                     let window = codes.clone().window(all.len(), None);
-                    let n = store.match_codes(&window, &mut out).unwrap();
+                    let n = store.match_codes(window, &mut out).unwrap();
                     for row in &out[..n] {
                         let spelled = spell(row);
                         assert!(seen.insert(spelled.clone()), "{tag}: repeated row");
@@ -308,7 +308,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 // A probe's own limit under the rows `out` holds takes the fewer.
                 let mut out = vec![[0u8; ROW_BYTES]; 8];
                 let window = codes.clone().window(1, Some(2));
-                let n = store.match_codes(&window, &mut out).unwrap();
+                let n = store.match_codes(window, &mut out).unwrap();
                 let taken: Vec<Quad> = out[..n].iter().map(spell).collect();
                 assert_eq!(
                     taken,
@@ -338,7 +338,7 @@ fn code_patterns_that_cannot_match_are_empty_not_errors() {
     ] {
         let probe = Probe::from(pattern);
         assert_eq!(store.count_many(std::slice::from_ref(&probe)).unwrap(), [0]);
-        assert_eq!(store.match_codes(&probe, &mut out).unwrap(), 0);
+        assert_eq!(store.match_codes(probe, &mut out).unwrap(), 0);
     }
 }
 
@@ -357,7 +357,7 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
         store.term_count().map(|_| ()),
         store.encode("<http://example.org/s1>").map(|_| ()),
         store.count_many(&[bound]).map(|_| ()),
-        store.match_codes(&Probe::default(), &mut out).map(|_| ()),
+        store.match_codes(Probe::default(), &mut out).map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();

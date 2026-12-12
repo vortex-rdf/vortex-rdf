@@ -57,9 +57,11 @@ final class Native {
 			int batchRows, int chunkRows, int chunkBytes, int largeTerm);
 
 	/**
-	 * The rows of {@link #termStreamOpen} read whole now, then sent as it sends them: a term stream's handle.
+	 * The rows of {@link #termStreamOpen} read whole now, sent as it sends them, as their first chunk; its last slot is
+	 * {@code {stream, rows}}: the term stream of the chunks left ({@link #termStreamNext}), {@code 0} when this one
+	 * holds every row, and the read's rows ({@link Payload#stream}, {@link Payload#rows}).
 	 */
-	static native long quadsOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+	static native Object[] quadsOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			int chunkRows, int chunkBytes, int largeTerm);
 
 	/** A term stream's next chunk ({@link Payload}, its last slot null); null at the end. */

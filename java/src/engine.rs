@@ -84,10 +84,12 @@ impl Store {
     }
 
     /// The rows of [`term_stream`](Self::term_stream), in its order, read whole now (core's `probe_rows`) and sent
-    /// as packed payloads under `limits`: one read, which a short match takes faster than the chunked one.
-    pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<TermStream> {
+    /// as packed payloads under `limits`, beside how many there are: one read, which a short match takes faster than
+    /// the chunked one.
+    pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<(TermStream, usize)> {
         let rows = RUNTIME.block_on(self.store.probe_rows(probe))?;
-        Ok(TermStream::whole(rows, self.dict.clone(), limits))
+        let len = rows.len();
+        Ok((TermStream::whole(rows, self.dict.clone(), limits), len))
     }
 
     /// The rows a probe keeps as a stream of their codes, the rows of [`match_codes`](Self::match_codes) in its
@@ -106,9 +108,10 @@ impl Store {
 
     /// The rows a probe keeps, at most `out.len()` of them, one row of `out` each: the `(s, p, o, g)` codes,
     /// eight native-endian bytes apiece. Returns the rows written. Needs a Dictionary store.
-    pub fn match_codes(&self, probe: &Probe, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
+    pub fn match_codes(&self, probe: Probe, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
         let limit = probe.limit.map_or(out.len(), |limit| limit.min(out.len()));
-        let probe = probe.clone().window(probe.offset, Some(limit));
+        let offset = probe.offset;
+        let probe = probe.window(offset, Some(limit));
         let columns = RUNTIME.block_on(self.store.probe_codes(&probe))?;
         Ok(write_rows(&columns, 0, out))
     }

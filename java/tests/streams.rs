@@ -66,7 +66,8 @@ fn term_streams_yield_the_match_in_read_order() {
                         built.name
                     );
                     // Read whole, then sent a payload at a time.
-                    let whole = store.quads(&probe(r), limits).unwrap();
+                    let (whole, rows) = store.quads(&probe(r), limits).unwrap();
+                    assert_eq!(rows, want.len(), "{tag} whole rows");
                     assert_eq!(drain(whole, limits), want, "{tag} whole");
                     for batch_rows in [1, 7, 65_536] {
                         // One row a chunk is a pull per row: small matches hold the case.

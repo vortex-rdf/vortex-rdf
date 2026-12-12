@@ -62,6 +62,16 @@ final class Payload {
 		return terms.length;
 	}
 
+	/** The stream of a whole read's chunks after its first, from that chunk; {@code 0} when it holds every row. */
+	static long stream(Object[] payload) {
+		return ((long[]) payload[4])[0];
+	}
+
+	/** A whole read's rows, from its first chunk. */
+	static int rows(Object[] payload) {
+		return (int) ((long[]) payload[4])[1];
+	}
+
 	/** The codes a lookup's next slice should offer, at most {@code max}. */
 	static int nextSlice(Object[] payload, int max) {
 		return (int) Math.min(max, ((long[]) payload[4])[0]);

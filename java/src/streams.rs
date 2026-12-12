@@ -38,10 +38,7 @@ impl Rows for Codes {
 
 impl Rows for QuadRows {
     fn rows(&self) -> usize {
-        match self {
-            QuadRows::Codes(columns) => columns.first().map_or(0, Buffer::len),
-            QuadRows::Terms(quads) => quads.len(),
-        }
+        self.len()
     }
 }
 

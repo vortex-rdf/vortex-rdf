@@ -265,12 +265,24 @@ public final class VortexRdfStore implements AutoCloseable {
 	List<String[]> quads(Probe probe, int chunkRows, int chunkBytes, int largeTerm) {
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		List<String[]> rows = new ArrayList<>();
-		try (QuadIterator quads = new QuadIterator(openStream(h -> Native.quadsOpen(h, terms, probe.code(0),
-				probe.code(1), probe.code(2), probe.code(3), narrowing, chunkRows, chunkBytes, largeTerm)))) {
-			quads.forEachRemaining(rows::add);
-		}
-		return rows;
+		return call(h -> {
+			Object[] first = Native.quadsOpen(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+					narrowing, chunkRows, chunkBytes, largeTerm);
+			long stream = Payload.stream(first);
+			try {
+				List<String[]> rows = new ArrayList<>(Payload.rows(first));
+				Payload.addQuads(first, rows);
+				Object[] next;
+				while (stream != 0 && (next = Native.termStreamNext(stream)) != null) {
+					Payload.addQuads(next, rows);
+				}
+				return rows;
+			} finally {
+				if (stream != 0) {
+					Native.streamClose(stream);
+				}
+			}
+		});
 	}
 
 	/**

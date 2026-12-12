@@ -264,6 +264,9 @@ fn narrow(mut probe: Probe, narrowing: &mut impl Iterator<Item = jlong>) -> Resu
 /// Native objects the Java side holds by handle and has not freed: term and code streams.
 static OPEN_HANDLES: AtomicI64 = AtomicI64::new(0);
 
+/// The most rows a read hands over: what a Java `ArrayList` holds.
+const MAX_JAVA_LIST: usize = i32::MAX as usize - 8;
+
 /// A size a native call's `int` gives: a negative one is 0, which every size check refuses.
 fn size(value: jint) -> usize {
     usize::try_from(value).unwrap_or(0)
@@ -542,7 +545,9 @@ pub extern "system" fn Java_org_vortexrdf_Native_termStreamOpen<'local>(
     })
 }
 
-/// The rows of `termStreamOpen` read whole now, then sent as it sends them. Returns the stream's handle.
+/// The rows of `termStreamOpen` read whole now, sent as it sends them, as their first chunk; the last slot is
+/// `{stream, rows}`: the term stream of the chunks left ([`Java_org_vortexrdf_Native_termStreamNext`]), `0` when this
+/// one holds every row, and the read's rows. A match that fits one chunk so crosses in this one call.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_quadsOpen<'local>(
     mut env: EnvUnowned<'local>,
@@ -557,11 +562,24 @@ pub extern "system" fn Java_org_vortexrdf_Native_quadsOpen<'local>(
     chunk_rows: jint,
     chunk_bytes: jint,
     large_term: jint,
-) -> jlong {
+) -> JObjectArray<'local, JObject<'local>> {
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let limits = limits(chunk_rows, chunk_bytes, large_term)?;
-        Ok(Stream::Terms(store(h).quads(&probe, limits)?).open())
+        let (mut stream, rows) = store(h).quads(&probe, limits)?;
+        if rows > MAX_JAVA_LIST {
+            return Err("the match has more rows than a Java list holds".into());
+        }
+        let first = stream.next_payload()?.unwrap_or_default();
+        let handle = if first.positions() / 4 < rows {
+            Stream::Terms(stream).open()
+        } else {
+            0
+        };
+        java_payload(env, &first, Some(&[handle, rows as i64])).inspect_err(|_| {
+            // SAFETY: the handle was just opened and never reached the Java side.
+            unsafe { Stream::close(handle) }
+        })
     })
 }
 
@@ -816,6 +834,6 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchCodes<'local>(
     call(&mut env, |env| {
         let out = direct_rows(env, &buf, max_rows, "matchCodes")?;
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
-        Ok(store(h).match_codes(&probe, out)? as jint)
+        Ok(store(h).match_codes(probe, out)? as jint)
     })
 }
