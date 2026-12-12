@@ -104,7 +104,7 @@ export interface ChunkOptions extends ReadOptions {
     columns?: ('s' | 'p' | 'o' | 'g')[];
     /** The most rows a chunk holds; at least 1. @default 8192 */
     batchRows?: number;
-    /** Ends the iteration at the next `next()` once aborted; aborted before the call, the call returns a finished iterable and resolves nothing. */
+    /** Once aborted, the next `next()` throws its `reason`, ending the iteration; aborted before the call, the call throws it and resolves nothing. */
     signal?: AbortSignal;
 }
 
@@ -301,10 +301,12 @@ export class VortexRdfStore {
      * call resolves the match, narrowed by `options` (`ReadOptions`); each
      * `next()` reads or gathers one chunk's rows, so stopping the pulls stops
      * the work. The iterable's `return()` (a `for…of` left early) and
-     * `[Symbol.dispose]` (`using`) free its wasm handle, as does its end; an
-     * aborted `options.signal` ends the iteration at the next `next()`, and
-     * a signal already aborted makes the call return a finished iterable
-     * without resolving the match. The iterable reads the store as it was
+     * `[Symbol.dispose]` (`using`) free its wasm handle, as does its end. Once
+     * `options.signal` aborts, the next `next()` frees the handle and throws
+     * the signal's `reason` (an `AbortError` unless `abort(reason)` gave
+     * another), which ends the iteration; a signal already aborted makes the
+     * call throw it, once the arguments are checked, without resolving the
+     * match. The iterable reads the store as it was
      * when the call was made, freed since or not. `batchRows` below 1, an
      * empty `columns` or an unknown column name throws.
      */
@@ -317,8 +319,8 @@ export class VortexRdfStore {
      * throws from this call; the first probe that fails throws from its
      * `next()` and ends the iteration. The probes run one per `next()`, on
      * the calling thread. Disposal, `options.signal` (an already aborted one
-     * runs no probe) and the store's lifetime work as for
-     * `matchCodeChunks`.
+     * makes the call throw, running no probe) and the store's lifetime work
+     * as for `matchCodeChunks`.
      */
     matchCodesMany(probes: Probe[], options?: { signal?: AbortSignal }): Iterable<CodeColumns | null> & Disposable;
     /**

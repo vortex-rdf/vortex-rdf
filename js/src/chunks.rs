@@ -28,22 +28,17 @@ use crate::resolve_now;
 extern "C" {
     /// Wrap an iterator handle into a synchronous `Iterable` that is also
     /// `Disposable`: each `next()` pulls the handle once, unless `signal` has
-    /// aborted, and the handle is freed at its end, at an error, on
-    /// `return()` and on `[Symbol.dispose]`.
+    /// aborted, when it throws the signal's reason instead; the handle is
+    /// freed at its end, at an error or an abort, on `return()` and on
+    /// `[Symbol.dispose]`.
     #[wasm_bindgen(js_name = makeHandleIterable)]
     fn make_handle_iterable(handle: JsValue, signal: &JsValue) -> JsValue;
 }
 
-/// `handle` as the `Iterable` its call returns, ended early by `signal`
+/// `handle` as the `Iterable` its call returns, stopped by `signal`
 /// (`undefined` for none).
 pub(crate) fn handle_iterable(handle: impl Into<JsValue>, signal: &JsValue) -> JsValue {
     make_handle_iterable(handle.into(), signal)
-}
-
-/// An `Iterable` that has already finished, with no handle under it: what
-/// a call given an already aborted signal returns.
-pub(crate) fn finished_iterable() -> JsValue {
-    make_handle_iterable(JsValue::UNDEFINED, &JsValue::UNDEFINED)
 }
 
 /// `stream`'s next item as `payload` makes it a JS value, or `undefined` at

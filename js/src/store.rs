@@ -19,8 +19,7 @@ use vortex_rdf_core::{
 use wasm_bindgen::prelude::*;
 
 use crate::chunks::{
-    CodeChunks, ProbeAnswers, QuadChunks, columns_object, finished_iterable, handle_iterable,
-    rows_payload,
+    CodeChunks, ProbeAnswers, QuadChunks, columns_object, handle_iterable, rows_payload,
 };
 use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
@@ -400,11 +399,9 @@ impl VortexRdfStore {
             pattern_probe(subject, predicate, object, graph)?,
             options.as_deref(),
         )?;
+        shape.signal.refuse_if_aborted()?;
         if self.dict_snapshot().is_none() {
             return Ok(JsValue::NULL);
-        }
-        if shape.signal.aborted {
-            return Ok(finished_iterable());
         }
         let stream = resolve_now(self.inner.probe_code_chunks(
             &probe,
@@ -423,9 +420,7 @@ impl VortexRdfStore {
     ) -> Result<JsValue, JsValue> {
         let probes = parse_probes(&probes)?;
         let signal = batch_signal(options.as_deref())?;
-        if signal.aborted {
-            return Ok(finished_iterable());
-        }
+        signal.refuse_if_aborted()?;
         let store = self.dict_snapshot().map(|_| self.inner.clone());
         let answers = ProbeAnswers::new(store, probes);
         Ok(handle_iterable(answers, &signal.value))

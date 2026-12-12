@@ -12,6 +12,16 @@ import {
 } from '@vortex-rdf/vortex-rdf-store';
 import { NEW_QUAD, columnArrays, df, drainChunks, ex, nquadsStore } from './support.js';
 
+/** What `call` throws: fails the test when it returns. */
+function thrownBy(call: () => unknown): unknown {
+    try {
+        call();
+    } catch (error) {
+        return error;
+    }
+    throw new Error('the call did not throw');
+}
+
 /** The rows of code columns as `[s, p, o, g]` tuples, in column order. */
 function codeRows(cols: CodeColumns): number[][] {
     return Array.from({ length: cols.length }, (_, i) => [cols.s[i], cols.p[i], cols.o[i], cols.g[i]]);
@@ -367,36 +377,53 @@ describe('matchCodes / termDict gates', () => {
             .toThrow(/keep needs the Dictionary layout/);
     });
 
-    test('an aborted signal ends a chunk iteration and a batch at the next pull', async () => {
+    test('an aborted signal throws its reason at the next pull, which ends the iteration', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const chunking = new AbortController();
         const chunks = store.matchCodeChunks(null, null, null, null, { batchRows: 2, signal: chunking.signal })!;
         const iterator = chunks[Symbol.iterator]();
         expect(iterator.next().value.length).toBe(2);
-        chunking.abort();
+        const reason = new Error('stop reading');
+        chunking.abort(reason);
+        expect(thrownBy(() => iterator.next())).toBe(reason);
         for (let i = 0; i < 2; i++) expect(iterator.next()).toEqual({ done: true, value: undefined });
 
+        // Aborted with no reason given, the signal's own: an `AbortError`.
         const batching = new AbortController();
         const answers = store.matchCodesMany([{}, {}, {}], { signal: batching.signal })[Symbol.iterator]();
         expect(answers.next().done).toBe(false);
         batching.abort();
+        const error = thrownBy(() => answers.next());
+        expect(error).toBe(batching.signal.reason);
+        expect((error as DOMException).name).toBe('AbortError');
         expect(answers.next()).toEqual({ done: true, value: undefined });
+        // A `for…of` stops at the abort with the reason, not a short result.
+        const looping = new AbortController();
+        let pulled = 0;
+        expect(thrownBy(() => {
+            for (const chunk of store.matchCodeChunks(null, null, null, null, { batchRows: 1, signal: looping.signal })!) {
+                pulled += chunk.length;
+                looping.abort(reason);
+            }
+        })).toBe(reason);
+        expect(pulled).toBe(1);
         expect(() => store.matchCodesMany([{}], { signal: true } as unknown as { signal: AbortSignal }))
             .toThrow(TypeError);
     });
 
-    test('a signal aborted before the call returns a finished iterable, once the arguments are checked', async () => {
+    test('a signal aborted before the call makes it throw its reason, once the arguments are checked', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const signal = AbortSignal.abort();
-        const chunks = store.matchCodeChunks(null, null, null, null, { signal })![Symbol.iterator]();
-        expect(chunks.next()).toEqual({ done: true, value: undefined });
-        const answers = store.matchCodesMany([{}, [null, p1, null, null]], { signal })[Symbol.iterator]();
-        expect(answers.next()).toEqual({ done: true, value: undefined });
-        // The arguments are checked first, and `null` still means no codes.
+        const reason = new Error('never started');
+        const signal = AbortSignal.abort(reason);
+        expect(thrownBy(() => store.matchCodeChunks(null, null, null, null, { signal }))).toBe(reason);
+        expect(thrownBy(() => store.matchCodesMany([{}, [null, p1, null, null]], { signal }))).toBe(reason);
+        // The arguments are checked first.
         expect(() => store.matchCodeChunks(null, null, null, null, { batchRows: 0, signal })).toThrow(RangeError);
         expect(() => store.matchCodesMany([{ bogus: 1 } as unknown as Probe], { signal })).toThrow(TypeError);
+        // The signal is checked before a store without codes answers `null`.
         const strings = await nquadsStore({ layout: 'default' });
-        expect(strings.matchCodeChunks(null, null, null, null, { signal })).toBeNull();
+        expect(thrownBy(() => strings.matchCodeChunks(null, null, null, null, { signal }))).toBe(reason);
+        expect(thrownBy(() => strings.matchCodesMany([{}], { signal }))).toBe(reason);
     });
 
     test('an empty match yields no chunk', async () => {

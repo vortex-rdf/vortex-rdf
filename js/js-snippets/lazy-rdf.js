@@ -317,9 +317,10 @@ class QuadStream {
 // item, or `undefined` once there is none. HandleIterator is the synchronous
 // iterator (and its own Iterable) over one handle, and is Disposable: the
 // handle is freed at the end, at the first error, on `return()` (a `for…of`
-// left early) and on `[Symbol.dispose]` (`using`). An aborted `signal` ends
-// the iteration at the next `next()`, before the handle is pulled; with no
-// handle the iteration has already finished.
+// left early) and on `[Symbol.dispose]` (`using`). An aborted `signal` makes
+// the next `next()` free the handle and throw the signal's reason, as
+// `signal.throwIfAborted()` does, so a loop it stops cannot pass for one that
+// ran to the end; with no handle the iteration has finished.
 class HandleIterator {
     constructor(handle, signal) {
         this._handle = handle;
@@ -328,7 +329,11 @@ class HandleIterator {
     [Symbol.iterator]() { return this; }
     next() {
         const handle = this._handle;
-        if (handle === undefined || this._signal?.aborted) return this.return();
+        if (handle === undefined) return this.return();
+        if (this._signal?.aborted) {
+            this._free();
+            throw this._signal.reason;
+        }
         let value;
         try {
             value = handle.next();

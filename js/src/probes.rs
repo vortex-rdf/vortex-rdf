@@ -37,7 +37,7 @@ const RANGE_KEYS: [&str; 2] = ["start", "end"];
 
 /// How a chunked read is cut: the columns each chunk holds, in `(s, p, o, g)`
 /// order, the most rows a chunk holds, and the signal whose abort ends the
-/// iteration.
+/// iteration with its reason.
 pub(crate) struct ChunkShape {
     pub(crate) columns: Vec<QuadColumn>,
     pub(crate) batch_rows: usize,
@@ -48,7 +48,18 @@ pub(crate) struct ChunkShape {
 /// it had already aborted when the options were read.
 pub(crate) struct Signal {
     pub(crate) value: JsValue,
-    pub(crate) aborted: bool,
+    aborted: bool,
+}
+
+impl Signal {
+    /// The signal's `reason` as the error when it had already aborted, as
+    /// `signal.throwIfAborted()` throws it: a call so refused starts no work.
+    pub(crate) fn refuse_if_aborted(&self) -> Result<(), JsValue> {
+        if self.aborted {
+            return Err(Reflect::get(&self.value, &JsValue::from_str("reason"))?);
+        }
+        Ok(())
+    }
 }
 
 /// The probe of `match`, `getQuads`, `matchCodes` and `countQuads`: the

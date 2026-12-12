@@ -1670,8 +1670,9 @@ machine's parallelism, and at least 64). `match_codes_many` answers through
 an iterator, one probe's answer per pull, `count_quads_many` as a list and
 Java's `countMany` as an array. The JS bindings run a batch sequentially on
 wasm's single thread: `matchCodesMany` answers one probe per pull of its
-iterable, checking the `AbortSignal` its options may carry before each pull,
-and `countQuadsMany` answers an array, the counts joined in input order.
+iterable, checking the `AbortSignal` its options may carry before each pull
+and throwing its reason once it has aborted, and `countQuadsMany` answers an
+array, the counts joined in input order.
 
 ### 16.4 Predicates and the dictionary handle
 
