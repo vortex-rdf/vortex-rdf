@@ -1,5 +1,6 @@
 package org.vortexrdf;
 
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -36,7 +37,8 @@ import java.util.function.LongUnaryOperator;
  * <p>Failures are unchecked and typed by their cause: a malformed argument, a malformed term included (its message
  * names the position, as {@code pattern subject: ...}), raises {@link IllegalArgumentException}; a file that cannot be
  * opened or read raises {@link java.io.UncheckedIOException}; a call the store cannot serve, such as a code or a keep on
- * a store without a term dictionary, and any other failure of the native library raise {@link VortexException}.
+ * a store without a term dictionary, and any other failure of the native library raise {@link VortexException}. A read
+ * given a {@link CancelToken} throws {@link java.util.concurrent.CancellationException} once the token is cancelled.
  *
  * <p>Thread safe: any number of threads may query one store. {@link #close()} waits for the calls in progress and
  * later calls raise {@link IllegalStateException}. The native library is located as described in {@code Native}.
@@ -227,23 +229,81 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param probe the pattern and what to keep of its match
 	 */
 	public long count(Probe probe) {
-		String[] terms = probe.terms();
-		long[] narrowing = probe.narrowing();
-		return callLong(h -> Native.count(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
-				narrowing));
+		return count(probe, null);
 	}
 
 	/**
-	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted, and
-	 * they are counted together: a file store reads what they need at once.
+	 * {@return {@link #count(Probe)}, counted racing a cancel token}
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param cancel the token the count races, or {@code null} for none
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the count is
+	 */
+	public long count(Probe probe, CancelToken cancel) {
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		long token = CancelToken.handle(cancel);
+		try {
+			return callLong(h -> Native.count(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+					narrowing, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
+	}
+
+	/**
+	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted. Each
+	 * is then counted as a task of its own, so the probes spread over the library's threads and a file store overlaps
+	 * their reads, with at most a lookahead of them running at a time: twice the machine's processors, and at least 64
+	 * ({@link #countMany(List, int, CancelToken)} sets it). The first probe in their order whose count fails throws, and
+	 * the probes after it are dropped.
 	 *
 	 * @param probes the probes; none null
 	 */
 	public long[] countMany(List<Probe> probes) {
+		return countMany(probes, null);
+	}
+
+	/**
+	 * {@return {@link #countMany(List)}, the batch counted as one read racing a cancel token}
+	 *
+	 * @param probes the probes; none null
+	 * @param cancel the token the batch races, or {@code null} for none; a cancel drops every probe in flight
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before every probe is counted
+	 */
+	public long[] countMany(List<Probe> probes, CancelToken cancel) {
+		return countBatch(probes, 0, cancel);
+	}
+
+	/**
+	 * {@return {@link #countMany(List, CancelToken)} with at most {@code lookahead} probes running at a time} A probe's
+	 * count waiting for an earlier one to be taken holds its place, so at most twice that many probes are running or
+	 * counted at once.
+	 *
+	 * @param probes the probes; none null
+	 * @param lookahead the most probes running at a time, at least 1
+	 * @param cancel the token the batch races, or {@code null} for none
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before every probe is counted
+	 */
+	public long[] countMany(List<Probe> probes, int lookahead, CancelToken cancel) {
+		if (lookahead < 1) {
+			throw new IllegalArgumentException(
+					"lookahead must be at least 1: the probes a batch keeps in flight, and the answers it keeps waiting");
+		}
+		return countBatch(probes, lookahead, cancel);
+	}
+
+	/** {@link #countMany(List, int, CancelToken)} with the library's default lookahead for 0. */
+	private long[] countBatch(List<Probe> probes, int lookahead, CancelToken cancel) {
 		List<Probe> checked = List.copyOf(probes);
 		String[] terms = Probe.terms(checked);
 		long[] specs = Probe.specs(checked);
-		return call(h -> Native.countMany(h, terms, specs));
+		long token = CancelToken.handle(cancel);
+		try {
+			return call(h -> Native.countMany(h, terms, specs, lookahead, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
 	}
 
 	/**
@@ -305,15 +365,31 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return an iterator over the rows kept
 	 */
 	public QuadIterator iterateQuads(Probe probe, int batchRows) {
-		checkBatchRows(batchRows);
-		return iterate(probe, batchRows, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES, Payload.LARGE_TERM);
+		return iterateQuads(probe, batchRows, null);
 	}
 
-	private QuadIterator iterate(Probe probe, int batchRows, int chunkRows, int chunkBytes, int largeTerm) {
+	/**
+	 * {@link #iterateQuads(Probe, int)} racing a cancel token: the match, and the read of each chunk. Once the token is
+	 * cancelled, the iterator's next read of a chunk throws, and the iteration ends there.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param batchRows the most rows read at a time, at least 1
+	 * @param cancel the token the reads race, or {@code null} for none
+	 * @return an iterator over the rows kept
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the match is
+	 */
+	public QuadIterator iterateQuads(Probe probe, int batchRows, CancelToken cancel) {
+		checkBatchRows(batchRows);
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		return new QuadIterator(openStream(h -> Native.termStreamOpen(h, terms, probe.code(0), probe.code(1),
-				probe.code(2), probe.code(3), narrowing, batchRows, chunkRows, chunkBytes, largeTerm)));
+		long token = CancelToken.handle(cancel);
+		try {
+			return new QuadIterator(openStream(h -> Native.termStreamOpen(h, terms, probe.code(0), probe.code(1),
+					probe.code(2), probe.code(3), narrowing, batchRows, Payload.CHUNK_ROWS, Payload.CHUNK_BYTES,
+					Payload.LARGE_TERM, token)));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
 	}
 
 	/**
@@ -339,11 +415,30 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the codes of the rows kept, a chunk at a time
 	 */
 	public CodeChunks matchCodeChunks(Probe probe, int batchRows) {
+		return matchCodeChunks(probe, batchRows, null);
+	}
+
+	/**
+	 * {@link #matchCodeChunks(Probe, int)} racing a cancel token: the match, and the read of each chunk. Once the token
+	 * is cancelled, the chunks' next read of a chunk throws, and the read ends there.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param batchRows the most rows read at a time, at least 1
+	 * @param cancel the token the reads race, or {@code null} for none
+	 * @return the codes of the rows kept, a chunk at a time
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the match is
+	 */
+	public CodeChunks matchCodeChunks(Probe probe, int batchRows, CancelToken cancel) {
 		checkBatchRows(batchRows);
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, terms, probe.code(0), probe.code(1),
-				probe.code(2), probe.code(3), narrowing, batchRows)));
+		long token = CancelToken.handle(cancel);
+		try {
+			return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, terms, probe.code(0), probe.code(1),
+					probe.code(2), probe.code(3), narrowing, batchRows, token)));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
 	}
 
 	/**
@@ -362,14 +457,33 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the number of rows written
 	 */
 	public int matchCodes(Probe probe, ByteBuffer out, int maxRows) {
+		return matchCodes(probe, out, maxRows, null);
+	}
+
+	/**
+	 * {@link #matchCodes(Probe, ByteBuffer, int)} read racing a cancel token.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param out a writable direct buffer in native byte order of at least {@code maxRows * ROW_BYTES} bytes
+	 * @param maxRows the most rows to write, not negative
+	 * @param cancel the token the read races, or {@code null} for none
+	 * @return the number of rows written
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
+	 */
+	public int matchCodes(Probe probe, ByteBuffer out, int maxRows, CancelToken cancel) {
 		checkCodeBuffer(out, maxRows);
 		if (maxRows < 0) {
 			throw new IllegalArgumentException("maxRows must not be negative");
 		}
 		String[] terms = probe.terms();
 		long[] narrowing = probe.narrowing();
-		return callInt(h -> Native.matchCodes(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
-				narrowing, out, maxRows));
+		long token = CancelToken.handle(cancel);
+		try {
+			return callInt(h -> Native.matchCodes(h, terms, probe.code(0), probe.code(1), probe.code(2),
+					probe.code(3), narrowing, out, maxRows, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
 	}
 
 	private static void checkBatchRows(int batchRows) {

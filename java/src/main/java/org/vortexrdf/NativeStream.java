@@ -14,8 +14,6 @@ import java.util.function.LongFunction;
  * interleave rows but never reach a freed stream. Lock order: the store's lock, then this.
  */
 final class NativeStream {
-	private static final Cleaner CLEANER = Cleaner.create();
-
 	private final VortexRdfStore store;
 	private long handle;
 	private Cleaner.Cleanable cleanable;
@@ -29,7 +27,7 @@ final class NativeStream {
 
 	/** Frees this stream when {@code iterator}, which reads it, becomes unreachable unclosed. */
 	void freeWith(Object iterator) {
-		cleanable = CLEANER.register(iterator, this::free);
+		cleanable = Native.CLEANER.register(iterator, this::free);
 	}
 
 	/**

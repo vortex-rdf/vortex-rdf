@@ -1,10 +1,13 @@
 package org.vortexrdf;
 
+import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 
 /**
  * The native methods of {@code libvortex_rdf_jni}, one JNI function each; the public classes check their
- * arguments and hold the handle. A handle is the address of a native store and is never used after close.
+ * arguments and hold the handle. A handle is the address of a native store and is never used after close. A read
+ * that takes a {@code token} races the {@link CancelToken} whose handle it is, or none for 0, and throws
+ * {@link java.util.concurrent.CancellationException} once that is cancelled.
  * <p>
  * The library is found, in this order, at the path in the system property {@code vortexrdf.library}, at the path
  * in the environment variable {@code VORTEX_RDF_JNI_LIB}, as the copy the jar carries for this platform, or by
@@ -16,6 +19,9 @@ final class Native {
 	static {
 		NativeLibrary.load();
 	}
+
+	/** Frees the native objects whose Java owner became unreachable unclosed: streams and cancel tokens. */
+	static final Cleaner CLEANER = Cleaner.create();
 
 	private Native() {
 	}
@@ -34,16 +40,17 @@ final class Native {
 	 * Each probe's count, in their order. Probes cross as {@link Probe#terms(java.util.List)} and
 	 * {@link Probe#specs(java.util.List)} give them: four terms per probe (N-Triples spellings; null unless that
 	 * position binds a term, "" the default graph), or no array when none binds one, beside the specs, one after
-	 * another.
+	 * another. At most {@code lookahead} probes run at a time, the library's default for 0.
 	 */
-	static native long[] countMany(long handle, String[] terms, long[] specs);
+	static native long[] countMany(long handle, String[] terms, long[] specs, int lookahead, long token);
 
 	/**
 	 * One probe's count. A probe a read takes alone crosses as its four terms, as {@link #countMany} takes them (no
 	 * array when it binds none), its four codes ({@code s}, {@code p}, {@code o}, {@code g}; negative where it binds
 	 * none) and its narrowing ({@link Probe#narrowing}: offset, limit and keeps; no array when it narrows nothing).
 	 */
-	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing);
+	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			long token);
 
 	/** The native objects held by handle and not yet freed, in this process: term and code streams. */
 	static native long openHandles();
@@ -54,7 +61,7 @@ final class Native {
 	 * over {@code largeTerm} bytes crossing on their own; its handle.
 	 */
 	static native long termStreamOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			int batchRows, int chunkRows, int chunkBytes, int largeTerm);
+			int batchRows, int chunkRows, int chunkBytes, int largeTerm, long token);
 
 	/**
 	 * The rows of {@link #termStreamOpen} read whole now, sent as it sends them, as their first chunk; its last slot is
@@ -72,7 +79,7 @@ final class Native {
 	 * time; its handle.
 	 */
 	static native long codeStreamOpen(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			int batchRows);
+			int batchRows, long token);
 
 	/** Writes a code stream's next rows, up to {@code maxRows}, as {@link #matchCodes} does; 0 at the end. */
 	static native int codeStreamNext(long stream, ByteBuffer out, int maxRows);
@@ -113,5 +120,17 @@ final class Native {
 	 * from the start of the direct buffer; the rows written.
 	 */
 	static native int matchCodes(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
-			ByteBuffer out, int maxRows);
+			ByteBuffer out, int maxRows, long token);
+
+	/** A new native cancel token; its handle, which {@link #tokenClose} frees once. */
+	static native long tokenOpen();
+
+	/** Cancels a token: the reads racing it stop at their next await, and a read given it later refuses to start. */
+	static native void tokenCancel(long token);
+
+	/** Whether a token was cancelled. */
+	static native boolean tokenCancelled(long token);
+
+	/** Frees a token's handle; the reads and streams that took the token keep it. */
+	static native void tokenClose(long token);
 }

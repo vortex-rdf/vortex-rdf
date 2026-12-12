@@ -10,6 +10,7 @@ use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{IndexType, LayoutStrategy, Probe, RawQuad, VortexRdfStore};
 use vortex_rdf_jni::payload::{Limits, Payload};
 use vortex_rdf_jni::streams::TermStream;
+use vortex_rdf_pull::Pulled;
 
 pub type Quad = [String; 4];
 
@@ -270,17 +271,27 @@ pub fn payload_rows(payload: &Payload) -> Vec<Quad> {
         .collect()
 }
 
+/// The answer of a read raced with no token, or with one never cancelled.
+pub fn done<T>(pulled: Pulled<T>) -> T {
+    match pulled {
+        Pulled::Done(answer) => answer,
+        Pulled::Cancelled => panic!("a read no one cancelled was cancelled"),
+    }
+}
+
 /// Every row a term stream opened with `limits` sends, each payload holding whole rows, at least one and at
 /// most `limits.rows`; checks that an ended stream stays ended.
 pub fn drain(mut stream: TermStream, limits: Limits) -> Vec<Quad> {
     let mut rows = Vec::new();
-    while let Some(payload) = stream.next_payload().expect("read a payload") {
+    while let Some(payload) = done(stream.next_payload()).expect("read a payload") {
         let held = payload.positions() / 4;
         assert!((1..=limits.rows).contains(&held), "{held} rows");
         rows.extend(payload_rows(&payload));
     }
     assert!(
-        stream.next_payload().expect("read past the end").is_none(),
+        done(stream.next_payload())
+            .expect("read past the end")
+            .is_none(),
         "an ended stream stays ended"
     );
     rows

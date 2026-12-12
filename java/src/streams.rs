@@ -1,12 +1,15 @@
 //! A match read a chunk at a time, for the Java side: sent as packed payloads ([`TermStream`]) or as rows of codes
 //! ([`CodeStream`]), each taking its rows through a [`Cursor`]. A stream owns what it reads (the chunks of core's
-//! probe read), so it lives on after the store handle that opened it is dropped.
+//! probe read), so it lives on after the store handle that opened it is dropped. A stream opened with a cancel token
+//! races it at each pull of a chunk: a cancel lands there, and the stream, its chunks dropped, is spent after.
 
 use futures::stream::{BoxStream, StreamExt};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{
     CodeChunkStream, DictReader, QuadRows, QuadRowsStream, Result, TermCode, VortexRdfError,
 };
+
+use vortex_rdf_pull::{Pulled, Token, pull_next};
 
 use crate::RUNTIME;
 use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shared, write_rows};
@@ -15,10 +18,12 @@ use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shar
 type Codes = [Buffer<TermCode>; 4];
 
 /// Rows taken a chunk at a time: the chunk being taken and its first row not taken yet, beside the chunks not pulled
-/// yet. Once every row was taken it holds nothing.
+/// yet and the token each pull races. Once every row was taken it holds nothing.
 struct Cursor<C> {
-    /// The chunks not pulled yet; `None` once the last was.
+    /// The chunks not pulled yet; `None` once the last was, or once a pull was cancelled.
     chunks: Option<BoxStream<'static, Result<C>>>,
+    /// The token each pull of a chunk races; `None` for pulls nothing cancels.
+    token: Option<Token>,
     /// The chunk being taken.
     chunk: Option<C>,
     /// The chunk's first row not taken yet.
@@ -42,11 +47,12 @@ impl Rows for QuadRows {
     }
 }
 
-impl<C: Rows> Cursor<C> {
-    /// The rows of `chunks`, pulled as they are taken.
-    fn pulling(chunks: BoxStream<'static, Result<C>>) -> Self {
+impl<C: Rows + Send + 'static> Cursor<C> {
+    /// The rows of `chunks`, pulled as they are taken, each pull racing `token`.
+    fn pulling(chunks: BoxStream<'static, Result<C>>, token: Option<Token>) -> Self {
         Cursor {
             chunks: Some(chunks),
+            token,
             chunk: None,
             at: 0,
         }
@@ -56,6 +62,7 @@ impl<C: Rows> Cursor<C> {
     fn of(chunk: C) -> Self {
         Cursor {
             chunks: None,
+            token: None,
             chunk: Some(chunk),
             at: 0,
         }
@@ -65,32 +72,39 @@ impl<C: Rows> Cursor<C> {
     fn spent() -> Self {
         Cursor {
             chunks: None,
+            token: None,
             chunk: None,
             at: 0,
         }
     }
 
     /// What `take` makes of the current chunk from its first row not taken (some are left), beside the rows it took
-    /// (at least one); the next chunk is pulled once the current one is spent. `None` once every row was taken:
-    /// what the cursor held goes then, not when it is dropped.
-    fn take<T>(&mut self, take: impl FnOnce(&C, usize) -> Result<(T, usize)>) -> Result<Option<T>> {
+    /// (at least one); the next chunk is pulled once the current one is spent, racing the cursor's token. `None`
+    /// once every row was taken: what the cursor held goes then, not when it is dropped. A cancelled pull has dropped
+    /// the chunks not pulled yet, so the cursor answers `None` after it.
+    fn take<T>(
+        &mut self,
+        take: impl FnOnce(&C, usize) -> Result<(T, usize)>,
+    ) -> Pulled<Result<Option<T>>> {
         loop {
             if let Some(chunk) = &self.chunk
                 && self.at < chunk.rows()
             {
-                let (taken, rows) = take(chunk, self.at)?;
-                self.at += rows;
-                return Ok(Some(taken));
+                return Pulled::Done(take(chunk, self.at).map(|(taken, rows)| {
+                    self.at += rows;
+                    Some(taken)
+                }));
             }
-            let pulled = match &mut self.chunks {
-                Some(chunks) => RUNTIME.block_on(chunks.next()).transpose()?,
-                None => None,
+            let pulled = match pull_next(&RUNTIME, self.token.as_ref(), &mut self.chunks) {
+                Pulled::Done(pulled) => pulled,
+                Pulled::Cancelled => return Pulled::Cancelled,
             };
             match pulled {
-                Some(chunk) => (self.chunk, self.at) = (Some(chunk), 0),
+                Some(Ok(chunk)) => (self.chunk, self.at) = (Some(chunk), 0),
+                Some(Err(error)) => return Pulled::Done(Err(error)),
                 None => {
                     *self = Cursor::spent();
-                    return Ok(None);
+                    return Pulled::Done(Ok(None));
                 }
             }
         }
@@ -110,13 +124,15 @@ pub struct TermStream {
 }
 
 impl TermStream {
-    /// A stream of the chunks `chunks` yields, sent under `limits`; `dict` is the store's dictionary.
+    /// A stream of the chunks `chunks` yields, each pull racing `token`, sent under `limits`; `dict` is the store's
+    /// dictionary.
     pub(crate) fn pulling(
         chunks: QuadRowsStream,
         dict: Option<DictReader>,
         limits: Limits,
+        token: Option<Token>,
     ) -> Self {
-        Self::new(Cursor::pulling(chunks), dict, limits)
+        Self::new(Cursor::pulling(chunks, token), dict, limits)
     }
 
     /// A stream of `rows`, read already, sent under `limits`; `dict` is the store's dictionary.
@@ -132,8 +148,8 @@ impl TermStream {
         }
     }
 
-    /// The next payload; `None` once every row was sent.
-    pub fn next_payload(&mut self) -> Result<Option<Payload>> {
+    /// The next payload; `None` once every row was sent, or after a cancelled pull.
+    pub fn next_payload(&mut self) -> Pulled<Result<Option<Payload>>> {
         let (dict, pace) = (&self.dict, &mut self.pace);
         let limits = pace.limits();
         self.rows.take(|chunk, at| {
@@ -160,22 +176,23 @@ impl TermStream {
 pub struct CodeStream(Cursor<Codes>);
 
 impl CodeStream {
-    /// A stream of the code chunks `chunks` yields, each of all four columns.
-    pub(crate) fn pulling(chunks: CodeChunkStream) -> Self {
-        CodeStream(Cursor::pulling(four_columns(chunks)))
+    /// A stream of the code chunks `chunks` yields, each of all four columns, each pull racing `token`.
+    pub(crate) fn pulling(chunks: CodeChunkStream, token: Option<Token>) -> Self {
+        CodeStream(Cursor::pulling(four_columns(chunks), token))
     }
 
     /// Writes up to `out.len()` rows, each its `(s, p, o, g)` codes, eight native-endian bytes apiece; returns
-    /// the rows written, 0 once every row was (or when `out` holds no row).
-    pub fn next(&mut self, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
+    /// the rows written, 0 once every row was, after a cancelled pull, or when `out` holds no row.
+    pub fn next(&mut self, out: &mut [[u8; ROW_BYTES]]) -> Pulled<Result<usize>> {
         if out.is_empty() {
-            return Ok(0);
+            return Pulled::Done(Ok(0));
         }
-        let written = self.0.take(|columns, at| {
-            let rows = write_rows(columns, at, out);
-            Ok((rows, rows))
-        })?;
-        Ok(written.unwrap_or(0))
+        self.0
+            .take(|columns, at| {
+                let rows = write_rows(columns, at, out);
+                Ok((rows, rows))
+            })
+            .map(|written| written.map(|rows| rows.unwrap_or(0)))
     }
 }
 

@@ -100,7 +100,7 @@ store.countMany(List.of(names, Probe.of(alice, null, null, null)));  // long[], 
 
 - `offset(rows)` and `limit(rows)` cut the match after its keeps: the rows of one probe come in the same order on every call, so windows page through it.
 - `keep(position, codes...)` keeps the rows whose code at that position is one of the codes, and `keepRange(position, start, end)` those whose code is from `start` to `end`, exclusive: a term kind (`TermDictionary.ranges()`) is one such range. Keeps need a store with a term dictionary and apply in order.
-- `countMany` counts several probes in one call; a file store reads what they need at once. Every probe is checked before any is counted.
+- `countMany` counts several probes in one call, each as a task of its own on the library's threads, so a file store overlaps their reads. Every probe is checked before any is counted. At most a lookahead of them run at a time, twice the processors and at least 64 by default; `countMany(probes, lookahead, cancel)` sets a smaller one for heavy scan probes.
 
 ## Term codes (low-level)
 
@@ -164,6 +164,21 @@ try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  /
 The probe is checked and matched when `iterateQuads` is called, so a malformed term raises there; the rows are read as the iterator is pulled, at most `batchRows` at a time: a smaller batch brings the first rows sooner, at the cost of more native calls over the whole match. `matchCodeChunks`, shown under [Term codes](#term-codes-low-level), does the same for the rows' codes: each `next(out, maxRows)` writes the next rows into the buffer as `matchCodes` writes them, and returns 0 once the match is spent.
 
 Both read a match in the order `quads` and `matchCodes` return it: base row order, `(s, p, o, g)`, except on a pattern a `secondary-by-copy` index serves, read in that index's order (a predicate's rows by object, then subject). The order is the same on every call, and a probe's keeps and window apply to it.
+
+## Cancelling reads
+
+```java
+import org.vortexrdf.CancelToken;
+
+CancelToken cancel = new CancelToken();
+long[] counts = store.countMany(probes, 64, cancel);       // every read a query makes can share one token
+try (QuadIterator rows = store.iterateQuads(names, 65_536, cancel)) {
+    // ...
+}
+cancel.cancel();                                         // from any thread: the reads racing it stop
+```
+
+`count`, `countMany`, `matchCodes`, `iterateQuads` and `matchCodeChunks` take a `CancelToken`, one token serving any number of reads, of any stores, on any threads. Once it is cancelled, a read waiting for data stops there (on file, at the next split boundary) and throws `java.util.concurrent.CancellationException`, a `countMany` dropping every probe in flight; an iterator throws so at its next chunk and then answers no more rows; and a read given the token later throws before it reads. A result already complete is returned. Without a token, or with `null`, a read runs on the calling thread, unraced.
 
 ## Threads, memory and lifetime
 
