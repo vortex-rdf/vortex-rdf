@@ -263,6 +263,8 @@ class VortexRdfStoreTest {
 			}
 			ByteBuffer good = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
 			assertThrows(IllegalArgumentException.class, () -> store.matchCodes(-1, -1, -1, -1, -1, good, 2));
+			assertThrows(IllegalArgumentException.class, () -> store.matchCodes(-1, -1, -1, -1, 0, good, -1));
+			assertThrows(IllegalArgumentException.class, () -> store.matchCodeChunks(-1, -1, -1, -1, 0));
 		}
 		assertThrows(UncheckedIOException.class, () -> VortexRdfStore.open(fixtures.resolve("missing.vortex")));
 	}

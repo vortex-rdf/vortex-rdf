@@ -240,12 +240,15 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the count is
 	 */
 	public long count(Probe probe, CancelToken cancel) {
-		String[] terms = probe.terms();
-		long[] narrowing = probe.narrowing();
+		return nativeCount(probe.terms(), probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				probe.narrowing(), cancel);
+	}
+
+	/** {@link #count(Probe, CancelToken)} of a probe given as its terms, codes and narrowing. */
+	private long nativeCount(String[] terms, long s, long p, long o, long g, long[] narrowing, CancelToken cancel) {
 		long token = CancelToken.handle(cancel);
 		try {
-			return callLong(h -> Native.count(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
-					narrowing, token));
+			return callLong(h -> Native.count(h, terms, s, p, o, g, narrowing, token));
 		} finally {
 			Reference.reachabilityFence(cancel);
 		}
@@ -429,13 +432,18 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the match is
 	 */
 	public CodeChunks matchCodeChunks(Probe probe, int batchRows, CancelToken cancel) {
+		return nativeCodeStream(probe.terms(), probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				probe.narrowing(), batchRows, cancel);
+	}
+
+	/** {@link #matchCodeChunks(Probe, int, CancelToken)} of a probe given as its terms, codes and narrowing. */
+	private CodeChunks nativeCodeStream(String[] terms, long s, long p, long o, long g, long[] narrowing,
+			int batchRows, CancelToken cancel) {
 		checkBatchRows(batchRows);
-		String[] terms = probe.terms();
-		long[] narrowing = probe.narrowing();
 		long token = CancelToken.handle(cancel);
 		try {
-			return new CodeChunks(openStream(h -> Native.codeStreamOpen(h, terms, probe.code(0), probe.code(1),
-					probe.code(2), probe.code(3), narrowing, batchRows, token)));
+			return new CodeChunks(
+					openStream(h -> Native.codeStreamOpen(h, terms, s, p, o, g, narrowing, batchRows, token)));
 		} finally {
 			Reference.reachabilityFence(cancel);
 		}
@@ -471,16 +479,20 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the read is done
 	 */
 	public int matchCodes(Probe probe, ByteBuffer out, int maxRows, CancelToken cancel) {
+		return nativeMatchCodes(probe.terms(), probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+				probe.narrowing(), out, maxRows, cancel);
+	}
+
+	/** {@link #matchCodes(Probe, ByteBuffer, int, CancelToken)} of a probe given as its terms, codes and narrowing. */
+	private int nativeMatchCodes(String[] terms, long s, long p, long o, long g, long[] narrowing, ByteBuffer out,
+			int maxRows, CancelToken cancel) {
 		checkCodeBuffer(out, maxRows);
 		if (maxRows < 0) {
 			throw new IllegalArgumentException("maxRows must not be negative");
 		}
-		String[] terms = probe.terms();
-		long[] narrowing = probe.narrowing();
 		long token = CancelToken.handle(cancel);
 		try {
-			return callInt(h -> Native.matchCodes(h, terms, probe.code(0), probe.code(1), probe.code(2),
-					probe.code(3), narrowing, out, maxRows, token));
+			return callInt(h -> Native.matchCodes(h, terms, s, p, o, g, narrowing, out, maxRows, token));
 		} finally {
 			Reference.reachabilityFence(cancel);
 		}
@@ -545,6 +557,10 @@ public final class VortexRdfStore implements AutoCloseable {
 		return iterateQuads(Probe.of(s, p, o, g), batchRows);
 	}
 
+	// The code shortcuts below answer as their Probe forms do, but send their codes to the native call without building
+	// a Probe: an engine joining through the store makes millions of these calls a query mix, and the probe's objects
+	// cost about a tenth of a small window's read.
+
 	/**
 	 * {@return {@link #count(Probe)} of {@link Probe#ofCodes}{@code (s, p, o, g)}} With every position free it is the
 	 * store's size, on every layout.
@@ -555,7 +571,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @param g the graph's code, or negative for any
 	 */
 	public long countCodes(long s, long p, long o, long g) {
-		return count(Probe.ofCodes(s, p, o, g));
+		return nativeCount(null, Probe.orNone(s), Probe.orNone(p), Probe.orNone(o), Probe.orNone(g), null, null);
 	}
 
 	/**
@@ -568,7 +584,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the matching quads' codes, a chunk at a time; close them, or drain them, when done
 	 */
 	public CodeChunks matchCodeChunks(long s, long p, long o, long g) {
-		return matchCodeChunks(Probe.ofCodes(s, p, o, g));
+		return matchCodeChunks(s, p, o, g, DEFAULT_BATCH_ROWS);
 	}
 
 	/**
@@ -582,7 +598,8 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the matching quads' codes, a chunk at a time; close them, or drain them, when done
 	 */
 	public CodeChunks matchCodeChunks(long s, long p, long o, long g, int batchRows) {
-		return matchCodeChunks(Probe.ofCodes(s, p, o, g), batchRows);
+		return nativeCodeStream(null, Probe.orNone(s), Probe.orNone(p), Probe.orNone(o), Probe.orNone(g), null,
+				batchRows, null);
 	}
 
 	/**
@@ -599,7 +616,8 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * @return the number of rows written
 	 */
 	public int matchCodes(long s, long p, long o, long g, long offset, ByteBuffer out, int maxRows) {
-		return matchCodes(Probe.ofCodes(s, p, o, g).offset(offset), out, maxRows);
+		return nativeMatchCodes(null, Probe.orNone(s), Probe.orNone(p), Probe.orNone(o), Probe.orNone(g),
+				Probe.offsetNarrowing(offset), out, maxRows, null);
 	}
 
 	/** Refuses a buffer codes cannot be written into: not writable, direct and native-order, or under maxRows rows. */

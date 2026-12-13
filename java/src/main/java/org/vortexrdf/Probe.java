@@ -98,7 +98,7 @@ public final class Probe {
 	}
 
 	/** {@return {@code code}, or {@link VortexRdfStore#NONE}, a free position, for any negative one} */
-	private static long orNone(long code) {
+	static long orNone(long code) {
 		return Math.max(code, VortexRdfStore.NONE);
 	}
 
@@ -185,10 +185,15 @@ public final class Probe {
 	 * @throws IllegalArgumentException if {@code rows} is negative
 	 */
 	public Probe offset(long rows) {
+		return new Probe(terms, codes, keeps, keepCount, checkedOffset(rows), limit);
+	}
+
+	/** {@return {@code rows}, refused when negative} */
+	private static long checkedOffset(long rows) {
 		if (rows < 0) {
 			throw new IllegalArgumentException("offset must not be negative: " + rows);
 		}
-		return new Probe(terms, codes, keeps, keepCount, rows, limit);
+		return rows;
 	}
 
 	/**
@@ -288,6 +293,20 @@ public final class Probe {
 	 * and keeps; null when it narrows nothing, with no offset, limit or keep}
 	 */
 	long[] narrowing() {
+		return narrowing(offset, limit, keeps, keepCount);
+	}
+
+	/**
+	 * {@return the {@link #narrowing()} of {@link #ofCodes}{@code (...).offset(rows)}, built without a probe: what the
+	 * store's code shortcuts send}
+	 *
+	 * @throws IllegalArgumentException if {@code rows} is negative
+	 */
+	static long[] offsetNarrowing(long rows) {
+		return narrowing(checkedOffset(rows), NO_LIMIT, NO_KEEPS, 0);
+	}
+
+	private static long[] narrowing(long offset, long limit, long[] keeps, int keepCount) {
 		if (offset == 0 && limit == NO_LIMIT && keepCount == 0) {
 			return null;
 		}
