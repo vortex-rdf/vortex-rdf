@@ -49,6 +49,8 @@ compile_error!(
      and wasm32-unknown-unknown without default features. Enable `file-io` for a native build."
 );
 
+#[cfg(feature = "blocking")]
+pub mod blocking;
 pub mod columns;
 pub mod common;
 pub mod counters;

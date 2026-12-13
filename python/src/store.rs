@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
+use vortex_rdf_core::blocking::{Batch, Token, default_lookahead};
 use vortex_rdf_core::{Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
-use vortex_rdf_pull::{Batch, Token, default_lookahead};
 
 use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_chunks};
 use crate::dict::TermDict;

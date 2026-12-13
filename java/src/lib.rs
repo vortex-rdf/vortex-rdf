@@ -31,8 +31,8 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use payload::{Limits, Pace, Payload, ROW_BYTES};
 use streams::{CodeStream, TermStream};
+use vortex_rdf_core::blocking::{Pulled, Token, default_lookahead};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot, VortexRdfError};
-use vortex_rdf_pull::{Pulled, Token, default_lookahead};
 
 /// One runtime for every store of the process, as in the Python bindings: a store's reads are async, the
 /// caller's threads block on them.

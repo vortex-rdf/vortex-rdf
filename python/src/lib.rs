@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use vortex_rdf_core::VortexRdfError as CoreError;
-use vortex_rdf_pull::{Pulled, Token, pull};
+use vortex_rdf_core::blocking::{Pulled, Token, pull};
 
 // Each exception's module is the extension's import path, as each class's is:
 // pickle finds the exception there, and a traceback names it as it is imported.

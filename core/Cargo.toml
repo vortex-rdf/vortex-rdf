@@ -82,6 +82,11 @@ file-io = [
 # Opt-in: let a binary that depends on this crate have it install mimalloc as
 # the process's global allocator, instead of picking one itself.
 mimalloc = ["dep:mimalloc"]
+# Opt-in: the `blocking` module, how a binding that calls from its own threads
+# (Python's, Java's) waits for the async reads: cancel tokens, cancellable pulls
+# and bounded probe batches on a tokio runtime. Needs no dependency core lacks;
+# off by default, so the wasm build and the CLI never compile it.
+blocking = []
 # Opt-in: derive `clap::ValueEnum` on the builder/layout/index strategy enums,
 # so a CLI can take them as arguments. Off by default — the wasm and python
 # builds have no use for an argument parser.

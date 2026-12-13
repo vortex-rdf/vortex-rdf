@@ -7,10 +7,10 @@
 //! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
 //! code is the store's own, starting at 0.
 
+use vortex_rdf_core::blocking::{Batch, Pulled, Token, pull};
 use vortex_rdf_core::{
     DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
 };
-use vortex_rdf_pull::{Batch, Pulled, Token, pull};
 
 use crate::RUNTIME;
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};

@@ -18,8 +18,7 @@ name = "vortex_rdf_jni"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-vortex-rdf-core = { workspace = true }
-vortex-rdf-pull = { workspace = true }
+vortex-rdf-core = { workspace = true, features = ["blocking"] }
 vortex-buffer = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

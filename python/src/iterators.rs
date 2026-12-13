@@ -15,8 +15,8 @@ use pyo3::sync::MutexExt;
 use pyo3::types::{PyList, PyString, PyTuple};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::VortexRdfError as CoreError;
+use vortex_rdf_core::blocking::{Batch, Pulled, Token, pull_next};
 use vortex_rdf_core::{CodeChunkStream, QuadColumn, TermCode};
-use vortex_rdf_pull::{Batch, Pulled, Token, pull_next};
 
 use crate::decode::{PyQuad, SpelledChunks};
 use crate::kernels::U64Column;

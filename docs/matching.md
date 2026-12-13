@@ -1661,8 +1661,8 @@ the four term spellings a person types, and a spelling it refuses is an
 
 The other batches drive the one-probe forms themselves. Their futures are
 `Send`, so the Python and Java bindings spawn one task per probe onto their
-runtime, through a bounded window (`Batch`, in the `vortex-rdf-pull` crate
-they share): a driver task, spawned with the call, keeps an ordered window
+runtime, through a bounded window (`Batch`, in core's `blocking` module,
+behind the `blocking` feature they enable): a driver task, spawned with the call, keeps an ordered window
 of `lookahead` probes running and forwards their answers in input order into
 a channel of `lookahead` answers, so at most 2 × `lookahead` probes are
 running or answered but not yet pulled (`lookahead` defaults to twice the

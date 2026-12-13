@@ -1,3 +1,5 @@
+#![cfg(feature = "blocking")]
+
 //! The cancellable pull.
 //!
 //! A pull waits at an await nobody completes, as a file read waits at a
@@ -14,7 +16,7 @@ use futures::stream::{self, StreamExt};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 
-use vortex_rdf_pull::{Pulled, Token, pull, pull_next};
+use vortex_rdf_core::blocking::{Pulled, Token, pull, pull_next};
 
 fn runtime() -> Arc<Runtime> {
     Arc::new(

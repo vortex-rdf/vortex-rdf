@@ -9,7 +9,7 @@ use vortex_rdf_core::{
     CodeChunkStream, DictReader, QuadRows, QuadRowsStream, Result, TermCode, VortexRdfError,
 };
 
-use vortex_rdf_pull::{Pulled, Token, pull_next};
+use vortex_rdf_core::blocking::{Pulled, Token, pull_next};
 
 use crate::RUNTIME;
 use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shared, write_rows};

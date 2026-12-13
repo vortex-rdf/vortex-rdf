@@ -3,7 +3,8 @@
 //! [`pull_next`]), and a batch of probes run through a bounded, ordered
 //! window on the binding's runtime ([`Batch`]). Free of any binding's types:
 //! each binding raises a cancelled pull ([`Pulled::Cancelled`]) and a failed
-//! answer its own way.
+//! answer its own way. Behind the `blocking` feature, which the wasm build
+//! never enables.
 
 mod batch;
 mod cancel;

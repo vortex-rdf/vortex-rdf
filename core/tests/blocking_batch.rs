@@ -1,3 +1,5 @@
+#![cfg(feature = "blocking")]
+
 //! The bounded batch driver, with the cancellable pull it answers through.
 //!
 //! Each probe is a future whose completion order the test fixes with
@@ -11,7 +13,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use vortex_rdf_core::VortexRdfError;
 
-use vortex_rdf_pull::{Batch, Pulled, Token};
+use vortex_rdf_core::blocking::{Batch, Pulled, Token};
 
 fn runtime() -> Runtime {
     Builder::new_multi_thread()

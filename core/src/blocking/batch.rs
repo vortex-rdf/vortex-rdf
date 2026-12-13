@@ -11,13 +11,13 @@ use std::pin::{Pin, pin};
 use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
+use crate::VortexRdfError as CoreError;
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
-use vortex_rdf_core::VortexRdfError as CoreError;
 
-use crate::cancel::{Pulled, Token, pull, pull_next};
+use super::cancel::{Pulled, Token, pull, pull_next};
 
 /// The `lookahead` a binding's batch call takes when its caller names none:
 /// twice the machine's parallelism, and at least 64, so a file-backed batch

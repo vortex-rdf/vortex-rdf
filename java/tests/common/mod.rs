@@ -6,11 +6,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 use futures::stream;
+use vortex_rdf_core::blocking::Pulled;
 use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{IndexType, LayoutStrategy, Probe, RawQuad, VortexRdfStore};
 use vortex_rdf_jni::payload::{Limits, Payload};
 use vortex_rdf_jni::streams::TermStream;
-use vortex_rdf_pull::Pulled;
 
 pub type Quad = [String; 4];
 

@@ -9,11 +9,11 @@ use common::{
     JAVA_LIMITS, Quad, as_refs, builds, done, drain, patterns, probe, quads as make_quads,
     reference_quads, scan, write,
 };
+use vortex_rdf_core::blocking::{Pulled, Token};
 use vortex_rdf_core::{CodePattern, LayoutStrategy, Probe};
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
 use vortex_rdf_jni::streams::{CodeStream, TermStream};
-use vortex_rdf_pull::{Pulled, Token};
 
 fn quads() -> Vec<Quad> {
     make_quads(400)
