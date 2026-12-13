@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -76,7 +77,10 @@ fn check_batch_rows(batch_rows: usize) -> PyResult<()> {
 /// export, membership test or mutation.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct VortexRdfStore {
-    store: CoreStore,
+    /// Handed to each read by pointer: a read's future owns what it reads
+    /// (it runs as a task of its own when it races a token), and the store's
+    /// own clone copies its view, a cost every call would pay.
+    store: Arc<CoreStore>,
     /// `None` for stores opened from bytes.
     path: Option<PathBuf>,
 }
@@ -105,7 +109,7 @@ impl VortexRdfStore {
         batch_rows: usize,
         token: Option<&Token>,
     ) -> PyResult<SpelledChunks> {
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         raced(py, token, async move {
             let chunks = store.probe_row_chunks(&probe, &columns, batch_rows).await?;
             Ok(spell_chunks(chunks, columns))
@@ -145,7 +149,7 @@ impl VortexRdfStore {
             }
         })?;
         Ok(Self {
-            store,
+            store: Arc::new(store),
             path: Some(path),
         })
     }
@@ -161,7 +165,10 @@ impl VortexRdfStore {
     #[staticmethod]
     fn from_bytes(py: Python<'_>, data: Vec<u8>) -> PyResult<Self> {
         let store = detached(py, || CoreStore::from_bytes_owned(data))?;
-        Ok(Self { store, path: None })
+        Ok(Self {
+            store: Arc::new(store),
+            path: None,
+        })
     }
 
     /// Serialize the store to native-container bytes: the exchange format
@@ -307,7 +314,7 @@ impl VortexRdfStore {
     ) -> PyResult<usize> {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let token = token_of(cancel)?;
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         raced(py, token.as_ref(), async move {
             store.count_probe(&probe).await
         })
@@ -476,7 +483,7 @@ impl VortexRdfStore {
         if !self.store.is_code_view() {
             return Ok(None);
         }
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let columns = raced(py, token.as_ref(), async move {
             store.probe_codes(&probe).await
         })?;
@@ -522,7 +529,7 @@ impl VortexRdfStore {
         if !self.store.is_code_view() {
             return Ok(None);
         }
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let wanted = columns.clone();
         let stream = raced(py, token.as_ref(), async move {
             store.probe_code_chunks(&probe, &wanted, batch_rows).await

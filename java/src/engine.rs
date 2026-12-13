@@ -7,6 +7,8 @@
 //! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
 //! code is the store's own, starting at 0.
 
+use std::sync::Arc;
+
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
     DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
@@ -16,7 +18,9 @@ use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
 use crate::streams::{CodeStream, TermStream};
 
 pub struct Store {
-    store: VortexRdfStore,
+    /// Handed to each read by pointer: a read's future owns what it reads ([`pull`] runs it as a task of its own
+    /// when it races a token), and the store's own clone copies its view, a cost every call would pay.
+    store: Arc<VortexRdfStore>,
     dict: Option<DictReader>,
     size: u64,
 }
@@ -33,7 +37,11 @@ impl Store {
         })?;
         let size = runtime().block_on(store.size())? as u64;
         let dict = store.dict_reader();
-        Ok(Store { store, dict, size })
+        Ok(Store {
+            store: Arc::new(store),
+            dict,
+            size,
+        })
     }
 
     /// The number of quads.
@@ -59,7 +67,7 @@ impl Store {
 
     /// A probe's count: the rows it keeps of its match, within its window, counted without reading terms.
     pub fn count(&self, probe: Probe, token: Option<&Token>) -> Result<u64> {
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         pull(runtime(), token, async move {
             Ok(store.count_probe(&probe).await? as u64)
         })
@@ -97,7 +105,7 @@ impl Store {
         limits: Limits,
         token: Option<&Token>,
     ) -> Result<TermStream> {
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let chunks = pull(runtime(), token, async move {
             store
                 .probe_row_chunks(&probe, &QuadColumn::ALL, batch_rows)
@@ -127,7 +135,7 @@ impl Store {
         batch_rows: usize,
         token: Option<&Token>,
     ) -> Result<CodeStream> {
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let chunks = pull(runtime(), token, async move {
             store
                 .probe_code_chunks(&probe, &QuadColumn::ALL, batch_rows)
@@ -147,7 +155,7 @@ impl Store {
         let limit = probe.limit.map_or(out.len(), |limit| limit.min(out.len()));
         let offset = probe.offset;
         let probe = probe.window(offset, Some(limit));
-        let store = self.store.clone();
+        let store = Arc::clone(&self.store);
         let columns = pull(
             runtime(),
             token,
