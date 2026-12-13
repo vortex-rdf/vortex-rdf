@@ -7,7 +7,7 @@ use futures::stream::{BoxStream, StreamExt};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::{CodeChunkStream, QuadRows, QuadRowsStream, Result, TermCode};
 
-use vortex_rdf_core::blocking::{Token, pull_next, runtime};
+use vortex_rdf_core::blocking::{Token, pull, pull_next, runtime};
 
 use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shared, write_rows};
 
@@ -77,8 +77,9 @@ impl<C: Rows + Send + 'static> Cursor<C> {
 
     /// What `take` makes of the current chunk from its first row not taken (some are left), beside the rows it took
     /// (at least one); the next chunk is pulled once the current one is spent, racing the cursor's token. `None`
-    /// once every row was taken: what the cursor held goes then, not when it is dropped. A cancelled pull has dropped
-    /// the chunks not pulled yet, so the cursor answers `None` after it.
+    /// once every row was taken: what the cursor held goes then, not when it is dropped. A failed pull has ended the
+    /// chunks (core's chunk streams end at their first error) and a cancelled one has dropped them, so the cursor
+    /// answers `None` after either.
     fn take<T>(&mut self, take: impl FnOnce(&C, usize) -> Result<(T, usize)>) -> Result<Option<T>> {
         loop {
             if let Some(chunk) = &self.chunk
@@ -127,15 +128,21 @@ impl TermStream {
         }
     }
 
-    /// The next payload; `None` once every row was sent, or after a cancelled pull.
+    /// The next payload; `None` once every row was sent, or after a failed or cancelled pull. A chunk's codes are
+    /// spelled through its dictionary racing the stream's token, as its pulls do.
     pub fn next_payload(&mut self) -> Result<Option<Payload>> {
+        let token = self.rows.token.clone();
         let pace = &mut self.pace;
         let limits = pace.limits();
         self.rows.take(|chunk, at| {
             let (payload, held) = match chunk {
                 QuadRows::Codes { columns, dict } => {
-                    let rest = std::array::from_fn(|c| &columns[c][at..]);
-                    runtime().block_on(encode_codes(dict, rest, limits))?
+                    let dict = dict.clone();
+                    let rest: [Buffer<TermCode>; 4] =
+                        std::array::from_fn(|c| columns[c].slice(at..));
+                    pull(runtime(), token.as_ref(), async move {
+                        encode_codes(&dict, rest.each_ref().map(|c| c.as_slice()), limits).await
+                    })?
                 }
                 QuadRows::Terms(quads) => encode_shared(&quads[at..], limits),
             };

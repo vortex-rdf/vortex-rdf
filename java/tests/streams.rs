@@ -265,3 +265,26 @@ fn a_cancel_ends_a_stream_at_its_next_chunk() {
         assert_eq!(codes.next(&mut out).unwrap(), 0, "{spent}");
     }
 }
+
+/// A cancel lands while a term stream spells a chunk it already holds: with the match in one chunk sent a row per
+/// payload, the payload after the cancel answers `Cancelled` rather than one spelled unraced.
+#[test]
+fn a_cancel_lands_while_a_held_chunk_is_spelled() {
+    let quads = quads();
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), &builds()[0], &quads);
+    for in_memory in [false, true] {
+        let store = Store::open(&path, in_memory).unwrap();
+        let token = Token::new();
+        let one_row = Limits::new(1, 64, 16).unwrap();
+        let mut terms = store
+            .term_stream(Probe::default(), 65_536, one_row, Some(&token))
+            .unwrap();
+        assert!(terms.next_payload().unwrap().is_some());
+        token.cancel();
+        assert!(matches!(
+            terms.next_payload(),
+            Err(VortexRdfError::Cancelled)
+        ));
+    }
+}
