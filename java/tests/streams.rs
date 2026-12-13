@@ -267,7 +267,8 @@ fn a_cancel_ends_a_stream_at_its_next_chunk() {
 }
 
 /// A cancel lands while a term stream spells a chunk it already holds: with the match in one chunk sent a row per
-/// payload, the payload after the cancel answers `Cancelled` rather than one spelled unraced.
+/// payload, the payload after the cancel answers `Cancelled` rather than one spelled unraced, and the stream is spent
+/// after, the chunk it held dropped.
 #[test]
 fn a_cancel_lands_while_a_held_chunk_is_spelled() {
     let quads = quads();
@@ -286,5 +287,9 @@ fn a_cancel_lands_while_a_held_chunk_is_spelled() {
             terms.next_payload(),
             Err(VortexRdfError::Cancelled)
         ));
+        assert!(
+            terms.next_payload().unwrap().is_none(),
+            "a cancelled stream is spent"
+        );
     }
 }
