@@ -692,6 +692,9 @@ const GALLOP_RATIO: usize = 32;
 /// amount per column (optimizer pass, execution context, decoding whole
 /// chunks) whatever the row count, a probe read a little per row per column,
 /// and batched probe reads cost less on every encoding up to this many rows.
+/// A located run's consecutive rows on file read through probes at any
+/// length: there the Vortex read is a take of their positions, which decodes
+/// each chunk it touches into scratch first.
 pub(crate) const LOCATED_POINT_READ_MAX_ROWS: usize = 1_024;
 
 /// Rows up to which rows that may lie anywhere in a base, or that a probe
