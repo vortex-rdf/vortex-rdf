@@ -2,6 +2,7 @@ package org.vortexrdf;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -256,15 +257,26 @@ class ProbeTest {
 	void aProbeIsAValueEachMethodCopies() {
 		Probe base = Probe.of("<http://example.org/s>", null, null, null);
 		Probe bound = base.with(Position.OBJECT, 3).keep(Position.GRAPH, 1, 2).offset(4).limit(5);
-		assertEquals(Probe.of("<http://example.org/s>", null, null, null).toString(), base.toString());
+		assertEquals(Probe.of("<http://example.org/s>", null, null, null), base);
 		assertTrue(bound.toString().contains("3") && bound.toString().contains("limit"), bound.toString());
-		// Freeing a position: a null term, a negative code.
-		assertEquals(Probe.of(null, null, null, null).toString(), base.with(Position.SUBJECT, (String) null).toString());
-		assertEquals(Probe.of(null, null, null, null).toString(), base.with(Position.SUBJECT, VortexRdfStore.NONE).toString());
+		// Probes built alike are equal, and hash alike; a keep's codes are kept in their order.
+		Probe again = base.with(Position.OBJECT, 3).keep(Position.GRAPH, 1, 2).offset(4).limit(5);
+		assertEquals(bound, again);
+		assertEquals(bound.hashCode(), again.hashCode());
+		assertNotEquals(bound, bound.limit(6));
+		assertNotEquals(bound, base.with(Position.OBJECT, 3).keep(Position.GRAPH, 2, 1).offset(4).limit(5));
+		assertNotEquals(bound, base.with(Position.OBJECT, 3).keepRange(Position.GRAPH, 1, 2).offset(4).limit(5));
+		assertNotEquals(base, Probe.of(null, null, "<http://example.org/s>", null));
+		// Freeing a position: a null term, a negative code. A code replaces a term.
+		Probe free = Probe.of(null, null, null, null);
+		assertEquals(free, base.with(Position.SUBJECT, (String) null));
+		assertEquals(free, base.with(Position.SUBJECT, VortexRdfStore.NONE));
+		assertEquals(free, Probe.ofCodes(-1, -1, -1, -5));
+		assertEquals(Probe.ofCodes(7, -1, -1, -1), base.with(Position.SUBJECT, 7));
 		long[] codes = { 7, 8 };
 		Probe kept = base.keep(Position.SUBJECT, codes);
 		codes[0] = 9;
-		assertTrue(kept.toString().contains("7") && !kept.toString().contains("9"), "the keep copies its codes");
+		assertEquals(base.keep(Position.SUBJECT, 7, 8), kept, "the keep copies its codes");
 	}
 
 	@Test

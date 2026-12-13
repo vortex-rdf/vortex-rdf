@@ -28,8 +28,10 @@ use crate::store::VortexRdfStore;
 /// One probe: a pattern (`None` = free, as for
 /// [`match_pattern`](VortexRdfStore::match_pattern)), each bound position a
 /// term or its code in the store's dictionary ([`Slot`]), with the
-/// narrowing to apply to its match: keeps per column, then a window.
-#[derive(Clone, Debug, Default)]
+/// narrowing to apply to its match: keeps per column, then a window. Two
+/// probes are equal when built alike: the same slots, the same keeps in the
+/// same order, and the same window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
     pub subject: Option<Slot<NamedOrBlankNode>>,
     pub predicate: Option<Slot<NamedNode>>,

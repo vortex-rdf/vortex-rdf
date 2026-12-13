@@ -39,8 +39,9 @@ final class Native {
 	/**
 	 * Each probe's count, in their order. Probes cross as {@link Probe#terms(java.util.List)} and
 	 * {@link Probe#specs(java.util.List)} give them: four terms per probe (N-Triples spellings; null unless that
-	 * position binds a term, "" the default graph), or no array when none binds one, beside the specs, one after
-	 * another. At most {@code lookahead} probes run at a time, the library's default for 0.
+	 * position binds a term, "" the default graph), or no array when none binds one, beside the specs: the number of
+	 * probes, then each probe's spec in turn. At most {@code lookahead} probes run at a time, the library's default
+	 * for 0.
 	 */
 	static native long[] countMany(long handle, String[] terms, long[] specs, int lookahead, long token);
 

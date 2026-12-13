@@ -10,12 +10,13 @@
 //! negative one is no code (a free position), and [`ABSENT`] is the code of a term the dictionary lacks; a `null`
 //! string is a free position, while `""` is the default graph.
 //!
-//! Probes cross as their terms, four per probe, beside their specs ([`java_probes`]). Terms come back in packed
+//! Probes cross as their terms, four per probe, beside their specs ([`probes`]). Terms come back in packed
 //! chunks (`Payload.java`, [`java_payload`]): the UTF-8 text of a chunk's distinct terms once, and an `int` per
 //! position naming its term.
 
 pub mod engine;
 pub mod payload;
+mod probes;
 pub mod streams;
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -29,9 +30,10 @@ use jni::strings::JNIString;
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use payload::{Limits, Pace, Payload, ROW_BYTES};
+use probes::{java_probe, java_probes};
 use streams::{CodeStream, TermStream};
 use vortex_rdf_core::blocking::Token;
-use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot, VortexRdfError, default_lookahead};
+use vortex_rdf_core::{VortexRdfError, default_lookahead};
 
 /// A native call's failure: the store's own, or a JNI call's.
 type Failure = Box<dyn std::error::Error>;
@@ -159,135 +161,6 @@ fn store<'a>(h: jlong) -> &'a Store {
 
 /// The code of a term the dictionary lacks: `VortexRdfStore.ABSENT`, past every dictionary.
 const ABSENT: jlong = jlong::MAX;
-
-/// A probe spec the Java side never sends: a fault of the binding, not of the caller.
-const MALFORMED: &str = "a malformed probe spec";
-
-/// The probes `Probe.java` sends in a batch (`Probe.specs`, `Probe.terms`): the probes' specs, one after another,
-/// beside four terms per probe ([`java_terms`]). A spec is the probe's four codes (negative unless the position binds
-/// a code), then its narrowing ([`narrow`]). Every probe is parsed before any is read: a malformed term is an
-/// `InvalidInput` naming its position.
-fn java_probes(
-    env: &mut Env<'_>,
-    terms: &JObjectArray<'_, JString<'_>>,
-    specs: &JLongArray<'_>,
-) -> Result<Vec<Probe>, Failure> {
-    let slots = java_slots(env, terms)?;
-    let mut spec = java_spec(env, specs)?.into_iter().peekable();
-    let mut probes = Vec::new();
-    while spec.peek().is_some() {
-        let mut codes = [0; 4];
-        for code in &mut codes {
-            *code = spec.next().ok_or(MALFORMED)?;
-        }
-        let probe = pattern(java_terms(env, terms, slots, probes.len())?, codes)?;
-        probes.push(narrow(probe, &mut spec)?);
-    }
-    if slots != 0 && slots != 4 * probes.len() {
-        return Err(MALFORMED.into());
-    }
-    Ok(probes)
-}
-
-/// The one probe a read takes, as `Probe.java` sends it alone: its four terms as [`java_probes`] takes a probe's, its
-/// four codes, and its narrowing (`Probe.narrowing`, [`narrow`]), or no array when it narrows nothing. A probe of
-/// codes alone thus crosses with no array to read.
-fn java_probe(
-    env: &mut Env<'_>,
-    terms: &JObjectArray<'_, JString<'_>>,
-    codes: [jlong; 4],
-    narrowing: &JLongArray<'_>,
-) -> Result<Probe, Failure> {
-    let slots = java_slots(env, terms)?;
-    if slots != 0 && slots != 4 {
-        return Err(MALFORMED.into());
-    }
-    let probe = pattern(java_terms(env, terms, slots, 0)?, codes)?;
-    if narrowing.is_null() {
-        return Ok(probe);
-    }
-    let mut narrowing = java_spec(env, narrowing)?.into_iter();
-    let probe = narrow(probe, &mut narrowing)?;
-    match narrowing.next() {
-        None => Ok(probe),
-        Some(_) => Err(MALFORMED.into()),
-    }
-}
-
-/// The length of the terms array `Probe.terms` sends, four per probe; 0 when none came, no probe binding a term.
-fn java_slots(env: &Env<'_>, terms: &JObjectArray<'_, JString<'_>>) -> Result<usize, Failure> {
-    Ok(if terms.is_null() { 0 } else { terms.len(env)? })
-}
-
-/// The four terms of the `index`th probe in `terms`, `slots` long ([`java_slots`]): N-Triples spellings, each `None`
-/// unless its position binds a term, every one when no array came.
-fn java_terms(
-    env: &mut Env<'_>,
-    terms: &JObjectArray<'_, JString<'_>>,
-    slots: usize,
-    index: usize,
-) -> Result<[Option<String>; 4], Failure> {
-    let mut bound: [Option<String>; 4] = Default::default();
-    if slots == 0 {
-        return Ok(bound);
-    }
-    let first = 4 * index;
-    if first + 4 > slots {
-        return Err(MALFORMED.into());
-    }
-    for (i, slot) in bound.iter_mut().enumerate() {
-        let term = terms.get_element(env, first + i)?;
-        if !term.is_null() {
-            *slot = Some(term.try_to_string(env)?);
-        }
-        env.delete_local_ref(term);
-    }
-    Ok(bound)
-}
-
-/// Every `long` of a probe spec's array.
-fn java_spec(env: &Env<'_>, array: &JLongArray<'_>) -> Result<Vec<jlong>, Failure> {
-    let mut spec = vec![0; array.len(env)?];
-    array.get_region(env, 0, &mut spec)?;
-    Ok(spec)
-}
-
-/// A probe's pattern: each position bound to its term, or to its code where `codes` binds one (not negative), or
-/// free. A `Probe` binds a position to one or the other, so a position with both is malformed.
-fn pattern(terms: [Option<String>; 4], codes: [jlong; 4]) -> Result<Probe, Failure> {
-    let mut slots: [Option<Slot<&str>>; 4] = Default::default();
-    for ((slot, term), c) in slots.iter_mut().zip(&terms).zip(codes) {
-        *slot = match (term, code(c)) {
-            (Some(_), Some(_)) => return Err(MALFORMED.into()),
-            (Some(term), None) => Some(Slot::Term(term.as_str())),
-            (None, code) => code.map(Slot::Code),
-        };
-    }
-    Ok(Probe::from_slots(slots)?)
-}
-
-/// `probe` narrowed as `narrowing` says, read off it: its offset, its limit (negative for none) and its number of
-/// keeps, then each keep's position (0 to 3, `(s, p, o, g)`), kind (0 a set of codes, 1 the range from its first code
-/// to its second), number of codes and codes.
-fn narrow(mut probe: Probe, narrowing: &mut impl Iterator<Item = jlong>) -> Result<Probe, Failure> {
-    let mut next = || narrowing.next().ok_or(MALFORMED);
-    let unsigned = |value: jlong| usize::try_from(value).map_err(|_| MALFORMED);
-    let (offset, limit) = (unsigned(next()?)?, usize::try_from(next()?).ok());
-    for _ in 0..unsigned(next()?)? {
-        let (position, kind, codes) = (unsigned(next()?)?, next()?, unsigned(next()?)?);
-        let column = *QuadColumn::ALL.get(position).ok_or(MALFORMED)?;
-        let codes = (0..codes)
-            .map(|_| next().and_then(|c| code(c).ok_or(MALFORMED)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let keep = match (kind, codes.as_slice()) {
-            (0, _) => Keep::set(codes),
-            (1, &[start, end]) => Keep::range(start..end),
-            _ => return Err(MALFORMED.into()),
-        };
-        probe = probe.keep(column, keep);
-    }
-    Ok(probe.window(offset, limit))
-}
 
 /// Native objects the Java side holds by handle and has not freed: term and code streams.
 static OPEN_HANDLES: AtomicI64 = AtomicI64::new(0);
@@ -486,8 +359,8 @@ pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
 }
 
 /// Each probe's count, in their order ([`java_probes`]): the rows it keeps of its match, within its window. At most
-/// `lookahead` probes run at a time, [`default_lookahead`] for `0`; the batch is one read racing the token
-/// ([`token_of`]).
+/// `lookahead` probes run at a time, [`default_lookahead`] for `0` (the Java side sends no negative one); the batch is
+/// one read racing the token ([`token_of`]).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
     mut env: EnvUnowned<'local>,
@@ -500,10 +373,9 @@ pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
 ) -> JLongArray<'local> {
     call(&mut env, |env| {
         let probes = java_probes(env, &terms, &specs)?;
-        let lookahead = match usize::try_from(lookahead) {
-            Ok(0) => default_lookahead(),
-            Ok(lookahead) => lookahead,
-            Err(_) => return Err("countMany: a negative lookahead".into()),
+        let lookahead = match size(lookahead) {
+            0 => default_lookahead(),
+            lookahead => lookahead,
         };
         let token = token_of(token)?;
         let counts = store(h).count_many(probes, lookahead, token.as_ref())?;
