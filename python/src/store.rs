@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use vortex_rdf_core::blocking::{Batch, Token, default_lookahead};
+use vortex_rdf_core::blocking::{Batch, Token, default_lookahead, runtime};
 use vortex_rdf_core::{Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
 
 use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_chunks};
@@ -13,7 +13,7 @@ use crate::iterators::{
     chunk_columns, code_columns, every_column,
 };
 use crate::probes::{Position, narrowed_probe, parse_probes};
-use crate::{CancelToken, RUNTIME, cancelled, detached, raced, settled};
+use crate::{CancelToken, detached, py_err, raced};
 
 /// A batch call's `lookahead`, or [`default_lookahead`] for `None`; zero
 /// raises `ValueError`.
@@ -28,13 +28,15 @@ fn batch_lookahead(lookahead: Option<usize>) -> PyResult<usize> {
     }
 }
 
-/// The token a `cancel=` argument carries, refused with [`cancelled`] when
-/// it is already cancelled, before the call runs or spawns anything.
+/// The token a `cancel=` argument carries, refused ([`Token::check`]) when it
+/// is already cancelled, before the call runs or spawns anything.
 fn token_of(cancel: Option<&Bound<'_, CancelToken>>) -> PyResult<Option<Token>> {
     let token = cancel.map(|cancel| cancel.get().token.clone());
-    if token.as_ref().is_some_and(Token::is_cancelled) {
-        return Err(cancelled());
-    }
+    token
+        .as_ref()
+        .map(Token::check)
+        .transpose()
+        .map_err(py_err)?;
     Ok(token)
 }
 
@@ -331,16 +333,17 @@ impl VortexRdfStore {
         let lookahead = batch_lookahead(lookahead)?;
         let probes = parse_probes(probes)?;
         let token = token_of(cancel)?;
-        settled(py.detach(|| {
+        py.detach(|| {
             Batch::spawn(
-                &RUNTIME,
+                runtime(),
                 &self.store,
                 probes,
                 lookahead,
                 |store, probe| async move { store.count_probe(&probe).await },
             )
-            .collect(&RUNTIME, token.as_ref())
-        }))
+            .collect(runtime(), token.as_ref())
+        })
+        .map_err(py_err)
     }
 
     /// Match a pattern and return the matching quads as four parallel columns
@@ -552,7 +555,7 @@ impl VortexRdfStore {
         let len = probes.len();
         let answers = if self.store.is_code_view() {
             Answers::Batch(Batch::spawn(
-                &RUNTIME,
+                runtime(),
                 &self.store,
                 probes,
                 lookahead,

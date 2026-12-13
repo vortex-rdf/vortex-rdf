@@ -1,18 +1,17 @@
 //! The binding's logic without JNI: a read-only Vortex-RDF store, read by core's [`Probe`]s (patterns whose
 //! positions are free, terms or term codes, with keeps and a window), and its term dictionary.
 //!
-//! A probe read races a cancel token, or none ([`pull`]): it answers [`Pulled::Cancelled`] once the token is
-//! cancelled at one of its awaits, and a stream it opens races the token at each pull of a chunk.
+//! A probe read races a cancel token, or none ([`pull`]): it fails with [`VortexRdfError::Cancelled`] once the
+//! token is cancelled at one of its awaits, and a stream it opens races the token at each pull of a chunk.
 //!
 //! As in the Python bindings the default graph is spelled `""`, which is also how a pattern selects it. A term
 //! code is the store's own, starting at 0.
 
-use vortex_rdf_core::blocking::{Batch, Pulled, Token, pull};
+use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
     DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
 };
 
-use crate::RUNTIME;
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
 use crate::streams::{CodeStream, TermStream};
 
@@ -25,14 +24,14 @@ pub struct Store {
 impl Store {
     /// Opens a `.vortex` file: memory-mapped and read in place, or with `in_memory` loaded whole.
     pub fn open(path: &str, in_memory: bool) -> Result<Store> {
-        let store = RUNTIME.block_on(async {
+        let store = runtime().block_on(async {
             if in_memory {
                 VortexRdfStore::from_file_in_memory(path).await
             } else {
                 VortexRdfStore::from_file(path).await
             }
         })?;
-        let size = RUNTIME.block_on(store.size())? as u64;
+        let size = runtime().block_on(store.size())? as u64;
         let dict = store.dict_reader();
         Ok(Store { store, dict, size })
     }
@@ -59,9 +58,9 @@ impl Store {
     // ---- probes ----
 
     /// A probe's count: the rows it keeps of its match, within its window, counted without reading terms.
-    pub fn count(&self, probe: Probe, token: Option<&Token>) -> Pulled<Result<u64>> {
+    pub fn count(&self, probe: Probe, token: Option<&Token>) -> Result<u64> {
         let store = self.store.clone();
-        pull(&RUNTIME, token, async move {
+        pull(runtime(), token, async move {
             Ok(store.count_probe(&probe).await? as u64)
         })
     }
@@ -75,15 +74,15 @@ impl Store {
         probes: Vec<Probe>,
         lookahead: usize,
         token: Option<&Token>,
-    ) -> Pulled<Result<Vec<u64>>> {
+    ) -> Result<Vec<u64>> {
         Batch::spawn(
-            &RUNTIME,
+            runtime(),
             &self.store,
             probes,
             lookahead,
             |store, probe| async move { Ok(store.count_probe(&probe).await? as u64) },
         )
-        .collect(&RUNTIME, token)
+        .collect(runtime(), token)
     }
 
     /// The rows a probe keeps as a stream, in the match's order (a `secondary-by-copy` index's for a pattern it
@@ -97,24 +96,22 @@ impl Store {
         batch_rows: usize,
         limits: Limits,
         token: Option<&Token>,
-    ) -> Pulled<Result<TermStream>> {
+    ) -> Result<TermStream> {
         let store = self.store.clone();
-        pull(&RUNTIME, token, async move {
+        let chunks = pull(runtime(), token, async move {
             store
                 .probe_row_chunks(&probe, &QuadColumn::ALL, batch_rows)
                 .await
-        })
-        .map(|chunks| {
-            let dict = self.dict.clone();
-            Ok(TermStream::pulling(chunks?, dict, limits, token.cloned()))
-        })
+        })?;
+        let dict = self.dict.clone();
+        Ok(TermStream::pulling(chunks, dict, limits, token.cloned()))
     }
 
     /// The rows of [`term_stream`](Self::term_stream), in its order, read whole now (core's `probe_rows`) and sent
     /// as packed payloads under `limits`, beside how many there are: one read, which a short match takes faster than
     /// the chunked one.
     pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<(TermStream, usize)> {
-        let rows = RUNTIME.block_on(self.store.probe_rows(probe))?;
+        let rows = runtime().block_on(self.store.probe_rows(probe))?;
         let len = rows.len();
         Ok((TermStream::whole(rows, self.dict.clone(), limits), len))
     }
@@ -130,14 +127,14 @@ impl Store {
         probe: Probe,
         batch_rows: usize,
         token: Option<&Token>,
-    ) -> Pulled<Result<CodeStream>> {
+    ) -> Result<CodeStream> {
         let store = self.store.clone();
-        pull(&RUNTIME, token, async move {
+        let chunks = pull(runtime(), token, async move {
             store
                 .probe_code_chunks(&probe, &QuadColumn::ALL, batch_rows)
                 .await
-        })
-        .map(|chunks| Ok(CodeStream::pulling(chunks?, token.cloned())))
+        })?;
+        Ok(CodeStream::pulling(chunks, token.cloned()))
     }
 
     /// The rows a probe keeps, at most `out.len()` of them, one row of `out` each: the `(s, p, o, g)` codes,
@@ -147,17 +144,17 @@ impl Store {
         probe: Probe,
         out: &mut [[u8; ROW_BYTES]],
         token: Option<&Token>,
-    ) -> Pulled<Result<usize>> {
+    ) -> Result<usize> {
         let limit = probe.limit.map_or(out.len(), |limit| limit.min(out.len()));
         let offset = probe.offset;
         let probe = probe.window(offset, Some(limit));
         let store = self.store.clone();
-        pull(
-            &RUNTIME,
+        let columns = pull(
+            runtime(),
             token,
             async move { store.probe_codes(&probe).await },
-        )
-        .map(|columns| Ok(write_rows(&columns?, 0, out)))
+        )?;
+        Ok(write_rows(&columns, 0, out))
     }
 
     // ---- term codes, Dictionary layout ----
@@ -183,28 +180,28 @@ impl Store {
 
     /// The code ranges of the term kinds.
     pub fn ranges(&self) -> Result<KindRanges> {
-        RUNTIME.block_on(self.dict()?.kind_ranges())
+        runtime().block_on(self.dict()?.kind_ranges())
     }
 
     /// The code of a term, or `None` when the dictionary lacks it. The spelling is tolerated as in the Python
     /// bindings (an IRI with or without angle brackets, the default graph as `""`).
     pub fn encode(&self, term: &str) -> Result<Option<u64>> {
-        RUNTIME.block_on(self.dict()?.encode(term))
+        runtime().block_on(self.dict()?.encode(term))
     }
 
     /// The N-Triples spelling of a code, or `None` for a code outside the dictionary.
     pub fn decode(&self, code: u64) -> Result<Option<String>> {
-        RUNTIME.block_on(self.dict()?.decode(code))
+        runtime().block_on(self.dict()?.decode(code))
     }
 
     /// [`decode`](Self::decode) of each code, in order, for codes in any order and with repeats.
     pub fn decode_many(&self, codes: &[u64]) -> Result<Vec<Option<String>>> {
-        RUNTIME.block_on(self.dict()?.decode_many(codes))
+        runtime().block_on(self.dict()?.decode_many(codes))
     }
 
     /// The terms of `codes` from the first, as one packed chunk under `limits`, and how many codes it holds
     /// (at least one, unless `codes` is empty). A code outside the dictionary holds no term.
     pub fn decode_payload(&self, codes: &[u64], limits: Limits) -> Result<(Payload, usize)> {
-        RUNTIME.block_on(encode_lookup(self.dict()?, codes, limits))
+        runtime().block_on(encode_lookup(self.dict()?, codes, limits))
     }
 }

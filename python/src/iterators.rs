@@ -15,12 +15,12 @@ use pyo3::sync::MutexExt;
 use pyo3::types::{PyList, PyString, PyTuple};
 use vortex_buffer::Buffer;
 use vortex_rdf_core::VortexRdfError as CoreError;
-use vortex_rdf_core::blocking::{Batch, Pulled, Token, pull_next};
+use vortex_rdf_core::blocking::{Batch, Token, pull_next, runtime};
 use vortex_rdf_core::{CodeChunkStream, QuadColumn, TermCode};
 
 use crate::decode::{PyQuad, SpelledChunks};
 use crate::kernels::U64Column;
-use crate::{RUNTIME, settled};
+use crate::py_err;
 
 /// A stream pulled an item at a time from Python, each pull on the
 /// bindings' runtime, GIL-released and raced with the call's cancel token
@@ -55,13 +55,13 @@ where
         // no GIL the pulling thread needs back.
         let pulled = py.detach(|| {
             let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            let pulled = pull_next(&RUNTIME, self.token.as_ref(), &mut stream);
-            if !matches!(pulled, Pulled::Done(Some(Ok(_)))) {
+            let pulled = pull_next(runtime(), self.token.as_ref(), &mut stream);
+            if !matches!(pulled, Ok(Some(Ok(_)))) {
                 *stream = None;
             }
             pulled
         });
-        let Some(item) = settled(pulled.map(Option::transpose))? else {
+        let Some(item) = pulled.and_then(Option::transpose).map_err(py_err)? else {
             return Ok(None);
         };
         // Made outside the lock, so another thread can pull meanwhile.
@@ -361,24 +361,19 @@ impl Answers {
     /// The next probe's answer, pulled with `token`: its code columns, or
     /// `None` where the code path does not apply; `None` once the probes
     /// have all answered, one has failed or a pull was cancelled.
-    fn next(
-        &mut self,
-        token: Option<&Token>,
-    ) -> Pulled<Option<Result<Option<ProbeColumns>, CoreError>>> {
+    fn next(&mut self, token: Option<&Token>) -> Result<Option<Option<ProbeColumns>>, CoreError> {
         match self {
-            Answers::Batch(batch) => batch
-                .next(&RUNTIME, token)
-                .map(|answer| answer.map(|columns| columns.map(Some))),
+            Answers::Batch(batch) => Ok(batch.next(runtime(), token)?.map(Some)),
             // No probe runs, so a cancelled token is read here: it ends the
             // answers still due.
             Answers::Declined(left) if *left > 0 && token.is_some_and(Token::is_cancelled) => {
                 *left = 0;
-                Pulled::Cancelled
+                Err(CoreError::Cancelled)
             }
-            Answers::Declined(left) => Pulled::Done(match left.checked_sub(1) {
+            Answers::Declined(left) => Ok(match left.checked_sub(1) {
                 Some(rest) => {
                     *left = rest;
-                    Some(Ok(None))
+                    Some(None)
                 }
                 None => None,
             }),
@@ -401,8 +396,9 @@ impl ProbeAnswers {
                 .unwrap_or_else(PoisonError::into_inner)
                 .next(self.token.as_ref())
         });
-        let answer = settled(answer.map(Option::transpose))?;
-        Ok(answer.map(|columns| columns.map(code_columns)))
+        Ok(answer
+            .map_err(py_err)?
+            .map(|columns| columns.map(code_columns)))
     }
 
     fn __len__(&self) -> usize {

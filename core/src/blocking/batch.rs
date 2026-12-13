@@ -11,13 +11,13 @@ use std::pin::{Pin, pin};
 use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
-use crate::VortexRdfError as CoreError;
+use crate::Result;
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
-use super::cancel::{Pulled, Token, pull, pull_next};
+use super::cancel::{Token, joined, pull, pull_next};
 
 /// The `lookahead` a binding's batch call takes when its caller names none:
 /// twice the machine's parallelism, and at least 64, so a file-backed batch
@@ -43,7 +43,7 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl<T> Future for AbortOnDrop<T> {
-    type Output = Result<T, JoinError>;
+    type Output = std::result::Result<T, JoinError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.0).poll(cx)
@@ -52,7 +52,7 @@ impl<T> Future for AbortOnDrop<T> {
 
 /// A spawned probe's outcome as it joins: its answer, or how its task
 /// failed.
-type Joined<T> = Result<Result<T, CoreError>, JoinError>;
+type Joined<T> = std::result::Result<Result<T>, JoinError>;
 
 /// The answers of a batch of probes, pulled in input order. Each probe runs
 /// as a task of its own, so the probes of the window spread over the
@@ -93,7 +93,7 @@ impl<T: Send + 'static> Batch<T> {
         S: Clone + Send + 'static,
         P: Send + 'static,
         F: Fn(S, P) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, CoreError>> + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
     {
         assert!(lookahead > 0, "a batch's window holds at least one probe");
         let len = probes.len();
@@ -134,40 +134,26 @@ impl<T: Send + 'static> Batch<T> {
     /// `runtime` until it is in, pulled as [`pull_next`] pulls with `token`;
     /// `None` after the last. An error ends the batch: the driver has
     /// stopped at it, the channel is dropped, and every later call answers
-    /// `None`. A cancelled pull ends it the same way, the channel dropped
-    /// with the pull. A probe that panics ends the batch, then re-raises its
-    /// panic, as it would from a single call.
-    pub fn next(
-        &mut self,
-        runtime: &Runtime,
-        token: Option<&Token>,
-    ) -> Pulled<Option<Result<T, CoreError>>> {
-        let joined = match pull_next(runtime, token, &mut self.answers) {
-            Pulled::Done(joined) => joined,
-            Pulled::Cancelled => {
-                self.driver = None;
-                return Pulled::Cancelled;
-            }
-        };
-        if let Some(Ok(Ok(value))) = joined {
-            return Pulled::Done(Some(Ok(value)));
+    /// `None`. A cancelled pull ([`VortexRdfError::Cancelled`](crate::VortexRdfError::Cancelled)) ends it the same
+    /// way, the channel dropped with the pull. A probe that panics ends the
+    /// batch, then re-raises its panic, as it would from a single call.
+    pub fn next(&mut self, runtime: &Runtime, token: Option<&Token>) -> Result<Option<T>> {
+        let next = pull_next(runtime, token, &mut self.answers);
+        if let Ok(Some(Ok(Ok(value)))) = next {
+            return Ok(Some(value));
         }
         // The batch is over: dropping the channel and the driver aborts the
         // probes still in flight.
         self.answers = None;
         self.driver = None;
-        Pulled::Done(joined.map(answer))
+        next?.map(joined).transpose()
     }
 
     /// Every answer in input order, or the error of the first probe in input
     /// order that fails. The answers are collected by a task of their own
     /// beside the driver, and the calling thread waits for that task on
     /// `runtime` in one pull with `token`, rather than once per answer.
-    pub fn collect(
-        self,
-        runtime: &Runtime,
-        token: Option<&Token>,
-    ) -> Pulled<Result<Vec<T>, CoreError>> {
+    pub fn collect(self, runtime: &Runtime, token: Option<&Token>) -> Result<Vec<T>> {
         let Batch {
             answers,
             driver,
@@ -178,24 +164,14 @@ impl<T: Send + 'static> Batch<T> {
             let _driver = driver;
             let mut collected = Vec::with_capacity(len);
             if let Some(mut answers) = answers {
-                while let Some(joined) = answers.next().await {
-                    collected.push(answer(joined)?);
+                while let Some(answer) = answers.next().await {
+                    collected.push(joined(answer)?);
                 }
             }
             Ok(collected)
         });
-        pull(runtime, token, AbortOnDrop(collecting)).map(answer)
-    }
-}
-
-/// A joined task's answer (a probe's, or a collect's): its own result, a
-/// panic re-raised, or the error of a task the runtime cancelled.
-fn answer<T>(joined: Joined<T>) -> Result<T, CoreError> {
-    match joined {
-        Ok(answer) => answer,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(CoreError::InvalidOperation(format!(
-            "a batch task failed: {error}"
-        ))),
+        pull(runtime, token, async move {
+            joined(AbortOnDrop(collecting).await)
+        })
     }
 }

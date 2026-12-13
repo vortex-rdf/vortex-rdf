@@ -13,21 +13,13 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use vortex_rdf_core::VortexRdfError;
 
-use vortex_rdf_core::blocking::{Batch, Pulled, Token};
+use vortex_rdf_core::blocking::{Batch, Token};
 
 fn runtime() -> Runtime {
     Builder::new_multi_thread()
         .worker_threads(4)
         .build()
         .unwrap()
-}
-
-/// What a pull without a token answers: it is never cancelled.
-fn done<T>(pulled: Pulled<T>) -> T {
-    match pulled {
-        Pulled::Done(value) => value,
-        Pulled::Cancelled => panic!("a pull without a token was cancelled"),
-    }
 }
 
 /// `count` probes that finish in reverse input order, all of them in the
@@ -55,7 +47,7 @@ fn finishing_in_reverse(
             outcome.map_err(|message| VortexRdfError::InvalidOperation(message.to_string()))
         },
     );
-    std::iter::from_fn(|| done(batch.next(runtime, None)))
+    std::iter::from_fn(|| batch.next(runtime, None).transpose())
         .map(|answer| answer.map_err(message))
         .collect()
 }
@@ -77,16 +69,14 @@ fn answers_come_back_in_input_order_whatever_the_finishing_order() {
 #[test]
 fn no_probes_answer_nothing() {
     let runtime = runtime();
-    let answers = done(
-        Batch::spawn(
-            &runtime,
-            &(),
-            Vec::<usize>::new(),
-            2,
-            |(), probe| async move { Ok::<_, VortexRdfError>(probe) },
-        )
-        .collect(&runtime, None),
-    );
+    let answers = Batch::spawn(
+        &runtime,
+        &(),
+        Vec::<usize>::new(),
+        2,
+        |(), probe| async move { Ok::<_, VortexRdfError>(probe) },
+    )
+    .collect(&runtime, None);
     assert!(answers.unwrap().is_empty());
 }
 
@@ -148,28 +138,26 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
 fn a_failure_aborts_the_probes_still_running() {
     let runtime = runtime();
     let dropped = Arc::new(AtomicUsize::new(0));
-    let error = done(
-        Batch::spawn(
-            &runtime,
-            &dropped,
-            (0..4).collect::<Vec<usize>>(),
-            4,
-            |dropped, probe| {
-                // The guard rides with the future from its creation, so a
-                // probe aborted before its first poll is counted too.
-                let guard = (probe != 0).then(|| Dropped(dropped));
-                async move {
-                    if probe == 0 {
-                        return Err(VortexRdfError::InvalidOperation("probe 0".to_string()));
-                    }
-                    let _guard = guard;
-                    std::future::pending::<()>().await;
-                    Ok(probe)
+    let error = Batch::spawn(
+        &runtime,
+        &dropped,
+        (0..4).collect::<Vec<usize>>(),
+        4,
+        |dropped, probe| {
+            // The guard rides with the future from its creation, so a
+            // probe aborted before its first poll is counted too.
+            let guard = (probe != 0).then(|| Dropped(dropped));
+            async move {
+                if probe == 0 {
+                    return Err(VortexRdfError::InvalidOperation("probe 0".to_string()));
                 }
-            },
-        )
-        .collect(&runtime, None),
+                let _guard = guard;
+                std::future::pending::<()>().await;
+                Ok(probe)
+            }
+        },
     )
+    .collect(&runtime, None)
     .expect_err("probe 0 fails");
     assert_eq!(message(error), "probe 0");
     wait_until("the three pending probes to be aborted", || {
@@ -265,7 +253,7 @@ fn dropping_the_batch_aborts_what_is_in_flight_and_starts_nothing() {
     let runtime = runtime();
     let (mut batch, spawned, finished, dropped) = stalled_batch(&runtime, Ok(0));
     assert_eq!(
-        done(batch.next(&runtime, None)).map(Result::unwrap),
+        batch.next(&runtime, None).transpose().map(Result::unwrap),
         Some(0)
     );
     drop(batch);
@@ -308,7 +296,7 @@ fn a_failure_starts_none_of_the_rest() {
         1,
         "an aborted probe finished"
     );
-    let error = done(batch.collect(&runtime, None)).expect_err("probe 0 fails");
+    let error = batch.collect(&runtime, None).expect_err("probe 0 fails");
     assert_eq!(message(error), "probe 0");
 }
 
@@ -339,7 +327,7 @@ fn the_window_refills_between_pulls_up_to_its_bound() {
         4,
         "the driver spawned past its bound"
     );
-    let answers: Vec<usize> = std::iter::from_fn(|| done(batch.next(&runtime, None)))
+    let answers: Vec<usize> = std::iter::from_fn(|| batch.next(&runtime, None).transpose())
         .map(Result::unwrap)
         .collect();
     assert_eq!(answers, (0..8).collect::<Vec<_>>());
@@ -354,7 +342,10 @@ fn a_cancelled_pull_aborts_the_window() {
     let (mut batch, spawned, finished, dropped) = stalled_batch(&runtime, Ok(0));
     let token = Token::new();
     assert_eq!(
-        done(batch.next(&runtime, Some(&token))).map(Result::unwrap),
+        batch
+            .next(&runtime, Some(&token))
+            .transpose()
+            .map(Result::unwrap),
         Some(0)
     );
     let canceller = std::thread::spawn({
@@ -370,7 +361,10 @@ fn a_cancelled_pull_aborts_the_window() {
     std::thread::spawn({
         let (runtime, token) = (Arc::clone(&runtime), token.clone());
         move || {
-            let cancelled = matches!(batch.next(&runtime, Some(&token)), Pulled::Cancelled);
+            let cancelled = matches!(
+                batch.next(&runtime, Some(&token)),
+                Err(VortexRdfError::Cancelled)
+            );
             let _ = sender.send((cancelled, batch));
         }
     });
@@ -388,7 +382,7 @@ fn a_cancelled_pull_aborts_the_window() {
         "an aborted probe finished"
     );
     for token in [Some(&token), None] {
-        assert!(matches!(batch.next(&runtime, token), Pulled::Done(None)));
+        assert!(matches!(batch.next(&runtime, token), Ok(None)));
     }
     let started = spawned.load(Ordering::SeqCst);
     assert!(
@@ -408,21 +402,20 @@ fn answered_through(
     let count = outcomes.len();
     let probes: Vec<(usize, Result<usize, &'static str>)> =
         outcomes.iter().copied().enumerate().collect();
-    done(
-        Batch::spawn(
-            runtime,
-            &(),
-            probes,
-            lookahead,
-            move |(), (index, outcome)| async move {
-                for _ in index..count {
-                    tokio::task::yield_now().await;
-                }
-                outcome.map_err(|message| VortexRdfError::InvalidOperation(message.to_string()))
-            },
-        )
-        .collect(runtime, None),
+
+    Batch::spawn(
+        runtime,
+        &(),
+        probes,
+        lookahead,
+        move |(), (index, outcome)| async move {
+            for _ in index..count {
+                tokio::task::yield_now().await;
+            }
+            outcome.map_err(|message| VortexRdfError::InvalidOperation(message.to_string()))
+        },
     )
+    .collect(runtime, None)
     .map_err(message)
 }
 

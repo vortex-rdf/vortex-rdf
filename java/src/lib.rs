@@ -18,7 +18,6 @@ pub mod engine;
 pub mod payload;
 pub mod streams;
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use engine::Store;
@@ -31,17 +30,8 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use payload::{Limits, Pace, Payload, ROW_BYTES};
 use streams::{CodeStream, TermStream};
-use vortex_rdf_core::blocking::{Pulled, Token, default_lookahead};
+use vortex_rdf_core::blocking::{Token, default_lookahead};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot, VortexRdfError};
-
-/// One runtime for every store of the process, as in the Python bindings: a store's reads are async, the
-/// caller's threads block on them.
-pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("start the vortex-rdf native library's async runtime")
-});
 
 /// A native call's failure: the store's own, or a JNI call's.
 type Failure = Box<dyn std::error::Error>;
@@ -49,30 +39,23 @@ type Failure = Box<dyn std::error::Error>;
 /// Raises a failure or a panic as a Java exception typed by its cause and returns the default value: the caller's
 /// argument (an `InvalidInput`, a malformed term among them) as an `IllegalArgumentException`; a file that cannot
 /// be opened or read (`Io`) as an `UncheckedIOException` whose cause is an `IOException` of the same message; a read
-/// its cancel token stopped ([`Cancelled`]) as a `java.util.concurrent.CancellationException`; anything else as an
+/// its cancel token stopped ([`VortexRdfError::Cancelled`]) as a `java.util.concurrent.CancellationException`;
+/// anything else as an
 /// `org.vortexrdf.VortexException`. An exception the JVM raised itself (a failed allocation, say) is left pending
 /// instead.
 struct ThrowJavaException;
 
 /// What a native call's failure is, as [`ThrowJavaException`] types it.
 enum Cause<'a> {
-    /// The store's own error.
+    /// The store's own error, a cancel included.
     Store(&'a VortexRdfError),
-    /// A cancel token's cancel.
-    Cancelled,
     /// Anything else: a JNI call's failure, a fault of the binding, a panic.
     Other,
 }
 
 impl<'a> Cause<'a> {
     fn of(failure: &'a Failure) -> Self {
-        if failure.is::<Cancelled>() {
-            Cause::Cancelled
-        } else if let Some(error) = failure.downcast_ref() {
-            Cause::Store(error)
-        } else {
-            Cause::Other
-        }
+        failure.downcast_ref().map_or(Cause::Other, Cause::Store)
     }
 }
 
@@ -90,7 +73,7 @@ impl ThrowJavaException {
                     env.throw_new(jni_str!("java/lang/IllegalArgumentException"), message)
                 }
                 Cause::Store(VortexRdfError::Io(_)) => throw_unchecked_io(env, message),
-                Cause::Cancelled => env.throw_new(
+                Cause::Store(VortexRdfError::Cancelled) => env.throw_new(
                     jni_str!("java/util/concurrent/CancellationException"),
                     message,
                 ),
@@ -154,28 +137,8 @@ fn call<'local, T: Default + 'local>(
     env.with_env(body).resolve::<ThrowJavaException>()
 }
 
-/// A read its cancel token stopped, at one of its awaits or before it started.
-#[derive(Debug)]
-struct Cancelled;
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("cancelled through its CancelToken")
-    }
-}
-
-impl std::error::Error for Cancelled {}
-
-/// A raced read's answer: its value, its error, or [`Cancelled`].
-fn settled<T>(pulled: Pulled<vortex_rdf_core::Result<T>>) -> Result<T, Failure> {
-    match pulled {
-        Pulled::Done(answer) => Ok(answer?),
-        Pulled::Cancelled => Err(Cancelled.into()),
-    }
-}
-
 /// The token a read races, cloned from the handle the Java side passes (`0` for none). A token cancelled already
-/// refuses the read before it starts.
+/// refuses the read before it starts ([`Token::check`]).
 fn token_of(h: jlong) -> Result<Option<Token>, Failure> {
     if h == 0 {
         return Ok(None);
@@ -183,9 +146,7 @@ fn token_of(h: jlong) -> Result<Option<Token>, Failure> {
     // SAFETY: the Java side passes only handles `tokenOpen` returned, and keeps their `CancelToken` reachable, so
     // the token unfreed, until the call returns.
     let token = unsafe { cancel_token(h) }.clone();
-    if token.is_cancelled() {
-        return Err(Cancelled.into());
-    }
+    token.check()?;
     Ok(Some(token))
 }
 
@@ -519,7 +480,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
     call(&mut env, |env| {
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let token = token_of(token)?;
-        Ok(settled(store(h).count(probe, token.as_ref()))? as jlong)
+        Ok(store(h).count(probe, token.as_ref())? as jlong)
     })
 }
 
@@ -544,7 +505,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_countMany<'local>(
             Err(_) => return Err("countMany: a negative lookahead".into()),
         };
         let token = token_of(token)?;
-        let counts = settled(store(h).count_many(probes, lookahead, token.as_ref()))?;
+        let counts = store(h).count_many(probes, lookahead, token.as_ref())?;
         let counts: Vec<i64> = counts.into_iter().map(|count| count as i64).collect();
         java_longs(env, &counts)
     })
@@ -620,7 +581,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_termStreamOpen<'local>(
         let limits = limits(chunk_rows, chunk_bytes, large_term)?;
         let token = token_of(token)?;
         let opened = store(h).term_stream(probe, size(batch_rows), limits, token.as_ref());
-        Ok(Stream::Terms(settled(opened)?).open())
+        Ok(Stream::Terms(opened?).open())
     })
 }
 
@@ -649,7 +610,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_quadsOpen<'local>(
         if rows > MAX_JAVA_LIST {
             return Err("the match has more rows than a Java list holds".into());
         }
-        let first = settled(stream.next_payload())?.unwrap_or_default();
+        let first = stream.next_payload()?.unwrap_or_default();
         let handle = if first.positions() / 4 < rows {
             Stream::Terms(stream).open()
         } else {
@@ -675,7 +636,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_termStreamNext<'local>(
         let Stream::Terms(terms) = (unsafe { Stream::get(stream) }) else {
             return Err("termStreamNext: not a term stream".into());
         };
-        match settled(terms.next_payload())? {
+        match terms.next_payload()? {
             Some(payload) => java_payload(env, &payload, None),
             None => Ok(JObjectArray::default()),
         }
@@ -703,7 +664,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_codeStreamOpen<'local>(
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let token = token_of(token)?;
         let opened = store(h).code_stream(probe, size(batch_rows), token.as_ref());
-        Ok(Stream::Codes(settled(opened)?).open())
+        Ok(Stream::Codes(opened?).open())
     })
 }
 
@@ -724,7 +685,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_codeStreamNext<'local>(
         let Stream::Codes(codes) = (unsafe { Stream::get(stream) }) else {
             return Err("codeStreamNext: not a code stream".into());
         };
-        Ok(settled(codes.next(out))? as jint)
+        Ok(codes.next(out)? as jint)
     })
 }
 
@@ -917,7 +878,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchCodes<'local>(
         let out = direct_rows(env, &buf, max_rows, "matchCodes")?;
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let token = token_of(token)?;
-        Ok(settled(store(h).match_codes(probe, out, token.as_ref()))? as jint)
+        Ok(store(h).match_codes(probe, out, token.as_ref())? as jint)
     })
 }
 

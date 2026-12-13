@@ -6,11 +6,11 @@
 mod common;
 
 use common::{
-    JAVA_LIMITS, Quad, as_refs, builds, done, drain, patterns, probe, quads as make_quads,
+    JAVA_LIMITS, Quad, as_refs, builds, drain, patterns, probe, quads as make_quads,
     reference_quads, scan, write,
 };
-use vortex_rdf_core::blocking::{Pulled, Token};
-use vortex_rdf_core::{CodePattern, LayoutStrategy, Probe};
+use vortex_rdf_core::blocking::Token;
+use vortex_rdf_core::{CodePattern, LayoutStrategy, Probe, VortexRdfError};
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
 use vortex_rdf_jni::streams::{CodeStream, TermStream};
@@ -24,7 +24,7 @@ fn drain_codes(mut stream: CodeStream, rows: usize) -> Vec<[u64; 4]> {
     let mut out = vec![[0u8; ROW_BYTES]; rows];
     let mut codes = Vec::new();
     loop {
-        let n = done(stream.next(&mut out)).unwrap();
+        let n = stream.next(&mut out).unwrap();
         assert!(n <= rows);
         if n == 0 {
             break;
@@ -36,7 +36,7 @@ fn drain_codes(mut stream: CodeStream, rows: usize) -> Vec<[u64; 4]> {
         }
     }
     assert_eq!(
-        done(stream.next(&mut out)).unwrap(),
+        stream.next(&mut out).unwrap(),
         0,
         "an ended stream stays ended"
     );
@@ -75,8 +75,9 @@ fn term_streams_yield_the_match_in_read_order() {
                         if batch_rows == 1 && want.len() > 64 {
                             continue;
                         }
-                        let stream =
-                            done(store.term_stream(probe(r), batch_rows, limits, None)).unwrap();
+                        let stream = store
+                            .term_stream(probe(r), batch_rows, limits, None)
+                            .unwrap();
                         assert_eq!(drain(stream, limits), want, "{tag} batch {batch_rows}");
                     }
                 }
@@ -109,8 +110,7 @@ fn code_streams_yield_the_match_in_read_order() {
                             "{} in_memory={in_memory} {pattern:?} batch {batch_rows} out {rows}",
                             built.name
                         );
-                        let stream =
-                            done(store.code_stream(codes.clone(), batch_rows, None)).unwrap();
+                        let stream = store.code_stream(codes.clone(), batch_rows, None).unwrap();
                         let spelled: Vec<Quad> = drain_codes(stream, rows)
                             .iter()
                             .map(|codes| {
@@ -141,9 +141,9 @@ fn code_streams_of_impossible_codes_are_empty() {
         CodePattern::new(Some(literal), None, None, None),
         CodePattern::new(None, None, Some(past), None),
     ] {
-        let mut stream = done(store.code_stream(Probe::from(pattern), 7, None)).unwrap();
+        let mut stream = store.code_stream(Probe::from(pattern), 7, None).unwrap();
         let mut out = [[0u8; ROW_BYTES]; 4];
-        assert_eq!(done(stream.next(&mut out)).unwrap(), 0, "{pattern:?}");
+        assert_eq!(stream.next(&mut out).unwrap(), 0, "{pattern:?}");
     }
 }
 
@@ -152,14 +152,19 @@ fn streams_refuse_what_their_store_cannot_serve() {
     let quads = quads();
     let dir = tempfile::tempdir().unwrap();
     let flat = Store::open(&write(dir.path(), &builds()[3], &quads), false).unwrap();
-    let error = done(flat.code_stream(Probe::default(), 7, None))
+    let error = flat
+        .code_stream(Probe::default(), 7, None)
         .err()
         .expect("no code stream without a dictionary")
         .to_string();
     assert!(error.contains("no term dictionary"), "{error}");
     let store = Store::open(&write(dir.path(), &builds()[0], &quads), false).unwrap();
-    assert!(done(store.term_stream(Probe::default(), 0, JAVA_LIMITS, None)).is_err());
-    assert!(done(store.code_stream(Probe::default(), 0, None)).is_err());
+    assert!(
+        store
+            .term_stream(Probe::default(), 0, JAVA_LIMITS, None)
+            .is_err()
+    );
+    assert!(store.code_stream(Probe::default(), 0, None).is_err());
 }
 
 #[test]
@@ -170,9 +175,11 @@ fn streams_outlive_their_store_handle() {
     for built in builds() {
         let path = write(dir.path(), &built, &quads);
         let store = Store::open(&path, false).unwrap();
-        let terms = done(store.term_stream(Probe::default(), 64, JAVA_LIMITS, None)).unwrap();
+        let terms = store
+            .term_stream(Probe::default(), 64, JAVA_LIMITS, None)
+            .unwrap();
         let codes = (built.layout == LayoutStrategy::Dictionary)
-            .then(|| done(store.code_stream(Probe::default(), 64, None)).unwrap());
+            .then(|| store.code_stream(Probe::default(), 64, None).unwrap());
         drop(store);
         assert_eq!(drain(terms, JAVA_LIMITS), want, "{}", built.name);
         if let Some(codes) = codes {
@@ -205,7 +212,8 @@ fn a_cancelled_token_refuses_every_raced_read() {
         let store = Store::open(&path, in_memory).unwrap();
         let all = Probe::default;
         let mut out = [[0u8; ROW_BYTES]; 4];
-        let cancelled = |pulled: Pulled<bool>| matches!(pulled, Pulled::Cancelled);
+        let cancelled =
+            |read: vortex_rdf_core::Result<bool>| matches!(read, Err(VortexRdfError::Cancelled));
         assert!(cancelled(store.count(all(), Some(&token)).map(|_| true)));
         assert!(cancelled(
             store
@@ -236,16 +244,24 @@ fn a_cancel_ends_a_stream_at_its_next_chunk() {
         let store = Store::open(&path, in_memory).unwrap();
         let token = Token::new();
         let terms = store.term_stream(Probe::default(), 1, JAVA_LIMITS, Some(&token));
-        let mut terms = done(terms).unwrap();
-        let mut codes = done(store.code_stream(Probe::default(), 1, Some(&token))).unwrap();
+        let mut terms = terms.unwrap();
+        let mut codes = store
+            .code_stream(Probe::default(), 1, Some(&token))
+            .unwrap();
         let mut out = [[0u8; ROW_BYTES]; 4];
-        assert!(done(terms.next_payload()).unwrap().is_some());
-        assert_eq!(done(codes.next(&mut out)).unwrap(), 1);
+        assert!(terms.next_payload().unwrap().is_some());
+        assert_eq!(codes.next(&mut out).unwrap(), 1);
         token.cancel();
-        assert!(matches!(terms.next_payload(), Pulled::Cancelled));
-        assert!(matches!(codes.next(&mut out), Pulled::Cancelled));
+        assert!(matches!(
+            terms.next_payload(),
+            Err(VortexRdfError::Cancelled)
+        ));
+        assert!(matches!(
+            codes.next(&mut out),
+            Err(VortexRdfError::Cancelled)
+        ));
         let spent = "a cancelled stream is spent";
-        assert!(done(terms.next_payload()).unwrap().is_none(), "{spent}");
-        assert_eq!(done(codes.next(&mut out)).unwrap(), 0, "{spent}");
+        assert!(terms.next_payload().unwrap().is_none(), "{spent}");
+        assert_eq!(codes.next(&mut out).unwrap(), 0, "{spent}");
     }
 }

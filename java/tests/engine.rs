@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    Built, JAVA_LIMITS, Quad, as_refs, builds, done, patterns, probe, quads as make_quads,
+    Built, JAVA_LIMITS, Quad, as_refs, builds, patterns, probe, quads as make_quads,
     reference_quads, scan, term, write,
 };
 use vortex_rdf_core::{CodePattern, IndexType, LayoutStrategy, Probe, VortexRdfError};
@@ -42,13 +42,13 @@ fn term_patterns_match_a_scan_on_every_layout() {
             // reference's, row for row (below), which are the scan's.
             let patterns = patterns(&quads);
             let probes: Vec<Probe> = patterns.iter().map(|p| probe(as_refs(p))).collect();
-            let counts = done(store.count_many(probes.clone(), 8, None)).unwrap();
+            let counts = store.count_many(probes.clone(), 8, None).unwrap();
             assert_eq!(counts.len(), patterns.len(), "{tag}: a count apiece");
             for ((pattern, probe), count) in patterns.iter().zip(&probes).zip(counts) {
                 let want = scan(&quads, &as_refs(pattern));
                 assert_eq!(count, want.len() as u64, "{tag} {pattern:?}: count");
                 assert_eq!(
-                    done(store.count(probe.clone(), None)).unwrap(),
+                    store.count(probe.clone(), None).unwrap(),
                     count,
                     "{tag} {pattern:?}: alone"
                 );
@@ -124,9 +124,11 @@ fn quads_reads_pace_chunks_by_the_last_fit() {
             indexes: vec![],
         };
         let store = Store::open(&write(dir.path(), &built, &quads), false).unwrap();
-        let mut stream = done(store.term_stream(Probe::default(), 65_536, limits, None)).unwrap();
+        let mut stream = store
+            .term_stream(Probe::default(), 65_536, limits, None)
+            .unwrap();
         let mut held = Vec::new();
-        while let Some(payload) = done(stream.next_payload()).unwrap() {
+        while let Some(payload) = stream.next_payload().unwrap() {
             held.push(payload.positions() / 4);
         }
         assert_eq!(held.iter().sum::<usize>(), quads.len(), "{name}");
@@ -200,7 +202,7 @@ fn a_missing_file_is_io_and_the_default_graph_is_spelled_empty() {
     let default_graph = quads.iter().filter(|q| q[3].is_empty()).count() as u64;
     assert!(default_graph > 0 && default_graph < quads.len() as u64);
     let probes = vec![probe([None, None, None, Some("")]), Probe::default()];
-    let counts = done(store.count_many(probes, 1, None)).unwrap();
+    let counts = store.count_many(probes, 1, None).unwrap();
     assert_eq!(counts, [default_graph, quads.len() as u64]);
 }
 
@@ -275,7 +277,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let codes = Probe::from(CodePattern::new(code(0), code(1), code(2), code(3)));
                 let tag = format!("{tag} {pattern:?}");
                 assert_eq!(
-                    done(store.count_many(vec![codes.clone()], 1, None)).unwrap(),
+                    store.count_many(vec![codes.clone()], 1, None).unwrap(),
                     [want.len() as u64],
                     "{tag}: count"
                 );
@@ -291,7 +293,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let mut out = vec![[0u8; ROW_BYTES]; page];
                 loop {
                     let window = codes.clone().window(all.len(), None);
-                    let n = done(store.match_codes(window, &mut out, None)).unwrap();
+                    let n = store.match_codes(window, &mut out, None).unwrap();
                     for row in &out[..n] {
                         let spelled = spell(row);
                         assert!(seen.insert(spelled.clone()), "{tag}: repeated row");
@@ -305,7 +307,7 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 // A probe's own limit under the rows `out` holds takes the fewer.
                 let mut out = vec![[0u8; ROW_BYTES]; 8];
                 let window = codes.clone().window(1, Some(2));
-                let n = done(store.match_codes(window, &mut out, None)).unwrap();
+                let n = store.match_codes(window, &mut out, None).unwrap();
                 let taken: Vec<Quad> = out[..n].iter().map(spell).collect();
                 assert_eq!(
                     taken,
@@ -334,9 +336,9 @@ fn code_patterns_that_cannot_match_are_empty_not_errors() {
         CodePattern::new(None, Some(blank), None, None),
     ] {
         let probe = Probe::from(pattern);
-        let count = done(store.count_many(vec![probe.clone()], 1, None)).unwrap();
+        let count = store.count_many(vec![probe.clone()], 1, None).unwrap();
         assert_eq!(count, [0]);
-        assert_eq!(done(store.match_codes(probe, &mut out, None)).unwrap(), 0);
+        assert_eq!(store.match_codes(probe, &mut out, None).unwrap(), 0);
     }
 }
 
@@ -354,15 +356,17 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
     for result in [
         store.term_count().map(|_| ()),
         store.encode("<http://example.org/s1>").map(|_| ()),
-        done(store.count_many(vec![bound], 1, None)).map(|_| ()),
-        done(store.match_codes(Probe::default(), &mut out, None)).map(|_| ()),
+        store.count_many(vec![bound], 1, None).map(|_| ()),
+        store
+            .match_codes(Probe::default(), &mut out, None)
+            .map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");
     }
     assert_eq!(
-        done(store.count_many(vec![Probe::default()], 1, None)).unwrap(),
+        store.count_many(vec![Probe::default()], 1, None).unwrap(),
         [quads.len() as u64]
     );
 }

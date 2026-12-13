@@ -9,9 +9,8 @@ use vortex_rdf_core::{
     CodeChunkStream, DictReader, QuadRows, QuadRowsStream, Result, TermCode, VortexRdfError,
 };
 
-use vortex_rdf_core::blocking::{Pulled, Token, pull_next};
+use vortex_rdf_core::blocking::{Token, pull_next, runtime};
 
-use crate::RUNTIME;
 use crate::payload::{Limits, Pace, Payload, ROW_BYTES, encode_codes, encode_shared, write_rows};
 
 /// A Dictionary store's rows as code columns, `(s, p, o, g)`.
@@ -82,29 +81,20 @@ impl<C: Rows + Send + 'static> Cursor<C> {
     /// (at least one); the next chunk is pulled once the current one is spent, racing the cursor's token. `None`
     /// once every row was taken: what the cursor held goes then, not when it is dropped. A cancelled pull has dropped
     /// the chunks not pulled yet, so the cursor answers `None` after it.
-    fn take<T>(
-        &mut self,
-        take: impl FnOnce(&C, usize) -> Result<(T, usize)>,
-    ) -> Pulled<Result<Option<T>>> {
+    fn take<T>(&mut self, take: impl FnOnce(&C, usize) -> Result<(T, usize)>) -> Result<Option<T>> {
         loop {
             if let Some(chunk) = &self.chunk
                 && self.at < chunk.rows()
             {
-                return Pulled::Done(take(chunk, self.at).map(|(taken, rows)| {
-                    self.at += rows;
-                    Some(taken)
-                }));
+                let (taken, rows) = take(chunk, self.at)?;
+                self.at += rows;
+                return Ok(Some(taken));
             }
-            let pulled = match pull_next(&RUNTIME, self.token.as_ref(), &mut self.chunks) {
-                Pulled::Done(pulled) => pulled,
-                Pulled::Cancelled => return Pulled::Cancelled,
-            };
-            match pulled {
-                Some(Ok(chunk)) => (self.chunk, self.at) = (Some(chunk), 0),
-                Some(Err(error)) => return Pulled::Done(Err(error)),
+            match pull_next(runtime(), self.token.as_ref(), &mut self.chunks)? {
+                Some(chunk) => (self.chunk, self.at) = (Some(chunk?), 0),
                 None => {
                     *self = Cursor::spent();
-                    return Pulled::Done(Ok(None));
+                    return Ok(None);
                 }
             }
         }
@@ -149,7 +139,7 @@ impl TermStream {
     }
 
     /// The next payload; `None` once every row was sent, or after a cancelled pull.
-    pub fn next_payload(&mut self) -> Pulled<Result<Option<Payload>>> {
+    pub fn next_payload(&mut self) -> Result<Option<Payload>> {
         let (dict, pace) = (&self.dict, &mut self.pace);
         let limits = pace.limits();
         self.rows.take(|chunk, at| {
@@ -161,7 +151,7 @@ impl TermStream {
                         )
                     })?;
                     let rest = std::array::from_fn(|c| &columns[c][at..]);
-                    RUNTIME.block_on(encode_codes(dict, rest, limits))?
+                    runtime().block_on(encode_codes(dict, rest, limits))?
                 }
                 QuadRows::Terms(quads) => encode_shared(&quads[at..], limits),
             };
@@ -183,16 +173,15 @@ impl CodeStream {
 
     /// Writes up to `out.len()` rows, each its `(s, p, o, g)` codes, eight native-endian bytes apiece; returns
     /// the rows written, 0 once every row was, after a cancelled pull, or when `out` holds no row.
-    pub fn next(&mut self, out: &mut [[u8; ROW_BYTES]]) -> Pulled<Result<usize>> {
+    pub fn next(&mut self, out: &mut [[u8; ROW_BYTES]]) -> Result<usize> {
         if out.is_empty() {
-            return Pulled::Done(Ok(0));
+            return Ok(0);
         }
-        self.0
-            .take(|columns, at| {
-                let rows = write_rows(columns, at, out);
-                Ok((rows, rows))
-            })
-            .map(|written| written.map(|rows| rows.unwrap_or(0)))
+        let written = self.0.take(|columns, at| {
+            let rows = write_rows(columns, at, out);
+            Ok((rows, rows))
+        })?;
+        Ok(written.unwrap_or(0))
     }
 }
 
