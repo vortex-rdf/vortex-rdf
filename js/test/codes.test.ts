@@ -123,6 +123,15 @@ describe('matchCodes / termDict gates', () => {
         expect(store.getQuads(null, nope, null, null)).toEqual([]);
         expect(store.countQuads(null, null, null, null, { keep: { s: [nope] } })).toBe(0);
         expect(store.countQuadsMany([[null, null, null, nope]])).toEqual([0]);
+        // A range ending one past it, at 2^53, holds it as the set does.
+        const pastAbsent = { start: nope, end: nope + 1 };
+        expect(store.countQuads(null, null, null, null, { keep: { s: pastAbsent } })).toBe(0);
+        const all = store.countQuads(null, null, null, null);
+        expect(store.countQuads(null, null, null, null, { keep: { s: { start: 0, end: nope + 1 } } })).toBe(all);
+        // Past that, a range's end is no code (2^53 + 2: a double rounds 2^53 + 1 down to 2^53).
+        expect(() => store.countQuads(null, null, null, null, { keep: { s: { start: 0, end: 2 ** 53 + 2 } } })).toThrow(
+            RangeError,
+        );
     });
 
     // Codes are u64 and cross as JS numbers, exact up to 2^53 - 1. A code
@@ -245,7 +254,7 @@ describe('matchCodes / termDict gates', () => {
             [{ keep: { p: { start: 1, end: 2, step: 1 } } }, TypeError],
             [{ keep: { p: { start: '1', end: 2 } } }, TypeError],
             [{ keep: { p: { start: -1, end: 2 } } }, RangeError],
-            [{ keep: { p: { start: 0, end: 2 ** 53 } } }, RangeError],
+            [{ keep: { p: { start: 0, end: 2 ** 53 + 2 } } }, RangeError],
             [{ keep: { p: 1 } }, TypeError],
             [{ limit: -1 }, RangeError],
             [{ offset: 1.5 }, RangeError],

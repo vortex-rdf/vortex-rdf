@@ -14,7 +14,7 @@ use vortex_rdf_core::{Keep, Probe, QuadColumn, TermCode};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::codes::{code_from_js, safe_u64};
+use crate::codes::{MAX_JS_CODE, code_from_js, safe_u64};
 use crate::error::{js_range_err, js_type_err};
 use crate::terms::pattern_probe;
 
@@ -204,7 +204,7 @@ fn parse_keep(spec: &JsValue) -> Result<Keep, JsValue> {
                 "a keep range has a start and an end: { start, end }",
             ));
         };
-        return Ok(Keep::range(keep_code(&start)?..keep_code(&end)?));
+        return Ok(Keep::range(keep_code(&start)?..keep_range_end(&end)?));
     }
     Err(js_type_err(
         "a keep is a code set (an array or a Float64Array of codes) or a code range \
@@ -218,6 +218,18 @@ fn keep_code(value: &JsValue) -> Result<TermCode, JsValue> {
         .as_f64()
         .ok_or_else(|| js_type_err(format!("a keep code is a number, got {}", type_of(value))))?;
     code_from_js(number).map_err(js_range_err)
+}
+
+/// The end of a keep range: a code ([`keep_code`]), or 2^53, one past the
+/// last code a JS number holds and exactly a JS number itself, so a range can
+/// hold `VortexRdfStore.ABSENT` as a set does (`{ start: ABSENT, end: ABSENT
+/// + 1 }`).
+fn keep_range_end(value: &JsValue) -> Result<TermCode, JsValue> {
+    const PAST_JS_CODES: TermCode = MAX_JS_CODE + 1;
+    if value.as_f64() == Some(PAST_JS_CODES as f64) {
+        return Ok(PAST_JS_CODES);
+    }
+    keep_code(value)
 }
 
 /// A row count option (`limit`, `offset`, `batchRows`): an integer from

@@ -61,7 +61,9 @@ export interface BuildOptions {
  * `Float64Array` of codes, whatever its length; what a `matchCodes` column
  * holds) or a code range (`{ start, end }`, the half-open codes
  * `start <= code < end`). A code is an integer from 0 to
- * `Number.MAX_SAFE_INTEGER`.
+ * `Number.MAX_SAFE_INTEGER`, and a range's `end` may be one past it, so
+ * `{ start: VortexRdfStore.ABSENT, end: VortexRdfStore.ABSENT + 1 }` holds
+ * `ABSENT` as `[VortexRdfStore.ABSENT]` does.
  */
 export type CodeSelection = Float64Array | number[] | { start: number; end: number };
 
