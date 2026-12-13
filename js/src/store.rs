@@ -351,10 +351,10 @@ impl VortexRdfStore {
         resolve_now(self.inner.count_probe(&probe))
     }
 
-    /// Core's `count_many` joins the counts, which polls them in input order
-    /// and stops at the first error; each completes on its first poll here
-    /// (see `resolve_now`), so the probes run one after another and none after
-    /// a failing one runs.
+    /// Core's `count_many` counts through an ordered window, which polls the
+    /// counts in input order and stops at the first error; each completes on
+    /// its first poll here (see `resolve_now`), so the probes run one after
+    /// another and none after a failing one runs.
     #[wasm_bindgen(js_name = countQuadsMany)]
     pub fn count_quads_many(&self, probes: JsValue) -> Result<js_sys::Array, JsValue> {
         let counts = resolve_now(self.inner.count_many(&parse_probes(&probes)?))?;

@@ -67,7 +67,7 @@ impl Store {
 
     /// Each probe's [`count`](Self::count), in their order: each probe counted as a task of its own, so the probes
     /// spread over the runtime's workers and a file-backed store overlaps their reads, at most `lookahead` (at least
-    /// one) of them running at a time ([`Batch`]). The first probe in their order that fails answers its error, and the
+    /// one) of them running at a time ([`Batch::collect`]). The first probe in their order that fails answers its error, and the
     /// probes after it are dropped; a cancel drops every probe in flight.
     pub fn count_many(
         &self,
@@ -75,14 +75,14 @@ impl Store {
         lookahead: usize,
         token: Option<&Token>,
     ) -> Result<Vec<u64>> {
-        Batch::spawn(
+        Batch::collect(
             runtime(),
+            token,
             &self.store,
             probes,
             lookahead,
             |store, probe| async move { Ok(store.count_probe(&probe).await? as u64) },
         )
-        .collect(runtime(), token)
     }
 
     /// The rows a probe keeps as a stream, in the match's order (a `secondary-by-copy` index's for a pattern it

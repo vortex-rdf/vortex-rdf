@@ -1223,9 +1223,6 @@ async fn test_only_a_counted_view_is_pending_without_a_plan() {
             let view = store.run_probe(probe).await.unwrap();
             assert!(!view.debug_pending_without_plan(), "{probe:?}");
         }
-        for view in store.match_many(&probes).await.unwrap() {
-            assert!(!view.debug_pending_without_plan());
-        }
     }
 }
 

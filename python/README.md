@@ -78,7 +78,7 @@ cols = store.match_codes(p=NAME, keep={"o": range(lo, hi)})
 cols = store.match_codes(p=NAME, keep={"o": passed, "g": [0]}, limit=100, offset=20)
 n = store.count_quads(p=NAME, keep={"o": passed}, limit=1)   # an existence test
 
-# Many probes, answered in input order: at most `lookahead` in flight, `lookahead` answers waiting.
+# Many probes, answered in input order, at most `lookahead` in flight (and, iterated, `lookahead` answers waiting).
 for answer in store.match_codes_many([(None, NAME, None, None), {"s": "<http://ex.org/bob>", "limit": 5}]):
     ...                                     # one probe's (s, p, o, g), or None
 counts = store.count_quads_many([{"p": NAME, "keep": {"o": literals}}])

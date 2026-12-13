@@ -399,8 +399,8 @@ of the `rid` column, decoded and sorted only when a consumer needs them. They
 stay **uncomputed** — becoming the view's `Pending` selection — only when that
 resolution is this view's sole restriction (the view started as `All`, no
 subject search narrowed it, nothing is left bound) and either a serve plan
-came with it or the caller only counts or windows the view (`count_many`, a
-windowed `match_many` probe: `IdsNeed::CountOrWindow`). Reads then go through
+came with it or the caller only counts or windows the view (`count_probe`, a
+windowed `run_probe`: `IdsNeed::CountOrWindow`). Reads then go through
 the plan, and a count takes the run's width. In every other case the ids are
 materialized and intersected immediately.
 
@@ -1649,30 +1649,34 @@ they finish.
 
 ### 16.3 Batches
 
-`match_many(&[Probe])` (and `count_many`) runs a pattern plus its keeps and
-window per probe and answers in input order. It builds every probe's future
-at once and joins them (`try_join_all`): a file-backed store overlaps their
-reads, an in-memory match is CPU work and runs probe by probe. The JS
-bindings' `countQuadsMany` counts a batch through `count_many`; no binding
-calls `match_many`. `run_probe` and `count_probe` are the one-probe forms,
-and `count_many` maps over `count_probe`. `Probe::parse` builds a probe from
-the four term spellings a person types, and a spelling it refuses is an
-`InvalidInput` error naming the slot (`pattern subject: …`).
+`count_many(&[Probe])` counts a pattern plus its keeps and window per probe
+(`count_probe`) and answers in input order, through an ordered window of at
+most `default_lookahead()` probes counted at a time on the calling task
+(twice the machine's parallelism, and at least 64): a file-backed store
+overlaps their reads, an in-memory count is CPU work and runs probe by
+probe. The first probe in input order that fails ends the batch, and no
+probe past the window runs. `run_probe` and `count_probe` are the one-probe
+forms. `Probe::parse` builds a probe from the four term spellings a person
+types, and a spelling it refuses is an `InvalidInput` error naming the slot
+(`pattern subject: …`); `Probe::from_slots` takes each position as a
+spelling or a term code, as the bindings do.
 
-The other batches drive the one-probe forms themselves. Their futures are
-`Send`, so the Python and Java bindings spawn one task per probe onto their
-runtime, through a bounded window (`Batch`, in core's `blocking` module,
-behind the `blocking` feature they enable): a driver task, spawned with the call, keeps an ordered window
-of `lookahead` probes running and forwards their answers in input order into
-a channel of `lookahead` answers, so at most 2 × `lookahead` probes are
-running or answered but not yet pulled (`lookahead` defaults to twice the
-machine's parallelism, and at least 64). `match_codes_many` answers through
-an iterator, one probe's answer per pull, `count_quads_many` as a list and
-Java's `countMany` as an array. The JS bindings run a batch sequentially on
-wasm's single thread: `matchCodesMany` answers one probe per pull of its
-iterable, checking the `AbortSignal` its options may carry before each pull
-and throwing its reason once it has aborted, and `countQuadsMany` answers an
-array, the counts joined in input order.
+The bindings' batches drive the one-probe forms themselves. Their futures
+are `Send`, so the Python and Java bindings spawn one task per probe onto
+their runtime, through an ordered window of at most `lookahead` probes
+(`Batch`, in core's `blocking` module, behind the `blocking` feature they
+enable; `lookahead` defaults to `default_lookahead()`). `count_quads_many`
+and Java's `countMany` collect the answers in one pull (`Batch::collect`),
+the window refilling as each answer is taken. `match_codes_many` answers
+through an iterator, one probe's answer per pull (`Batch::spawn`): a driver
+task, spawned with the call, keeps the window running and forwards its
+answers in input order into a channel of `lookahead` answers, so at most
+2 × `lookahead` probes are running or answered but not yet pulled. The JS
+bindings run a batch sequentially on wasm's single thread: `matchCodesMany`
+answers one probe per pull of its iterable, checking the `AbortSignal` its
+options may carry before each pull and throwing its reason once it has
+aborted, and `countQuadsMany` answers an array through `count_many`, each
+count completing in turn.
 
 ### 16.4 Predicates and the dictionary handle
 
@@ -1764,7 +1768,7 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs) |
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `live_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
-| `Probe` (with `Probe::parse`), `match_many`, `count_many`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
+| `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
 | `DictReader`, `DictSnapshot`, `prefix_range`, tolerant `encode` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs) |
 | `TermPredicate`, `Verdict`, `KindRanges`, the verdict rules, the regex subset | [`core/src/store/layouts/dictionary/predicates/mod.rs`](../core/src/store/layouts/dictionary/predicates/mod.rs), [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs), [`literal.rs`](../core/src/store/layouts/dictionary/predicates/literal.rs), [`text.rs`](../core/src/store/layouts/dictionary/predicates/text.rs), [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs) |
 | The RDF/XSD datatype IRIs the predicates and the TypedObject layout share | [`core/src/common/vocab.rs`](../core/src/common/vocab.rs) |

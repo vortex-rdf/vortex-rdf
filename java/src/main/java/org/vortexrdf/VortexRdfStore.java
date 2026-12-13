@@ -280,8 +280,8 @@ public final class VortexRdfStore implements AutoCloseable {
 
 	/**
 	 * {@return {@link #countMany(List, CancelToken)} with at most {@code lookahead} probes running at a time} A probe's
-	 * count waiting for an earlier one to be taken holds its place, so at most twice that many probes are running or
-	 * counted at once.
+	 * count waiting for an earlier one to be taken holds its place in that window, so at most that many probes are
+	 * running or counted and not yet taken at once.
 	 *
 	 * @param probes the probes; none null
 	 * @param lookahead the most probes running at a time, at least 1

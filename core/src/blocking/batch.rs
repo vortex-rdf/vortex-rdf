@@ -1,36 +1,22 @@
-//! A batch of probes run on the bindings' runtime through a bounded,
-//! ordered window that a driver task keeps full: at most 2 × `lookahead`
-//! probes are running or answered but not yet pulled, and the answers come
-//! back in input order, each pulled as [`pull_next`] pulls, with or without
-//! a cancel token. A binding's batch calls default `lookahead` to
-//! [`default_lookahead`].
+//! A batch of probes run on the bindings' runtime, each probe a task of its
+//! own, through an ordered window of at most `lookahead` of them: answered
+//! whole in one pull ([`Batch::collect`]), or one answer per pull
+//! ([`Batch::spawn`]), a driver task keeping the window full between pulls.
+//! Either way the answers come back in input order, with or without a
+//! cancel token. A binding's batch calls default `lookahead` to
+//! [`default_lookahead`](crate::default_lookahead).
 
 use std::future::Future;
-use std::num::NonZero;
 use std::pin::{Pin, pin};
-use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
 use crate::Result;
-use futures::stream::{self, BoxStream, StreamExt};
-use tokio::runtime::Runtime;
+use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
+use tokio::runtime::{Handle, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
 use super::cancel::{Token, joined, pull, pull_next};
-
-/// The `lookahead` a binding's batch call takes when its caller names none:
-/// twice the machine's parallelism, and at least 64, so a file-backed batch
-/// keeps enough reads in flight to overlap them on a small machine too.
-pub fn default_lookahead() -> usize {
-    static DEFAULT: LazyLock<usize> = LazyLock::new(|| {
-        std::thread::available_parallelism()
-            .map_or(1, NonZero::get)
-            .saturating_mul(2)
-            .max(64)
-    });
-    *DEFAULT
-}
 
 /// A spawned task's handle, which aborts the task when dropped before the
 /// task has finished.
@@ -54,13 +40,37 @@ impl<T> Future for AbortOnDrop<T> {
 /// failed.
 type Joined<T> = std::result::Result<Result<T>, JoinError>;
 
-/// The answers of a batch of probes, pulled in input order. Each probe runs
-/// as a task of its own, so the probes of the window spread over the
+/// The window a batch reads: `task` of each probe, with `shared` cloned into
+/// it, spawned on `handle` as a task of its own once the window reaches it,
+/// at most `lookahead` (at least one) of them spawned and not yet taken, and
+/// their outcomes taken in input order. So the probes spread over the
 /// runtime's workers (an in-memory match is CPU work; a file-backed one
-/// overlaps its reads). A driver task, spawned with the batch, polls an
-/// ordered `buffered(lookahead)` window over the spawns and forwards each
-/// answer, in input order, into a channel of `lookahead` answers: the
-/// window refills as soon as a probe answers, whether or not anyone is
+/// overlaps its reads). Dropping the window aborts the probes in it and
+/// spawns none of the rest.
+fn window<S, P, F, Fut, T>(
+    handle: Handle,
+    shared: &S,
+    probes: Vec<P>,
+    lookahead: usize,
+    task: F,
+) -> impl Stream<Item = Joined<T>> + Send + 'static
+where
+    S: Clone + Send + 'static,
+    P: Send + 'static,
+    F: Fn(S, P) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let shared = shared.clone();
+    stream::iter(probes)
+        .map(move |probe| AbortOnDrop(handle.spawn(task(shared.clone(), probe))))
+        .buffered(lookahead.max(1))
+}
+
+/// The answers of a batch of probes, pulled in input order. A driver task,
+/// spawned with the batch, takes the outcomes off the batch's window and
+/// forwards each, in input order, into a channel of `lookahead` answers:
+/// the window refills as soon as a probe answers, whether or not anyone is
 /// pulling, until the channel is full. So at most 2 × `lookahead` probes are
 /// running or answered but not yet pulled: the channel's, the one in the
 /// driver's hand, and the window's, which lacks that one while the driver
@@ -74,8 +84,6 @@ pub struct Batch<T> {
     answers: Option<BoxStream<'static, Joined<T>>>,
     /// The driver; dropping it aborts the driver, dropping its window.
     driver: Option<AbortOnDrop<()>>,
-    /// The number of probes.
-    len: usize,
 }
 
 impl<T: Send + 'static> Batch<T> {
@@ -95,19 +103,12 @@ impl<T: Send + 'static> Batch<T> {
         F: Fn(S, P) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        assert!(lookahead > 0, "a batch's window holds at least one probe");
-        let len = probes.len();
-        let handle = runtime.handle().clone();
-        let shared = shared.clone();
         // A batch never holds more answers than probes, and an empty one
         // still needs a channel.
-        let (sender, mut receiver) = mpsc::channel(lookahead.min(len).max(1));
+        let (sender, mut receiver) = mpsc::channel(lookahead.min(probes.len()).max(1));
+        let window = window(runtime.handle().clone(), shared, probes, lookahead, task);
         let driver = runtime.spawn(async move {
-            let mut window = pin!(
-                stream::iter(probes)
-                    .map(move |probe| AbortOnDrop(handle.spawn(task(shared.clone(), probe))))
-                    .buffered(lookahead)
-            );
+            let mut window = pin!(window);
             loop {
                 let joined = tokio::select! {
                     biased;
@@ -126,17 +127,45 @@ impl<T: Send + 'static> Batch<T> {
         Batch {
             answers: Some(stream::poll_fn(move |cx| receiver.poll_recv(cx)).boxed()),
             driver: Some(AbortOnDrop(driver)),
-            len,
         }
+    }
+
+    /// Every answer of `task` over `probes`, in input order, or the error of
+    /// the first probe in input order that fails: the probes run as
+    /// [`spawn`](Self::spawn) runs them, at most `lookahead` (at least one)
+    /// at a time, while the calling thread waits for the whole batch on
+    /// `runtime` in one pull with `token`, with no driver: the window refills
+    /// as the pull takes each answer. A failure or a cancel drops the window,
+    /// aborting the probes in it, and spawns none of the rest; a probe that
+    /// panics re-raises its panic on the calling thread, as it would from a
+    /// single call.
+    pub fn collect<S, P, F, Fut>(
+        runtime: &Runtime,
+        token: Option<&Token>,
+        shared: &S,
+        probes: Vec<P>,
+        lookahead: usize,
+        task: F,
+    ) -> Result<Vec<T>>
+    where
+        S: Clone + Send + 'static,
+        P: Send + 'static,
+        F: Fn(S, P) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let window = window(runtime.handle().clone(), shared, probes, lookahead, task);
+        pull(runtime, token, window.map(joined).try_collect())
     }
 
     /// The next answer in input order, blocking the calling thread on
     /// `runtime` until it is in, pulled as [`pull_next`] pulls with `token`;
     /// `None` after the last. An error ends the batch: the driver has
     /// stopped at it, the channel is dropped, and every later call answers
-    /// `None`. A cancelled pull ([`VortexRdfError::Cancelled`](crate::VortexRdfError::Cancelled)) ends it the same
-    /// way, the channel dropped with the pull. A probe that panics ends the
-    /// batch, then re-raises its panic, as it would from a single call.
+    /// `None`. A cancelled pull
+    /// ([`VortexRdfError::Cancelled`](crate::VortexRdfError::Cancelled)) ends
+    /// it the same way, the channel dropped with the pull. A probe that
+    /// panics ends the batch, then re-raises its panic, as it would from a
+    /// single call.
     pub fn next(&mut self, runtime: &Runtime, token: Option<&Token>) -> Result<Option<T>> {
         let next = pull_next(runtime, token, &mut self.answers);
         if let Ok(Some(Ok(Ok(value)))) = next {
@@ -147,31 +176,5 @@ impl<T: Send + 'static> Batch<T> {
         self.answers = None;
         self.driver = None;
         next?.map(joined).transpose()
-    }
-
-    /// Every answer in input order, or the error of the first probe in input
-    /// order that fails. The answers are collected by a task of their own
-    /// beside the driver, and the calling thread waits for that task on
-    /// `runtime` in one pull with `token`, rather than once per answer.
-    pub fn collect(self, runtime: &Runtime, token: Option<&Token>) -> Result<Vec<T>> {
-        let Batch {
-            answers,
-            driver,
-            len,
-        } = self;
-        let collecting = runtime.spawn(async move {
-            // The driver runs as long as the collect does.
-            let _driver = driver;
-            let mut collected = Vec::with_capacity(len);
-            if let Some(mut answers) = answers {
-                while let Some(answer) = answers.next().await {
-                    collected.push(joined(answer)?);
-                }
-            }
-            Ok(collected)
-        });
-        pull(runtime, token, async move {
-            joined(AbortOnDrop(collecting).await)
-        })
     }
 }

@@ -1,7 +1,8 @@
 //! How the native bindings, Python's and Java's, wait for a store's async
 //! reads: the runtime they block on ([`runtime`]), a per-query cancel token
 //! and the pull that races it ([`pull`], [`pull_next`]), and a batch of
-//! probes run through a bounded, ordered window on the runtime ([`Batch`]).
+//! probes run through a bounded, ordered window on the runtime ([`Batch`]),
+//! answered whole or one probe per pull.
 //! Free of any binding's types: a cancelled pull fails with
 //! [`VortexRdfError::Cancelled`](crate::VortexRdfError::Cancelled), and each
 //! binding raises it, like any other error, its own way. Behind the
@@ -14,7 +15,7 @@ use std::sync::LazyLock;
 
 use tokio::runtime::Runtime;
 
-pub use batch::{Batch, default_lookahead};
+pub use batch::Batch;
 pub use cancel::{Token, pull, pull_next};
 
 /// The multi-threaded runtime a binding blocks on for every native call,

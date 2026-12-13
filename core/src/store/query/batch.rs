@@ -5,9 +5,11 @@
 //! the probes' I/O. A probe binding codes alone, with no keep, is answered
 //! from a located run when one answers its pattern (`query::located`).
 
-use futures::StreamExt as _;
-use futures::future::try_join_all;
-use futures::stream::BoxStream;
+use std::num::NonZero;
+use std::sync::LazyLock;
+
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt as _, TryStreamExt as _};
 use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Term};
 use vortex_buffer::Buffer;
 
@@ -225,20 +227,39 @@ impl QuadRows {
 /// A probe's rows in chunks ([`probe_row_chunks`](VortexRdfStore::probe_row_chunks)).
 pub type QuadRowsStream = BoxStream<'static, Result<QuadRows>>;
 
-impl VortexRdfStore {
-    /// The view each probe narrows this store to, in input order:
-    /// [`run_probe`](Self::run_probe) of each. The probes are joined
-    /// concurrently on the calling task, so a file-backed store overlaps
-    /// their reads, while in memory each probe's match is CPU work that runs
-    /// in turn. The first error ends the batch.
-    pub async fn match_many(&self, probes: &[Probe]) -> Result<Vec<Self>> {
-        try_join_all(probes.iter().map(|probe| self.run_probe(probe))).await
-    }
+/// The probes a batch keeps in flight when its caller names no number:
+/// twice the machine's parallelism, and at least 64, so a file-backed batch
+/// keeps enough reads in flight to overlap them on a small machine too.
+/// [`count_many`](VortexRdfStore::count_many) counts through a window of
+/// this many, and the bindings' batch calls take it as their default
+/// `lookahead`.
+pub fn default_lookahead() -> usize {
+    static DEFAULT: LazyLock<usize> = LazyLock::new(|| {
+        std::thread::available_parallelism()
+            .map_or(1, NonZero::get)
+            .saturating_mul(2)
+            .max(64)
+    });
+    *DEFAULT
+}
 
+impl VortexRdfStore {
     /// [`count_probe`](Self::count_probe) of each probe, in input order,
-    /// concurrently as for [`match_many`](Self::match_many).
-    pub async fn count_many(&self, probes: &[Probe]) -> Result<Vec<usize>> {
-        try_join_all(probes.iter().map(|probe| self.count_probe(probe))).await
+    /// through an ordered window of at most
+    /// [`default_lookahead`] probes counted at a time on the calling task: a
+    /// file-backed store overlaps their reads, while in memory each count is
+    /// CPU work that runs in turn. The first probe in input order that fails
+    /// ends the batch with its error, and no probe past the window runs.
+    // Not an `async fn`: holding the window's closure over `&Probe` across an
+    // await, its future would not be provably `Send`.
+    pub fn count_many<'a>(
+        &'a self,
+        probes: &'a [Probe],
+    ) -> impl Future<Output = Result<Vec<usize>>> + Send + 'a {
+        stream::iter(probes)
+            .map(|probe| self.count_probe(probe))
+            .buffered(default_lookahead())
+            .try_collect()
     }
 
     /// The row count of one probe's match, its window included. A probe of
@@ -442,18 +463,18 @@ mod tests {
     use crate::error::VortexRdfError;
     use oxrdf::Literal;
 
-    /// The batch futures (`match_many`, `count_many`) and the one-probe
-    /// `count_probe` future are `Send`, so a binding layer can spawn probes
-    /// onto its runtime's workers.
+    /// The batch future (`count_many`) and the one-probe futures the
+    /// bindings spawn (`count_probe`, `probe_codes`) are `Send`, so a binding
+    /// layer can spawn probes onto its runtime's workers.
     #[test]
-    fn match_many_future_is_send() {
+    fn batch_and_probe_futures_are_send() {
         fn assert_send<T: Send>(_: &T) {}
         fn check(store: &VortexRdfStore, probes: &[Probe]) {
-            let fut = store.match_many(probes);
-            assert_send(&fut);
             let fut = store.count_many(probes);
             assert_send(&fut);
             let fut = store.count_probe(&probes[0]);
+            assert_send(&fut);
+            let fut = store.probe_codes(&probes[0]);
             assert_send(&fut);
         }
         let _ = check;

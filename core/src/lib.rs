@@ -72,7 +72,8 @@ pub use store::{
     LocatedCodes, NumOp, Number, Probe, QuadColumn, QuadRows, QuadRowsStream, RawQuad,
     RowChunkStream, RowCountHint, RowId, SelectionKind, SharedQuad, Slot, SortOrder,
     SortedInMemoryBuilder, TermCode, TermPredicate, TextOptions, TextPredicate, Verdict,
-    ViewStatistics, VortexArrayBuilder, VortexRdfStore, distinct_codes, export_rdf,
+    ViewStatistics, VortexArrayBuilder, VortexRdfStore, default_lookahead, distinct_codes,
+    export_rdf,
 };
 
 /// The vortex session holding this crate's store layout, encodings and write

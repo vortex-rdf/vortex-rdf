@@ -30,7 +30,7 @@ pub use layouts::dictionary::{
     TextPredicate, Verdict, distinct_codes,
 };
 pub use persist::export::export_rdf;
-pub use query::batch::{Probe, QuadRows, QuadRowsStream};
+pub use query::batch::{Probe, QuadRows, QuadRowsStream, default_lookahead};
 pub use query::keep::Keep;
 pub use query::located::{CodePattern, LocatedCodes};
 pub(crate) use query::matching::IdsNeed;

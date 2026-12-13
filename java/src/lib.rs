@@ -30,8 +30,8 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use payload::{Limits, Pace, Payload, ROW_BYTES};
 use streams::{CodeStream, TermStream};
-use vortex_rdf_core::blocking::{Token, default_lookahead};
-use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot, VortexRdfError};
+use vortex_rdf_core::blocking::Token;
+use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot, VortexRdfError, default_lookahead};
 
 /// A native call's failure: the store's own, or a JNI call's.
 type Failure = Box<dyn std::error::Error>;

@@ -385,20 +385,23 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
     let matched = store.run_probe(&probes[0]).await.unwrap();
     let [_, _, o, _] = matched.code_columns_gathered().await.unwrap();
     assert_eq!(o.as_slice(), &[bob], "{label}");
-    let views = store.match_many(&probes).await.unwrap();
+    let mut views = Vec::new();
+    for probe in &probes {
+        views.push(store.run_probe(probe).await.unwrap());
+    }
     let bob_name = Term::Literal(Literal::new_language_tagged_literal("Bob", "en").unwrap());
     assert_eq!(
         decoded_row_set(&views[0]).await,
         expected(quads, |q| q.predicate == name && q.object == bob_name),
-        "{label}: match_many"
+        "{label}: run_probe"
     );
     assert_eq!(
         decoded_row_set(&views[1]).await,
         alice_rows,
-        "{label}: match_many"
+        "{label}: run_probe"
     );
-    assert_eq!(views[2].size().await.unwrap(), 0, "{label}: match_many");
-    assert_eq!(views[3].size().await.unwrap(), 2, "{label}: match_many");
+    assert_eq!(views[2].size().await.unwrap(), 0, "{label}: run_probe");
+    assert_eq!(views[3].size().await.unwrap(), 2, "{label}: run_probe");
 
     // ── the column kernels over wide codes ──────────────────────────────
     let [s, p, _, _] = store.code_columns_gathered().await.unwrap();

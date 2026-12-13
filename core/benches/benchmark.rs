@@ -66,6 +66,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use futures::future::try_join_all;
 use futures::{StreamExt, stream};
 use oxrdf::{NamedNode, NamedOrBlankNode};
 
@@ -897,9 +898,11 @@ fn narrow_encode_many(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
-/// A batch of 64 subject probes in one `match_many`, gathered: the
-/// nested-loop join's shape, where a file-backed store overlaps the probes'
-/// reads.
+/// A batch of 64 subject probes, each matched (`run_probe`) and the views
+/// joined concurrently, then gathered: the nested-loop join's shape, where a
+/// file-backed store overlaps the probes' reads. Named after the
+/// `match_many` call it timed until core dropped it, so its history carries
+/// on.
 #[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
 fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
     let store = open_dict_store(*residency, bench_size());
@@ -914,7 +917,9 @@ fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
         .collect();
     bencher.bench(|| {
         rt().block_on(async {
-            let views = store.match_many(&probes).await.expect("match_many");
+            let views = try_join_all(probes.iter().map(|probe| store.run_probe(probe)))
+                .await
+                .expect("run_probe");
             let mut rows = 0usize;
             for view in &views {
                 rows += view.code_columns_gathered().await.expect("gather")[0].len();

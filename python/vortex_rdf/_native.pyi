@@ -529,10 +529,12 @@ class VortexRdfStore:
         cancel: Optional[CancelToken] = None,
     ) -> List[int]:
         """`count_quads` for a batch of probes (see `match_codes_many`), in
-        input order, in one GIL-released call through the same bounded
-        window. The call raises the error of the first failing probe in
-        input order and aborts the probes after it. With a `cancel` token
-        the whole batch races it (`CancelToken`)."""
+        input order, in one GIL-released call. The probes run concurrently,
+        at most `lookahead` of them at a time (by default as for
+        `match_codes_many`; ``0`` raises ``ValueError``). The call raises the
+        error of the first failing probe in input order and aborts the probes
+        after it. With a `cancel` token the whole batch races it
+        (`CancelToken`)."""
         ...
     def get_quads(
         self,

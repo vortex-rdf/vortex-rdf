@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use vortex_rdf_core::blocking::{Batch, Token, default_lookahead, runtime};
+use vortex_rdf_core::blocking::{Batch, Token, runtime};
+use vortex_rdf_core::default_lookahead;
 use vortex_rdf_core::{Probe, QuadColumn, TermCode, VortexRdfStore as CoreStore};
 
 use crate::decode::{PyQuad, Spelled, SpelledChunks, four_columns, spell, spell_chunks};
@@ -317,10 +318,11 @@ impl VortexRdfStore {
     /// optional positions (as for [`Self::get_quads`]) or a dict with keys
     /// `s`, `p`, `o`, `g`, `keep`, `limit`, `offset`. Every probe is parsed
     /// before any is evaluated, so a malformed one raises first. The probes
-    /// run concurrently through the bounded window of
-    /// [`Self::match_codes_many`]. The call raises the error
-    /// of the first failing probe in input order and aborts the probes after
-    /// it. With a `cancel` token the whole batch is one pull raced with it.
+    /// run concurrently on the bindings' runtime, each a task of its own, at
+    /// most `lookahead` of them at a time (by default
+    /// [`default_lookahead`]). The call raises the error of the first
+    /// failing probe in input order and aborts the probes after it. With a
+    /// `cancel` token the whole batch is one pull raced with it.
     #[pyo3(signature = (probes, *, lookahead=None, cancel=None))]
     fn count_quads_many(
         &self,
@@ -333,14 +335,14 @@ impl VortexRdfStore {
         let probes = parse_probes(probes)?;
         let token = token_of(cancel)?;
         py.detach(|| {
-            Batch::spawn(
+            Batch::collect(
                 runtime(),
+                token.as_ref(),
                 &self.store,
                 probes,
                 lookahead,
                 |store, probe| async move { store.count_probe(&probe).await },
             )
-            .collect(runtime(), token.as_ref())
         })
         .map_err(py_err)
     }
