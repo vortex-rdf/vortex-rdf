@@ -252,17 +252,18 @@ fn java_spec(env: &Env<'_>, array: &JLongArray<'_>) -> Result<Vec<jlong>, Failur
     Ok(spec)
 }
 
-/// A probe's pattern: each position bound to its code where `codes` binds one (not negative), else to its term, else
-/// free.
+/// A probe's pattern: each position bound to its term, or to its code where `codes` binds one (not negative), or
+/// free. A `Probe` binds a position to one or the other, so a position with both is malformed.
 fn pattern(terms: [Option<String>; 4], codes: [jlong; 4]) -> Result<Probe, Failure> {
-    let term = |i: usize| terms[i].as_deref();
-    let mut probe = Probe::parse(term(0), term(1), term(2), term(3))?;
-    let [s, p, o, g] = codes.map(code);
-    probe.subject = s.map(Slot::Code).or(probe.subject.take());
-    probe.predicate = p.map(Slot::Code).or(probe.predicate.take());
-    probe.object = o.map(Slot::Code).or(probe.object.take());
-    probe.graph = g.map(Slot::Code).or(probe.graph.take());
-    Ok(probe)
+    let mut slots: [Option<Slot<&str>>; 4] = Default::default();
+    for ((slot, term), c) in slots.iter_mut().zip(&terms).zip(codes) {
+        *slot = match (term, code(c)) {
+            (Some(_), Some(_)) => return Err(MALFORMED.into()),
+            (Some(term), None) => Some(Slot::Term(term.as_str())),
+            (None, code) => code.map(Slot::Code),
+        };
+    }
+    Ok(Probe::from_slots(slots)?)
 }
 
 /// `probe` narrowed as `narrowing` says, read off it: its offset, its limit (negative for none) and its number of

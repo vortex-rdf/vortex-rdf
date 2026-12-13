@@ -82,12 +82,14 @@ pub(crate) fn columns_object(
 /// `dict`, the store's `LazyDict`, which decodes them, so no term string is
 /// touched; term rows are packed as N-Triples term columns
 /// ([`TermColumns`]). Core reads codes exactly when the store's rows are
-/// code-addressable, which is when the store has a `LazyDict`.
+/// code-addressable, which is when the store has a `LazyDict`: the rows'
+/// own dictionary reader is not used, as the store's `LazyDict` keeps one
+/// interning cache across every read of its snapshot.
 pub(crate) fn rows_payload(rows: QuadRows, dict: Option<&JsValue>) -> Result<JsValue, JsValue> {
     match rows {
-        QuadRows::Codes(codes) => {
+        QuadRows::Codes { columns, .. } => {
             let dict = dict.ok_or_else(|| js_err("code rows read without a term dictionary"))?;
-            let payload = columns_object(&QuadColumn::ALL, &codes)?;
+            let payload = columns_object(&QuadColumn::ALL, &columns)?;
             Reflect::set(&payload, &"dict".into(), dict)?;
             Ok(payload)
         }

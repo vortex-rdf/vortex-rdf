@@ -17,7 +17,7 @@ use crate::store::layouts::QuadPattern;
 use crate::store::query::keep::Keep;
 use crate::store::read::chunks::check_batch;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
-use crate::{CodeChunkStream, CodePattern, LayoutStrategy, SharedQuad};
+use crate::{CodeChunkStream, CodePattern, DictReader, LayoutStrategy, SharedQuad};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
@@ -90,20 +90,31 @@ impl Probe {
         object: Option<&str>,
         graph: Option<&str>,
     ) -> Result<Self> {
-        Ok(Self::new(
-            subject
-                .map(|s| at("pattern subject", terms::subject(s, Trust::Input)))
-                .transpose()?,
-            predicate
-                .map(|p| at("pattern predicate", terms::named_node(p, Trust::Input)))
-                .transpose()?,
-            object
-                .map(|o| at("pattern object", terms::term(o, Trust::Input)))
-                .transpose()?,
-            graph
-                .map(|g| at("pattern graph", terms::graph_name(g, Trust::Input)))
-                .transpose()?,
-        ))
+        Self::from_slots([subject, predicate, object, graph].map(|term| term.map(Slot::Term)))
+    }
+
+    /// A probe, with no narrowing, of a pattern whose bound positions, in
+    /// `(s, p, o, g)` order, are each a term spelled as text or a term code:
+    /// the slots the bindings take, which bind a position to one or the
+    /// other. A spelled term parses, and fails, as [`parse`](Self::parse)'s
+    /// do; a code is bound as it is.
+    pub fn from_slots(slots: [Option<Slot<&str>>; 4]) -> Result<Self> {
+        let [subject, predicate, object, graph] = slots;
+        Ok(Self {
+            subject: parsed(subject, |s| {
+                at("pattern subject", terms::subject(s, Trust::Input))
+            })?,
+            predicate: parsed(predicate, |p| {
+                at("pattern predicate", terms::named_node(p, Trust::Input))
+            })?,
+            object: parsed(object, |o| {
+                at("pattern object", terms::term(o, Trust::Input))
+            })?,
+            graph: parsed(graph, |g| {
+                at("pattern graph", terms::graph_name(g, Trust::Input))
+            })?,
+            ..Self::default()
+        })
     }
 
     /// This probe with a keep on `column` appended.
@@ -155,18 +166,44 @@ impl Probe {
     }
 }
 
+/// A position's slot with its spelled term parsed by `parse`, a code kept.
+fn parsed<T>(
+    slot: Option<Slot<&str>>,
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<Option<Slot<T>>> {
+    slot.map(|slot| match slot {
+        Slot::Term(spelled) => parse(spelled).map(Slot::Term),
+        Slot::Code(code) => Ok(Slot::Code(code)),
+    })
+    .transpose()
+}
+
 /// A probe's rows as the bindings read them: a store whose rows are all in
-/// its term dictionary (a Dictionary layout without a tail) hands out their
-/// codes, any other its rows decoded to terms.
-#[derive(Clone, Debug)]
+/// its term dictionary (a Dictionary layout without a tail,
+/// [`dict_reader`](VortexRdfStore::dict_reader)) hands out their codes
+/// beside that dictionary, any other its rows decoded to terms.
+#[derive(Clone)]
 pub enum QuadRows {
-    /// The rows' code columns: the four of `(s, p, o, g)` read whole
-    /// ([`probe_rows`](VortexRdfStore::probe_rows)), the columns asked for, in
-    /// that order, read in chunks
+    /// The rows' code columns, beside the dictionary that spells them: the
+    /// four of `(s, p, o, g)` read whole
+    /// ([`probe_rows`](VortexRdfStore::probe_rows)), the columns asked for,
+    /// in that order, read in chunks
     /// ([`probe_row_chunks`](VortexRdfStore::probe_row_chunks)).
-    Codes(Vec<Buffer<TermCode>>),
+    Codes {
+        columns: Vec<Buffer<TermCode>>,
+        dict: DictReader,
+    },
     /// The rows decoded to terms, every position.
     Terms(Vec<SharedQuad>),
+}
+
+impl std::fmt::Debug for QuadRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QuadRows::Codes { columns, .. } => f.debug_tuple("Codes").field(columns).finish(),
+            QuadRows::Terms(quads) => f.debug_tuple("Terms").field(quads).finish(),
+        }
+    }
 }
 
 impl QuadRows {
@@ -174,7 +211,7 @@ impl QuadRows {
     /// or the quads'.
     pub fn len(&self) -> usize {
         match self {
-            QuadRows::Codes(columns) => columns.first().map_or(0, Buffer::len),
+            QuadRows::Codes { columns, .. } => columns.first().map_or(0, Buffer::len),
             QuadRows::Terms(quads) => quads.len(),
         }
     }
@@ -307,11 +344,13 @@ impl VortexRdfStore {
 
     /// One probe's rows, read whole: on a store whose rows are all in its
     /// term dictionary their four code columns
-    /// ([`probe_codes`](Self::probe_codes)), on any other its view's rows
-    /// decoded ([`shared_quads_vec`](Self::shared_quads_vec)).
+    /// ([`probe_codes`](Self::probe_codes)) beside that dictionary, on any
+    /// other its view's rows decoded
+    /// ([`shared_quads_vec`](Self::shared_quads_vec)).
     pub async fn probe_rows(&self, probe: &Probe) -> Result<QuadRows> {
-        if self.is_code_view() {
-            return Ok(QuadRows::Codes(self.probe_codes(probe).await?.into()));
+        if let Some(dict) = self.dict_reader() {
+            let columns = self.probe_codes(probe).await?.into();
+            return Ok(QuadRows::Codes { columns, dict });
         }
         let view = self.run_probe(probe).await?;
         Ok(QuadRows::Terms(view.shared_quads_vec().await?))
@@ -320,7 +359,8 @@ impl VortexRdfStore {
     /// [`probe_rows`](Self::probe_rows)' rows, in its order, as a stream of
     /// chunks of at most `batch_rows` rows: on a store whose rows are all in
     /// its term dictionary each chunk's code columns `columns`, in that order
-    /// ([`probe_code_chunks`](Self::probe_code_chunks)); on any other each
+    /// ([`probe_code_chunks`](Self::probe_code_chunks)), beside that
+    /// dictionary; on any other each
     /// chunk's rows decoded, every position (a string layout's
     /// [`row_chunks`](Self::row_chunks), each decoded by
     /// [`decode_row_chunk`](Self::decode_row_chunk); a Dictionary view with
@@ -337,9 +377,14 @@ impl VortexRdfStore {
     ) -> Result<QuadRowsStream> {
         check_batch(batch_rows)?;
         check_columns(columns)?;
-        if self.is_code_view() {
+        if let Some(dict) = self.dict_reader() {
             let chunks = self.probe_code_chunks(probe, columns, batch_rows).await?;
-            return Ok(chunks.map(|chunk| chunk.map(QuadRows::Codes)).boxed());
+            return Ok(chunks
+                .map(move |chunk| {
+                    let dict = dict.clone();
+                    chunk.map(|columns| QuadRows::Codes { columns, dict })
+                })
+                .boxed());
         }
         let view = self.run_probe(probe).await?;
         if view.layout() == LayoutStrategy::Dictionary {

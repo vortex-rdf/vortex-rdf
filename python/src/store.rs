@@ -86,10 +86,9 @@ impl VortexRdfStore {
     /// [`Self::get_quads`] and [`Self::match_columns`], so the two read a
     /// probe the same way.
     fn spelled(&self, py: Python<'_>, probe: &Probe) -> PyResult<Spelled> {
-        let dict = self.store.dict_reader();
         detached(py, || async {
             let rows = self.store.probe_rows(probe).await?;
-            spell(rows, dict.as_ref(), &QuadColumn::ALL, 0).await
+            spell(rows, &QuadColumn::ALL, 0).await
         })
     }
 
@@ -108,7 +107,7 @@ impl VortexRdfStore {
         let store = self.store.clone();
         raced(py, token, async move {
             let chunks = store.probe_row_chunks(&probe, &columns, batch_rows).await?;
-            Ok(spell_chunks(chunks, store.dict_reader(), columns))
+            Ok(spell_chunks(chunks, columns))
         })
     }
 }

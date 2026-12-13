@@ -181,26 +181,25 @@ pub(crate) fn four_columns<T>(columns: Vec<T>) -> [T; 4] {
 }
 
 /// `rows`, the match's rows from its `first_row`, read GIL-released: code
-/// columns (the `columns` read, in order) decoded through `dict`, the
-/// store's dictionary, in one read of their distinct codes; rows decoded to
+/// columns (the `columns` read, in order) decoded through the dictionary
+/// they came with, in one read of their distinct codes; rows decoded to
 /// shared terms kept as they are, `columns` to be picked from them.
 /// A code outside the dictionary, or code columns of unequal length, is an
 /// inconsistent store and raises, naming the matched row.
 pub(crate) async fn spell(
     rows: QuadRows,
-    dict: Option<&DictReader>,
     columns: &[QuadColumn],
     first_row: usize,
 ) -> Result<Spelled, CoreError> {
-    match (rows, dict) {
-        (QuadRows::Codes(codes), Some(dict)) => spell_codes(&codes, dict, first_row).await,
-        (QuadRows::Terms(quads), _) => Ok(Spelled::Terms {
+    match rows {
+        QuadRows::Codes {
+            columns: codes,
+            dict,
+        } => spell_codes(&codes, &dict, first_row).await,
+        QuadRows::Terms(quads) => Ok(Spelled::Terms {
             quads,
             columns: columns.to_vec(),
         }),
-        (QuadRows::Codes(_), None) => Err(CoreError::InvalidOperation(
-            "code rows read without the store's term dictionary".into(),
-        )),
     }
 }
 
@@ -296,22 +295,18 @@ fn shared_columns(
 pub(crate) type SpelledChunks = BoxStream<'static, Result<Spelled, CoreError>>;
 
 /// `chunks`, a match's [`QuadRowsStream`] reading `columns`, each chunk
-/// [`spell`]ed through `dict` as it is pulled, naming a row by its place in
-/// the whole match.
-pub(crate) fn spell_chunks(
-    chunks: QuadRowsStream,
-    dict: Option<DictReader>,
-    columns: Vec<QuadColumn>,
-) -> SpelledChunks {
+/// [`spell`]ed as it is pulled, naming a row by its place in the whole
+/// match.
+pub(crate) fn spell_chunks(chunks: QuadRowsStream, columns: Vec<QuadColumn>) -> SpelledChunks {
     stream::try_unfold(
-        (chunks, dict, columns, 0usize),
-        |(mut chunks, dict, columns, first_row)| async move {
+        (chunks, columns, 0usize),
+        |(mut chunks, columns, first_row)| async move {
             let Some(rows) = chunks.try_next().await? else {
                 return Ok(None);
             };
             let next_row = first_row + rows.len();
-            let spelled = spell(rows, dict.as_ref(), &columns, first_row).await?;
-            Ok(Some((spelled, (chunks, dict, columns, next_row))))
+            let spelled = spell(rows, &columns, first_row).await?;
+            Ok(Some((spelled, (chunks, columns, next_row))))
         },
     )
     .boxed()

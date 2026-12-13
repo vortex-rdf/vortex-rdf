@@ -103,8 +103,7 @@ impl Store {
                 .probe_row_chunks(&probe, &QuadColumn::ALL, batch_rows)
                 .await
         })?;
-        let dict = self.dict.clone();
-        Ok(TermStream::pulling(chunks, dict, limits, token.cloned()))
+        Ok(TermStream::pulling(chunks, limits, token.cloned()))
     }
 
     /// The rows of [`term_stream`](Self::term_stream), in its order, read whole now (core's `probe_rows`) and sent
@@ -113,7 +112,7 @@ impl Store {
     pub fn quads(&self, probe: &Probe, limits: Limits) -> Result<(TermStream, usize)> {
         let rows = runtime().block_on(self.store.probe_rows(probe))?;
         let len = rows.len();
-        Ok((TermStream::whole(rows, self.dict.clone(), limits), len))
+        Ok((TermStream::whole(rows, limits), len))
     }
 
     /// The rows a probe keeps as a stream of their codes, the rows of [`match_codes`](Self::match_codes) in its

@@ -59,22 +59,11 @@ async fn probe_of(store: &VortexRdfStore, row: [TermCode; 4], mask: u8, mix: Mix
             *spelling = Some(dict.decode(row[slot]).await.unwrap().unwrap());
         }
     }
-    let [s, p, o, g] = spelled;
-    let mut probe = Probe::parse(s.as_deref(), p.as_deref(), o.as_deref(), g.as_deref()).unwrap();
-    let code = |slot: usize| (mask & (1 << slot) != 0 && mix.code_at(slot)).then_some(row[slot]);
-    if let Some(c) = code(0) {
-        probe.subject = Some(Slot::Code(c));
-    }
-    if let Some(c) = code(1) {
-        probe.predicate = Some(Slot::Code(c));
-    }
-    if let Some(c) = code(2) {
-        probe.object = Some(Slot::Code(c));
-    }
-    if let Some(c) = code(3) {
-        probe.graph = Some(Slot::Code(c));
-    }
-    probe
+    let slots = std::array::from_fn(|slot| match &spelled[slot] {
+        Some(term) => Some(Slot::Term(term.as_str())),
+        None => (mask & (1 << slot) != 0).then_some(Slot::Code(row[slot])),
+    });
+    Probe::from_slots(slots).unwrap()
 }
 
 /// Every mix of code and term slots answers the term probe's rows and

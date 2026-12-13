@@ -41,14 +41,24 @@ async fn decode_row_chunk_refuses_a_dictionary_store() {
 
 /// A whole read's rows: none for no column or no row, else the first
 /// column's length, or the quads'.
-#[test]
-fn quad_rows_count_their_rows() {
+#[tokio::test]
+async fn quad_rows_count_their_rows() {
     use crate::QuadRows;
 
-    assert!(QuadRows::Codes(Vec::new()).is_empty());
+    let (_dir, path) =
+        write_store_file(modular_quads(20, 3, 5), LayoutStrategy::Dictionary, vec![]).await;
+    let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let dict = store.dict_reader().unwrap();
+    let codes = |columns| QuadRows::Codes {
+        columns,
+        dict: dict.clone(),
+    };
+    assert!(codes(Vec::new()).is_empty());
     assert!(QuadRows::Terms(Vec::new()).is_empty());
-    let columns = vec![vortex_buffer::Buffer::from(vec![3u64, 4, 5]); 2];
-    assert_eq!(QuadRows::Codes(columns).len(), 3);
+    assert_eq!(
+        codes(vec![vortex_buffer::Buffer::from(vec![3u64, 4, 5]); 2]).len(),
+        3
+    );
 }
 
 /// A probe's row chunks cover every view, in the order and with the rows of
@@ -92,10 +102,10 @@ async fn probe_row_chunks_cover_every_view() {
                 let rows: usize = chunks.iter().map(QuadRows::len).sum();
                 assert_eq!(rows, whole.len(), "{tag}: the chunks' rows");
                 match &whole {
-                    QuadRows::Codes(whole) => {
+                    QuadRows::Codes { columns: whole, .. } => {
                         let mut got: Vec<Vec<u64>> = vec![Vec::new(); 4];
                         for chunk in &chunks {
-                            let QuadRows::Codes(columns) = chunk else {
+                            let QuadRows::Codes { columns, .. } = chunk else {
                                 panic!("{tag}: a chunk of terms beside codes read whole");
                             };
                             assert!((1..=batch_rows).contains(&chunk.len()), "{tag}");

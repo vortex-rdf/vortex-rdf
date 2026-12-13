@@ -5,9 +5,7 @@
 
 use futures::stream::{BoxStream, StreamExt};
 use vortex_buffer::Buffer;
-use vortex_rdf_core::{
-    CodeChunkStream, DictReader, QuadRows, QuadRowsStream, Result, TermCode, VortexRdfError,
-};
+use vortex_rdf_core::{CodeChunkStream, QuadRows, QuadRowsStream, Result, TermCode};
 
 use vortex_rdf_core::blocking::{Token, pull_next, runtime};
 
@@ -107,49 +105,35 @@ impl<C: Rows + Send + 'static> Cursor<C> {
 /// `probe_rows`' rows, read already; a chunk larger than one payload is sent over several calls.
 pub struct TermStream {
     rows: Cursor<QuadRows>,
-    /// The store's dictionary, which spells its code chunks; `None` for a store of terms.
-    dict: Option<DictReader>,
     /// The rows the next payload offers.
     pace: Pace,
 }
 
 impl TermStream {
-    /// A stream of the chunks `chunks` yields, each pull racing `token`, sent under `limits`; `dict` is the store's
-    /// dictionary.
-    pub(crate) fn pulling(
-        chunks: QuadRowsStream,
-        dict: Option<DictReader>,
-        limits: Limits,
-        token: Option<Token>,
-    ) -> Self {
-        Self::new(Cursor::pulling(chunks, token), dict, limits)
+    /// A stream of the chunks `chunks` yields, each pull racing `token`, sent under `limits`.
+    pub(crate) fn pulling(chunks: QuadRowsStream, limits: Limits, token: Option<Token>) -> Self {
+        Self::new(Cursor::pulling(chunks, token), limits)
     }
 
-    /// A stream of `rows`, read already, sent under `limits`; `dict` is the store's dictionary.
-    pub(crate) fn whole(rows: QuadRows, dict: Option<DictReader>, limits: Limits) -> Self {
-        Self::new(Cursor::of(rows), dict, limits)
+    /// A stream of `rows`, read already, sent under `limits`.
+    pub(crate) fn whole(rows: QuadRows, limits: Limits) -> Self {
+        Self::new(Cursor::of(rows), limits)
     }
 
-    fn new(rows: Cursor<QuadRows>, dict: Option<DictReader>, limits: Limits) -> Self {
+    fn new(rows: Cursor<QuadRows>, limits: Limits) -> Self {
         TermStream {
             rows,
-            dict,
             pace: Pace::new(limits),
         }
     }
 
     /// The next payload; `None` once every row was sent, or after a cancelled pull.
     pub fn next_payload(&mut self) -> Result<Option<Payload>> {
-        let (dict, pace) = (&self.dict, &mut self.pace);
+        let pace = &mut self.pace;
         let limits = pace.limits();
         self.rows.take(|chunk, at| {
             let (payload, held) = match chunk {
-                QuadRows::Codes(columns) => {
-                    let dict = dict.as_ref().ok_or_else(|| {
-                        VortexRdfError::InvalidOperation(
-                            "code rows read without a term dictionary".into(),
-                        )
-                    })?;
+                QuadRows::Codes { columns, dict } => {
                     let rest = std::array::from_fn(|c| &columns[c][at..]);
                     runtime().block_on(encode_codes(dict, rest, limits))?
                 }

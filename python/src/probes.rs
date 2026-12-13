@@ -61,19 +61,13 @@ pub(crate) fn narrowed_probe(
     limit: Option<usize>,
     offset: usize,
 ) -> PyResult<Probe> {
-    let term = |i: usize| match &pattern[i] {
-        Some(Position::Term(term)) => Some(term.as_str()),
-        _ => None,
-    };
-    let mut probe = Probe::parse(term(0), term(1), term(2), term(3)).map_err(py_err)?;
-    let [s, p, o, g] = pattern.map(|position| match position {
-        Some(Position::Code(code)) => Some(code),
-        _ => None,
+    let slots = pattern.each_ref().map(|position| {
+        position.as_ref().map(|position| match position {
+            Position::Term(term) => Slot::Term(term.as_str()),
+            Position::Code(code) => Slot::Code(*code),
+        })
     });
-    probe.subject = s.map(Slot::Code).or(probe.subject.take());
-    probe.predicate = p.map(Slot::Code).or(probe.predicate.take());
-    probe.object = o.map(Slot::Code).or(probe.object.take());
-    probe.graph = g.map(Slot::Code).or(probe.graph.take());
+    let mut probe = Probe::from_slots(slots).map_err(py_err)?;
     if let Some(keep) = keep.filter(|k| !k.is_none()) {
         probe.keeps = parse_keeps(keep)?;
     }
