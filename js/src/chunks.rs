@@ -42,23 +42,28 @@ pub(crate) fn handle_iterable(handle: impl Into<JsValue>, signal: &JsValue) -> J
 }
 
 /// `stream`'s next item as `payload` makes it a JS value, or `undefined` at
-/// the end: one `next()` of a chunk handle. The stream is dropped at its end
-/// and at the first error, so every later pull answers `undefined`.
+/// the end: one `next()` of a chunk handle. Core's chunk streams end at
+/// their first error and answer `None` after their end, so a pull after
+/// either answers `undefined`; the JS side frees the handle at its end and
+/// at the first error a pull throws, its payload's included, so none
+/// follows.
 fn pull_next<T, S>(
-    stream: &mut Option<S>,
+    stream: &mut S,
     payload: impl FnOnce(T) -> Result<JsValue, JsValue>,
 ) -> Result<JsValue, JsValue>
 where
     S: Stream<Item = CoreResult<T>> + Unpin,
 {
-    let Some(items) = stream.as_mut() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let pulled = resolve_now(items.try_next()).and_then(|item| item.map(payload).transpose());
-    if !matches!(pulled, Ok(Some(_))) {
-        *stream = None;
-    }
-    Ok(pulled?.unwrap_or(JsValue::UNDEFINED))
+    let item = resolve_now(stream.try_next())?;
+    Ok(item.map(payload).transpose()?.unwrap_or(JsValue::UNDEFINED))
+}
+
+/// The rows `probe` matches on `store` as their four code columns
+/// ([`columns_object`]): the answer of `matchCodes`, and of each probe of
+/// `matchCodesMany`.
+pub(crate) fn probe_codes(store: &CoreStore, probe: &Probe) -> Result<JsValue, JsValue> {
+    let codes = resolve_now(store.probe_codes(probe))?;
+    columns_object(&QuadColumn::ALL, &codes)
 }
 
 /// Code columns as `{ <column>: Float64Array, …, length }`, one copy per
@@ -107,18 +112,15 @@ pub(crate) fn rows_payload(rows: QuadRows, dict: Option<&JsValue>) -> Result<JsV
 /// one pulled per `next()`.
 #[wasm_bindgen(skip_typescript)]
 pub struct CodeChunks {
-    /// The chunk stream; `None` once it has ended or failed.
-    stream: Option<CodeChunkStream>,
+    /// The chunk stream.
+    stream: CodeChunkStream,
     /// The columns of each chunk, in `(s, p, o, g)` order.
     columns: Vec<QuadColumn>,
 }
 
 impl CodeChunks {
     pub(crate) fn new(stream: CodeChunkStream, columns: Vec<QuadColumn>) -> Self {
-        CodeChunks {
-            stream: Some(stream),
-            columns,
-        }
+        CodeChunks { stream, columns }
     }
 }
 
@@ -165,8 +167,7 @@ impl ProbeAnswers {
         let Some(store) = &self.store else {
             return Ok(JsValue::NULL);
         };
-        let answer = resolve_now(store.probe_codes(&probe))
-            .and_then(|codes| columns_object(&QuadColumn::ALL, &codes));
+        let answer = probe_codes(store, &probe);
         if answer.is_err() {
             self.probes = Vec::new().into_iter();
         }
@@ -181,8 +182,8 @@ impl ProbeAnswers {
 /// Nothing is read until the first pull, which runs the probe.
 #[wasm_bindgen(skip_typescript)]
 pub struct QuadChunks {
-    /// The match's rows; `None` once they have ended or failed.
-    rows: Option<LocalBoxStream<'static, CoreResult<QuadRows>>>,
+    /// The match's rows.
+    rows: LocalBoxStream<'static, CoreResult<QuadRows>>,
     /// The store's `LazyDict`, when its rows are code-addressable.
     dict: Option<JsValue>,
 }
@@ -197,10 +198,7 @@ impl QuadChunks {
         })
         .try_flatten()
         .boxed_local();
-        QuadChunks {
-            rows: Some(rows),
-            dict,
-        }
+        QuadChunks { rows, dict }
     }
 }
 

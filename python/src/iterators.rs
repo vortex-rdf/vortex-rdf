@@ -25,11 +25,13 @@ use crate::py_err;
 /// A stream pulled an item at a time from Python, each pull on the
 /// bindings' runtime, GIL-released and raced with the call's cancel token
 /// if it passed one, and each item made into its Python value as it is
-/// pulled. The end of the stream, an error, a cancel or a failure to make
-/// an item drops it, and every later pull answers `None`. Pulls from
-/// several threads take turns.
+/// pulled. The streams core hands out, and the bindings' spelled ones, end
+/// at their first error and answer `None` after their end; a cancel or a
+/// failure to make an item drops the stream. Either way every later pull
+/// answers `None`. Pulls from several threads take turns.
 pub(crate) struct Pulls<S> {
-    /// The stream; `None` once it has ended, failed or been cancelled.
+    /// The stream; `None` once a pull was cancelled or an item failed to be
+    /// made.
     stream: Mutex<Option<S>>,
     /// The token every pull races, when the call passed one.
     token: Option<Token>,
@@ -55,11 +57,7 @@ where
         // no GIL the pulling thread needs back.
         let pulled = py.detach(|| {
             let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-            let pulled = pull_next(runtime(), self.token.as_ref(), &mut stream);
-            if !matches!(pulled, Ok(Some(Ok(_)))) {
-                *stream = None;
-            }
-            pulled
+            pull_next(runtime(), self.token.as_ref(), &mut stream)
         });
         let Some(item) = pulled.and_then(Option::transpose).map_err(py_err)? else {
             return Ok(None);

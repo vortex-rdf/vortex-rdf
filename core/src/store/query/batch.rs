@@ -18,6 +18,7 @@ use crate::error::Result;
 use crate::store::layouts::QuadPattern;
 use crate::store::query::keep::Keep;
 use crate::store::read::chunks::check_batch;
+use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
 use crate::{CodeChunkStream, CodePattern, DictReader, LayoutStrategy, SharedQuad};
 
@@ -225,6 +226,7 @@ impl QuadRows {
 }
 
 /// A probe's rows in chunks ([`probe_row_chunks`](VortexRdfStore::probe_row_chunks)).
+/// It ends at its first error, and answers `None` when polled after its end.
 pub type QuadRowsStream = BoxStream<'static, Result<QuadRows>>;
 
 /// The probes a batch keeps in flight when its caller names no number:
@@ -341,11 +343,11 @@ impl VortexRdfStore {
     /// [`probe_codes`](Self::probe_codes)' rows, in its order, as a stream of
     /// chunks of at most `batch_rows` rows, each the code columns `columns`
     /// in that order: a located run read `batch_rows` of its rows at a time,
-    /// each row of it up to the window's last read once; any other probe's
+    /// each at most once and none past the window's last; any other probe's
     /// view's [`code_chunks`](Self::code_chunks). The probe is matched now and
-    /// its rows read as the stream is pulled; a read error is a stream item.
-    /// Errors: `batch_rows == 0` or no columns (invalid input, checked first),
-    /// and as [`probe_codes`](Self::probe_codes).
+    /// its rows read as the stream is pulled; a read error is the stream's
+    /// last item. Errors: `batch_rows == 0` or no columns (invalid input,
+    /// checked first), and as [`probe_codes`](Self::probe_codes).
     pub async fn probe_code_chunks(
         &self,
         probe: &Probe,
@@ -356,7 +358,7 @@ impl VortexRdfStore {
         check_columns(columns)?;
         self.ensure_code_view("probe_code_chunks")?;
         if let Some(chunks) = self.located_chunks(probe, columns, batch_rows).await? {
-            return Ok(chunks);
+            return Ok(ending_at_error(chunks));
         }
         self.run_probe(probe)
             .await?
@@ -388,8 +390,8 @@ impl VortexRdfStore {
     /// an append tail, which `row_chunks` cannot cut, read whole by
     /// [`shared_quads_vec`](Self::shared_quads_vec) and then cut). The probe
     /// is matched now and its rows read as the stream is pulled; a read error
-    /// is a stream item. Errors: `batch_rows == 0` or no columns (invalid
-    /// input, checked first).
+    /// is the stream's last item. Errors: `batch_rows == 0` or no columns
+    /// (invalid input, checked first).
     pub async fn probe_row_chunks(
         &self,
         probe: &Probe,
@@ -417,10 +419,13 @@ impl VortexRdfStore {
             return Ok(futures::stream::iter(chunks).boxed());
         }
         let chunks = view.row_chunks(batch_rows)?;
-        // The view decodes its own chunks, so the stream holds it.
-        Ok(chunks
-            .map(move |chunk| view.decode_row_chunk(&chunk?).map(QuadRows::Terms))
-            .boxed())
+        // The view decodes its own chunks, so the stream holds it; a chunk
+        // that fails to decode ends the stream as a failed read does.
+        Ok(ending_at_error(
+            chunks
+                .map(move |chunk| view.decode_row_chunk(&chunk?).map(QuadRows::Terms))
+                .boxed(),
+        ))
     }
 
     /// One probe's view before its window: the pattern and the keeps. A

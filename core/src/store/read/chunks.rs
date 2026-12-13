@@ -38,8 +38,8 @@ use vortex_array::{ArrayRef, VortexSessionExecute as _};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
-use super::deferred;
 use super::rows::{gather_codes, gather_column};
+use super::{deferred, ending_at_error};
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -59,12 +59,15 @@ use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::store::{MemoryBase, SharedQuad, VortexRdfStore};
 
 /// A view's rows as struct chunks in the layout's primary dtype, each of at
-/// most the requested `batch_rows` rows.
+/// most the requested `batch_rows` rows. Like every chunk stream core hands
+/// out, it ends at its first error, and answers `None` when polled after its
+/// end.
 pub type RowChunkStream = BoxStream<'static, Result<ArrayRef>>;
 
 /// A view's rows as [`TermCode`] columns, one buffer per requested column in
 /// the requested order, each chunk of at most the requested `batch_rows`
-/// rows.
+/// rows. It ends at its first error, and answers `None` when polled after
+/// its end.
 pub type CodeChunkStream = BoxStream<'static, Result<Vec<Buffer<TermCode>>>>;
 
 impl VortexRdfStore {
@@ -77,7 +80,7 @@ impl VortexRdfStore {
     /// its chunks follow the splits, cut to the cap).
     /// Tombstoned rows are skipped; under a string layout the tail's live
     /// rows come last. Nothing is read until the first poll, and a read error
-    /// is a stream item.
+    /// is the stream's last item.
     ///
     /// Errors: `batch_rows == 0` (invalid input); a Dictionary view with a
     /// non-empty tail, whose strings have no code (an invalid operation:
@@ -86,10 +89,10 @@ impl VortexRdfStore {
         check_batch(batch_rows)?;
         self.ensure_no_dictionary_tail("row_chunks")?;
         let store = self.clone();
-        Ok(deferred(
+        Ok(ending_at_error(deferred(
             async move { store.row_chunk_source(batch_rows).await },
             Err,
-        ))
+        )))
     }
 
     /// The rows this view selects as [`TermCode`] columns, one buffer per
@@ -98,8 +101,8 @@ impl VortexRdfStore {
     /// most `batch_rows` rows: the chunked twin of
     /// [`code_columns_gathered`](Self::code_columns_gathered), in the codes of
     /// the store's dictionary ([`dict_reader`](Self::dict_reader) decodes
-    /// them). Nothing is read until the first poll, and a read error is a
-    /// stream item.
+    /// them). Nothing is read until the first poll, and a read error is the
+    /// stream's last item.
     ///
     /// In memory, over code columns the shared cache hands out as primitives,
     /// a contiguous selection without tombstones is sliced zero-copy, and any
@@ -132,10 +135,10 @@ impl VortexRdfStore {
         self.ensure_code_view("code_chunks")?;
         let columns = columns.to_vec();
         let store = self.clone();
-        Ok(deferred(
+        Ok(ending_at_error(deferred(
             async move { store.code_chunk_source(&columns, batch_rows).await },
             Err,
-        ))
+        )))
     }
 
     /// The rows of one of this store's [`row_chunks`](Self::row_chunks) as

@@ -129,10 +129,11 @@ impl VortexRdfStore {
     /// run answers ([`probe_run`](Self::probe_run)), `None` for any other:
     /// the run read `batch_rows` of its rows at a time, each block checked as
     /// it is read and yielding the window's rows it keeps (a block keeping
-    /// none yields no chunk), so every row of the run up to the window's
-    /// last is read once. The run is located now and read as the stream is
-    /// pulled; the stream holds its position in the run and handles to the
-    /// file's columns, nothing on the store.
+    /// none yields no chunk): a checked run from its start, a run with no
+    /// check from the block holding the window's first row, each row read at
+    /// most once and none past the window's last. The run is located now and
+    /// read as the stream is pulled; the stream holds its position in the run
+    /// and handles to the file's columns, nothing on the store.
     pub(in crate::store::query) async fn located_chunks(
         &self,
         probe: &Probe,

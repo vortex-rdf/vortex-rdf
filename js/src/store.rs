@@ -13,13 +13,13 @@ use futures::{Stream, stream};
 use js_sys::{Array, Object};
 use vortex_rdf_core::common::{formats::format_from_name, terms::parse_quads_from_reader};
 use vortex_rdf_core::{
-    DictSnapshot, LayoutStrategy, QuadColumn, RawQuad, Result as CoreResult,
-    VortexRdfStore as CoreStore, export_rdf,
+    DictSnapshot, LayoutStrategy, RawQuad, Result as CoreResult, VortexRdfStore as CoreStore,
+    export_rdf,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::chunks::{
-    CodeChunks, ProbeAnswers, QuadChunks, columns_object, handle_iterable, rows_payload,
+    CodeChunks, ProbeAnswers, QuadChunks, handle_iterable, probe_codes, rows_payload,
 };
 use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
@@ -382,8 +382,7 @@ impl VortexRdfStore {
         if self.dict_snapshot().is_none() {
             return Ok(JsValue::NULL);
         }
-        let codes = resolve_now(self.inner.probe_codes(&probe))?;
-        columns_object(&QuadColumn::ALL, &codes)
+        probe_codes(&self.inner, &probe)
     }
 
     #[wasm_bindgen(js_name = matchCodeChunks)]
