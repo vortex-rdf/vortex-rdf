@@ -126,20 +126,18 @@ impl Rows {
         }
     }
 
-    /// The rows left of these, the next in a window's order, once `skip`
-    /// rows are passed over and at most `take` kept (`None`: every row),
-    /// both counted down by what this block uses of them.
-    fn windowed(self, skip: &mut u64, take: &mut Option<u64>) -> Rows {
-        let len = self.len();
-        let from = (*skip).min(len);
-        let to = take.map_or(len, |take| from.saturating_add(take).min(len));
-        *skip -= from;
-        if let Some(take) = take {
-            *take -= to - from;
-        }
+    /// The rows of these that `window` keeps, these being the next in its
+    /// order ([`Window::cut`]): a run narrowed, or ids cut in place, so ids
+    /// the window keeps whole are neither copied nor moved.
+    fn windowed(self, window: &mut Window) -> Rows {
+        let kept = window.cut(self.len());
         match self {
-            Rows::Run(run) => Rows::Run(run.start + from..run.start + to),
-            Rows::Ids(ids) => Rows::Ids(ids[from as usize..to as usize].to_vec()),
+            Rows::Run(run) => Rows::Run(run.start + kept.start..run.start + kept.end),
+            Rows::Ids(mut ids) => {
+                ids.truncate(kept.end as usize);
+                ids.drain(..kept.start as usize);
+                Rows::Ids(ids)
+            }
         }
     }
 
@@ -558,7 +556,7 @@ impl LocatedRun {
         }
         let len = self.len();
         if self.checks.is_empty() {
-            let w = window_of(len, offset, limit);
+            let w = Window::new(offset, limit).cut(len);
             let rows = match w.is_empty() {
                 // A count's window, or one past the end, reads nothing.
                 true => Rows::Ids(Vec::new()),
@@ -584,11 +582,12 @@ impl LocatedRun {
 
     /// The window `offset..offset + limit` (`None`: to the last) of the
     /// run's matches as chunks of their code columns `wanted`, in that
-    /// order, a block of `batch_rows` rows of the run read per chunk (blocks
-    /// keeping no row of the window skipped), so a chunk holds at most
-    /// `batch_rows` rows, every row of the run up to the window's last is
-    /// read once, and none past it; the stream holds the run and its
-    /// position in it.
+    /// order: a block of `batch_rows` rows of the run (not 0: the caller
+    /// checks) read per chunk, a block keeping no row of the window yielding
+    /// none, so a chunk holds at most `batch_rows` rows. A checked run is
+    /// read once from its first row to the window's last; a run with no
+    /// check, whose every position matches, from the block holding the
+    /// window's first row. The stream holds the run and its position in it.
     pub(super) fn chunks(
         self,
         wanted: Vec<QuadColumn>,
@@ -599,23 +598,30 @@ impl LocatedRun {
         use futures::StreamExt as _;
 
         let batch = batch_rows as u64;
-        let window = (offset as u64, limit.map(|limit| limit as u64));
         futures::stream::try_unfold(
-            (self, 0u64, window),
-            move |(mut run, mut at, (mut skip, mut take))| {
+            (self, 0u64, Window::new(offset, limit)),
+            move |(mut run, mut at, mut window)| {
                 let wanted = wanted.clone();
                 async move {
                     run.ask_statistics().await?;
                     let len = run.len();
-                    while at < len && take != Some(0) {
+                    // With no check left every position matches, so the
+                    // blocks before the window are passed over by their
+                    // length, unread. A checked block's matches are known
+                    // only by checking it, so a checked run is read from
+                    // its start.
+                    if run.checks.is_empty() {
+                        at += window.pass_blocks(len - at, batch);
+                    }
+                    while at < len && !window.is_full() {
                         let next = at.saturating_add(batch).min(len);
-                        let rows = run.block(at..next).await?.windowed(&mut skip, &mut take);
+                        let rows = run.block(at..next).await?.windowed(&mut window);
                         at = next;
                         if rows.is_empty() {
                             continue;
                         }
                         let columns = run.columns_of(&rows, &wanted).await?;
-                        return Ok(Some((columns, (run, at, (skip, take)))));
+                        return Ok(Some((columns, (run, at, window))));
                     }
                     Ok(None)
                 }
@@ -631,10 +637,58 @@ pub(super) const FIRST_GAP_BLOCK: u64 = 1 << 12;
 /// Rows of a checked run a window reads per block at most.
 pub(super) const GAP_BLOCK: u64 = 1 << 16;
 
-/// The positions `offset..offset + limit` of `total` matches, clamped to
-/// them (`None`: to the last).
-pub(super) fn window_of(total: u64, offset: usize, limit: Option<usize>) -> Range<u64> {
-    let from = (offset as u64).min(total);
-    let to = limit.map_or(total, |limit| from.saturating_add(limit as u64).min(total));
-    from..to
+/// A window of a located run's matches, as a read meets them in order:
+/// `skip` of them passed over, then at most `take` kept (`None`: every one
+/// after), both counted down as the read goes. It is the one place a window
+/// is clamped to rows ([`cut`](Self::cut)): a whole run's matches at once,
+/// or a stream's blocks of them in turn.
+#[derive(Clone, Copy)]
+struct Window {
+    skip: u64,
+    take: Option<u64>,
+}
+
+impl Window {
+    /// The window `offset..offset + limit` (`None`: to the last).
+    fn new(offset: usize, limit: Option<usize>) -> Self {
+        Self {
+            skip: offset as u64,
+            take: limit.map(|limit| limit as u64),
+        }
+    }
+
+    /// Whether the window keeps no more rows: its limit is used up.
+    fn is_full(&self) -> bool {
+        self.take == Some(0)
+    }
+
+    /// The positions among the next `len` matches that the window keeps,
+    /// clamped to them; the window is then counted down by what they used
+    /// of it, for the matches after them.
+    fn cut(&mut self, len: u64) -> Range<u64> {
+        let from = self.skip.min(len);
+        let to = self
+            .take
+            .map_or(len, |take| from.saturating_add(take).min(len));
+        self.skip -= from;
+        if let Some(take) = &mut self.take {
+            *take -= to - from;
+        }
+        from..to
+    }
+
+    /// Of the next `len` rows, all matches, read a block of `batch` at a
+    /// time, the rows of the blocks that end before the window, which the
+    /// read passes over unread: the window is counted down by them, and the
+    /// read goes on from the block holding the window's first row, so its
+    /// blocks, and the chunks they yield, fall where they would have.
+    fn pass_blocks(&mut self, len: u64, batch: u64) -> u64 {
+        let passed = match self.skip < len {
+            true => self.skip - self.skip % batch,
+            // The window starts past the rows: every block ends before it.
+            false => len,
+        };
+        self.skip -= passed;
+        passed
+    }
 }

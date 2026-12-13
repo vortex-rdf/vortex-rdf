@@ -8,7 +8,9 @@
 //! a sorted quad table under the copy index or the reference index, built
 //! in memory, read into memory, and on file, mapped (the reference index's
 //! in seven-row leaves too), so the runs are exact prefixes, read as a
-//! range of rows, and runs whose rows are checked or listed by row id.
+//! range of rows, and runs whose rows are checked or listed by row id. A
+//! stream of a run with no check left reads no block before the one
+//! holding the window's first row.
 
 use super::*;
 use crate::CodePattern;
@@ -303,4 +305,53 @@ async fn reference_windows_cut_the_whole_answer() {
     let (_dir, path) = write_chunked_reference_store_file(&quads, 7).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     check_windows("reference, seven-row leaves on file", &store).await;
+}
+
+/// A stream of a run with no check left reads its blocks from the one
+/// holding the window's first row: a predicate's run of 84 rows (a range of
+/// `posg`'s rows under the copy index, `ref-p`'s rows listed by row id under
+/// the reference index), streamed 5 rows a block, reads rows 40 to 54 for
+/// the window of its rows 42 to 51, and no row for a window past its end.
+/// Checked at a graph, the run is read from its first row: all of it for a
+/// window past its last match.
+#[tokio::test]
+async fn an_unchecked_run_streams_a_window_from_its_first_block() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = window_quads();
+    for index in [IndexConfig::Copy, IndexConfig::Reference] {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, index.types()).await;
+        for (residency, store) in &stores {
+            let tag = format!("{}, {residency}", index.name());
+            let row = row_list(store).await[0];
+            let predicate = CodePattern::new(None, Some(row[1]), None, None);
+            let in_graph = CodePattern::new(None, Some(row[1]), None, Some(row[3]));
+            let mut whole_run = vec![5; 16];
+            whole_run.push(4);
+            for (pattern, offset, limit, read) in [
+                (predicate, 42, Some(10), vec![5, 5, 5]),
+                (predicate, 84, None, Vec::new()),
+                (in_graph, 28, None, whole_run),
+            ] {
+                let what = format!("{tag} {pattern:?}: window {offset}, {limit:?}");
+                let whole = store.probe_codes(&Probe::from(pattern)).await.unwrap();
+                let rows: Vec<Vec<TermCode>> = code_rows::<4>(&whole)
+                    .iter()
+                    .map(|row| row.to_vec())
+                    .collect();
+                let window = Probe::from(pattern).window(offset, limit);
+                let rec = Recorder::start();
+                let got = chunk_rows(store, &window, &QuadColumn::ALL, 5).await;
+                let blocks = rec.picked(|event| match event {
+                    Event::LocatedBlock(block) => Some(*block),
+                    _ => None,
+                });
+                drop(rec);
+                let range = window_range(rows.len(), offset, limit);
+                assert_eq!(got.concat(), rows[range], "{what}: the rows");
+                assert_eq!(blocks, read, "{what}: the blocks read");
+            }
+        }
+    }
 }
