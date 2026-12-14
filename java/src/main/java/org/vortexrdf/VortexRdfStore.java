@@ -57,7 +57,7 @@ public final class VortexRdfStore implements AutoCloseable {
 	public static final int ROW_BYTES = 32;
 
 	/** The most rows {@link #iterateQuads} and {@link #matchCodeChunks} read at a time, unless told otherwise. */
-	public static final int DEFAULT_BATCH_ROWS = 65_536;
+	public static final int DEFAULT_BATCH_ROWS = 8_192;
 
 	private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 	/** The native store; 0 once {@link #close()} released it. Calls read it under {@link #lock}. */

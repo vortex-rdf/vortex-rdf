@@ -156,7 +156,7 @@ try (QuadIterator rows = store.iterateQuads(null, "<http://xmlns.com/foaf/0.1/na
     }
 }
 
-try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  // 4,096 rows a chunk, 65,536 by default
+try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  // 4,096 rows a chunk, 8,192 by default
     rows.limit(10).forEach(quad -> System.out.println(quad[2]));                // closing the stream closes the iterator
 }
 ```
@@ -172,7 +172,7 @@ import org.vortexrdf.CancelToken;
 
 CancelToken cancel = new CancelToken();
 long[] counts = store.countMany(probes, 64, cancel);       // every read a query makes can share one token
-try (QuadIterator rows = store.iterateQuads(names, 65_536, cancel)) {
+try (QuadIterator rows = store.iterateQuads(names, VortexRdfStore.DEFAULT_BATCH_ROWS, cancel)) {
     // ...
 }
 cancel.cancel();                                         // from any thread: the reads racing it stop

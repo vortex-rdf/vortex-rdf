@@ -92,7 +92,7 @@ public final class VortexAdapter implements Adapter<VortexRdfStore, Pattern> {
 
 	@Override
 	public long count(VortexRdfStore store, Pattern p) {
-		// iterateQuads is the bindings' streaming term read: four N-Triples spellings per row, at most 65,536 rows a
+		// iterateQuads is the bindings' streaming term read: four N-Triples spellings per row, at most 8,192 rows a
 		// chunk, so the read never holds the whole match.
 		long acc = 0, n = 0;
 		try (QuadIterator rows = store.iterateQuads(p.s(), p.p(), p.o(), p.g())) {
