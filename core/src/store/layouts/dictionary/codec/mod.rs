@@ -25,7 +25,7 @@ use crate::store::schema::{COL_G, COL_O, COL_P, COL_S, PRIMARY_COLUMNS, TermCode
 use crate::store::{RawQuad, SharedQuad};
 
 #[cfg(feature = "file-io")]
-use super::file_backed::{FileBackedDict, HeldWindows};
+use super::file_backed::{FileBackedDict, HeldCursor, HeldWindows};
 use super::ingest::BorrowedTermCodeMap;
 use super::storage::DictCursor;
 use super::term_dict::{CodeSpace, TermDictionary, check_code};
@@ -291,13 +291,22 @@ impl<'a> TermSource for MappedTerms<'a> {
 
 /// Term strings read in place from a file-backed dictionary's windows
 /// ([`HeldWindows`]), as [`DictTerms`] reads a resident dictionary's chunks:
-/// a term is decompressed into its role's scratch. When the hold gives up
+/// through one cursor per role, which keeps the window its last read fell in
+/// and decompresses a term into its own scratch. When the hold gives up
 /// ([`TermSource::gave_up`]), the chunk decodes the resolved way
 /// ([`resolve_chunk_terms`]).
 #[cfg(feature = "file-io")]
 struct FileTerms<'a> {
     held: HeldWindows<'a>,
-    scratch: [Vec<u8>; 4],
+    cursors: [HeldCursor; 4],
+}
+
+#[cfg(feature = "file-io")]
+impl<'a> FileTerms<'a> {
+    fn new(held: HeldWindows<'a>) -> Self {
+        let cursors = std::array::from_fn(|_| held.cursor());
+        Self { held, cursors }
+    }
 }
 
 #[cfg(feature = "file-io")]
@@ -305,7 +314,7 @@ impl TermSource for FileTerms<'_> {
     type Shared = Arc<str>;
 
     fn str_at(&mut self, role: usize, code: TermCode) -> Result<&str> {
-        self.held.str_at(code, &mut self.scratch[role])
+        self.held.str_at(code, &mut self.cursors[role])
     }
 
     fn shared_at(&mut self, role: usize, code: TermCode) -> Result<Arc<str>> {
@@ -724,10 +733,7 @@ async fn decode_file_backed_slices<T: DecodeRows>(
     cols: [&[TermCode]; 4],
 ) -> Vec<Result<T>> {
     if let Some(held) = fb.hold_windows() {
-        let mut terms = FileTerms {
-            held,
-            scratch: Default::default(),
-        };
+        let mut terms = FileTerms::new(held);
         let rows = T::from_codes(cols, &mut terms);
         if !terms.gave_up() {
             return rows;

@@ -20,7 +20,7 @@ mod open;
 
 #[cfg(test)]
 pub(super) use self::cache::WINDOW_ENTRY_OVERHEAD;
-pub(super) use self::held::HeldWindows;
+pub(super) use self::held::{HeldCursor, HeldWindows};
 
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;

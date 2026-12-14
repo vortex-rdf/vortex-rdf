@@ -570,6 +570,7 @@ impl DictCursor<'_> {
     /// Move to the chunk holding `i`, the scratch carried over.
     #[cold]
     fn seek(&mut self, i: usize) {
+        observe!(ChunkSought);
         let store = self.store;
         let (chunk, _) = chunk_of(&store.starts, i);
         self.cursor = store.chunks[chunk].cursor_with(self.cursor.take_scratch());

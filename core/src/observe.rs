@@ -61,6 +61,10 @@ pub(crate) enum Event {
     ScratchGrown { fresh: bool },
     /// A term decompressed from an FSST chunk of a dictionary.
     TermDecompressed,
+    /// A dictionary read fell outside the chunk its cursor was on (a resident
+    /// chunk, or a file-backed window a chunk decode holds) and searched the
+    /// chunks' start table for the one holding it.
+    ChunkSought,
     /// A file-backed decode found every window it reads cached, this many,
     /// and read them in place, with no read in flight.
     CachedWindowsRead(usize),

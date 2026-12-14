@@ -141,6 +141,51 @@ async fn a_file_backed_chunk_decode_reads_its_windows_in_place() {
     }
 }
 
+/// A chunk decode searches the dictionary's start table only when a
+/// role's read leaves the chunk its last read fell in, on either
+/// residency: the file-backed decode, reading its windows in place, seeks
+/// as often as the resident one, whose chunks are the same eight-term
+/// windows, for each row type and for a chunk too short to memoize.
+#[tokio::test]
+async fn a_chunk_decode_seeks_alike_on_either_residency() {
+    use crate::observe::{Event, Recorder};
+    use crate::store::layouts::ChunkDecode;
+
+    let all = skewed_quads();
+    for quads in [&all[..], &all[..7]] {
+        let (dict, chunk) = skewed_chunk(quads);
+        let dict = Arc::new(dict);
+        let fb = file_backed(&dict).await;
+        let layout = ResolvedLayout::Dictionary(DictAccess::FileBacked(fb.clone()));
+        let case = format!("{} quads", quads.len());
+        let mut rec = Recorder::start();
+
+        let want: Vec<Quad> = decode_resident::<Quad>(&chunk, &dict)
+            .into_iter()
+            .map(|row| row.unwrap())
+            .collect();
+        let resident = rec.take_count(&Event::ChunkSought);
+        let decoded: Vec<Quad> = Quad::decode_async(&layout, &chunk)
+            .await
+            .into_iter()
+            .map(|row| row.unwrap())
+            .collect();
+        let file = rec.take_count(&Event::ChunkSought);
+        assert_eq!(decoded, want, "{case}: quads");
+        assert!(resident > 0, "{case}: the roles' codes cross windows");
+        assert_eq!(file, resident, "{case}: quads");
+
+        let _ = decode_resident::<SharedQuad>(&chunk, &dict);
+        let resident = rec.take_count(&Event::ChunkSought);
+        let _ = SharedQuad::decode_async(&layout, &chunk).await;
+        assert_eq!(
+            rec.take_count(&Event::ChunkSought),
+            resident,
+            "{case}: shared quads"
+        );
+    }
+}
+
 /// Over reads that wait, the first decode gives up in place at its
 /// first window and resolves the chunk's codes, without reading its code
 /// columns again; the handle then knows its reads wait, and later decodes
