@@ -104,6 +104,19 @@ struct MatchArgs {
     /// Graph pattern
     #[arg(long)]
     graph: Option<String>,
+
+    /// Skip this many matches, in the order the matches are exported
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    /// Export at most this many matches (after --offset)
+    #[arg(long)]
+    limit: Option<usize>,
+
+    /// Print how many quads match (after --offset and --limit) instead of
+    /// exporting them; a count is no RDF, so it takes no --output-format
+    #[arg(long, conflicts_with = "output_format")]
+    count: bool,
 }
 
 #[tokio::main]
@@ -151,5 +164,32 @@ mod tests {
             panic!("not the deserialize action");
         };
         assert_eq!(args.format, Some(RdfFormat::Turtle));
+    }
+
+    /// A count is no RDF: `--count` refuses an `--output-format`, and takes
+    /// an output path, whatever its extension.
+    #[test]
+    fn count_takes_no_output_format() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("vortex-rdf-cli").chain(args.iter().copied()))
+        };
+        let error = parse(&[
+            "match",
+            "-i",
+            "in.vortex",
+            "--count",
+            "--output-format",
+            "nt",
+        ])
+        .err()
+        .expect("--count with --output-format is refused");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        let Action::Match(args) = parse(&["match", "-i", "in.vortex", "--count", "-o", "n.ttl"])
+            .unwrap()
+            .action
+        else {
+            panic!("not the match action");
+        };
+        assert!(args.count);
     }
 }

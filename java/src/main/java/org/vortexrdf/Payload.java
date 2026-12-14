@@ -62,12 +62,12 @@ final class Payload {
 		return terms.length;
 	}
 
-	/** A read's first chunk's term stream of the chunks left; 0 when none are. */
+	/** The stream of a whole read's chunks after its first, from that chunk; {@code 0} when it holds every row. */
 	static long stream(Object[] payload) {
 		return ((long[]) payload[4])[0];
 	}
 
-	/** A read's rows, from its first chunk. */
+	/** A whole read's rows, from its first chunk. */
 	static int rows(Object[] payload) {
 		return (int) ((long[]) payload[4])[1];
 	}

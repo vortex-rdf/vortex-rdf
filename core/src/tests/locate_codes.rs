@@ -94,7 +94,7 @@ async fn subject_and_object_read_the_shorter_run() {
             .copied()
             .collect();
         let rec = Recorder::start();
-        let count = store.count_code_pattern(pattern).await.unwrap();
+        let count = store.count_probe(&Probe::from(pattern)).await.unwrap() as u64;
         let blocks = located_blocks(&rec);
         drop(rec);
         assert_eq!(count, want.len() as u64, "{pattern:?}: the count");
@@ -103,7 +103,10 @@ async fn subject_and_object_read_the_shorter_run() {
             read as u64,
             "{pattern:?}: rows read"
         );
-        let got = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        let got = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         assert_eq!(code_rows::<4>(&got), want, "{pattern:?}: the rows");
     }
 }
@@ -222,7 +225,10 @@ async fn a_capped_reference_run_leaves_the_gap_run_to_answer() {
             .is_some(),
         "the subject's run, decided by its zones"
     );
-    assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 5_000);
+    assert_eq!(
+        store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+        5_000
+    );
 }
 
 /// `locate_codes` answers exactly what the term path answers: for every bound
@@ -317,18 +323,14 @@ async fn test_locate_codes_matches_the_term_path() {
     for fixture in file_stores().await {
         check_code_patterns(&fixture).await;
     }
-    // A store without a term dictionary has no code patterns, streamed or
-    // not; a stream whose chunks would hold no row (`batch_rows` 0) is
-    // refused, whatever its pattern.
+    // A store without a term dictionary streams no codes, whatever the
+    // probe (code_probes.rs checks that its code slots are refused); a
+    // stream whose chunks would hold no row (`batch_rows` 0) is refused,
+    // whatever its pattern.
     let (_dir, path) = write_store_file(fixture_quads(), LayoutStrategy::Default, vec![]).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let error = store
-        .count_code_pattern(crate::CodePattern::default())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("no term dictionary"), "{error}");
-    let error = store
-        .match_code_chunks(crate::CodePattern::default(), 7)
+        .probe_code_chunks(&Probe::default(), &QuadColumn::ALL, 7)
         .await
         .err()
         .expect("no code stream without a dictionary");
@@ -338,7 +340,10 @@ async fn test_locate_codes_matches_the_term_path() {
     let past = store.dict_reader().unwrap().len() as TermCode + 7;
     let nothing = crate::CodePattern::new(Some(past), None, None, None);
     for pattern in [crate::CodePattern::default(), nothing] {
-        let error = store.match_code_chunks(pattern, 0).await.err();
+        let error = store
+            .probe_code_chunks(&Probe::from(pattern), &QuadColumn::ALL, 0)
+            .await
+            .err();
         assert!(error.is_some(), "{pattern:?}: batch_rows 0");
     }
 }
@@ -443,12 +448,15 @@ async fn a_window_of_a_long_in_memory_run_reads_its_own_rows() {
         let store = streamed_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await;
         let product = code_of(&store, "<http://example.org/product>").await;
         let pattern = CodePattern::new(None, Some(product), None, None);
-        let whole = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        let whole = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         let rows = code_rows::<4>(&whole);
         assert_eq!(rows.len(), 5_000, "{tag}");
         let rec = Recorder::start();
         let middle = store
-            .match_code_pattern(pattern, 2_500, Some(1))
+            .probe_codes(&Probe::from(pattern).window(2_500, Some(1)))
             .await
             .unwrap();
         assert_eq!(
@@ -459,7 +467,10 @@ async fn a_window_of_a_long_in_memory_run_reads_its_own_rows() {
         drop(rec);
         assert_eq!(code_rows::<4>(&middle), rows[2_500..2_501], "{tag}");
         let rec = Recorder::start();
-        assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 5_000);
+        assert_eq!(
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+            5_000
+        );
         assert!(
             located_blocks(&rec).is_empty(),
             "{tag}: a count reads no row"
@@ -476,12 +487,12 @@ fn located_blocks(rec: &Recorder) -> Vec<u64> {
     })
 }
 
-/// `count_code_pattern` and `match_code_pattern` answer every shape of a
+/// A probe of codes (`count_probe`, `probe_codes`) answers every shape of a
 /// store's own codes as the term path does, whether a located run answers it
 /// or the general match: the count is the match's size, pages cover its rows
-/// once, and `match_code_chunks` streams the unwindowed match's rows in its
-/// order. A code in a position its term kind cannot take, or past the
-/// dictionary, matches nothing.
+/// once, and `probe_code_chunks` streams the unwindowed match's rows in its
+/// order. A code in a position no quad holds it at, or past the dictionary,
+/// matches nothing.
 async fn check_code_patterns(fixture: &FixtureStore) {
     use crate::CodePattern;
     let tag = fixture.tag();
@@ -500,7 +511,7 @@ async fn check_code_patterns(fixture: &FixtureStore) {
         let want = term_rows(store, pattern).await;
         let tag = format!("{tag} {pattern:?}");
         assert_eq!(
-            store.count_code_pattern(pattern).await.unwrap(),
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
             want.len() as u64,
             "{tag}: count"
         );
@@ -510,7 +521,7 @@ async fn check_code_patterns(fixture: &FixtureStore) {
         let mut offset = 0;
         loop {
             let got = store
-                .match_code_pattern(pattern, offset, Some(page))
+                .probe_codes(&Probe::from(pattern).window(offset, Some(page)))
                 .await
                 .unwrap();
             let n = got[0].len();
@@ -523,7 +534,10 @@ async fn check_code_patterns(fixture: &FixtureStore) {
         seen.sort_unstable();
         assert_eq!(seen, want, "{tag}: pages of {page}");
         // Streamed: the unwindowed match's rows, in its order.
-        let whole = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        let whole = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         assert_eq!(
             streamed(store, pattern, page).await,
             code_rows::<4>(&whole),
@@ -551,8 +565,15 @@ async fn check_code_patterns(fixture: &FixtureStore) {
     }
     for pattern in nothing {
         let tag = format!("{tag} {pattern:?}");
-        assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 0, "{tag}");
-        let got = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        assert_eq!(
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+            0,
+            "{tag}"
+        );
+        let got = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         assert!(got.iter().all(|column| column.is_empty()), "{tag}");
         assert!(
             streamed(store, pattern, 7).await.is_empty(),
@@ -603,7 +624,10 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             let pattern = CodePattern::new(None, Some(row[1]), Some(row[2]), Some(graph));
             let want = term_rows(&store, pattern).await;
             assert_eq!(want.len(), 20_000);
-            assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 20_000);
+            assert_eq!(
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+                20_000
+            );
             let mut seen = Vec::new();
             let mut offset = 0;
             while offset < want.len() {
@@ -623,7 +647,7 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             // own rows; a count checks the whole run.
             let rec = Recorder::start();
             let first = store
-                .match_code_pattern(pattern, 0, Some(64))
+                .probe_codes(&Probe::from(pattern).window(0, Some(64)))
                 .await
                 .unwrap();
             let read: u64 = located_blocks(&rec).iter().sum();
@@ -637,7 +661,10 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             // mixed here and, lying whole within the run, counted from the
             // graphs it records; a reference run's rows are read and checked.
             let rec = Recorder::start();
-            assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 20_000);
+            assert_eq!(
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+                20_000
+            );
             if matches!(index, IndexConfig::Copy) && crate::zone_stats::rules::zones_enabled() {
                 let rows = |counted_from_records: bool| -> u64 {
                     rec.rows(|e| match (e, counted_from_records) {

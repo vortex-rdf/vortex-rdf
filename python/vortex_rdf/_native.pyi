@@ -2,7 +2,7 @@
 
 import os
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -24,9 +24,17 @@ _U64s = Union["U64Column", Sequence[int], Buffer]
 # half-open codes ``lo <= code < hi``). A 2-tuple is always a range, never a
 # set: pass ``list(codes)``, not ``tuple(codes)``, for a set.
 _KeepSpec = Dict[Union[str, int], Union[_U64s, range, Tuple[int, int]]]
+# A bound pattern position: a term's N-Triples string, or an int, the code
+# of a term in the store's dictionary (as `TermDict.encode` gives it; for a
+# term the dictionary lacks, `VortexRdfStore.ABSENT`, which matches nothing).
+# None is a wildcard.
+_Position = Union[str, int]
 # A probe of the batch calls: ``(s, p, o, g)`` or a dict with keys s, p, o,
 # g, keep, limit, offset.
-_Probe = Union[Tuple[Optional[str], Optional[str], Optional[str], Optional[str]], Dict[str, Any]]
+_Probe = Union[
+    Tuple[Optional[_Position], Optional[_Position], Optional[_Position], Optional[_Position]],
+    Dict[str, Any],
+]
 
 class VortexRdfError(Exception):
     """Raised when a Vortex-RDF store operation fails: a store that does not
@@ -55,9 +63,11 @@ class TermDict:
         this dictionary's range. A code is an int from 0 to 2**64 - 1: a
         negative one, or one of 2**64 or more, raises ``OverflowError``."""
         ...
-    def encode(self, term: str) -> Optional[int]:
-        """The code of the term `term`, or None when the dictionary does not
-        hold it; the inverse of `decode`.
+    def encode(self, term: str) -> int:
+        """The code of the term `term`, or `VortexRdfStore.ABSENT` when the
+        dictionary does not hold it: a code past every dictionary, so the
+        answer can be bound to a position as it is, where a term the
+        dictionary lacks matches no quad. The inverse of `decode`.
 
         Tolerant of spelling: an IRI with or without angle brackets, a
         literal with escape variants or an explicit ``xsd:string`` type, an
@@ -65,7 +75,7 @@ class TermDict:
         ``default`` or ``[]`` resolve to the stored form's code. A malformed
         term raises ``ValueError``."""
         ...
-    def encode_many(self, terms: Sequence[str]) -> List[Optional[int]]:
+    def encode_many(self, terms: Sequence[str]) -> List[int]:
         """`encode` over a sequence of terms, in order, in one GIL-released
         call; a malformed term raises ``ValueError``."""
         ...
@@ -359,8 +369,8 @@ class QuadIterator:
     """The quads of `VortexRdfStore.iter_quads`: `get_quads`' rows, in its order and spelling, read a
     chunk of at most `batch_rows` rows at a time. A `__next__` that has used up its chunk pulls the next
     with the GIL released. The end of the match, an error or a cancelled `CancelToken` (`Cancelled`)
-    ends the iteration; every later `__next__` raises ``StopIteration``. Pull it from one thread at a
-    time: a `__next__` while another's runs raises ``RuntimeError``."""
+    ends the iteration; every later `__next__` raises ``StopIteration``. Several threads may pull one
+    iterator: they take turns, and each quad goes to one of them."""
 
     def __iter__(self) -> "QuadIterator": ...
     def __next__(self) -> Tuple[str, str, str, str]: ...
@@ -374,9 +384,10 @@ class CancelToken:
     for data (on file, the next split boundary) and raises `Cancelled`; one
     that finishes without waiting again (in memory, a chunk's or a probe's
     gather) returns its result, and the next call or pull given the token
-    raises `Cancelled`. `iter_quads` and `match_column_chunks` turn a
-    pulled chunk into strings unraced, so a cancel then is raised by the
-    next pull. Cancelling is final. Without a token those calls run on the
+    raises `Cancelled`. `iter_quads` and `match_column_chunks` read a
+    chunk's terms within the raced pull but build its Python strings
+    unraced, so a cancel then is raised by the next pull. Cancelling is
+    final. Without a token those calls run on the
     calling thread, unraced."""
 
     def __init__(self) -> None: ...
@@ -390,6 +401,10 @@ class CancelToken:
         ...
 
 class VortexRdfStore:
+    # The code `TermDict.encode` answers for a term the store lacks, the same
+    # as Java's `VortexRdfStore.ABSENT` (2**63 - 1): past every dictionary, so
+    # at a position or in a keep it matches nothing.
+    ABSENT: ClassVar[int]
     def __init__(self, path: _StrPath, *, in_memory: bool = False) -> None:
         """Open a `.vortex` file memory-mapped, or load it whole with
         ``in_memory=True``. A file store is memory-mapped: replace its file by
@@ -401,7 +416,13 @@ class VortexRdfStore:
         `TermDict` or `U64Column` taken from it."""
         ...
     @staticmethod
-    def from_bytes(data: bytes) -> "VortexRdfStore": ...
+    def from_bytes(data: bytes) -> "VortexRdfStore":
+        """Open a store from native-container bytes (`to_bytes`, the JS
+        bindings' ``toBytes``, or a `.vortex` file read into memory), whole
+        in memory. The bytes are trusted as any `.vortex` reader trusts a
+        file: stored terms are taken as UTF-8 and their offsets as written,
+        unchecked, so open only bytes a trusted writer produced."""
+        ...
     def to_bytes(self) -> bytes: ...
     def layout(self) -> str: ...
     def indexes(self) -> List[str]:
@@ -417,10 +438,10 @@ class VortexRdfStore:
         ...
     def match_codes(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
         *,
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
@@ -452,10 +473,10 @@ class VortexRdfStore:
         ...
     def match_code_chunks(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
         *,
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
@@ -484,9 +505,11 @@ class VortexRdfStore:
     ) -> ProbeAnswers:
         """`match_codes` for a batch of probes, answered in input order by an
         iterator (`ProbeAnswers`). A probe is an ``(s, p, o, g)`` tuple of
-        optional term strings or a dict with keys ``s``, ``p``, ``o``,
-        ``g``, ``keep``, ``limit``, ``offset``. Every probe is parsed before
-        any is evaluated (``ValueError`` first). The probes run concurrently
+        optional positions (as for `get_quads`) or a dict with keys ``s``,
+        ``p``, ``o``, ``g``, ``keep``, ``limit``, ``offset``. Every probe is
+        parsed before any is evaluated, so a malformed one raises (a
+        ``ValueError``, or a ``TypeError`` for a position of another type)
+        before any runs. The probes run concurrently
         from the call on, whether or not the iterator is pulled: at most 2 ×
         `lookahead` of them running or answered but not yet pulled.
         `lookahead` is by default twice the machine's parallelism and at
@@ -506,42 +529,58 @@ class VortexRdfStore:
         cancel: Optional[CancelToken] = None,
     ) -> List[int]:
         """`count_quads` for a batch of probes (see `match_codes_many`), in
-        input order, in one GIL-released call through the same bounded
-        window. The call raises the error of the first failing probe in
-        input order and aborts the probes after it. With a `cancel` token
-        the whole batch races it (`CancelToken`)."""
+        input order, in one GIL-released call. The probes run concurrently,
+        at most `lookahead` of them at a time (by default as for
+        `match_codes_many`; ``0`` raises ``ValueError``). The call raises the
+        error of the first failing probe in input order and aborts the probes
+        after it. With a `cancel` token the whole batch races it
+        (`CancelToken`)."""
         ...
     def get_quads(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Tuple[str, str, str, str]]:
         """Matching quads as (subject, predicate, object, graph) N-Triples
-        strings; the default graph is the empty string."""
+        strings; the default graph is the empty string, which is also how a
+        pattern selects it. A position is a term's N-Triples string, an int
+        (the code of a term in the store's dictionary, as `TermDict.encode`
+        gives it), or None, a wildcard: a code raises `VortexRdfError` on a
+        store without a term dictionary, and a code past the dictionary
+        matches nothing. `keep`, `limit` and `offset` narrow the match as for
+        `match_codes`."""
         ...
     def iter_quads(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
         *,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
         batch_rows: int = 65536,
         cancel: Optional[CancelToken] = None,
     ) -> QuadIterator:
         """`get_quads` as an iterator (`QuadIterator`): the same rows, order and spelling, read
         `batch_rows` rows at a time, so it holds about one chunk's terms. This call matches the
-        pattern; each chunk is read when the iteration reaches it. With a `cancel` token this call and
-        every chunk pull race it (`CancelToken`). ``batch_rows=0`` or a malformed term raises ``ValueError``."""
+        pattern; each chunk is read when the iteration reaches it. `keep`, `limit` and `offset`
+        narrow the match as for `get_quads`. With a `cancel` token this call and every chunk pull
+        race it (`CancelToken`). ``batch_rows=0`` or a malformed term raises ``ValueError``."""
         ...
     def count_quads(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
         *,
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
@@ -558,20 +597,28 @@ class VortexRdfStore:
         ...
     def match_columns(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> Tuple[List[str], List[str], List[str], List[str]]:
-        """The same rows as `get_quads`, as four parallel columns."""
+        """The same rows as `get_quads`, as four parallel columns; positions,
+        `keep`, `limit` and `offset` as for `get_quads`."""
         ...
     def match_column_chunks(
         self,
-        s: Optional[str] = None,
-        p: Optional[str] = None,
-        o: Optional[str] = None,
-        g: Optional[str] = None,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
         *,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
         batch_rows: int = 65536,
         cancel: Optional[CancelToken] = None,
@@ -584,8 +631,10 @@ class VortexRdfStore:
         lists keep all its strings until the chunk is let go, so at the same
         `batch_rows` a read peaks up to about twice as high as `iter_quads`';
         ``batch_rows=16384`` peaks below `iter_quads` at its default.
-        Available on every layout, as `match_columns` is. This call matches
-        the pattern; each chunk is read when the iteration reaches it. With a
+        Available on every layout, as `match_columns` is. `keep`, `limit`
+        and `offset` narrow the match as for `match_columns`. This call
+        matches the pattern; each chunk is read when the iteration reaches
+        it. With a
         `cancel` token this call and every pull race it (`CancelToken`).
         ``batch_rows=0``, no column, an unknown name or a malformed term
         raises ``ValueError``."""

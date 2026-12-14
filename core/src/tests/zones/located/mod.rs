@@ -138,8 +138,12 @@ async fn zoned_runs_answer_as_rows_do_on(layout: Graphs) {
                 let (zoned, _) = zones_agree(&label, || code_answers(store, pattern)).await;
                 let want = term_rows(store, pattern).await;
                 assert_eq!(zoned.count, want.len() as u64, "{label}: the count");
-                let unwindowed =
-                    code_rows::<4>(&store.match_code_pattern(pattern, 0, None).await.unwrap());
+                let unwindowed = code_rows::<4>(
+                    &store
+                        .probe_codes(&Probe::from(pattern).window(0, None))
+                        .await
+                        .unwrap(),
+                );
                 let mut sorted = unwindowed.clone();
                 sorted.sort_unstable();
                 assert_eq!(sorted, want, "{label}: the rows");
@@ -175,7 +179,10 @@ async fn zoned_runs_skip_settled_zones() {
         ) {
             (Graphs::Long, IndexConfig::Copy, _) => {
                 let rec = Recorder::start();
-                assert_eq!(store.count_code_pattern(taxa).await.unwrap(), 20_000);
+                assert_eq!(
+                    store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+                    20_000
+                );
                 let (counted, read) = zone_work(&rec);
                 assert_eq!(read, 0, "{}: a count reads no checked rows", fixture.tag);
                 assert!(
@@ -197,7 +204,10 @@ async fn zoned_runs_skip_settled_zones() {
                 // Every zone is mixed: the whole ones count from their
                 // records, the partial first one on its encoding.
                 let rec = Recorder::start();
-                assert_eq!(store.count_code_pattern(taxa).await.unwrap(), 10_000);
+                assert_eq!(
+                    store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+                    10_000
+                );
                 let (counted, read) = zone_work(&rec);
                 assert_eq!(read, 0, "{}: a count reads no checked rows", fixture.tag);
                 assert!(
@@ -208,7 +218,10 @@ async fn zoned_runs_skip_settled_zones() {
             }
             (_, _, true) => {
                 let rec = Recorder::start();
-                assert_eq!(store.count_code_pattern(links).await.unwrap(), 10_000);
+                assert_eq!(
+                    store.count_probe(&Probe::from(links)).await.unwrap() as u64,
+                    10_000
+                );
                 let blocks: u64 = rec.rows(|e| match e {
                     Event::LocatedBlock(rows) => Some(*rows),
                     _ => None,
@@ -246,7 +259,7 @@ async fn recorded_graphs_settle_zones_without_the_code() {
         let want = term_rows(store, taxa).await.len() as u64;
         assert_eq!(want, 1_000, "graph 2's rows");
         let tag = format!("recorded {recorded}");
-        let count = || async { store.count_code_pattern(taxa).await.unwrap() };
+        let count = || async { store.count_probe(&Probe::from(taxa)).await.unwrap() as u64 };
         let (count, rec) = zones_agree(&tag, count).await;
         assert_eq!(count, want, "{tag}");
         // Graph 2's rows lie in one zone, whole within the run, which
@@ -294,7 +307,7 @@ async fn first_pages_count_the_zones_before_their_first_match() {
         let page = || async move {
             code_rows::<4>(
                 &store
-                    .match_code_pattern(pattern, 0, Some(10))
+                    .probe_codes(&Probe::from(pattern).window(0, Some(10)))
                     .await
                     .unwrap(),
             )
@@ -349,7 +362,10 @@ async fn recorded_counts_answer_mixed_zones() {
     assert_ne!(table % zone, 0, "the table's last zone is short");
     let partial = start.next_multiple_of(zone) - start;
     let rec = Recorder::start();
-    assert_eq!(store.count_code_pattern(taxa).await.unwrap(), 10_000);
+    assert_eq!(
+        store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+        10_000
+    );
     let recorded = zone_recorded(&rec);
     assert_eq!(
         recorded.iter().sum::<u64>(),
@@ -395,7 +411,10 @@ async fn zones_past_max_values_count_their_encoding() {
     let want = term_rows(store, taxa).await.len() as u64;
     assert_eq!(want, RUN.div_ceil(17) as u64);
     let rec = Recorder::start();
-    assert_eq!(store.count_code_pattern(taxa).await.unwrap(), want);
+    assert_eq!(
+        store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+        want
+    );
     assert!(
         zone_recorded(&rec).is_empty(),
         "no zone counted from a record"
@@ -480,7 +499,7 @@ async fn recorded_and_unrecorded_zones_by_turns() {
         let want = term_rows(store, pattern).await.len() as u64;
         let rec = Recorder::start();
         assert_eq!(
-            store.count_code_pattern(pattern).await.unwrap(),
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
             want,
             "graph {g}"
         );
@@ -530,7 +549,10 @@ async fn default_graph_counts_from_records() {
         .count() as u64;
     assert_eq!(want, RUN as u64 / 2, "the default graph's rows");
     let rec = Recorder::start();
-    assert_eq!(store.count_code_pattern(taxa).await.unwrap(), want);
+    assert_eq!(
+        store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+        want
+    );
     let recorded: u64 = zone_recorded(&rec).iter().sum();
     let (counted, read) = zone_work(&rec);
     assert_eq!(read, 0, "no checked rows read");

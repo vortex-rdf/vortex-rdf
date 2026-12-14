@@ -237,11 +237,7 @@ async fn test_tombstoned_indexed_codes_address_the_stores_dictionary() {
     // would visibly name the wrong terms.
     let deleted = store.delete_quad(&quads[0]).await.unwrap();
 
-    let cols = deleted
-        .code_columns_gathered()
-        .await
-        .unwrap()
-        .expect("a tombstoned Dictionary view still answers codes");
+    let cols = deleted.code_columns_gathered().await.unwrap();
     let reader = deleted
         .dict_reader()
         .expect("a tombstoned Dictionary view keeps its dictionary handle");

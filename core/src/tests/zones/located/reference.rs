@@ -67,7 +67,7 @@ async fn reference_runs_skip_settled_zones() {
         let tag = format!("{graphs:?}");
         let rec = Recorder::start();
         assert_eq!(
-            store.count_code_pattern(pattern).await.unwrap(),
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
             want,
             "{tag}"
         );
@@ -176,7 +176,7 @@ async fn reference_cap_only_where_zones_cannot_decide() {
                 })
                 .count() as u64;
             assert_eq!(
-                store.count_code_pattern(pattern).await.unwrap(),
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
                 want,
                 "{tag}"
             );
@@ -210,7 +210,10 @@ async fn reference_runs_without_zone_maps_check_rows() {
         .filter(|row| row[1] == ty && row[3] == g1)
         .count() as u64;
     let rec = Recorder::start();
-    assert_eq!(store.count_code_pattern(pattern).await.unwrap(), want);
+    assert_eq!(
+        store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+        want
+    );
     let (own, taken) = reference_graph_reads(&rec);
     assert_eq!((own, taken), (RUN as u64, 0), "the child's g, row by row");
     assert!(
@@ -218,7 +221,12 @@ async fn reference_runs_without_zone_maps_check_rows() {
         "no zone counted from a record"
     );
     drop(rec);
-    let mut got = code_rows::<4>(&store.match_code_pattern(pattern, 0, None).await.unwrap());
+    let mut got = code_rows::<4>(
+        &store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap(),
+    );
     let mut expected: Vec<[TermCode; 4]> = rows
         .iter()
         .filter(|row| row[1] == ty && row[3] == g1)
@@ -236,7 +244,10 @@ async fn reference_runs_without_zone_maps_check_rows() {
             .is_none(),
         "capped: zones cannot decide it"
     );
-    assert_eq!(store.count_code_pattern(pattern).await.unwrap(), want);
+    assert_eq!(
+        store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+        want
+    );
 }
 
 /// A by-reference run asks its file's statistics only when a read needs
@@ -259,7 +270,7 @@ async fn reference_first_page_reads_the_first_block_before_statistics() {
     let page = |offset| async move {
         code_rows::<4>(
             &store
-                .match_code_pattern(pattern, offset, Some(64))
+                .probe_codes(&Probe::from(pattern).window(offset, Some(64)))
                 .await
                 .unwrap(),
         )
@@ -270,7 +281,7 @@ async fn reference_first_page_reads_the_first_block_before_statistics() {
     let (_, rec) = zones_agree("the second page", || page(64)).await;
     assert_eq!(statistics_asked(&rec), 1, "a later page asks");
     drop(rec);
-    let count = || async { store.count_code_pattern(pattern).await.unwrap() };
+    let count = || async { store.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
     let (_, rec) = zones_agree("a count", count).await;
     assert_eq!(statistics_asked(&rec), 1, "a count asks");
 }
@@ -295,7 +306,7 @@ async fn reference_runs_check_their_graph_in_place_and_the_rest_by_id() {
     let g1 = code_of(store, "<http://example.org/g1>").await;
     let pattern = CodePattern::new(None, Some(ty), Some(taxon), Some(g1));
     let want = term_rows(store, pattern).await.len() as u64;
-    let count = || async { store.count_code_pattern(pattern).await.unwrap() };
+    let count = || async { store.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
     let (count, rec) = zones_agree("the count", count).await;
     assert_eq!(count, want);
     let (own, taken) = reference_graph_reads(&rec);

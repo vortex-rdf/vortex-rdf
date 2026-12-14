@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url';
 
 // The generated pkg/web/vortex_rdf.d.ts lists every `#[wasm_bindgen]` method
 // as an `InitOutput` key (`vortexrdfstore_<name>`, `termdict_<name>`, …); the
-// hand-written src/api.d.ts must declare each of them on its class.
+// hand-written src/api.d.ts must declare each of them on its class: a method
+// by its name, a static getter (`getter = NAME`) as a `static readonly NAME`
+// property, whose key keeps the Rust function's lower-case name.
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 
@@ -20,6 +22,9 @@ function declaredMethods(api: string, className: string): Set<string> {
     const block = api.slice(start, end);
     const names = new Set<string>();
     for (const m of block.matchAll(/^\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm)) names.add(m[1]);
+    for (const m of block.matchAll(/^\s+static\s+readonly\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/gm)) {
+        names.add(m[1].toLowerCase());
+    }
     return names;
 }
 

@@ -9,7 +9,7 @@ use vortex_rdf_core::{
 };
 use wasm_bindgen::prelude::*;
 
-use crate::error::js_err;
+use crate::error::{core_err, js_err, js_type_err};
 use crate::terms::{TermKind, graph, js_to_quad, object, predicate, subject};
 
 #[wasm_bindgen(module = "/js-snippets/pack-quads.js")]
@@ -66,7 +66,7 @@ pub(crate) fn js_array_to_dictionary_array(
 ) -> Result<BuiltArray, JsValue> {
     let mut sink = DictionaryQuadSink::new(indexes);
     js_array_decode(quads, |q| sink.push_quad(q.as_ref()))?;
-    sink.finish().map_err(js_err)
+    sink.finish().map_err(core_err)
 }
 
 /// Mutation form: quads as `oxrdf::Quad`, which `add_quads` needs because its
@@ -130,7 +130,7 @@ fn decode_packed(bytes: &[u8], first: usize, emit: &mut impl FnMut(Quad)) -> Res
         }
     }
 
-    let invalid = |i: usize| js_err(format!("Invalid quad object at index {}", i));
+    let invalid = |i: usize| js_type_err(format!("Invalid quad object at index {}", i));
     let mut cur = Cursor { bytes, pos: 0 };
     let n = cur.u32()? as usize;
     for i in first..first + n {
@@ -161,7 +161,7 @@ pub(crate) fn rdfjs_stream_to_quads(
         .ok()
         .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
         .ok_or_else(|| {
-            js_err(
+            js_type_err(
                 "fromQuads expects an array of quads or an RDF/JS Stream \
                  (an object with an 'on' method)",
             )
@@ -176,7 +176,7 @@ pub(crate) fn rdfjs_stream_to_quads(
             .as_ref()
             .map(RawQuad::from_quad)
             .ok_or_else(|| {
-                VortexRdfError::Deserialization(format!(
+                VortexRdfError::InvalidInput(format!(
                     "Invalid quad object in RDF/JS stream at position {position}"
                 ))
             });

@@ -1,8 +1,6 @@
 //! Compaction: folding the append tail into the base, reclaiming tombstoned
 //! rows, and the auto-compaction policy that decides when `add_quads` does it.
 
-use vortex_error::VortexExpect as _;
-
 use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::error::VortexRdfError;
@@ -92,8 +90,7 @@ impl VortexRdfStore {
         let codes = self
             .derived(self.quads.clone(), None)
             .code_columns_gathered()
-            .await?
-            .vortex_expect("a Dictionary view without a tail is a code view");
+            .await?;
         let tail = self.tail.as_ref().map(Tail::raw_quads).transpose()?;
         rebuild_from_codes(dict, &codes, tail.as_deref().unwrap_or_default(), indexes)
     }

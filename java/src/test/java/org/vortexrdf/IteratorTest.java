@@ -102,13 +102,11 @@ class IteratorTest {
 	void codeChunksYieldTheReadInOrder(String name) {
 		try (VortexRdfStore store = VortexRdfStoreTest.open(name, false)) {
 			TermDictionary dict = store.dictionary().get();
-			long terms = dict.size();
 			for (String[] p : VortexRdfStoreTest.patterns()) {
 				long[] pattern = new long[4];
 				for (int i = 0; i < 4; i++) {
-					// An absent term: a code past the dictionary, not NONE, which would free the position.
-					long code = p[i] == null ? VortexRdfStore.NONE : dict.encode(p[i]);
-					pattern[i] = p[i] != null && code == VortexRdfStore.NONE ? terms + 7 : code;
+					// An absent term's code is ABSENT, which matches nothing.
+					pattern[i] = p[i] == null ? VortexRdfStore.NONE : dict.encode(p[i]);
 				}
 				List<String> want = readOrder(store, name, p, name + " " + Arrays.toString(p));
 				for (int maxRows : new int[] { 1, 5, 4_096 }) {
@@ -255,7 +253,7 @@ class IteratorTest {
 			assertThrows(IllegalArgumentException.class,
 					() -> store.matchCodeChunks(VortexRdfStore.NONE, VortexRdfStore.NONE, VortexRdfStore.NONE,
 							VortexRdfStore.NONE, 0));
-			VortexException malformed = assertThrows(VortexException.class,
+			IllegalArgumentException malformed = assertThrows(IllegalArgumentException.class,
 					() -> store.iterateQuads(null, "not a term", null, null));
 			assertTrue(malformed.getMessage().contains("pattern predicate"), malformed.getMessage());
 			VortexException none = assertThrows(VortexException.class,

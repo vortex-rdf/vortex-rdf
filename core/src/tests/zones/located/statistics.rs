@@ -22,7 +22,7 @@ async fn each_zone_map_reads_once_per_file() {
         let ty = code_of(&store, "<http://example.org/type>").await;
         let g1 = code_of(&store, "<http://example.org/g1>").await;
         let pattern = CodePattern::new(None, Some(ty), None, Some(g1));
-        let count = || async { store.count_code_pattern(pattern).await.unwrap() };
+        let count = || async { store.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
         let (want, rec) = zones_agree(tag, count).await;
         assert_eq!(
             zone_maps_read(&rec),
@@ -36,11 +36,13 @@ async fn each_zone_map_reads_once_per_file() {
         let fresh = VortexRdfStore::from_file(&path).await.unwrap();
         let _on = ForcedZones::set(true);
         let rec = Recorder::start();
-        let (first, second) = futures::join!(
-            fresh.count_code_pattern(pattern),
-            fresh.count_code_pattern(pattern)
+        let probe = Probe::from(pattern);
+        let (first, second) = futures::join!(fresh.count_probe(&probe), fresh.count_probe(&probe));
+        assert_eq!(
+            (first.unwrap() as u64, second.unwrap() as u64),
+            (want, want),
+            "{tag}"
         );
-        assert_eq!((first.unwrap(), second.unwrap()), (want, want), "{tag}");
         assert_eq!(
             zone_maps_read(&rec),
             1,
@@ -53,7 +55,8 @@ async fn each_zone_map_reads_once_per_file() {
     let g1 = code_of(store, "<http://example.org/g1>").await;
     let every_row = CodePattern::new(None, None, None, Some(g1));
     let gap = CodePattern::new(Some(hub), None, None, Some(g1));
-    let count = |pattern| async move { store.count_code_pattern(pattern).await.unwrap() };
+    let count =
+        |pattern| async move { store.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
     let (_, rec) = zones_agree("the every-row step", || count(every_row)).await;
     assert_eq!(zone_maps_read(&rec), 1, "the every-row step reads g's map");
     drop(rec);
@@ -82,7 +85,7 @@ async fn runs_without_checks_ask_no_statistics() {
         let _on = ForcedZones::set(true);
         let rec = Recorder::start();
         assert_eq!(
-            store.count_code_pattern(pattern).await.unwrap(),
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
             RUN as u64,
             "{tag}"
         );
@@ -115,7 +118,7 @@ async fn streams_ask_statistics_once() {
     let rec = Recorder::start();
     let page = code_rows::<4>(
         &store
-            .match_code_pattern(pattern, 0, Some(64))
+            .probe_codes(&Probe::from(pattern).window(0, Some(64)))
             .await
             .unwrap(),
     );
@@ -164,7 +167,7 @@ async fn footer_settles_a_whole_file() {
         };
         let rec = Recorder::start();
         assert_eq!(
-            store.count_code_pattern(held_by_none).await.unwrap(),
+            store.count_probe(&Probe::from(held_by_none)).await.unwrap() as u64,
             0,
             "{}",
             fixture.tag
@@ -188,7 +191,10 @@ async fn footer_settles_a_whole_file() {
         drop(rec);
         if fixture.graphs == Graphs::One {
             let rec = Recorder::start();
-            assert_eq!(store.count_code_pattern(located).await.unwrap(), RUN as u64);
+            assert_eq!(
+                store.count_probe(&Probe::from(located)).await.unwrap() as u64,
+                RUN as u64
+            );
             assert_eq!(zone_maps_read(&rec), 0, "{}: one graph", fixture.tag);
             assert_eq!(zone_work(&rec), (0, 0), "{}: one graph", fixture.tag);
             assert_eq!(rec.count_where(|e| matches!(e, Event::LocatedBlock(_))), 0);
@@ -231,7 +237,10 @@ async fn gap_cap_only_where_zones_cannot_decide() {
                 "{}: located with zones",
                 fixture.tag
             );
-            assert_eq!(store.count_code_pattern(pattern).await.unwrap(), want);
+            assert_eq!(
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+                want
+            );
         }
         let _off = ForcedZones::set(false);
         assert!(
@@ -243,7 +252,10 @@ async fn gap_cap_only_where_zones_cannot_decide() {
             "{}",
             fixture.tag
         );
-        assert_eq!(store.count_code_pattern(pattern).await.unwrap(), want);
+        assert_eq!(
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+            want
+        );
     }
 }
 
@@ -267,7 +279,7 @@ async fn check_reads_count_every_checked_row() {
     let pattern = zone_patterns(&store, 1).await[2];
     let rec = Recorder::start();
     let before = snapshot();
-    store.count_code_pattern(pattern).await.unwrap();
+    store.count_probe(&Probe::from(pattern)).await.unwrap() as u64;
     let counted = snapshot()[CHECK_READ + 1] - before[CHECK_READ + 1];
     let read: u64 = rec.rows(|e| match e {
         Event::CheckRead(n) => Some(*n),
@@ -297,7 +309,10 @@ async fn zone_counters_count_decisions() {
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let taxa = zone_patterns(&store, 1).await[0];
     let before = snapshot();
-    assert_eq!(store.count_code_pattern(taxa).await.unwrap(), 20_000);
+    assert_eq!(
+        store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+        20_000
+    );
     let after = snapshot();
     for site in [ZONE_ALL, ZONE_NONE, ZONE_COUNTED] {
         assert!(after[site] > before[site], "site {site}");
@@ -308,7 +323,10 @@ async fn zone_counters_count_decisions() {
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let taxa = zone_patterns(&store, 1).await[0];
     let before = snapshot();
-    assert_eq!(store.count_code_pattern(taxa).await.unwrap(), 10_000);
+    assert_eq!(
+        store.count_probe(&Probe::from(taxa)).await.unwrap() as u64,
+        10_000
+    );
     assert!(snapshot()[ZONE_RECORDED] > before[ZONE_RECORDED]);
 }
 
@@ -334,8 +352,11 @@ async fn short_runs_check_rows_without_statistics() {
             let pattern = CodePattern::new(Some(s), Some(ty), None, Some(g1));
             let tag = format!("{} s{i}", index.name());
             let read = || async {
-                let count = store.count_code_pattern(pattern).await.unwrap();
-                let rows = store.match_code_pattern(pattern, 0, None).await.unwrap();
+                let count = store.count_probe(&Probe::from(pattern)).await.unwrap() as u64;
+                let rows = store
+                    .probe_codes(&Probe::from(pattern).window(0, None))
+                    .await
+                    .unwrap();
                 (count, code_rows::<4>(&rows))
             };
             let ((count, _), rec) = zones_agree(&tag, read).await;
@@ -373,7 +394,7 @@ async fn first_page_reads_the_first_block_before_statistics() {
                 let page = |offset| async move {
                     code_rows::<4>(
                         &store
-                            .match_code_pattern(pattern, offset, Some(64))
+                            .probe_codes(&Probe::from(pattern).window(offset, Some(64)))
                             .await
                             .unwrap(),
                     )
@@ -390,7 +411,8 @@ async fn first_page_reads_the_first_block_before_statistics() {
                 let (_, rec) = zones_agree(&tag, || page(64)).await;
                 assert_eq!(statistics_asked(&rec), 1, "{tag}: a later page asks");
                 drop(rec);
-                let count = || async { store.count_code_pattern(pattern).await.unwrap() };
+                let count =
+                    || async { store.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
                 let (_, rec) = zones_agree(&tag, count).await;
                 assert_eq!(statistics_asked(&rec), 1, "{tag}: a count asks");
             }

@@ -7,6 +7,7 @@
 //! read or a capped count follow the row-scan driver's rule.
 
 use super::*;
+use crate::Slot;
 use crate::store::scan::read_plan::MaskedRead;
 use crate::store::test_hooks::ForcedLimit;
 
@@ -667,6 +668,15 @@ async fn test_masked_reads_skip_the_columns_the_filter_pins() {
     }
 }
 
+/// The term a masks probe binds at a position: its probes bind terms.
+fn bound<T>(slot: &Option<Slot<T>>) -> Option<&T> {
+    match slot {
+        None => None,
+        Some(Slot::Term(term)) => Some(term),
+        Some(Slot::Code(code)) => panic!("a masks probe binds terms, not code {code}"),
+    }
+}
+
 /// A count, a delete and a `keep` on the object column evaluate their
 /// pattern's filter over every split of the file, the splits spawned onto the
 /// runtime's workers rather than all evaluated on the calling thread, and
@@ -678,10 +688,10 @@ async fn test_whole_file_filter_evaluations_spawn_their_splits() {
     let memory = built_store(masks_quads(), LayoutStrategy::Dictionary, vec![]).await;
     for MasksProbe { shape, probe, .. } in masks_probes() {
         let (s, p, o, g) = (
-            probe.subject.as_ref(),
-            probe.predicate.as_ref(),
-            probe.object.as_ref(),
-            probe.graph.as_ref(),
+            bound(&probe.subject),
+            bound(&probe.predicate),
+            bound(&probe.object),
+            bound(&probe.graph),
         );
         let mut rec = Recorder::start();
         let count = file.count_probe(&probe).await.unwrap();
