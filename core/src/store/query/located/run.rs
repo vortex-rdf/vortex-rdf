@@ -587,7 +587,8 @@ impl LocatedRun {
     /// none, so a chunk holds at most `batch_rows` rows. A checked run is
     /// read once from its first row to the window's last; a run with no
     /// check, whose every position matches, from the block holding the
-    /// window's first row. The stream holds the run and its position in it.
+    /// window's first row. The stream holds the run, its position in it and
+    /// the columns wanted.
     pub(super) fn chunks(
         self,
         wanted: Vec<QuadColumn>,
@@ -599,32 +600,29 @@ impl LocatedRun {
 
         let batch = batch_rows as u64;
         futures::stream::try_unfold(
-            (self, 0u64, Window::new(offset, limit)),
-            move |(mut run, mut at, mut window)| {
-                let wanted = wanted.clone();
-                async move {
-                    run.ask_statistics().await?;
-                    let len = run.len();
-                    // With no check left every position matches, so the
-                    // blocks before the window are passed over by their
-                    // length, unread. A checked block's matches are known
-                    // only by checking it, so a checked run is read from
-                    // its start.
-                    if run.checks.is_empty() {
-                        at += window.pass_blocks(len - at, batch);
-                    }
-                    while at < len && !window.is_full() {
-                        let next = at.saturating_add(batch).min(len);
-                        let rows = run.block(at..next).await?.windowed(&mut window);
-                        at = next;
-                        if rows.is_empty() {
-                            continue;
-                        }
-                        let columns = run.columns_of(&rows, &wanted).await?;
-                        return Ok(Some((columns, (run, at, window))));
-                    }
-                    Ok(None)
+            (self, 0u64, Window::new(offset, limit), wanted),
+            move |(mut run, mut at, mut window, wanted)| async move {
+                run.ask_statistics().await?;
+                let len = run.len();
+                // With no check left every position matches, so the
+                // blocks before the window are passed over by their
+                // length, unread. A checked block's matches are known
+                // only by checking it, so a checked run is read from
+                // its start.
+                if run.checks.is_empty() {
+                    at += window.pass_blocks(len - at, batch);
                 }
+                while at < len && !window.is_full() {
+                    let next = at.saturating_add(batch).min(len);
+                    let rows = run.block(at..next).await?.windowed(&mut window);
+                    at = next;
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let columns = run.columns_of(&rows, &wanted).await?;
+                    return Ok(Some((columns, (run, at, window, wanted))));
+                }
+                Ok(None)
             },
         )
         .boxed()
