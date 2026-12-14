@@ -316,10 +316,17 @@ impl FileBackedDict {
         // `lo..hi` they fall in.
         let mut located: Vec<(usize, usize)> = Vec::with_capacity(codes.len());
         let (mut lo, mut hi) = (usize::MAX, 0);
+        // The window of the code before, whose ranks a code inside it finds
+        // it by, with no search of the start table.
+        let (mut w, mut ranks) = (0, 0..0);
         for (at, &code) in codes.iter().enumerate() {
             match inner.code_space.rank_of(code) {
                 Some(rank) => {
-                    let (w, _) = chunk_of(&inner.starts, rank);
+                    if !ranks.contains(&rank) {
+                        (w, _) = chunk_of(&inner.starts, rank);
+                        let window = &inner.windows[w];
+                        ranks = window.start..window.start + window.rows;
+                    }
                     lo = lo.min(w);
                     hi = hi.max(w + 1);
                     located.push((w, at));
