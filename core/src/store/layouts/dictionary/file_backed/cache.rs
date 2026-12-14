@@ -2,8 +2,9 @@
 //! rebuilds: one per open file, bounded by a byte budget
 //! ([`WINDOW_CACHE_BYTES`]), the least recently used window evicted first.
 
-use std::collections::HashMap;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use super::super::storage::TermChunk;
 
@@ -33,7 +34,7 @@ pub(super) struct WindowCache {
     pub(super) bytes: usize,
     /// The last recency stamp handed out.
     clock: u64,
-    pub(super) windows: HashMap<usize, CachedWindow>,
+    pub(super) windows: FxHashMap<usize, CachedWindow>,
 }
 
 /// A cached window, its charge and the stamp of its last use.
@@ -50,7 +51,7 @@ impl WindowCache {
             budget,
             bytes: 0,
             clock: 0,
-            windows: HashMap::new(),
+            windows: FxHashMap::default(),
         }
     }
 
@@ -63,6 +64,14 @@ impl WindowCache {
     /// ([`TermChunk::heap_bytes`]) plus [`WINDOW_ENTRY_OVERHEAD`].
     pub(super) fn charge(chunk: &TermChunk) -> usize {
         chunk.heap_bytes().saturating_add(WINDOW_ENTRY_OVERHEAD)
+    }
+
+    /// Drop window `w`'s entry, if there is one.
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, w: usize) {
+        if let Some(evicted) = self.windows.remove(&w) {
+            self.bytes -= evicted.bytes;
+        }
     }
 
     /// Window `w`'s chunk, marked the most recently used.

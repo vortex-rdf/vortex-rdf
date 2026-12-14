@@ -1,5 +1,6 @@
 use super::fixtures::{native_over, windowed_handle};
 use super::*;
+use futures::FutureExt as _;
 use vortex_array::arrays::VarBinViewArray;
 
 /// The public handle on `fbd`, which shares its window cache.
@@ -233,6 +234,57 @@ async fn decode_many_with_visits_each_position_once_across_windows() {
         .map(|&code| terms.get(code as usize).cloned())
         .collect();
     assert_eq!(got, want);
+}
+
+/// A decode whose windows are all cached reads them in place, with no read
+/// in flight, and visits as a decode that reads them does: out-of-range
+/// positions first, then window by window in input order. One that misses a
+/// window reads it, each window asked for once either way.
+#[tokio::test]
+async fn a_decode_of_cached_windows_reads_them_in_place() {
+    use crate::observe::{Event, Recorder};
+    let (fbd, terms) = windowed_handle(600, 100).await;
+    let codes: [TermCode; 7] = [450, 5, 105, 9999, 599, 5, 405];
+    let decode = |codes: &[TermCode]| {
+        let mut visits = Vec::new();
+        fbd.decode_many_with(codes, |i, term| visits.push((i, term.map(str::to_owned))))
+            .now_or_never()
+            .expect("a mapped file's reads complete on their first poll")
+            .unwrap();
+        visits
+    };
+    let want: Vec<(usize, Option<String>)> = [3, 1, 5, 2, 0, 6, 4]
+        .into_iter()
+        .map(|i| (i, terms.get(codes[i] as usize).cloned()))
+        .collect();
+    let mut rec = Recorder::start();
+    let asked = fbd.debug_windows_requested();
+    // Windows 0, 1, 4 and 5, none cached yet: read.
+    assert_eq!(decode(&codes), want);
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(4)), 0);
+    assert_eq!(fbd.debug_windows_requested() - asked, 4);
+    // All cached now: read in place, each asked for once.
+    assert_eq!(decode(&codes), want);
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(4)), 1);
+    assert_eq!(fbd.debug_windows_requested() - asked, 8);
+    // One window, cached: in place too.
+    assert_eq!(
+        decode(&[499, 9999, 450]),
+        [
+            (1, None),
+            (0, Some(terms[499].clone())),
+            (2, Some(terms[450].clone()))
+        ]
+    );
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(1)), 1);
+    // One window of four evicted: the decode reads it, the others from the
+    // cache, each asked for once.
+    fbd.debug_evict(4);
+    let (rebuilt, asked) = (fbd.debug_windows_rebuilt(), fbd.debug_windows_requested());
+    assert_eq!(decode(&codes), want);
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(4)), 0);
+    assert_eq!(fbd.debug_windows_rebuilt() - rebuilt, 1);
+    assert_eq!(fbd.debug_windows_requested() - asked, 4);
 }
 
 /// A code list that is not strictly ascending is an error, however far

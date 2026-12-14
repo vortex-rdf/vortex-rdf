@@ -36,6 +36,7 @@ use vortex_rdf_encoded_search::fetch_flat;
 
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::available_parallelism;
+use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::schema::TermCode;
 
@@ -123,14 +124,19 @@ impl Windows {
         self.cache().get(w)
     }
 
-    /// Window `w`'s chunk: the cached one, else its leaf rebuilt over its
-    /// segment, adopted ([`TermChunk::from_wire`]) and cached. The rebuild
-    /// runs with the lock released, so two tasks missing one window both
-    /// rebuild it and the cache keeps the first insert.
+    /// Window `w`'s chunk: the cached one, else [`rebuilt`](Self::rebuilt).
     async fn window_chunk(&self, w: usize) -> Result<Arc<TermChunk>> {
-        if let Some(chunk) = self.cached(w) {
-            return Ok(chunk);
+        match self.cached(w) {
+            Some(chunk) => Ok(chunk),
+            None => self.rebuilt(w).await,
         }
+    }
+
+    /// Window `w`'s leaf rebuilt over its segment, adopted
+    /// ([`TermChunk::from_wire`]) and cached. The rebuild runs with the lock
+    /// released, so two tasks missing one window both rebuild it and the
+    /// cache keeps the first insert.
+    async fn rebuilt(&self, w: usize) -> Result<Arc<TermChunk>> {
         let leaf = fetch_flat(&self.windows[w].layout, &self.source, &VORTEX_SESSION).await?;
         #[cfg(test)]
         self.rebuilt
@@ -290,11 +296,13 @@ impl FileBackedDict {
     /// `visit(position, term)` once per position (`None` for an out-of-range
     /// code), borrowed: no string is built per term. Out-of-range positions
     /// are visited first. The rest are grouped by window in one counting
-    /// pass, not a sort: each window holding any of them is read once (the
-    /// reads overlapped, as [`encode_many`](Self::encode_many)'s), and its
-    /// positions are visited in input order through one cursor, which
-    /// decompresses only the asked rows, a repeated code at each of its
-    /// positions as a resident decode does.
+    /// pass, not a sort, and visited window by window, ascending: each
+    /// window holding any of them is asked for once, and its positions are
+    /// visited in input order through one cursor, which decompresses only
+    /// the asked rows, a repeated code at each of its positions as a
+    /// resident decode does. The windows the cache holds are read in place,
+    /// with nothing in flight; from the first it does not, the reads overlap,
+    /// as [`encode_many`](Self::encode_many)'s.
     pub(crate) async fn decode_many_with(
         &self,
         codes: &[TermCode],
@@ -326,7 +334,13 @@ impl FileBackedDict {
         if hi - lo == 1 {
             // One window, as for a single code: read it straight and visit
             // in input order, with nothing to group.
-            let chunk = inner.window_chunk(lo).await?;
+            let chunk = match inner.cached(lo) {
+                Some(chunk) => {
+                    observe!(CachedWindowsRead(1));
+                    chunk
+                }
+                None => inner.rebuilt(lo).await?,
+            };
             let start = inner.windows[lo].start;
             let mut cursor = chunk.cursor();
             for &(_, at) in &located {
@@ -349,16 +363,41 @@ impl FileBackedDict {
             order[next[w - lo]] = at;
             next[w - lo] += 1;
         }
-        let touched = (0..hi - lo).filter(|&k| bounds[k] < bounds[k + 1]);
-        let mut chunks = futures::stream::iter(touched)
-            .map(|k| async move { Ok::<_, VortexRdfError>((k, inner.window_chunk(lo + k).await?)) })
-            .buffered(available_parallelism().max(4));
-        while let Some((k, chunk)) = chunks.try_next().await? {
+        let mut visit_window = |k: usize, chunk: &TermChunk| {
             let start = inner.windows[lo + k].start;
             let mut cursor = chunk.cursor();
             for &at in &order[bounds[k]..bounds[k + 1]] {
                 visit(at, Some(cursor.str_at(rank(at) - start)));
             }
+        };
+        let mut touched = (0..hi - lo).filter(|&k| bounds[k] < bounds[k + 1]);
+        // The leading windows the cache holds, read in place.
+        let missed = loop {
+            let Some(k) = touched.next() else {
+                observe!(CachedWindowsRead(
+                    (0..hi - lo).filter(|&k| bounds[k] < bounds[k + 1]).count()
+                ));
+                return Ok(());
+            };
+            match inner.cached(lo + k) {
+                Some(chunk) => visit_window(k, &chunk),
+                None => break k,
+            }
+        };
+        // From the first window it does not hold, the reads overlap: that
+        // window rebuilt, each after it from the cache or rebuilt.
+        let mut chunks = futures::stream::iter(std::iter::once(missed).chain(touched))
+            .map(|k| async move {
+                let chunk = if k == missed {
+                    inner.rebuilt(lo + k).await?
+                } else {
+                    inner.window_chunk(lo + k).await?
+                };
+                Ok::<_, VortexRdfError>((k, chunk))
+            })
+            .buffered(available_parallelism().max(4));
+        while let Some((k, chunk)) = chunks.try_next().await? {
+            visit_window(k, &chunk);
         }
         Ok(())
     }
@@ -574,6 +613,12 @@ impl FileBackedDict {
         let mut cached: Vec<usize> = self.0.cache().windows.keys().copied().collect();
         cached.sort_unstable();
         cached
+    }
+
+    /// Drop window `w` from the cache, if it is there.
+    #[cfg(test)]
+    pub(crate) fn debug_evict(&self, w: usize) {
+        self.0.cache().remove(w);
     }
 
     /// Drop every cached window.
