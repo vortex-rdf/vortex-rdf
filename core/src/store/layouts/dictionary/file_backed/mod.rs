@@ -5,7 +5,8 @@
 //! leaves. A call reads only the windows its terms are in: over a mapped
 //! file, a window is its segment sliced out of the map with the FSST array
 //! rebuilt over it, and only the terms asked for are decompressed. Rebuilt
-//! windows are kept in a byte-bounded, least-recently-used cache
+//! windows, with the search samples their lookups make, are kept in a
+//! byte-bounded, least-recently-used cache
 //! ([`WINDOW_CACHE_BYTES`](cache::WINDOW_CACHE_BYTES) per open file). A
 //! child no window search can address is lifted resident instead
 //! ([`store::persist::open`](crate::store::persist::open)).
@@ -195,8 +196,9 @@ impl FileBackedDict {
     }
 
     /// The code of `term` exactly as spelled: the window whose bounds enclose
-    /// it, then a binary search of that window's inside, read through the
-    /// cache, as a resident dictionary searches its chunks
+    /// it, then a search of that window's inside, its search samples first
+    /// and then the run between two of them, read through the cache, as a
+    /// resident dictionary searches its chunks
     /// ([`window_search`](super::window_search)). A window's first or last
     /// term, and a term between two windows, read no window.
     pub(crate) async fn encode_exact(&self, term: &str) -> Result<Option<TermCode>> {

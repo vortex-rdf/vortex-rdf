@@ -23,14 +23,17 @@ use super::window_search::{
 };
 
 /// The frozen, sorted term dictionary: term → code by the chunks' first and
-/// last terms, then a binary search of one chunk's terms
+/// last terms, then a search of one chunk's terms, its search samples first
+/// and then the run between two of them
 /// ([`window_search`](super::window_search), as a file-backed dictionary
 /// searches its windows), code → term by a read at the term's rank. A
 /// single-term decode reads into one scratch buffer
 /// ([`ResidentChunks::bytes_into`]); a search or a batch reads through a
 /// cursor. Terms are read as UTF-8 unchecked ([`trusted_str`]), so they must
 /// come from a Utf8 column of a store this crate wrote or the caller trusts.
-/// Only the kind ranges are cached across calls.
+/// Kept across calls: the kind ranges, and each searched FSST chunk's search
+/// samples ([`SearchSamples`](super::window_search::SearchSamples)), about
+/// one term in 512 within a fixed room per chunk, freed with the dictionary.
 pub(crate) struct TermDictionary {
     /// The identity of this dictionary (see
     /// [`DictReader::dictionary_id`](crate::DictReader::dictionary_id)).
