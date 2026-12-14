@@ -299,6 +299,51 @@ fn a_shared_decode_keeps_every_term() {
     assert_eq!(shared_src.reads[&repeated], 1, "a shared decode keeps it");
 }
 
+/// A chunk too small for a memo table still reads a term its role repeats
+/// from row to row once: a pattern's bound roles (an S read's subject and
+/// graph) repeat down every one of its few rows, and the free roles come
+/// sorted, a repeated term in a run.
+#[test]
+fn a_small_chunk_reads_a_repeated_term_once() {
+    let n = MEMO_MIN_ROWS - 1;
+    // One subject and graph; predicates in runs of two; distinct objects.
+    let quads: Vec<RawQuad> = (0..n)
+        .map(|i| RawQuad {
+            s: "<http://example.org/s>".to_owned(),
+            p: format!("<http://example.org/p{:02}>", i / 2),
+            o: format!("\"o{i:02}\""),
+            g: "<http://example.org/g>".to_owned(),
+        })
+        .collect();
+    let (dict, chunk) = skewed_chunk(&quads);
+    let arrays = code_columns(&chunk).unwrap();
+    let columns = code_slices(&arrays);
+    let counting = || CountingTerms {
+        inner: DictTerms::new(&dict),
+        reads: HashMap::new(),
+    };
+
+    let mut src = counting();
+    let rows = decode_rows(columns, &mut src);
+    assert!(src.reads.values().all(|&n| n == 1), "{:?}", src.reads);
+    let mut src = counting();
+    let shared: Vec<Result<SharedQuad>> = decode_rows_shared(columns, &mut src);
+    assert!(src.reads.values().all(|&n| n == 1), "{:?}", src.reads);
+
+    for ((quad, row), shared) in quads.iter().zip(rows).zip(shared) {
+        let (row, shared) = (row.unwrap(), shared.unwrap());
+        let terms = [quad.s.as_str(), &quad.p, &quad.o, &quad.g];
+        let spelled = [
+            row.subject.to_string(),
+            row.predicate.to_string(),
+            row.object.to_string(),
+            row.graph_name.to_string(),
+        ];
+        assert_eq!(spelled, terms);
+        assert_eq!([&*shared.s, &*shared.p, &*shared.o, &*shared.g], terms);
+    }
+}
+
 /// A source that fails on one code, giving up on the chunk or not.
 struct FailingTerms<'a> {
     inner: DictTerms<'a>,

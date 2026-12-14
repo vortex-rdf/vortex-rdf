@@ -313,8 +313,11 @@ impl TermSource for FileTerms<'_> {
 /// Most slots of a role memo, so a memo never grows with the data.
 const MEMO_MAX_SLOTS: usize = 1024;
 
-/// Chunks below this many rows decode without a memo: the table's own
-/// allocation would cost more than the few repeats it could catch.
+/// Chunks below this many rows decode without a memo table: the table's own
+/// allocation would cost more than the few repeats it could catch. A run of
+/// one code down such a chunk (a pattern's bound role) is still read once:
+/// a quad decode takes the row before's term ([`decode_rows`]), an
+/// admitting memo keeps its last ([`TermMemo::last`]).
 const MEMO_MIN_ROWS: usize = 16;
 
 /// Misses a memo's trial ([`TermMemo::new`]) counts before it decides
@@ -350,6 +353,10 @@ struct TermMemo<T> {
     slots: Vec<Option<(TermCode, T)>>,
     mask: usize,
     admission: Admission,
+    /// With no table (below [`MEMO_MIN_ROWS`] rows), the last term an
+    /// admitting memo decoded, whose copy is a reference-count bump: a run
+    /// of its code is read once.
+    last: Option<(TermCode, T)>,
 }
 
 impl<T: Clone> TermMemo<T> {
@@ -366,11 +373,13 @@ impl<T: Clone> TermMemo<T> {
             slots: vec![None; slots],
             mask: slots.saturating_sub(1),
             admission: Admission::Trial { misses: 0, hits: 0 },
+            last: None,
         }
     }
 
     /// [`new`](Self::new), keeping every term it decodes: for shared terms,
-    /// whose copy is a reference-count bump.
+    /// whose copy is a reference-count bump. With no table it keeps its last
+    /// ([`last`](Self::last)).
     fn admitting(rows: usize) -> Self {
         Self {
             admission: Admission::Admit,
@@ -380,7 +389,17 @@ impl<T: Clone> TermMemo<T> {
 
     fn get_or_insert(&mut self, code: TermCode, decode: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.slots.is_empty() {
-            return decode();
+            if !matches!(self.admission, Admission::Admit) {
+                return decode();
+            }
+            if let Some((held, term)) = &self.last
+                && *held == code
+            {
+                return Ok(term.clone());
+            }
+            let term = decode()?;
+            self.last = Some((code, term.clone()));
+            return Ok(term);
         }
         // The low bits pick the slot: `mask` is below the slot count, which
         // is a `usize`, so the masked code fits one on every target.
@@ -414,10 +433,28 @@ impl<T: Clone> TermMemo<T> {
 
 /// A chunk's `[s, p, o, g]` code columns decoded into quads through `src`,
 /// a code repeated down a column read and parsed once while its role's memo
-/// holds it ([`TermMemo`]). A row whose terms fail to read or parse is an `Err` at
-/// that row's position; the other rows decode normally, unless `src` gave
-/// up ([`TermSource::gave_up`]): the rows then end before that row.
+/// holds it ([`TermMemo`]); in a chunk too small for a memo table, a code
+/// repeating the row before's in its role takes that row's term (a
+/// pattern's bound roles, and the runs of a sorted column).
+/// A row whose terms fail to read or parse is an `Err` at that row's
+/// position; the other rows decode normally, unless `src` gave up
+/// ([`TermSource::gave_up`]): the rows then end before that row.
 fn decode_rows(cols: [&[TermCode]; 4], src: &mut impl TermSource) -> Vec<Result<Quad>> {
+    // Below [`MEMO_MIN_ROWS`] rows no memo table holds a run's term: the row
+    // before has it.
+    match cols[0].len() < MEMO_MIN_ROWS {
+        true => decode_quads::<true>(cols, src),
+        false => decode_quads::<false>(cols, src),
+    }
+}
+
+/// [`decode_rows`]' loop, a code repeating the row before's in its role
+/// taking that row's term when `RUNS` (a chunk too small for a memo table),
+/// so that a wider chunk's loop tests no row before.
+fn decode_quads<const RUNS: bool>(
+    cols: [&[TermCode]; 4],
+    src: &mut impl TermSource,
+) -> Vec<Result<Quad>> {
     let [s_codes, p_codes, o_codes, g_codes] = cols;
     let n = s_codes.len();
     let (mut sm, mut pm, mut om, mut gm) = (
@@ -426,21 +463,39 @@ fn decode_rows(cols: [&[TermCode]; 4], src: &mut impl TermSource) -> Vec<Result<
         TermMemo::new(n),
         TermMemo::new(n),
     );
-    let mut rows = Vec::with_capacity(n);
+    let mut rows: Vec<Result<Quad>> = Vec::with_capacity(n);
     for i in 0..n {
+        // The row before, when it decoded: rows are pushed one per row
+        // until a give-up ends them, so it is row `i - 1`.
+        let before = match RUNS {
+            true => rows.last().and_then(|row| row.as_ref().ok()),
+            false => None,
+        };
         let row = (|| {
-            let subject = sm.get_or_insert(s_codes[i], || {
-                subject(src.str_at(0, s_codes[i])?, Trust::Stored)
-            })?;
-            let predicate = pm.get_or_insert(p_codes[i], || {
-                named_node(src.str_at(1, p_codes[i])?, Trust::Stored)
-            })?;
-            let object = om.get_or_insert(o_codes[i], || {
-                term(src.str_at(2, o_codes[i])?, Trust::Stored)
-            })?;
-            let graph = gm.get_or_insert(g_codes[i], || {
-                graph_name(src.str_at(3, g_codes[i])?, Trust::Stored)
-            })?;
+            let subject = match before {
+                Some(quad) if s_codes[i] == s_codes[i - 1] => quad.subject.clone(),
+                _ => sm.get_or_insert(s_codes[i], || {
+                    subject(src.str_at(0, s_codes[i])?, Trust::Stored)
+                })?,
+            };
+            let predicate = match before {
+                Some(quad) if p_codes[i] == p_codes[i - 1] => quad.predicate.clone(),
+                _ => pm.get_or_insert(p_codes[i], || {
+                    named_node(src.str_at(1, p_codes[i])?, Trust::Stored)
+                })?,
+            };
+            let object = match before {
+                Some(quad) if o_codes[i] == o_codes[i - 1] => quad.object.clone(),
+                _ => om.get_or_insert(o_codes[i], || {
+                    term(src.str_at(2, o_codes[i])?, Trust::Stored)
+                })?,
+            };
+            let graph = match before {
+                Some(quad) if g_codes[i] == g_codes[i - 1] => quad.graph_name.clone(),
+                _ => gm.get_or_insert(g_codes[i], || {
+                    graph_name(src.str_at(3, g_codes[i])?, Trust::Stored)
+                })?,
+            };
             Ok(Quad::new(subject, predicate, object, graph))
         })();
         if row.is_err() && src.gave_up() {
