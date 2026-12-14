@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from suite import (  # noqa: E402
     bench_memory_runs,
     bench_rows,
     check_count_agreement,
+    cpu_model,
     prepare_dataset,
     run_roles,
     suite_output,
@@ -106,8 +108,10 @@ def test_suite_output_keeps_the_python_json_keys(tmp_path, default_knobs):
 
     out = suite_output(run, "prov", ds, 16, {"MemTotal": 100, "MemAvailable": 50}, ["w"])
 
-    assert set(out) == {"provenance", "results", "memory", "sizes", "config"}
+    assert set(out) == {"provenance", "host", "results", "memory", "sizes", "config"}
     assert out["provenance"] == "prov"
+    # The runner, for the dashboard tiles that state where their figures ran.
+    assert out["host"] == {"cpu": cpu_model(), "threads": os.cpu_count()}
     assert out["config"] == {
         "triplesCount": 64,
         "cardinality": {"n_subj": 6, "n_pred": 35, "n_obj": 37, "n_graph": 11, "terms": 89},

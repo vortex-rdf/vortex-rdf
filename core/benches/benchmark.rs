@@ -343,6 +343,63 @@ fn decode_all_shared(bencher: divan::Bencher, cfg: &DecodeCfg) {
         });
 }
 
+/// The stores [`full_scan`] reads: the Dictionary layout, which every binding
+/// suite's full scan reads too, on file and in memory.
+const FULL_SCAN_CONFIGS: &[DecodeCfg] = &[
+    DecodeCfg {
+        layout: Layout::Dictionary,
+        source: Source::File,
+    },
+    DecodeCfg {
+        layout: Layout::Dictionary,
+        source: Source::InMemory,
+    },
+];
+
+/// Every quad's four terms streamed a chunk at a time and each one read
+/// ([`scan_terms`]): the full scan the bindings' suites time (Java's
+/// `iterateQuads`, Python's `iter_quads`, JavaScript's `match()`), so the
+/// dashboard's throughput tiles read one contract on every tab. Warm: one
+/// store, scanned once untimed, then reused by every sample.
+#[divan::bench(args = FULL_SCAN_CONFIGS, sample_count = HEAVY_SAMPLES)]
+fn full_scan(bencher: divan::Bencher, cfg: &DecodeCfg) {
+    let store = make_store(cfg.source, cfg.layout, Index::None, bench_size());
+    assert_eq!(
+        scan_terms(&store),
+        bench_size(),
+        "a full scan reads every quad"
+    );
+    bencher.bench(|| scan_terms(&store));
+}
+
+/// [`full_scan`] on a store opened for each sample (untimed).
+#[divan::bench(args = FULL_SCAN_CONFIGS, sample_count = HEAVY_SAMPLES)]
+fn full_scan_cold(bencher: divan::Bencher, cfg: &DecodeCfg) {
+    let cfg = *cfg;
+    bencher
+        .with_inputs(|| make_store(cfg.source, cfg.layout, Index::None, bench_size()))
+        .bench_refs(|store| scan_terms(store));
+}
+
+/// The full scan's read: the store's quads as `shared_quad_chunks()` streams
+/// them, each term's length summed so every term is read, as the bindings'
+/// scans read theirs. Returns the rows read.
+fn scan_terms(store: &VortexRdfStore) -> usize {
+    rt().block_on(async {
+        let mut chunks = store.shared_quad_chunks();
+        let (mut rows, mut bytes) = (0, 0);
+        while let Some(chunk) = chunks.next().await {
+            for quad in chunk {
+                let quad = quad.expect("full scan");
+                bytes += quad.s.len() + quad.p.len() + quad.o.len() + quad.g.len();
+                rows += 1;
+            }
+        }
+        black_box(bytes);
+        rows
+    })
+}
+
 /// Export every quad as N-Quads into a `Vec` (`export_rdf`, behind the
 /// CLI's `deserialize` and the bindings' `toRdf`): each stored term written
 /// verbatim into its line.

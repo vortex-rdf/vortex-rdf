@@ -283,7 +283,9 @@ async function main(): Promise<void> {
     };
 
     mkdirSync(dirname(OUT), { recursive: true });
-    writeFileSync(OUT, JSON.stringify({ provenance: provenance(oxigraphVersion), results, memory, config, failures }, null, 2));
+    // `host` is the runner, which the dashboard's timed tiles name beside their figures.
+    const host = { cpu: cpus()[0]?.model ?? 'unknown CPU', threads: cpus().length };
+    writeFileSync(OUT, JSON.stringify({ provenance: provenance(oxigraphVersion), host, results, memory, config, failures }, null, 2));
     console.log(`\nWrote ${results.length} benchmark rows, ${memory.length} memory readings`
         + `${failures.length ? `, ${failures.length} unmeasurable phase(s)` : ''} → ${OUT}`);
     for (const f of failures) console.log(`  missing: ${f.label} / ${f.role} / ${f.phase}`);
