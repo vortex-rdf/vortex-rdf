@@ -244,9 +244,9 @@ impl VortexRdfStore {
         // A few rows of an encoded in-memory base, read point by point
         // straight into the code buffers.
         if let Backend::InMemory(memory) = &self.quads.backend
-            && let Some(codes) = self.in_memory_point_codes(memory)?
+            && let Some(codes) = self.in_memory_point_codes(memory, &schema::PRIMARY_COLUMNS)?
         {
-            return Ok(codes);
+            return quad_codes(codes);
         }
         // Codes off the index's run, in its order: no row ids read, no
         // gather.
@@ -272,7 +272,7 @@ impl VortexRdfStore {
             };
             let rows = match read {
                 ExactRead::Points(rows) => match scope.point_codes(rows).await? {
-                    Some(codes) => return Ok(codes),
+                    Some(codes) => return quad_codes(codes),
                     // Declined as the row read would decline: the scan reads.
                     None => BaseRead::Scan(Box::new(scope.scan()?)),
                 },
@@ -340,23 +340,25 @@ impl VortexRdfStore {
     }
 
     /// An unserved in-memory Dictionary view's live base rows, `memory` its
-    /// base, as their `(s, p, o, g)` code buffers, read point by point
-    /// through the base's probes when they are few
-    /// ([`gather::point_codes`]), as
+    /// base, as the code buffers of `columns` (primary column names), in that
+    /// order, read point by point through the base's probes when they are
+    /// few ([`gather::point_codes`]), as
     /// [`in_memory_base_rows`](Self::in_memory_base_rows) reads them into a
-    /// struct: what its quad reads decode, and the bindings' code read
-    /// returns. `None` for a served view (its plan reads its index's run), a
+    /// struct: what its quad reads decode, and the bindings' code reads
+    /// return. `None` for a served view (its plan reads its index's run), a
     /// string layout, a wider selection, or where a probe declines.
     pub(in crate::store) fn in_memory_point_codes(
         &self,
         memory: &MemoryBase,
-    ) -> Result<Option<[Buffer<TermCode>; 4]>> {
+        columns: &[&str],
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
         if memory.serve.is_some() || !self.layout.holds_codes() {
             return Ok(None);
         }
         let selection = self.quads.selection.unserved_rows()?;
         Ok(gather::point_codes(
             &memory.base,
+            columns,
             &selection,
             self.quads.deleted.as_ref(),
             Some(&memory.probes),
@@ -397,6 +399,17 @@ impl VortexRdfStore {
 }
 
 /// The `(s, p, o, g)` code columns of a read of the primary columns.
+/// `codes`, a read's code buffers of the primary columns in `(s, p, o, g)`
+/// order, as the four a quad decode and the one-shot code read take.
+pub(in crate::store) fn quad_codes(codes: Vec<Buffer<TermCode>>) -> Result<[Buffer<TermCode>; 4]> {
+    let read = codes.len();
+    codes.try_into().map_err(|_| {
+        VortexRdfError::InvalidOperation(format!(
+            "a read of a quad's four code columns returned {read}"
+        ))
+    })
+}
+
 fn primary_codes(rows: ArrayRef) -> Result<[Buffer<TermCode>; 4]> {
     Ok(extract_codes(rows, &schema::PRIMARY_COLUMNS)?
         .try_into()

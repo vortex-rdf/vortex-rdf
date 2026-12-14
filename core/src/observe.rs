@@ -182,8 +182,13 @@ pub(crate) enum Event {
     /// straight into code buffers, as the bindings' code reads read them
     /// (with no row struct built and read back), of this many rows.
     CodesDecoded(usize),
-    /// An in-memory gather of a window of ids: `width`, the columns of a row
-    /// gather; `None` for a code gather.
+    /// Rows read point by point straight into code buffers, with no row
+    /// struct built and read back, this many of them: an unserved view's off
+    /// its base, a served view's off its index child.
+    PointCodesRead(usize),
+    /// An in-memory gather of a window of ids: `width`, the columns gathered
+    /// off the base (as rows, or point by point into code buffers); `None`
+    /// for a gather of the shared caches' code primitives.
     Gather { width: Option<usize> },
     /// A cut of an in-memory run's code buffers.
     RunCut,

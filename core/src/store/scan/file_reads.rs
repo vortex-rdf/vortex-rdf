@@ -72,6 +72,7 @@ pub(crate) async fn file_point_codes(
         return Ok(None);
     };
     let values = points.columns(file, columns).await?;
+    observe!(when values.is_some(), PointCodesRead(points.live.len()));
     Ok(values.map(|values| values.into_iter().map(Buffer::from).collect()))
 }
 
@@ -386,8 +387,45 @@ async fn chunk_take(
     ))
 }
 
-/// One split's read of the rows its mask keeps.
-pub(crate) type SplitRead = BoxFuture<'static, VortexResult<Option<ArrayRef>>>;
+/// One split's read of the rows its mask keeps, handed on as `R`: the rows,
+/// or what a masks-first read hands on of them ([`KeptRead`]).
+pub(crate) type SplitRead<R = ArrayRef> = BoxFuture<'static, VortexResult<Option<R>>>;
+
+/// One split's kept rows as a masks-first read of code columns hands them on
+/// ([`masks_first_split_reads`]): read point by point straight into the code
+/// buffers of its columns, in their order, with no row struct built, or,
+/// denser, read as rows.
+pub(crate) enum KeptRows {
+    Codes(Vec<Buffer<TermCode>>),
+    Rows(ArrayRef),
+}
+
+/// What a masks-first split read hands on of the rows one split's mask keeps
+/// ([`masks_first_split_reads`]): the rows ([`ArrayRef`]), or, for the reads
+/// that take a Dictionary view's codes (its decodes and the bindings' code
+/// reads), [`KeptRows`].
+pub(crate) trait KeptRead: Sized + Send + 'static {
+    /// The rows `masked` keeps, read as `Self`; `None` when it keeps none.
+    fn read(masked: MaskedRows<'_>) -> impl Future<Output = Result<Option<Self>>> + Send + '_;
+}
+
+impl KeptRead for ArrayRef {
+    async fn read(masked: MaskedRows<'_>) -> Result<Option<Self>> {
+        if let Some(rows) = masked.points().await? {
+            return Ok(Some(rows));
+        }
+        masked.split_rows().await
+    }
+}
+
+impl KeptRead for KeptRows {
+    async fn read(masked: MaskedRows<'_>) -> Result<Option<Self>> {
+        if let Some(codes) = masked.point_codes().await? {
+            return Ok(Some(KeptRows::Codes(codes)));
+        }
+        Ok(masked.split_rows().await?.map(KeptRows::Rows))
+    }
+}
 
 /// The reads of the rows `masks` keep, one per split with a match in split
 /// order, beside their struct dtype: `columns` taken at the split's kept ids
@@ -441,17 +479,17 @@ pub(crate) fn masked_split_tasks(
 /// ([`split_filter_tasks`](file_filter::split_filter_tasks), tombstoned rows
 /// cleared), then reads `columns` at the rows its mask keeps, as
 /// [`MaskedRead`] chooses for that split alone, filling the columns the
-/// filter's equalities pin rather than reading them ([`kept_split_rows`]); a
-/// split the filter keeps nothing of reads nothing.
+/// filter's equalities pin rather than reading them, and hands them on as
+/// `R` ([`KeptRead`]); a split the filter keeps nothing of reads nothing.
 /// Nothing is evaluated until a future is polled, so a stream of them
 /// evaluates only the splits it reaches.
-pub(crate) fn masks_first_split_reads(
+pub(crate) fn masks_first_split_reads<R: KeptRead>(
     file: &Arc<NativeStoreFile>,
     filter: &PushedFilter,
     selection: &RowSelection,
     deleted: Option<&Mask>,
     columns: &[&'static str],
-) -> Result<Vec<SplitRead>> {
+) -> Result<Vec<SplitRead<R>>> {
     let columns: Arc<[&'static str]> = Arc::from(columns);
     let pinned = filter.eqs().cloned().unwrap_or_default();
     Ok(
@@ -465,32 +503,14 @@ pub(crate) fn masks_first_split_reads(
                     if mask.all_false() {
                         return Ok(None);
                     }
-                    let masks = SplitMasks::of_split(mask, range);
-                    kept_split_rows(&file, &columns, &pinned, masks).await
+                    let masks = Arc::new(SplitMasks::of_split(mask, range));
+                    R::read(MaskedRows::of(&file, &columns, masks, &pinned)?).await
                 }
                 .map(|rows| rows.map_err(VortexError::from))
                 .boxed()
             })
             .collect(),
     )
-}
-
-/// `columns` at the rows one split's `masks` keep, read as [`MaskedRows`]
-/// reads them, every row passing the equalities `pinned`.
-async fn kept_split_rows(
-    file: &Arc<NativeStoreFile>,
-    columns: &[&'static str],
-    pinned: &CodeEqs,
-    masks: SplitMasks,
-) -> Result<Option<ArrayRef>> {
-    let masked = MaskedRows::of(file, columns, Arc::new(masks), pinned)?;
-    if let Some(rows) = masked.points().await? {
-        return Ok(Some(rows));
-    }
-    match masked.split_reads()?.into_iter().next() {
-        Some(read) => Ok(read.await?),
-        None => Ok(None),
-    }
 }
 
 /// A read of `columns` at the rows a filter's split masks keep, as
@@ -540,11 +560,6 @@ impl<'a> MaskedRows<'a> {
         self.masks.kept()
     }
 
-    /// The equalities the read fills rather than reads.
-    pub(crate) fn pins(&self) -> &CodeEqs {
-        &self.pins
-    }
-
     /// The columns the read reads, in order: those the equalities leave free
     /// ([`CodeEqs::columns_to_read`]).
     pub(crate) fn read_columns(&self) -> Cow<'a, [&'static str]> {
@@ -565,10 +580,10 @@ impl<'a> MaskedRows<'a> {
             .transpose()
     }
 
-    /// [`points`](Self::points) as the `(s, p, o, g)` code columns, read
-    /// point by point straight into the code buffers, `columns` the primary
-    /// columns.
-    pub(crate) async fn point_codes(&self) -> Result<Option<[Buffer<TermCode>; 4]>> {
+    /// [`points`](Self::points) as the code buffers of `columns`, in their
+    /// order, read point by point straight into them, with no row struct
+    /// built.
+    pub(crate) async fn point_codes(&self) -> Result<Option<Vec<Buffer<TermCode>>>> {
         if self.read != MaskedRead::Points {
             return Ok(None);
         }
@@ -576,8 +591,20 @@ impl<'a> MaskedRows<'a> {
         let ids = self.masks.first_ids(usize::MAX);
         file_point_codes(self.file, &read_columns, None, ids)
             .await?
-            .map(|codes| self.pins.fill_codes(&read_columns, codes, self.kept()))
+            .map(|codes| self.fill_codes(&read_columns, codes))
             .transpose()
+    }
+
+    /// `codes`, the buffers of the `read_columns` ([`read_columns`](Self::read_columns))
+    /// of every kept row, as those of `columns`, in their order, each column
+    /// the equalities pin filled with its code.
+    pub(crate) fn fill_codes(
+        &self,
+        read_columns: &[&'static str],
+        codes: Vec<Buffer<TermCode>>,
+    ) -> Result<Vec<Buffer<TermCode>>> {
+        self.pins
+            .fill_code_columns(read_columns, codes, self.kept(), self.columns)
     }
 
     /// One read per split with a match, in split order, of the rows its mask
@@ -600,6 +627,16 @@ impl<'a> MaskedRows<'a> {
                 .boxed()
             })
             .collect())
+    }
+
+    /// The rows of the one split the masks cover, read as
+    /// [`split_reads`](Self::split_reads) reads each: a masks-first read's,
+    /// one split at a time.
+    async fn split_rows(&self) -> Result<Option<ArrayRef>> {
+        match self.split_reads()?.into_iter().next() {
+            Some(read) => Ok(read.await?),
+            None => Ok(None),
+        }
     }
 
     /// The read columns of every kept row in one array, in file order, the

@@ -32,10 +32,10 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::extract_codes;
-use crate::store::read::rows::BaseRead;
+use crate::store::read::rows::{BaseRead, quad_codes};
 use crate::store::scan::file_exprs::{self, CodeEqs, PushedFilter};
 use crate::store::scan::file_filter;
-use crate::store::scan::file_reads::{self, MaskedRows, SplitRead};
+use crate::store::scan::file_reads::{self, KeptRead, MaskedRows, SplitRead};
 use crate::store::scan::read_plan::ExactRead;
 use crate::store::schema::TermCode;
 use crate::store::view::selection::RowSelection;
@@ -51,11 +51,12 @@ pub(in crate::store) enum CollectedPlan<'a> {
     Exact(FileReadScope<'a>, ExactRead),
 }
 
-/// How a stream takes a file view's base rows.
-pub(in crate::store) enum StreamedPlan<'a> {
+/// How a stream takes a file view's base rows, a split's kept rows handed on
+/// as `R` ([`KeptRead`]).
+pub(in crate::store) enum StreamedPlan<'a, R> {
     /// A pending filter's masks evaluated a split at a time as the stream
     /// reaches the split, each split's kept rows read after its mask.
-    SplitReads(Vec<SplitRead>),
+    SplitReads(Vec<SplitRead<R>>),
     /// Rows by id (a window's kept masks read by their ids), or the
     /// restricted scan.
     Exact(FileReadScope<'a>, ExactRead),
@@ -92,13 +93,14 @@ impl VortexRdfStore {
     /// The plan of a stream of `columns` (primary column names) of this file
     /// view's `base` rows: a pending filter the reads by id leave to the
     /// masks read a split at a time, each split's mask evaluated when the
-    /// stream reaches it; else the [`ExactRead`], which reads the ids the
-    /// masks a window kept keep.
-    pub(in crate::store) async fn streamed_plan<'a>(
+    /// stream reaches it, its kept rows handed on as `R` (rows, or a code
+    /// read's code buffers where they are read point by point); else the
+    /// [`ExactRead`], which reads the ids the masks a window kept keep.
+    pub(in crate::store) async fn streamed_plan<'a, R: KeptRead>(
         &'a self,
         base: &'a FileBase,
         columns: &'a [&'static str],
-    ) -> Result<StreamedPlan<'a>> {
+    ) -> Result<StreamedPlan<'a, R>> {
         let (scope, read) = self.file_read(base, columns).await?;
         if let (ExactRead::Masks, Some(filter)) = (&read, scope.filter) {
             observe!(MasksFirstStream);
@@ -220,18 +222,17 @@ impl FileReadScope<'_> {
         })
     }
 
-    /// The rows `rows` (a point read's ids, [`ExactRead::Points`]) as their
-    /// `(s, p, o, g)` code buffers, read point by point through the file's
-    /// cached chunk probes straight into them
+    /// The rows `rows` (a point read's ids, [`ExactRead::Points`]) as the
+    /// code buffers of the scope's columns, in their order, read point by
+    /// point through the file's cached chunk probes straight into them
     /// ([`file_reads::file_point_codes`]), with the rows and filter checks of
     /// [`rows`](Self::rows)' point read, the columns the pins fill not read:
     /// what a Dictionary view's point read decodes, and the bindings' code
-    /// read returns. The columns a read by id reads must be the primary
-    /// ones. `None` declines as the row read declines.
+    /// reads return. `None` declines as the row read declines.
     pub(in crate::store) async fn point_codes(
         &self,
         rows: Vec<u64>,
-    ) -> Result<Option<[Buffer<TermCode>; 4]>> {
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
         let pins = self.pins.for_points(rows.len());
         let read_columns = pins.columns_to_read(self.by_id_columns);
         let Some(codes) =
@@ -239,10 +240,11 @@ impl FileReadScope<'_> {
         else {
             return Ok(None);
         };
-        // The read columns in `(s, p, o, g)` order, the pinned ones filled:
-        // every primary column is read or pinned.
+        // The scope's columns, each read (a pending filter's read reads every
+        // primary column) or pinned.
         let kept = codes.first().map_or(0, Buffer::len);
-        pins.fill_codes(&read_columns, codes, kept).map(Some)
+        pins.fill_code_columns(&read_columns, codes, kept, self.columns)
+            .map(Some)
     }
 
     /// The code equalities of the pending filter, which every row its masks
@@ -287,11 +289,9 @@ pub(in crate::store) async fn masked_codes(
     masked: &MaskedRows<'_>,
 ) -> Result<[Buffer<TermCode>; 4]> {
     if let Some(codes) = masked.point_codes().await? {
-        return Ok(codes);
+        return quad_codes(codes);
     }
     let read_columns = masked.read_columns();
     let codes = extract_codes(masked.collected().await?, &read_columns)?;
-    masked
-        .pins()
-        .fill_codes(&read_columns, codes, masked.kept())
+    quad_codes(masked.fill_codes(&read_columns, codes)?)
 }

@@ -12,8 +12,9 @@ use vortex_mask::Mask;
 use vortex_rdf_encoded_search::SortedProbe;
 
 use crate::error::{Result, VortexRdfError};
+use crate::observe::observe;
 use crate::store::probes::StructProbes;
-use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
+use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS, point_sized};
 
 /// The rows of `base` that `selection` covers and `deleted` has not
@@ -84,26 +85,43 @@ pub(crate) fn gather_by_point_reads(
     point_rows(base, &live, probes)
 }
 
-/// The `(s, p, o, g)` code columns of a Dictionary base's live rows of a
-/// selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows, read point by
-/// point through encoded-search probes straight into code buffers, as
-/// [`gather_by_point_reads`] reads the rows into a struct: what a Dictionary
-/// view's small read decodes and the bindings' code read returns, with no
-/// struct built around them. `None` declines as it does.
+/// The code buffers of a Dictionary base's `columns`, in that order, at its
+/// live rows of a selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`]
+/// rows, read point by point through encoded-search probes straight into
+/// them ([`point_codes_at`]), as [`gather_by_point_reads`] reads the rows
+/// into a struct: what a Dictionary view's small read decodes and the
+/// bindings' code reads return, with no struct built around them. `None`
+/// declines as it does.
 pub(crate) fn point_codes(
     base: &ArrayRef,
+    columns: &[&str],
     selection: &RowSelection,
     deleted: Option<&Mask>,
     probes: Option<&StructProbes>,
-) -> Option<[Buffer<TermCode>; 4]> {
+) -> Option<Vec<Buffer<TermCode>>> {
     let live = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, deleted, base.len())?;
     let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
-    let columns = point_read_columns(base, PRIMARY_COLUMNS, &live, probes, read_point_codes)?;
-    Some(
-        columns
-            .try_into()
-            .expect("one code buffer per primary column"),
-    )
+    point_codes_at(base, columns, &live, probes)
+}
+
+/// The code buffers of a Dictionary base's `columns`, in that order, at
+/// `positions`, read point by point through encoded-search probes straight
+/// into them ([`point_read_columns`]). `None` declines as it does.
+pub(crate) fn point_codes_at(
+    base: &ArrayRef,
+    columns: &[&str],
+    positions: &[usize],
+    probes: Option<&StructProbes>,
+) -> Option<Vec<Buffer<TermCode>>> {
+    let codes = point_read_columns(
+        base,
+        columns.iter().copied(),
+        positions,
+        probes,
+        read_point_codes,
+    )?;
+    observe!(PointCodesRead(positions.len()));
+    Some(codes)
 }
 
 /// The rows of the struct `base` at `positions`, every column read point by

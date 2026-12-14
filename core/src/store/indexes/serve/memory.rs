@@ -389,6 +389,7 @@ impl InMemoryServePlan {
         let [s, p, o, g] = PRIMARY_COLUMNS;
         let columns = [column(s)?, column(p)?, column(o)?, column(g)?];
         observe!(ServedComponentPoints(columns[0].len()));
+        observe!(PointCodesRead(columns[0].len()));
         Some(columns)
     }
 

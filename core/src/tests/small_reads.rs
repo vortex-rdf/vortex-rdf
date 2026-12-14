@@ -126,15 +126,40 @@ async fn read_terms(view: &VortexRdfStore, api: &str) -> Vec<[String; 4]> {
     }
 }
 
-/// A Dictionary view of a few rows read point by point decodes them from
-/// their codes, read straight into code buffers as the bindings' code reads
-/// read them, with no row struct built and read back: on file, in memory
-/// and over adopted bytes, with no index, a reference index or a copy (a
-/// view the copy serves read off its run), through every quad read,
-/// tombstones dropped. Each read returns the view's rows in the order its
-/// code read has them.
+/// The rows a view's code reads return, each as its codes of `columns`: the
+/// one-shot `code_columns_gathered` (every column) when `batch_rows` is
+/// `None`, else the `code_chunks` stream cut to `batch_rows`.
+async fn read_codes(
+    view: &VortexRdfStore,
+    columns: &[QuadColumn],
+    batch_rows: Option<usize>,
+) -> Vec<Vec<TermCode>> {
+    let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = match batch_rows {
+        None => vec![view.code_columns_gathered().await.unwrap().to_vec()],
+        Some(batch_rows) => (view.code_chunks(columns, batch_rows).unwrap())
+            .try_collect()
+            .await
+            .unwrap(),
+    };
+    chunks
+        .iter()
+        .flat_map(|chunk| {
+            (0..chunk[0].len()).map(move |i| chunk.iter().map(|column| column[i]).collect())
+        })
+        .collect()
+}
+
+/// A Dictionary view of a few rows reads them point by point straight into
+/// code buffers, with no row struct built and read back, through every read:
+/// the quad reads decode them from those buffers, and the bindings' code
+/// reads (one-shot, or a stream of chunks of any columns) hand them out. On
+/// file, in memory and over adopted bytes, with no index (a subject's rows
+/// searched on the base, a predicate's and an object's read by a pending
+/// filter's masks, split by split in a stream), a reference index or a copy
+/// (a view the copy serves read off its run), tombstones dropped. Each read
+/// returns the view's rows in the order its one-shot code read has them.
 #[tokio::test]
-async fn small_quad_reads_decode_their_code_buffers() {
+async fn small_reads_land_in_code_buffers() {
     // Ten quads a subject, two thousand subjects; objects recur every 997
     // rows.
     let quads: Vec<Quad> = (0..20_000usize)
@@ -148,15 +173,20 @@ async fn small_quad_reads_decode_their_code_buffers() {
         })
         .collect();
     let (s, p, o) = (iri_subject("s0123"), iri("p3"), plain_literal("object 5"));
-    // Each pattern beside whether an index set reads it point by point: a
-    // subject's rows by its search of the base, a predicate's and an
-    // object's only through an index.
-    let patterns: [(&str, [bool; 3], _); 3] = [
-        ("S", [true; 3], (Some(&s), None, None)),
-        ("PO", [false, true, true], (None, Some(&p), Some(&o))),
-        ("O", [false, true, true], (None, None, Some(&o))),
+    let patterns = [
+        ("S", (Some(&s), None, None)),
+        ("PO", (None, Some(&p), Some(&o))),
+        ("O", (None, None, Some(&o))),
     ];
-    for (k, config) in IndexConfig::ALL.into_iter().enumerate() {
+    let point_codes = |rec: &Recorder| -> usize {
+        rec.picked(|e| match e {
+            Event::PointCodesRead(rows) => Some(*rows),
+            _ => None,
+        })
+        .into_iter()
+        .sum()
+    };
+    for config in IndexConfig::ALL {
         let (_dir, path) =
             write_store_file(quads.clone(), LayoutStrategy::Dictionary, config.types()).await;
         for open in Open::FILE {
@@ -170,12 +200,13 @@ async fn small_quad_reads_decode_their_code_buffers() {
                 .unwrap();
             let dict = store.dict_reader().unwrap();
             for (deleted, owner) in [(false, &store), (true, &tombstoned)] {
-                for (pattern, points, (s, p, o)) in &patterns {
+                for (pattern, (s, p, o)) in &patterns {
                     let tag = format!("{} {open} deleted={deleted} {pattern}", config.name());
                     let view = owner.match_pattern(*s, *p, *o, None).await.unwrap();
+                    let codes = row_list(&view).await;
                     let mut want = Vec::new();
-                    for row in row_list(&view).await {
-                        let terms: Vec<String> = (dict.decode_many(&row).await.unwrap())
+                    for row in &codes {
+                        let terms: Vec<String> = (dict.decode_many(row).await.unwrap())
                             .into_iter()
                             .map(Option::unwrap)
                             .collect();
@@ -190,18 +221,100 @@ async fn small_quad_reads_decode_their_code_buffers() {
                     ] {
                         let rec = Recorder::start();
                         assert_eq!(read_terms(&view, api).await, want, "{tag} {api}");
-                        if points[k] {
-                            assert_eq!(
-                                rec.picked(|e| match e {
-                                    Event::CodesDecoded(rows) => Some(*rows),
-                                    _ => None,
-                                }),
-                                [want.len()],
-                                "{tag} {api}: decoded from its code buffers"
-                            );
-                        }
+                        let decoded: usize = rec
+                            .picked(|e| match e {
+                                Event::CodesDecoded(rows) => Some(*rows),
+                                _ => None,
+                            })
+                            .into_iter()
+                            .sum();
+                        assert_eq!(
+                            decoded,
+                            want.len(),
+                            "{tag} {api}: decoded from code buffers"
+                        );
+                        assert_eq!(point_codes(&rec), want.len(), "{tag} {api}: read into them");
+                    }
+                    for (columns, batch_rows) in [
+                        (&QuadColumn::ALL[..], None),
+                        (&QuadColumn::ALL[..], Some(4)),
+                        (&[QuadColumn::O, QuadColumn::S][..], Some(3)),
+                    ] {
+                        let api = format!("code read {columns:?} in {batch_rows:?}");
+                        let rec = Recorder::start();
+                        let got = read_codes(&view, columns, batch_rows).await;
+                        let asked: Vec<Vec<TermCode>> = (codes.iter())
+                            .map(|row| columns.iter().map(|c| row[c.index()]).collect())
+                            .collect();
+                        assert_eq!(got, asked, "{tag} {api}");
+                        assert_eq!(
+                            point_codes(&rec),
+                            want.len(),
+                            "{tag} {api}: read into code buffers"
+                        );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A code chunk stream over an encoded in-memory base cuts a wide view into
+/// windows of live ids, and reads each window small enough for point reads
+/// point by point straight into code buffers, as a small view's whole read
+/// is, with no row struct built and read back: with no index, a predicate's
+/// rows, a tenth of the base, scattered through it, tombstones dropped.
+#[tokio::test]
+async fn small_code_chunk_windows_land_in_code_buffers() {
+    let quads: Vec<Quad> = (0..20_000usize)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{:04}", i / 10),
+                &format!("http://example.org/p{}", i % 10),
+                &format!("object {}", i % 997),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    let p = iri("p3");
+    let (_dir, path) = write_store_file(
+        quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::NoIndex.types(),
+    )
+    .await;
+    for open in [Open::Loaded, Open::BytesOwned] {
+        let store = open.open(&path).await.unwrap();
+        let tombstoned = (store.delete_matching(Some(&iri_subject("s0123")), None, None, None))
+            .await
+            .unwrap();
+        for (deleted, owner) in [(false, &store), (true, &tombstoned)] {
+            let tag = format!("{open} deleted={deleted}");
+            let view = owner
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .unwrap();
+            let codes = row_list(&view).await;
+            assert!(codes.len() > 1_000, "{tag}: {}", codes.len());
+            for columns in [&QuadColumn::ALL[..], &[QuadColumn::O, QuadColumn::S][..]] {
+                let rec = Recorder::start();
+                let got = read_codes(&view, columns, Some(100)).await;
+                let asked: Vec<Vec<TermCode>> = (codes.iter())
+                    .map(|row| columns.iter().map(|c| row[c.index()]).collect())
+                    .collect();
+                assert_eq!(got, asked, "{tag} {columns:?}");
+                let read: usize = rec
+                    .picked(|e| match e {
+                        Event::PointCodesRead(rows) => Some(*rows),
+                        _ => None,
+                    })
+                    .into_iter()
+                    .sum();
+                assert_eq!(
+                    read,
+                    codes.len(),
+                    "{tag} {columns:?}: read into code buffers"
+                );
             }
         }
     }

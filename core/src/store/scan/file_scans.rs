@@ -145,14 +145,15 @@ pub(crate) fn split_window() -> usize {
     SPLITS_IN_FLIGHT_PER_CORE * available_parallelism()
 }
 
-/// `reads` (one future per split, in split order, each the split's rows or
-/// none) streamed as a row scan's splits are ([`stream_rows`]): the driver
-/// is [`ScanDriver::for_row_scan`]'s, [`split_window`] in flight when
+/// `reads` (one future per split, in split order, each the split's rows, as
+/// `R`, or none) streamed as a row scan's splits are ([`stream_rows`]): the
+/// driver is [`ScanDriver::for_row_scan`]'s, [`split_window`] in flight when
 /// spawned. The rows come in split order, the splits that
 /// keep none dropped, a split's error as one error item.
-pub(crate) fn stream_split_reads<F>(reads: Vec<F>) -> BoxStream<'static, Result<ArrayRef>>
+pub(crate) fn stream_split_reads<F, R>(reads: Vec<F>) -> BoxStream<'static, Result<R>>
 where
-    F: Future<Output = VortexResult<Option<ArrayRef>>> + Send + 'static,
+    F: Future<Output = VortexResult<Option<R>>> + Send + 'static,
+    R: Send + 'static,
 {
     let window = split_window();
     let splits = match ScanDriver::for_row_scan(reads.len()) {
