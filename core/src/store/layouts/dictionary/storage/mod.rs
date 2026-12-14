@@ -25,6 +25,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
 use super::term_dict::{TermDictionary, lower_bound_by};
+use super::window_search::WindowBounds;
 
 /// The `dictionary` child's single column: non-nullable utf8, row i the term
 /// with code i, globally sorted. Wire contract, owned here per the rule in
@@ -38,16 +39,27 @@ pub(crate) const COL_DICT_TERM: &str = "_dict_term";
 const DICT_CHUNK_ROWS: usize = 64 * 1024;
 
 /// A dictionary's sorted terms in memory: one or more chunks (a built
-/// dictionary's FSST windows, or a written child's chunks as read back) and
-/// the start table mapping a global term index to (chunk, local index).
-/// Always at least one chunk; an empty column is one empty chunk. A chunk
-/// that arrives FSST stays FSST; any other encoding a writer chose is
+/// dictionary's FSST windows, or a written child's chunks as read back), the
+/// start table mapping a global term index to (chunk, local index), and each
+/// chunk's first and last term, by which a lookup finds its chunk before it
+/// reads a term ([`WindowBounds`]). Always at least one chunk; an empty
+/// column is one empty chunk, and only then is a chunk empty. A chunk that
+/// arrives FSST stays FSST; any other encoding a writer chose is
 /// canonicalized to plaintext.
 pub(super) struct ResidentChunks {
     chunks: Vec<TermChunk>,
     /// `starts[i]` = global index of chunk i's first term; ascending.
     starts: Vec<usize>,
+    /// Each chunk's first and last term, decoded when the column is put
+    /// together (two reads a chunk); none for an empty column.
+    bounds: Vec<ChunkBounds>,
     len: usize,
+}
+
+/// A chunk's first and last term, decoded.
+struct ChunkBounds {
+    first: Box<[u8]>,
+    last: Box<[u8]>,
 }
 
 /// One chunk of a term column, in the encoding it is held in.
@@ -150,7 +162,8 @@ fn iris_bracketed(plain: &VarBinViewArray) -> bool {
 }
 
 impl ResidentChunks {
-    /// The column `chunks` concatenate to; at least one chunk.
+    /// The column `chunks` concatenate to; at least one chunk, and an empty
+    /// one only alone.
     fn new(chunks: Vec<TermChunk>) -> Self {
         debug_assert!(!chunks.is_empty(), "a term column holds at least one chunk");
         let mut starts = Vec::with_capacity(chunks.len());
@@ -159,9 +172,23 @@ impl ResidentChunks {
             starts.push(len);
             len += chunk.len();
         }
+        let bounds = if len == 0 {
+            Vec::new()
+        } else {
+            debug_assert!(chunks.iter().all(|chunk| chunk.len() > 0), "an empty chunk");
+            let mut scratch = Vec::new();
+            chunks
+                .iter()
+                .map(|chunk| ChunkBounds {
+                    first: Box::from(chunk.bytes_into(0, &mut scratch)),
+                    last: Box::from(chunk.bytes_into(chunk.len() - 1, &mut scratch)),
+                })
+                .collect()
+        };
         Self {
             chunks,
             starts,
+            bounds,
             len,
         }
     }
@@ -170,10 +197,16 @@ impl ResidentChunks {
         self.len
     }
 
+    /// Chunk `w`.
+    #[inline]
+    pub(super) fn chunk(&self, w: usize) -> &TermChunk {
+        &self.chunks[w]
+    }
+
     /// The chunk holding global index `i`, and `i` local to it. A
     /// one-chunk column answers without searching the start table.
     #[inline]
-    fn locate(&self, i: usize) -> (&TermChunk, usize) {
+    fn chunk_at(&self, i: usize) -> (&TermChunk, usize) {
         match self.chunks.as_slice() {
             [only] => (only, i),
             chunks => {
@@ -188,7 +221,7 @@ impl ResidentChunks {
     /// through all its probes, as a cursor carries one from chunk to chunk.
     pub(super) fn bytes_into<'a>(&'a self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(ScratchRead);
-        let (chunk, local) = self.locate(i);
+        let (chunk, local) = self.chunk_at(i);
         chunk.bytes_into(local, scratch)
     }
 
@@ -205,6 +238,21 @@ impl ResidentChunks {
             cursor: first.cursor(),
             rows: 0..first.len(),
         }
+    }
+}
+
+impl WindowBounds for ResidentChunks {
+    fn window_count(&self) -> usize {
+        self.bounds.len()
+    }
+
+    fn bounds(&self, w: usize) -> (&[u8], &[u8]) {
+        let ChunkBounds { first, last } = &self.bounds[w];
+        (first, last)
+    }
+
+    fn extent(&self, w: usize) -> (usize, usize) {
+        (self.starts[w], self.chunks[w].len())
     }
 }
 
@@ -388,6 +436,7 @@ impl FsstTerms {
     /// each plus [`FSST_DECODE_HEADROOM`], and to at least
     /// [`SCRATCH_SEED_BYTES`].
     fn decode_into<'a>(&self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        observe!(TermDecompressed);
         let (start, end) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
         let codes = &self.array.codes_bytes()[start..end];
         scratch.clear();

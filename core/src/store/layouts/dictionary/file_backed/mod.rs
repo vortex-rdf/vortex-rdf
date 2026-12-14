@@ -22,7 +22,6 @@ mod open;
 pub(super) use self::cache::WINDOW_ENTRY_OVERHEAD;
 pub(super) use self::held::HeldWindows;
 
-use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -44,9 +43,12 @@ use self::cache::WindowCache;
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{TermChunk, chunk_of};
 use super::term_dict::{
-    CodeSpace, TermDictionary, check_candidates, check_code, decide_iris, find_by,
-    iri_prefix_to_decide, kind_verdicts, lower_bound_by, next_lower_bound_by, prefix_range_from,
-    prefix_successor, split_verdicts, tolerant_fallback,
+    CodeSpace, TermDictionary, check_candidates, check_code, decide_iris, iri_prefix_to_decide,
+    kind_verdicts, prefix_range_from, prefix_successor, split_verdicts, tolerant_fallback,
+};
+use super::window_search::{
+    Bounded, WindowBounds, find_by_bounds, find_inside, find_many_inside, group_by_window,
+    lower_bound_by_bounds, lower_bound_inside,
 };
 
 /// One flat leaf of the term column (one FSST window as written): the rank of
@@ -98,17 +100,23 @@ struct Windows {
     lifted: std::sync::atomic::AtomicUsize,
 }
 
-impl Windows {
-    /// The window holding `needle`'s lower bound, with its index: the first
-    /// whose last term is not below `needle`; `None` when every term is below
-    /// it.
-    fn locate(&self, needle: &[u8]) -> Option<(usize, &Window)> {
-        let w = self
-            .windows
-            .partition_point(|window| &*window.last < needle);
-        self.windows.get(w).map(|window| (w, window))
+impl WindowBounds for Windows {
+    fn window_count(&self) -> usize {
+        self.windows.len()
     }
 
+    fn bounds(&self, w: usize) -> (&[u8], &[u8]) {
+        let window = &self.windows[w];
+        (&window.first, &window.last)
+    }
+
+    fn extent(&self, w: usize) -> (usize, usize) {
+        let window = &self.windows[w];
+        (window.start, window.rows)
+    }
+}
+
+impl Windows {
     /// The cache's guard. Every entry is complete when it is inserted, so a
     /// lock poisoned by a panic elsewhere guards a consistent cache and is
     /// taken over.
@@ -188,30 +196,21 @@ impl FileBackedDict {
 
     /// The code of `term` exactly as spelled: the window whose bounds enclose
     /// it, then a binary search of that window's inside, read through the
-    /// cache. A window's first or last term, and a term between two windows,
-    /// read no window.
+    /// cache, as a resident dictionary searches its chunks
+    /// ([`window_search`](super::window_search)). A window's first or last
+    /// term, and a term between two windows, read no window.
     pub(crate) async fn encode_exact(&self, term: &str) -> Result<Option<TermCode>> {
         let inner = &*self.0;
         let needle = term.as_bytes();
-        let Some((w, window)) = inner.locate(needle) else {
-            return Ok(None);
+        let rank = match find_by_bounds(inner, needle) {
+            Bounded::Answered(rank) => rank,
+            Bounded::Inside(w) => {
+                let (start, rows) = inner.extent(w);
+                let chunk = inner.window_chunk(w).await?;
+                find_inside(&mut chunk.cursor(), rows, needle).map(|local| start + local)
+            }
         };
-        let code_at = |local: usize| inner.code_space.code_at(window.start + local);
-        match needle.cmp(&*window.first) {
-            Ordering::Less => return Ok(None),
-            Ordering::Equal => return Ok(Some(code_at(0))),
-            Ordering::Greater => {}
-        }
-        if needle == &*window.last {
-            return Ok(Some(code_at(window.rows - 1)));
-        }
-        // first < needle < last: a hit lies strictly inside.
-        let chunk = inner.window_chunk(w).await?;
-        let mut cursor = chunk.cursor();
-        Ok(find_by(1..window.rows - 1, |local| {
-            cursor.bytes_at(local).cmp(needle)
-        })
-        .map(code_at))
+        Ok(rank.map(|rank| inner.code_space.code_at(rank)))
     }
 
     /// The code of the first term not below `needle` in byte order; one past
@@ -219,17 +218,15 @@ impl FileBackedDict {
     /// window the bound is inside.
     pub(crate) async fn lower_bound(&self, needle: &[u8]) -> Result<TermCode> {
         let inner = &*self.0;
-        let Some((w, window)) = inner.locate(needle) else {
-            return Ok(inner.code_space.code_end());
+        let rank = match lower_bound_by_bounds(inner, needle, inner.code_space.len()) {
+            Bounded::Answered(rank) => rank,
+            Bounded::Inside(w) => {
+                let (start, rows) = inner.extent(w);
+                let chunk = inner.window_chunk(w).await?;
+                start + lower_bound_inside(&mut chunk.cursor(), rows, needle)
+            }
         };
-        if needle <= &*window.first {
-            return Ok(inner.code_space.code_at(window.start));
-        }
-        // first < needle <= last: the bound lies inside, past the first term.
-        let chunk = inner.window_chunk(w).await?;
-        let mut cursor = chunk.cursor();
-        let local = lower_bound_by(1..window.rows - 1, |local| cursor.bytes_at(local) < needle);
-        Ok(inner.code_space.code_at(window.start + local))
+        Ok(inner.code_space.code_at(rank))
     }
 
     /// Visit the terms of `codes`, which must ascend strictly inside the
@@ -427,11 +424,12 @@ impl FileBackedDict {
     }
 
     /// [`encode`](Self::encode) over a batch, in order. The exact lookups
-    /// run in the terms' byte order: a term at a window's bounds, below its
-    /// first term or past every window is answered without a read, and the
-    /// rest are grouped by window, each window read once (the reads
-    /// overlapped) and searched through one cursor, each search running only
-    /// past where the one before landed ([`next_lower_bound_by`]). Then each miss takes its
+    /// run in the terms' byte order, as a resident batch runs them: a term at
+    /// a window's bounds, below its first term or past every window is
+    /// answered without a read, and the rest are grouped by window
+    /// ([`group_by_window`]), each window read once (the reads overlapped)
+    /// and searched through one cursor, each search running only past where
+    /// the one before landed ([`find_many_inside`]). Then each miss takes its
     /// canonical spelling's lookup, in input order, so the first malformed
     /// miss is the error, as the lookups one at a time report it.
     pub(crate) async fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
@@ -439,50 +437,18 @@ impl FileBackedDict {
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_unstable_by_key(|&at| terms[at]);
         let mut codes: Vec<Option<TermCode>> = vec![None; terms.len()];
-        // The windows to read, each beside its terms in byte order.
-        let mut reads: Vec<(usize, Vec<usize>)> = Vec::new();
-        for at in order {
-            let needle = terms[at].as_bytes();
-            let Some((w, window)) = inner.locate(needle) else {
-                continue;
-            };
-            match needle.cmp(&*window.first) {
-                Ordering::Less => continue,
-                Ordering::Equal => {
-                    codes[at] = Some(inner.code_space.code_at(window.start));
-                    continue;
-                }
-                Ordering::Greater => {}
-            }
-            if needle == &*window.last {
-                codes[at] = Some(inner.code_space.code_at(window.start + window.rows - 1));
-                continue;
-            }
-            match reads.last_mut() {
-                Some((last, ats)) if *last == w => ats.push(at),
-                _ => reads.push((w, vec![at])),
-            }
-        }
+        let needle = |at: usize| terms[at].as_bytes();
+        let reads = group_by_window(inner, &order, needle, |at, rank| {
+            codes[at] = Some(inner.code_space.code_at(rank));
+        });
         let hits: Vec<Vec<(usize, TermCode)>> = futures::stream::iter(reads)
             .map(|(w, ats)| async move {
-                let window = &inner.windows[w];
+                let (start, rows) = inner.extent(w);
                 let chunk = inner.window_chunk(w).await?;
-                let mut cursor = chunk.cursor();
-                // first < needle < last: a hit lies strictly inside.
-                let inside = window.rows - 1;
-                let mut from = 1;
                 let mut hits = Vec::new();
-                let count = ats.len();
-                for (searched, at) in ats.into_iter().enumerate() {
-                    let needle = terms[at].as_bytes();
-                    let local = next_lower_bound_by(from..inside, count - searched, |local| {
-                        cursor.bytes_at(local) < needle
-                    });
-                    if local < inside && cursor.bytes_at(local) == needle {
-                        hits.push((at, inner.code_space.code_at(window.start + local)));
-                    }
-                    from = local;
-                }
+                find_many_inside(&mut chunk.cursor(), rows, &ats, needle, |at, local| {
+                    hits.push((at, inner.code_space.code_at(start + local)));
+                });
                 Ok::<_, VortexRdfError>(hits)
             })
             .buffered(available_parallelism().max(4))

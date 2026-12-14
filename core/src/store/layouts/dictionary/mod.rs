@@ -4,8 +4,9 @@
 //! decodes chunks, [`ingest`] collects and interns terms at build time,
 //! [`storage`] holds a resident dictionary's terms and reads and writes the
 //! `dictionary` child, [`term_dict`] is the frozen dictionary,
-//! [`file_backed`] reads the terms from the file on demand, [`handles`] is
-//! the residency seam and the public handles, [`predicates`] evaluates
+//! [`file_backed`] reads the terms from the file on demand,
+//! [`window_search`] is the term lookup both residencies run, [`handles`]
+//! is the residency seam and the public handles, [`predicates`] evaluates
 //! term predicates on spellings, and [`sharing`] finds a run of codes'
 //! distinct ones for a binding's decode.
 //!
@@ -20,6 +21,7 @@ pub mod predicates;
 mod sharing;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
+mod window_search;
 
 pub(crate) use self::codec::{
     DecodeRows, QuadCodes, build_code_chunk, decode_resident, decode_resident_codes, encode_quads,

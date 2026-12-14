@@ -59,6 +59,8 @@ pub(crate) enum Event {
     /// A cursor's scratch grown to hold a term: `fresh` when it held nothing
     /// before.
     ScratchGrown { fresh: bool },
+    /// A term decompressed from an FSST chunk of a dictionary.
+    TermDecompressed,
     /// A file-backed decode found every window it reads cached, this many,
     /// and read them in place, with no read in flight.
     CachedWindowsRead(usize),
