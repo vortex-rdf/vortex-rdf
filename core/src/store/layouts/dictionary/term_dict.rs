@@ -421,24 +421,19 @@ pub(super) fn lower_bound_by(
     lo
 }
 
-/// The lower bound of the next of `left` sorted needles, `range` starting
-/// where the one before landed: galloped out from the start
-/// ([`gallop_lower_bound_by`]) while the needles left are more than the
-/// square root of the range, so that the next is likely near, else the
-/// range bisected ([`lower_bound_by`]). A bound `d` positions in costs about
-/// `2 log2(d)` probes galloped, against `log2` of the range bisected, so
-/// neither is ever much worse than one search of the whole dictionary per
-/// needle.
-pub(super) fn next_lower_bound_by(
-    range: Range<usize>,
-    left: usize,
-    is_below: impl FnMut(usize) -> bool,
-) -> usize {
-    if left.saturating_mul(left) > range.len() {
-        gallop_lower_bound_by(range, is_below)
-    } else {
-        lower_bound_by(range, is_below)
-    }
+/// Whether the lower bound of the next of `left` sorted needles, among the
+/// `len` positions past where the one before landed, is found in fewer
+/// probes galloped out from there ([`gallop_lower_bound_by`]) than by a
+/// bisection of `bisected` positions ([`lower_bound_by`]). Spread over the
+/// positions, the needles put the next about `len / left` in; a bound `d`
+/// positions in costs about `2 log2(d)` probes galloped, and a bisection
+/// `log2(bisected)`, so it gallops while `(len / left)²` is below
+/// `bisected`. Bisecting what is left (`bisected` = `len`), it gallops while
+/// the needles left are more than the square root of the positions, so
+/// neither way is ever much worse than one search of them per needle.
+pub(super) fn gallops(left: usize, len: usize, bisected: usize) -> bool {
+    let (left, len, bisected) = (left as u128, len as u128, bisected as u128);
+    len * len < left * left * bisected
 }
 
 /// [`lower_bound_by`] for a bound expected near `range.start`: the probes
@@ -629,11 +624,12 @@ mod tests {
         let one_at_a_time: Vec<_> = batch.iter().map(|t| dict.encode(t).unwrap()).collect();
         assert_eq!(codes, one_at_a_time);
         // Each search runs only past the one before, measured in one window,
-        // which a lookup one at a time bisects whole. Terms two apart gallop:
-        // under half the probes of the lookups one at a time. Terms sixteen
-        // apart gallop too, about 2 log2(16) probes each and an equality
-        // read. Terms 128 apart, too few to gallop, bisect what is left of
-        // the window, never more than one search of it.
+        // which a lookup one at a time searches whole. Terms two apart
+        // gallop: under half the probes of the lookups one at a time. Terms
+        // sixteen apart gallop too, about 2 log2(16) probes each. Terms 128
+        // apart, too far apart to gallop, are searched as a lookup one at a
+        // time is, past where the one before landed: never more than one
+        // search of the window.
         let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
         let one_window = TermDictionary::compress_windowed(plain, usize::MAX).unwrap();
         let mut probes = |batch: &[&str]| {
@@ -730,6 +726,50 @@ mod tests {
             assert_eq!(dict.lower_bound(absent.as_bytes()), lower_bound, "{absent}");
             assert_eq!(decompressed(), 0, "{absent}");
         }
+    }
+
+    /// A window keeps every 512th of its inner terms once a search has
+    /// decompressed it (its search samples), so a warm lookup bisects the
+    /// samples without decompressing any, then one run of at most 511 terms:
+    /// nine decompressions at most, where a bisection of a window's 8,190
+    /// inner terms takes up to thirteen, which a cold lookup never exceeds.
+    /// A batch of needles far apart searches as the lookups one at a time.
+    #[test]
+    fn a_warm_lookup_bisects_one_run_between_samples() {
+        // Even numbers only, so an odd one lies between two terms.
+        let spell = |n: usize| format!("<http://example.org/term/{n:06}>");
+        let terms: Vec<String> = (0..16_384).map(|i| spell(2 * i)).collect();
+        let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+        let dict = TermDictionary::compress_windowed(plain, 8192).unwrap();
+        assert_eq!(dict.term_chunks().len(), 2, "2 windows");
+        // One bisection of a window's inner terms, and of a run's.
+        let (window, run) = (13, 9);
+        let mut rec = Recorder::start();
+        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        for (pass, most) in [("cold", window), ("warm", run)] {
+            for (i, term) in terms.iter().enumerate() {
+                assert_eq!(dict.encode_exact(term), Some(i as TermCode));
+                let read = decompressed();
+                assert!(read <= most, "{pass} encode {i}: {read}");
+                let absent = spell(2 * i + 1);
+                assert_eq!(dict.lower_bound(absent.as_bytes()), (i + 1) as TermCode);
+                let read = decompressed();
+                assert!(read <= most, "{pass} lower_bound {absent}: {read}");
+            }
+        }
+        let sparse: Vec<&str> = terms.iter().step_by(300).map(String::as_str).collect();
+        let codes = dict.encode_many(&sparse).unwrap();
+        let want: Vec<Option<TermCode>> = (0..terms.len())
+            .step_by(300)
+            .map(|i| Some(i as TermCode))
+            .collect();
+        assert_eq!(codes, want);
+        let read = decompressed();
+        assert!(
+            read <= sparse.len() * run,
+            "{read} for {} terms 300 apart",
+            sparse.len()
+        );
     }
 
     /// A single-term read — an encode, a lower bound, a decode — decodes every

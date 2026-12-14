@@ -4,7 +4,7 @@
 //! written as the `dictionary` child with its windows' zone-map bounds.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use vortex_array::arrays::primitive::PrimitiveArrayExt as _;
 use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
@@ -25,7 +25,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
 use super::term_dict::{TermDictionary, lower_bound_by};
-use super::window_search::WindowBounds;
+use super::window_search::{SearchSamples, WindowBounds};
 
 /// The `dictionary` child's single column: non-nullable utf8, row i the term
 /// with code i, globally sorted. Wire contract, owned here per the rule in
@@ -107,14 +107,26 @@ impl TermChunk {
 
     /// What a window cache charges for this chunk. An FSST chunk is charged
     /// its code offsets (4 bytes per term, plus 4), whether they view the
-    /// leaf's buffer or are a converted copy, but not the code bytes it only
-    /// references. A canonical chunk is charged its array's `nbytes()`,
+    /// leaf's buffer or are a converted copy, and the most its search
+    /// samples may take ([`SearchSamples::reserve`]), whether or not a
+    /// search has made them, but not the code bytes it only references. A canonical chunk is charged its array's `nbytes()`,
     /// which counts buffers sliced from a map too.
     #[cfg(feature = "file-io")]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             TermChunk::Canonical(a) => usize::try_from(a.nbytes()).unwrap_or(usize::MAX),
-            TermChunk::Fsst(f) => f.offsets.len() * size_of::<u32>(),
+            TermChunk::Fsst(f) => {
+                f.offsets.len() * size_of::<u32>() + SearchSamples::reserve(f.len())
+            }
+        }
+    }
+
+    /// The chunk's search samples, once a search has made them.
+    #[cfg(test)]
+    pub(super) fn search_samples(&self) -> Option<&SearchSamples> {
+        match self {
+            TermChunk::Canonical(_) => None,
+            TermChunk::Fsst(f) => f.samples.get(),
         }
     }
 
@@ -389,6 +401,8 @@ pub(super) struct FsstTerms {
     /// offsets (`u32` or `i32`) are viewed in place, any other width is
     /// converted into a copy.
     offsets: Buffer<u32>,
+    /// The chunk's search samples, made on its first search.
+    samples: OnceLock<SearchSamples>,
 }
 
 impl FsstTerms {
@@ -424,11 +438,22 @@ impl FsstTerms {
                     .collect::<Result<_>>()?
             }),
         };
-        Ok(Self { array, offsets })
+        Ok(Self {
+            array,
+            offsets,
+            samples: OnceLock::new(),
+        })
     }
 
     fn len(&self) -> usize {
         self.array.len()
+    }
+
+    /// The chunk's search samples, made on its first search; `None` when it
+    /// is too short to have any.
+    fn samples(&self) -> Option<&SearchSamples> {
+        (SearchSamples::count(self.len()) > 0)
+            .then(|| self.samples.get_or_init(|| SearchSamples::new(self.len())))
     }
 
     /// Term `i` decoded into `scratch`, whose bytes it returns. The scratch is
@@ -489,7 +514,20 @@ pub(super) enum ChunkCursor<'a> {
     },
 }
 
-impl ChunkCursor<'_> {
+impl<'a> ChunkCursor<'a> {
+    /// The chunk's search samples ([`SearchSamples`]), made on its first
+    /// search: none for a plaintext chunk, whose reads decompress nothing, or
+    /// one too short to have any.
+    pub(super) fn samples(&self) -> Option<&'a SearchSamples> {
+        match self {
+            ChunkCursor::Canonical { .. } => None,
+            ChunkCursor::Fsst { terms, .. } => {
+                let terms: &'a FsstTerms = terms;
+                terms.samples()
+            }
+        }
+    }
+
     /// Term `local` as a `&str`, borrowed like [`bytes_at`](Self::bytes_at)
     /// and read unchecked ([`trusted_str`]): the chunk must be a Utf8 column
     /// of a store this crate wrote or the caller trusts.

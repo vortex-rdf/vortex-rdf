@@ -356,36 +356,54 @@ async fn unsorted_code_lists_are_errors_not_loops() {
 
 /// A lookup decompresses the same terms whether the dictionary is resident
 /// or left in the file: both find the window by its bounds, then search its
-/// inner terms alike, one at a time and in a batch.
+/// inner terms alike, one at a time and in a batch, cold and once the
+/// window's search samples are held.
 #[tokio::test]
 async fn lookups_decompress_alike_on_either_residency() {
     use crate::observe::{Event, Recorder};
-    let (native, d, terms) = super::fixtures::windowed_native(4096, 256).await;
-    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
-    let mut probes: Vec<&str> = terms.iter().map(String::as_str).collect();
-    probes.extend([
-        "<http://example.org/term/0255x>",
-        "<http://example.org/term/1000x>",
-        "<http://example.org/a>",
-        "<http://example.org/zzz>",
-    ]);
-    let mut rec = Recorder::start();
-    let mut decompressed = || rec.take_count(&Event::TermDecompressed);
-    for probe in &probes {
-        let resident = d.encode_exact(probe);
-        let read_resident = decompressed();
-        assert_eq!(fbd.encode_exact(probe).await.unwrap(), resident, "{probe}");
-        assert_eq!(decompressed(), read_resident, "encode {probe}");
-        let resident = d.lower_bound(probe.as_bytes());
-        let read_resident = decompressed();
-        assert_eq!(fbd.lower_bound(probe.as_bytes()).await.unwrap(), resident);
-        assert_eq!(decompressed(), read_resident, "lower_bound {probe}");
-    }
-    for batch in [&probes[..], &probes[100..140], &probes[4090..]] {
-        let resident = d.encode_many(batch).unwrap();
-        let read_resident = decompressed();
-        assert_eq!(fbd.encode_many(batch).await.unwrap(), resident);
-        assert_eq!(decompressed(), read_resident, "a batch of {}", batch.len());
+    for (n, window) in [(4096, 256), (8192, 2048)] {
+        let (native, d, terms) = super::fixtures::windowed_native(n, window).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let mut probes: Vec<&str> = terms.iter().map(String::as_str).collect();
+        probes.extend([
+            "<http://example.org/term/0255x>",
+            "<http://example.org/term/1000x>",
+            "<http://example.org/a>",
+            "<http://example.org/zzz>",
+        ]);
+        let mut rec = Recorder::start();
+        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        for pass in ["cold", "warm"] {
+            for probe in &probes {
+                let resident = d.encode_exact(probe);
+                let read_resident = decompressed();
+                assert_eq!(fbd.encode_exact(probe).await.unwrap(), resident, "{probe}");
+                assert_eq!(
+                    decompressed(),
+                    read_resident,
+                    "{pass} encode {probe}, windows of {window}"
+                );
+                let resident = d.lower_bound(probe.as_bytes());
+                let read_resident = decompressed();
+                assert_eq!(fbd.lower_bound(probe.as_bytes()).await.unwrap(), resident);
+                assert_eq!(
+                    decompressed(),
+                    read_resident,
+                    "{pass} lower_bound {probe}, windows of {window}"
+                );
+            }
+        }
+        for batch in [&probes[..], &probes[100..140], &probes[n - 6..]] {
+            let resident = d.encode_many(batch).unwrap();
+            let read_resident = decompressed();
+            assert_eq!(fbd.encode_many(batch).await.unwrap(), resident);
+            assert_eq!(
+                decompressed(),
+                read_resident,
+                "a batch of {}, windows of {window}",
+                batch.len()
+            );
+        }
     }
 }
 
