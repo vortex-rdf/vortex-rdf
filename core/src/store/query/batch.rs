@@ -6,7 +6,6 @@
 //! one answers its pattern (`query::located`), its terms looked up as codes
 //! first on a store whose rows are all in its term dictionary.
 
-use std::borrow::Cow;
 use std::num::NonZero;
 use std::sync::LazyLock;
 
@@ -467,9 +466,9 @@ impl VortexRdfStore {
     /// keep (which no run answers, and whose match looks its terms up
     /// itself), or one on a store that spells some rows outside its
     /// dictionary.
-    async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Cow<'p, Probe>>> {
+    async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Coded<'p>>> {
         if !probe.keeps.is_empty() || probe.code_pattern().is_some() || !self.is_code_view() {
-            return Ok(Some(Cow::Borrowed(probe)));
+            return Ok(Some(Coded::Given(probe)));
         }
         let pattern = probe.pattern();
         let Prepared::Codes(codes) = self.layout.prepare_pattern(pattern).await? else {
@@ -486,9 +485,8 @@ impl VortexRdfStore {
         }
         let [subject, predicate, object, graph] = slots;
         let pattern = CodePattern::new(subject, predicate, object, graph);
-        Ok(Some(Cow::Owned(
-            Probe::from(pattern).window(probe.offset, probe.limit),
-        )))
+        let coded = Probe::from(pattern).window(probe.offset, probe.limit);
+        Ok(Some(Coded::Codes(Box::new(coded))))
     }
 
     /// One probe's view before its window: the pattern and the keeps. A
@@ -512,6 +510,26 @@ impl VortexRdfStore {
             return Ok(matched);
         }
         matched.keep_many(&probe.keeps).await
+    }
+}
+
+/// A probe as [`coded`](VortexRdfStore::coded) hands it to the reads: the
+/// one given, or a new one of codes. The new one is boxed because a read's
+/// future holds this across its awaits: a whole probe there would enlarge
+/// every read's future, a probe of codes' too, which never builds one.
+enum Coded<'p> {
+    Given(&'p Probe),
+    Codes(Box<Probe>),
+}
+
+impl std::ops::Deref for Coded<'_> {
+    type Target = Probe;
+
+    fn deref(&self) -> &Probe {
+        match self {
+            Coded::Given(probe) => probe,
+            Coded::Codes(probe) => probe,
+        }
     }
 }
 
