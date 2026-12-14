@@ -148,7 +148,7 @@ flowchart TD
   for mask-based refinement); every *read* path does.
   [`RowSelection::live_mask`](../core/src/store/view/selection.rs#L490) answers
   "which of this selection's own rows are not tombstoned", and the in-memory
-  reads all go through [`gather_live`](../core/src/store/scan/gather.rs#L23)
+  reads all go through [`gather_live`](../core/src/store/scan/gather.rs#L24)
   — the single place a view becomes rows — so applying the mask cannot be
   forgotten by one of them. [`size`](../core/src/store/read/count.rs#L15) counts
   the live bits without gathering; the tail applies its own mask through
@@ -158,7 +158,7 @@ flowchart TD
   [`matching_file_row_mask`](../core/src/store/write/mutation.rs#L227) (through
   [`matching_file_rows`](../core/src/store/scan/file_filter.rs#L792)), and on
   every later read the mask is applied **inside the scan**
-  ([`restrict_scan`](../core/src/store/scan/file_scans.rs#L190)) — as an
+  ([`restrict_scan`](../core/src/store/scan/file_scans.rs#L191)) — as an
   `ExcludeByIndex` selection of the deleted ids for an `All` or `Range`
   selection, or subtracted up front from an id list — so it composes with a
   pushed-down filter, whose output carries no row ids to re-align against.
@@ -184,7 +184,7 @@ decoded, once each, and merged with the tail's terms into the fresh
 dictionary, every base code moves to its term's new code (code order being
 term order) and the rows, the tail's beside them, sort as integers, each
 quad once. Otherwise from the quads spelled out
-([`live_raw_quads`](../core/src/store/read/rows.rs#L366): base rows first, in
+([`live_raw_quads`](../core/src/store/read/rows.rs#L389): base rows first, in
 view order, then tail rows, tombstones already excluded), put in order by
 [`sorted_live_raw_quads`](../core/src/store/write/compaction.rs#L105): the tail
 is sorted alone and merged into the sorted base in one linear pass (a base
