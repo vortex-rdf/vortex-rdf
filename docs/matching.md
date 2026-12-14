@@ -594,12 +594,13 @@ Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the live rows they
 need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L169)). The
-bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe` with
-a limit) go through these: an ASK over a pattern every zone holds compares the
-first piece, not the store; the first piece is above the typed residual's
-caps, so the mask scan compares it.
+bindings' ASK (`count_probe` at a limit of one, where no located run answers
+it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
+pattern every zone holds compares the first piece, not the store; the first
+piece is above the typed residual's caps, so the mask scan compares it.
 
-A count without a limit (`size`, through `count_probe` too) counts a
+A count without a limit (`size`, through `count_probe` too where no located
+run answers it) counts a
 compare not yet run zone by zone
 ([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L381)): a
 "none" zone counts nothing, an "all" zone its selected live rows, and a mixed
