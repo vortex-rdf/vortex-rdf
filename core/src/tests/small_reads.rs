@@ -259,6 +259,69 @@ async fn small_reads_land_in_code_buffers() {
     }
 }
 
+/// A stream over an encoded in-memory base reads each window small enough
+/// for point reads through the probes the base resolved once, whichever
+/// stream it is: the row chunks, the quad streams of a view too wide for one
+/// point read, and the code chunks. With no index, a predicate's rows, a
+/// tenth of the base, scattered through it.
+#[tokio::test]
+async fn small_stream_windows_read_through_the_base_probes() {
+    let quads: Vec<Quad> = (0..5_000usize)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{:04}", i / 10),
+                &format!("http://example.org/p{}", i % 10),
+                &format!("object {}", i % 997),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    let p = iri("p3");
+    let (_dir, path) = write_store_file(
+        quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::NoIndex.types(),
+    )
+    .await;
+    for open in [Open::Loaded, Open::BytesOwned] {
+        let store = open.open(&path).await.unwrap();
+        let view = store
+            .match_pattern(None, Some(&p), None, None)
+            .await
+            .unwrap();
+        let codes = row_list(&view).await;
+        let want = read_terms(&view, "shared_quads_vec").await;
+        // Past one point read of the whole view, within one window's.
+        assert!(
+            codes.len() > 256 && codes.len() <= 1_024,
+            "{open}: {}",
+            codes.len()
+        );
+        let mut rec = Recorder::start();
+        let chunks: Vec<vortex_array::ArrayRef> =
+            view.row_chunks(100).unwrap().try_collect().await.unwrap();
+        let rows: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+        assert_eq!(rows, codes.len(), "{open}: row chunks");
+        assert_eq!(
+            rec.take_count(&Event::ProbeResolved),
+            0,
+            "{open}: row chunks"
+        );
+        for api in ["quads", "shared_quad_chunks"] {
+            assert_eq!(read_terms(&view, api).await, want, "{open} {api}");
+            assert_eq!(rec.take_count(&Event::ProbeResolved), 0, "{open} {api}");
+        }
+        let got = read_codes(&view, &QuadColumn::ALL, Some(100)).await;
+        let asked: Vec<Vec<TermCode>> = codes.iter().map(|row| row.to_vec()).collect();
+        assert_eq!(got, asked, "{open}: code chunks");
+        assert_eq!(
+            rec.take_count(&Event::ProbeResolved),
+            0,
+            "{open}: code chunks"
+        );
+    }
+}
+
 /// A code chunk stream over an encoded in-memory base cuts a wide view into
 /// windows of live ids, and reads each window small enough for point reads
 /// point by point straight into code buffers, as a small view's whole read

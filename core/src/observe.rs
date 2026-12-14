@@ -192,6 +192,10 @@ pub(crate) enum Event {
     /// struct built and read back, this many of them: an unserved view's off
     /// its base, a served view's off its index child.
     PointCodesRead(usize),
+    /// A point read resolved a column's encoded-search probe for itself, the
+    /// store's probe cache not answering for the array it reads (a transient
+    /// one: a tail, served rows, a projection of the base).
+    ProbeResolved,
     /// An in-memory gather of a window of ids: `width`, the columns gathered
     /// off the base (as rows, or point by point into code buffers); `None`
     /// for a gather of the shared caches' code primitives.

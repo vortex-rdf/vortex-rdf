@@ -4,7 +4,7 @@
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, Struct, StructArray};
-use vortex_array::dtype::PType;
+use vortex_array::dtype::{FieldNames, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::Buffer;
@@ -137,7 +137,21 @@ fn point_rows(
     let Some(fields) = base.dtype().as_struct_fields_opt() else {
         return Ok(None);
     };
-    let names = fields.names().clone();
+    point_rows_at(base, fields.names(), positions, probes)
+}
+
+/// The rows of the struct `base` at `positions`, its `names` columns alone
+/// in that order, each read point by point ([`point_read_columns`]) into one
+/// canonical struct: the rows [`point_rows`] reads off a projection of
+/// `base`, read off `base` itself, whose probes its cache holds (a
+/// projection is another array, which the cache cannot answer for). `None`
+/// declines as [`point_rows`] does, or for a name `base` lacks.
+pub(crate) fn point_rows_at(
+    base: &ArrayRef,
+    names: &FieldNames,
+    positions: &[usize],
+    probes: Option<&StructProbes>,
+) -> Result<Option<ArrayRef>> {
     let Some(children) = point_read_columns(
         base,
         names.iter().map(AsRef::as_ref),
@@ -147,7 +161,12 @@ fn point_rows(
     ) else {
         return Ok(None);
     };
-    let rows = StructArray::try_new(names, children, positions.len(), Validity::NonNullable)?;
+    let rows = StructArray::try_new(
+        names.clone(),
+        children,
+        positions.len(),
+        Validity::NonNullable,
+    )?;
     Ok(Some(rows.into_array()))
 }
 
@@ -183,6 +202,7 @@ fn point_read_columns<'n, C>(
                     parts = Some(array.clone().try_downcast::<Struct>().ok()?);
                 }
                 let child = parts.as_ref()?.unmasked_field_by_name(name).ok()?;
+                observe!(ProbeResolved);
                 use vortex_rdf_encoded_search::counters::{GATHER_DECODED, GATHER_ENCODED, note};
                 if vortex_rdf_encoded_search::encoded_search_enabled() {
                     note(GATHER_ENCODED, child.len());

@@ -504,21 +504,35 @@ fn gathered_base_code_chunks(
 
 /// Row chunks of `columns` (primary column names), one per window of base
 /// row ids (each id once and live, in any order), each gathered off
-/// `memory`'s base when its chunk is pulled ([`gather_rows_at`]): only the
-/// columns asked for, point by point through the base's probes when the
-/// window is small, else by one take.
+/// `memory`'s base when its chunk is pulled: only the columns asked for,
+/// point by point off the base itself, through the probes it resolved once,
+/// when the window is small ([`gather::point_rows_at`]), else by one take
+/// ([`gather_rows_at`]).
 pub(super) fn gathered_row_chunks(
     memory: &MemoryBase,
     columns: &[&'static str],
     windows: impl Iterator<Item = Buffer<RowId>> + Send + 'static,
 ) -> Result<RowChunkStream> {
-    let base = projected(&memory.base, columns)?;
+    let base = memory.base.clone();
+    let projected = projected(&memory.base, columns)?;
+    let names = projected
+        .dtype()
+        .as_struct_fields_opt()
+        .map(|fields| fields.names().clone());
     let probes = Arc::clone(&memory.probes);
     Ok(stream::iter(windows.map(move |ids| {
         observe!(Gather {
-            width: base.dtype().as_struct_fields_opt().map(|f| f.nfields())
+            width: names.as_ref().map(|names| names.len())
         });
-        gather_rows_at(&base, &ids, Some(&probes))
+        if let Some(names) = &names
+            && point_sized(ids.len() as u64)
+        {
+            let positions: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+            if let Some(rows) = gather::point_rows_at(&base, names, &positions, Some(&probes))? {
+                return Ok(rows);
+            }
+        }
+        gather_rows_at(&projected, &ids, Some(&probes))
     }))
     .boxed())
 }
