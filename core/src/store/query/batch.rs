@@ -268,8 +268,8 @@ impl VortexRdfStore {
     }
 
     /// The row count of one probe's match, its window included. A probe with
-    /// no keep, its terms looked up as codes on a store whose rows are all
-    /// in its term dictionary ([`coded`](Self::coded)), counts the located
+    /// no keep, its terms looked up as codes where a run can answer
+    /// ([`coded`](Self::coded)), counts the located
     /// run answering its pattern when one does: with a limit, the window's
     /// rows, the run checked no further than its last; without one, the
     /// whole run less the offset. Any other is counted through the general
@@ -454,20 +454,21 @@ impl VortexRdfStore {
         ))
     }
 
-    /// `probe` as the reads above answer it. On a store whose rows are all
-    /// in its term dictionary ([`is_code_view`](Self::is_code_view)), a
-    /// probe with no keep that binds a term has every term looked up as its
-    /// code by the general match's own prelude
+    /// `probe` as the reads above answer it. On a view a located run can
+    /// answer ([`can_locate`](Self::can_locate)), a probe with no keep that
+    /// binds a term has every term looked up as its code by the general
+    /// match's own prelude
     /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern)),
     /// so the located run of its pattern can answer it, and the general
     /// match, where none does, takes the codes without looking the terms up
     /// again; `None` when the dictionary lacks a term, so no row matches.
-    /// Any other probe comes back as it is: one of codes alone, one with a
-    /// keep (which no run answers, and whose match looks its terms up
-    /// itself), or one on a store that spells some rows outside its
-    /// dictionary.
+    /// Any other probe comes back as it is, and its match looks its terms up
+    /// itself: one of codes alone, one with a keep (which no run answers),
+    /// or one on a view no run reads. On a pending view, so, a probe that
+    /// binds the view's role to the same term is one match of both patterns,
+    /// as the pending pattern spells it.
     async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Coded<'p>>> {
-        if !probe.keeps.is_empty() || probe.code_pattern().is_some() || !self.is_code_view() {
+        if !probe.keeps.is_empty() || probe.code_pattern().is_some() || !self.can_locate() {
             return Ok(Some(Coded::Given(probe)));
         }
         let pattern = probe.pattern();

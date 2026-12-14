@@ -5,10 +5,10 @@
 //! tables are a file's or an in-memory base's ([`Tables`]), searched and
 //! read alike.
 
+use super::CodePattern;
 use super::column::{Column, Columns};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, RunTable};
 use super::statistics::{StatisticsSource, admit, gap_rows};
-use super::{CodePattern, locate_enabled};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -169,10 +169,7 @@ impl VortexRdfStore {
     /// The located run answering `pattern` ([`locate_codes`](Self::locate_codes)
     /// says when one does), found by binary search; `None` when none does.
     pub(super) async fn located_run(&self, pattern: CodePattern) -> Result<Option<LocatedRun>> {
-        if !locate_enabled() {
-            return Ok(None);
-        }
-        if !self.is_code_view() || self.quads.deleted.is_some() || !self.quads.selection.is_all() {
+        if !self.can_locate() {
             return Ok(None);
         }
         let Some(tables) = Tables::of(self) else {
