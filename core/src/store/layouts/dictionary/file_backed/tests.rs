@@ -287,6 +287,42 @@ async fn a_decode_of_cached_windows_reads_them_in_place() {
     assert_eq!(fbd.debug_windows_requested() - asked, 4);
 }
 
+/// A batch decode reads every term into one scratch buffer, however many
+/// windows it reads and whether the cache holds them or not: it allocates
+/// one buffer. So does a decode of ascending codes.
+#[tokio::test]
+async fn a_batch_decode_allocates_one_scratch_across_windows() {
+    use crate::observe::{Event, Recorder};
+    let (fbd, terms) = windowed_handle(600, 100).await;
+    // Windows 0, 1, 4 and 5.
+    let codes: [TermCode; 6] = [450, 5, 105, 599, 5, 405];
+    let want: Vec<Option<String>> = codes
+        .iter()
+        .map(|&code| terms.get(code as usize).cloned())
+        .collect();
+    let mut rec = Recorder::start();
+    for round in ["read", "cached"] {
+        let mut got = vec![None; codes.len()];
+        fbd.decode_many_with(&codes, |i, term| got[i] = term.map(str::to_owned))
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{round}");
+        assert_eq!(
+            rec.take_count(&Event::ScratchGrown { fresh: true }),
+            1,
+            "{round}"
+        );
+    }
+    let ascending: [TermCode; 5] = [5, 105, 405, 450, 599];
+    let got = fbd.decode_many(&ascending).await.unwrap();
+    let want: Vec<&str> = ascending
+        .iter()
+        .map(|&c| terms[c as usize].as_str())
+        .collect();
+    assert_eq!(got.iter().map(|t| &**t).collect::<Vec<_>>(), want);
+    assert_eq!(rec.take_count(&Event::ScratchGrown { fresh: true }), 1);
+}
+
 /// A code list that is not strictly ascending is an error, however far
 /// the last code is in range: `[700, 800, 5]` once passed the last-code
 /// check and then looped on a run of nothing, `[150, 50]` underflowed

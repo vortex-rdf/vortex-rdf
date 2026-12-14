@@ -255,6 +255,8 @@ impl FileBackedDict {
         let base = inner.code_space.base();
         let rank = |code: TermCode| (code - base) as usize;
         let mut at = 0;
+        // One scratch, carried from window to window.
+        let mut scratch = Vec::new();
         while at < codes.len() {
             let (w, _) = chunk_of(&inner.starts, rank(codes[at]));
             let window = &inner.windows[w];
@@ -269,10 +271,11 @@ impl FileBackedDict {
                 )));
             }
             let chunk = inner.window_chunk(w).await?;
-            let mut cursor = chunk.cursor();
+            let mut cursor = chunk.cursor_with(std::mem::take(&mut scratch));
             for (i, &code) in codes[at..at + run].iter().enumerate() {
                 visit(at + i, cursor.str_at(rank(code) - window.start));
             }
+            scratch = cursor.take_scratch();
             at += run;
         }
         Ok(())
@@ -363,12 +366,15 @@ impl FileBackedDict {
             order[next[w - lo]] = at;
             next[w - lo] += 1;
         }
+        // One scratch, carried from window to window.
+        let mut scratch = Vec::new();
         let mut visit_window = |k: usize, chunk: &TermChunk| {
             let start = inner.windows[lo + k].start;
-            let mut cursor = chunk.cursor();
+            let mut cursor = chunk.cursor_with(std::mem::take(&mut scratch));
             for &at in &order[bounds[k]..bounds[k + 1]] {
                 visit(at, Some(cursor.str_at(rank(at) - start)));
             }
+            scratch = cursor.take_scratch();
         };
         let mut touched = (0..hi - lo).filter(|&k| bounds[k] < bounds[k + 1]);
         // The leading windows the cache holds, read in place.

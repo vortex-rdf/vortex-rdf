@@ -685,6 +685,34 @@ mod tests {
         }
     }
 
+    /// A batch decode reads every term into one scratch buffer, however many
+    /// chunks its codes cross and in whatever order: it allocates one buffer,
+    /// and answers as the decodes one at a time.
+    #[test]
+    fn a_batch_decode_allocates_one_scratch_across_chunks() {
+        let terms: Vec<String> = (0..1024)
+            .map(|i| format!("<http://example.org/term/{i:05}>"))
+            .collect();
+        let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+        let dict = TermDictionary::compress_windowed(plain, 32).unwrap();
+        assert_eq!(dict.term_chunks().len(), 32, "32 windows");
+        // Every chunk, out of order, a repeat and an out-of-range code.
+        let codes: Vec<TermCode> = (0..1024)
+            .rev()
+            .step_by(5)
+            .chain([3, 3, 900, 5000])
+            .map(|i| i as TermCode)
+            .collect();
+        let mut rec = Recorder::start();
+        let mut got = vec![None; codes.len()];
+        dict.decode_many_with(&codes, |i, term| got[i] = term.map(str::to_owned));
+        assert_eq!(rec.take_count(&Event::ScratchGrown { fresh: true }), 1);
+        let one_at_a_time: Vec<Option<String>> = codes.iter().map(|&c| dict.decode(c)).collect();
+        assert_eq!(got, one_at_a_time);
+        assert_eq!(got[got.len() - 2].as_deref(), Some(terms[900].as_str()));
+        assert_eq!(got[got.len() - 1], None);
+    }
+
     /// A lookup's buffer starts with room for terms of usual length, so the
     /// probes of a search over such terms — of whatever lengths, in a single
     /// chunk — never grow it.

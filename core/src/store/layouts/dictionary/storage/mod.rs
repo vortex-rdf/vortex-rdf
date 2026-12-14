@@ -3,6 +3,7 @@
 //! (FSST-compressed in windows) or adopted from a written term column, and
 //! written as the `dictionary` child with its windows' zone-map bounds.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::arrays::primitive::PrimitiveArrayExt as _;
@@ -109,12 +110,20 @@ impl TermChunk {
     /// empty and grows to the terms it decodes, so a read allocates only for
     /// the chunks it touches.
     pub(super) fn cursor(&self) -> ChunkCursor<'_> {
+        self.cursor_with(Vec::new())
+    }
+
+    /// [`cursor`](Self::cursor) decoding into `scratch`, which a read across
+    /// chunks carries from one chunk's cursor to the next
+    /// ([`ChunkCursor::take_scratch`]), so it grows to the longest term read
+    /// rather than once per chunk. A canonical cursor holds it unused.
+    pub(super) fn cursor_with(&self, scratch: Vec<u8>) -> ChunkCursor<'_> {
         match self {
-            TermChunk::Canonical(a) => ChunkCursor::Canonical(StrColReader::new(a)),
-            TermChunk::Fsst(f) => ChunkCursor::Fsst {
-                terms: f,
-                scratch: Vec::new(),
+            TermChunk::Canonical(a) => ChunkCursor::Canonical {
+                terms: StrColReader::new(a),
+                scratch,
             },
+            TermChunk::Fsst(f) => ChunkCursor::Fsst { terms: f, scratch },
         }
     }
 }
@@ -176,28 +185,25 @@ impl ResidentChunks {
 
     /// Term `i`'s bytes: borrowed from a canonical chunk, or decoded into
     /// `scratch` from an FSST one. A single-term read passes one scratch
-    /// through all its probes, where a cursor holds one per chunk.
+    /// through all its probes, as a cursor carries one from chunk to chunk.
     pub(super) fn bytes_into<'a>(&'a self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(ScratchRead);
         let (chunk, local) = self.locate(i);
         chunk.bytes_into(local, scratch)
     }
 
-    /// A cursor over the terms: one chunk cursor per chunk, each with its own
-    /// scratch; a one-chunk column's cursor builds only the first.
+    /// A cursor over the terms, on the first chunk until a read falls past
+    /// it: one chunk cursor at a time, and one scratch carried from chunk to
+    /// chunk.
     pub(super) fn cursor(&self) -> DictCursor<'_> {
-        let (first, rest) = self
+        let first = self
             .chunks
-            .split_first()
+            .first()
             .expect("a term column holds at least one chunk");
         DictCursor {
             store: self,
-            first: first.cursor(),
-            rest: if rest.is_empty() {
-                Vec::new()
-            } else {
-                rest.iter().map(TermChunk::cursor).collect()
-            },
+            cursor: first.cursor(),
+            rows: 0..first.len(),
         }
     }
 }
@@ -411,16 +417,23 @@ impl FsstTerms {
 /// quad's four roles) takes one cursor each.
 pub(super) struct DictCursor<'a> {
     store: &'a ResidentChunks,
-    /// The first chunk's cursor, held inline, so a one-chunk column's cursor
-    /// allocates nothing until a read grows its scratch.
-    first: ChunkCursor<'a>,
-    /// One cursor per further chunk, each with its own scratch.
-    rest: Vec<ChunkCursor<'a>>,
+    /// The cursor over the chunk the last read fell in, whose scratch moves
+    /// to the next chunk's cursor when a read falls outside it: a cursor
+    /// allocates one buffer, grown to the longest term it reads.
+    cursor: ChunkCursor<'a>,
+    /// That chunk's terms, as global indices: a read inside them searches no
+    /// start table.
+    rows: Range<usize>,
 }
 
-/// A cursor over one [`TermChunk`].
+/// A cursor over one [`TermChunk`], with the scratch an FSST read decodes
+/// into (a canonical read borrows the chunk's bytes, and its cursor only
+/// carries the scratch on).
 pub(super) enum ChunkCursor<'a> {
-    Canonical(StrColReader<'a>),
+    Canonical {
+        terms: StrColReader<'a>,
+        scratch: Vec<u8>,
+    },
     Fsst {
         terms: &'a FsstTerms,
         scratch: Vec<u8>,
@@ -441,8 +454,18 @@ impl ChunkCursor<'_> {
     #[inline]
     pub(super) fn bytes_at(&mut self, local: usize) -> &[u8] {
         match self {
-            ChunkCursor::Canonical(r) => r.bytes_at(local),
+            ChunkCursor::Canonical { terms, .. } => terms.bytes_at(local),
             ChunkCursor::Fsst { terms, scratch } => terms.decode_into(local, scratch),
+        }
+    }
+
+    /// The cursor's scratch, taken for the next chunk's cursor
+    /// ([`TermChunk::cursor_with`]); this one is left an empty one.
+    pub(super) fn take_scratch(&mut self) -> Vec<u8> {
+        match self {
+            ChunkCursor::Canonical { scratch, .. } | ChunkCursor::Fsst { scratch, .. } => {
+                std::mem::take(scratch)
+            }
         }
     }
 }
@@ -451,15 +474,19 @@ impl DictCursor<'_> {
     /// Term `i`'s bytes, borrowed from the cursor until the next read.
     #[inline]
     pub(super) fn bytes_at(&mut self, i: usize) -> &[u8] {
-        if self.rest.is_empty() {
-            return self.first.bytes_at(i);
+        if !self.rows.contains(&i) {
+            self.seek(i);
         }
-        let (chunk, local) = chunk_of(&self.store.starts, i);
-        let cursor = match chunk {
-            0 => &mut self.first,
-            k => &mut self.rest[k - 1],
-        };
-        cursor.bytes_at(local)
+        self.cursor.bytes_at(i - self.rows.start)
+    }
+
+    /// Move to the chunk holding `i`, the scratch carried over.
+    #[cold]
+    fn seek(&mut self, i: usize) {
+        let store = self.store;
+        let (chunk, _) = chunk_of(&store.starts, i);
+        self.cursor = store.chunks[chunk].cursor_with(self.cursor.take_scratch());
+        self.rows = store.starts[chunk]..store.starts[chunk] + store.chunks[chunk].len();
     }
 
     /// Term `i` as a `&str`, borrowed like [`bytes_at`](Self::bytes_at) and
