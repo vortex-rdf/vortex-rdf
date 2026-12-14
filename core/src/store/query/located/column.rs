@@ -19,6 +19,7 @@ use vortex_rdf_encoded_search::OwnedSortedProbe;
 use vortex_session::VortexSession;
 
 use crate::error::Result;
+use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
@@ -110,10 +111,11 @@ impl Column {
         }
     }
 
-    /// The codes at `rows`: a short run ([`point_sized`]) read through the
-    /// probe of the leaf holding it, or in memory the column's probe; any
-    /// other run taken from the leaves on file ([`read_codes`]), and in
-    /// memory sliced from the column and decoded.
+    /// The codes at `rows`: on file a run of any length, read through the
+    /// probes of the leaves it spans ([`read_codes`]); in memory a short run
+    /// ([`point_sized`]) read through the column's probe, and any other
+    /// sliced from the column and decoded, Vortex's own read, which costs
+    /// about what the probe's does on a long block.
     pub(super) async fn read(&self, rows: Range<u64>) -> Result<Buffer<TermCode>> {
         match &*self.0 {
             #[cfg(feature = "file-io")]
@@ -133,6 +135,7 @@ impl Column {
                     probe.probe().read_into(start, &mut codes);
                     return Ok(Buffer::from(codes));
                 }
+                observe!(LocatedVortexRead(rows.end - rows.start));
                 let mut ctx = VORTEX_SESSION.create_execution_ctx();
                 let slice = probe.array().slice(start..end)?;
                 Ok(slice
