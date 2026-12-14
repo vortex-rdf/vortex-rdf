@@ -13,7 +13,7 @@ use vortex_rdf_encoded_search::SortedProbe;
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::probes::StructProbes;
-use crate::store::schema::RowId;
+use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
 use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS, point_sized};
 
 /// The rows of `base` that `selection` covers and `deleted` has not
@@ -84,6 +84,28 @@ pub(crate) fn gather_by_point_reads(
     point_rows(base, &live, probes)
 }
 
+/// The `(s, p, o, g)` code columns of a Dictionary base's live rows of a
+/// selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows, read point by
+/// point through encoded-search probes straight into code buffers, as
+/// [`gather_by_point_reads`] reads the rows into a struct: what a Dictionary
+/// view's small read decodes and the bindings' code read returns, with no
+/// struct built around them. `None` declines as it does.
+pub(crate) fn point_codes(
+    base: &ArrayRef,
+    selection: &RowSelection,
+    deleted: Option<&Mask>,
+    probes: Option<&StructProbes>,
+) -> Option<[Buffer<TermCode>; 4]> {
+    let live = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, deleted, base.len())?;
+    let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
+    let columns = point_read_columns(base, PRIMARY_COLUMNS, &live, probes, read_point_codes)?;
+    Some(
+        columns
+            .try_into()
+            .expect("one code buffer per primary column"),
+    )
+}
+
 /// The rows of the struct `base` at `positions`, every column read point by
 /// point ([`point_read_columns`]) into one canonical struct, in the order of
 /// `positions`. `None` declines: a non-struct base, or a column no probe
@@ -98,9 +120,13 @@ fn point_rows(
         return Ok(None);
     };
     let names = fields.names().clone();
-    let Some(children) =
-        point_read_columns(base, names.iter().map(AsRef::as_ref), positions, probes)
-    else {
+    let Some(children) = point_read_columns(
+        base,
+        names.iter().map(AsRef::as_ref),
+        positions,
+        probes,
+        read_points,
+    ) else {
         return Ok(None);
     };
     let rows = StructArray::try_new(names, children, positions.len(), Validity::NonNullable)?;
@@ -108,21 +134,23 @@ fn point_rows(
 }
 
 /// The `names` columns of the struct `array`, in that order, each read point
-/// by point at `positions` through its encoded-search probe into a canonical
-/// primitive: the loop behind [`gather_by_point_reads`]. `None` declines: a
-/// non-struct `array`, a name it lacks, or a column no probe resolves (a
-/// string column, say).
+/// by point at `positions` through its encoded-search probe by `read` (into a
+/// canonical primitive, [`read_points`], or a code buffer,
+/// [`read_point_codes`]): the loop behind [`gather_by_point_reads`] and
+/// [`point_codes`]. `None` declines: a non-struct `array`, a name it lacks,
+/// or a column no probe resolves (a string column, say).
 ///
 /// A probe comes from `probes` when that cache holds `array`'s resolutions
 /// (resolution walks the encoding tree, the fixed cost this path avoids), and
 /// a column the cache declined declines the read; for a transient array (a
 /// tail, served rows) it is resolved per call.
-fn point_read_columns<'n>(
+fn point_read_columns<'n, C>(
     array: &ArrayRef,
     names: impl IntoIterator<Item = &'n str>,
     positions: &[usize],
     probes: Option<&StructProbes>,
-) -> Option<Vec<ArrayRef>> {
+    read: impl Fn(&SortedProbe, &ArrayRef, &[usize]) -> Option<C>,
+) -> Option<Vec<C>> {
     let names = names.into_iter();
     let mut children = Vec::with_capacity(names.size_hint().0);
     let mut parts = None;
@@ -130,7 +158,7 @@ fn point_read_columns<'n>(
         let column = match probes.and_then(|p| p.by_name(array, name)) {
             Some(cached) => {
                 let cached = cached?;
-                read_points(cached.probe(), cached.array(), positions)
+                read(cached.probe(), cached.array(), positions)
             }
             None => {
                 if parts.is_none() {
@@ -140,12 +168,12 @@ fn point_read_columns<'n>(
                 use vortex_rdf_encoded_search::counters::{GATHER_DECODED, GATHER_ENCODED, note};
                 if vortex_rdf_encoded_search::encoded_search_enabled() {
                     note(GATHER_ENCODED, child.len());
-                    read_points(&SortedProbe::resolve(child)?, child, positions)
+                    read(&SortedProbe::resolve(child)?, child, positions)
                 } else {
                     note(GATHER_DECODED, child.len());
                     // VORTEX_RDF_ENCODED_SEARCH=0: decoded first, then read.
                     let decoded = crate::store::array::decoded_for_search(child).ok()?;
-                    read_points(&SortedProbe::resolve(&decoded)?, &decoded, positions)
+                    read(&SortedProbe::resolve(&decoded)?, &decoded, positions)
                 }
             }
         };
@@ -174,6 +202,24 @@ fn read_points(probe: &SortedProbe, column: &ArrayRef, positions: &[usize]) -> O
         ),
         ptype => primitive_from_u64_reads(ptype, reads.into_iter()),
     }
+}
+
+/// A code column read at `positions` through its `probe` into a code buffer,
+/// as [`read_points`] reads it into a primitive: positions that hold
+/// consecutive runs a run in one pass ([`SortedProbe::read_at`]), positions
+/// none of which follow another point by point. A probe reads every width as
+/// a `u64`, a code.
+fn read_point_codes(
+    probe: &SortedProbe,
+    _column: &ArrayRef,
+    positions: &[usize],
+) -> Option<Buffer<TermCode>> {
+    if !positions.windows(2).any(|pair| pair[1] == pair[0] + 1) {
+        return Some(positions.iter().map(|&i| probe.value_at(i)).collect());
+    }
+    let mut reads = vec![0; positions.len()];
+    probe.read_at(positions, &mut reads);
+    Some(Buffer::from(reads))
 }
 
 /// A primitive column of `ptype` built from point reads widened to `u64`.

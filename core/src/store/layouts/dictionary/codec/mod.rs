@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArray;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_buffer::Buffer;
 
 use crate::common::quad::NQuadLines;
 use crate::common::terms::{Trust, graph_name, named_node, subject, term};
@@ -146,6 +147,12 @@ fn code_slices(columns: &[PrimitiveArray; 4]) -> [&[TermCode]; 4] {
     columns
         .each_ref()
         .map(|column| column.as_slice::<TermCode>())
+}
+
+/// The code slices of a chunk's `[s, p, o, g]` code buffers, in the same
+/// order.
+fn buffer_slices(codes: &[Buffer<TermCode>; 4]) -> [&[TermCode]; 4] {
+    codes.each_ref().map(Buffer::as_slice)
 }
 
 /// Where a decode reads a code's term. The four roles are asked separately,
@@ -636,6 +643,16 @@ pub(crate) fn decode_resident<T: DecodeRows>(
     T::from_codes(code_slices(&columns), &mut DictTerms::new(dict))
 }
 
+/// The rows of `codes`, a chunk's `[s, p, o, g]` code buffers (a point
+/// read's, read straight into them), decoded against the resident `dict` as
+/// [`decode_resident`] decodes a chunk's code columns.
+pub(crate) fn decode_resident_codes<T: DecodeRows>(
+    codes: &[Buffer<TermCode>; 4],
+    dict: &TermDictionary,
+) -> Vec<Result<T>> {
+    T::from_codes(buffer_slices(codes), &mut DictTerms::new(dict))
+}
+
 /// The distinct codes of a chunk's four code columns, ascending. A code
 /// equal to the one before it in its column is skipped ahead of the sort:
 /// `s` is sorted and `p` and `g` come in runs, so those columns add about one
@@ -669,12 +686,8 @@ async fn resolve_chunk_terms(fb: &FileBackedDict, columns: [&[TermCode]; 4]) -> 
 }
 
 /// A chunk decoded against a file-backed dictionary, its code columns read
-/// once. The rows decode in place first ([`FileTerms`]), as against a
-/// resident dictionary; when that gives up, or once the handle's window
-/// reads have had to wait, they decode against their distinct codes' terms
-/// ([`resolve_chunk_terms`]). A failure to read the columns or to resolve
-/// their codes is the chunk's one `Err`; in place, a code outside the
-/// dictionary fails as it does against a resident dictionary.
+/// once ([`decode_file_backed_slices`]). A failure to read the columns is
+/// the chunk's one `Err`.
 #[cfg(feature = "file-io")]
 pub(crate) async fn decode_file_backed<T: DecodeRows>(
     fb: &FileBackedDict,
@@ -684,7 +697,32 @@ pub(crate) async fn decode_file_backed<T: DecodeRows>(
         Ok(columns) => columns,
         Err(e) => return vec![Err(e)],
     };
-    let cols = code_slices(&columns);
+    decode_file_backed_slices(fb, code_slices(&columns)).await
+}
+
+/// The rows of `codes`, a chunk's `[s, p, o, g]` code buffers (a point
+/// read's, read straight into them), decoded against the file-backed `fb`
+/// as [`decode_file_backed`] decodes a chunk's code columns.
+#[cfg(feature = "file-io")]
+pub(crate) async fn decode_file_backed_codes<T: DecodeRows>(
+    fb: &FileBackedDict,
+    codes: &[Buffer<TermCode>; 4],
+) -> Vec<Result<T>> {
+    decode_file_backed_slices(fb, buffer_slices(codes)).await
+}
+
+/// A chunk's code slices `cols` decoded against a file-backed dictionary.
+/// The rows decode in place first ([`FileTerms`]), as against a resident
+/// dictionary; when that gives up, or once the handle's window reads have
+/// had to wait, they decode against their distinct codes' terms
+/// ([`resolve_chunk_terms`]). A failure to resolve their codes is the
+/// chunk's one `Err`; in place, a code outside the dictionary fails as it
+/// does against a resident dictionary.
+#[cfg(feature = "file-io")]
+async fn decode_file_backed_slices<T: DecodeRows>(
+    fb: &FileBackedDict,
+    cols: [&[TermCode]; 4],
+) -> Vec<Result<T>> {
     if let Some(held) = fb.hold_windows() {
         let mut terms = FileTerms {
             held,

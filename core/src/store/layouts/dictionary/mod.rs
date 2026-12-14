@@ -21,11 +21,11 @@ mod sharing;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
 
-#[cfg(feature = "file-io")]
-pub(crate) use self::codec::decode_file_backed;
 pub(crate) use self::codec::{
-    DecodeRows, QuadCodes, build_code_chunk, decode_resident, encode_quads,
+    DecodeRows, QuadCodes, build_code_chunk, decode_resident, decode_resident_codes, encode_quads,
 };
+#[cfg(feature = "file-io")]
+pub(crate) use self::codec::{decode_file_backed, decode_file_backed_codes};
 #[cfg(feature = "file-io")]
 pub(crate) use self::file_backed::FileBackedDict;
 pub(crate) use self::handles::DictAccess;

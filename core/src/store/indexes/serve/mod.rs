@@ -113,6 +113,27 @@ impl ServeDecode {
         }
     }
 
+    /// The rows of the `(s, p, o, g)` code buffers read off the plan's run
+    /// (its live rows), decoded through the Dictionary decode layout
+    /// ([`decodes_codes`](Self::decodes_codes)) with no row struct built
+    /// around them.
+    pub(crate) fn decode_codes<T: ChunkDecode>(
+        &self,
+        codes: &[Buffer<TermCode>; 4],
+    ) -> Vec<Result<T>> {
+        T::decode_codes(&self.decode_layout, codes)
+    }
+
+    /// [`decode_codes`](Self::decode_codes) through the layout's async
+    /// decode, for a file-backed dictionary.
+    #[cfg(feature = "file-io")]
+    pub(crate) async fn decode_codes_async<T: ChunkDecode>(
+        &self,
+        codes: &[Buffer<TermCode>; 4],
+    ) -> Vec<Result<T>> {
+        T::decode_codes_async(&self.decode_layout, codes).await
+    }
+
     /// A chunk's live rows as four code columns, `(s, p, o, g)`: the
     /// code-payload counterpart of [`decode_columns`](Self::decode_columns)
     /// for a Dictionary decode layout, whose columns hold codes.

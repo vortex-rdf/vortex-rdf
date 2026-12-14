@@ -220,6 +220,31 @@ impl FileReadScope<'_> {
         })
     }
 
+    /// The rows `rows` (a point read's ids, [`ExactRead::Points`]) as their
+    /// `(s, p, o, g)` code buffers, read point by point through the file's
+    /// cached chunk probes straight into them
+    /// ([`file_reads::file_point_codes`]), with the rows and filter checks of
+    /// [`rows`](Self::rows)' point read, the columns the pins fill not read:
+    /// what a Dictionary view's point read decodes, and the bindings' code
+    /// read returns. The columns a read by id reads must be the primary
+    /// ones. `None` declines as the row read declines.
+    pub(in crate::store) async fn point_codes(
+        &self,
+        rows: Vec<u64>,
+    ) -> Result<Option<[Buffer<TermCode>; 4]>> {
+        let pins = self.pins.for_points(rows.len());
+        let read_columns = pins.columns_to_read(self.by_id_columns);
+        let Some(codes) =
+            file_reads::file_point_codes(self.file, &read_columns, self.filter, rows).await?
+        else {
+            return Ok(None);
+        };
+        // The read columns in `(s, p, o, g)` order, the pinned ones filled:
+        // every primary column is read or pinned.
+        let kept = codes.first().map_or(0, Buffer::len);
+        pins.fill_codes(&read_columns, codes, kept).map(Some)
+    }
+
     /// The code equalities of the pending filter, which every row its masks
     /// keep holds: what a read of those rows fills.
     fn filter_eqs(&self) -> &CodeEqs {

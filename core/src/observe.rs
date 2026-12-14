@@ -178,6 +178,10 @@ pub(crate) enum Event {
     /// of this many rows: base rows (a served view's covered rows,
     /// tombstoned ones among them) or tail rows.
     InMemoryChunk(usize),
+    /// A chunk of a Dictionary view's quads decoded from its codes read
+    /// straight into code buffers, as the bindings' code reads read them
+    /// (with no row struct built and read back), of this many rows.
+    CodesDecoded(usize),
     /// An in-memory gather of a window of ids: `width`, the columns of a row
     /// gather; `None` for a code gather.
     Gather { width: Option<usize> },
