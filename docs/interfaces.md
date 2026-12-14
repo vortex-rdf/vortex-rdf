@@ -83,17 +83,18 @@ run their batches of probes, through core's `blocking` module (the
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
-[`Probe::from_slots`](../core/src/store/query/batch.rs#L106) parses one
+[`Probe::from_slots`](../core/src/store/query/batch.rs#L108) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L353):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L374):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
-A probe of codes alone, with no keep, that a located run answers reads a
+A probe with no keep that a located run answers (its terms looked up as
+codes first, on a store whose rows are all in its term dictionary) reads a
 block of `batch_rows` of the run's rows at a time, the rows each block
 keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L397) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L422) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -251,6 +252,9 @@ subject-sorted quad table (below) is read instead unless a shorter
 reference run answers in its place, so `s?o` reads the subject's few rows
 rather than a common object's many, and a rare object's few rather than a
 hub subject's many.
+A probe that binds terms, alone or beside codes, takes the same run with
+no keep, after one dictionary search per term, on a store whose rows are
+all in its term dictionary; a term the dictionary lacks matches nothing.
 Any other probe goes through the general match, a code slot taken as its
 own resolution (no dictionary search). Which of the two answers depends on
 the store and the probe alone, so every window of one probe comes in the

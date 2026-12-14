@@ -186,6 +186,9 @@ pub(crate) enum Event {
     ColumnsRead(Vec<String>),
     /// A take by id: through the chunk probes, else split by split.
     Take { through_chunks: bool },
+    /// A probe's count, window or chunks answered from the located run of
+    /// its pattern (`probe_run`), not through the general match.
+    ProbeLocated,
     /// A block of a located run's rows read, for a lookup's window or a
     /// stream's chunk: this many rows of the run, before its checks.
     LocatedBlock(u64),

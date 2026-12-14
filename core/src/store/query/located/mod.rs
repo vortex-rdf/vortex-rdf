@@ -7,12 +7,13 @@
 //! quad-table rows to read. A nested-loop join's per-binding probe is the
 //! caller: it holds codes, and its result is a few rows.
 //!
-//! A [`Probe`] binding codes alone, with no keep, is answered from a located
-//! run when one answers its pattern
-//! ([`count_probe`](VortexRdfStore::count_probe),
+//! A [`Probe`] with no keep is answered from a located run when one answers
+//! its pattern ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
-//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)), and through
-//! the general match of its codes otherwise. A located run's rows that the
+//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)), its terms
+//! looked up as codes first, one dictionary search each, on a store whose
+//! rows are all in its term dictionary; and through the general match of
+//! its codes otherwise. A located run's rows that the
 //! other bound slots are checked at are checked as they are read, and
 //! nothing is kept on the store between calls: a window checks its run
 //! again, where a stream holds its position in the run and reads each row
@@ -29,14 +30,15 @@
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
+use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::schema::TermCode;
 use crate::{CodeChunkStream, Probe, QuadColumn};
 use run::LocatedRun;
 
-/// Whether [`VortexRdfStore::locate_codes`] answers at all, and a probe of
-/// codes reads a located run: `VORTEX_RDF_LOCATE=0` (an ablation switch,
-/// read once) makes them decline every pattern, so callers take the general
+/// Whether [`VortexRdfStore::locate_codes`] answers at all, and a probe
+/// reads a located run: `VORTEX_RDF_LOCATE=0` (an ablation switch, read
+/// once) makes them decline every pattern, so callers take the general
 /// match. Unset is on.
 pub fn locate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -86,14 +88,17 @@ pub struct LocatedCodes {
 }
 
 impl VortexRdfStore {
-    /// The located run answering `probe`: a probe binding codes alone, with
-    /// no keep, whose pattern a run answers ([`locate_codes`](Self::locate_codes)
+    /// The located run answering `probe`: a probe binding codes alone (the
+    /// reads look its terms up first, [`coded`](Self::coded)), with no keep,
+    /// whose pattern a run answers ([`locate_codes`](Self::locate_codes)
     /// says when one does); `None` for any other probe.
     async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
-        match probe.code_pattern() {
-            Some(pattern) if probe.keeps.is_empty() => self.located_run(pattern).await,
-            _ => Ok(None),
-        }
+        let run = match probe.code_pattern() {
+            Some(pattern) if probe.keeps.is_empty() => self.located_run(pattern).await?,
+            _ => None,
+        };
+        observe!(when run.is_some(), ProbeLocated);
+        Ok(run)
     }
 
     /// [`count_probe`](Self::count_probe) of a probe a located run answers
