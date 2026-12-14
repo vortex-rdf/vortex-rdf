@@ -788,7 +788,11 @@ async fn filter_codes_survives_foreign_spellings() {
 #[tokio::test]
 async fn lookups_answer_as_bisection_at_every_window_size() {
     let spelled = |i: usize| {
-        let pad = if i % 3 == 0 { 150 + i % 50 } else { i % 7 };
+        let pad = if i.is_multiple_of(3) {
+            150 + i % 50
+        } else {
+            i % 7
+        };
         format!("<http://example.org/term/{i:06}{}>", "-".repeat(pad))
     };
     // Spelled just past term `i`, before term `i + 1`.
@@ -806,8 +810,9 @@ async fn lookups_answer_as_bisection_at_every_window_size() {
         let terms: Vec<String> = (0..n).map(spelled).collect();
         let (native, d) = native_over(&terms, window).await;
         let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
-        let probed =
-            |i: usize| n <= 4_000 || matches!(i % 512, 0..=2 | 510..) || i + 3 >= n || i % 97 == 0;
+        let probed = |i: usize| {
+            n <= 4_000 || matches!(i % 512, 0..=2 | 510..) || i + 3 >= n || i.is_multiple_of(97)
+        };
         let mut probes = vec![
             "<http://example.org/a>".to_owned(),
             "<http://example.org/zzz>".to_owned(),
