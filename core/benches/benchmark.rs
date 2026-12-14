@@ -66,6 +66,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use futures::future::try_join_all;
 use futures::{StreamExt, stream};
 use oxrdf::{NamedNode, NamedOrBlankNode};
 
@@ -667,7 +668,7 @@ fn narrow_keep_range(bencher: divan::Bencher, residency: &DictResidency) {
                 .await
                 .expect("keep");
             let columns = narrowed.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -695,7 +696,7 @@ fn narrow_keep_object_set(bencher: divan::Bencher, residency: &DictResidency) {
         rt().block_on(async {
             let kept = store.keep(QuadColumn::O, &keep).await.expect("keep");
             let columns = kept.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -725,7 +726,7 @@ fn narrow_keep_literal_objects(bencher: divan::Bencher, residency: &DictResidenc
                 .await
                 .expect("keep");
             let columns = kept.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -748,7 +749,7 @@ fn narrow_window(bencher: divan::Bencher, residency: &DictResidency) {
                 .await
                 .expect("window");
             let columns = windowed.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -811,7 +812,7 @@ fn probe_window(bencher: divan::Bencher, residency: &DictResidency) {
         rt().block_on(async {
             let view = store.run_probe(&probe).await.expect("run_probe");
             let columns = view.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -897,9 +898,11 @@ fn narrow_encode_many(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
-/// A batch of 64 subject probes in one `match_many`, gathered: the
-/// nested-loop join's shape, where a file-backed store overlaps the probes'
-/// reads.
+/// A batch of 64 subject probes, each matched (`run_probe`) and the views
+/// joined concurrently, then gathered: the nested-loop join's shape, where a
+/// file-backed store overlaps the probes' reads. Named after the
+/// `match_many` call it timed until core dropped it, so its history carries
+/// on.
 #[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
 fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
     let store = open_dict_store(*residency, bench_size());
@@ -914,14 +917,12 @@ fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
         .collect();
     bencher.bench(|| {
         rt().block_on(async {
-            let views = store.match_many(&probes).await.expect("match_many");
+            let views = try_join_all(probes.iter().map(|probe| store.run_probe(probe)))
+                .await
+                .expect("run_probe");
             let mut rows = 0usize;
             for view in &views {
-                rows += view
-                    .code_columns_gathered()
-                    .await
-                    .expect("gather")
-                    .map_or(0, |c| c[0].len());
+                rows += view.code_columns_gathered().await.expect("gather")[0].len();
             }
             black_box(rows)
         })
@@ -1013,7 +1014,7 @@ const PYTHON_BATCH: usize = 65_536;
 /// The rows of `view`'s code columns, gathered: the bindings' `match_codes`.
 async fn gathered_rows(view: &VortexRdfStore) -> usize {
     let columns = view.code_columns_gathered().await.expect("gather");
-    columns.expect("a Dictionary view has code columns")[0].len()
+    columns[0].len()
 }
 
 /// The rows of `view`'s code chunks of `columns`, drained `batch` rows a chunk.
@@ -1356,7 +1357,6 @@ fn served_read(
     let view = rt().block_on(view_of());
     let inputs = rt().block_on(async {
         let columns = view.code_columns_gathered().await.expect("gather");
-        let columns = columns.expect("a Dictionary view has code columns");
         let mut objects: Vec<TermCode> = columns[2].iter().copied().collect();
         objects.sort_unstable();
         objects.dedup();

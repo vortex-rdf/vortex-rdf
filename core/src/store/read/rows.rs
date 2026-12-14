@@ -232,15 +232,14 @@ impl VortexRdfStore {
     /// that a read by id cannot serve is evaluated to its split masks first,
     /// and the rows they keep are read point by point, by one take, or by
     /// projecting each split at its mask, whichever their density makes
-    /// cheapest. `None` only where codes are not the store's vocabulary: a
-    /// non-Dictionary layout, or a non-empty tail, whose terms the dictionary
-    /// lacks. The bindings' code-column reads go through here.
-    pub async fn code_columns_gathered(&self) -> Result<Option<[Buffer<TermCode>; 4]>> {
+    /// cheapest. An [`InvalidOperation`](crate::VortexRdfError::InvalidOperation)
+    /// where codes are not the store's vocabulary: a non-Dictionary layout,
+    /// or a non-empty tail, whose terms the dictionary lacks. The bindings'
+    /// code-column reads go through here.
+    pub async fn code_columns_gathered(&self) -> Result<[Buffer<TermCode>; 4]> {
+        self.ensure_code_view("code_columns_gathered")?;
         if let Some(columns) = self.code_columns()? {
-            return Ok(Some(columns));
-        }
-        if !self.is_code_view() {
-            return Ok(None);
+            return Ok(columns);
         }
         // Codes off the index's run, in its order: no row ids read, no
         // gather.
@@ -251,10 +250,7 @@ impl VortexRdfStore {
             ..
         }) = self.quads.file()
         {
-            return plan
-                .code_columns(file, self.quads.deleted.as_ref())
-                .await
-                .map(Some);
+            return plan.code_columns(file, self.quads.deleted.as_ref()).await;
         }
         // On file the read is a one-shot read's plan (`collected_plan`): a
         // filter's kept rows read straight into the code buffers, point by
@@ -264,7 +260,7 @@ impl VortexRdfStore {
         #[cfg(feature = "file-io")]
         if let Backend::File(base) = &self.quads.backend {
             let (scope, read) = match self.collected_plan(base, &schema::PRIMARY_COLUMNS).await? {
-                CollectedPlan::Masked(masked) => return masked_codes(&masked).await.map(Some),
+                CollectedPlan::Masked(masked) => return masked_codes(&masked).await,
                 CollectedPlan::Exact(scope, read) => (scope, read),
             };
             let rows = match read {
@@ -278,7 +274,7 @@ impl VortexRdfStore {
                         // The read columns in `(s, p, o, g)` order, the pinned
                         // ones filled: every primary column is read or pinned.
                         let kept = codes.first().map_or(0, Buffer::len);
-                        return pins.fill_codes(&read_columns, codes, kept).map(Some);
+                        return pins.fill_codes(&read_columns, codes, kept);
                     }
                     // Declined as the row read would decline: the scan reads.
                     BaseRead::Scan(Box::new(scope.scan()?))
@@ -287,14 +283,14 @@ impl VortexRdfStore {
             }
             .collect()
             .await?;
-            return primary_codes(rows).map(Some);
+            return primary_codes(rows);
         }
         let rows = self
             .base_read(&schema::PRIMARY_COLUMNS)
             .await?
             .collect()
             .await?;
-        primary_codes(rows).map(Some)
+        primary_codes(rows)
     }
 
     /// The base rows this view covers, without the tail, in base row order,

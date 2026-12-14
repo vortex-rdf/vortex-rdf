@@ -60,11 +60,7 @@ async fn columns(store: &VortexRdfStore, pattern: [Option<&str>; 4]) -> [Vec<Ter
         .run_probe(&Probe::parse(s, p, o, g).unwrap())
         .await
         .unwrap();
-    let columns = view
-        .code_columns_gathered()
-        .await
-        .unwrap()
-        .expect("a code view");
+    let columns = view.code_columns_gathered().await.unwrap();
     columns.map(|column| column.to_vec())
 }
 

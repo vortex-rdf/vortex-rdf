@@ -15,6 +15,11 @@ use crate::error::js_err;
 /// The largest code a JS number holds exactly: 2^53 − 1.
 pub(crate) const MAX_JS_CODE: TermCode = (1 << 53) - 1;
 
+/// The code `TermDict.encode` answers for a term the dictionary lacks,
+/// `VortexRdfStore.ABSENT`: [`MAX_JS_CODE`], past every dictionary a wasm32
+/// store can hold, so at a position or in a keep it matches nothing.
+pub(crate) const ABSENT: f64 = MAX_JS_CODE as f64;
+
 /// The integer `value` holds when it is one from 0 to 2^53 − 1, the
 /// non-negative integers a JS number holds exactly; `None` for anything else
 /// — negative, fractional, NaN, infinite, or past 2^53 − 1, where

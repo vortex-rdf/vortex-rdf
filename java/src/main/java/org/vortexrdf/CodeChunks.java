@@ -3,11 +3,10 @@ package org.vortexrdf;
 import java.nio.ByteBuffer;
 
 /**
- * The term codes of the quads matching a pattern of codes, read a chunk at a time
- * ({@link VortexRdfStore#matchCodeChunks}), in the match's order, written into the caller's buffer as
- * {@link VortexRdfStore#matchCodes(long, long, long, long, long, ByteBuffer, int)} writes them. Close it when done, or
- * drain it: either frees its native stream, as does closing its store, and one left unreachable unclosed is freed by a
- * cleaner.
+ * The term codes of the rows a probe keeps of its match, read a chunk at a time
+ * ({@link VortexRdfStore#matchCodeChunks(Probe)}), in the match's order, written into the caller's buffer as
+ * {@link VortexRdfStore#matchCodes(Probe, ByteBuffer, int)} writes them. Close it when done, or drain it: either frees
+ * its native stream, as does closing its store, and one left unreachable unclosed is freed by a cleaner.
  *
  * <p>After its store is closed, one that has not ended raises {@link IllegalStateException}; one that ended or was
  * closed writes no more rows. Not thread-safe.

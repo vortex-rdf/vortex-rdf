@@ -1,13 +1,11 @@
-//! The cancellable pull of the Python bindings, compiled without Python
-//! (the crate's own test target is off: it would need to link libpython).
+#![cfg(feature = "blocking")]
+
+//! The cancellable pull.
 //!
 //! A pull waits at an await nobody completes, as a file read waits at a
 //! split boundary, so where a cancel lands never depends on timing. Whether
 //! a pulled future runs as a task is read inside it, through
 //! `tokio::task::try_id`, which is `None` outside every task.
-
-#[path = "../src/cancel.rs"]
-mod cancel;
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -18,7 +16,8 @@ use futures::stream::{self, StreamExt};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 
-use cancel::{Pulled, Token, pull, pull_next};
+use vortex_rdf_core::VortexRdfError;
+use vortex_rdf_core::blocking::{Token, pull, pull_next};
 
 fn runtime() -> Arc<Runtime> {
     Arc::new(
@@ -58,8 +57,8 @@ fn cancel_lands_at_the_next_await() {
     let token = Token::new();
     assert!(
         matches!(
-            pull(&runtime, Some(&token), async { tokio::task::try_id() }),
-            Pulled::Done(Some(_))
+            pull(&runtime, Some(&token), async { Ok(tokio::task::try_id()) }),
+            Ok(Some(_))
         ),
         "a pull with a token did not run its future as a task"
     );
@@ -73,13 +72,13 @@ fn cancel_lands_at_the_next_await() {
         move || {
             pull(&runtime, Some(&token), async move {
                 never.notified().await;
-                "resumed"
+                Ok("resumed")
             })
         }
     })
     .expect("the cancel did not land within a second");
     assert!(
-        matches!(pulled, Pulled::Cancelled),
+        matches!(pulled, Err(VortexRdfError::Cancelled)),
         "the pull did not stop at its await"
     );
     canceller.join().unwrap();
@@ -96,7 +95,7 @@ fn cancel_lands_at_the_next_await() {
                 .boxed(),
             );
             let pulled = pull_next(&runtime, Some(&token), &mut slot);
-            matches!(pulled, Pulled::Cancelled) && slot.is_none()
+            matches!(pulled, Err(VortexRdfError::Cancelled)) && slot.is_none()
         }
     })
     .expect("a pull with a cancelled token did not stop within a second");
@@ -111,8 +110,8 @@ fn without_a_token_pull_is_block_on() {
     let runtime = runtime();
     assert!(
         matches!(
-            pull(&runtime, None, async { tokio::task::try_id() }),
-            Pulled::Done(None)
+            pull(&runtime, None, async { Ok(tokio::task::try_id()) }),
+            Ok(None)
         ),
         "a pull without a token ran its future as a task"
     );
@@ -125,9 +124,9 @@ fn without_a_token_pull_is_block_on() {
     let started = Instant::now();
     let pulled = pull(&runtime, None, async move {
         release.notified().await;
-        "notified"
+        Ok("notified")
     });
-    assert!(matches!(pulled, Pulled::Done("notified")));
+    assert!(matches!(pulled, Ok("notified")));
     assert!(
         started.elapsed() >= Duration::from_millis(50),
         "the pull returned before its future was notified"
@@ -136,10 +135,7 @@ fn without_a_token_pull_is_block_on() {
 
     let mut slot = Some(stream::iter([1, 2]).map(|item| (item, tokio::task::try_id())));
     assert!(
-        matches!(
-            pull_next(&runtime, None, &mut slot),
-            Pulled::Done(Some((1, None)))
-        ),
+        matches!(pull_next(&runtime, None, &mut slot), Ok(Some((1, None)))),
         "a stream pull without a token polled its stream inside a task"
     );
     assert!(slot.is_some(), "a finished pull kept the stream");

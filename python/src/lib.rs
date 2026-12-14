@@ -6,8 +6,7 @@
 //! Unlike the wasm bindings, this crate keeps core's `file-io` feature on:
 //! stores are opened lazily from `.vortex` files and queried in place.
 
-mod batch;
-mod cancel;
+mod decode;
 mod dict;
 mod iterators;
 mod kernels;
@@ -18,13 +17,11 @@ mod u64s;
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::LazyLock;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use vortex_rdf_core::VortexRdfError as CoreError;
-
-use crate::cancel::{Pulled, Token, pull};
+use vortex_rdf_core::blocking::{Token, pull, runtime};
 
 // Each exception's module is the extension's import path, as each class's is:
 // pickle finds the exception there, and a traceback names it as it is imported.
@@ -54,66 +51,47 @@ pyo3::create_exception!(
      it had in flight is dropped, and an iterator that raises it stops."
 );
 
-/// Shared runtime for all blocking native calls. Created lazily so a process
-/// that forks before touching the bindings never inherits runtime threads.
-pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to create tokio runtime for vortex_rdf._native")
-});
-
 /// A core error as the Python exception it raises: an invalid argument (a
 /// malformed term, an unknown name, predicate kind or option, candidate codes
 /// out of order) is a `ValueError`; an I/O failure is the `OSError` subclass
-/// its kind names (`FileNotFoundError`, `PermissionError`, …); everything
-/// else raises the package's `VortexRdfError`.
+/// its kind names (`FileNotFoundError`, `PermissionError`, …); a read its
+/// [`CancelToken`] stopped raises [`Cancelled`]; everything else raises the
+/// package's `VortexRdfError`.
 pub(crate) fn py_err(e: CoreError) -> PyErr {
     match e {
         CoreError::InvalidInput(_) => PyValueError::new_err(e.to_string()),
         CoreError::Io(io) => io.into(),
+        CoreError::Cancelled => Cancelled::new_err("cancelled through its CancelToken"),
         other => VortexRdfError::new_err(other.to_string()),
     }
 }
 
-/// Builds the future `task` returns and drives it to completion on
-/// [`RUNTIME`], both with the GIL released, raising its error as [`py_err`]
-/// maps it. The future is pinned where it is built, so the runtime's
-/// `block_on` layers pass a pointer to it rather than moving it.
+/// Builds the future `task` returns and drives it to completion on the
+/// bindings' [`runtime`], both with the GIL released, raising its error as
+/// [`py_err`] maps it. The future is pinned where it is built, so the
+/// runtime's `block_on` layers pass a pointer to it rather than moving it.
 pub(crate) fn detached<T, F, Fut>(py: Python<'_>, task: F) -> PyResult<T>
 where
     T: Send,
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T, CoreError>>,
 {
-    py.detach(|| RUNTIME.block_on(pin!(task()))).map_err(py_err)
+    py.detach(|| runtime().block_on(pin!(task())))
+        .map_err(py_err)
 }
 
-/// The [`Cancelled`] a call or a pull raises once its token is cancelled.
-pub(crate) fn cancelled() -> PyErr {
-    Cancelled::new_err("cancelled through its CancelToken")
-}
-
-/// A pull's outcome as the Python call raises it: [`Cancelled`] for a
-/// cancelled pull, a failed one as [`py_err`] maps it.
-pub(crate) fn settled<T>(pulled: Pulled<Result<T, CoreError>>) -> PyResult<T> {
-    match pulled {
-        Pulled::Done(result) => result.map_err(py_err),
-        Pulled::Cancelled => Err(cancelled()),
-    }
-}
-
-/// Drives `fut` to completion on [`RUNTIME`] with the GIL released, raising
-/// its outcome as [`settled`] does. Given the call's cancel token, `fut` runs
-/// as a task raced with it while the calling thread waits (see [`pull`]);
-/// without one it runs on the calling thread, pinned in place, as
-/// [`detached`] runs a future.
+/// Drives `fut` to completion on the bindings' [`runtime`] with the GIL
+/// released, raising its error as [`py_err`] maps it ([`Cancelled`] for a
+/// cancelled pull). Given the call's cancel token, `fut` runs as a task
+/// raced with it while the calling thread waits (see [`pull`]); without one
+/// it runs on the calling thread, pinned in place, as [`detached`] runs a
+/// future.
 pub(crate) fn raced<T, Fut>(py: Python<'_>, token: Option<&Token>, fut: Fut) -> PyResult<T>
 where
     T: Send + 'static,
     Fut: Future<Output = Result<T, CoreError>> + Send + 'static,
 {
-    settled(py.detach(|| pull(&RUNTIME, token, fut)))
+    py.detach(|| pull(runtime(), token, fut)).map_err(py_err)
 }
 
 /// A cancel token for one query's long calls: passed as `cancel=` to the

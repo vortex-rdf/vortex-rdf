@@ -30,7 +30,7 @@ use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::{DictSnapshot, RowId, TermCode, VortexRdfStore};
+use crate::store::{DictSnapshot, RowId, Slot, TermCode, VortexRdfStore};
 
 pub(crate) use crate::store::view::{TAIL_FLATTEN_FLOOR, TAIL_MAX_CHUNKS};
 
@@ -659,7 +659,7 @@ impl VortexRdfStore {
         let Prepared::Codes(mut codes) = self.layout.prepare_pattern(pattern).await? else {
             return Ok(None);
         };
-        subject_runs::locate_subject_run(file, &mut codes, subject).await
+        subject_runs::locate_subject_run(file, &mut codes, Slot::Term(subject)).await
     }
 
     /// The index-child run the reference index's file resolution locates for

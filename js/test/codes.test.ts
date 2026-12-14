@@ -2,8 +2,25 @@
 // options, the chunk and batch iterables, and countQuadsMany.
 import { describe, test, expect } from 'vitest';
 import type { Quad, Term } from '@rdfjs/types';
-import type { ChunkOptions, CodeColumns, CodeKeep, Probe, ReadOptions } from '@vortex-rdf/vortex-rdf-store';
+import {
+    VortexRdfStore,
+    type ChunkOptions,
+    type CodeColumns,
+    type CodeKeep,
+    type Probe,
+    type ReadOptions,
+} from '@vortex-rdf/vortex-rdf-store';
 import { NEW_QUAD, columnArrays, df, drainChunks, ex, nquadsStore } from './support.js';
+
+/** What `call` throws: fails the test when it returns. */
+function thrownBy(call: () => unknown): unknown {
+    try {
+        call();
+    } catch (error) {
+        return error;
+    }
+    throw new Error('the call did not throw');
+}
 
 /** The rows of code columns as `[s, p, o, g]` tuples, in column order. */
 function codeRows(cols: CodeColumns): number[][] {
@@ -60,14 +77,14 @@ describe('matchCodes / termDict gates', () => {
         expect(store.getQuads(null, p1, null, null).length).toBe(3);
     });
 
-    test('TermDict edges: out-of-range decode and unknown encode are undefined', async () => {
+    test('TermDict edges: out-of-range decode is undefined, unknown encode is ABSENT', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
         expect(dict.decode(2 ** 31)).toBeUndefined();
-        expect(dict.encode('<http://example.org/nope>')).toBeUndefined();
+        expect(dict.encode('<http://example.org/nope>')).toBe(VortexRdfStore.ABSENT);
         // The default graph is the empty string in this vocabulary.
         expect(typeof dict.encode('')).toBe('number');
-        const code = dict.encode('<http://example.org/s1>')!;
+        const code = dict.encode('<http://example.org/s1>');
         expect(dict.decode(code)).toBe('<http://example.org/s1>');
     });
 
@@ -83,12 +100,38 @@ describe('matchCodes / termDict gates', () => {
         ];
         for (const [variant, stored] of spellings) {
             const code = dict.encode(stored);
-            expect(code, stored).toBeDefined();
+            expect(code, stored).not.toBe(VortexRdfStore.ABSENT);
             expect(dict.encode(variant), variant).toBe(code);
         }
-        // An absent variant is still `undefined`; a malformed term throws.
-        expect(dict.encode('http://example.org/nope')).toBeUndefined();
+        // An absent variant is still ABSENT; a malformed term throws.
+        expect(dict.encode('http://example.org/nope')).toBe(VortexRdfStore.ABSENT);
         expect(() => dict.encode('"unterminated')).toThrow(/Invalid input/);
+    });
+
+    test('a term the store lacks encodes to VortexRdfStore.ABSENT, which matches nothing', async () => {
+        // The largest code a JS number holds: past every dictionary.
+        expect(VortexRdfStore.ABSENT).toBe(Number.MAX_SAFE_INTEGER);
+        const store = await nquadsStore({ layout: 'dictionary' });
+        const dict = store.termDict()!;
+        const nope = dict.encode('<http://example.org/nope>');
+        expect(nope).toBe(VortexRdfStore.ABSENT);
+        expect(dict.decode(nope)).toBeUndefined();
+        // Bound unchecked, the answer reads as the term would: no quad holds
+        // it, at a position or in a keep.
+        expect(store.countQuads(nope, null, null, null)).toBe(0);
+        expect(store.matchCodes(null, null, nope, null)!.length).toBe(0);
+        expect(store.getQuads(null, nope, null, null)).toEqual([]);
+        expect(store.countQuads(null, null, null, null, { keep: { s: [nope] } })).toBe(0);
+        expect(store.countQuadsMany([[null, null, null, nope]])).toEqual([0]);
+        // A range ending one past it, at 2^53, holds it as the set does.
+        const pastAbsent = { start: nope, end: nope + 1 };
+        expect(store.countQuads(null, null, null, null, { keep: { s: pastAbsent } })).toBe(0);
+        const all = store.countQuads(null, null, null, null);
+        expect(store.countQuads(null, null, null, null, { keep: { s: { start: 0, end: nope + 1 } } })).toBe(all);
+        // Past that, a range's end is no code (2^53 + 2: a double rounds 2^53 + 1 down to 2^53).
+        expect(() => store.countQuads(null, null, null, null, { keep: { s: { start: 0, end: 2 ** 53 + 2 } } })).toThrow(
+            RangeError,
+        );
     });
 
     // Codes are u64 and cross as JS numbers, exact up to 2^53 - 1. A code
@@ -98,7 +141,7 @@ describe('matchCodes / termDict gates', () => {
     test('TermDict takes codes past u32::MAX without wrapping them', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
-        const code = dict.encode('<http://example.org/s1>')!;
+        const code = dict.encode('<http://example.org/s1>');
         expect(dict.decode(code)).toBe('<http://example.org/s1>');
         expect(dict.decode(2 ** 32 + code)).toBeUndefined();
         expect(dict.decode(2 ** 40 + code)).toBeUndefined();
@@ -147,27 +190,30 @@ describe('matchCodes / termDict gates', () => {
     test('keep, limit and offset narrow matchCodes and countQuads as filtering matchCodes() does', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const dict = store.termDict()!;
-        const code = (term: string) => dict.encode(term)!;
+        const code = (term: string) => dict.encode(term);
         const [p1c, p2c, p4c] = ['p1', 'p2', 'p4'].map((p) => code(`<http://example.org/${p}>`));
         const o1c = code('<http://example.org/o1>');
         const o2c = code('<http://example.org/o2>');
         const litc = code('"lit"');
         const all = codeRows(store.matchCodes()!);
-        // A two-element array is a half-open range [lo, hi); a Float64Array,
-        // or an array of any other length, is a set.
+        // An array or a Float64Array is a code set, whatever its length; an
+        // object { start, end } is the half-open code range [start, end).
         const cases: [CodeKeep, (row: number[]) => boolean][] = [
             [{ p: Float64Array.of(p1c, p2c) }, (r) => r[1] === p1c || r[1] === p2c],
             [{ o: Float64Array.of(litc, o2c) }, (r) => r[2] === litc || r[2] === o2c],
-            [{ o: [litc, o2c] }, (r) => litc <= r[2] && r[2] < o2c],
+            [{ o: [litc, o2c] }, (r) => r[2] === litc || r[2] === o2c],
+            [{ o: [o2c, litc] }, (r) => r[2] === litc || r[2] === o2c],
+            [{ o: { start: litc, end: o2c } }, (r) => litc <= r[2] && r[2] < o2c],
             [{ p: [p4c, p1c, p1c] }, (r) => r[1] === p1c || r[1] === p4c],
             [{ p: [p1c] }, (r) => r[1] === p1c],
-            [{ o: [o1c, o1c + 1] }, (r) => r[2] === o1c],
-            [{ o: [o1c + 1, o1c] }, () => false],
-            [{ s: [0, Number.MAX_SAFE_INTEGER] }, () => true],
+            [{ o: { start: o1c, end: o1c + 1 } }, (r) => r[2] === o1c],
+            [{ o: { start: o1c + 1, end: o1c } }, () => false],
+            [{ s: { start: 0, end: Number.MAX_SAFE_INTEGER } }, () => true],
+            [{ s: [0, Number.MAX_SAFE_INTEGER] }, (r) => r[0] === 0],
             [{ g: [code('')] }, (r) => r[3] === code('')],
             [{ s: [] }, () => false],
             [{ p: [2 ** 40] }, () => false],
-            [{ p: [p1c], o: [o1c, o1c + 1] }, (r) => r[1] === p1c && r[2] === o1c],
+            [{ p: [p1c], o: { start: o1c, end: o1c + 1 } }, (r) => r[1] === p1c && r[2] === o1c],
         ];
         for (const [keep, admits] of cases) {
             const want = all.filter(admits);
@@ -186,7 +232,7 @@ describe('matchCodes / termDict gates', () => {
         }
         // The keep applies to the pattern's match, and the window to the kept rows.
         const kept = all.filter((r) => r[1] === p1c && r[2] === o1c);
-        const narrowed: ReadOptions = { keep: { o: [o1c, o1c + 1] }, offset: 1, limit: 1 };
+        const narrowed: ReadOptions = { keep: { o: { start: o1c, end: o1c + 1 } }, offset: 1, limit: 1 };
         expect(codeRows(store.matchCodes(null, p1, null, null, narrowed)!)).toEqual(kept.slice(1, 2));
         expect(store.countQuads(null, p1, null, null, narrowed)).toBe(1);
     });
@@ -204,6 +250,12 @@ describe('matchCodes / termDict gates', () => {
             [{ keep: { p: [1.5] } }, RangeError],
             [{ keep: { p: Float64Array.of(NaN) } }, RangeError],
             [{ keep: { p: [0, 2 ** 53] } }, RangeError],
+            [{ keep: { p: { start: 1 } } }, TypeError],
+            [{ keep: { p: { start: 1, end: 2, step: 1 } } }, TypeError],
+            [{ keep: { p: { start: '1', end: 2 } } }, TypeError],
+            [{ keep: { p: { start: -1, end: 2 } } }, RangeError],
+            [{ keep: { p: { start: 0, end: 2 ** 53 + 2 } } }, RangeError],
+            [{ keep: { p: 1 } }, TypeError],
             [{ limit: -1 }, RangeError],
             [{ offset: 1.5 }, RangeError],
             [{ limit: '2' }, TypeError],
@@ -220,8 +272,8 @@ describe('matchCodes / termDict gates', () => {
 
     test('matchCodeChunks yields the columns asked for, narrowed as matchCodes narrows', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
-        const narrowings: ReadOptions[] = [{}, { keep: { o: [o1c, o1c + 1] } }, { limit: 2, offset: 1 }];
+        const o1c = store.termDict()!.encode('<http://example.org/o1>');
+        const narrowings: ReadOptions[] = [{}, { keep: { o: { start: o1c, end: o1c + 1 } } }, { limit: 2, offset: 1 }];
         for (const narrowing of narrowings) {
             const whole = store.matchCodes(null, null, null, null, narrowing)!;
             for (const batchRows of [1, 2, 8192]) {
@@ -269,12 +321,12 @@ describe('matchCodes / termDict gates', () => {
 
     test('matchCodesMany answers each probe in input order, as matchCodes does', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
+        const o1c = store.termDict()!.encode('<http://example.org/o1>');
         const probes: Probe[] = [
             [null, p1, null, null],
             ['http://example.org/s1', null, null, null],
             { s: ex('nobody') },
-            { p: p1, keep: { o: [o1c, o1c + 1] }, limit: 1, offset: 1 },
+            { p: p1, keep: { o: { start: o1c, end: o1c + 1 } }, limit: 1, offset: 1 },
             { s: ex('s2'), limit: 1 },
             {},
         ];
@@ -325,8 +377,8 @@ describe('matchCodes / termDict gates', () => {
             expect(store.countQuadsMany([]), layout).toEqual([]);
         }
         const store = await nquadsStore({ layout: 'dictionary' });
-        const o1c = store.termDict()!.encode('<http://example.org/o1>')!;
-        const kept: Probe = { keep: { o: [o1c, o1c + 1] } };
+        const o1c = store.termDict()!.encode('<http://example.org/o1>');
+        const kept: Probe = { keep: { o: { start: o1c, end: o1c + 1 } } };
         expect(store.countQuadsMany([kept, { ...kept, limit: 1 }])).toEqual([2, 1]);
         // On a store without codes, the first probe with a keep makes the call throw.
         const strings = await nquadsStore({ layout: 'default' });
@@ -334,36 +386,53 @@ describe('matchCodes / termDict gates', () => {
             .toThrow(/keep needs the Dictionary layout/);
     });
 
-    test('an aborted signal ends a chunk iteration and a batch at the next pull', async () => {
+    test('an aborted signal throws its reason at the next pull, which ends the iteration', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
         const chunking = new AbortController();
         const chunks = store.matchCodeChunks(null, null, null, null, { batchRows: 2, signal: chunking.signal })!;
         const iterator = chunks[Symbol.iterator]();
         expect(iterator.next().value.length).toBe(2);
-        chunking.abort();
+        const reason = new Error('stop reading');
+        chunking.abort(reason);
+        expect(thrownBy(() => iterator.next())).toBe(reason);
         for (let i = 0; i < 2; i++) expect(iterator.next()).toEqual({ done: true, value: undefined });
 
+        // Aborted with no reason given, the signal's own: an `AbortError`.
         const batching = new AbortController();
         const answers = store.matchCodesMany([{}, {}, {}], { signal: batching.signal })[Symbol.iterator]();
         expect(answers.next().done).toBe(false);
         batching.abort();
+        const error = thrownBy(() => answers.next());
+        expect(error).toBe(batching.signal.reason);
+        expect((error as DOMException).name).toBe('AbortError');
         expect(answers.next()).toEqual({ done: true, value: undefined });
+        // A `for…of` stops at the abort with the reason, not a short result.
+        const looping = new AbortController();
+        let pulled = 0;
+        expect(thrownBy(() => {
+            for (const chunk of store.matchCodeChunks(null, null, null, null, { batchRows: 1, signal: looping.signal })!) {
+                pulled += chunk.length;
+                looping.abort(reason);
+            }
+        })).toBe(reason);
+        expect(pulled).toBe(1);
         expect(() => store.matchCodesMany([{}], { signal: true } as unknown as { signal: AbortSignal }))
             .toThrow(TypeError);
     });
 
-    test('a signal aborted before the call returns a finished iterable, once the arguments are checked', async () => {
+    test('a signal aborted before the call makes it throw its reason, once the arguments are checked', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });
-        const signal = AbortSignal.abort();
-        const chunks = store.matchCodeChunks(null, null, null, null, { signal })![Symbol.iterator]();
-        expect(chunks.next()).toEqual({ done: true, value: undefined });
-        const answers = store.matchCodesMany([{}, [null, p1, null, null]], { signal })[Symbol.iterator]();
-        expect(answers.next()).toEqual({ done: true, value: undefined });
-        // The arguments are checked first, and `null` still means no codes.
+        const reason = new Error('never started');
+        const signal = AbortSignal.abort(reason);
+        expect(thrownBy(() => store.matchCodeChunks(null, null, null, null, { signal }))).toBe(reason);
+        expect(thrownBy(() => store.matchCodesMany([{}, [null, p1, null, null]], { signal }))).toBe(reason);
+        // The arguments are checked first.
         expect(() => store.matchCodeChunks(null, null, null, null, { batchRows: 0, signal })).toThrow(RangeError);
         expect(() => store.matchCodesMany([{ bogus: 1 } as unknown as Probe], { signal })).toThrow(TypeError);
+        // The signal is checked before a store without codes answers `null`.
         const strings = await nquadsStore({ layout: 'default' });
-        expect(strings.matchCodeChunks(null, null, null, null, { signal })).toBeNull();
+        expect(thrownBy(() => strings.matchCodeChunks(null, null, null, null, { signal }))).toBe(reason);
+        expect(thrownBy(() => strings.matchCodesMany([{}], { signal }))).toBe(reason);
     });
 
     test('an empty match yields no chunk', async () => {

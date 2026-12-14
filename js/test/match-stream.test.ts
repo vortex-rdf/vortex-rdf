@@ -1,9 +1,9 @@
 // match() read a chunk at a time: its stream yields the quads getQuads
 // returns, in getQuads' order, pulling them from a QuadChunks handle 8,192
 // rows at a time and only once the last chunk's quads are taken. The handle is
-// freed at the end, on an early exit, when a data listener throws and when
-// freeing the store fails the stream, and the stream reads the store as it was
-// when match was called.
+// freed at the end, on an early exit, when a data listener throws and when a
+// pull fails, and the stream reads the store as it was when match was called,
+// freed or mutated since.
 import { afterEach, describe, expect, test, vi, type MockInstance } from 'vitest';
 import type { Quad, Stream } from '@rdfjs/types';
 import { VortexRdfStore, type BuildOptions } from '@vortex-rdf/vortex-rdf-store';
@@ -55,8 +55,19 @@ function events(stream: Stream<Quad>, onData: () => void = () => {}) {
 }
 
 /** `match`'s stream with what the stream rules reach beyond `Stream<Quad>`:
- *  `destroy()`, the chunk of quads it buffers, and the store it reads. */
-type MatchStream = Stream<Quad> & { destroy(): MatchStream; _buffer: Quad[]; _store?: VortexRdfStore };
+ *  `destroy()` and the chunk of quads it buffers. */
+type MatchStream = Stream<Quad> & { destroy(): MatchStream; _buffer: Quad[] };
+
+/** Makes every `QuadChunks` pull after the first `pulls` throw `failure`:
+ *  a read that fails midway, which no wasm read does on its own. */
+function failPullsAfter(pulls: number, failure = new Error('the read failed')) {
+    const next = QuadChunks.prototype.next;
+    let pulled = 0;
+    return vi.spyOn(QuadChunks.prototype, 'next').mockImplementation(function (this: QuadChunks) {
+        if (pulled++ >= pulls) throw failure;
+        return next.call(this);
+    });
+}
 
 /** Runs the microtasks queued so far and those they queue, a few rounds deep:
  *  the stream's start, and the `end` or `error` it queues, are a round or
@@ -144,26 +155,26 @@ test('for await pulls a chunk at a time and frees the handle at the end and on a
 
     next.mockClear();
     free.mockClear();
-    const stream = store.match();
-    expect((stream as any)._store).toBe(store);
-    for await (const _ of stream as unknown as AsyncIterable<Quad>) break;
+    for await (const _ of store.match() as unknown as AsyncIterable<Quad>) break;
     expect(next).toHaveBeenCalledTimes(1);
     expect(free).toHaveBeenCalledTimes(1);
-    expect((stream as any)._store).toBeUndefined();
 });
 
-test('freeing the store mid-stream is an error event', async () => {
+test('a stream reads the store as it was once the store is freed', async () => {
     const free = vi.spyOn(QuadChunks.prototype, 'free');
-    const freed = { data: 0, ends: 0, errors: [expect.stringMatching(/VortexRdfStore .*freed/)] };
-
-    // Freed on the first quad: the rest of the chunk already pulled arrives.
+    // Freed on the first quad.
     const store = await chunkedStore();
-    let first = true;
-    const midway = await events(store.match(), () => {
-        if (first) store.free();
-        first = false;
+    const want = keys(store.getQuads());
+    const quads: Quad[] = [];
+    await new Promise((resolve, reject) => {
+        const stream = store.match();
+        stream.on('data', (quad: Quad) => {
+            if (quads.push(quad) === 1) store.free();
+        });
+        stream.on('end', resolve);
+        stream.on('error', reject);
     });
-    expect(midway).toEqual({ ...freed, data: 8192 });
+    expect(keys(quads)).toEqual(want);
     expect(free).toHaveBeenCalledTimes(1);
 
     // Freed before the first pull.
@@ -171,8 +182,24 @@ test('freeing the store mid-stream is an error event', async () => {
     const early = await chunkedStore();
     const stream = early.match();
     early.free();
-    expect(await events(stream)).toEqual(freed);
+    expect(keys(await collect(stream))).toEqual(want);
     expect(free).toHaveBeenCalledTimes(1);
+});
+
+test('a pull that fails is an error event, after the quads already pulled', async () => {
+    const free = vi.spyOn(QuadChunks.prototype, 'free');
+    const store = await chunkedStore();
+    const failed = { data: 0, ends: 0, errors: ['Error: the read failed'] };
+    failPullsAfter(1);
+    expect(await events(store.match())).toEqual({ ...failed, data: 8192 });
+    expect(free).toHaveBeenCalledTimes(1);
+    // A read that fails at once, as a code position on a store without codes does.
+    vi.restoreAllMocks();
+    const strings = await chunkedStore({ layout: 'default' });
+    expect(await events(strings.match(0))).toEqual({
+        ...failed,
+        errors: [expect.stringMatching(/^Error: .*a code slot needs the Dictionary layout/)],
+    });
 });
 
 test('a mutation during the iteration leaves the matched snapshot', async () => {
@@ -213,7 +240,6 @@ describe('the stream rules', () => {
         expect(earlyData).toBe(0);
         expect(next).not.toHaveBeenCalled();
         expect(free).toHaveBeenCalledTimes(1);
-        expect(early._store).toBeUndefined();
         expect(early.read()).toBeNull();
 
         // From a data listener: no data after it.
@@ -229,7 +255,6 @@ describe('the stream rules', () => {
         expect(data).toBe(10);
         expect(next).toHaveBeenCalledTimes(1);
         expect(free).toHaveBeenCalledTimes(1);
-        expect(midway._store).toBeUndefined();
         expect(ends).toEqual([]);
     });
 
@@ -258,7 +283,6 @@ describe('the stream rules', () => {
         }
         expect(uncaught).toEqual([thrown]);
         expect(free).toHaveBeenCalledTimes(1);
-        expect(stream._store).toBeUndefined();
         // Nothing follows: no other quad, chunk, end or error.
         expect(stream.read()).toBeNull();
         await microtasks();
@@ -311,45 +335,39 @@ describe('the stream rules', () => {
         const free = vi.spyOn(QuadChunks.prototype, 'free');
         const store = await chunkedStore();
         const stream = store.match() as MatchStream;
+        // The first chunk is pulled: the next pull fails.
+        failPullsAfter(1);
         let quads = 0;
         const loop = async () => {
-            for await (const _ of stream as unknown as AsyncIterable<Quad>) {
-                // The first chunk is pulled: the next pull fails.
-                if (quads++ === 0) store.free();
-            }
+            for await (const _ of stream as unknown as AsyncIterable<Quad>) quads++;
         };
-        await expect(loop()).rejects.toThrow(/VortexRdfStore .*freed/);
+        await expect(loop()).rejects.toThrow('the read failed');
         expect(quads).toBe(8192);
         expect(free).toHaveBeenCalledTimes(1);
-        expect(stream._store).toBeUndefined();
     });
 
-    test('the stream drops its store and its last chunk at the end, on an error and on destroy()', async () => {
+    test('the stream drops its last chunk at the end, on an error and on destroy()', async () => {
         const store = await chunkedStore();
 
         const ended = store.match() as MatchStream;
-        expect(ended._store).toBe(store);
         expect(await readEvents(ended)).toHaveLength(CHUNKED_ROWS);
-        expect(ended._store).toBeUndefined();
         expect(ended._buffer).toHaveLength(0);
         expect(ended.read()).toBeNull();
 
         const destroyed = store.match() as MatchStream;
         expect(destroyed.read()).not.toBeNull();
         destroyed.destroy();
-        expect(destroyed._store).toBeUndefined();
         expect(destroyed._buffer).toHaveLength(0);
         expect(destroyed.read()).toBeNull();
 
-        // The store freed after the first chunk: the next pull fails.
+        // The first chunk is pulled: the next pull fails.
         const failed = store.match() as MatchStream;
+        failPullsAfter(1);
         expect(failed.read()).not.toBeNull();
-        store.free();
         let rest = 0;
         while (failed.read() !== null) rest++;
         expect(rest).toBe(8191);
         await new Promise((resolve) => failed.on('error', resolve));
-        expect(failed._store).toBeUndefined();
         expect(failed._buffer).toHaveLength(0);
         expect(failed.read()).toBeNull();
     });

@@ -1,5 +1,5 @@
 """Batch probes: answered in input order through a bounded window of
-probes in flight, and a failing probe raises its error (`tests/batch.rs`
+probes in flight, and a failing probe raises its error (`pull/tests/batch.rs`
 pins that it stops the rest)."""
 
 import sys

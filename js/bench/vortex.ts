@@ -6,10 +6,10 @@
 // loading that one through the package entry.
 //
 // Loaded the way entry/node.js loads pkg/web: init with the wasm bytes,
-// because Node's fetch does not speak file: URLs, then pin each store to the
-// iterables over it. Both modules are imported through computed specifiers,
-// so TypeScript resolves neither: pkg/bench need not exist for `npm run
-// typecheck`, which types it as the published build, the same API.
+// because Node's fetch does not speak file: URLs. The module is imported
+// through a computed specifier, so TypeScript does not resolve it: pkg/bench
+// need not exist for `npm run typecheck`, which types it as the published
+// build, the same API.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -32,11 +32,6 @@ const bindings = (await import(new URL('../pkg/bench/vortex_rdf.js', import.meta
 export const vortexWasm = await bindings.default({
     module_or_path: readFileSync(fileURLToPath(new URL('../pkg/bench/vortex_rdf_bg.wasm', import.meta.url))),
 });
-
-const { pinStoresToIterables } = (await import(new URL('../entry/pin.js', import.meta.url).href)) as {
-    pinStoresToIterables(store: Bindings['VortexRdfStore']): void;
-};
-pinStoresToIterables(bindings.VortexRdfStore);
 
 export const VortexRdfStore = bindings.VortexRdfStore;
 export type VortexRdfStore = PublishedStore;

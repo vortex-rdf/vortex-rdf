@@ -12,22 +12,23 @@ use super::{LayoutStrategy, ResolvedLayout, typed_object};
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::store::schema::{
-    COL_O_DATATYPE, COL_O_KIND, COL_O_LANG, COL_O_VALUE, QuadColumn, TermCode,
+    COL_O_DATATYPE, COL_O_KIND, COL_O_LANG, COL_O_VALUE, QuadColumn, Slot, TermCode,
 };
 
-/// A quad pattern: the four term positions, each bound or free, as one value
-/// through every stage of a match. The fast paths clear the components they
-/// resolve, and whatever is still bound afterwards is exactly what the
-/// residual filter must compare.
+/// A quad pattern: the four positions, each free or bound to a term or a
+/// term's code ([`Slot`]), as one value through every stage of a match. The
+/// fast paths clear the components they resolve, and whatever is still
+/// bound afterwards is exactly what the residual filter must compare.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct QuadPattern<'a> {
-    pub(crate) subject: Option<&'a NamedOrBlankNode>,
-    pub(crate) predicate: Option<&'a NamedNode>,
-    pub(crate) object: Option<&'a Term>,
-    pub(crate) graph: Option<&'a GraphName>,
+    pub(crate) subject: Option<Slot<&'a NamedOrBlankNode>>,
+    pub(crate) predicate: Option<Slot<&'a NamedNode>>,
+    pub(crate) object: Option<Slot<&'a Term>>,
+    pub(crate) graph: Option<Slot<&'a GraphName>>,
 }
 
 impl<'a> QuadPattern<'a> {
+    /// The pattern binding these terms.
     pub(crate) fn new(
         subject: Option<&'a NamedOrBlankNode>,
         predicate: Option<&'a NamedNode>,
@@ -35,11 +36,17 @@ impl<'a> QuadPattern<'a> {
         graph: Option<&'a GraphName>,
     ) -> Self {
         Self {
-            subject,
-            predicate,
-            object,
-            graph,
+            subject: subject.map(Slot::Term),
+            predicate: predicate.map(Slot::Term),
+            object: object.map(Slot::Term),
+            graph: graph.map(Slot::Term),
         }
+    }
+
+    /// Whether a bound position is a code, which only a term dictionary
+    /// resolves.
+    pub(crate) fn binds_codes(&self) -> bool {
+        self.bound_roles().any(|term| term.code().is_some())
     }
 
     /// Whether any component is still bound, i.e. whether a residual filter
@@ -99,71 +106,78 @@ impl<'a> QuadPattern<'a> {
 /// [`LazyRowIds::matched_pattern`](crate::store::indexes::LazyRowIds::matched_pattern)).
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedQuadPattern {
-    subject: Option<NamedOrBlankNode>,
-    predicate: Option<NamedNode>,
-    object: Option<Term>,
-    graph: Option<GraphName>,
+    subject: Option<Slot<NamedOrBlankNode>>,
+    predicate: Option<Slot<NamedNode>>,
+    object: Option<Slot<Term>>,
+    graph: Option<Slot<GraphName>>,
 }
 
 impl OwnedQuadPattern {
-    /// `pattern`'s terms, owned.
+    /// `pattern`'s slots, their terms owned.
     pub(crate) fn of(pattern: QuadPattern<'_>) -> Self {
         Self {
-            subject: pattern.subject.cloned(),
-            predicate: pattern.predicate.cloned(),
-            object: pattern.object.cloned(),
-            graph: pattern.graph.cloned(),
+            subject: pattern.subject.map(Slot::cloned),
+            predicate: pattern.predicate.map(Slot::cloned),
+            object: pattern.object.map(Slot::cloned),
+            graph: pattern.graph.map(Slot::cloned),
         }
     }
 
     /// One pattern binding what this one and `other` bind: each role bound
-    /// by either, to its term. `None` when the two bind a role to different
-    /// terms: no quad holds both, but whether the layout spells them alike
-    /// is the match's to decide, so the caller matches them one after the
-    /// other.
+    /// by either, to its slot. `None` when the two bind a role to different
+    /// slots (two terms, two codes, or a term and a code): no quad holds two
+    /// different terms, but whether the layout spells them alike, or a code
+    /// codes the term, is the match's to decide, so the caller matches them
+    /// one after the other.
     pub(crate) fn and<'a>(&'a self, other: QuadPattern<'a>) -> Option<QuadPattern<'a>> {
         fn both<'a, T: PartialEq>(
-            mine: &'a Option<T>,
-            theirs: Option<&'a T>,
-        ) -> Option<Option<&'a T>> {
-            match (mine.as_ref(), theirs) {
+            mine: &'a Option<Slot<T>>,
+            theirs: Option<Slot<&'a T>>,
+        ) -> Option<Option<Slot<&'a T>>> {
+            match (mine.as_ref().map(Slot::as_ref), theirs) {
                 (Some(a), Some(b)) if a != b => None,
                 (a, b) => Some(a.or(b)),
             }
         }
-        Some(QuadPattern::new(
-            both(&self.subject, other.subject)?,
-            both(&self.predicate, other.predicate)?,
-            both(&self.object, other.object)?,
-            both(&self.graph, other.graph)?,
-        ))
+        Some(QuadPattern {
+            subject: both(&self.subject, other.subject)?,
+            predicate: both(&self.predicate, other.predicate)?,
+            object: both(&self.object, other.object)?,
+            graph: both(&self.graph, other.graph)?,
+        })
     }
 }
 
-/// A bound term of a quad pattern, tagged with the role it occupies.
+/// A bound position of a quad pattern, a term or its code ([`Slot`]),
+/// tagged with the role it occupies.
 ///
-/// Carrying the role with the term is what makes [`PatternCodes`] safe to share
-/// across the match: a probe cannot be attributed to the wrong role, because
-/// there is no way to name one separately from its term.
+/// Carrying the role with the slot is what makes [`PatternCodes`] safe to
+/// share across the match: a probe cannot be attributed to the wrong role,
+/// because there is no way to name one separately from its slot.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TermRef<'a> {
-    Subject(&'a NamedOrBlankNode),
-    Predicate(&'a NamedNode),
-    Object(&'a Term),
-    Graph(&'a GraphName),
+    Subject(Slot<&'a NamedOrBlankNode>),
+    Predicate(Slot<&'a NamedNode>),
+    Object(Slot<&'a Term>),
+    Graph(Slot<&'a GraphName>),
 }
 
-/// The term's N-Triples form, as the columns store it: the default graph
+/// A term's N-Triples form, as the columns store it: the default graph
 /// renders as the empty string the `g` column holds, not as oxrdf's own
-/// `Display` writes it (`DEFAULT`).
+/// `Display` writes it (`DEFAULT`). A code renders as `code N`, for
+/// messages: no column stores that form, and no search is made for it.
 impl std::fmt::Display for TermRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TermRef::Subject(s) => write!(f, "{s}"),
-            TermRef::Predicate(p) => write!(f, "{p}"),
-            TermRef::Object(o) => write!(f, "{o}"),
-            TermRef::Graph(GraphName::DefaultGraph) => Ok(()),
-            TermRef::Graph(g) => write!(f, "{g}"),
+        match *self {
+            TermRef::Subject(Slot::Term(s)) => write!(f, "{s}"),
+            TermRef::Predicate(Slot::Term(p)) => write!(f, "{p}"),
+            TermRef::Object(Slot::Term(o)) => write!(f, "{o}"),
+            TermRef::Graph(Slot::Term(GraphName::DefaultGraph)) => Ok(()),
+            TermRef::Graph(Slot::Term(g)) => write!(f, "{g}"),
+            TermRef::Subject(Slot::Code(code))
+            | TermRef::Predicate(Slot::Code(code))
+            | TermRef::Object(Slot::Code(code))
+            | TermRef::Graph(Slot::Code(code)) => write!(f, "code {code}"),
         }
     }
 }
@@ -179,10 +193,23 @@ impl TermRef<'_> {
         }
     }
 
-    /// Render into `out`, which is cleared first: the allocation-free form of
-    /// [`Display`](std::fmt::Display), which defines what is written.
+    /// The code the position binds, when it binds one rather than a term.
+    pub(crate) fn code(&self) -> Option<TermCode> {
+        match self {
+            TermRef::Subject(slot) => slot.code(),
+            TermRef::Predicate(slot) => slot.code(),
+            TermRef::Object(slot) => slot.code(),
+            TermRef::Graph(slot) => slot.code(),
+        }
+    }
+
+    /// Render a term into `out`, which is cleared first: the allocation-free
+    /// form of [`Display`](std::fmt::Display), which defines what is written.
+    /// Never a code's: the prelude takes a code as its own resolution and
+    /// refuses one under a layout without a dictionary.
     fn write_nt(&self, out: &mut String) {
         use std::fmt::Write as _;
+        debug_assert!(self.code().is_none(), "{self} has no N-Triples form");
         out.clear();
         write!(out, "{self}").expect("writing to a String cannot fail");
     }
@@ -239,6 +266,17 @@ impl PatternCodes {
             roles: [None; 4],
             scratch: String::new(),
             layout,
+        }
+    }
+
+    /// Take each code slot of `pattern` as its role's resolution: a code is
+    /// its own, with no render and no search. What the prelude does first,
+    /// so only term slots reach the dictionary.
+    fn take_codes(&mut self, pattern: QuadPattern<'_>) {
+        for term in pattern.bound_roles() {
+            if let Some(code) = term.code() {
+                self.roles[term.role().index()] = Some(Some(code));
+            }
         }
     }
 
@@ -355,7 +393,7 @@ impl PatternCodes {
         let typed_object = self.layout == LayoutStrategy::TypedObject;
         let mut eqs: Vec<(&'static str, Scalar)> = Vec::new();
         for term in pattern.bound_roles() {
-            if typed_object && let TermRef::Object(object) = term {
+            if typed_object && let TermRef::Object(Slot::Term(object)) = term {
                 let (kind, value, dt, lang) = typed_object::decompose_object(object);
                 eqs.push((COL_O_KIND, Scalar::from(kind)));
                 eqs.push((COL_O_VALUE, Scalar::from(value.as_str())));
@@ -412,7 +450,13 @@ impl ResolvedLayout {
     pub(crate) async fn prepare_pattern(&self, pattern: QuadPattern<'_>) -> Result<Prepared> {
         let mut codes = PatternCodes::new(self.strategy());
         if let ResolvedLayout::Dictionary(access) = self {
+            codes.take_codes(pattern);
             access.resolve_pattern(pattern, &mut codes).await?;
+        } else if pattern.binds_codes() {
+            return Err(VortexRdfError::InvalidOperation(format!(
+                "a {} store has no term dictionary to resolve a code with",
+                self.strategy()
+            )));
         }
         Ok(if codes.provably_empty(pattern) {
             Prepared::Empty
@@ -448,14 +492,18 @@ mod tests {
             panic!("every term is in the dictionary");
         };
         for term in [
-            TermRef::Subject(s),
-            TermRef::Predicate(p),
-            TermRef::Object(o),
+            TermRef::Subject(Slot::Term(s)),
+            TermRef::Predicate(Slot::Term(p)),
+            TermRef::Object(Slot::Term(o)),
         ] {
             assert!(codes.probe_code(term).unwrap().is_some(), "{term}");
         }
         let graph = GraphName::DefaultGraph;
-        assert!(codes.probe_code(TermRef::Graph(&graph)).is_err());
+        assert!(
+            codes
+                .probe_code(TermRef::Graph(Slot::Term(&graph)))
+                .is_err()
+        );
     }
 
     /// A witness prepared under the Dictionary layout answers a probe for a
@@ -472,7 +520,7 @@ mod tests {
         ));
 
         assert_eq!(
-            codes.resolve(TermRef::Subject(&subject), |_| Some(7)),
+            codes.resolve(TermRef::Subject(Slot::Term(&subject)), |_| Some(7)),
             Some(7)
         );
         match codes.constraints(pattern).unwrap() {

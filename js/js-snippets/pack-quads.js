@@ -30,7 +30,7 @@ export function packQuads(quads, start = 0, end = quads.length) {
         buf = nb;
         view = new DataView(buf.buffer);
     };
-    const invalid = (i) => new Error(`Invalid quad object at index ${i}`);
+    const invalid = (i) => new TypeError(`Invalid quad object at index ${i}`);
     const u32 = (v) => { ensure(4); view.setUint32(pos, v, true); pos += 4; };
     // A value, language or datatype IRI that is not a string makes the quad
     // malformed; TextEncoder would throw its own TypeError for it in Node and

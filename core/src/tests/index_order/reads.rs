@@ -669,10 +669,7 @@ async fn point_sized_served_reads_bind_nothing() {
     ] {
         assert!(served_component(&view).is_some(), "{shape}: served");
         let bound = view.debug_bound_exprs().unwrap();
-        view.code_columns_gathered()
-            .await
-            .unwrap()
-            .expect("a Dictionary view's codes");
+        view.code_columns_gathered().await.unwrap();
         collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
         collect_row_chunks(&view, 64).await;
         assert_eq!(

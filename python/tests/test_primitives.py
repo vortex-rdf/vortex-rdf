@@ -25,18 +25,38 @@ def _terms(term_dict):
 def test_encode_is_spelling_tolerant(dictionary_store):
     term_dict = dictionary_store.term_dict()
     alice = term_dict.encode("<http://ex.org/alice>")
-    assert alice is not None
+    assert alice != VortexRdfStore.ABSENT
     assert term_dict.encode("http://ex.org/alice") == alice
     plain = term_dict.encode('"Alice"')
     assert term_dict.encode(f'"Alice"^^<{XSD}string>') == plain
-    assert term_dict.encode('"Bob"@EN') == term_dict.encode('"Bob"@en') is not None
+    assert term_dict.encode('"Bob"@EN') == term_dict.encode('"Bob"@en') != VortexRdfStore.ABSENT
     assert term_dict.encode("") == term_dict.encode("default") == term_dict.encode("[]") == 0
-    assert term_dict.encode("_:b0") is not None
-    assert term_dict.encode("<http://ex.org/nobody>") is None
-    assert term_dict.encode('"Alice"@fr') is None
+    assert term_dict.encode("_:b0") != VortexRdfStore.ABSENT
+    assert term_dict.encode("<http://ex.org/nobody>") == VortexRdfStore.ABSENT
+    assert term_dict.encode('"Alice"@fr') == VortexRdfStore.ABSENT
     for malformed in ['"unterminated', "<no closing", '"x"^^', '"x"@']:
         with pytest.raises(ValueError):
             term_dict.encode(malformed)
+
+
+def test_a_term_the_store_lacks_encodes_to_absent_which_matches_nothing(dictionary_store):
+    # Java's `VortexRdfStore.ABSENT` too: past every dictionary.
+    assert VortexRdfStore.ABSENT == 2**63 - 1
+    term_dict = dictionary_store.term_dict()
+    nobody = term_dict.encode("<http://ex.org/nobody>")
+    assert nobody == VortexRdfStore.ABSENT
+    assert term_dict.encode_many(["<http://ex.org/nobody>", "<http://ex.org/alice>"]) == [
+        VortexRdfStore.ABSENT,
+        term_dict.encode("<http://ex.org/alice>"),
+    ]
+    assert term_dict.decode(nobody) is None
+    # Bound unchecked, the answer reads as the term would: no quad holds it,
+    # at a position or in a keep.
+    assert dictionary_store.count_quads(s=nobody) == 0
+    assert u64_rows(dictionary_store.match_codes(o=nobody)) == []
+    assert dictionary_store.get_quads(p=nobody) == []
+    assert dictionary_store.count_quads(keep={"s": [nobody]}) == 0
+    assert dictionary_store.count_quads_many([(None, None, None, nobody)]) == [0]
 
 
 def test_encode_many_matches_encode(dictionary_store):

@@ -875,7 +875,7 @@ def test_normalized_datatypes_are_undecided_under_str(tmp_path):
         term_dict = VortexRdfStore(out, in_memory=in_memory).term_dict()
         assert term_dict.file_backed == (not in_memory)
         coded = term_dict.encode_many(normalized + [plain, tagged, gyear, unknown])
-        assert None not in coded
+        assert VortexRdfStore.ABSENT not in coded
         universe = set(coded)  # the dictionary also holds the subject and predicate IRIs
         lits = set(coded[: len(normalized)])
         texts = {coded[-4], coded[-3]}  # plain, tagged: strings, whatever the option
