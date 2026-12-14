@@ -259,7 +259,7 @@ impl VortexRdfStore {
     // the chunk shape.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, batch_rows=65536,
+        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, batch_rows=8192,
         cancel=None
     ))]
     fn iter_quads(
@@ -401,7 +401,7 @@ impl VortexRdfStore {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0,
-        columns=every_column(), batch_rows=65536, cancel=None
+        columns=every_column(), batch_rows=8192, cancel=None
     ))]
     fn match_column_chunks(
         &self,
@@ -506,7 +506,7 @@ impl VortexRdfStore {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0,
-        columns=every_column(), batch_rows=65536, cancel=None
+        columns=every_column(), batch_rows=8192, cancel=None
     ))]
     fn match_code_chunks(
         &self,

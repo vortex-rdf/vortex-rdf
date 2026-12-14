@@ -482,7 +482,7 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> Optional[CodeChunks]:
         """`match_codes` in chunks: an iterator (`CodeChunks`) of at most
@@ -566,7 +566,7 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> QuadIterator:
         """`get_quads` as an iterator (`QuadIterator`): the same rows, order and spelling, read
@@ -620,7 +620,7 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> ColumnChunks:
         """`match_columns` in chunks: an iterator (`ColumnChunks`) of at most
