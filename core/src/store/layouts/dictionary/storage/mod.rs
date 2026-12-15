@@ -3,6 +3,7 @@
 //! (FSST-compressed in windows) or adopted from a written term column, and
 //! written as the `dictionary` child with its windows' zone-map bounds.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -48,12 +49,11 @@ const DICT_CHUNK_ROWS: usize = 64 * 1024;
 /// canonicalized to plaintext.
 pub(super) struct ResidentChunks {
     chunks: Vec<TermChunk>,
-    /// `starts[i]` = global index of chunk i's first term; ascending.
-    starts: Vec<usize>,
+    /// Where each chunk starts, by which a global index finds its chunk.
+    starts: ChunkStarts,
     /// Each chunk's first and last term, decoded when the column is put
     /// together (two reads a chunk); none for an empty column.
     bounds: Vec<ChunkBounds>,
-    len: usize,
 }
 
 /// A chunk's first and last term, decoded.
@@ -152,11 +152,87 @@ impl TermChunk {
     }
 }
 
-/// The chunk holding global index `i` of chunks starting at `starts`
-/// (ascending, `starts[0] == 0`), and `i` local to that chunk.
-pub(super) fn chunk_of(starts: &[usize], i: usize) -> (usize, usize) {
-    let chunk = starts.partition_point(|&s| s <= i) - 1;
-    (chunk, i - starts[chunk])
+/// Where each chunk of a term column starts, by which a global index finds
+/// the chunk holding it: by one shift when the chunks are windows of a
+/// power of two of terms (a built dictionary's, resident or as written),
+/// else by a binary search of the starts.
+pub(super) struct ChunkStarts {
+    /// `starts[c]` = global index of chunk c's first term, ascending from 0,
+    /// and one entry more, the column's length, where the last chunk ends.
+    starts: Vec<usize>,
+    /// The length every chunk but the last holds, and the last at most. A
+    /// lone chunk is its own window; chunks of uneven length, and an empty
+    /// column, have none.
+    window: Option<NonZeroUsize>,
+    /// `Some(s)` when chunk `c` holds the indices from `c << s` up to
+    /// `(c + 1) << s`, the last chunk cut at the column's length: windows of
+    /// a power of two of terms, or a lone chunk.
+    shift: Option<u32>,
+}
+
+impl ChunkStarts {
+    /// The starts of chunks of `lens` terms each, in column order.
+    pub(super) fn new(lens: impl IntoIterator<Item = usize>) -> Self {
+        let mut at = 0usize;
+        let mut starts = vec![0];
+        starts.extend(lens.into_iter().map(|n| {
+            at += n;
+            at
+        }));
+        let window = uniform_window(&starts);
+        let shift = window.and_then(|w| match starts.len() {
+            // One chunk: every index shifts to it past its length's bits.
+            2 => Some(w.get().next_power_of_two().trailing_zeros()),
+            _ => w.is_power_of_two().then(|| w.trailing_zeros()),
+        });
+        Self {
+            starts,
+            window,
+            shift,
+        }
+    }
+
+    /// The length every chunk but the last holds, and the last at most.
+    pub(super) fn window(&self) -> Option<NonZeroUsize> {
+        self.window
+    }
+
+    /// The column's length.
+    pub(super) fn len(&self) -> usize {
+        *self.starts.last().expect("the starts end with the length")
+    }
+
+    /// The chunk holding global index `i`, below the column's length, and
+    /// `i` local to that chunk.
+    #[inline]
+    pub(super) fn chunk_of(&self, i: usize) -> (usize, usize) {
+        match self.shift {
+            Some(s) => (i >> s, i & ((1 << s) - 1)),
+            None => {
+                // The length after the last start is above every index,
+                // and an empty chunk starts where the next one does.
+                let chunk = self.starts.partition_point(|&s| s <= i) - 1;
+                (chunk, i - self.starts[chunk])
+            }
+        }
+    }
+
+    /// Chunk `c`'s global indices.
+    #[inline]
+    pub(super) fn span(&self, c: usize) -> Range<usize> {
+        self.starts[c]..self.starts[c + 1]
+    }
+}
+
+/// The length every chunk of `starts` but the last holds, and the last at
+/// most; a lone chunk is its own window, and chunks of uneven length or
+/// none have none.
+fn uniform_window(starts: &[usize]) -> Option<NonZeroUsize> {
+    let mut lens = starts.windows(2).map(|w| w[1] - w[0]);
+    let last = lens.next_back()?;
+    let window = lens.next().unwrap_or(last);
+    let uniform = last <= window && lens.all(|n| n == window);
+    uniform.then(|| NonZeroUsize::new(window)).flatten()
 }
 
 /// Whether every IRI of the sorted terms `plain` (the run of terms starting
@@ -178,13 +254,8 @@ impl ResidentChunks {
     /// one only alone.
     fn new(chunks: Vec<TermChunk>) -> Self {
         debug_assert!(!chunks.is_empty(), "a term column holds at least one chunk");
-        let mut starts = Vec::with_capacity(chunks.len());
-        let mut len = 0usize;
-        for chunk in &chunks {
-            starts.push(len);
-            len += chunk.len();
-        }
-        let bounds = if len == 0 {
+        let starts = ChunkStarts::new(chunks.iter().map(TermChunk::len));
+        let bounds = if starts.len() == 0 {
             Vec::new()
         } else {
             debug_assert!(chunks.iter().all(|chunk| chunk.len() > 0), "an empty chunk");
@@ -201,12 +272,11 @@ impl ResidentChunks {
             chunks,
             starts,
             bounds,
-            len,
         }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.starts.len()
     }
 
     /// Chunk `w`.
@@ -215,17 +285,11 @@ impl ResidentChunks {
         &self.chunks[w]
     }
 
-    /// The chunk holding global index `i`, and `i` local to it. A
-    /// one-chunk column answers without searching the start table.
+    /// The chunk holding global index `i`, and `i` local to it.
     #[inline]
     fn chunk_at(&self, i: usize) -> (&TermChunk, usize) {
-        match self.chunks.as_slice() {
-            [only] => (only, i),
-            chunks => {
-                let (chunk, local) = chunk_of(&self.starts, i);
-                (&chunks[chunk], local)
-            }
-        }
+        let (chunk, local) = self.starts.chunk_of(i);
+        (&self.chunks[chunk], local)
     }
 
     /// Term `i`'s bytes: borrowed from a canonical chunk, or decoded into
@@ -247,7 +311,7 @@ impl ResidentChunks {
         DictCursor {
             store: self,
             chunk: first,
-            rows: 0..first.len(),
+            rows: self.starts.span(0),
             scratch: Vec::new(),
         }
     }
@@ -264,7 +328,8 @@ impl WindowBounds for ResidentChunks {
     }
 
     fn extent(&self, w: usize) -> (usize, usize) {
-        (self.starts[w], self.chunks[w].len())
+        let span = self.starts.span(w);
+        (span.start, span.len())
     }
 }
 
@@ -576,9 +641,9 @@ impl DictCursor<'_> {
     fn seek(&mut self, i: usize) {
         observe!(ChunkSought);
         let store = self.store;
-        let (chunk, _) = chunk_of(&store.starts, i);
+        let (chunk, _) = store.starts.chunk_of(i);
         self.chunk = &store.chunks[chunk];
-        self.rows = store.starts[chunk]..store.starts[chunk] + self.chunk.len();
+        self.rows = store.starts.span(chunk);
     }
 
     /// Term `i` as a `&str`, borrowed like [`bytes_at`](Self::bytes_at) and
@@ -692,13 +757,8 @@ impl TermDictionary {
     /// for chunks of uneven length (adopted from a foreign file), which are
     /// written without a zone map. A single chunk is its own window; an empty
     /// dictionary has none.
-    pub(crate) fn uniform_window(&self) -> Option<std::num::NonZeroUsize> {
-        let (last, rest) = self.terms.chunks.split_last()?;
-        let window = rest.first().map_or(last.len(), TermChunk::len);
-        let uniform = rest.iter().all(|chunk| chunk.len() == window) && last.len() <= window;
-        uniform
-            .then(|| std::num::NonZeroUsize::new(window))
-            .flatten()
+    pub(crate) fn uniform_window(&self) -> Option<NonZeroUsize> {
+        self.terms.starts.window()
     }
 }
 

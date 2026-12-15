@@ -42,7 +42,7 @@ use crate::store::schema::TermCode;
 
 use self::cache::WindowCache;
 use super::predicates::{KindRanges, TermPredicate};
-use super::storage::{TermChunk, chunk_of};
+use super::storage::{ChunkStarts, TermChunk};
 use super::term_dict::{
     CodeSpace, TermDictionary, check_candidates, check_code, decide_iris, iri_prefix_to_decide,
     kind_verdicts, prefix_range_from, prefix_successor, split_verdicts, tolerant_fallback,
@@ -72,8 +72,8 @@ struct Windows {
     /// The child's layout reader, for the transient whole-column lift.
     reader: vortex_layout::LayoutReaderRef,
     windows: Vec<Window>,
-    /// `starts[i]` = `windows[i].start`, ascending (for [`chunk_of`]).
-    starts: Vec<usize>,
+    /// Where each window starts, by which a rank finds its window.
+    starts: ChunkStarts,
     code_space: CodeSpace,
     /// Where the leaves' segments are read from: over a mapped file, the map.
     source: Arc<dyn SegmentSource>,
@@ -257,7 +257,7 @@ impl FileBackedDict {
         // One scratch, carried from window to window.
         let mut scratch = Vec::new();
         while at < codes.len() {
-            let (w, _) = chunk_of(&inner.starts, rank(codes[at]));
+            let (w, _) = inner.starts.chunk_of(rank(codes[at]));
             let window = &inner.windows[w];
             let end = window.start + window.rows;
             let run = codes[at..].partition_point(|&code| rank(code) < end);
@@ -322,9 +322,8 @@ impl FileBackedDict {
             match inner.code_space.rank_of(code) {
                 Some(rank) => {
                     if !ranks.contains(&rank) {
-                        (w, _) = chunk_of(&inner.starts, rank);
-                        let window = &inner.windows[w];
-                        ranks = window.start..window.start + window.rows;
+                        (w, _) = inner.starts.chunk_of(rank);
+                        ranks = inner.starts.span(w);
                     }
                     lo = lo.min(w);
                     hi = hi.max(w + 1);
@@ -566,7 +565,7 @@ impl FileBackedDict {
     /// The rank of each window's first term, ascending.
     #[cfg(test)]
     pub(crate) fn debug_window_starts(&self) -> Vec<usize> {
-        self.0.starts.clone()
+        self.0.windows.iter().map(|window| window.start).collect()
     }
 
     /// Windows asked for since the handle opened, from the cache or not.

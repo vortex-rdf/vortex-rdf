@@ -11,7 +11,7 @@ use crate::observe::observe;
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
-use super::super::storage::{TermChunk, chunk_of};
+use super::super::storage::TermChunk;
 use super::super::term_dict::check_code;
 use super::cache::WindowCache;
 use super::{FileBackedDict, Windows};
@@ -101,13 +101,12 @@ impl HeldWindows<'_> {
     }
 
     /// Move `cursor` to the window holding `rank`.
-    #[cold]
+    #[inline]
     fn seek(&self, rank: usize, cursor: &mut HeldCursor) {
         observe!(ChunkSought);
-        let (w, _) = chunk_of(&self.dict.starts, rank);
-        let window = &self.dict.windows[w];
+        let (w, _) = self.dict.starts.chunk_of(rank);
         cursor.window = w;
-        cursor.ranks = window.start..window.start + window.rows;
+        cursor.ranks = self.dict.starts.span(w);
     }
 
     /// Whether the hold gave up on a window.

@@ -23,7 +23,7 @@ use crate::store::array::StrColReader;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::zone_stats::zone_map::ExactZoneMap;
 
-use super::super::storage::{COL_DICT_TERM, TermChunk};
+use super::super::storage::{COL_DICT_TERM, ChunkStarts, TermChunk};
 use super::super::term_dict::{CodeSpace, next_dictionary_id};
 use super::cache::{WINDOW_CACHE_BYTES, WindowCache};
 use super::{FileBackedDict, Window, Windows};
@@ -94,10 +94,8 @@ impl FileBackedDict {
             ));
         }
         let mut windows = Vec::with_capacity(leaves.len());
-        let mut starts = Vec::with_capacity(leaves.len());
         let mut start = 0usize;
         for ((layout, rows), (first, last)) in leaves.into_iter().zip(bounds) {
-            starts.push(start);
             windows.push(Window {
                 layout,
                 start,
@@ -107,6 +105,7 @@ impl FileBackedDict {
             });
             start += rows;
         }
+        let starts = ChunkStarts::new(windows.iter().map(|window| window.rows));
         Ok(Some(Self(Arc::new(Windows {
             id: next_dictionary_id(),
             reader,
