@@ -307,9 +307,20 @@ impl TermDict {
 }
 
 /// A term predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
-/// `arg` and options, checked when it is built. Immutable.
+/// `arg` and options, checked when it is built. Immutable; it keeps its
+/// arguments as given, readable, so a recorded call can be built again.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermPredicate {
+    #[pyo3(get)]
+    kind: String,
+    #[pyo3(get)]
+    arg: String,
+    #[pyo3(get)]
+    flags: String,
+    #[pyo3(get)]
+    case: Option<String>,
+    #[pyo3(get)]
+    as_str: bool,
     predicate: CorePredicate,
 }
 
@@ -321,7 +332,14 @@ impl TermPredicate {
     #[pyo3(signature = (kind, arg, *, flags = "", case = None, as_str = false))]
     fn new(kind: &str, arg: &str, flags: &str, case: Option<&str>, as_str: bool) -> PyResult<Self> {
         let predicate = parse_predicate(kind, arg, flags, case, as_str)?;
-        Ok(Self { predicate })
+        Ok(Self {
+            kind: kind.to_owned(),
+            arg: arg.to_owned(),
+            flags: flags.to_owned(),
+            case: case.map(str::to_owned),
+            as_str,
+            predicate,
+        })
     }
 
     fn __repr__(&self) -> String {

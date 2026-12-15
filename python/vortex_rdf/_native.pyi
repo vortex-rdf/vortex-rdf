@@ -225,8 +225,29 @@ class TermDict:
 
 class TermPredicate:
     """A predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
-    `arg` and options, checked when it is built. Immutable."""
+    `arg` and options, checked when it is built. Immutable; it keeps its
+    arguments as given, readable, so a recorded call can be built again."""
 
+    @property
+    def kind(self) -> str:
+        """The predicate's kind, as given."""
+        ...
+    @property
+    def arg(self) -> str:
+        """Its argument, as given."""
+        ...
+    @property
+    def flags(self) -> str:
+        """Its REGEX flags, as given."""
+        ...
+    @property
+    def case(self) -> Optional[str]:
+        """``"lower"``, ``"upper"`` or ``None``, as given."""
+        ...
+    @property
+    def as_str(self) -> bool:
+        """Whether its text is ``STR()`` of the term, as given."""
+        ...
     def __init__(
         self,
         kind: str,

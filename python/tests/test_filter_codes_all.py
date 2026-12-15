@@ -159,6 +159,34 @@ def test_filter_codes_all_argument_errors(term_dict):
         assert [u64s(c) for c in got] == want
 
 
+@pytest.mark.parametrize(("kind", "arg", "options"), SPECS)
+def test_a_term_predicate_reads_back_its_arguments(term_dict, kind, arg, options):
+    """A predicate keeps its arguments as given, read-only, so a recorded
+    call can be built again: the same predicate, the same answers."""
+    predicate = TermPredicate(kind, arg, **options)
+    given = {"flags": "", "case": None, "as_str": False, **options}
+    assert (predicate.kind, predicate.arg) == (kind, arg)
+    assert (predicate.flags, predicate.case, predicate.as_str) == (
+        given["flags"],
+        given["case"],
+        given["as_str"],
+    )
+    with pytest.raises(AttributeError):
+        predicate.kind = "num_gt"  # ty: ignore[invalid-assignment]
+    again = TermPredicate(
+        predicate.kind,
+        predicate.arg,
+        flags=predicate.flags,
+        case=predicate.case,
+        as_str=predicate.as_str,
+    )
+    codes = U64Column(range(len(term_dict)))
+    assert repr(again) == repr(predicate)
+    assert [u64s(c) for c in term_dict.filter_codes_all([again], codes)] == [
+        u64s(c) for c in term_dict.filter_codes_all([predicate], codes)
+    ]
+
+
 def test_term_predicate_repr():
     assert repr(TermPredicate("num_lt", "5")) == f'TermPredicate(num_lt("5"^^<{XSD}integer>))'
     assert (
