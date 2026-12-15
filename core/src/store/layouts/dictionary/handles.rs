@@ -211,8 +211,12 @@ impl DictSnapshot {
     /// blank node or language tag is validated again, so the store must be
     /// one this crate wrote or the caller trusts. The default graph's
     /// code names no term: it is an
-    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error. The first
-    /// failure ends the visits and is the call's error.
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error, and a
+    /// spelling in none of the stored forms (`<iri>`, `_:id`, a quoted
+    /// literal) is a
+    /// [`Deserialization`](crate::VortexRdfError::Deserialization) one. The
+    /// first failure ends the visits, its own position unvisited, and is the
+    /// call's error.
     pub fn decode_terms_with(
         &self,
         codes: &[TermCode],
@@ -351,17 +355,18 @@ impl DictReader {
 
     /// [`decode_many_with`](Self::decode_many_with) with each spelling read
     /// as the [`Term`] it names, the positions visited in the same order: see
-    /// [`DictSnapshot::decode_terms_with`]. The `Result` also reports a
-    /// failed read of the file.
+    /// [`DictSnapshot::decode_terms_with`]. A failed read of the file is a
+    /// failure too; the first in that order is the call's error.
     pub async fn decode_terms_with(
         &self,
         codes: &[TermCode],
         visit: impl FnMut(usize, Option<Term>),
     ) -> Result<()> {
         let mut visits = TermVisits::new(codes, visit);
-        self.decode_many_with(codes, |i, spelling| visits.read(i, spelling))
-            .await?;
-        visits.finish()
+        let read = self
+            .decode_many_with(codes, |i, spelling| visits.read(i, spelling))
+            .await;
+        visits.finish().and(read)
     }
 
     /// The code of `term`, tolerant of spelling (see
@@ -430,7 +435,8 @@ impl DictReader {
 /// The visits of a `decode_terms_with`, fed the spellings its
 /// `decode_many_with` visits: each is read as its term and handed to
 /// `visit`, until the first failure, which is held for
-/// [`finish`](Self::finish) while the spellings after it go unread.
+/// [`finish`](Self::finish) while the spellings after it are passed over (a
+/// file-backed reader still reads their windows).
 struct TermVisits<'a, F> {
     codes: &'a [TermCode],
     visit: F,
