@@ -174,7 +174,7 @@ impl SearchSamples {
         let cost = term.len() + SAMPLE_OVERHEAD;
         if self
             .room
-            .fetch_update(Relaxed, Relaxed, |room| room.checked_sub(cost))
+            .try_update(Relaxed, Relaxed, |room| room.checked_sub(cost))
             .is_ok()
             && self.slots[s].set(Box::from(term)).is_err()
         {
