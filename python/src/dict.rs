@@ -22,9 +22,10 @@ pub(crate) const ABSENT: TermCode = i64::MAX as TermCode;
 
 /// The longest batch [`TermDict::encode_many`] answers in place on a
 /// resident dictionary, the GIL held, as [`TermDict::encode`] answers one
-/// term, sparing the GIL release and `block_on` of a detached call. Past it
-/// that saving is under 1% of the batch's lookups, and a batch that long
-/// releases the GIL so other threads run meanwhile.
+/// term. That spares a detached call's GIL release and `block_on`, some
+/// 1,200 instructions: a tenth of a one-term batch's cost, under 0.3% of a
+/// 64-term one's. A longer batch releases the GIL, so other threads run
+/// while it is looked up.
 const ENCODE_IN_PLACE_MAX: usize = 64;
 
 /// An immutable handle on a store's term dictionary, resident or left in
