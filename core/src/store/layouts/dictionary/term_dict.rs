@@ -484,25 +484,25 @@ pub(super) fn check_candidates(codes: &[TermCode], code_space: CodeSpace) -> Res
     Ok(())
 }
 
-/// Each candidate's verdict from its kind ([`TermPredicate::kind_verdict`]),
-/// `Unknown` where only its spelling decides, beside the positions of those
-/// candidates in `codes`, ascending: the ones to read.
+/// Each candidate's verdict from its kind
+/// ([`TermPredicate::code_kind_verdicts`]), `Unknown` where only its
+/// spelling decides, beside the positions of those candidates in `codes`,
+/// ascending: the ones to read.
 pub(super) fn kind_verdicts(
     predicate: &TermPredicate,
     kinds: &KindRanges,
     codes: &[TermCode],
 ) -> (Vec<Verdict>, Vec<usize>) {
+    let verdict_of = predicate.code_kind_verdicts(kinds);
     let mut read = Vec::new();
     let verdicts = codes
         .iter()
         .enumerate()
         .map(|(at, &code)| {
-            predicate
-                .kind_verdict(kinds.kind_of_code(code))
-                .unwrap_or_else(|| {
-                    read.push(at);
-                    Verdict::Unknown
-                })
+            verdict_of(code).unwrap_or_else(|| {
+                read.push(at);
+                Verdict::Unknown
+            })
         })
         .collect();
     (verdicts, read)

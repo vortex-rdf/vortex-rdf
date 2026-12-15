@@ -1157,3 +1157,36 @@ fn all_displays_its_members() {
         format!("all(num_lt(\"10\"^^<{INT}>), is_iri)")
     );
 }
+
+#[test]
+fn code_kind_verdicts_are_each_codes_kind_verdict() {
+    // Every kind, the default graph's code and the gaps between the ranges.
+    let kinds = KindRanges {
+        start: 0,
+        default_graph: Some(0),
+        literals: 1..3,
+        iris: 4..6,
+        blanks: 7..8,
+        len: 9,
+    };
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    let mut predicates = conjunction_members();
+    predicates.extend([
+        TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap(),
+        p("is_literal", ""),
+        p("is_blank", ""),
+    ]);
+    predicates.push(TermPredicate::All(predicates.clone()));
+    predicates.push(TermPredicate::All(vec![p("num_ne", "5"), p("lang", "en")]));
+    predicates.push(TermPredicate::All(vec![]));
+    for predicate in &predicates {
+        let verdict_of = predicate.code_kind_verdicts(&kinds);
+        for code in kinds.start..kinds.len {
+            let want = predicate.kind_verdict(kinds.kind_of_code(code));
+            assert_eq!(verdict_of(code), want, "{predicate} on code {code}");
+        }
+    }
+}

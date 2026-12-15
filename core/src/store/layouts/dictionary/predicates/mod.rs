@@ -402,6 +402,24 @@ impl TermPredicate {
         }
     }
 
+    /// [`Self::kind_verdict`] of each code's kind, read off `kinds`. The
+    /// four kinds' verdicts are taken once: a verdict depends on the kind
+    /// alone, so a call over many candidates asks the predicate (and a
+    /// conjunction each member) once per kind, not once per candidate.
+    pub(crate) fn code_kind_verdicts<'k>(
+        &self,
+        kinds: &'k KindRanges,
+    ) -> impl Fn(TermCode) -> Option<Verdict> + use<'k> {
+        let [literal, iri, blank, other] = [Kind::Literal, Kind::Iri, Kind::Blank, Kind::Other]
+            .map(|kind| self.kind_verdict(kind));
+        move |code| match kinds.kind_of_code(code) {
+            Kind::Literal => literal,
+            Kind::Iri => iri,
+            Kind::Blank => blank,
+            Kind::Other => other,
+        }
+    }
+
     /// The prefix an IRI's `STR()` text must start with to pass, when that
     /// is the whole test ([`TextPredicate::iri_prefix`]); `None` for any
     /// other predicate, a conjunction included, whose other members may
