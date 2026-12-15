@@ -162,8 +162,10 @@ impl NumOp {
 }
 
 /// A single-variable term predicate, parsed from `(kind, arg)` and, for the
-/// string kinds, [`TextOptions`].
+/// string kinds, [`TextOptions`]. New kinds may come in a minor release, so a
+/// `match` on it needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TermPredicate {
     /// `isLITERAL(?x)`.
     IsLiteral,
@@ -205,6 +207,40 @@ pub enum TermPredicate {
     /// candidates the first passes. Built, never parsed.
     All(Vec<TermPredicate>),
 }
+
+/// A `match` on a `TermPredicate` outside this crate needs a wildcard arm,
+/// so that a new kind of predicate is not a breaking change. With one, a
+/// match naming every kind compiles:
+///
+/// ```
+/// use vortex_rdf_core::TermPredicate::{self, *};
+///
+/// fn every_kind(predicate: &TermPredicate) {
+///     match predicate {
+///         IsLiteral | IsIri | IsBlank => {}
+///         Datatype(..) | Lang(..) | LangMatches(..) => {}
+///         Num(..) | Text(..) | All(..) => {}
+///         _ => {}
+///     }
+/// }
+/// ```
+///
+/// and without, it does not. A stable rustdoc does not check the error code,
+/// so the example above is what shows the patterns themselves compile.
+///
+/// ```compile_fail,E0004
+/// use vortex_rdf_core::TermPredicate::{self, *};
+///
+/// fn every_kind(predicate: &TermPredicate) {
+///     match predicate {
+///         IsLiteral | IsIri | IsBlank => {}
+///         Datatype(..) | Lang(..) | LangMatches(..) => {}
+///         Num(..) | Text(..) | All(..) => {}
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+struct TermPredicateIsNonExhaustive;
 
 /// `f` on the literal `spelling` parses to; `False` for a spelling of
 /// another kind (a type error), `Unknown` for a literal that does not parse.
