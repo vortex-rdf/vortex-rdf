@@ -77,10 +77,11 @@ class TermDict:
         ...
     def encode_many(self, terms: Sequence[str]) -> List[int]:
         """`encode` over a sequence of terms, in order. A resident
-        dictionary answers a batch of up to 64 terms in place, as `encode`
-        answers one; a longer batch, and any batch on a file-backed
-        dictionary, is encoded in one GIL-released call. A malformed term
-        raises ``ValueError``."""
+        dictionary answers a batch of up to 64 terms in place, with the GIL
+        held, as `encode` answers one; a longer batch, and any batch on a
+        file-backed dictionary, is encoded in one GIL-released call. A
+        malformed term raises ``ValueError``, and a term with no UTF-8 form
+        (a lone surrogate) ``UnicodeEncodeError``."""
         ...
     def filter_codes(
         self,

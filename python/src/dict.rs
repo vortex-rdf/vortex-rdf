@@ -31,9 +31,12 @@ const ENCODE_IN_PLACE_MAX: usize = 64;
 /// its file. Decodes term codes to their N-Triples strings. A handle on a
 /// file-backed dictionary keeps the file's mapping alive.
 ///
-/// A file-backed handle answers every call by reading the dictionary child
-/// (through a bounded cache of rebuilt windows), GIL released, on the
-/// bindings' runtime; a resident one answers in place.
+/// A file-backed handle answers every lookup by reading the dictionary
+/// child (through a bounded cache of rebuilt windows), GIL released, on the
+/// bindings' runtime. A resident one answers from memory: `decode`,
+/// `encode` and an `encode_many` of up to 64 terms in place, the GIL held;
+/// `decode_many`, `filter_codes`, `prefix_range`, `lower_bound` and a
+/// longer `encode_many` GIL-released.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermDict {
     pub(crate) reader: DictReader,
@@ -128,11 +131,13 @@ impl TermDict {
     }
 
     /// [`encode`](Self::encode) over a sequence of terms, in order. A
-    /// resident dictionary answers a batch of up to [`ENCODE_IN_PLACE_MAX`]
-    /// terms in place, the GIL held, as `encode` answers one term; a longer
-    /// batch, and any batch on a file-backed dictionary, is encoded in one
-    /// GIL-released call. The terms are read where their `str`s hold them,
-    /// not copied. A malformed term raises `ValueError` before any lookup.
+    /// resident dictionary answers a batch of up to 64
+    /// ([`ENCODE_IN_PLACE_MAX`]) terms in place, the GIL held, as `encode`
+    /// answers one term; a longer batch, and any batch on a file-backed
+    /// dictionary, is encoded in one GIL-released call. The terms are read
+    /// where their `str`s hold them, not copied. A malformed term raises
+    /// `ValueError`, and a term with no UTF-8 form (a lone surrogate)
+    /// `UnicodeEncodeError`.
     fn encode_many(&self, py: Python<'_>, terms: Vec<PyBackedStr>) -> PyResult<Vec<TermCode>> {
         let terms: Vec<&str> = terms.iter().map(|term| &**term).collect();
         let codes = match self.reader.snapshot() {
