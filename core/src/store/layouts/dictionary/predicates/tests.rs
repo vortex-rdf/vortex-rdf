@@ -656,6 +656,132 @@ fn lexical_forms_are_read_unescaped() {
 }
 
 #[test]
+fn canonical_integers_take_the_fast_path() {
+    let five = Number::parse("5").expect("integer constant");
+    let eighteen = "9".repeat(18);
+    for spelling in [
+        typed("5", INT),
+        typed("-0", INT),
+        typed("+007", INT),
+        typed(&eighteen, INT),
+        typed(&format!("-{eighteen}"), INT),
+    ] {
+        assert!(
+            five.compare_integer_spelling(NumOp::Lt, &spelling)
+                .is_some(),
+            "{spelling}"
+        );
+    }
+    for spelling in [
+        typed(&"1".repeat(19), INT),
+        typed("5", &format!("{XSD}int")),
+        typed("5.0", DEC),
+        typed("\\u0035", INT),
+        typed(" 5", INT),
+        typed("", INT),
+        typed("-", INT),
+        "\"5\"".to_owned(),
+        "\"5\"@en".to_owned(),
+    ] {
+        assert_eq!(
+            five.compare_integer_spelling(NumOp::Lt, &spelling),
+            None,
+            "{spelling}"
+        );
+    }
+    // Only an integer constant within 64 bits.
+    for constant in ["1.5", "1e2", "1180591620717411303424"] {
+        let number = Number::parse(constant).expect("numeric constant");
+        assert_eq!(
+            number.compare_integer_spelling(NumOp::Lt, &typed("5", INT)),
+            None,
+            "{constant}"
+        );
+    }
+}
+
+#[test]
+fn the_fast_path_agrees_with_the_general_one() {
+    // The first 14 are spellings the fast path reads.
+    let lexicals = [
+        "0",
+        "+0",
+        "-0",
+        "5",
+        "+5",
+        "-3",
+        "007",
+        "-007",
+        "4",
+        "6",
+        "-4",
+        "-2",
+        "999999999999999999",
+        "-999999999999999999",
+        "1000000000000000000",
+        "-1000000000000000000",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "",
+        "-",
+        "+",
+        "+-5",
+        "5.0",
+        " 5",
+        "5 ",
+        "\\u0035",
+        "0x5",
+    ];
+    let mut spellings: Vec<String> = lexicals.iter().map(|lex| typed(lex, INT)).collect();
+    spellings.extend([
+        typed("5", &format!("{XSD}int")),
+        typed("5", DEC),
+        typed("5", DBL),
+        "\"5\"".to_owned(),
+    ]);
+    // The first 7 are integers within 64 bits, which the fast path takes.
+    let constants = [
+        "0",
+        "5",
+        "-3",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "1000000000000000000",
+        "999999999999999999",
+        "1.5",
+        "1e2",
+        "1180591620717411303424",
+    ];
+    let ops = [
+        NumOp::Lt,
+        NumOp::Le,
+        NumOp::Gt,
+        NumOp::Ge,
+        NumOp::Eq,
+        NumOp::Ne,
+    ];
+    let mut answered = 0;
+    for constant in constants {
+        let number = Number::parse(constant).expect("numeric constant");
+        for op in ops {
+            for spelling in &spellings {
+                let general = on_literal(Kind::Literal, spelling, |lit| number.compare(op, lit));
+                if let Some(fast) = number.compare_integer_spelling(op, spelling) {
+                    answered += 1;
+                    assert_eq!(fast, general, "{spelling} {op:?} {constant}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        answered,
+        14 * 7 * ops.len(),
+        "the spellings and constants it takes"
+    );
+}
+
+#[test]
 fn kind_verdicts_agree_with_eval() {
     let kinds = KindRanges {
         start: 0,

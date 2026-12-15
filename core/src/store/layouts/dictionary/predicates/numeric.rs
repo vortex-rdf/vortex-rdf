@@ -504,7 +504,39 @@ impl Number {
             Operand::Undecided => Verdict::Unknown,
         }
     }
+
+    /// [`compare`](Self::compare) on the spelling most numeric terms have,
+    /// read without parsing the literal: an `xsd:integer` of a sign at most
+    /// and 1 to 18 ASCII digits (no escape, no space), against an integer
+    /// constant within 64 bits. Both are decided values, so the verdict is
+    /// their exact ordering's, as `compare` gives it. `None` for any other
+    /// spelling or constant, which `compare` decides.
+    pub(super) fn compare_integer_spelling(&self, op: NumOp, spelling: &str) -> Option<Verdict> {
+        let Num::Int(constant) = self.value else {
+            return None;
+        };
+        let constant = i64::try_from(constant).ok()?;
+        let lexical = spelling
+            .strip_prefix('"')?
+            .strip_suffix('>')?
+            .strip_suffix("integer")?
+            .strip_suffix(XSD)?
+            .strip_suffix("\"^^<")?;
+        let (neg, digits) = split_sign(lexical);
+        if !(1..=FAST_INTEGER_DIGITS).contains(&digits.len()) || !all_digits(digits) {
+            return None;
+        }
+        let magnitude = digits
+            .bytes()
+            .fold(0i64, |v, digit| v * 10 + i64::from(digit - b'0'));
+        let value = if neg { -magnitude } else { magnitude };
+        Some(op.apply(value.cmp(&constant)))
+    }
 }
+
+/// The most digits [`Number::compare_integer_spelling`] reads: every
+/// 18-digit integer is within 64 bits, as 10^18 < 2^63.
+const FAST_INTEGER_DIGITS: usize = 18;
 
 #[cfg(test)]
 mod tests {
