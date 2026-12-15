@@ -80,6 +80,7 @@ def _runtime_methods(cls):
     [
         "VortexRdfStore",
         "TermDict",
+        "TermPredicate",
         "U64Column",
         "CodeGroups",
         "ProbeAnswers",

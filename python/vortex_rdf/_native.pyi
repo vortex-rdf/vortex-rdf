@@ -2,7 +2,7 @@
 
 import os
 import sys
-from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -172,6 +172,24 @@ class TermDict:
         argument or an option that does not apply to the kind raises
         ``ValueError``. No verdict is memoized."""
         ...
+    def filter_codes_all(
+        self, predicates: Iterable["TermPredicate"], codes: _U64s
+    ) -> Tuple[U64Column, U64Column]:
+        """The conjunction of `predicates` over the candidate `codes`, as
+        `filter_codes` answers one predicate: ``(passed, undecided)``, a
+        candidate every predicate passes passing, one a predicate fails
+        failing, the rest undecided (the three-valued ``&&`` of SPARQL).
+        One GIL-released call reads each candidate the kinds leave open
+        once for all the predicates, so a range such as
+        ``[TermPredicate("num_gt", "5"), TermPredicate("num_lt", "10")]``
+        costs one read of its candidates, where a `filter_codes` call per
+        bound reads them twice.
+
+        `predicates` is an iterable of `TermPredicate` (a list, a tuple, a
+        generator), not empty, else ``ValueError``; a str, or anything in
+        it that is no `TermPredicate`, raises ``TypeError``. `codes` is
+        taken and checked as `filter_codes` takes it."""
+        ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
         N-Triples spelling starts with `prefix`: codes rank spellings in
@@ -203,6 +221,25 @@ class TermDict:
         decoded again as an equal, separate string."""
         ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+class TermPredicate:
+    """A predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
+    `arg` and options, checked when it is built. Immutable."""
+
+    def __init__(
+        self,
+        kind: str,
+        arg: str,
+        *,
+        flags: str = "",
+        case: Optional[str] = None,
+        as_str: bool = False,
+    ) -> None:
+        """`kind` of `arg` under the options, as `TermDict.filter_codes`
+        reads them (its docstring has the kinds and their rules): what
+        `filter_codes` refuses raises the same ``ValueError``."""
+        ...
     def __repr__(self) -> str: ...
 
 class U64Column:

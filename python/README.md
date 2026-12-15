@@ -61,6 +61,8 @@ dictionary.encode("<http://xmlns.com/foaf/0.1/name>")  # its code, or VortexRdfS
 Consumers can join, count, and de-duplicate entirely in code space and decode each distinct term once, never materializing a term string for a row they discard. The handle and the columns carry the pieces a query layer pushes below a pattern:
 
 ```python
+from vortex_rdf import TermPredicate
+
 NAME = "<http://xmlns.com/foaf/0.1/name>"
 d = store.term_dict()
 lo, hi = d.prefix_range("<http://xmlns.com/foaf/0.1/")   # codes of one namespace: one range
@@ -72,6 +74,8 @@ codes = sorted(memoryview(cols[2].distinct()).cast("Q"))
 passed, undecided = d.filter_codes("num_lt", "42", codes)
 passed, undecided = d.filter_codes("regex", "^ali", codes, flags="i")
 passed, undecided = d.filter_codes("contains", '"bob"', codes, case="lower", as_str=True)
+# A range, ?x > 5 && ?x < 10, in one call that reads each candidate once.
+passed, undecided = d.filter_codes_all([TermPredicate("num_gt", "5"), TermPredicate("num_lt", "10")], codes)
 
 # Narrow inside the store, before a row is gathered: a code set or range per position.
 cols = store.match_codes(p=NAME, keep={"o": range(lo, hi)})
@@ -110,6 +114,8 @@ for start in range(0, len(o), 65536):       # a large join, one zero-copy left s
 ```
 
 `filter_codes(kind, arg, codes, *, flags="", case=None, as_str=False)` evaluates a FILTER predicate over the candidate `codes` (sorted and unique, else `ValueError`) and answers `(passed, undecided)`, both subsets of `codes`; a candidate in neither fails, and the undecided ones are left to the caller's own evaluator. No verdict is memoized. Kinds: `is_literal`, `is_iri`, `is_blank`; `datatype <iri>`, `lang <tag>`, `lang_matches <range>`; `num_lt`/`num_le`/`num_gt`/`num_ge`/`num_eq`/`num_ne <number>` (SPARQL 1.1: a value comparison after XPath's numeric type promotion, an `xsd:float` being single precision; ordering a literal without a numeric value, or testing it with `=`, fails, and `!=` leaves it undecided; a value an engine may hold apart from the spec, such as one outside its integer type's range, an integer past 64 bits or `NaN`, is undecided; a non-literal fails the orderings and `=`, passes `!=`); and the string kinds `str_prefix <p>`, `contains`/`strstarts`/`strends <constant's N-Triples spelling>`, `regex <pattern>` with `flags`. String kinds follow rdflib 7.6: the text is a string literal's lexical form (with `as_str=True`, SPARQL `STR()`: an IRI's string or a literal's lexical form; a blank node, or a literal whose datatype rdflib normalizes, is undecided), `case="lower"|"upper"` wraps that text (Python's `str.lower()`/`str.upper()`, decided on ASCII text only), a language-tagged constant needs the same tag on the text, and `regex` decides only patterns from an allow-listed subset that agrees with Python's `re`; the stub's docstring has the exact rules.
+
+`filter_codes_all(predicates, codes)` is the conjunction of several predicates on one variable, such as the two bounds of a range: each `TermPredicate(kind, arg, *, flags="", case=None, as_str=False)` is built and checked as `filter_codes` takes its arguments (the same `ValueError`), and the call answers as `filter_codes` would for their SPARQL `&&`: a candidate every predicate passes passes, one a predicate fails fails, the rest are undecided. It reads each candidate once for all the predicates, where a `filter_codes` call per predicate reads the candidates each one passes again.
 
 `keep` takes a dict from position (`"s"`, `"p"`, `"o"`, `"g"` or 0–3) to a code set or a code range. A set is a `U64Column`, a u64 buffer or a list of ints. A range is a `range` with step 1 (a stepped `range` raises `ValueError`) or a 2-tuple `(lo, hi)`, the half-open codes `lo <= code < hi`. A 2-tuple is always a range, so a set of codes is passed as a list or a `U64Column`, never as `tuple(codes)`. `limit`/`offset` window the rows (`count_quads` counts the same window): a window that cuts rows takes them in the match's order (a `secondary-by-copy` index's for a pattern it serves, else base order), and a filtered file scan stops at the first block that fills it, while a `limit` that cannot cut a row (no `offset`, and at least the match's row count, or a bound on it, known without reading its rows: an index-served file match of unknown width reads its rows once to know it) returns the match's rows in the order the call without a limit returns. With no `offset`, a `limit` that a filtered file match's rows turn out to fall short of returns the match as it is too, read from the window's evaluation of the filter, which a match whose reads evaluate the filter before reading a row makes even when its bound fits the limit. A probe of the `*_many` calls is an `(s, p, o, g)` tuple or a dict with keys `s`, `p`, `o`, `g`, `keep`, `limit`, `offset`; every probe is parsed before any is evaluated.
 

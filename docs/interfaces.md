@@ -222,7 +222,10 @@ ascending subsets of the candidate codes: a candidate is decided only where
 the native rule is certain
 ([matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle)),
 and one in neither set fails. An engine keeps `passed` (as a `keep`),
-evaluates `undecided` itself, and drops the rest.
+evaluates `undecided` itself, and drops the rest. A `FILTER` holding several
+conjuncts on one variable, such as the two bounds of a range, is one
+predicate (`TermPredicate::All`; Python's `filter_codes_all` over
+`TermPredicate`s), which reads each candidate once for all of them.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the codes a

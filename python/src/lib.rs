@@ -146,6 +146,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<iterators::QuadIterator>()?;
     m.add_class::<CancelToken>()?;
     m.add_class::<dict::TermDict>()?;
+    m.add_class::<dict::TermPredicate>()?;
     m.add_class::<kernels::U64Column>()?;
     m.add_class::<kernels::CodeGroups>()?;
     m.add_function(wrap_pyfunction!(serialize::serialize_rdf, m)?)?;
