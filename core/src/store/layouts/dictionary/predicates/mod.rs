@@ -196,6 +196,14 @@ pub enum TermPredicate {
     /// (and `regex`), read on the term's text under the [`TextOptions`] it
     /// was parsed with.
     Text(TextPredicate),
+    /// The conjunction of its members, `A && B && …` in SPARQL's
+    /// three-valued logic: false when a member is false, else undecided
+    /// when a member is, else true (the empty conjunction holds on every
+    /// term). A range such as `?x > 5 && ?x < 10` as one predicate, which
+    /// [`filter_codes`](crate::DictSnapshot::filter_codes) answers reading
+    /// each candidate once, where a call per member reads again the
+    /// candidates the first passes. Built, never parsed.
+    All(Vec<TermPredicate>),
 }
 
 /// `f` on the literal `spelling` parses to; `False` for a spelling of
@@ -339,6 +347,17 @@ impl TermPredicate {
                     .unwrap_or_else(|| on_literal(kind, spelling, |lit| number.compare(*op, lit)))
             }
             TermPredicate::Text(text) => text.eval(spelling, kind, scratch),
+            TermPredicate::All(members) => {
+                let mut verdict = Verdict::True;
+                for member in members {
+                    match member.eval_with(spelling, scratch) {
+                        Verdict::False => return Verdict::False,
+                        Verdict::Unknown => verdict = Verdict::Unknown,
+                        Verdict::True => {}
+                    }
+                }
+                verdict
+            }
         }
     }
 
@@ -348,6 +367,20 @@ impl TermPredicate {
     pub(crate) fn kind_verdict(&self, kind: Kind) -> Option<Verdict> {
         match (self, kind) {
             (_, Kind::Other) => Some(Verdict::Unknown),
+            // A member failing the kind fails the conjunction; otherwise
+            // the spelling decides it when it decides a member.
+            (TermPredicate::All(members), kind) => {
+                let mut verdict = Some(Verdict::True);
+                for member in members {
+                    match member.kind_verdict(kind) {
+                        Some(Verdict::False) => return Some(Verdict::False),
+                        Some(Verdict::Unknown) => verdict = verdict.and(Some(Verdict::Unknown)),
+                        Some(Verdict::True) => {}
+                        None => verdict = None,
+                    }
+                }
+                verdict
+            }
             (TermPredicate::IsLiteral, kind) => Some(Verdict::from(kind == Kind::Literal)),
             (TermPredicate::IsIri, kind) => Some(Verdict::from(kind == Kind::Iri)),
             (TermPredicate::IsBlank, kind) => Some(Verdict::from(kind == Kind::Blank)),
@@ -371,7 +404,8 @@ impl TermPredicate {
 
     /// The prefix an IRI's `STR()` text must start with to pass, when that
     /// is the whole test ([`TextPredicate::iri_prefix`]); `None` for any
-    /// other predicate.
+    /// other predicate, a conjunction included, whose other members may
+    /// fail an IRI the prefix passes.
     pub(super) fn iri_prefix(&self) -> Option<&str> {
         match self {
             TermPredicate::Text(text) => text.iri_prefix(),
@@ -382,7 +416,9 @@ impl TermPredicate {
     /// The `(kind, arg)` pair [`Display`](fmt::Display) prints. The kind
     /// and numeric predicates print a pair `parse` accepts back; a string
     /// kind's `arg` also names its options (` [lower]`, ` [upper]`,
-    /// ` [str]`) and quotes its constant for reading, not for parsing.
+    /// ` [str]`) and quotes its constant for reading, not for parsing; a
+    /// conjunction prints `all` and its members, which `parse` does not
+    /// read.
     fn canonical(&self) -> (&'static str, String) {
         match self {
             TermPredicate::IsLiteral => ("is_literal", String::new()),
@@ -393,6 +429,10 @@ impl TermPredicate {
             TermPredicate::LangMatches(range) => ("lang_matches", range.clone()),
             TermPredicate::Num(op, number) => (op.kind(), number.canonical()),
             TermPredicate::Text(text) => text.canonical(),
+            TermPredicate::All(members) => {
+                let members: Vec<String> = members.iter().map(ToString::to_string).collect();
+                ("all", members.join(", "))
+            }
         }
     }
 }

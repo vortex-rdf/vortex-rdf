@@ -409,6 +409,39 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
         }
     }
 
+    // A conjunction reads the candidates its members leave to their
+    // spellings once, and a `STR()` prefix among its members reads the
+    // IRIs: the file-backed reader answers as the resident snapshot does.
+    let str_prefix = TermPredicate::parse_with(
+        "str_prefix",
+        "http://example.org/s0",
+        &TextOptions {
+            as_str: true,
+            ..TextOptions::default()
+        },
+    )
+    .unwrap();
+    for predicate in [
+        TermPredicate::All(vec![
+            TermPredicate::parse("num_lt", "10").unwrap(),
+            TermPredicate::parse("num_ne", "42").unwrap(),
+        ]),
+        TermPredicate::All(vec![
+            str_prefix,
+            TermPredicate::parse("is_iri", "").unwrap(),
+        ]),
+    ] {
+        let all: Vec<TermCode> = (0..oracle.len() as TermCode).collect();
+        let every_third: Vec<TermCode> = all.iter().copied().step_by(3).collect();
+        for codes in [&all, &every_third] {
+            assert_eq!(
+                reader.filter_codes(&predicate, codes).await.unwrap(),
+                oracle.filter_codes(&predicate, codes).unwrap(),
+                "{tag}: filter_codes {predicate}"
+            );
+        }
+    }
+
     // Candidates must be ascending, unique and inside the dictionary, under
     // either residency, else invalid input; none at all is two empty answers.
     let is_iri = TermPredicate::parse("is_iri", "").unwrap();
