@@ -141,13 +141,13 @@ async fn a_file_backed_chunk_decode_reads_its_windows_in_place() {
     }
 }
 
-/// A chunk decode searches the dictionary's start table only when a
-/// role's read leaves the chunk its last read fell in, on either
-/// residency: the file-backed decode, reading its windows in place, seeks
-/// as often as the resident one, whose chunks are the same eight-term
-/// windows, for each row type and for a chunk too short to memoize.
+/// A chunk decode decompresses alike on either residency: the file-backed
+/// decode, reading its windows in place, decompresses as many terms as the
+/// resident one, whose chunks are the same eight-term windows the roles'
+/// codes move between, for each row type and for a chunk too short to
+/// memoize.
 #[tokio::test]
-async fn a_chunk_decode_seeks_alike_on_either_residency() {
+async fn a_chunk_decode_decompresses_alike_on_either_residency() {
     use crate::observe::{Event, Recorder};
     use crate::store::layouts::ChunkDecode;
 
@@ -164,22 +164,22 @@ async fn a_chunk_decode_seeks_alike_on_either_residency() {
             .into_iter()
             .map(|row| row.unwrap())
             .collect();
-        let resident = rec.take_count(&Event::ChunkSought);
+        let resident = rec.take_count(&Event::TermDecompressed);
         let decoded: Vec<Quad> = Quad::decode_async(&layout, &chunk)
             .await
             .into_iter()
             .map(|row| row.unwrap())
             .collect();
-        let file = rec.take_count(&Event::ChunkSought);
+        let file = rec.take_count(&Event::TermDecompressed);
         assert_eq!(decoded, want, "{case}: quads");
-        assert!(resident > 0, "{case}: the roles' codes cross windows");
+        assert!(resident > 0, "{case}: the decode decompresses terms");
         assert_eq!(file, resident, "{case}: quads");
 
         let _ = decode_resident::<SharedQuad>(&chunk, &dict);
-        let resident = rec.take_count(&Event::ChunkSought);
+        let resident = rec.take_count(&Event::TermDecompressed);
         let _ = SharedQuad::decode_async(&layout, &chunk).await;
         assert_eq!(
-            rec.take_count(&Event::ChunkSought),
+            rec.take_count(&Event::TermDecompressed),
             resident,
             "{case}: shared quads"
         );

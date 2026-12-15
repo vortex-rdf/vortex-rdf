@@ -156,9 +156,8 @@ fn buffer_slices(codes: &[Buffer<TermCode>; 4]) -> [&[TermCode]; 4] {
 }
 
 /// Where a decode reads a code's term. The four roles are asked separately,
-/// so a dictionary-backed source can keep one cursor per role: the roles
-/// occupy different regions of the sorted terms, and each keeps its own
-/// chunk cursors warm.
+/// so a dictionary-backed source can keep one cursor per role, and a row
+/// holds its four terms at once, each in its own role's scratch.
 pub(crate) trait TermSource {
     /// A term as [`decode_rows_shared`] holds it from row to row.
     type Shared: SharedTerm;
@@ -291,8 +290,7 @@ impl<'a> TermSource for MappedTerms<'a> {
 
 /// Term strings read in place from a file-backed dictionary's windows
 /// ([`HeldWindows`]), as [`DictTerms`] reads a resident dictionary's chunks:
-/// through one cursor per role, which keeps the window its last read fell in
-/// and decompresses a term into its own scratch. When the hold gives up
+/// through one cursor per role, whose scratch a term decompresses into. When the hold gives up
 /// ([`TermSource::gave_up`]), the chunk decodes the resolved way
 /// ([`resolve_chunk_terms`]).
 #[cfg(feature = "file-io")]

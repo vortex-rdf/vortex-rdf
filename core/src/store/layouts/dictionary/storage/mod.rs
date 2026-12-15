@@ -301,17 +301,10 @@ impl ResidentChunks {
         chunk.bytes_into(local, scratch)
     }
 
-    /// A cursor over the terms, on the first chunk until a read falls past
-    /// it, with one scratch for every chunk it reads.
+    /// A cursor over the terms, with one scratch for every chunk it reads.
     pub(super) fn cursor(&self) -> DictCursor<'_> {
-        let first = self
-            .chunks
-            .first()
-            .expect("a term column holds at least one chunk");
         DictCursor {
             store: self,
-            chunk: first,
-            rows: self.starts.span(0),
             scratch: Vec::new(),
         }
     }
@@ -556,13 +549,6 @@ impl FsstTerms {
 /// quad's four roles) takes one cursor each.
 pub(super) struct DictCursor<'a> {
     store: &'a ResidentChunks,
-    /// The chunk the last read fell in. A read outside it moves the cursor
-    /// to the chunk holding it, and nothing else: a scan whose terms take
-    /// turns between chunks pays one start-table search per turn.
-    chunk: &'a TermChunk,
-    /// That chunk's terms, as global indices: a read inside them searches no
-    /// start table.
-    rows: Range<usize>,
     /// What an FSST read decodes into, whichever chunk it falls in: a cursor
     /// allocates one buffer, grown to the longest term it reads.
     scratch: Vec<u8>,
@@ -626,24 +612,14 @@ impl<'a> ChunkCursor<'a> {
 }
 
 impl DictCursor<'_> {
-    /// Term `i`'s bytes, borrowed from the cursor until the next read.
+    /// Term `i`'s bytes, borrowed from the cursor until the next read. Each
+    /// read finds its chunk afresh ([`ChunkStarts::chunk_of`]), by a shift
+    /// on a built dictionary: a scan whose terms move between chunks takes
+    /// no branch on whether they did.
     #[inline]
     pub(super) fn bytes_at(&mut self, i: usize) -> &[u8] {
-        if !self.rows.contains(&i) {
-            self.seek(i);
-        }
-        self.chunk
-            .bytes_into(i - self.rows.start, &mut self.scratch)
-    }
-
-    /// Move to the chunk holding `i`.
-    #[inline]
-    fn seek(&mut self, i: usize) {
-        observe!(ChunkSought);
-        let store = self.store;
-        let (chunk, _) = store.starts.chunk_of(i);
-        self.chunk = &store.chunks[chunk];
-        self.rows = store.starts.span(chunk);
+        let (chunk, local) = self.store.chunk_at(i);
+        chunk.bytes_into(local, &mut self.scratch)
     }
 
     /// Term `i` as a `&str`, borrowed like [`bytes_at`](Self::bytes_at) and

@@ -2,12 +2,10 @@
 //! chunk's codes read in place, as a resident dictionary's cursors read its
 //! chunks, each window taken once and held until the decode ends.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::error::{Result, VortexRdfError};
-use crate::observe::observe;
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
@@ -34,12 +32,9 @@ pub(in crate::store::layouts::dictionary) struct HeldWindows<'a> {
 }
 
 /// One role's reads through a [`HeldWindows`], as a resident dictionary
-/// cursor reads its chunks: the window its last read fell in, whose ranks
-/// find a read inside it with no search of the start table, and the scratch
-/// an FSST read decompresses into.
+/// cursor reads its chunks: the scratch an FSST read decompresses into,
+/// whichever window it falls in.
 pub(in crate::store::layouts::dictionary) struct HeldCursor {
-    window: usize,
-    ranks: Range<usize>,
     scratch: Vec<u8>,
 }
 
@@ -62,24 +57,18 @@ impl FileBackedDict {
 }
 
 impl HeldWindows<'_> {
-    /// A cursor on the first window, as a resident cursor starts on its
-    /// first chunk; the window is taken at the cursor's first read in it.
+    /// A cursor for one role's reads; a window is taken at the first read
+    /// that falls in it.
     pub(in crate::store::layouts::dictionary) fn cursor(&self) -> HeldCursor {
-        let ranks = self
-            .dict
-            .windows
-            .first()
-            .map_or(0..0, |window| window.start..window.start + window.rows);
         HeldCursor {
-            window: 0,
-            ranks,
             scratch: Vec::new(),
         }
     }
 
     /// The term with `code`, read through `cursor`: decompressed into its
-    /// scratch from an FSST window. An error when `code` is outside the
-    /// dictionary, or when the hold gives up on its window.
+    /// scratch from an FSST window. Each read finds its window afresh, as a
+    /// resident cursor's read finds its chunk. An error when `code` is
+    /// outside the dictionary, or when the hold gives up on its window.
     #[inline]
     pub(in crate::store::layouts::dictionary) fn str_at<'s>(
         &'s mut self,
@@ -87,26 +76,12 @@ impl HeldWindows<'_> {
         cursor: &'s mut HeldCursor,
     ) -> Result<&'s str> {
         let rank = check_code(code, self.dict.code_space)?;
-        if !cursor.ranks.contains(&rank) {
-            self.seek(rank, cursor);
+        let (w, local) = self.dict.starts.chunk_of(rank);
+        if self.held[w].is_none() {
+            self.take(w)?;
         }
-        if self.held[cursor.window].is_none() {
-            self.take(cursor.window)?;
-        }
-        let chunk = self.held[cursor.window]
-            .as_deref()
-            .expect("window taken above");
-        let local = rank - cursor.ranks.start;
+        let chunk = self.held[w].as_deref().expect("window taken above");
         Ok(trusted_str(chunk.bytes_into(local, &mut cursor.scratch)))
-    }
-
-    /// Move `cursor` to the window holding `rank`.
-    #[inline]
-    fn seek(&self, rank: usize, cursor: &mut HeldCursor) {
-        observe!(ChunkSought);
-        let (w, _) = self.dict.starts.chunk_of(rank);
-        cursor.window = w;
-        cursor.ranks = self.dict.starts.span(w);
     }
 
     /// Whether the hold gave up on a window.
