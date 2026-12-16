@@ -5,20 +5,22 @@
 //! admits or not; the slot the run sorts, the key after its bound prefix,
 //! is searched for the keep's span, which a range, or a set of one code,
 //! fills; any other keep is tested on the run's rows as its blocks are read
-//! ([`kept`](LocatedRun::kept)), on a run of at most
-//! [`LOCATED_KEEP_MAX_ROWS`] positions once the other keeps have narrowed
-//! it. A longer run declines, for the general match, whose keeps look their
-//! rows up where that costs less than a pass.
+//! ([`kept`](LocatedRun::kept)). The run declines, for the general match, a
+//! keep that match looks up for less than the test costs: one on the slot
+//! the run sorts, which it searches, or a set of subjects, which it locates
+//! in the base, sorted by subject ([`lookups_cost_less`]). So does a run
+//! longer than a checked run is read row by row ([`GAP_ROWS`]): a run whose
+//! keeps are tested asks no statistics.
 //!
-//! [`LOCATED_KEEP_MAX_ROWS`]: crate::store::query::keep::cost::LOCATED_KEEP_MAX_ROWS
+//! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
 use std::ops::Range;
 
 use super::run::{LocatedRun, Rows, RunTable};
-use super::statistics::Statistics;
+use super::statistics::{Statistics, gap_rows};
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::query::keep::cost::located_keep_rows;
+use crate::store::query::keep::cost::{LOCATED_TEST_ROWS, SEARCHED_TEST_ROWS, lookups_cost_less};
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
 
@@ -37,10 +39,12 @@ impl LocatedRun {
     /// alone; one on the slot the run sorts narrows it to the keep's span by
     /// binary search ([`searched`](Self::searched)), which applies a range,
     /// or a set of one code, whole. Every other keep is left to test on the
-    /// run's rows as its blocks are read ([`kept`](Self::kept)), where the
-    /// run, narrowed by the rest, holds at most [`located_keep_rows`]
-    /// positions: such a run asks no statistics, whose zones count its
-    /// checks alone. `false` declines a longer one.
+    /// run's rows as its blocks are read ([`kept`](Self::kept)): such a run
+    /// asks no statistics, whose zones count its checks alone. `false`
+    /// declines, for the general match, a run left with a keep that match
+    /// looks up for less ([`looked_up`](Self::looked_up)), or longer, once
+    /// every keep has narrowed it, than a checked run is read row by row
+    /// ([`gap_rows`]).
     pub(super) async fn keep(&mut self, keeps: &[(QuadColumn, Keep)]) -> Result<bool> {
         let mut tested = Vec::new();
         for (column, keep) in keeps {
@@ -63,7 +67,11 @@ impl LocatedRun {
         if tested.is_empty() || rows == 0 {
             return Ok(true);
         }
-        if rows > located_keep_rows() {
+        if rows > gap_rows()
+            || tested
+                .iter()
+                .any(|&(slot, keep)| self.looked_up(slot, keep, rows))
+        {
             observe!(LocatedKeepDeclined);
             return Ok(false);
         }
@@ -100,6 +108,32 @@ impl LocatedRun {
             rows = Rows::Ids(admitted);
         }
         Ok(rows)
+    }
+
+    /// Whether the general match finds the rows `keep` on `slot` admits for
+    /// less than testing the run's `rows` rows costs
+    /// ([`lookups_cost_less`]): a keep it searches, a set code by code and a
+    /// range by its bounds ([`SEARCHED_TEST_ROWS`] each), on the slot a
+    /// sorted run sorts or on the subject of a reference run, whose rows come
+    /// in the quad table's order (by subject where the store sorts it, as
+    /// the general match then searches them; on another it tests the keep,
+    /// so a decline costs the run's test, never more than the general
+    /// match); and a set of subjects, which it locates in the base, sorted
+    /// by subject ([`LOCATED_TEST_ROWS`] a code). Any other keep it tests at
+    /// every row, as the run does.
+    fn looked_up(&self, slot: usize, keep: &Keep, rows: u64) -> bool {
+        let subject = slot == QuadColumn::S.index();
+        let searched = match &self.table {
+            RunTable::Sorted { sorted_slot, .. } => *sorted_slot == Some(slot),
+            RunTable::Reference { .. } => subject,
+        };
+        let (lookups, per_lookup) = match keep {
+            Keep::Set(codes) if searched => (codes.len(), SEARCHED_TEST_ROWS),
+            Keep::Range(..) if searched => (1, SEARCHED_TEST_ROWS),
+            Keep::Set(codes) if subject => (codes.len(), LOCATED_TEST_ROWS),
+            _ => return false,
+        };
+        lookups_cost_less(lookups, per_lookup, rows)
     }
 
     /// Whether `keep` on `slot` is applied whole by searching the run: on

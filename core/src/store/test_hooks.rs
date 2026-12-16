@@ -182,10 +182,10 @@ override_hook! {
     /// only when it holds at most `rows` rows, in place of `GAP_ROWS`.
     GAP_ROWS: u64, forced_gap_rows, ForcedGapRows;
 
-    /// While alive, this thread's located runs test a probe's keeps row by
-    /// row only when they hold at most `rows` rows, in place of
-    /// `LOCATED_KEEP_MAX_ROWS`.
-    LOCATED_KEEP_ROWS: u64, forced_located_keep_rows, ForcedLocatedKeepRows;
+    /// While alive, this thread's located runs weigh each lookup of the
+    /// general match as `rows` rows of their test, in place of
+    /// `SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS`.
+    LOOKUP_TEST_ROWS: u64, forced_lookup_test_rows, ForcedLookupTestRows;
 }
 
 thread_local! {

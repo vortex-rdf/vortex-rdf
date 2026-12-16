@@ -423,19 +423,17 @@ async fn first_page_reads_the_first_block_before_statistics() {
 /// A run whose keeps are tested row by row asks no statistics and counts
 /// the rows its keeps admit: the zones count the checks alone, which a keep
 /// narrows further. `(hub ? ? g1)`, a gap run of 40,000 rows checked on
-/// `g`, with a keep on its objects (not the `p` it sorts), the cap on a
-/// tested run lifted past it: its count is the general match's, and its
-/// pages and rows are the unkept run's that the keep admits, zones on and
-/// off.
+/// `g`, with a keep on its objects (not the `p` it sorts), a range the
+/// general match does not look up: its count is the general match's, and
+/// its pages and rows are the unkept run's that the keep admits, zones on
+/// and off.
 #[tokio::test]
 async fn tested_runs_ask_no_statistics() {
-    use crate::store::test_hooks::ForcedLocatedKeepRows;
     use crate::{CodePattern, Keep, QuadColumn};
 
     if !locate_enabled() {
         return;
     }
-    let _cap = ForcedLocatedKeepRows::set(u64::MAX);
     let (_dir, path) = zone_file(ZoneFile::new(Graphs::Alternating, IndexConfig::NoIndex)).await;
     let store = &VortexRdfStore::from_file(&path).await.unwrap();
     let hub = code_of(store, "<http://example.org/hub>").await;

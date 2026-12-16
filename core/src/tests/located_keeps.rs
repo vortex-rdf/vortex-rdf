@@ -1,10 +1,11 @@
 //! A probe's keeps on the located run of its pattern: a keep on a slot the
 //! pattern binds keeps the run or nothing, by the bound code alone; one on
 //! the slot the run sorts narrows it by binary search; any other is tested
-//! on a short run's rows, and a longer run takes the general match; a term
-//! probe with keeps reads the run its codes would; and every probe with
-//! keeps answers the rows and count the general match answers for it, in
-//! every residency and under every index set.
+//! on the run's rows, unless the general match looks a set up for less, or
+//! the run is longer than one read row by row, where the general match
+//! takes the probe; a term probe with keeps reads the run its codes would;
+//! and every probe with keeps answers the rows and count the general match
+//! answers for it, in every residency and under every index set.
 
 use std::collections::BTreeSet;
 
@@ -292,7 +293,6 @@ async fn tested_keeps_filter_the_run_rows() {
         let reference = !indexes.is_empty();
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
         for (residency, store) in &stores {
-            let past = store.dict_reader().unwrap().len() as TermCode + 3;
             let all = row_list(store).await;
             let [s, p, o, g] = all[all.len() / 2];
             let (preds, objects, graphs) = (
@@ -347,15 +347,16 @@ async fn tested_keeps_filter_the_run_rows() {
             ];
             if reference {
                 // `index:ref-p`'s run of `p`, alone and checked on `g`, and
-                // `index:ref-o`'s of `o`.
-                let later_subjects = Keep::range(s..past);
+                // `index:ref-o`'s of `o`: keeps off the subject, which the
+                // general match searches in a reference run's quad-table
+                // order and the run declines past a few rows a search.
                 cases.push((
                     CodePattern::new(None, Some(p), None, None),
-                    vec![(QuadColumn::S, later_subjects.clone())],
+                    vec![(QuadColumn::O, two_objects.clone())],
                 ));
                 cases.push((
                     CodePattern::new(None, Some(p), None, Some(g)),
-                    vec![(QuadColumn::S, later_subjects)],
+                    vec![(QuadColumn::O, Keep::range(objects[1]..objects[4]))],
                 ));
                 cases.push((
                     CodePattern::new(None, None, Some(o), None),
@@ -393,39 +394,130 @@ async fn tested_keeps_filter_the_run_rows() {
     }
 }
 
-/// A keep left to test on a run longer than a run tests row by row declines
-/// the probe to the general match, which answers it; a run no longer than
-/// that, at its narrowest, tests it. With the cap at 8 rows: `s`'s 12 rows
-/// decline, the span of two of its predicates' 8 rows is tested, and so are
-/// `(s, p)`'s 4, and `s`'s narrowed to one predicate's.
+/// A probe's rows and count, against the general match's, and that the
+/// located run answered both (`located`) or declined both for the general
+/// match.
+async fn assert_located_or_declined(
+    store: &VortexRdfStore,
+    probe: &Probe,
+    located: bool,
+    what: &str,
+) {
+    let want = general_rows(store, probe).await;
+    assert!(!want.is_empty(), "{what}: the keeps keep a row");
+    let rec = Recorder::start();
+    let got = probe_rows(store, probe).await;
+    assert_eq!(got.len(), want.len(), "{what}: rows");
+    assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), want, "{what}");
+    assert_eq!(
+        store.count_probe(probe).await.unwrap(),
+        want.len(),
+        "{what}: count"
+    );
+    let runs = rec.count(&Event::ProbeLocated);
+    let declined = rec.count(&Event::LocatedKeepDeclined);
+    match located {
+        true => assert_eq!((runs, declined), (2, 0), "{what}: located"),
+        false => assert_eq!((runs, declined), (0, 2), "{what}: declined"),
+    }
+}
+
+/// A keep the general match looks up declines the run for it while the
+/// lookups cost less than the run's test, here each costing 4 of its rows
+/// (`SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS` forced): one on the slot
+/// the run sorts, searched (a set code by code, a range by its bounds), and
+/// a set of subjects, located in the subject-sorted base. A keep with no
+/// more rows per lookup, and any other keep, is tested on the run. Over the
+/// quad table, `s`'s 12 rows, sorted by `p`, decline the span of its first
+/// and last predicates (two codes, all 12 rows) and test that of its first
+/// two (8 rows), and test a graph or an object set of one code. Over `p`'s
+/// 160 rows, a set of 39 of its 40 subjects declines while all 40 are
+/// tested, in the copy index's `posg` run (sorted by `o`, where a subject
+/// is located) and the reference index's `ref-p` run (in the quad table's
+/// order, sorted by `s`, where a subject is searched); a range of subjects
+/// is tested on the first, which the general match does not look up, and
+/// declines the second; an object set of one code is searched whole on the
+/// first and tested on the second.
 #[tokio::test]
-async fn long_runs_with_tested_keeps_take_the_general_match() {
-    use crate::store::test_hooks::ForcedLocatedKeepRows;
+async fn keeps_the_general_match_looks_up_decline_the_run() {
+    use crate::store::test_hooks::ForcedLookupTestRows;
 
     if !locate_enabled() {
         return;
     }
-    let _cap = ForcedLocatedKeepRows::set(8);
+    let _lookup = ForcedLookupTestRows::set(4);
+    let quads = keep_quads();
+    for indexes in [
+        vec![],
+        vec![IndexType::SecondaryByCopy],
+        vec![IndexType::SecondaryByReference],
+    ] {
+        let reference = indexes == [IndexType::SecondaryByReference];
+        let indexed = !indexes.is_empty();
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+        for (residency, store) in &stores {
+            let all = row_list(store).await;
+            let [s, p, o, g] = all[all.len() / 2];
+            let (subjects, preds) = (slot_codes(&all, 0), slot_codes(&all, 1));
+            let subject = CodePattern::new(Some(s), None, None, None);
+            let mut cases = vec![
+                (
+                    subject,
+                    (QuadColumn::P, Keep::set([preds[0], preds[2]])),
+                    false,
+                ),
+                (
+                    subject,
+                    (QuadColumn::P, Keep::set([preds[0], preds[1]])),
+                    true,
+                ),
+                (subject, (QuadColumn::G, Keep::set([g])), true),
+                (subject, (QuadColumn::O, Keep::set([o])), true),
+            ];
+            if indexed {
+                let predicate = CodePattern::new(None, Some(p), None, None);
+                let some = Keep::set(subjects[1..].iter().copied());
+                let every = Keep::set(subjects.iter().copied());
+                let between = Keep::range(subjects[1]..subjects[39]);
+                cases.push((predicate, (QuadColumn::S, some), false));
+                cases.push((predicate, (QuadColumn::S, every), true));
+                cases.push((predicate, (QuadColumn::S, between), !reference));
+                cases.push((predicate, (QuadColumn::O, Keep::set([o])), true));
+            }
+            for (pattern, keep, located) in cases {
+                let what = format!("{residency}: {pattern:?}, keep {keep:?}");
+                let probe = Probe {
+                    keeps: vec![keep],
+                    ..Probe::from(pattern)
+                };
+                assert_located_or_declined(store, &probe, located, &what).await;
+            }
+        }
+    }
+}
+
+/// A keep left to test declines a run longer than a checked run is read
+/// row by row (`GAP_ROWS`, here forced to 8), as a run whose keeps are
+/// tested asks no statistics to decide it: `s`'s 12 rows decline a graph
+/// keep, while `(s, p)`'s 4 test it, and so do `s`'s narrowed to one
+/// predicate's 4 by a keep beside it.
+#[tokio::test]
+async fn runs_longer_than_the_gap_rows_decline_tested_keeps() {
+    use crate::store::test_hooks::ForcedGapRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _gap = ForcedGapRows::set(8);
     let quads = keep_quads();
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![]).await;
     for (residency, store) in &stores {
         let all = row_list(store).await;
         let [s, p, _, g] = all[all.len() / 2];
-        let preds = slot_codes(&all, 1);
         let subject = CodePattern::new(Some(s), None, None, None);
         let on_g = (QuadColumn::G, Keep::set([g]));
         for (pattern, keeps, tested) in [
             (subject, vec![on_g.clone()], false),
-            (
-                subject,
-                vec![(QuadColumn::P, Keep::set([preds[0], preds[2]]))],
-                false,
-            ),
-            (
-                subject,
-                vec![(QuadColumn::P, Keep::set([preds[0], preds[1]]))],
-                true,
-            ),
             (
                 CodePattern::new(Some(s), Some(p), None, None),
                 vec![on_g.clone()],
@@ -442,23 +534,7 @@ async fn long_runs_with_tested_keeps_take_the_general_match() {
                 keeps,
                 ..Probe::from(pattern)
             };
-            let want = general_rows(store, &probe).await;
-            assert!(!want.is_empty(), "{what}: the keeps keep a row");
-            let rec = Recorder::start();
-            let got = probe_rows(store, &probe).await;
-            assert_eq!(got.len(), want.len(), "{what}: rows");
-            assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), want, "{what}");
-            assert_eq!(
-                store.count_probe(&probe).await.unwrap(),
-                want.len(),
-                "{what}: count"
-            );
-            let located = rec.count(&Event::ProbeLocated);
-            let declined = rec.count(&Event::LocatedKeepDeclined);
-            match tested {
-                true => assert_eq!((located, declined), (2, 0), "{what}: tested"),
-                false => assert_eq!((located, declined), (0, 2), "{what}: declined"),
-            }
+            assert_located_or_declined(store, &probe, tested, &what).await;
         }
     }
 }
