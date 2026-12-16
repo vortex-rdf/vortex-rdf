@@ -129,19 +129,32 @@ pub(crate) fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> b
 
 /// What one code of a set keep costs listed on a reference run, in rows of
 /// the run's test: a search of the kept slot's reference index for the
-/// code's run, and the read of its row ids. Provisional.
-pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 256;
+/// code's run, and the read of its row ids. On a tree's and BSBM's
+/// predicate runs of 10,000 to 336,255 rows, kept to 1 to 16,384 of their
+/// objects, a code cost 150 ns listed in memory and 245 ns on file, where
+/// the test cost 3.9 to 15 ns a row (4.3 at least on file): 39 and 57 rows
+/// of the cheapest test, 26 and 34 of the median one.
+pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 64;
 
 /// What one row a code's run lists costs, in rows of the run's test: its
 /// row id merged with the other codes', and checked by id against the
-/// run's pattern. Provisional.
-pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 4;
+/// run's pattern. On the same runs a row listed cost 12 to 14 ns, 2 to 4
+/// rows of the cheapest test; rows a code lists one to a few, apart in the
+/// quad table, cost up to 55 ns, and one long run's as little as 5 ns.
+pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
 
 /// Whether listing a set keep's `codes` codes, whose runs list `listed`
-/// rows between them, costs less than the run's test of its `rows` rows
-/// ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a row
-/// listed, or what a test forced on this thread).
-pub(crate) fn listing_costs_less(codes: usize, listed: u64, rows: u64) -> bool {
+/// rows between them, costs less than the run's test of the `tested` rows
+/// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
+/// row listed, or what a test forced on this thread). At about twice what a
+/// code and a row cost, the rule could list 208 of 484 measured reads
+/// (counts, whole reads and windows of 1 to 1,000 rows, in memory and on
+/// file), each faster listed than tested, at 0.69 of the test's time at
+/// most; together the 484 took 249 ms by the rule, 400 ms tested, and 240
+/// ms each read the faster way. It passes up a code's long run, whose rows
+/// list cheaper than that: one class's 100,000 rows of 336,255 counted
+/// listed in 0.24 of the test's time.
+pub(crate) fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
     let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
     #[cfg(test)]
     let (per_code, per_row) =
@@ -149,7 +162,7 @@ pub(crate) fn listing_costs_less(codes: usize, listed: u64, rows: u64) -> bool {
     (codes as u64)
         .saturating_mul(per_code)
         .saturating_add(listed.saturating_mul(per_row))
-        < rows
+        < tested
 }
 
 #[cfg(test)]
@@ -182,6 +195,21 @@ mod tests {
         assert!(!lookups_cost_less(16, LOCATED_TEST_ROWS, 16_384));
         assert!(lookups_cost_less(16, LOCATED_TEST_ROWS, 16_385));
         assert!(!lookups_cost_less(usize::MAX, LOCATED_TEST_ROWS, u64::MAX));
+    }
+
+    /// A reference run lists a set while its codes, at 64 rows of the test
+    /// each, and the rows they list, at 8 each, cost fewer rows than the
+    /// test reads.
+    #[test]
+    fn listing_is_bounded_by_the_test() {
+        assert!(!listing_costs_less(1, 0, 64));
+        assert!(listing_costs_less(1, 0, 65));
+        assert!(!listing_costs_less(16, 128, 2_048));
+        assert!(listing_costs_less(16, 128, 2_049));
+        assert!(!listing_costs_less(0, 1 << 20, 1 << 23));
+        assert!(listing_costs_less(0, (1 << 20) - 1, 1 << 23));
+        assert!(!listing_costs_less(usize::MAX, 0, u64::MAX));
+        assert!(!listing_costs_less(1, u64::MAX, u64::MAX));
     }
 
     /// A set is looked up while it has at most one code per sixteen rows of

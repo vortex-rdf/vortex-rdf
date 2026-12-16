@@ -531,13 +531,45 @@ async fn set_keeps_on_reference_runs_list_their_codes() {
     }
 }
 
+/// Asserts that `kept`'s rows and count are `want`, the unkept probe's
+/// rows it admits in their order, and that each read listed its set
+/// (`listed`) or tested it after `searches` searches of `index:ref-o`.
+async fn assert_listing(
+    store: &VortexRdfStore,
+    kept: &Probe,
+    want: &[[TermCode; 4]],
+    (listed, searches): (bool, usize),
+    what: &str,
+) {
+    let rec = Recorder::start();
+    assert_eq!(probe_rows(store, kept).await, want, "{what}: rows");
+    assert_eq!(
+        store.count_probe(kept).await.unwrap(),
+        want.len(),
+        "{what}: count"
+    );
+    let (lists, tests) = (
+        rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_))),
+        rec.count_where(|event| matches!(event, Event::LocatedKeepTested(_))),
+    );
+    match listed {
+        true => assert_eq!((lists, tests), (2, 0), "{what}: listed"),
+        false => assert_eq!((lists, tests), (0, 2), "{what}: tested"),
+    }
+    assert_eq!(
+        rec.count(&Event::ReferenceSearched { slot: 2 }),
+        2 * searches,
+        "{what}: searches, two reads"
+    );
+}
+
 /// A listing is weighed against the run's test, its costs forced as
-/// `(per code, per row listed)`: on the tree's run of `sub` (399 rows),
-/// parents' runs of five rows list while their codes and rows cost less
-/// than the run's rows, and are tested past that; `<Node>`'s run (a row per
-/// node) stops the listing at its search, whatever the code beside it; a
-/// label's run (one row, of `label`) lists a row the run's pattern leaves
-/// out.
+/// `(per code, per row listed)`, before any search and after each: on the
+/// tree's run of `sub` (399 rows), parents' runs of five rows list while
+/// their codes and rows cost less than the run's rows, and are tested past
+/// that; `<Node>`'s run (a row per node) stops the listing at its search,
+/// whatever the code beside it; a label's run (one row, of `label`) lists a
+/// row the run's pattern leaves out.
 #[tokio::test]
 async fn listing_weighs_its_codes_and_rows_against_the_test() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -559,43 +591,134 @@ async fn listing_weighs_its_codes_and_rows_against_the_test() {
         let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
         let unkept = probe_rows(store, &probe).await;
         assert_eq!(unkept.len(), 399, "{residency}: sub's run");
-        for (costs, objects, listed) in [
+        for (costs, objects, outcome) in [
             // 2 × 100 + 10 × 1 = 210 rows of the test, against 399.
-            ((100, 1), parents[..2].to_vec(), true),
-            // 4 × 100 + 20 × 1 = 420.
-            ((100, 1), parents.clone(), false),
+            ((100, 1), parents[..2].to_vec(), (true, 2)),
+            // 4 × 100 = 400, before any search.
+            ((100, 1), parents.clone(), (false, 0)),
+            // 4 × 60 + 20 × 8 = 400, at the fourth parent's search.
+            ((60, 8), parents.clone(), (false, 4)),
             // 400 rows listed for `<Node>` alone.
-            ((0, 1), vec![node], false),
-            ((0, 1), vec![parents[0], node], false),
-            ((0, 1), vec![label], true),
+            ((0, 1), vec![node], (false, 1)),
+            // `<Node>` ranks first, and its search ends the listing.
+            ((0, 1), vec![parents[0], node], (false, 1)),
+            ((0, 1), vec![label], (true, 1)),
         ] {
             let what = format!("{residency}: costs {costs:?}, objects {objects:?}");
             let _costs = ForcedListingTestRows::set(costs);
             let kept = probe.clone().keep(QuadColumn::O, Keep::set(objects));
             let want = admitted(&unkept, &kept.keeps);
-            let rec = Recorder::start();
-            assert_eq!(probe_rows(store, &kept).await, want, "{what}: rows");
-            assert_eq!(
-                store.count_probe(&kept).await.unwrap(),
-                want.len(),
-                "{what}: count"
-            );
-            let (lists, tests) = (
-                rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_))),
-                rec.count_where(|event| matches!(event, Event::LocatedKeepTested(_))),
-            );
-            match listed {
-                true => assert_eq!((lists, tests), (2, 0), "{what}: listed"),
-                false => assert_eq!((lists, tests), (0, 2), "{what}: tested"),
-            }
-            if kept.keeps[0].1 == Keep::set([parents[0], node]) {
-                // `<Node>` ranks first, and its search ends the listing.
-                assert_eq!(
-                    rec.count(&Event::ReferenceSearched { slot: 2 }),
-                    2,
-                    "{what}: one search a read"
-                );
-            }
+            assert_listing(store, &kept, &want, outcome, &what).await;
+        }
+    }
+}
+
+/// `<p>`'s run of 1,000 quads: 50 of object `<a>`, one each of `<b00>` to
+/// `<b31>`, and 918 of `<z>`, every subject its own.
+fn projection_quads() -> Vec<Quad> {
+    let objects = std::iter::repeat_n("a".to_owned(), 50)
+        .chain((0..32).map(|j| format!("b{j:02}")))
+        .chain(std::iter::repeat_n("z".to_owned(), 918));
+    objects
+        .enumerate()
+        .map(|(i, object)| {
+            Quad::new(
+                NamedOrBlankNode::NamedNode(iri(&format!("s{i:04}"))),
+                iri("p"),
+                Term::NamedNode(iri(&object)),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// From its sixteenth search on, a listing takes the codes not yet searched
+/// to list as many rows each as those searched did. Before it, a long run
+/// among the first codes leaves the listing to the rows every code lists:
+/// `<a>`'s fifty rows beside nine one-row codes, 59 × 4 = 236 rows of the
+/// test against `<p>`'s 1,000 ([`projection_quads`]), list. From it, a set
+/// too long to list ends at that search: 32 one-row codes at 40 rows a row,
+/// 1,280, end at the sixteenth, not the twenty-fifth, where the rows listed
+/// alone would.
+#[tokio::test]
+async fn listing_projects_its_rows_from_the_sixteenth_search() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads = projection_quads();
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let p = code_of(store, "<http://example.org/p>").await;
+        let a = code_of(store, "<http://example.org/a>").await;
+        let mut ones = Vec::new();
+        for j in 0..32 {
+            ones.push(code_of(store, &format!("<http://example.org/b{j:02}>")).await);
+        }
+        assert!(a < ones[0], "{residency}: `<a>` is searched first");
+        let probe = Probe::from(CodePattern::new(None, Some(p), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 1_000, "{residency}: `<p>`'s run");
+        let first = std::iter::once(a)
+            .chain(ones[..9].iter().copied())
+            .collect();
+        for (costs, objects, outcome) in [
+            ((0, 4), first, (true, 10)),
+            ((0, 40), ones.clone(), (false, 16)),
+        ] {
+            let what = format!("{residency}: costs {costs:?}, objects {objects:?}");
+            let _costs = ForcedListingTestRows::set(costs);
+            let kept = probe.clone().keep(QuadColumn::O, Keep::set(objects));
+            let want = admitted(&unkept, &kept.keeps);
+            assert_listing(store, &kept, &want, outcome, &what).await;
+        }
+    }
+}
+
+/// A window weighs the listing against the test of the rows it reaches:
+/// the test stops at the window's last kept row, having read at least the
+/// run's first block (4,096 rows). 48 parents of `sub`'s 9,999 rows, 240
+/// rows between them, list for 48 × 100 + 240 × 1 = 5,040 rows of the
+/// test: a read of every kept row takes the listing, windowed or not; a
+/// window of one row, which the first block holds, is tested before any
+/// search, and one of 60 rows at the sixteenth search, whose 80 rows show
+/// the 240 the codes list, which put the window's last near row 2,500.
+#[tokio::test]
+async fn listing_weighs_the_rows_a_window_reaches() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((100, 1));
+    let quads = tree_quads(10_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut parents = Vec::new();
+        for i in 0..48 {
+            let spelling = format!("<http://example.org/n{:04}>", i * 41);
+            parents.push(code_of(store, &spelling).await);
+        }
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 9_999, "{residency}: sub's run");
+        let kept = probe.keep(QuadColumn::O, Keep::set(parents));
+        let every = admitted(&unkept, &kept.keeps);
+        assert_eq!(every.len(), 240, "{residency}: five children a parent");
+        for (limit, outcome) in [
+            (None, (true, 48)),
+            (Some(240), (true, 48)),
+            (Some(1), (false, 0)),
+            (Some(60), (false, 16)),
+        ] {
+            let what = format!("{residency}: limit {limit:?}");
+            let windowed = kept.clone().window(0, limit);
+            let want = &every[..limit.unwrap_or(every.len())];
+            assert_listing(store, &windowed, want, outcome, &what).await;
         }
     }
 }

@@ -4,17 +4,17 @@
 //! A slot the pattern binds holds one code over the run, which the keep
 //! admits or not; the slot the run sorts, the key after its bound prefix,
 //! is searched for the keep's span, which a range, or a set of one code,
-//! fills; a set on the other reference slot of a reference run is read
-//! from its codes' own runs where those cost less than the test
-//! ([`listed`](LocatedRun::listed)); any other keep is tested on the run's
-//! rows as its blocks are read ([`kept`](LocatedRun::kept)). The run
-//! declines, for the general match, a keep that match looks up for less
-//! than the test costs: one on the slot the run sorts, which it searches,
-//! or a set of subjects, which it locates in the base, sorted by subject
-//! ([`lookups_cost_less`]). So does a run longer than a checked run is read
-//! row by row ([`GAP_ROWS`]). A run whose keeps are tested still has its
-//! checks decided by its base's statistics, but counts the rows it reads: a
-//! zone's count is of the checks alone.
+//! fills; a set on the other reference slot of a reference run is read from
+//! its codes' own runs where those cost less than the test, which a window
+//! ends at its last row ([`listed`](LocatedRun::listed)); any other keep is
+//! tested on the run's rows as its blocks are read
+//! ([`kept`](LocatedRun::kept)). The run declines, for the general match, a
+//! keep that match looks up for less than the test costs: one on the slot
+//! the run sorts, which it searches, or a set of subjects, which it locates
+//! in the base, sorted by subject ([`lookups_cost_less`]). So does a run
+//! longer than a checked run is read row by row ([`GAP_ROWS`]). A run whose
+//! keeps are tested still has its checks decided by its base's statistics,
+//! but counts the rows it reads: a zone's count is of the checks alone.
 //!
 //! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
@@ -40,23 +40,26 @@ pub(super) struct RunKeep {
 }
 
 impl LocatedRun {
-    /// The run narrowed by `keeps`: an empty keep leaves no row; a keep on a
-    /// bound slot leaves the run as it is or no row, by the bound code
-    /// alone; one on the slot the run sorts narrows it to the keep's span by
-    /// binary search ([`searched`](Self::searched)), which applies a range,
-    /// or a set of one code, whole; a set on the other reference slot of a
-    /// reference run turns it into the rows its codes list in `store`'s
-    /// index of that slot ([`listed`](Self::listed)), where they cost less
-    /// than the test. Every other keep is left to test on the run's rows as
-    /// its blocks are read ([`kept`](Self::kept)), the statistics still
-    /// deciding the run's checks. `false` declines, for the general match, a
-    /// run left with a keep that match looks up for less
-    /// ([`looked_up`](Self::looked_up)), or longer, once every keep has
-    /// narrowed it, than a checked run is read row by row ([`gap_rows`]).
+    /// The run narrowed by `keeps`: an empty keep leaves no row; a keep on
+    /// a bound slot leaves the run as it is or no row, by the bound code
+    /// alone; one on the slot the run sorts narrows it to the keep's span
+    /// by binary search ([`searched`](Self::searched)), which applies a
+    /// range, or a set of one code, whole; a set on the other reference
+    /// slot of a reference run turns it into the rows its codes list in
+    /// `store`'s index of that slot ([`listed`](Self::listed)), where they
+    /// cost less than the test of the rows a window reaching `reach` of the
+    /// run's matches reads (`usize::MAX`: all of them). Every other keep is
+    /// left to test on the run's rows as its blocks are read
+    /// ([`kept`](Self::kept)), the statistics still deciding the run's
+    /// checks. `false` declines, for the general match, a run left with a
+    /// keep that match looks up for less ([`looked_up`](Self::looked_up)),
+    /// or longer, once every keep has narrowed it, than a checked run is
+    /// read row by row ([`gap_rows`]).
     pub(super) async fn keep(
         &mut self,
         store: &VortexRdfStore,
         keeps: &[(QuadColumn, Keep)],
+        reach: usize,
     ) -> Result<bool> {
         let mut tested = Vec::new();
         for (column, keep) in keeps {
@@ -71,7 +74,9 @@ impl LocatedRun {
                 if !keep.admits(code) {
                     self.clear_rows();
                 }
-            } else if !self.searched(slot, keep).await? && !self.listed(store, slot, keep).await? {
+            } else if !self.searched(slot, keep).await?
+                && !self.listed(store, slot, keep, reach).await?
+            {
                 tested.push((slot, keep));
             }
         }
