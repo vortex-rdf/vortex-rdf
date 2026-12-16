@@ -1,9 +1,8 @@
 //! Row ids never wrap. An index child records each row's id as a u64, so no
 //! store reaches the top of the id space — but every build path that numbers
-//! rows (the out-of-core merge, the in-memory index builds, the mutation and
-//! compaction rebuilds) still numbers them with checked arithmetic and
-//! refuses a store whose ids would run past the largest one, rather than let
-//! an id wrap onto row 0. The [`RowIdBase`] hook starts the ids [`LIMIT`]
+//! rows (the out-of-core merge, the in-memory index builds) still numbers
+//! them with checked arithmetic and refuses a store whose ids would run past
+//! the largest one, rather than let an id wrap onto row 0. The [`RowIdBase`] hook starts the ids [`LIMIT`]
 //! short of the top, so each refusal is reached with a handful of quads, and
 //! a store numbered right up to the top still reads back.
 
@@ -203,24 +202,4 @@ async fn the_out_of_core_merge_refuses_row_ids_past_the_top() {
         .await
         .unwrap();
     }
-}
-
-/// The rebuilds — compacting an append into an indexed store, serializing a
-/// store with an append tail — refuse a store grown past the top; the store
-/// they start from is untouched.
-#[tokio::test]
-async fn rebuilds_refuse_a_store_grown_past_the_top() {
-    let _base = RowIdBase::set(TOP);
-    let mut all = quads(LIMIT + 1);
-    let extra = all.pop().unwrap();
-    let store = streamed_store(all, LayoutStrategy::Dictionary, indexes()).await;
-    let grown = store.add_quad(extra).await.unwrap();
-    assert_eq!(
-        grown.size().await.unwrap(),
-        LIMIT + 1,
-        "the append itself is a tail"
-    );
-    assert_refused(grown.compact().await, "compaction");
-    assert_refused(grown.to_bytes().await, "serialization of the tail");
-    assert_reads_back(&store, LIMIT, "the store grown from").await;
 }

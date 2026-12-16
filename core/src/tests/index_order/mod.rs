@@ -79,20 +79,6 @@ fn graphed_quads(rows: usize) -> Vec<Quad> {
         .collect()
 }
 
-/// Three quads of `p2` whose object is `"tail"`: added to a store, its tail.
-fn tail_quads() -> Vec<Quad> {
-    (0..3)
-        .map(|k| {
-            make_quad(
-                &format!("http://example.org/t{k}"),
-                "http://example.org/p2",
-                "tail",
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect()
-}
-
 /// `view` cut into `n` partitions, each served as the view is, gathered in
 /// turn; beside how many partitions there are.
 async fn partition_rows(view: &VortexRdfStore, n: usize) -> (usize, Vec<[TermCode; 4]>) {

@@ -1,11 +1,11 @@
-//! Adoption refusals, decode errors, base rebuilds, and the textual export
+//! Adoption refusals, decode errors, and the textual export
 //! paths (raw N-Triples/N-Quads fast path, structured serializer) checked
 //! against oxrdfio.
 
 use super::*;
 use crate::store::layouts::ChunkDecode as _;
 
-// ─── Adoption, decode errors and rebuilds ──────────────────────────────
+// ─── Adoption and decode errors ────────────────────────────────────────
 
 /// A bare Dictionary-layout array cannot self-describe, and `from_parts`
 /// says so.
@@ -361,57 +361,6 @@ async fn test_decode_chunk_reports_bad_row_at_its_position() {
     }
 }
 
-/// A rebuild over a base without the sorted stamp sorts every row: the
-/// re-emitted rows are in `(s, p, o, g)` order, the base and tail rows
-/// interleaved, and the adopted store carries the stamp.
-#[tokio::test]
-async fn test_unstamped_base_rebuild_sorts_fully() {
-    let quads = modular_quads(12, 3, 4);
-    let reversed: Vec<Quad> = quads.iter().rev().cloned().collect();
-    let base = unstamped_store(&reversed);
-    assert_eq!(base.view_statistics().unwrap().sort_order, None);
-
-    let appended = vec![
-        make_quad(
-            "http://example.org/s05a",
-            "http://example.org/p9",
-            "object 9",
-            GraphName::DefaultGraph,
-        ),
-        make_quad(
-            "http://example.org/s00a",
-            "http://example.org/p9",
-            "object 9",
-            GraphName::DefaultGraph,
-        ),
-    ];
-    let tailed = base.add_quads(appended.clone()).await.unwrap();
-    let rebuilt = VortexRdfStore::from_parts(
-        tailed.to_serializable_parts().await.unwrap(),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        rebuilt.view_statistics().unwrap().sort_order,
-        Some(SortOrder::Spog),
-        "a rebuild over an unstamped base must sort and stamp its rows"
-    );
-
-    let got = rebuilt.quads_vec().await.unwrap();
-    let mut union: Vec<crate::store::RawQuad> = quads
-        .iter()
-        .chain(appended.iter())
-        .map(crate::store::RawQuad::from_quad)
-        .collect();
-    union.sort();
-    let union: Vec<Row> = union.into_iter().map(|r| (r.s, r.p, r.o, r.g)).collect();
-    assert_eq!(
-        tuple_rows(&got),
-        union,
-        "rows must come back in (s, p, o, g) order"
-    );
-}
-
 // ─── Textual export ────────────────────────────────────────────────────
 
 /// Quads whose terms exercise everything the N-Triples escape and suffix
@@ -471,53 +420,32 @@ fn oxrdf_reference(quads: &[Quad], format: oxrdfio::RdfFormat) -> String {
 }
 
 /// Pins the N-Quads export fast path on `store`, which holds
-/// [`export_test_quads`]: as it stands, and again with its second quad
-/// tombstoned and a quad appended to the tail, where the export must skip the
-/// deleted row and include the tail row. Each view must read the same rows
-/// through `quads()` and `quads_vec()` and export the bytes oxrdfio's
-/// serializer gives for them. The reference follows the store's own row order,
-/// so what this pins is the byte-level escaping rather than the build's
-/// ordering. A failure names the store's layout and the view.
+/// [`export_test_quads`]: it must read every row through `quads()` and
+/// `quads_vec()` alike and export the bytes oxrdfio's serializer gives for
+/// them. The reference follows the store's own row order, so what this pins
+/// is the byte-level escaping rather than the build's ordering. A failure
+/// names the store's layout.
 async fn assert_export_matches_oxrdf(store: VortexRdfStore) {
     let layout = store.layout();
-    let quads = export_test_quads();
-    let appended = make_quad(
-        "http://example.org/s9",
-        "http://example.org/p",
-        "appended",
-        GraphName::DefaultGraph,
-    );
-    let edited = store
-        .delete_quad(&quads[1])
-        .await
-        .unwrap()
-        .add_quad(appended)
+    let stored = store.quads_vec().await.unwrap();
+    assert_eq!(stored.len(), export_test_quads().len(), "{layout:?}");
+    let streamed: Vec<Quad> = store.quads().try_collect().await.unwrap();
+    assert_eq!(streamed, stored, "{layout:?}");
+    let mut exported = Vec::new();
+    crate::export_rdf(store, &mut exported, oxrdfio::RdfFormat::NQuads)
         .await
         .unwrap();
-    for (cell, store) in [("as written", store), ("tombstoned and tailed", edited)] {
-        // Both hold as many quads as were written: the edit drops one, adds one.
-        let stored = store.quads_vec().await.unwrap();
-        assert_eq!(stored.len(), quads.len(), "{layout:?} {cell}");
-        let streamed: Vec<Quad> = store.quads().try_collect().await.unwrap();
-        assert_eq!(streamed, stored, "{layout:?} {cell}");
-        let mut exported = Vec::new();
-        crate::export_rdf(store, &mut exported, oxrdfio::RdfFormat::NQuads)
-            .await
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(exported).unwrap(),
-            oxrdf_reference(&stored, oxrdfio::RdfFormat::NQuads),
-            "{layout:?} {cell}"
-        );
-    }
+    assert_eq!(
+        String::from_utf8(exported).unwrap(),
+        oxrdf_reference(&stored, oxrdfio::RdfFormat::NQuads),
+        "{layout:?}"
+    );
 }
 
 /// The N-Quads export fast path writes the store's raw term strings
 /// verbatim; this pins it byte-for-byte against oxrdfio's serializer over
 /// terms that exercise escaping, tags, datatypes, blank nodes, and a named
-/// and a blank graph, under every layout's shared chunk decoding — and, with a tombstoned
-/// base row and an append tail, skipping the deleted row and including the
-/// tail row.
+/// and a blank graph, under every layout's shared chunk decoding.
 #[tokio::test]
 async fn test_export_nquads_fast_path_matches_oxrdf() {
     for layout in LAYOUTS {
@@ -598,8 +526,7 @@ async fn test_export_ntriples_fast_path_and_named_graph_refusal() {
 
 /// The fast path's file arm: the shared chunk stream over a scan must produce
 /// the same bytes as the in-memory arm under every layout — the file-backed
-/// dictionary's codes resolved through the async read path included — with
-/// the tombstone and the tail held in memory beside the file.
+/// dictionary's codes resolved through the async read path included.
 #[tokio::test]
 async fn test_export_nquads_fast_path_file_backed() {
     for layout in LAYOUTS {

@@ -1,5 +1,4 @@
-//! The append tail's match: a compare over its selected rows, or over the
-//! rows its keys name for a fully bound pattern.
+//! The append tail's match: a compare over its selected rows.
 
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
@@ -7,12 +6,10 @@ use vortex_mask::Mask;
 
 use crate::debug;
 use crate::error::Result;
-use crate::observe::observe;
 use crate::store::array::bool_array_to_mask;
 use crate::store::layouts::{Constraints, Prepared, QuadPattern, ResolvedLayout};
 use crate::store::scan::residual;
 use crate::store::scan::typed_eq::typed_positions;
-use crate::store::schema;
 use crate::store::view::selection::RowSelection;
 use crate::store::{Tail, VortexRdfStore};
 
@@ -20,8 +17,7 @@ impl VortexRdfStore {
     /// A tail narrowed to the rows matching the pattern, under the tail's own
     /// layout: a compare over its selected rows (a tail is small, unsorted
     /// and unindexed), whose surviving positions refine the tail-local
-    /// selection as base matches refine the base's. A fully bound pattern
-    /// compares only the rows its key names.
+    /// selection as base matches refine the base's.
     pub(super) async fn match_tail(tail: &Tail, pattern: QuadPattern<'_>) -> Result<Tail> {
         let t = debug::timer();
         let carry = |selection: RowSelection| tail.with_selection(selection);
@@ -45,26 +41,7 @@ impl VortexRdfStore {
             // Unconstrained pattern: every selected tail row matches.
             return Ok(carry(tail.selection.clone()));
         }
-        // A fully bound pattern (every `contains`, so every presence check
-        // `add_quads` makes) compares only the selected rows the tail's keys
-        // name for it ([`TailKeys`](crate::store::view::tail_keys::TailKeys)),
-        // instead of every selected row; a row that only shares the key is
-        // dropped by the compare.
-        let compared = match tail.keys.candidates(&eqs) {
-            Some(candidates) => {
-                observe!(TailMatch { keyed: true });
-                let named: Vec<schema::RowId> = candidates
-                    .into_iter()
-                    .filter(|&row| tail.selection.contains(row))
-                    .collect();
-                RowSelection::from_ids(vortex_buffer::Buffer::from(named))
-            }
-            None => {
-                observe!(TailMatch { keyed: false });
-                tail.selection.clone()
-            }
-        };
-        let matched = Self::tail_rows_holding(&tail.rows, compared, &eqs)?;
+        let matched = Self::tail_rows_holding(&tail.rows, tail.selection.clone(), &eqs)?;
         debug::step!(t, "[match_pattern] Tail matched");
         Ok(carry(matched))
     }

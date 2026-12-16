@@ -4,7 +4,7 @@
 import { describe, test, expect } from 'vitest';
 import type { Quad, Term } from '@rdfjs/types';
 import type { CodeColumns, Probe, ReadOptions } from '@vortex-rdf/vortex-rdf-store';
-import { NEW_QUAD, VARIANTS, collect, df, drainChunks, ex, nquadsStore, quadKey } from './support.js';
+import { VARIANTS, collect, df, drainChunks, ex, nquadsStore, quadKey } from './support.js';
 
 const keys = (quads: Quad[]) => quads.map(quadKey);
 
@@ -99,11 +99,6 @@ describe('a number in a pattern position is a term code', () => {
         expect(strings.matchCodes(0)).toBeNull();
         expect(strings.matchCodeChunks(0)).toBeNull();
         expect([...strings.matchCodesMany([{ s: 0 }])]).toEqual([null]);
-
-        const tailed = await nquadsStore({ layout: 'dictionary' });
-        await tailed.addQuad(NEW_QUAD);
-        expect(() => tailed.countQuads(0)).toThrow(/tail/);
-        expect(() => tailed.getQuads(0)).toThrow(/tail/);
     });
 });
 

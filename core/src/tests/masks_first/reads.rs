@@ -1,8 +1,8 @@
 //! The one-shot reads of a filtered no-index file view — its code columns,
 //! `quads_vec` and `shared_quads_vec` — evaluate the filter's masks first and
 //! read the rows they keep as `MaskedRead` chooses: over selections that
-//! start and end inside a split, under tombstones and a tail, with the masks
-//! evaluated inline or spawned, and outside a tokio runtime. Windows that cut
+//! start and end inside a split, with the masks evaluated inline or spawned,
+//! and outside a tokio runtime. Windows that cut
 //! the filtered rows stop at the split that fills them, and the masks of a
 //! read or a capped count follow the row-scan driver's rule.
 
@@ -209,22 +209,9 @@ async fn test_masks_first_reads_each_kind() {
     assert_masks_first_reads(&file, &memory, "file").await;
 }
 
-/// The masks first skip tombstoned rows: with some of every pattern's rows
-/// deleted from the file store and the in-memory store alike, each pattern
-/// still reads as its kind and answers the in-memory store's live rows.
-#[tokio::test]
-async fn test_masks_first_skips_tombstones() {
-    let (_dir, path) = masks_file().await;
-    let file = masks_deleted(&VortexRdfStore::from_file(&path).await.unwrap()).await;
-    let memory = masks_deleted(&VortexRdfStore::from_file_in_memory(&path).await.unwrap()).await;
-    assert!(file.view_statistics().unwrap().tombstones > 0);
-    assert_masks_first_reads(&file, &memory, "tombstoned").await;
-}
-
 /// A filtered no-index file view's `quads_vec` and `shared_quads_vec` read
 /// the filter's masks first: the quads, in order, are the `quads()` stream's,
-/// the tail's after the base's, for each read kind, under a file-backed and
-/// a resident dictionary, with the masks evaluated inline and, the split
+/// for each read kind, under a file-backed and a resident dictionary, with the masks evaluated inline and, the split
 /// limit forced to zero, spawned. Rows read point by point are read inline;
 /// a take or a projection reads each split with a match in a task of its
 /// own, spawned since there is more than one, and polled inline, one after
@@ -243,27 +230,15 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
             file_backed,
             "{dictionary}"
         );
-        let tailed = store.add_quads(masks_tail()).await.unwrap();
         for forced in [None, Some(0)] {
             let _limit = forced.map(ForcedLimit::set);
             for MasksProbe {
-                shape,
-                probe,
-                read,
-                tail_rows,
-                ..
+                shape, probe, read, ..
             } in masks_probes()
             {
                 let label = format!("{dictionary} {shape} limit {forced:?}");
-                let view = tailed.run_probe(&probe).await.unwrap();
+                let view = store.run_probe(&probe).await.unwrap();
                 let streamed: Vec<Quad> = view.quads().try_collect().await.unwrap();
-                assert!(
-                    streamed[streamed.len() - tail_rows..].iter().all(|q| q
-                        .subject
-                        .to_string()
-                        .starts_with("<http://example.org/tail")),
-                    "{label}: the tail's rows last"
-                );
                 let mut rec = Recorder::start();
                 let quads = view.quads_vec().await.unwrap();
                 let spawned = rec.count(&Event::SplitSpawned);
@@ -294,7 +269,7 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
                 continue;
             }
             let label = format!("{dictionary} {shape} outside a runtime");
-            let view = tailed.run_probe(&probe).await.unwrap();
+            let view = store.run_probe(&probe).await.unwrap();
             let streamed: Vec<Quad> = view.quads().try_collect().await.unwrap();
             let (quads, spawned) = std::thread::spawn(move || {
                 futures::executor::block_on(async {
@@ -311,52 +286,37 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
     }
 }
 
-/// On no-index file stores, opened mapped and loaded whole, as written, with
-/// tombstones and with a tail, each of `O`, `PO`, `P` and `G` reads the same
-/// rows in base order plain and windowed to a limit that cannot bind: limits
-/// between the match's rows and their bound (the window route) and at or
-/// past the bound (the plain view loaded; mapped, whose reads take these
-/// filters by their masks first, the window route too). They are the rows
-/// the loaded open, an in-memory store, reads plain.
+/// On a no-index file store, opened mapped and loaded whole, each of `O`,
+/// `PO`, `P` and `G` reads the same rows in base order plain and windowed to
+/// a limit that cannot bind: limits between the match's rows and their bound
+/// (the window route) and at or past the bound (the plain view loaded;
+/// mapped, whose reads take these filters by their masks first, the window
+/// route too). They are the rows the loaded open, an in-memory store, reads
+/// plain.
 #[tokio::test]
 async fn test_plain_and_unbound_limit_reads_return_the_same_rows() {
     let (_dir, path) = masks_file().await;
     let mapped = VortexRdfStore::from_file(&path).await.unwrap();
     let loaded = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
-    let variants = [
-        ("as written", mapped.clone(), loaded.clone()),
-        (
-            "tombstoned",
-            masks_deleted(&mapped).await,
-            masks_deleted(&loaded).await,
-        ),
-        (
-            "tailed",
-            mapped.add_quads(masks_tail()).await.unwrap(),
-            loaded.add_quads(masks_tail()).await.unwrap(),
-        ),
-    ];
-    for (variant, mapped, loaded) in &variants {
-        for MasksProbe { shape, probe, .. } in masks_probes() {
-            let want = read_rows(&loaded.run_probe(&probe).await.unwrap()).await;
-            for (open, store) in [("mapped", mapped), ("loaded", loaded)] {
-                let label = format!("{variant} {open} {shape}");
-                let plain = store.run_probe(&probe).await.unwrap();
-                let n = plain.size().await.unwrap();
-                let bound = plain.view_statistics().unwrap().rows.upper_bound;
-                assert_eq!(read_rows(&plain).await, want, "{label}: plain");
-                let mut limits = vec![bound, bound + 1, usize::MAX];
-                if open == "mapped" {
-                    assert!(n + 1 < bound, "{label}: {n} rows under a bound of {bound}");
-                    limits.extend([n + 1, n + (bound - n) / 2, bound - 1]);
-                }
-                for limit in limits {
-                    let windowed = store
-                        .run_probe(&probe.clone().window(0, Some(limit)))
-                        .await
-                        .unwrap();
-                    assert_eq!(read_rows(&windowed).await, want, "{label} limit {limit}");
-                }
+    for MasksProbe { shape, probe, .. } in masks_probes() {
+        let want = row_list(&loaded.run_probe(&probe).await.unwrap()).await;
+        for (open, store) in [("mapped", &mapped), ("loaded", &loaded)] {
+            let label = format!("{open} {shape}");
+            let plain = store.run_probe(&probe).await.unwrap();
+            let n = plain.size().await.unwrap();
+            let bound = plain.view_statistics().unwrap().rows.upper_bound;
+            assert_eq!(row_list(&plain).await, want, "{label}: plain");
+            let mut limits = vec![bound, bound + 1, usize::MAX];
+            if open == "mapped" {
+                assert!(n + 1 < bound, "{label}: {n} rows under a bound of {bound}");
+                limits.extend([n + 1, n + (bound - n) / 2, bound - 1]);
+            }
+            for limit in limits {
+                let windowed = store
+                    .run_probe(&probe.clone().window(0, Some(limit)))
+                    .await
+                    .unwrap();
+                assert_eq!(row_list(&windowed).await, want, "{label} limit {limit}");
             }
         }
     }
@@ -677,10 +637,10 @@ fn bound<T>(slot: &Option<Slot<T>>) -> Option<&T> {
     }
 }
 
-/// A count, a delete and a `keep` on the object column evaluate their
-/// pattern's filter over every split of the file, the splits spawned onto the
-/// runtime's workers rather than all evaluated on the calling thread, and
-/// answer as the in-memory store over the same quads does.
+/// A count and a `keep` on the object column evaluate their pattern's filter
+/// over every split of the file, the splits spawned onto the runtime's
+/// workers rather than all evaluated on the calling thread, and answer as the
+/// in-memory store over the same quads does.
 #[tokio::test]
 async fn test_whole_file_filter_evaluations_spawn_their_splits() {
     let (_dir, path) = masks_file().await;
@@ -717,19 +677,6 @@ async fn test_whole_file_filter_evaluations_spawn_their_splits() {
         let kept_rows = sorted_rows(&kept).await;
         assert!(!kept_rows.is_empty(), "{shape}: keep");
         assert_eq!(kept_rows, sorted_rows(&memory_kept).await, "{shape}: keep");
-
-        rec.take();
-        let deleted = file.delete_matching(s, p, o, g).await.unwrap();
-        assert!(
-            rec.take_count(&Event::SplitSpawned) > 1,
-            "{shape}: delete spawns"
-        );
-        let kept = memory.delete_matching(s, p, o, g).await.unwrap();
-        assert_eq!(
-            deleted.size().await.unwrap(),
-            kept.size().await.unwrap(),
-            "{shape}"
-        );
     }
 }
 

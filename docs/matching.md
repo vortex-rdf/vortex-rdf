@@ -5,7 +5,7 @@ This document traces what actually runs when a caller asks
 matching a `(subject, predicate, object, graph)` pattern — every stage, every
 decision point, and how the answer changes with the pattern shape, the storage
 backend (in memory or file), the column layout, the secondary indexes present,
-and the state of the append tail (see [file-format.md](./file-format.md) for more details of the data structure). Every stage is illustrated on one small
+and whether the store has a tail ([§9](#9-the-tail)); see [file-format.md](./file-format.md) for more details of the data structure. Every stage is illustrated on one small
 store ([§1.1](#11-the-running-example)); how the paths' costs scale is in
 [§14](#14-what-each-path-costs), and how to watch a match make its decisions
 in [§15](#15-watching-a-match-happen).
@@ -116,14 +116,10 @@ flowchart TD
     F --> D
 ```
 
-The tail branch runs **even when the base short-circuited to an empty view**.
-Under the Dictionary layout the base's dictionary is frozen at construction,
-so a term it has never seen may still have been appended since.
-
-**Example.** After `add_quad(ex:carol a foaf:Person "")` on the Dictionary
-store, `(ex:carol ? ? ?)` won't find `ex:carol` — the base returns an empty view (see [stage B](#4-stage-b--the-provable-emptiness-gate))
-— and the tail, which holds the new quad, still matches its one
-row: the result is that row. [§9](#9-the-tail) walks the tail side.
+The tail branch runs **even when the base short-circuited to an empty view**,
+as a tail holds strings the base's dictionary need not code. No operation
+builds a tail, so no store has one and every match takes the `no` branch;
+[§9](#9-the-tail) walks the tail side.
 
 ---
 
@@ -210,8 +206,8 @@ later stages see an empty selection and skip.
 ## 5. Stage C — backend dispatch
 
 Here it is decided **where the base rows live**. `match_base` matches on the
-[`Backend`](../core/src/store/view/mod.rs#L65) of the store's
-[`QuadsSource`](../core/src/store/view/mod.rs#L49) and hands that backend's
+[`Backend`](../core/src/store/view/mod.rs#L59) of the store's
+[`QuadsSource`](../core/src/store/view/mod.rs#L44) and hands that backend's
 base and the prelude's witness to the matching backend. `InMemory` holds the
 base array (and any index components) resident (i.e., loaded into RAM), so its stages narrow a
 `RowSelection` directly and run synchronously. `File` leaves the rows on disk,
@@ -222,7 +218,7 @@ index locates may fetch segments.
 Before it dispatches, `match_base` drops **a graph every quad of the base is
 in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
-([`column_bounds`](../core/src/store/view/mod.rs#L77): an in-memory base's
+([`column_bounds`](../core/src/store/view/mod.rs#L71): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
 ([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L317)), every row of the
 base is in that graph, whatever rows the view selects or its tombstones hide.
@@ -302,13 +298,12 @@ Each stage in the code, and where the details are below:
 Engages when the subject is bound **and** the base's `s` column carries the
 `IsSorted` stamp. The stamp witnesses more than the subject column's order: the
 rows are in global `(s, p, o, g)` order — nothing this crate writes lacks it:
-every builder sorts, a tombstoned gather preserves the order it inherits, and a
-rebuild that merges an append tail re-establishes it
-([`sorted_live_raw_quads`](../core/src/store/write/compaction.rs)). So the stage is skipped
-only for rows that arrived without the provenance — a foreign writer's file,
-whose `quads_sorted: false` keeps
+every builder sorts, and a gather preserves the order it inherits. So the
+stage is skipped only for rows that arrived without the provenance — a
+foreign writer's file, whose `quads_sorted: false` keeps
 [`with_subject_stamp`](../core/src/store/array.rs#L106) from inventing a stamp
-those rows never earned. Compacting such a store restores the fast path.
+those rows never earned. Building such a store again from its quads restores
+the fast path.
 
 When it engages, the **subject** resolves to its exact `[lo, hi)` run in
 `O(log n)`:
@@ -728,7 +723,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:45-51`](../core/src/store/query/matching/file.rs#L45-L51 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L224), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:52-65`](../core/src/store/query/matching/file.rs#L52-L65 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L525) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-91`](../core/src/store/query/matching/file.rs#L22-L91 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L245) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L252), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L827) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L245) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L252), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L798) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:171-186`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
@@ -777,7 +772,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When no index resolved anything and no subject range was found,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L827) runs one
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L798) runs one
 `pruning_evaluation` per filter conjunct over the whole file — statistics only,
 no row data — stopping at the first conjunct that leaves no row (the conjuncts
 after it are never bound), and collapses the surviving mask to its enclosing
@@ -1022,7 +1017,7 @@ longer list for each of the shorter's instead of merging the two.
 
 | | `InMemoryServePlan` | `FileServePlan` |
 |---|---|---|
-| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L734) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L524)); unlocated: the pushed-down projected+filtered scan of the index child |
+| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L734) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L522)); unlocated: the pushed-down projected+filtered scan of the index child |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
@@ -1037,9 +1032,9 @@ TypedObject store's copies decode as `Default`).
 
 ## 9. The tail
 
-[`match_tail`](../core/src/store/query/matching/tail.rs) narrows the append tail — small,
-unsorted, unindexed but for its row keys — so a fully bound pattern reads the
-rows its key names, and any other compares the tail's selected rows.
+[`match_tail`](../core/src/store/query/matching/tail.rs) narrows a tail — small,
+unsorted and unindexed — by comparing its selected rows. No operation builds a
+tail, so no store has one and this path never runs.
 
 ```mermaid
 flowchart TD
@@ -1048,9 +1043,7 @@ flowchart TD
     T1 --> T2{"constraints"}
     T2 -- "AlwaysFalse" --> TE["carry RowSelection::empty()"]
     T2 -- "Eq(eqs), empty" --> TA["unconstrained: carry the selection unchanged"]
-    T2 -- "Eq(eqs)" --> TK{"eqs bind every key column<br/>(a fully bound pattern)?"}
-    TK -- yes --> TR["the selected rows the key names,<br/>each checked against eqs"]
-    TK -- no --> T3["applied = tail.selection.apply(tail.rows)"]
+    T2 -- "Eq(eqs)" --> T3["applied = tail.selection.apply(tail.rows)"]
     T3 --> T4{"typed_positions binds every column?"}
     T4 -- yes --> T5["Mask::from_indices → selection.refine(mask)"]
     T4 -- no --> T6["mask_for → selection.refine(mask)"]
@@ -1059,48 +1052,17 @@ flowchart TD
 Notes:
 
 - **`tail.layout`** is the store's own layout, except under `Dictionary`,
-  where it is `Default` (`Tail::layout_for`, fixed when the tail is first
-  appended): an appended term has no code in the frozen sorted
-  dictionary, so the tail keeps N-Triples strings. Patterns therefore probe the
-  base **by code** and the tail **by string**, with two separate witnesses.
+  where it is `Default` (`Tail::layout_for`): a tail's terms need no code in
+  the sorted dictionary, so the tail keeps N-Triples strings. Patterns
+  therefore probe the base **by code** and the tail **by string**, with two
+  separate witnesses.
 - Because the tail's layout is always a string layout, the `AlwaysFalse` arm
   cannot fire; it is the structural counterpart of the base's gate.
-- **Row keys.** Each tail row is keyed by a hash of its values in the columns
-  every fully bound pattern constrains: the four term strings under `Default`,
-  and under `TypedObject` the subject, predicate and graph with the object's
-  kind and value ([`TailKeys`](../core/src/store/view/tail_keys.rs)). The keys
-  sit in sorted runs, each under half the length of the one before, and an
-  append keys only its own rows, so a lookup binary-searches a handful of
-  runs whatever the tail's size. Every `contains`, and therefore every
-  `add_quads` presence check and every `delete_quad`, reads its rows this way:
-  a loop of single appends no longer compares a growing tail on each. A key
-  names candidates only: each is compared against the pattern's equalities, so
-  rows that share a key (two `TypedObject` literals that differ only in
-  datatype or language, or a hash collision) are told apart. An append that
-  drops a tombstoned row renumbers the rows after it and keys the tail again.
-- The typed path is what every other pattern on the tail rides: raw byte
+- The typed path is what every pattern on the tail rides: raw byte
   compares over the tail's string columns, no per-call compare/canonicalize
   pipeline.
-- `typed_positions` accepts a flat canonical struct **or** a chunked accretion
-  of them, which is the shape `add_quads` builds.
-
-**Example.** `add_quad(ex:carol a foaf:Person "")` on the Dictionary store
-with `SecondaryByCopy` first runs the presence check — a fully bound match,
-which the base proves unmatchable at stage B (`ex:carol` has no code) and the
-absent tail cannot answer — then appends the quad to a one-row tail of
-N-Triples strings. On the resulting store:
-
-| Pattern | Base | Tail | Rows |
-|---|---|---|---|
-| `(? a foaf:Person ?)` | `index:posg` prefix probe → pending ids + plan over rows `0, 2` | `p = "<…#type>"`, `o = "<…Person>"` by typed positions over 1 row → position 0 | 3 |
-| `(ex:carol ? ? ?)` | provably empty | `s = "<http://example.org/carol>"` → position 0 | 1 |
-| `(ex:alice ? ? ?)` | prefix probe → `Range [0, 2)` | typed positions → none | 2 |
-
-The tail's cost is its size for a pattern not fully bound: its rows compared
-as raw bytes. A presence check reads its key's rows whatever the tail's size,
-so it is not visible next to the base match.
-
-See [docs/mutations.md](mutations.md) for the tail, tombstone and compaction model.
+- `typed_positions` accepts a flat canonical struct **or** a chunked array
+  of them.
 
 ---
 
@@ -1205,9 +1167,7 @@ or a stream reads its graph column.
   `existing_selection` is intersected; `keep_serve` is false the moment either
   is non-trivial.
 - The base array / file handle and the index components are **shared**, not
-  rebuilt: the selection names base row ids, which no narrowing renumbers. Only
-  a physical gather (compaction) invalidates them, and that rebuilds the index
-  set over the new order.
+  rebuilt: the selection names base row ids, which no narrowing renumbers.
 - The tail's own selection is tail-local and narrows independently on each call.
 
 **Example.** `(? a ? ?)` on the in-memory `SecondaryByCopy` store gives a
@@ -1241,7 +1201,7 @@ a one-shot read, `StreamedPlan` for a stream):
 | `quads()` / `quads_vec()` | decode the plan's run (in memory: slice or point reads, a stream 65,536 rows a chunk; file: point reads ≤ 1,024 rows, else a range scan of the located run (`FileServePlan::read`); a projected+filtered scan of the child only when the run was not located) — the pending ids are never touched | gather the selection from the primaries (in memory a stream 65,536 rows a chunk); on file, read it by id or scan it as `ExactRead` chooses (below) |
 | `shared_quads_vec()` / `shared_quad_chunks()` | as `quads()`, through the plan's shared-term decode twins — under the Dictionary layout one `Arc<str>` per distinct term of a chunk, under the string layouts one per run of rows repeating a term, each read in place, handed to every row that holds it | the same gather or file read, decoded to shared terms |
 | `size()` | in memory a lazy component run knows its width without decoding; on file a located run's width answers outright when no filter or tombstones apply, otherwise the ids materialize (then filter masks are counted if a filter is pending) | selection length — a located reference run held for a count answers with its width — or `count_matching_rows` over the filter |
-| `code_columns()` / `code_columns_gathered()` | read the four `u64` code columns straight off the index's own columns, in the index's order as `quads()` reads them: in memory point reads through its probes for kept rows at any count, as on file, and for a run of at most 1,024 rows, else the component sliced to the run and each column decoded whole; on file a run whose ids are still deferred through the plan's scan ([`code_columns`](../core/src/store/indexes/serve/file.rs#L575)) | materialize the selection, then slice/gather the base's buffers — `code_columns_gathered` runs the full read pipeline where the zero-copy path declines (file-backed or non-canonical views), on file read by id or scanned as `ExactRead` chooses, a point read filling the code buffers straight from the chunk probes |
+| `code_columns()` / `code_columns_gathered()` | read the four `u64` code columns straight off the index's own columns, in the index's order as `quads()` reads them: in memory point reads through its probes for kept rows at any count, as on file, and for a run of at most 1,024 rows, else the component sliced to the run and each column decoded whole; on file a run whose ids are still deferred through the plan's scan ([`code_columns`](../core/src/store/indexes/serve/file.rs#L574)) | materialize the selection, then slice/gather the base's buffers — `code_columns_gathered` runs the full read pipeline where the zero-copy path declines (file-backed or non-canonical views), on file read by id or scanned as `ExactRead` chooses, a point read filling the code buffers straight from the chunk probes |
 | `row_chunks()` / `code_chunks()` | the plan's rows in the index's order, the ids never sorted: in memory gathered off the base at the run's ids, one window of ids per chunk, or, over a Dictionary base whose columns stay encoded (read off a file or adopted from bytes), read off the index component, per chunk a window of the run read point by point through its probes while the run is at most 1,024 rows, else a slice of the window, or a window of its live rows read point by point (kept rows, or a tombstoned run's), as on file; on file the index child's own chunks (the located range, the kept rows' positions, or the filtered scan) cut to the cap, except TypedObject's rows, taken from the base a window of ids at a time | the selection's rows in base row order: sliced or gathered in memory; on file read by id, by a pending filter's masks, or scanned |
 | `nquad_line_chunks()` (the N-Triples/N-Quads export) | as `quads()`, in the index's order, each chunk written as N-Quads lines | as `quads()`, in base row order, each chunk written as N-Quads lines: gathered in memory; on file read by id or scanned as `ExactRead` chooses |
 
@@ -1260,8 +1220,7 @@ ids span leaves decodes each leaf's share on its own
 chunk, each share would decode its whole leaf before gathering its rows.
 
 A one-shot read (`code_columns_gathered`, `quads_vec`, `shared_quads_vec`,
-and the whole-base read an owned copy, a compaction or a serialization
-makes) of a view whose pending filter is code equalities over columns with
+and the whole-base read a serialization makes) of a view whose pending filter is code equalities over columns with
 chunk probes,
 at a selection those reads decline, reads the filter's masks first
 (`ExactRead::Masks`): the per-split filter loop a window runs
@@ -1279,7 +1238,7 @@ instead: filling costs it a few thousand instructions, more than the values
 so few rows skip. A window over such a filter
 ([§16.2](#162-window-size_capped-exists)), whether it keeps the filter's
 masks or resolves the filter into its matches' ids, keeps the filter's
-equalities ([`FileFilter`](../core/src/store/view/mod.rs#L157)): its reads
+equalities ([`FileFilter`](../core/src/store/view/mod.rs#L149)): its reads
 by id, one-shot or streamed, read only the free columns and fill the pinned
 ones in the same way, a point read only from 64 rows. `quads_vec` and `shared_quads_vec` read and decode a take or a
 projection split by split, spawning the split reads when there is more than

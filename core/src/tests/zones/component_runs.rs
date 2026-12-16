@@ -69,8 +69,8 @@ async fn assert_runs_answer_as_rows_do(tag: &str, store: &VortexRdfStore) {
 }
 
 /// `graphs`' store with `index`, built, loaded from its file in memory and
-/// adopted from its bytes, each also with a tombstone in every zone and
-/// with a tail: zones on or off, every index-run probe answers the same.
+/// adopted from its bytes: zones on or off, every index-run probe answers
+/// the same.
 async fn assert_component_runs_answer_as_rows_do(index: IndexConfig, graphs: Graphs) {
     let built = built_store(
         zone_quads(graphs),
@@ -85,9 +85,6 @@ async fn assert_component_runs_answer_as_rows_do(index: IndexConfig, graphs: Gra
     for (backend, store) in [("built", built), ("loaded", loaded), ("adopted", adopted)] {
         let tag = format!("{graphs:?} {} {backend}", index.name());
         assert_runs_answer_as_rows_do(&tag, &store).await;
-        assert_runs_answer_as_rows_do(&format!("{tag} tombstoned"), &tombstoned(&store).await)
-            .await;
-        assert_runs_answer_as_rows_do(&format!("{tag} tailed"), &tailed(&store).await).await;
     }
 }
 
@@ -330,44 +327,6 @@ async fn graph_bound_views_report_exact_statistics() {
             RowCountHint::exact(view.size().await.unwrap()),
             "{tag}"
         );
-    }
-}
-
-/// A checked run's windows on a tailed view, from the base's last match to
-/// past the view's last row (the tail's first row, its second, the end and
-/// past it), each one row or five: each is that slice of every row, as with
-/// zones off, so the run hands the tail the offset its matches leave (Review
-/// Focus 1); by copy and by reference.
-#[tokio::test]
-async fn checked_run_windows_past_the_base_hand_the_tail_its_offset() {
-    for index in [IndexConfig::Copy, IndexConfig::Reference] {
-        let base = built_store(
-            zone_quads(Graphs::Alternating),
-            LayoutStrategy::Dictionary,
-            index.types(),
-        )
-        .await;
-        let store = tailed(&base).await;
-        let probe = Probe::new(None, Some(iri("type")), None, Some(numbered_graph(1)));
-        let (rows, matched) = {
-            let _zones = ForcedZones::set(false);
-            (
-                quads_of(&store.run_probe(&probe).await.unwrap()).await,
-                base.count_probe(&probe).await.unwrap(),
-            )
-        };
-        let count = rows.len();
-        let tag = index.name();
-        assert_eq!(count - matched, 2, "{tag}: graph 1's tail rows");
-        let _zones = ForcedZones::set(true);
-        for offset in [matched - 1, matched, matched + 1, count, count + 1] {
-            for limit in [1, 5] {
-                let window = probe.clone().window(offset, Some(limit));
-                let got = quads_of(&store.run_probe(&window).await.unwrap()).await;
-                let want = &rows[offset.min(count)..(offset + limit).min(count)];
-                assert_eq!(got, want, "{tag}: offset {offset}, limit {limit}");
-            }
-        }
     }
 }
 

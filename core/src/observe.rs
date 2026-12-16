@@ -44,12 +44,8 @@ pub(crate) enum Event {
     Spilled(PathBuf),
     /// A term copied into a build's interner, on its first sight.
     TermInterned,
-    /// A dictionary rebuilt from a build's codes (`rebuild_from_codes`).
-    DictionaryRebuilt,
     /// An untouched file-backed store's bytes copied as they are.
     BytesCopied,
-    /// A store's live rows gathered into raw quads (`live_raw_quads`).
-    RawQuadsGathered,
     /// A shared code column decoded into its cache, once.
     SharedDecoded,
 
@@ -100,10 +96,6 @@ pub(crate) enum Event {
     ResidualPiece(usize),
     /// A chained match merged into one match of both patterns.
     ChainMerged,
-    /// A tail matched: `keyed` through its keys, else by a scan.
-    TailMatch { keyed: bool },
-    /// Tail rows keyed, this many.
-    TailKeyed(usize),
     /// A file index child's row ids scanned.
     RidScan,
     /// A served view's rows read point by point in one read: its kept rows,

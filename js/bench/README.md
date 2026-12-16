@@ -16,7 +16,7 @@ Both JSON files are generated and git-ignored. `scripts/refresh.sh` runs every s
 | --- | --- |
 | `compare.bench.ts` | Comparative wall-clock suite (tinybench): the Vortex build variants vs [rdf-stores.js](https://github.com/rubensworks/rdf-stores.js), [oxigraph](https://github.com/oxigraph/oxigraph) (its JS binding, [built from source](./oxigraph-wasm/build.sh)) and this [hdt-wasm](https://github.com/KonradHoeffner/hdt#web-assembly) library ([built locally](./hdt-wasm/Cargo.toml)), over the eight matching patterns (S/P/O/G/SP/PO/SPO/SPOG), the full scan, mutation and serialization. Every quad store is read through RDF/JS `match()`, consumed through its `data` events, except oxigraph, whose `match()` returns an array, and hdt, which reads all matched ids, then their strings window by window. A query run times three builds from the dataset, whose strings are flattened once after generation, and queries the last. Orchestrator only: it spawns one `compare.worker.ts` process per adapter and role and collects the rows into the JSON that `scripts/render_bench_dashboard.py` turns into the dashboard's JavaScript tab. Never uploaded to CodSpeed |
 | `compare.worker.ts` | One adapter's full lifecycle in its own process, so a crash loses only that adapter's rows and its peak RSS is attributable to it alone, and the `memory` role's runs (see [Memory runs](#memory-runs)) |
-| `codspeed.bench.ts` | Library-only instrumented suite, the JS counterpart of `core/benches/benchmark.rs`: layout × secondary index swept across the routing patterns, plus build, read-back and mutation. Runs under the CodSpeed action in instrumentation mode; locally it prints wall-clock numbers. Single process; CodSpeed ids each task as `<file that calls bench.add>::<task name>`, so task names never change and the `bench.add` calls stay in this file |
+| `codspeed.bench.ts` | Library-only instrumented suite, the JS counterpart of `core/benches/benchmark.rs`: layout × secondary index swept across the routing patterns, plus build and read-back. Runs under the CodSpeed action in instrumentation mode; locally it prints wall-clock numbers. Single process; CodSpeed ids each task as `<file that calls bench.add>::<task name>`, so task names never change and the `bench.add` calls stay in this file |
 | `dict-memory.bench.ts` | Attributes wasm linear memory to the term dictionary. Wasm memory never shrinks, so it measures by differentials — several stores held live at once in one `dict-memory.worker.ts` process per config, memory read after each, slope against store count — and either checks one config against the reference figures in its header or sweeps term cardinality (`DICT_MEM_RATIOS`) to fit the per-term cost |
 | `dict-memory.worker.ts` | One dictionary-memory config in its own process |
 | `datasets.ts` | The synthetic dataset generator (`genDataset`) and probe patterns, pure so the instrumented suite can import it. Term cardinality is an explicit config value: distinct subjects and objects scale with rows, and the Python suite's `bench/datasets.py` is a port with the same moduli and term spellings, so rows on the two dashboard tabs describe the same data |
@@ -38,7 +38,7 @@ These knobs mean the same in every suite that reads one, in all four languages. 
 | `BENCH_SIZE` | 1,048,576; 32,768 in the Rust internals | JS, Python, Java and Rust compare; the Rust internals | rows |
 | `BENCH_DIM` | unset | JS, Python and Java compare | optional cube shorthand, `D³` rows; an explicit `BENCH_SIZE` wins |
 | `BENCH_GRAPHS_QUADS` | 8 | JS, Python and Java compare | named graphs the comparative bench asks for, before the generator's coprimality nudge |
-| `MUT_BATCH` | 10000; 512 in `benchmark.rs`, which clamps it to 1-4,095 | JS, Python, Java and Rust compare; `benchmark.rs` | quads per add/delete batch |
+| `MUT_BATCH` | 10000 | JS, Python, Java and Rust compare | quads per add/delete batch |
 | `BENCH_TIMEOUT_MS` | 30000 | JS, Python, Java and Rust compare | the time limit for query cells, the same for every library: a match or count (the full scan included) whose first run takes longer than this is not measured, and reads `timeout`; builds, opens and mutations are always measured; `0` disables it |
 | `BENCH_MEMORY_RUNS` | 3 | JS, Python, Java and Rust compare | memory runs per adapter, each in a fresh process after the timed runs; `0` runs none, and the page then shows the old peak table |
 | `BENCH_SUBJ_RATIO` | 0.1 | JS and Python compare and CodSpeed; Java compare | distinct subjects / rows — the reciprocal of triples per subject |
@@ -62,12 +62,6 @@ The dataset knobs, `BENCH_SUBJ_RATIO` through `BENCH_LITERAL_FRAC`, are read by 
 
 Each adapter process peaks at several GB at the default scale — check available memory before running, because a swapping run produces numbers that look like regressions.
 
-### CodSpeed suite (`codspeed.bench.ts`)
-
-| Var | Default | Meaning |
-| --- | --- | --- |
-| `CODSPEED_MUT_N` | 500 | add/delete batch size |
-
 ### Dictionary-memory instrument (`dict-memory.bench.ts` / `dict-memory.worker.ts`)
 
 | Var | Default | Meaning |
@@ -76,7 +70,6 @@ Each adapter process peaks at several GB at the default scale — check availabl
 | `DICT_MEM_SLUGS` | `vortex_dict` | build variants to run; add `vortex_default` (no dictionary) to isolate everything that is not the dictionary |
 | `DICT_MEM_RATIOS` | `1.0` | subject ratio per point (object ratio tracks it at half); several values sweep cardinality |
 | `DICT_MEM_STORES` | 4 | concurrently live stores the retained-cost slope is read from |
-| `DICT_MEM_DELETES` | 5 | deletes run before re-querying, exercising the dictionary-view rebuild |
 | `DICT_MEM_OUT` | `bench/dict-memory.json` | where the points are written |
 
 ## Memory runs

@@ -9,58 +9,18 @@ use std::sync::Arc;
 use super::*;
 use crate::store::indexes::{ComponentRun, LazyRowIds};
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 
+/// Ids handed over unsorted know their length unsorted, and sort into base
+/// order only when first asked, once.
 #[tokio::test]
 async fn unsorted_ids_sort_only_when_asked() {
     let ids = LazyRowIds::from_unsorted_ids(Buffer::from(vec![5u64, 1, 3]));
     let rec = Recorder::start();
     assert_eq!(ids.len_if_known(), Some(3));
-    let deleted = Mask::from_indices(8, vec![1]);
-    // Live: the ids already leave every tombstone out, so the mask is not read.
-    assert_eq!(ids.live_len_without_io(&deleted).unwrap(), Some(3));
     assert_eq!(ids_sorted(&rec), 0);
     assert_eq!(ids.materialized().unwrap().as_slice(), &[1, 3, 5]);
     ids.materialized().unwrap();
     assert_eq!(rec.count(&Event::IdsSorted(3)), 1, "sorted once");
-}
-
-/// Under tombstones an in-memory served run is counted off its ids in the
-/// index's order, never sorted into base order, and counts what an unindexed
-/// twin counts: the tombstones fall both outside the run (`?p0??`) and inside
-/// it (one object's rows).
-#[tokio::test]
-async fn pending_counts_without_sort_under_tombstones() {
-    let quads = modular_quads(2_000, 7, 11);
-    let (p0, p2, doomed) = (iri("p0"), iri("p2"), plain_literal("object 3"));
-    let mut stores = Vec::new();
-    for indexes in [vec![IndexType::SecondaryByCopy], vec![]] {
-        let store = built_store(quads.clone(), LayoutStrategy::Dictionary, indexes).await;
-        let store = store
-            .delete_matching(None, Some(&p0), None, None)
-            .await
-            .unwrap();
-        let store = store
-            .delete_matching(None, None, Some(&doomed), None)
-            .await
-            .unwrap();
-        stores.push(store);
-    }
-    let want = matched_size(&stores[1], None, Some(&p2), None, None).await;
-    assert!(
-        want > 0 && want < 2_000 / 7,
-        "tombstones fall inside the run"
-    );
-    let view = matched_view(&stores[0], None, Some(&p2), None, None).await;
-    assert_eq!(
-        view.debug_row_ids_materialized(),
-        Some(false),
-        "a served run"
-    );
-    let rec = Recorder::start();
-    assert_eq!(view.size().await.unwrap(), want);
-    assert_eq!(ids_sorted(&rec), 0, "the count sorted no ids");
-    assert_eq!(view.debug_row_ids_materialized(), Some(false));
 }
 
 /// An in-memory run's ids decode once, in the component's order, however

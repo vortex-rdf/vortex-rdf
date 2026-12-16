@@ -460,8 +460,7 @@ pub(crate) type ChunkTest =
 /// runs on the values, never as an expression bound into the file's readers.
 /// The splits are spawned onto the runtime's workers from two up, as
 /// [`map_filter_splits`] spawns its own, and answer in file order.
-/// Tombstones are not applied: the reads apply them, as for
-/// [`matching_file_rows`].
+/// Tombstones are not applied: the reads apply them.
 pub(crate) async fn kept_file_rows(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
@@ -522,7 +521,7 @@ pub(crate) async fn kept_file_rows(
 
 /// `filter` evaluated over every natural file split the selection touches,
 /// each split's surviving mask mapped through `map`: the split loop behind
-/// [`count_matching_rows`] and [`matching_file_rows`]. Up to [`split_window`]
+/// [`count_matching_rows`]. Up to [`split_window`]
 /// splits are in flight, spawned onto the runtime's workers from two splits
 /// up ([`ScanDriver::for_filter_evaluation`]), so the evaluations run on as
 /// many cores; `map` is given each split's range.
@@ -783,34 +782,6 @@ pub(crate) async fn count_matching_rows(
     })
     .await?;
     Ok(counts.into_iter().sum())
-}
-
-/// A file view's pending filter and selection evaluated to a base-wide mask
-/// of the file rows they match; with no filter the selection is exact, so its
-/// rows are the answer without a scan. Tombstones are not applied: the answer
-/// is the rows the pattern names, which a delete unions into its tombstones.
-pub(crate) async fn matching_file_rows(
-    file: &NativeStoreFile,
-    filter: Option<&PushedFilter>,
-    selection: &RowSelection,
-) -> Result<Mask> {
-    let row_count = file.row_count();
-    let Some(filter) = filter else {
-        return Ok(selection.to_mask(row_count as usize));
-    };
-    // Same per-split evaluation as the counting path, but lifting each
-    // split's surviving rows back to absolute file row ids.
-    let ids = map_filter_splits(file, filter, selection, None, |mask, range| -> Vec<usize> {
-        match mask.indices() {
-            AllOr::All => (range.start as usize..range.end as usize).collect(),
-            AllOr::None => Vec::new(),
-            AllOr::Some(indices) => indices.iter().map(|&i| range.start as usize + i).collect(),
-        }
-    })
-    .await?;
-    let mut matched: Vec<usize> = ids.into_iter().flatten().collect();
-    matched.sort_unstable();
-    Ok(Mask::from_indices(row_count as usize, matched))
 }
 
 /// The zone-map envelope of `filter`: the contiguous row range outside which

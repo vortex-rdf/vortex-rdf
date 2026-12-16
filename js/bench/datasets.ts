@@ -290,13 +290,3 @@ export function genLiteralTriples(d: number): Quad[] {
             }
     return out;
 }
-
-/** The first `n` triples genTriples(d) would emit — a delete phase only
- * needs a batch-sized slice of quads that actually exist in the store. */
-export function genTriplesPrefix(d: number, n: number): Quad[] {
-    const out: Quad[] = [];
-    for (let s = 0; s < d && out.length < n; s++)
-        for (let p = 0; p < d && out.length < n; p++)
-            for (let o = 0; o < d && out.length < n; o++) out.push(df.quad(nn(s), nn(p), nn(o)));
-    return out;
-}

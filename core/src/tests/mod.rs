@@ -34,18 +34,15 @@ mod mapping;
 mod masks_first;
 mod matching;
 mod metadata;
-mod mutation;
 mod names;
 mod narrowing;
 mod open_errors;
 mod predicates;
-mod rebuild;
 mod roundtrip;
 mod row_limit;
 mod serialization;
 mod small_reads;
 mod streaming;
-mod tail_keys;
 mod unique_quads;
 mod wide_codes;
 mod wide_row_ids;
@@ -532,32 +529,16 @@ async fn matched_size(
     matched_view(store, s, p, o, g).await.size().await.unwrap()
 }
 
-/// `store` with each quad of `doomed` deleted, in turn: a
-/// [`delete_quad`](VortexRdfStore::delete_quad) each, unwrapped.
-async fn delete_all<'a>(
-    store: &VortexRdfStore,
-    doomed: impl IntoIterator<Item = &'a Quad>,
-) -> VortexRdfStore {
-    let mut store = store.clone();
-    for quad in doomed {
-        store = store.delete_quad(quad).await.unwrap();
-    }
-    store
-}
-
 /// The index child that answers `view`'s reads from its own columns, if any:
 /// the [`served_component`](ViewStatistics::served_component) of its
-/// statistics. Taking the statistics of an in-memory view that carries
-/// tombstones decodes a pending run's row ids, so a test of laziness asks a
-/// view without any.
+/// statistics.
 fn served_component(view: &VortexRdfStore) -> Option<&'static str> {
     view.view_statistics().unwrap().served_component
 }
 
 /// Whether `view`'s base selection is an index run whose row ids no consumer
 /// has needed yet: its statistics' [`selection`](ViewStatistics::selection)
-/// is [`SelectionKind::PendingIndexRun`]. The note on [`served_component`]
-/// about tombstones applies.
+/// is [`SelectionKind::PendingIndexRun`].
 fn selection_pending(view: &VortexRdfStore) -> bool {
     view.view_statistics().unwrap().selection == SelectionKind::PendingIndexRun
 }
@@ -799,7 +780,7 @@ fn dict_child_write(
     )
 }
 
-/// A component of the shape a future change set could write: an optional
+/// A component this reader does not know: an optional
 /// (unless `required`) index child named `name` under the implementation slug
 /// `slug`, holding three bare code rows.
 fn unknown_component(
@@ -998,17 +979,6 @@ fn graph_modular_quads(
         .collect()
 }
 
-/// The quad `s99 p0 "object 9"` in the default graph: one to add to a store
-/// of a few [`modular_quads`], whose subjects stop short of it.
-fn extra_quad() -> Quad {
-    make_quad(
-        "http://example.org/s99",
-        "http://example.org/p0",
-        "object 9",
-        GraphName::DefaultGraph,
-    )
-}
-
 /// 3,000 quads `s{i:04} p{i % 5} "o{i % 7}"` cycling through the default
 /// graph, `g1` and `g2`: the dataset of the suites that check narrowed views
 /// and their exports against the gathered codes. Subjects are unique, so a
@@ -1021,21 +991,6 @@ fn fixture_quads() -> Vec<Quad> {
         7,
         &[GraphName::DefaultGraph, iri_graph("g1"), iri_graph("g2")],
     )
-}
-
-/// `n` quads `tail{i} p9 "late"` in the default graph, terms
-/// [`fixture_quads`] lacks: rows to append into a tail.
-fn appended_quads(n: usize) -> Vec<Quad> {
-    (0..n)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/tail{i}"),
-                "http://example.org/p9",
-                "late",
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect()
 }
 
 /// One way to open a store's serialized form: from its bytes, borrowed or

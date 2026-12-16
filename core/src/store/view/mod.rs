@@ -8,17 +8,14 @@
 
 pub(crate) mod pending;
 pub(crate) mod selection;
-pub(crate) mod tail_keys;
 
 use std::sync::Arc;
 
-use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::{Chunked, ChunkedArray};
-use vortex_array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
+use vortex_array::ArrayRef;
 use vortex_mask::Mask;
 
-use crate::error::{Result, VortexRdfError};
-use crate::session::VORTEX_SESSION;
+use crate::error::Result;
+use crate::store::SortOrder;
 use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout, StringLayout};
@@ -28,8 +25,6 @@ use crate::store::read::live::Live;
 use crate::store::resident::CodeAccess;
 use crate::store::scan::gather::gather_live;
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::view::tail_keys::TailKeys;
-use crate::store::{RawQuad, SortOrder};
 use crate::zone_stats::quad_zones::QuadZones;
 
 #[cfg(feature = "file-io")]
@@ -51,10 +46,9 @@ pub(crate) struct QuadsSource {
     /// (the backend's `serve`), or on a view built only to be counted or
     /// windowed (see [`ViewSelection`]).
     pub(crate) selection: ViewSelection,
-    /// The tombstones: one bit per base row, set for the rows deleted since
-    /// construction (on file, since the open); `None` until a delete. Every
-    /// read applies them ([`RowSelection::live_mask`]); only compaction
-    /// reclaims them.
+    /// The tombstones: one bit per base row, set for deleted rows; `None`
+    /// on every store now, as nothing deletes. Every read applies them
+    /// ([`RowSelection::live_mask`]); those reads go with the tombstones.
     pub(crate) deleted: Option<Mask>,
     /// Where the base rows live, with what the backend keeps beside them.
     pub(crate) backend: Backend,
@@ -129,9 +123,7 @@ pub(crate) struct MemoryBase {
 #[derive(Clone)]
 pub(crate) struct FileBase {
     /// The shared file handle: its cached schema, metadata and layout
-    /// reader, and the path an owner's compaction atomically rewrites before
-    /// reopening it (`compaction.rs`; a derived view's compaction never
-    /// touches the file). Every root row is a quad row, the dictionary and
+    /// reader. Every root row is a quad row, the dictionary and
     /// the index children having row spaces of their own, so
     /// `file.row_count()` is the base's row count.
     pub(crate) file: Arc<NativeStoreFile>,
@@ -523,24 +515,6 @@ impl QuadsSource {
         self
     }
 
-    /// This source with the base rows `doomed` sets added to its tombstones,
-    /// sharing the base (or file) and the components: tombstones never
-    /// renumber base rows, so the components' row ids stay valid.
-    ///
-    /// Only an owner's source takes tombstones: every base row selected and
-    /// no filter pending ([`is_unrefined`](Self::is_unrefined)), so there is
-    /// no plan to lose and no filter to keep. The delete that calls this is
-    /// owner-gated.
-    pub(crate) fn with_tombstones(&self, doomed: Mask) -> Self {
-        debug_assert!(
-            self.is_unrefined(),
-            "only an owner's source (every row selected, no filter) takes tombstones"
-        );
-        let mut source = self.with_selection(self.selection.clone());
-        source.deleted = Some(union_deleted(self.deleted.as_ref(), doomed));
-        source
-    }
-
     /// This source selecting no base row, with no serve plan and (in memory)
     /// no index components; a file source keeps its filter.
     pub(crate) fn emptied(&self) -> Self {
@@ -554,44 +528,27 @@ impl QuadsSource {
     }
 }
 
-/// Rows appended since construction, held apart so the base (its row ids,
-/// indexes, tombstones and file) is never rewritten. A match runs the base's
-/// own paths, mask-scans the tail and unions the two. The rows are in the
-/// layout [`layout_for`](Self::layout_for) gives the store's, and
-/// `compact_with_indexes` folds them into the base, re-sorted, re-encoded
-/// and re-indexed.
+/// Rows held apart from the base, which a match unions with the base's own
+/// paths by a mask scan. Nothing builds one any more: a store never changes
+/// once built or opened, so every store's tail is `None`, and the reads of
+/// a tail go with this type.
 ///
 /// Selection and tombstones work as the base's do, in tail-local row ids
-/// (`0..rows.len()`): views narrow `selection`, deletes set bits in `deleted`,
-/// and every read applies both (`scan::gather::gather_live`).
+/// (`0..rows.len()`): views narrow `selection`, and every read applies both
+/// (`scan::gather::gather_live`).
 #[derive(Clone)]
 pub(crate) struct Tail {
-    /// The appended rows: a flat first chunk and one chunk per later append,
-    /// folded flat by the flatten policy ([`TAIL_FLATTEN_FLOOR`],
-    /// [`TAIL_MAX_CHUNKS`]) so a scan sees a bounded number of chunks.
+    /// The tail's rows.
     pub(crate) rows: ArrayRef,
     /// The tail rows visible through this store or derived view, in tail-local
     /// ids.
     pub(crate) selection: RowSelection,
-    /// Tail rows deleted since they were appended, one bit per tail row
-    /// (`None` until something is deleted).
+    /// Tombstoned tail rows, one bit per tail row (`None` without any).
     pub(crate) deleted: Option<Mask>,
     /// The string layout `rows` are stored in: [`layout_for`](Self::layout_for)
     /// the store's.
     pub(crate) layout: StringLayout,
-    /// The keys of `rows`, which a fully bound match reads instead of
-    /// comparing every row ([`TailKeys`]).
-    pub(crate) keys: TailKeys,
 }
-
-/// Tail flatten policy: appended chunks are folded into the flat first chunk
-/// once their row count reaches `max(flat_len, TAIL_FLATTEN_FLOOR)`, so the
-/// tail is rewritten geometrically rather than on every add.
-pub(crate) const TAIL_FLATTEN_FLOOR: usize = 1_024;
-/// Tail flatten policy: appended chunks are folded into the flat first chunk
-/// once the tail holds more than this many chunks, whatever their row counts,
-/// so tail scans (which visit every chunk) stay dense.
-pub(crate) const TAIL_MAX_CHUNKS: usize = 64;
 
 impl Tail {
     /// The layout of a tail beside a base in `base`, always one that stores
@@ -605,19 +562,6 @@ impl Tail {
         }
     }
 
-    /// A tail of fresh `rows` in `layout`, every row visible and none
-    /// deleted, every row keyed.
-    pub(crate) fn new(rows: ArrayRef, layout: StringLayout) -> Result<Tail> {
-        let keys = TailKeys::of(&rows, layout)?;
-        Ok(Tail {
-            rows,
-            selection: RowSelection::All,
-            deleted: None,
-            layout,
-            keys,
-        })
-    }
-
     /// The same rows and tombstones under a different `selection`.
     pub(crate) fn with_selection(&self, selection: RowSelection) -> Tail {
         Tail {
@@ -625,7 +569,6 @@ impl Tail {
             selection,
             deleted: self.deleted.clone(),
             layout: self.layout,
-            keys: self.keys.clone(),
         }
     }
 
@@ -646,23 +589,6 @@ impl Tail {
         ))
     }
 
-    /// This tail with the rows `doomed` selects (tail-local ids, as a matched
-    /// view's tail selection holds them) added to its tombstones, under the
-    /// same selection. Like [`QuadsSource::with_tombstones`], for an owner's
-    /// tail only (selection `All`); the delete that calls it is owner-gated.
-    pub(crate) fn tombstoned(&self, doomed: &RowSelection) -> Tail {
-        Tail {
-            rows: self.rows.clone(),
-            selection: self.selection.clone(),
-            deleted: Some(union_deleted(
-                self.deleted.as_ref(),
-                doomed.to_mask(self.rows.len()),
-            )),
-            layout: self.layout,
-            keys: self.keys.clone(),
-        }
-    }
-
     /// The tail rows visible through this store, tombstones dropped, in tail
     /// order.
     pub(crate) fn live_rows(&self) -> Result<ArrayRef> {
@@ -670,87 +596,11 @@ impl Tail {
     }
 
     /// The tail rows visible through this store decoded to `T`, in tail
-    /// order; a gather failure is the one `Err` element. Synchronous, as
-    /// [`raw_quads`](Self::raw_quads) is.
+    /// order; a gather failure is the one `Err` element.
     pub(crate) fn decode<T: ChunkDecode>(&self) -> Vec<Result<T>> {
         match self.live_rows() {
             Ok(rows) => T::from_strings(self.layout, &rows),
             Err(e) => vec![Err(e)],
         }
-    }
-
-    /// The tail rows visible through this store, decoded to raw quads in
-    /// tail order: the tail holds N-Triples strings, whatever the base's
-    /// layout.
-    pub(crate) fn raw_quads(&self) -> Result<Vec<RawQuad>> {
-        self.layout.raw_quads(&self.live_rows()?)
-    }
-
-    /// A tail of this tail's live rows followed by `fresh`, every row
-    /// visible: `fresh` is one more chunk, and the chunks after the first are
-    /// folded into it per [`TAIL_FLATTEN_FLOOR`]/[`TAIL_MAX_CHUNKS`]. The new
-    /// tail renumbers the rows, which is safe: views of the pre-append store
-    /// keep the old tail, and an owner's selection is `All`.
-    ///
-    /// Without tombstones, under an owner's selection, the new tail holds this
-    /// tail's rows in order and then `fresh`'s, so its keys are these keys
-    /// extended by `fresh`'s alone. Dropping a tombstoned row renumbers every
-    /// row after it, and the new tail's rows are keyed again.
-    pub(crate) fn append(&self, fresh: ArrayRef) -> Result<Tail> {
-        let old = self.live_rows()?;
-        let dtype = old.dtype().clone();
-        // Only `fresh` needs its dtype checked: every chunk of `old` has
-        // `dtype` already, which a chunked array of up to `TAIL_MAX_CHUNKS`
-        // chunks would otherwise check again on every append.
-        if fresh.dtype() != &dtype {
-            return Err(VortexRdfError::Vortex(vortex_error::vortex_err!(
-                "appended rows of type {} do not match the tail's {dtype}",
-                fresh.dtype()
-            )));
-        }
-        let keys = match (&self.deleted, &self.selection) {
-            (None, RowSelection::All) => Some(self.keys.extended(&fresh)?),
-            _ => None,
-        };
-        let mut chunks = match old.clone().try_downcast::<Chunked>() {
-            Ok(ch) => ch.chunks(),
-            Err(_) => vec![old],
-        };
-        let flat_len = chunks[0].len();
-        let accreted: usize = chunks[1..].iter().map(|c| c.len()).sum::<usize>() + fresh.len();
-        chunks.push(fresh);
-        let n_chunks = chunks.len();
-        // SAFETY: every chunk has `dtype`: those of `old` are the chunks of an
-        // array of `dtype` (a chunked array's own, or `old` itself), and the
-        // last is `fresh`, checked above.
-        let combined = unsafe { ChunkedArray::new_unchecked(chunks, dtype) }.into_array();
-        let rows = if accreted >= flat_len.max(TAIL_FLATTEN_FLOOR) || n_chunks > TAIL_MAX_CHUNKS {
-            let mut ctx = VORTEX_SESSION.create_execution_ctx();
-            combined
-                .execute::<RecursiveCanonical>(&mut ctx)?
-                .0
-                .into_array()
-        } else {
-            combined
-        };
-        // `live_rows` dropped the tombstoned rows, so the new tail has none.
-        match keys {
-            Some(keys) => Ok(Tail {
-                rows,
-                selection: RowSelection::All,
-                deleted: None,
-                layout: self.layout,
-                keys,
-            }),
-            None => Tail::new(rows, self.layout),
-        }
-    }
-}
-
-/// The `existing` tombstones with the `doomed` rows added.
-fn union_deleted(existing: Option<&Mask>, doomed: Mask) -> Mask {
-    match existing {
-        Some(existing) => existing | &doomed,
-        None => doomed,
     }
 }

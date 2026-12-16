@@ -2,7 +2,7 @@
 // read model in lazy-rdf.js, implemented as a local wasm-bindgen snippet
 // (copied verbatim into the generated pkg; no runtime npm dependency).
 //
-// `fromQuads`/`addQuads` flatten a range of the array host-side into one
+// `fromQuads` flattens a range of the array host-side into one
 // length-prefixed byte buffer: one boundary crossing per chunk instead of one
 // property read per term field. The Rust side (js/src/ingest.rs) decodes it
 // with a linear cursor.

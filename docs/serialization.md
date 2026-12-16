@@ -36,8 +36,8 @@ flowchart LR
 | Term dictionary | a `TermDictionary` inside the resolved layout | the required `dictionary` child |
 
 A builder hands these back in one of two shapes
-([`BuiltArray`](../core/src/store/builders/mod.rs#L96) and the crate-private
-[`BuiltStream`](../core/src/store/builders/mod.rs#L110)):
+([`BuiltArray`](../core/src/store/builders/mod.rs#L95) and the crate-private
+[`BuiltStream`](../core/src/store/builders/mod.rs#L109)):
 
 - **`BuiltArray`** — everything materialized: the quad array, the components,
   the dictionary. What `VortexRdfStore::from_built` adopts.
@@ -54,12 +54,12 @@ A builder hands these back in one of two shapes
 | CLI | `vortex-rdf-cli serialize -i in.ttl -o out.vortex [--layout <default\|typed-object\|dictionary>] [--indexes secondary-by-copy] [--indexes secondary-by-reference] [-f <format>]` (`--layout` defaults to `dictionary`; [`SerializeArgs`](../cli/src/main.rs#L33)) | out-of-core | file |
 | Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write.rs#L136) / [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L48) | out-of-core | file / any `VortexWrite` |
 | Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L67), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L63) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L113) to name the builder | either | in-memory store |
-| Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L129) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
+| Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L111) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
 | Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L271) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
-| JavaScript | `VortexRdfStore.fromQuads(quads \| Stream<Quad>, {layout, indexes})`, `fromString(text, format, options)` ([`fromString`](../js/src/store.rs#L178-L179)), `serializeRdf(text, format, options)` ([`serializeRdf`](../js/src/lib.rs#L39-L40)) | in memory (the only pipeline compiled to wasm) | in-memory store / bytes |
+| JavaScript | `VortexRdfStore.fromQuads(quads \| Stream<Quad>, {layout, indexes})`, `fromString(text, format, options)` ([`fromString`](../js/src/store.rs#L167-L168)), `serializeRdf(text, format, options)` ([`serializeRdf`](../js/src/lib.rs#L39-L40)) | in memory (the only pipeline compiled to wasm) | in-memory store / bytes |
 | JavaScript | `store.toBytes()` / `VortexRdfStore.fromBytes(bytes)`; `deserializeRdf(bytes, format)` ([`deserializeRdf`](../js/src/lib.rs#L53-L54)) writes RDF text back | — | bytes |
 
 Every surface defaults to the `dictionary` layout (the CLI's `--layout`,
@@ -112,8 +112,7 @@ one spelling per RDF term — `"x"^^xsd:string` and `"x"` are the same
 pipelines then drop repeated quads straight after sorting, before any row id
 or index child is derived, so the rows and every index describe the same
 deduplicated dataset (an RDF dataset is a set: a quad is in it or is not).
-The rebuilds of [§11](#11-rebuilds-mutated-stores-compaction-export) do the
-same. Builders do not parse a term again, so a build's input must come from
+Builders do not parse a term again, so a build's input must come from
 one of the canonical sources: `RawQuad::from_quad` (an `oxrdf` quad), the
 parser, or [`RawQuad::canonical`](../core/src/common/quad.rs#L141), which
 turns four strings into a `RawQuad` and rejects what is no quad (a literal
@@ -175,11 +174,11 @@ flowchart TD
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L172); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L171); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
-([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L290)):
+([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L178)):
 each distinct term is held once (a `Box<str>`-keyed map under hashbrown's
 default hasher, seeded per map, so input crafted to collide under one fixed
 hash cannot make the ingest quadratic), and each quad is kept as four
@@ -190,7 +189,7 @@ lexicographic ranks, sorting `[u64; 4]` rows is the same order as sorting the
 term strings, so the sort moves 32-byte rows instead of four-string structs;
 equal rows are then adjacent and the repeats are dropped, since equal codes are
 equal terms.
-[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L221) is
+[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L109) is
 the push-based form of the same ingest, for callers that produce quads one at a
 time (the wasm array path). Its `push_quad` takes a borrowed `oxrdf` quad and
 spells each term into one buffer it reuses, so a term already interned is
@@ -226,7 +225,7 @@ flowchart TD
 ([`TermInterner`](../core/src/store/builders/interner.rs#L37)): each distinct
 term is held once under a provisional `u32` id, in arrival order, and a quad is
 kept as its four ids. The buffer holds up to
-[`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L54) (1,048,576) quads,
+[`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L53) (1,048,576) quads,
 16 bytes each; a buffer that would overflow is sorted in its terms' order,
 deduplicated and spilled as one run
 ([`QuadSpiller`](../core/src/store/builders/runs/mod.rs#L269)). Where its terms
@@ -270,7 +269,7 @@ every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
 under the string layouts, as their terms again
-([`build_struct_array`](../core/src/store/builders/mod.rs#L172)). With indexes a
+([`build_struct_array`](../core/src/store/builders/mod.rs#L171)). With indexes a
 first merge runs to completion
 ([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L115)):
 row ids are only known as the merge assigns them, and an index child is a
@@ -319,9 +318,9 @@ this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L100))
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
 [`quads_stream_to_vortex_file`](../core/src/io/write.rs#L136) and so the CLI
-and Python's `serialize_rdf`, and a compaction both pass the directory of
-their temp file: beside the file they write or replace, links followed, on the
-volume that takes the store), then the OS temp dir (a build with no output
+and Python's `serialize_rdf`, passes the directory of its temp file: beside
+the file it writes or replaces, links followed, on the volume that takes the
+store), then the OS temp dir (a build with no output
 path, or one writing into a character device or a pipe). A spill write that
 fails reports the directory it failed in and suggests setting
 `VORTEX_RDF_SPILL_DIR` to a directory with more room (the volume or a quota is
@@ -336,7 +335,7 @@ full) or to a writable directory (any other failure).
 
 ## 7. Columns, per layout
 
-The layout decides what a `RawQuad` becomes ([`LayoutStrategy`](../core/src/store/layouts/mod.rs#L48)).
+The layout decides what a `RawQuad` becomes ([`LayoutStrategy`](../core/src/store/layouts/mod.rs#L46)).
 Every layout puts `s` first and stamps it when the rows are sorted.
 
 | Layout | Columns | Term encoding |
@@ -366,12 +365,10 @@ independent windows of [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/
 (65,536) terms, each window a self-contained FSST array. The term count must
 fit an `i32`.
 
-Which pipeline built the dictionary decides how a term reaches its code during
-encoding: a rebuild looks it up in a term→code map borrowed from the live quads
-([`from_quads_with_map`](../core/src/store/layouts/dictionary/ingest.rs#L72)),
-while the interning builds never look a term up again: their quads hold term
-ids, remapped to ranks, and a rank's code is its position. Either way the
-mapping exists only for the build; stores keep the columnar dictionary alone.
+A term reaches its code during encoding without a lookup: the interning
+builds' quads hold term ids, remapped to ranks, and a rank's code is its
+position. The mapping exists only for the build; stores keep the columnar
+dictionary alone.
 
 ---
 
@@ -400,14 +397,14 @@ than let an id wrap onto row 0:
 
 | Where | Check | Refusal |
 |---|---|---|
-| in-memory builds, compaction's in-memory rebuild, `to_bytes` of a store with a tail | the row count, before any id is assigned ([`check_indexed_rows`](../core/src/store/indexes/mod.rs#L150)) | `Serialization`: the store *would exceed* `u64::MAX` quads |
-| the out-of-core merge, a file-backed compaction | each row as the merge numbers it ([`next_row_id`](../core/src/store/indexes/mod.rs#L164)); a refused file build leaves no file | the same |
+| in-memory builds | the row count, before any id is assigned ([`check_indexed_rows`](../core/src/store/indexes/mod.rs#L150)) | `Serialization`: the store *would exceed* `u64::MAX` quads |
+| the out-of-core merge | each row as the merge numbers it ([`next_row_id`](../core/src/store/indexes/mod.rs#L164)); a refused file build leaves no file | the same |
 
 Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L198)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L197)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L144),
 or the code tuple under Dictionary), then gather the columns through that
@@ -491,21 +488,20 @@ flowchart TD
   says `sorted: true`: an index child is in its key order by definition.
 
 One driver feeds this, [`built_stream_to_vortex_writer`](../core/src/io/write.rs#L76):
-a builder's chunk stream (files, compaction; a file is written through a
-[`PendingStore`](../core/src/io/pending.rs#L76) beside its path and renamed
+a builder's chunk stream (files; a file is written through a
+[`PendingStore`](../core/src/io/pending.rs#L63) beside its path and renamed
 into place, so a failed write leaves no partial file and the previous store
 untouched, and on Unix a store that has the old file mapped keeps reading
 it), or a store's split parts as one chunk
 ([`into_stream`](../core/src/store/persist/serialize.rs#L25): `to_bytes`, the
 bindings' exchange bytes). On the wire the two are the same container.
 
-**Replacing a file.** [`PendingStore`](../core/src/io/pending.rs#L76) is the one
+**Replacing a file.** [`PendingStore`](../core/src/io/pending.rs#L63) is the one
 way a store reaches a path. `create` makes `<store>.write-<uuid>.tmp` beside
 the file it replaces *before* any input is read or any row gathered, so a
 path that cannot take a store (a missing directory, no permission to write
 there, a directory at the path, a store the process cannot write) is
-reported at once, by a serialization and by a compaction alike; then the
-build fills the temp file and `write` renames it over the old one. What the
+reported at once; then the build fills the temp file and `write` renames it over the old one. What the
 old file was set up as is kept:
 a symbolic link at the path (or a chain of them) is followed and the file it
 ends at is replaced, so a `current -> versions/v3.vortex` setup keeps its
@@ -519,15 +515,13 @@ all-or-nothing guarantee, and any other file that is not a regular file is
 refused; a filesystem that refuses that `chmod` fails the write, with the temp
 file removed and the old store untouched; and a store the process cannot write is
 never replaced (a read-only store signals that it should not be overwritten:
-the rebuild fails with `PermissionDenied`, or the read-only filesystem's error,
-before anything is built, and compaction of such a file fails the same way; an
-append's auto-compaction alone does not fail, it keeps the batch in the
-in-memory tail, see [mutations.md §5.1](mutations.md#51-auto-compaction)).
+the write fails with `PermissionDenied`, or the read-only filesystem's error,
+before anything is built).
 Owner, ACLs and extended attributes are **not** preserved: the new file
 belongs to the process that wrote it, and it has a new inode, so another hard
 link to the old file keeps the old store. Two costs follow from the design: a
-rebuild needs a **writable directory** (a writable file in a read-only
-directory cannot be rebuilt), and about **twice the disk space** while the old
+write needs a **writable directory** (a writable file in a read-only
+directory cannot be replaced), and about **twice the disk space** while the old
 and the new file coexist (the old file's blocks are freed once the last store
 mapping it is dropped). The swap is atomic against a process crash, not
 durable against power loss: nothing is `fsync`ed before the rename, so a power
@@ -536,7 +530,7 @@ order a file's data before the rename. A process killed while it builds or
 writes (`SIGKILL`, a power failure) leaves its `<store>.write-<uuid>.tmp`
 beside the store, and nothing removes it later. And on
 Windows the rename is refused while a store has the old file mapped, so a
-rebuild over a mapped path fails until that store is closed; on Unix the old
+write over a mapped path fails until that store is closed; on Unix the old
 inode stays alive for the mapping.
 
 ---
@@ -596,55 +590,34 @@ tree keeps its own until it is retired.
 
 ---
 
-## 11. Rebuilds: mutated stores, compaction, export
+## 11. Writing a store back: serialization and export
 
-A store never rewrites its base to answer a mutation: appends accrete in a
-`Tail`, deletes set tombstone bits ([`mutation.rs`](../core/src/store/write/mutation.rs);
-the model is [mutations.md](mutations.md)). Serialization and compaction are
-where those layers are folded back into the three parts of
-[§1](#1-what-a-build-produces).
+A store never changes once built or opened, so writing it back never rebuilds
+anything: its rows, components and dictionary are already the three parts of
+[§1](#1-what-a-build-produces). Row-level changes (appends, deletes, a
+compaction that folds them in) belong to a table format above the files, such
+as Apache Iceberg, which writes new files through the builders of §5–§6.
 
 ### 11.1 Serializing a store (`to_bytes`, `to_serializable_parts`)
 
-A store opened from a mapped file (`from_file`) and left untouched — no
-pushed-down filter, an all-rows selection, no tombstone and no tail — *is*
-that file, so `to_bytes` copies the mapped bytes as they are: no row is read,
-no part rebuilt, no compression run, and the copy reads back as the file
-does, unknown children included. Any other store is written from its parts.
+A store opened from a mapped file (`from_file`) and left unnarrowed — no
+pushed-down filter and an all-rows selection — *is* that file, so `to_bytes`
+copies the mapped bytes as they are: no row is read, no part built, no
+compression run, and the copy reads back as the file does, unknown children
+included. Any other store is written from its parts.
 
-[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L85) decides what a view's
+[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L76) decides what a view's
 parts are:
 
 | The view is… | Rows | Components | Dictionary |
 |---|---|---|---|
-| a pristine owner (no tail, no tombstones) | its base, as held | passed through; a file view lifts its index children | the store's own |
-| tailed, or tombstoned with indexes | live base rows + live tail rows, **re-sorted** into `(s, p, o, g)` order | **rebuilt** over the merged rows | **fresh** under Dictionary — the tail may hold terms the old dictionary never coded |
-| narrowed (a `match_pattern` result) | its selected rows only | none — its rows are renumbered, and rebuilding indexes for an arbitrary view is compaction's job | the store's own |
+| unnarrowed | its base, as held | passed through; a file view lifts its index children | the store's own |
+| narrowed (a `match_pattern` result) | its selected rows only | none — its rows are renumbered | the store's own |
 
-The rebuild ([`rebuilt_parts`](../core/src/store/write/compaction.rs#L83),
-the one compaction runs too) works on codes under the Dictionary layout with
-its dictionary in memory: the live base rows are read as codes, only the
-distinct terms they use are decoded, once each, and merged with the tail's
-into the fresh dictionary, and the rows sort as integers once their codes are
-remapped ([`rebuild_from_codes`](../core/src/store/layouts/dictionary/ingest.rs#L97)).
-Under the string layouts, or a dictionary left in its file, the re-sort
-([`sorted_live_raw_quads`](../core/src/store/write/compaction.rs#L105)) sorts
-the small tail alone and merges it into the already-sorted base in a linear
-pass; only a base that never carried the stamp pays a full sort. Both give the
-same parts, so the written artifact always claims `quads_sorted` truthfully.
-The sorted rows are deduplicated, as every builder's output is, so the
-artifact holds each quad once even when the rows it was gathered from did
-not.
+A store wanted with another index set is built again from its quads with
+that set.
 
-### 11.2 Compaction
-
-`compact` and `compact_with_indexes` gather every live quad, sort and drop
-repeated quads exactly as a serialization's rebuild does (§11.1), and rebuild the
-base and its indexes from them. How a file-backed owner rewrites its file, how an
-in-memory store rebuilds and when `add_quads` compacts by itself are in
-[mutations.md §5](mutations.md#5-compaction).
-
-### 11.3 Back to RDF text
+### 11.2 Back to RDF text
 
 The reverse direction is [`export_rdf`](../core/src/store/persist/export.rs#L28) (the
 CLI's `deserialize`, the bindings' `toRdf`): N-Triples and N-Quads are written
@@ -683,6 +656,6 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | Write driver and entry points, a store file's atomic replacement at its path | [`core/src/io/write.rs`](../core/src/io/write.rs), [`pending.rs`](../core/src/io/pending.rs) |
 | Container write strategy, component sources, wire metadata | [`core/src/io/container/write.rs`](../core/src/io/container/write.rs), [`sources.rs`](../core/src/io/container/sources.rs), [`wire.rs`](../core/src/io/container/wire.rs) |
 | In-memory adoption, compressed-resident form | [`core/src/store/construct.rs`](../core/src/store/construct.rs), [`resident.rs`](../core/src/store/resident.rs), [`probes.rs`](../core/src/store/probes.rs) |
-| Serialization of mutated stores, compaction, mutation policy ([mutations.md](mutations.md)) | [`core/src/store/persist/serialize.rs`](../core/src/store/persist/serialize.rs), [`write/compaction.rs`](../core/src/store/write/compaction.rs), [`write/mutation.rs`](../core/src/store/write/mutation.rs) |
+| Serialization of a store's parts | [`core/src/store/persist/serialize.rs`](../core/src/store/persist/serialize.rs) |
 | Export to RDF text | [`core/src/store/persist/export.rs`](../core/src/store/persist/export.rs) |
 | Bindings | [`cli/src/main.rs`](../cli/src/main.rs), [`python/src/serialize.rs`](../python/src/serialize.rs), [`js/src/store.rs`](../js/src/store.rs), [`js/src/ingest.rs`](../js/src/ingest.rs), [`js/src/options.rs`](../js/src/options.rs) |

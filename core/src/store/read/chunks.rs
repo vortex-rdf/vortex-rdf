@@ -85,8 +85,8 @@ impl VortexRdfStore {
     /// is the stream's last item.
     ///
     /// Errors: `batch_rows == 0` (invalid input); a Dictionary view with a
-    /// non-empty tail, whose strings have no code (an invalid operation:
-    /// `compact` the store first).
+    /// non-empty tail (an invalid operation: the tail's rows hold strings,
+    /// which have no code).
     pub fn row_chunks(&self, batch_rows: usize) -> Result<RowChunkStream> {
         check_batch(batch_rows)?;
         self.ensure_no_dictionary_tail("row_chunks")?;

@@ -1,8 +1,7 @@
 //! `locate_codes` against the term path: a located run over a file store or
 //! an in-memory one answers every shape of the store's own codes as the term
 //! path does, by subject, by object and through the reference indexes, in
-//! pages and streams, under tombstones and narrowed views (which it
-//! declines), each window of an in-memory store's run as its file's; and the
+//! pages and streams, under narrowed views (which it declines), each window of an in-memory store's run as its file's; and the
 //! planner's choices between its runs: the shorter of a subject's and an
 //! object's, the reference runs a gap run searches, and the gap run a capped
 //! reference run leaves to answer. With `VORTEX_RDF_LOCATE=0` no located run
@@ -236,8 +235,8 @@ async fn a_capped_reference_run_leaves_the_gap_run_to_answer() {
 /// in memory, adopted from bytes) and index set (the suite's fixture, and
 /// [`multiplicity_quads`] and [`hub_quads`] mapped), the total is `size()`
 /// and the rows are the match's, in pages that cover them once. It declines
-/// (`None`) rather than answer a tombstoned or narrowed view; a code no quad
-/// holds matches nothing.
+/// (`None`) rather than answer a narrowed view; a code no quad holds matches
+/// nothing.
 #[tokio::test]
 async fn test_locate_codes_matches_the_term_path() {
     if !locate_enabled() {
@@ -257,11 +256,10 @@ async fn test_locate_codes_matches_the_term_path() {
         }
     }
 
-    // Each store beside its tag, the quads it holds and the stride of the
-    // rows checked.
-    let mut stores: Vec<(String, FixtureStore, Vec<Quad>, usize)> = Vec::new();
+    // Each store beside its tag and the stride of the rows checked.
+    let mut stores: Vec<(String, FixtureStore, usize)> = Vec::new();
     for fixture in file_stores().await {
-        stores.push((fixture.tag(), fixture, fixture_quads(), 97));
+        stores.push((fixture.tag(), fixture, 97));
     }
     for index in IndexConfig::ALL {
         let file = write_store_file(
@@ -273,7 +271,6 @@ async fn test_locate_codes_matches_the_term_path() {
         stores.push((
             format!("multiplicity/{}/mapped", index.name()),
             mapped(index, file).await,
-            multiplicity_quads(),
             3,
         ));
     }
@@ -283,7 +280,6 @@ async fn test_locate_codes_matches_the_term_path() {
     stores.push((
         "multiplicity/seven-row-leaves/mapped".to_string(),
         mapped(IndexConfig::NoIndex, file).await,
-        multiplicity_quads(),
         1,
     ));
     // The reference index in seven-row leaves: a run of `index:ref-p` or
@@ -292,7 +288,6 @@ async fn test_locate_codes_matches_the_term_path() {
     stores.push((
         "multiplicity/reference/seven-row-leaves/mapped".to_string(),
         mapped(IndexConfig::Reference, file).await,
-        multiplicity_quads(),
         3,
     ));
     // A bound subject's rows are checked when its run is the shorter one, a
@@ -307,18 +302,16 @@ async fn test_locate_codes_matches_the_term_path() {
     stores.push((
         "hub/reference/mapped".to_string(),
         mapped(IndexConfig::Reference, file).await,
-        hub_quads(),
         3,
     ));
     let file = write_chunked_reference_store_file(&hub_quads(), 7).await;
     stores.push((
         "hub/reference/seven-row-leaves/mapped".to_string(),
         mapped(IndexConfig::Reference, file).await,
-        hub_quads(),
         3,
     ));
-    for (tag, fixture, quads, step) in stores {
-        check_locate_codes(&tag, &fixture, &quads, step).await;
+    for (tag, fixture, step) in stores {
+        check_locate_codes(&tag, &fixture, step).await;
     }
     for fixture in file_stores().await {
         check_code_patterns(&fixture).await;
@@ -367,10 +360,10 @@ async fn built_in_memory_stores_locate_as_the_term_path_does() {
         let fixture = FixtureStore {
             index,
             open: None,
-            store: streamed_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await,
+            store: streamed_store(quads, LayoutStrategy::Dictionary, index.types()).await,
             _dir: None,
         };
-        check_locate_codes(&format!("{name}/{}", fixture.tag()), &fixture, &quads, step).await;
+        check_locate_codes(&format!("{name}/{}", fixture.tag()), &fixture, step).await;
     }
 }
 
@@ -792,7 +785,7 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
     }
 }
 
-async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], step: usize) {
+async fn check_locate_codes(tag: &str, fixture: &FixtureStore, step: usize) {
     use crate::{CodePattern, Probe};
     let store = &fixture.store;
     let dict = store.dict_reader().unwrap();
@@ -949,16 +942,11 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
     if let Some(got) = store.locate_codes(absent, 0, None).await.unwrap() {
         assert_eq!(got.total, 0, "{tag}: absent code");
     }
-    // Narrowed and tombstoned views decline.
+    // A narrowed view declines.
     let s = CodePattern::new(Some(all[0][0]), None, None, None);
     let window = store.window(1, 10).await.unwrap();
     assert!(
         window.locate_codes(s, 0, None).await.unwrap().is_none(),
         "{tag}: window"
-    );
-    let deleted = store.delete_quad(&quads[0]).await.unwrap();
-    assert!(
-        deleted.locate_codes(s, 0, None).await.unwrap().is_none(),
-        "{tag}: tombstones"
     );
 }

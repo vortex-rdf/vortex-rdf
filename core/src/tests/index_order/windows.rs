@@ -1,91 +1,74 @@
 //! Windows and partitions of a served view are slices of its rows in the
-//! index's order, served in turn: plain and under tombstones, nested, through
-//! the probe API, across the append tail, over wide row ids and child chunks,
-//! and of a file run located only when first read.
+//! index's order, served in turn: plain, nested, through the probe API, over
+//! wide row ids and child chunks, and of a file run located only when first
+//! read.
 
 use super::*;
 
-/// A window of a served view, plain or under tombstones inside and outside
-/// its run, is the slice of its live rows in the index's order and stays
-/// served: neither the window nor its count and read sorts ids, windows
-/// nest, and a window's streams and quads read its rows in order. In memory
-/// and on file.
+/// A window of a served view is the slice of its rows in the index's order
+/// and stays served: neither the window nor its count and read sorts ids,
+/// windows nest, and a window's streams and quads read its rows in order. In
+/// memory and on file.
 #[tokio::test]
 async fn windows_are_slices_of_index_order() {
-    for (residency, _dir, store) in served_stores().await {
-        let tombstoned = store
-            .delete_matching(None, Some(&iri("p0")), None, None)
-            .await
-            .unwrap()
-            .delete_matching(None, None, Some(&plain_literal("object 3")), None)
-            .await
-            .unwrap();
-        for (tombstones, store) in [("plain", &store), ("tombstoned", &tombstoned)] {
-            let tag = format!("{residency}, {tombstones}");
-            let (p, want) = p2_view(store).await;
-            let n = want.len();
-            if tombstones == "tombstoned" {
-                assert!(
-                    n > 110 && n < 20_000 / 7,
-                    "{tag}: tombstones fall inside the run"
-                );
-            }
-            for (offset, limit) in [
-                (0, 10),
-                (10, 100),
-                (n / 2, n / 4),
-                (n - 1, 5),
-                (n, 5),
-                (0, 0),
-            ] {
-                let rec = Recorder::start();
-                let w = p.window(offset, limit).await.unwrap();
-                let got = window_rows(&w).await;
+    for (tag, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let n = want.len();
+        for (offset, limit) in [
+            (0, 10),
+            (10, 100),
+            (n / 2, n / 4),
+            (n - 1, 5),
+            (n, 5),
+            (0, 0),
+        ] {
+            let rec = Recorder::start();
+            let w = p.window(offset, limit).await.unwrap();
+            let got = window_rows(&w).await;
+            assert_eq!(
+                got,
+                slice_of(&want, offset, limit),
+                "{tag} ({offset}, {limit})"
+            );
+            assert_eq!(
+                w.size().await.unwrap(),
+                got.len(),
+                "{tag} ({offset}, {limit}) size"
+            );
+            assert_eq!(
+                ids_sorted(&rec),
+                0,
+                "{tag} ({offset}, {limit}) sorts no ids"
+            );
+            if !got.is_empty() {
                 assert_eq!(
-                    got,
-                    slice_of(&want, offset, limit),
+                    served_component(&w),
+                    Some("index:posg"),
                     "{tag} ({offset}, {limit})"
                 );
-                assert_eq!(
-                    w.size().await.unwrap(),
-                    got.len(),
-                    "{tag} ({offset}, {limit}) size"
-                );
-                assert_eq!(
-                    ids_sorted(&rec),
-                    0,
-                    "{tag} ({offset}, {limit}) sorts no ids"
-                );
-                if !got.is_empty() {
-                    assert_eq!(
-                        served_component(&w),
-                        Some("index:posg"),
-                        "{tag} ({offset}, {limit})"
-                    );
-                }
             }
-            let w = p.window(10, 100).await.unwrap();
-            let inner = w.window(5, 50).await.unwrap();
-            assert_eq!(row_list(&inner).await, want[15..65], "{tag} nested");
-            assert_eq!(served_component(&inner), Some("index:posg"), "{tag} nested");
-            assert_eq!(
-                row_list(&w.window(95, 50).await.unwrap()).await,
-                want[105..110],
-                "{tag} nested past the outer window"
-            );
-            assert_eq!(
-                collect_code_chunks(&w, &QuadColumn::ALL, 32).await.0,
-                want[10..110],
-                "{tag} chunks"
-            );
-            assert_eq!(
-                struct_chunk_codes(&collect_row_chunks(&w, 32).await),
-                want[10..110],
-                "{tag} rows"
-            );
-            let quads = p.quads_vec().await.unwrap();
-            assert_eq!(w.quads_vec().await.unwrap(), quads[10..110], "{tag} quads");
         }
+        let w = p.window(10, 100).await.unwrap();
+        let inner = w.window(5, 50).await.unwrap();
+        assert_eq!(row_list(&inner).await, want[15..65], "{tag} nested");
+        assert_eq!(served_component(&inner), Some("index:posg"), "{tag} nested");
+        assert_eq!(
+            row_list(&w.window(95, 50).await.unwrap()).await,
+            want[105..110],
+            "{tag} nested past the outer window"
+        );
+        assert_eq!(
+            collect_code_chunks(&w, &QuadColumn::ALL, 32).await.0,
+            want[10..110],
+            "{tag} chunks"
+        );
+        assert_eq!(
+            struct_chunk_codes(&collect_row_chunks(&w, 32).await),
+            want[10..110],
+            "{tag} rows"
+        );
+        let quads = p.quads_vec().await.unwrap();
+        assert_eq!(w.quads_vec().await.unwrap(), quads[10..110], "{tag} quads");
     }
 }
 
@@ -99,34 +82,6 @@ async fn partitions_concatenate_to_index_order() {
         let (parts, got) = partition_rows(&p, 4).await;
         assert_eq!(parts, 4, "{residency}");
         assert_eq!(got, want, "{residency}");
-    }
-}
-
-/// A served view with no live row left (its run all tombstoned) is cut as
-/// an unserved one is: its selection's pieces, each reading nothing.
-#[tokio::test]
-async fn partitions_of_a_view_with_no_live_row_cut_as_unserved() {
-    let n = std::num::NonZeroUsize::new(4).unwrap();
-    for (residency, _dir, store) in served_stores().await {
-        let store = store
-            .delete_matching(None, Some(&iri("p2")), None, None)
-            .await
-            .unwrap();
-        let p = matched_view(&store, None, Some(&iri("p2")), None, None).await;
-        assert!(served_component(&p).is_some(), "{residency}: served");
-        assert_eq!(p.size().await.unwrap(), 0, "{residency}");
-        let parts = p.partitions(n).await.unwrap();
-        let unserved = p
-            .debug_unserved()
-            .await
-            .unwrap()
-            .partitions(n)
-            .await
-            .unwrap();
-        assert_eq!(parts.len(), unserved.len(), "{residency}");
-        for part in &parts {
-            assert_eq!(part.size().await.unwrap(), 0, "{residency}");
-        }
     }
 }
 
@@ -147,47 +102,6 @@ async fn probe_windows_follow_index_order() {
             store.count_probe(&probe).await.unwrap(),
             p.size().await.unwrap(),
             "{residency}"
-        );
-    }
-}
-
-/// Windows of a served view with an append tail run past the base's rows,
-/// in the index's order, into the tail's: each window is the slice of the
-/// view's quads, and the counts add up, in memory and on file.
-#[tokio::test]
-async fn window_crosses_into_the_tail() {
-    let (_dir, memory) = memory_store(LayoutStrategy::Default).await;
-    let (_file_dir, path) = write_store_file(
-        modular_quads(20_000, 7, 11),
-        LayoutStrategy::Default,
-        vec![IndexType::SecondaryByCopy],
-    )
-    .await;
-    let file = VortexRdfStore::from_file(&path).await.unwrap();
-    for store in [memory, file] {
-        window_crosses_into_the_tail_of(store).await;
-    }
-}
-
-async fn window_crosses_into_the_tail_of(store: VortexRdfStore) {
-    let file = store.view_statistics().unwrap().file_backed;
-    let store = store.add_quads(tail_quads()).await.unwrap();
-    let p = matched_view(&store, None, Some(&iri("p2")), None, None).await;
-    assert_eq!(served_component(&p), Some("index:posg"));
-    let quads = p.quads_vec().await.unwrap();
-    let n = quads.len() - 3;
-    for offset in n - 2..=n + 2 {
-        let w = p.window(offset, 4).await.unwrap();
-        let want = slice_of(&quads, offset, 4);
-        assert_eq!(
-            w.quads_vec().await.unwrap(),
-            want,
-            "file {file} offset {offset}: the order"
-        );
-        assert_eq!(
-            w.size().await.unwrap(),
-            want.len(),
-            "file {file} offset {offset}"
         );
     }
 }
@@ -323,38 +237,19 @@ async fn unlocated_runs_read_once_then_narrow() {
     .await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let twin = built_store(graphed, LayoutStrategy::Default, vec![]).await;
-    // The scattered run as it is, and with one object's rows tombstoned: its
-    // kept rows are the live ones.
-    let doomed = plain_literal("object 3");
-    let tombstoned = store
-        .delete_matching(None, None, Some(&doomed), None)
-        .await
-        .unwrap();
-    let twin_tombstoned = twin
-        .delete_matching(None, None, Some(&doomed), None)
-        .await
-        .unwrap();
-    for (tag, store, twin) in [
-        ("Dictionary ?p2?g", &store, &twin),
-        ("Dictionary ?p2?g tombstoned", &tombstoned, &twin_tombstoned),
-    ] {
-        views.push((
-            tag.into(),
-            matched_view(store, None, Some(&p2), None, Some(&default)).await,
-            posg_quads(
-                &matched_view(twin, None, Some(&p2), None, Some(&default))
-                    .await
-                    .quads_vec()
-                    .await
-                    .unwrap(),
-            ),
-            false,
-        ));
-    }
-    assert!(
-        views[3].2.len() < views[2].2.len(),
-        "the tombstones fall inside the run"
-    );
+    // The scattered run: its kept rows are those the residual graph keeps.
+    views.push((
+        "Dictionary ?p2?g".into(),
+        matched_view(&store, None, Some(&p2), None, Some(&default)).await,
+        posg_quads(
+            &matched_view(&twin, None, Some(&p2), None, Some(&default))
+                .await
+                .quads_vec()
+                .await
+                .unwrap(),
+        ),
+        false,
+    ));
     dirs.push(dir);
 
     for (tag, view, want, located) in views {
@@ -407,12 +302,11 @@ async fn unlocated_runs_read_once_then_narrow() {
 /// whose columns no probe reads, reads its narrowed rows from the child at
 /// their positions: a 4-row window from its middle, each of 4 partitions,
 /// and a match on an object chained on a window answer as the same view of
-/// the store read into memory, in the same order, under a tombstone too.
+/// the store read into memory, in the same order.
 #[tokio::test]
 async fn string_served_views_read_their_positions() {
     // The run lists its rows by object, so its first 400 hold objects 0 and 1.
     let object = plain_literal("object 1");
-    let doomed = NamedOrBlankNode::from(iri("s9998"));
     for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
         let (_dir, path) = write_store_file(
             modular_quads(20_000, 7, 11),
@@ -422,77 +316,58 @@ async fn string_served_views_read_their_positions() {
         .await;
         let file = VortexRdfStore::from_file(&path).await.unwrap();
         let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
-        let tombstoned = |store: VortexRdfStore| {
-            let doomed = doomed.clone();
-            async move {
-                store
-                    .delete_matching(Some(&doomed), None, None, None)
-                    .await
-                    .unwrap()
-            }
-        };
-        let cases = [
-            ("plain", file.clone(), memory.clone()),
-            (
-                "tombstoned",
-                tombstoned(file).await,
-                tombstoned(memory).await,
-            ),
-        ];
-        for (case, file, memory) in cases {
-            let tag = format!("{layout:?} {case}");
-            let on_file = matched_view(&file, None, Some(&iri("p2")), None, None).await;
-            let in_memory = matched_view(&memory, None, Some(&iri("p2")), None, None).await;
-            assert_eq!(served_component(&on_file), Some("index:posg"), "{tag}");
-            let n = on_file.size().await.unwrap();
-            assert_eq!(n, in_memory.size().await.unwrap(), "{tag}: size");
+        let tag = format!("{layout:?}");
+        let on_file = matched_view(&file, None, Some(&iri("p2")), None, None).await;
+        let in_memory = matched_view(&memory, None, Some(&iri("p2")), None, None).await;
+        assert_eq!(served_component(&on_file), Some("index:posg"), "{tag}");
+        let n = on_file.size().await.unwrap();
+        assert_eq!(n, in_memory.size().await.unwrap(), "{tag}: size");
+        assert_eq!(
+            on_file
+                .window(n / 2, 4)
+                .await
+                .unwrap()
+                .quads_vec()
+                .await
+                .unwrap(),
+            in_memory
+                .window(n / 2, 4)
+                .await
+                .unwrap()
+                .quads_vec()
+                .await
+                .unwrap(),
+            "{tag}: a window"
+        );
+        let four = std::num::NonZeroUsize::new(4).unwrap();
+        let file_parts = on_file.partitions(four).await.unwrap();
+        let memory_parts = in_memory.partitions(four).await.unwrap();
+        assert_eq!(file_parts.len(), memory_parts.len(), "{tag}: partitions");
+        for (k, (file_part, memory_part)) in file_parts.iter().zip(&memory_parts).enumerate() {
             assert_eq!(
-                on_file
-                    .window(n / 2, 4)
-                    .await
-                    .unwrap()
-                    .quads_vec()
-                    .await
-                    .unwrap(),
-                in_memory
-                    .window(n / 2, 4)
-                    .await
-                    .unwrap()
-                    .quads_vec()
-                    .await
-                    .unwrap(),
-                "{tag}: a window"
-            );
-            let four = std::num::NonZeroUsize::new(4).unwrap();
-            let file_parts = on_file.partitions(four).await.unwrap();
-            let memory_parts = in_memory.partitions(four).await.unwrap();
-            assert_eq!(file_parts.len(), memory_parts.len(), "{tag}: partitions");
-            for (k, (file_part, memory_part)) in file_parts.iter().zip(&memory_parts).enumerate() {
-                assert_eq!(
-                    file_part.quads_vec().await.unwrap(),
-                    memory_part.quads_vec().await.unwrap(),
-                    "{tag}: partition {k}"
-                );
-            }
-            let chained = |view: VortexRdfStore| {
-                let object = object.clone();
-                async move {
-                    let window = view.window(0, 400).await.unwrap();
-                    let matched = window
-                        .match_pattern(None, None, Some(&object), None)
-                        .await
-                        .unwrap();
-                    matched.quads_vec().await.unwrap()
-                }
-            };
-            let file_chained = chained(on_file.clone()).await;
-            assert!(!file_chained.is_empty(), "{tag}: the chain matches rows");
-            assert_eq!(
-                file_chained,
-                chained(in_memory.clone()).await,
-                "{tag}: chained"
+                file_part.quads_vec().await.unwrap(),
+                memory_part.quads_vec().await.unwrap(),
+                "{tag}: partition {k}"
             );
         }
+        let chained = |view: VortexRdfStore| {
+            let object = object.clone();
+            async move {
+                let window = view.window(0, 400).await.unwrap();
+                let matched = window
+                    .match_pattern(None, None, Some(&object), None)
+                    .await
+                    .unwrap();
+                matched.quads_vec().await.unwrap()
+            }
+        };
+        let file_chained = chained(on_file.clone()).await;
+        assert!(!file_chained.is_empty(), "{tag}: the chain matches rows");
+        assert_eq!(
+            file_chained,
+            chained(in_memory.clone()).await,
+            "{tag}: chained"
+        );
     }
 }
 
@@ -503,24 +378,22 @@ async fn string_served_views_read_their_positions() {
 #[tokio::test]
 async fn string_served_positions_scan_their_span() {
     let (_dir, path) = write_store_file(
-        modular_quads(20_000, 7, 11),
+        graphed_quads(20_000),
         LayoutStrategy::Default,
         vec![IndexType::SecondaryByCopy],
     )
     .await;
-    // A tombstone inside the run leaves the partitions' positions holes.
-    let store = VortexRdfStore::from_file(&path)
-        .await
-        .unwrap()
-        .delete_matching(
-            Some(&NamedOrBlankNode::from(iri("s9998"))),
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    let view = matched_view(&store, None, Some(&iri("p2")), None, None).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    // The default graph, a residual, keeps rows scattered over the run, so
+    // the partitions' positions have holes.
+    let view = matched_view(
+        &store,
+        None,
+        Some(&iri("p2")),
+        None,
+        Some(&GraphName::DefaultGraph),
+    )
+    .await;
     assert_eq!(served_component(&view), Some("index:posg"));
     let n = view.size().await.unwrap();
     let rec = Recorder::start();

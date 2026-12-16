@@ -141,12 +141,12 @@ pub struct IndexComponentInfo {
 impl VortexRdfStore {
     /// The identity of the data behind this view. Every view derived from a
     /// store (by `match_pattern`, `keep`, `window` or `partitions`) carries
-    /// its generation; a build, an open, `add_quads`, `delete_matching` and
-    /// `compact` each take a new one from one process-wide counter (an
-    /// `add_quads` that adds nothing returns the store as it is). Views of
-    /// one generation select from the same base rows, codes and tail, so a
-    /// consumer can key what it caches about the data on it; different
-    /// generations promise nothing. A generation is never persisted.
+    /// its generation; each build and each open takes a new one from one
+    /// process-wide counter, so two opens of one file have different
+    /// generations. Views of one generation select from the same base rows
+    /// and codes, so a consumer can key what it caches about the data on it;
+    /// different generations promise nothing, and a store's
+    /// generation is never persisted.
     pub fn generation(&self) -> u64 {
         self.generation
     }

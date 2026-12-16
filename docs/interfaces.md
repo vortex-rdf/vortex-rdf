@@ -17,7 +17,7 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L90), [`code_chunks`](../core/src/store/read/chunks.rs#L130) |
 | Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L162), [`index_components`](../core/src/store/read/metadata.rs#L236), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L196)), see [matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L185)), see [matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L149), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L275) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
@@ -181,7 +181,7 @@ is the one way it fails.
 | `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. |
 | `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
 | `tombstones`, `tail_rows` | Rows tombstoned in the base (never counted) and live rows in the append tail (counted, read last). |
-| `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots-and-mutation)). |
+| `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots)). |
 
 `index_components()` lists the store's index children, each with its
 component name, its `IndexType`, its sort order (`Posg`, `Ospg`, or none
@@ -311,37 +311,30 @@ same order however it was opened; in memory the run reads the base's and the
 index components' probes, and builds without the `file-io` feature (wasm)
 locate in memory as native ones do.
 
-## 5. Snapshots and mutation
+## 5. Snapshots
 
 A `VortexRdfStore` value is a snapshot: views share an immutable base, and
-every read of a view sees the same rows. `add_quads`, `delete_quad`,
-`delete_matching` and `compact` return new stores and leave the old ones
-valid.
+every read of a view sees the same rows. A store never changes once built or
+opened: there is no way to add or delete a quad in place. An engine that
+needs row-level changes keeps them in a table format above the files, such
+as Apache Iceberg, and builds or opens a store for each file it writes.
 
 - `generation()` identifies the data behind a view. Views derived by
-  `match_pattern`, `keep`, `window` and `partitions` keep it; a build, an
-  open, `add_quads`, a delete and `compact` each take a new one from one
-  process-wide counter (an `add_quads` that adds nothing returns the store
-  as it is). Views of one generation select from the same base rows, codes
-  and tail — the key for cached plans and statistics. A generation is never
-  persisted.
+  `match_pattern`, `keep`, `window` and `partitions` keep it; a build and an
+  open each take a new one from one process-wide counter, so two opens of one
+  file have different generations. Views of one generation select from the
+  same base rows and codes — the key for cached plans and statistics. A
+  generation is never persisted.
 - `DictReader::dictionary_id()` (and `DictSnapshot::dictionary_id`)
-  identifies the code vocabulary. Every view of one store shares it; a
-  `compact` re-encodes against a new dictionary and changes it, as does
-  opening the file again. Equal ids promise equal codes; different ids
-  promise nothing, so an engine that interns codes re-encodes its constants
-  when the id changes.
-- Under the Dictionary layout an append tail holds strings whose terms have
-  no code: `row_chunks`, `code_chunks` and `keep` refuse such a view, and
-  `code_columns_gathered` and `dict_reader()` answer `None`. A
-  transactional engine therefore compacts on commit, or serves strings
-  (`quads`, `row_chunks` on a string layout) while a tail exists, and
-  re-takes the dictionary handle after the compaction.
+  identifies the code vocabulary. Every view of one store shares it; another
+  build, or opening the file again, gives a new one. Equal ids promise equal
+  codes; different ids promise nothing, so an engine that interns codes
+  re-encodes its constants when the id changes.
 - A store opened by [`from_file`](../core/src/store/persist/open.rs#L261)
   reads its memory-mapped file in place, and so does every view, partition
   and stream derived from it: the file must not be truncated or rewritten
   while any of them lives. Replacing it by a rename
-  (as `compact` and the file writers do) is fine on Unix, where the mapping
+  (as the file writers do) is fine on Unix, where the mapping
   keeps the old file; Windows refuses to rename over a mapped file.
   [`from_file_in_memory`](../core/src/store/persist/open.rs#L271) loads the
   file whole instead and never reads it again.
