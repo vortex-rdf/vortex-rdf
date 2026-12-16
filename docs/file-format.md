@@ -293,13 +293,13 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 | `implementation` / `version` | `sorted-terms-fsst-v1` / 2 ([`DICT_VERSION`](../core/src/io/container/mod.rs#L47)); version 1, without zone maps, is read the same way, and a higher version is refused at open |
 | `required` / `sorted` | `true` / `true` |
 | `bracketed_iris` | `true` when every IRI the writer wrote is spelled `<`, its text, `>` (always, from RDF this crate parsed; a term built by hand, as a `RawQuad`'s, may not be): a `STR()` prefix over the IRIs is then the code range of `<` and the prefix ([matching.md §16.4](matching.md#164-predicates-and-the-dictionary-handle)) |
-| schema | one column, [`_dict_term`](../core/src/store/layouts/dictionary/storage/mod.rs#L31): non-nullable `Utf8` |
+| schema | one column, [`_dict_term`](../core/src/store/layouts/dictionary/storage/mod.rs#L34): non-nullable `Utf8` |
 | contents | every distinct term of the dataset — subjects, predicates, objects, graph names and the default graph's `""` in one namespace — sorted, each once |
 | codes | implicit: the term at row *i* has code *i* |
-| size limit | at most `i32::MAX` terms: a conservative cap of the in-memory build ([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/mod.rs#L221)), not of the format |
+| size limit | at most `i32::MAX` terms: a conservative cap of the in-memory build ([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/mod.rs#L345)), not of the format |
 
 The column is FSST-compressed **at the source**, in independent windows of
-65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L37))
+65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L40))
 that share one symbol table trained on the whole column. The child is written
 through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L347)):
 a Struct over a Zoned layout whose data is a Chunked layout of Flat leaves,
@@ -313,23 +313,31 @@ written without the zone map; readers inspect the layout for it.
 **Reading it from a file.** A file store is memory-mapped
 ([`from_file`](../core/src/store/persist/open.rs#L261)) and the dictionary stays in
 its child
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L166)).
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L181)).
 At open the handle reads the zone table — one small segment — and keeps, per
 window, its leaf and its first and last term; without the zone map it reads
 the bounds from the leaves.
 
 - **term → code** (`encode_exact`, `lower_bound`, `prefix_range`): a binary search
   over the window bounds picks one window, which comes from the window cache
-  (below) and is binary-searched, decompressing one term per step (FSST is not
-  order-preserving). A window's first or last term, and a term falling between
-  windows, read no leaf. A match resolves its bound terms concurrently
+  (below) and is searched in two steps, decompressing one term per step (FSST
+  is not order-preserving): first its search samples, every 512th term, each
+  held decoded once a search has decompressed it while the window's room of
+  128 bytes a sample lasts
+  ([`SearchSamples`](../core/src/store/layouts/dictionary/window_search.rs#L134)),
+  then the run of at most 511 terms between two. With the samples held, a
+  lookup decompresses nine terms at most, where a bisection of a whole
+  65,536-term window takes sixteen, and a cold one no more than that
+  bisection. A window's first or last term, and a term falling between
+  windows, read no leaf. A resident dictionary looks a term up the same way,
+  over its chunks' first and last terms and their samples. A match resolves its bound terms concurrently
   ([matching.md §3](matching.md#3-stage-a--prepare_pattern)).
 - **code → term** (`decode`, `decode_many`): the codes are grouped by
   window in one counting pass, not a sort; each touched window comes from the
   window cache, once per batch in any order and with repeats, and only the
   asked rows are decompressed.
 - **A chunk's rows** decode in place, as against a resident dictionary
-  ([`decode_file_backed`](../core/src/store/layouts/dictionary/codec/mod.rs#L624)):
+  ([`decode_file_backed`](../core/src/store/layouts/dictionary/codec/mod.rs#L699)):
   each window the chunk's codes fall in is taken once from the window cache,
   rebuilt on a miss by a segment read that completes at once over a mapping,
   and held until the chunk is decoded, and each row's terms are decompressed
@@ -526,7 +534,7 @@ kernel's decision; no segment cache sits in between.
 What a file store keeps for its lifetime, and what bounds it. The opened handle
 ([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L39)) and the file-backed
 dictionary handle
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L166))
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L181))
 keep:
 
 | Kept | Bound |
@@ -538,12 +546,13 @@ keep:
 | bound filter trees, one per filter shape, so Vortex's identity-keyed reader caches hit | 4,096 entries, cleared wholesale at the cap; a clear retires the reader tree, and the caches go with its readers once no view holds one |
 | the dictionary readers in the reader tree (vortex-layout's, one per dictionary layout a read reaches): each keeps its layout's values behind a `vortex.shared` wrapper, whose cache keeps their decoded copy once Vortex decodes the column, and, per filter expression evaluated on the column, that expression's result over the values | per dictionary layout, its values decoded, 8 bytes an entry and at most 65,535 entries a table, once Vortex has decoded the column (a probe read never does). It grows with the dictionary-encoded data the reads decode; nothing caps or reports it, and it goes with the reader tree |
 | the dictionary child's reader, the window leaf layouts, the dictionary's window bounds ([§5](#5-the-dictionary-child)) and its kind ranges | two terms per 65,536-term window and a handful of codes |
-| the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L16) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each plus [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L22) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 260 KiB, so about 15 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
+| the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L17) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each, the most its search samples may take (152 bytes a sample, 127 samples in 65,536 terms: about 19 KiB) and [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L23) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 280 KiB, so 14 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
 
 Keeps (`VALUES`, FILTER code sets) never become filter expressions, so the
 two memos only see a workload's pattern shapes. Apart from the dictionary
-readers' copies, which are Vortex's own, no count, decode or predicate result
-is cached.
+readers' copies, which are Vortex's own, and the search samples a dictionary
+window holds for its lookups (§5), no count, decode or predicate result is
+cached.
 
 An in-memory store (`from_file_in_memory`, `from_bytes`, or a build) keeps
 the same statistics of its quad table beside its rows, built once: the zone
@@ -598,7 +607,7 @@ the rows they keep. A split's
 task decodes its chunk, except under a file-backed dictionary: there a scan's
 chunks leave their split tasks undecoded, as their code columns, and decode
 as the stream reaches them, each decode spawned onto the runtime,
-[`STREAM_DECODE_AHEAD`](../core/src/store/read/quads.rs#L520) (2) of them in
+[`STREAM_DECODE_AHEAD`](../core/src/store/read/quads.rs#L612) (2) of them in
 flight ahead of the consumer, or on the stream itself without a runtime. The
 splits ahead of the consumer hold codes, so a scan holds at most two chunks of
 decoded terms beyond the one the consumer holds, whatever the core count.
@@ -631,7 +640,7 @@ its layout:
 | `quad-source` child | `base: ArrayRef` — one struct, columns in the *compressed-resident* form. A build's: each `u64` code column `Constant`, `RunEnd` or bit-packed, behind a `vortex.shared` wrapper whose cache holds the decoded primitive once a bulk read needs it. A load's (`from_file_in_memory`, `from_bytes`): the columns as the file's readers hand them out, in the file's encodings (`from_file_in_memory` decodes the integer columns no probe binds); a dictionary-encoded chunk's values stay behind the `vortex.shared` wrapper vortex-layout's dictionary reader puts them in, whose cache keeps their decoded copy for the store's lifetime once Vortex decodes the column ([§8](#8-reading-a-file)) |
 | `quads_sorted` | the `IsSorted` stamp on the `s` column |
 | `index:*` children | `components: Arc<[IndexComponent]>` — the same rows under the same column names, in their key order; adopted from bytes they stay deferred until first use |
-| `dictionary` child | `ResolvedLayout::Dictionary(DictAccess::Resident \| FileBacked)` — in memory, or read in place for a file store |
+| `dictionary` child | `ResolvedLayout::Dictionary(DictAccess::Resident \| FileBacked)` — in memory, or read in place for a file store. A resident dictionary keeps each chunk's first and last term, and from a chunk's first lookup its search samples ([§5](#5-the-dictionary-child)): at most about 19 KiB a 65,536-term chunk |
 | footer segment map | the leaves a read slices out of the mapped file |
 | — | `probes: StructProbes` — encoded-search probes resolved once over the base's columns, shared by every view |
 | — | the source's `selection` and `deleted`, and the base's `serve` — a view's restrictions ([matching.md §1](matching.md#1-what-a-match-produces)) |
@@ -712,9 +721,9 @@ open rather than being read around.
 | `STORE_METADATA_VERSION` | 1 | [`wire.rs`](../core/src/io/container/wire.rs#L16) |
 | row block / zone size | 8,192 rows — the block a written column is repartitioned into, and its zone-map granularity (Vortex's default write strategy, kept) | [`ZONE_ROWS`](../core/src/zone_stats/zone_map.rs#L24) |
 | data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs#L112), [`child_strategy`](../core/src/io/container/sources.rs#L153) |
-| `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L37) |
-| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L16) |
-| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L22) |
+| `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L40) |
+| `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L17) |
+| `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L23) |
 | `DICT_VERSION` | 2 | [`container/mod.rs`](../core/src/io/container/mod.rs#L47) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L51) |
 | `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows — rows already located at most this many, on either backend, are read point by point through the cached probes rather than sliced, taken or scanned when a consumer asks for them, each run of consecutive rows in one pass: a served view's run, a located run's row ids and codes. On file a located run's consecutive rows are read through the probes at any length, since the alternative there is a take that decodes each chunk into scratch first | [`selection.rs`](../core/src/store/view/selection.rs#L698) |

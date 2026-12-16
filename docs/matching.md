@@ -729,7 +729,7 @@ Each stage in the code, and where the details are below:
 | 2 · secondary-index routing | [`file.rs:52-65`](../core/src/store/query/matching/file.rs#L52-L65 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L525) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-91`](../core/src/store/query/matching/file.rs#L22-L91 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
 | 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L245) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L252), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L827) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
-| 5 · filter at sparse ids | [`file.rs:171-186`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L206) | [§7.3](#73-what-ends-up-on-the-view) |
+| 5 · filter at sparse ids | [`file.rs:171-186`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
 stage narrows a `RowSelection` directly; here stage 3 can only *describe* the
@@ -836,7 +836,7 @@ read touches one zone rather than the file.
   When the selection is exact row ids at most one per `POINT_READ_ROWS` (256)
   rows of the splits holding them, stage 5 reads the filter's columns at those
   ids through the chunk probes, keeps the ids that pass and leaves no filter
-  ([`point_filter_ids`](../core/src/store/scan/file_reads.rs#L206)) — the
+  ([`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207)) — the
   in-memory residual step ([§6.3](#63-residual-column-filtering)) on file. A
   denser selection, or a filter that is not code equalities, keeps the filter.
 - **Selection** — the first of these that applies: an index's row ids folded
@@ -1022,7 +1022,7 @@ longer list for each of the shorter's instead of merging the two.
 
 | | `InMemoryServePlan` | `FileServePlan` |
 |---|---|---|
-| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L697) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L524)); unlocated: the pushed-down projected+filtered scan of the index child |
+| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L734) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L524)); unlocated: the pushed-down projected+filtered scan of the index child |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
@@ -1288,7 +1288,7 @@ one and a tokio runtime is current.
 The streams (`quads()` and its twins, `nquad_line_chunks`, `row_chunks`,
 `code_chunks`) read such a view by its masks first too, but a split at a time
 as they are pulled
-([`masks_first_split_reads`](../core/src/store/scan/file_reads.rs#L448)): each
+([`masks_first_split_reads`](../core/src/store/scan/file_reads.rs#L486)): each
 split's future evaluates the filter over the split, then reads the rows its
 mask keeps as `MaskedRead` chooses for that split alone, so a stream stopped
 early has evaluated only the splits it reached. The futures run under the
@@ -1526,7 +1526,7 @@ Any other view is narrowed in the first way that applies:
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column, as above, the admitted runs then intersected with the ids: no selected row is read |
 | memory | anything else | one pass over the selected rows of the column: read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
 | file | `s` of a file sorted by it: a range, or a set of at most one code per 16 selected rows | located: the admitted rows are runs of the sorted column, found by binary search through its chunk probes and intersected with the selection — no column is read, and a pending filter stays pending |
-| file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L254)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
+| file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L255)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | any other keep | one pass over the splits the view's rows touch, spawned onto the runtime's workers from two splits up: each split evaluates the view's pending filter (zone pruning, then its conjuncts), reads the column at the rows it left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |
 
 On an unserved view, a pending selection (a run held for a count)

@@ -17,14 +17,23 @@ use crate::store::schema::TermCode;
 
 use super::predicates::{KindRanges, TermPredicate, Verdict};
 use super::storage::{DictCursor, ResidentChunks};
+use super::window_search::{
+    Bounded, WindowBounds as _, find_by_bounds, find_inside, find_many_inside, group_by_window,
+    lower_bound_by_bounds, lower_bound_inside,
+};
 
-/// The frozen, sorted term dictionary: term → code by binary search, code →
-/// term by a read at the term's rank. A single-term read decodes every probe
-/// into one scratch buffer ([`ResidentChunks::bytes_into`]); a batch reads
-/// through a [`cursor`](Self::cursor). Terms are read as UTF-8 unchecked
-/// ([`trusted_str`]), so they must come from a Utf8 column of a store this
-/// crate wrote or the caller trusts. Only the kind ranges are cached across
-/// calls.
+/// The frozen, sorted term dictionary: term → code by the chunks' first and
+/// last terms, then a search of one chunk's terms, its search samples first
+/// and then the run between two of them
+/// ([`window_search`](super::window_search), as a file-backed dictionary
+/// searches its windows), code → term by a read at the term's rank. A
+/// single-term decode reads into one scratch buffer
+/// ([`ResidentChunks::bytes_into`]); a search or a batch reads through a
+/// cursor. Terms are read as UTF-8 unchecked ([`trusted_str`]), so they must
+/// come from a Utf8 column of a store this crate wrote or the caller trusts.
+/// Kept across calls: the kind ranges, and each searched FSST chunk's search
+/// samples ([`SearchSamples`](super::window_search::SearchSamples)), about
+/// one term in 512 within a fixed room per chunk, freed with the dictionary.
 pub(crate) struct TermDictionary {
     /// The identity of this dictionary (see
     /// [`DictReader::dictionary_id`](crate::DictReader::dictionary_id)).
@@ -197,27 +206,36 @@ impl TermDictionary {
     }
 
     /// The code of `term` exactly as spelled; `None` when the dictionary does
-    /// not hold that spelling.
+    /// not hold that spelling. The chunk is found by the chunks' bounds, which
+    /// answer a chunk's first and last term and a term between two chunks
+    /// with no read; else one chunk's inner terms are searched. FSST is not
+    /// order-preserving, so the search cannot run over the compressed codes:
+    /// every probe decompresses, through one cursor.
     pub(crate) fn encode_exact(&self, term: &str) -> Option<TermCode> {
-        // FSST is not order-preserving, so the search cannot run over the
-        // compressed codes: every probe decodes, into one scratch buffer.
-        let mut scratch = Vec::new();
         let needle = term.as_bytes();
-        find_by(0..self.len(), |i| {
-            self.terms.bytes_into(i, &mut scratch).cmp(needle)
-        })
-        .map(|rank| self.code_at(rank))
+        let rank = match find_by_bounds(&self.terms, needle) {
+            Bounded::Answered(rank) => rank?,
+            Bounded::Inside(w) => {
+                let (start, rows) = self.terms.extent(w);
+                start + find_inside(&mut self.terms.chunk(w).cursor(), rows, needle)?
+            }
+        };
+        Some(self.code_at(rank))
     }
 
     /// The code of the first term not below `needle` in byte order: a present
     /// term's own code, or where an absent one would sort, and one past the
-    /// last code when every term is below it. Each probe decodes into one
-    /// scratch buffer, as in [`encode_exact`](Self::encode_exact).
+    /// last code when every term is below it. Found as
+    /// [`encode_exact`](Self::encode_exact) finds a term: one chunk's inner
+    /// terms searched at most.
     pub(crate) fn lower_bound(&self, needle: &[u8]) -> TermCode {
-        let mut scratch = Vec::new();
-        let rank = lower_bound_by(0..self.len(), |i| {
-            self.terms.bytes_into(i, &mut scratch) < needle
-        });
+        let rank = match lower_bound_by_bounds(&self.terms, needle, self.len()) {
+            Bounded::Answered(rank) => rank,
+            Bounded::Inside(w) => {
+                let (start, rows) = self.terms.extent(w);
+                start + lower_bound_inside(&mut self.terms.chunk(w).cursor(), rows, needle)
+            }
+        };
         self.code_at(rank)
     }
 
@@ -257,27 +275,33 @@ impl TermDictionary {
     }
 
     /// [`encode`](Self::encode) over a batch, in order. The exact lookups
-    /// run in the terms' byte order, each searching only past where the one
-    /// before landed ([`next_lower_bound_by`]), every probe decoded into one
-    /// scratch buffer; then each miss takes its canonical spelling's lookup,
-    /// in input order, so the first malformed miss is the error, as the
-    /// lookups one at a time report it.
+    /// run in the terms' byte order, as a file-backed batch runs them: the
+    /// chunks' bounds answer what they can, and the rest are grouped by chunk
+    /// ([`group_by_window`]), each chunk searched through one cursor, each
+    /// search running only past where the one before landed
+    /// ([`find_many_inside`]), one scratch carried from chunk to chunk. Then
+    /// each miss takes its canonical spelling's lookup, in input order, so
+    /// the first malformed miss is the error, as the lookups one at a time
+    /// report it.
     pub(crate) fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_unstable_by_key(|&at| terms[at]);
         let mut codes = vec![None; terms.len()];
+        let needle = |at: usize| terms[at].as_bytes();
+        let inside = group_by_window(&self.terms, &order, needle, |at, rank| {
+            codes[at] = Some(self.code_at(rank));
+        });
         let mut scratch = Vec::new();
-        let mut from = 0;
-        for (searched, &at) in order.iter().enumerate() {
-            let needle = terms[at].as_bytes();
-            let left = order.len() - searched;
-            let rank = next_lower_bound_by(from..self.len(), left, |i| {
-                self.terms.bytes_into(i, &mut scratch) < needle
+        for (w, ats) in inside {
+            let (start, rows) = self.terms.extent(w);
+            let mut cursor = self
+                .terms
+                .chunk(w)
+                .cursor_with(std::mem::take(&mut scratch));
+            find_many_inside(&mut cursor, rows, &ats, needle, |at, local| {
+                codes[at] = Some(self.code_at(start + local));
             });
-            if rank < self.len() && self.terms.bytes_into(rank, &mut scratch) == needle {
-                codes[at] = Some(self.code_at(rank));
-            }
-            from = rank;
+            scratch = cursor.take_scratch();
         }
         for (code, term) in codes.iter_mut().zip(terms) {
             if code.is_none() {
@@ -400,24 +424,19 @@ pub(super) fn lower_bound_by(
     lo
 }
 
-/// The lower bound of the next of `left` sorted needles, `range` starting
-/// where the one before landed: galloped out from the start
-/// ([`gallop_lower_bound_by`]) while the needles left are more than the
-/// square root of the range, so that the next is likely near, else the
-/// range bisected ([`lower_bound_by`]). A bound `d` positions in costs about
-/// `2 log2(d)` probes galloped, against `log2` of the range bisected, so
-/// neither is ever much worse than one search of the whole dictionary per
-/// needle.
-pub(super) fn next_lower_bound_by(
-    range: Range<usize>,
-    left: usize,
-    is_below: impl FnMut(usize) -> bool,
-) -> usize {
-    if left.saturating_mul(left) > range.len() {
-        gallop_lower_bound_by(range, is_below)
-    } else {
-        lower_bound_by(range, is_below)
-    }
+/// Whether the lower bound of the next of `left` sorted needles, among the
+/// `len` positions past where the one before landed, is found in fewer
+/// probes galloped out from there ([`gallop_lower_bound_by`]) than by a
+/// bisection of `bisected` positions ([`lower_bound_by`]). Spread over the
+/// positions, the needles put the next about `len / left` in; a bound `d`
+/// positions in costs about `2 log2(d)` probes galloped, and a bisection
+/// `log2(bisected)`, so it gallops while `(len / left)²` is below
+/// `bisected`. Bisecting what is left (`bisected` = `len`), it gallops while
+/// the needles left are more than the square root of the positions, so
+/// neither way is ever much worse than one search of them per needle.
+pub(super) fn gallops(left: usize, len: usize, bisected: usize) -> bool {
+    let (left, len, bisected) = (left as u128, len as u128, bisected as u128);
+    len * len < left * left * bisected
 }
 
 /// [`lower_bound_by`] for a bound expected near `range.start`: the probes
@@ -607,15 +626,19 @@ mod tests {
         assert_eq!(rec.take_count(&Event::ScratchGrown { fresh: true }), 1);
         let one_at_a_time: Vec<_> = batch.iter().map(|t| dict.encode(t).unwrap()).collect();
         assert_eq!(codes, one_at_a_time);
-        // Each search runs only past the one before. Terms two apart gallop:
-        // under half the probes of the lookups one at a time. Terms sixteen
-        // apart gallop too, about 2 log2(16) probes each and an equality
-        // read. Terms 128 apart, too few to gallop, bisect what is left of
-        // the dictionary, never more than one search of it.
+        // Each search runs only past the one before, measured in one window,
+        // which a lookup one at a time searches whole. Terms two apart
+        // gallop: under half the probes of the lookups one at a time. Terms
+        // sixteen apart gallop too, about 2 log2(16) probes each. Terms 128
+        // apart, too far apart to gallop, are searched as a lookup one at a
+        // time is, past where the one before landed: never more than one
+        // search of the window.
+        let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+        let one_window = TermDictionary::compress_windowed(plain, usize::MAX).unwrap();
         let mut probes = |batch: &[&str]| {
             rec.take();
-            dict.encode_many(batch).unwrap();
-            rec.take_count(&Event::ScratchRead)
+            one_window.encode_many(batch).unwrap();
+            rec.take_count(&Event::TermDecompressed)
         };
         let every = |step: usize| -> Vec<&str> {
             (0..1024).step_by(step).map(|i| terms[i].as_str()).collect()
@@ -624,9 +647,9 @@ mod tests {
         let single = {
             let rec = Recorder::start();
             for term in &dense {
-                dict.encode_exact(term);
+                one_window.encode_exact(term);
             }
-            rec.count(&Event::ScratchRead)
+            rec.count(&Event::TermDecompressed)
         };
         let batched = probes(&dense);
         assert!(
@@ -662,9 +685,99 @@ mod tests {
         }
     }
 
+    /// A lookup finds its window by the windows' first and last terms before
+    /// it reads a term, as a file-backed lookup does: a window's first or
+    /// last term, a term between two windows and one outside them all
+    /// decompress none, and any other term only terms of its own window, one
+    /// bisection of its inner terms at most.
+    #[test]
+    fn a_lookup_finds_its_window_by_the_bounds_first() {
+        // Even numbers only, so an odd one lies between two terms.
+        let spell = |n: usize| format!("<http://example.org/term/{n:05}>");
+        let terms: Vec<String> = (0..4096).map(|i| spell(2 * i)).collect();
+        let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+        let dict = TermDictionary::compress_windowed(plain, 256).unwrap();
+        assert_eq!(dict.term_chunks().len(), 16, "16 windows");
+        // One bisection of a window's 254 inner terms.
+        let inner_bisection = 8;
+        let mut rec = Recorder::start();
+        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        for (i, term) in terms.iter().enumerate() {
+            assert_eq!(dict.encode_exact(term), Some(i as TermCode));
+            let read = decompressed();
+            if matches!(i % 256, 0 | 255) {
+                assert_eq!(read, 0, "encode {i}, a window's bound");
+            } else {
+                assert!(read <= inner_bisection, "encode {i}: {read}");
+            }
+            assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
+            let read = decompressed();
+            if i % 256 == 0 {
+                assert_eq!(read, 0, "lower_bound {i}, a window's first");
+            } else {
+                assert!(read <= inner_bisection, "lower_bound {i}: {read}");
+            }
+        }
+        // Between window 0's last and window 1's first; below and past all.
+        let between = spell(511);
+        for (absent, lower_bound) in [
+            (between.as_str(), 256),
+            ("<http://example.org/a>", 0),
+            ("<http://example.org/zzz>", 4096),
+        ] {
+            assert_eq!(dict.encode_exact(absent), None, "{absent}");
+            assert_eq!(dict.lower_bound(absent.as_bytes()), lower_bound, "{absent}");
+            assert_eq!(decompressed(), 0, "{absent}");
+        }
+    }
+
+    /// A window keeps every 512th of its inner terms once a search has
+    /// decompressed it (its search samples), so a warm lookup bisects the
+    /// samples without decompressing any, then one run of at most 511 terms:
+    /// nine decompressions at most, where a bisection of a window's 8,190
+    /// inner terms takes up to thirteen, which a cold lookup never exceeds.
+    /// A batch of needles far apart searches as the lookups one at a time.
+    #[test]
+    fn a_warm_lookup_bisects_one_run_between_samples() {
+        // Even numbers only, so an odd one lies between two terms.
+        let spell = |n: usize| format!("<http://example.org/term/{n:06}>");
+        let terms: Vec<String> = (0..16_384).map(|i| spell(2 * i)).collect();
+        let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+        let dict = TermDictionary::compress_windowed(plain, 8192).unwrap();
+        assert_eq!(dict.term_chunks().len(), 2, "2 windows");
+        // One bisection of a window's inner terms, and of a run's.
+        let (window, run) = (13, 9);
+        let mut rec = Recorder::start();
+        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        for (pass, most) in [("cold", window), ("warm", run)] {
+            for (i, term) in terms.iter().enumerate() {
+                assert_eq!(dict.encode_exact(term), Some(i as TermCode));
+                let read = decompressed();
+                assert!(read <= most, "{pass} encode {i}: {read}");
+                let absent = spell(2 * i + 1);
+                assert_eq!(dict.lower_bound(absent.as_bytes()), (i + 1) as TermCode);
+                let read = decompressed();
+                assert!(read <= most, "{pass} lower_bound {absent}: {read}");
+            }
+        }
+        let sparse: Vec<&str> = terms.iter().step_by(300).map(String::as_str).collect();
+        let codes = dict.encode_many(&sparse).unwrap();
+        let want: Vec<Option<TermCode>> = (0..terms.len())
+            .step_by(300)
+            .map(|i| Some(i as TermCode))
+            .collect();
+        assert_eq!(codes, want);
+        let read = decompressed();
+        assert!(
+            read <= sparse.len() * run,
+            "{read} for {} terms 300 apart",
+            sparse.len()
+        );
+    }
+
     /// A single-term read — an encode, a lower bound, a decode — decodes every
-    /// probe into one scratch buffer, so it allocates one buffer however many
-    /// chunks its binary search crosses.
+    /// probe into one scratch buffer, so it allocates one buffer at most, and
+    /// none when the chunks' bounds answer it.
     #[test]
     fn a_single_term_read_allocates_one_scratch() {
         let terms: Vec<String> = (0..1024)
@@ -676,13 +789,42 @@ mod tests {
         let mut rec = Recorder::start();
         let mut fresh = || rec.take_count(&Event::ScratchGrown { fresh: true });
         for (i, term) in terms.iter().enumerate() {
+            let (first, last) = (i % 32 == 0, i % 32 == 31);
             assert_eq!(dict.encode_exact(term), Some(i as TermCode));
-            assert_eq!(fresh(), 1, "encode {i}");
+            assert_eq!(fresh(), usize::from(!(first || last)), "encode {i}");
             assert_eq!(dict.lower_bound(term.as_bytes()), i as TermCode);
-            assert_eq!(fresh(), 1, "lower_bound {i}");
+            assert_eq!(fresh(), usize::from(!first), "lower_bound {i}");
             assert_eq!(dict.decode(i as TermCode).as_deref(), Some(term.as_str()));
             assert_eq!(fresh(), 1, "decode {i}");
         }
+    }
+
+    /// A batch decode reads every term into one scratch buffer, however many
+    /// chunks its codes cross and in whatever order: it allocates one buffer,
+    /// and answers as the decodes one at a time.
+    #[test]
+    fn a_batch_decode_allocates_one_scratch_across_chunks() {
+        let terms: Vec<String> = (0..1024)
+            .map(|i| format!("<http://example.org/term/{i:05}>"))
+            .collect();
+        let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+        let dict = TermDictionary::compress_windowed(plain, 32).unwrap();
+        assert_eq!(dict.term_chunks().len(), 32, "32 windows");
+        // Every chunk, out of order, a repeat and an out-of-range code.
+        let codes: Vec<TermCode> = (0..1024)
+            .rev()
+            .step_by(5)
+            .chain([3, 3, 900, 5000])
+            .map(|i| i as TermCode)
+            .collect();
+        let mut rec = Recorder::start();
+        let mut got = vec![None; codes.len()];
+        dict.decode_many_with(&codes, |i, term| got[i] = term.map(str::to_owned));
+        assert_eq!(rec.take_count(&Event::ScratchGrown { fresh: true }), 1);
+        let one_at_a_time: Vec<Option<String>> = codes.iter().map(|&c| dict.decode(c)).collect();
+        assert_eq!(got, one_at_a_time);
+        assert_eq!(got[got.len() - 2].as_deref(), Some(terms[900].as_str()));
+        assert_eq!(got[got.len() - 1], None);
     }
 
     /// A lookup's buffer starts with room for terms of usual length, so the

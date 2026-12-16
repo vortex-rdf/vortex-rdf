@@ -59,6 +59,11 @@ pub(crate) enum Event {
     /// A cursor's scratch grown to hold a term: `fresh` when it held nothing
     /// before.
     ScratchGrown { fresh: bool },
+    /// A term decompressed from an FSST chunk of a dictionary.
+    TermDecompressed,
+    /// A file-backed decode found every window it reads cached, this many,
+    /// and read them in place, with no read in flight.
+    CachedWindowsRead(usize),
     /// A pattern term resolved to its code by the match prelude.
     TermResolved,
 
@@ -175,8 +180,21 @@ pub(crate) enum Event {
     /// of this many rows: base rows (a served view's covered rows,
     /// tombstoned ones among them) or tail rows.
     InMemoryChunk(usize),
-    /// An in-memory gather of a window of ids: `width`, the columns of a row
-    /// gather; `None` for a code gather.
+    /// A chunk of a Dictionary view's quads decoded from its codes read
+    /// straight into code buffers, as the bindings' code reads read them
+    /// (with no row struct built and read back), of this many rows.
+    CodesDecoded(usize),
+    /// Rows read point by point straight into code buffers, with no row
+    /// struct built and read back, this many of them: an unserved view's off
+    /// its base, a served view's off its index child.
+    PointCodesRead(usize),
+    /// A point read resolved a column's encoded-search probe for itself, the
+    /// store's probe cache not answering for the array it reads (a transient
+    /// one: a tail, served rows, a projection of the base).
+    ProbeResolved,
+    /// An in-memory gather of a window of ids: `width`, the columns gathered
+    /// off the base (as rows, or point by point into code buffers); `None`
+    /// for a gather of the shared caches' code primitives.
     Gather { width: Option<usize> },
     /// A cut of an in-memory run's code buffers.
     RunCut,

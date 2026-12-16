@@ -10,6 +10,7 @@ use oxrdf::Quad;
 
 use crate::common::quad::NQuadLines;
 use crate::error::Result;
+use crate::store::array::batch_ranges;
 use crate::store::layouts::ChunkDecode;
 use crate::store::{Backend, MemoryBase, SharedQuad, Tail, VortexRdfStore};
 
@@ -18,6 +19,7 @@ use super::deferred;
 use super::file_plan::{CollectedPlan, FileReadScope, StreamedPlan};
 #[cfg(feature = "file-io")]
 use super::rows::BaseRead;
+use super::rows::quad_codes;
 #[cfg(feature = "file-io")]
 use crate::error::VortexRdfError;
 #[cfg(feature = "file-io")]
@@ -30,17 +32,24 @@ use crate::store::indexes::{PlanRead, serve::ServeDecode};
 #[cfg(feature = "file-io")]
 use crate::store::layouts::ResolvedLayout;
 #[cfg(feature = "file-io")]
-use crate::store::scan::file_reads::{self, MaskedRows};
+use crate::store::scan::file_reads::{self, KeptRows, MaskedRows};
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_scans::{ScanDriver, split_window};
 #[cfg(feature = "file-io")]
 use crate::store::scan::read_plan::ExactRead;
+use crate::store::schema::PRIMARY_COLUMNS;
 #[cfg(feature = "file-io")]
-use futures::FutureExt as _;
+use crate::store::schema::TermCode;
 #[cfg(feature = "file-io")]
 use futures::future::BoxFuture;
 #[cfg(feature = "file-io")]
+use futures::{FutureExt as _, TryFutureExt as _};
+#[cfg(feature = "file-io")]
 use vortex_array::ArrayRef;
+#[cfg(feature = "file-io")]
+use vortex_buffer::Buffer;
+#[cfg(feature = "file-io")]
+use vortex_error::VortexError;
 #[cfg(feature = "file-io")]
 use vortex_layout::scan::scan_builder::ScanBuilder;
 #[cfg(feature = "file-io")]
@@ -171,7 +180,10 @@ impl VortexRdfStore {
     /// any other view's are its base rows as
     /// [`row_chunks`](Self::row_chunks) cuts them (a contiguous selection
     /// without tombstones sliced, any other gathered a window of live ids a
-    /// pull); the tail's live rows follow, in chunks of their own.
+    /// pull), a Dictionary view's few rows read point by point straight into
+    /// their code buffers and decoded from them
+    /// ([`in_memory_point_codes`](Self::in_memory_point_codes)); the tail's
+    /// live rows follow, in chunks of their own.
     async fn in_memory_chunks<'a, T: ChunkDecode>(
         &'a self,
         memory: &'a MemoryBase,
@@ -184,20 +196,36 @@ impl VortexRdfStore {
             // plan never needs it).
             Some(plan) => {
                 stream::iter(plan.decode_windows::<T>(self.quads.deleted.as_ref(), chunk_rows))
-                    .left_stream()
+                    .boxed()
             }
             None => {
                 let layout = &self.layout;
-                self.base_chunks(layout.strategy().primary_column_names(), chunk_rows)
-                    .await?
-                    .map(move |rows| match rows {
-                        Ok(rows) => {
-                            observe!(InMemoryChunk(rows.len()));
-                            T::decode(layout, &rows)
-                        }
-                        Err(e) => vec![Err(e)],
-                    })
-                    .right_stream()
+                match self.in_memory_point_codes(memory, &PRIMARY_COLUMNS)? {
+                    // A few rows of a Dictionary view decode from their code
+                    // buffers, read point by point as the bindings' code read
+                    // reads them, a window of them a chunk.
+                    Some(codes) => {
+                        let codes = quad_codes(codes)?;
+                        let windows = batch_ranges(codes[0].len(), chunk_rows);
+                        stream::iter(windows.map(move |window| {
+                            observe!(InMemoryChunk(window.len()));
+                            let codes = codes.each_ref().map(|c| c.slice(window.clone()));
+                            T::decode_codes(layout, &codes)
+                        }))
+                        .boxed()
+                    }
+                    None => self
+                        .base_chunks(layout.strategy().primary_column_names(), chunk_rows)
+                        .await?
+                        .map(move |rows| match rows {
+                            Ok(rows) => {
+                                observe!(InMemoryChunk(rows.len()));
+                                T::decode(layout, &rows)
+                            }
+                            Err(e) => vec![Err(e)],
+                        })
+                        .boxed(),
+                }
             }
         };
         // Tail rows are in memory and few: they follow the base's.
@@ -219,7 +247,9 @@ impl VortexRdfStore {
     /// A served view reads its plan's run, a slice or
     /// point reads of the component's run. Every other read is the base's rows
     /// in base row order, gathered over the exact selection
-    /// ([`in_memory_base_rows`](Self::in_memory_base_rows)).
+    /// ([`in_memory_base_rows`](Self::in_memory_base_rows)), a Dictionary
+    /// view's few rows read point by point straight into their code buffers
+    /// ([`in_memory_point_codes`](Self::in_memory_point_codes)).
     fn in_memory_chunk<T: ChunkDecode>(&self, memory: &MemoryBase) -> Result<Vec<Result<T>>> {
         let mut quads = match &memory.serve {
             // A served view decodes the matched quads from the index
@@ -228,7 +258,12 @@ impl VortexRdfStore {
             // run's rid column, and the selection may stay pending (the plan
             // never needs it).
             Some(plan) => plan.decode::<T>(self.quads.deleted.as_ref()),
-            _ => T::decode(&self.layout, &self.in_memory_base_rows(memory)?),
+            // A few rows of a Dictionary view decode from their code buffers,
+            // read point by point as the bindings' code read reads them.
+            None => match self.in_memory_point_codes(memory, &PRIMARY_COLUMNS)? {
+                Some(codes) => T::decode_codes(&self.layout, &quad_codes(codes)?),
+                None => T::decode(&self.layout, &self.in_memory_base_rows(memory)?),
+            },
         };
         // Tail rows are in memory and few: they follow the base's.
         quads.extend(self.tail.as_ref().map_or_else(Vec::new, Tail::decode));
@@ -239,7 +274,8 @@ impl VortexRdfStore {
     /// rows as one more chunk. Tombstones are applied on every path.
     ///
     /// A served view reads its plan's run: point reads for a point-sized
-    /// located run, a row-count-split scan for a wide one, the plan's filter
+    /// located run (a Dictionary copy's straight into code buffers, decoded
+    /// from them), a row-count-split scan for a wide one, the plan's filter
     /// scan for an unlocated one. Every other read is the base's rows in base
     /// row order, read as the file read's plan has it
     /// ([`file_plan`](crate::store::read::file_plan)), one-shot for a
@@ -275,13 +311,24 @@ impl VortexRdfStore {
                 // Rows taken point by point (kept rows, or a small located
                 // run), as one chunk.
                 PlanRead::Points(positions) => {
-                    let chunk = match plan.rows_at(file, &positions).await {
-                        Ok(rows) => {
-                            plan.decoder()
-                                .decode_columns_async::<T>(&rows, deleted.as_ref())
-                                .await
+                    let decoder = plan.decoder();
+                    // A Dictionary copy's rows decode from their code
+                    // buffers, read as the bindings' code read reads them; a
+                    // string copy's from its rows.
+                    let chunk = if decoder.decodes_codes() {
+                        match plan.codes_at(file, &positions, deleted.as_ref()).await {
+                            Ok(codes) => decoder.decode_codes_async::<T>(&codes).await,
+                            Err(e) => vec![Err(e)],
                         }
-                        Err(e) => vec![Err(e)],
+                    } else {
+                        match plan.rows_at(file, &positions).await {
+                            Ok(rows) => {
+                                decoder
+                                    .decode_columns_async::<T>(&rows, deleted.as_ref())
+                                    .await
+                            }
+                            Err(e) => vec![Err(e)],
+                        }
                     };
                     Ok(with_tail(stream::iter([chunk]), tail))
                 }
@@ -302,7 +349,7 @@ impl VortexRdfStore {
                 CollectedPlan::Exact(scope, read) => self.exact_chunks(scope, read, tail).await,
             };
         }
-        match self.streamed_plan(base, primary).await? {
+        match self.streamed_plan::<KeptRows>(base, primary).await? {
             // Each split's mask evaluated as the stream reaches it, under the
             // row-scan driver.
             StreamedPlan::SplitReads(reads) => {
@@ -314,8 +361,12 @@ impl VortexRdfStore {
     }
 
     /// The chunks of `read` over `scope`, then the tail's chunk: rows read
-    /// by id decode as one chunk, with no scan machinery; the restricted scan
-    /// decodes split by split ([`scan_chunks`](Self::scan_chunks)).
+    /// by id decode as one chunk, with no scan machinery, a Dictionary view's
+    /// read point by point from their code buffers
+    /// ([`FileReadScope::point_codes`]), as the bindings' code read reads
+    /// them; the restricted scan decodes split by split
+    /// ([`scan_chunks`](Self::scan_chunks)), as a point read that declines
+    /// does.
     #[cfg(feature = "file-io")]
     async fn exact_chunks<T: ChunkDecode>(
         &self,
@@ -323,6 +374,20 @@ impl VortexRdfStore {
         read: ExactRead,
         tail: Vec<Result<T>>,
     ) -> Result<Chunks<T>> {
+        let read = match read {
+            ExactRead::Points(rows) if self.layout.holds_codes() => {
+                return match scope.point_codes(rows).await? {
+                    Some(codes) => Ok(with_tail(
+                        stream::iter([
+                            T::decode_codes_async(&self.layout, &quad_codes(codes)?).await
+                        ]),
+                        tail,
+                    )),
+                    None => self.scan_chunks(scope.scan()?, self.layout.clone(), tail),
+                };
+            }
+            read => read,
+        };
         match scope.rows(read).await? {
             BaseRead::Rows(rows) => Ok(with_tail(
                 stream::iter([T::decode_async(&self.layout, &rows).await]),
@@ -334,7 +399,9 @@ impl VortexRdfStore {
 
     /// A one-shot read's chunks of the rows `masked` keeps (a filter's split
     /// masks), then the tail's chunk: point by point as one chunk, read
-    /// inline, or else one chunk per split with a match
+    /// inline (a Dictionary view's straight into its code buffers, as the
+    /// bindings' code read reads them), or else one chunk per split with a
+    /// match
     /// ([`MaskedRows::split_reads`]). Those split reads are spawned onto the
     /// tokio runtime whenever there is more than one and a runtime is
     /// current, whatever the row-scan driver's split limit: the read is
@@ -348,11 +415,23 @@ impl VortexRdfStore {
         masked: &MaskedRows<'_>,
         tail: Vec<Result<T>>,
     ) -> Result<Chunks<T>> {
-        if let Some(rows) = masked.points().await? {
-            let chunk = T::decode_async(&self.layout, &rows).await;
+        let points = if self.layout.holds_codes() {
+            match masked.point_codes().await? {
+                Some(codes) => Some(T::decode_codes_async(&self.layout, &quad_codes(codes)?).await),
+                None => None,
+            }
+        } else {
+            match masked.points().await? {
+                Some(rows) => Some(T::decode_async(&self.layout, &rows).await),
+                None => None,
+            }
+        };
+        if let Some(chunk) = points {
             return Ok(with_tail(stream::iter([chunk]), tail));
         }
-        let reads = masked.split_reads()?;
+        let reads: Vec<_> = (masked.split_reads()?.into_iter())
+            .map(|read| read.map_ok(|rows| rows.map(KeptRows::Rows)).boxed())
+            .collect();
         let spawn = reads.len() > 1 && tokio::runtime::Handle::try_current().is_ok();
         Ok(self.decoded_split_reads(reads, spawn, tail))
     }
@@ -360,14 +439,15 @@ impl VortexRdfStore {
     /// The rows of split `reads` (one per split, in split order) decoded into
     /// chunks of `T`, then the tail's chunk: the reads spawned onto the
     /// runtime when `spawn`, [`split_window`] in flight, or polled
-    /// inline. Each chunk decodes inside its split's read,
+    /// inline. Each chunk decodes inside its split's read, from its code
+    /// buffers where the read read them point by point, else from its rows,
     /// so spawned splits decode on the runtime's workers, a file-backed
     /// dictionary's awaiting its window reads there; a file-backed chunk of
     /// fewer than [`TASK_DECODE_MIN_ROWS`] rows decodes on the stream.
     #[cfg(feature = "file-io")]
     fn decoded_split_reads<T: ChunkDecode>(
         &self,
-        tasks: Vec<file_reads::SplitRead>,
+        tasks: Vec<file_reads::SplitRead<KeptRows>>,
         spawn: bool,
         tail: Vec<Result<T>>,
     ) -> Chunks<T> {
@@ -379,15 +459,27 @@ impl VortexRdfStore {
             .map(|task| {
                 let layout = self.layout.clone();
                 async move {
-                    let Some(rows) = task.await? else {
-                        return Ok(None);
-                    };
-                    let chunk = if !file_backed_dictionary {
-                        SplitChunk::Decoded(T::decode(&layout, &rows))
-                    } else if rows.len() < TASK_DECODE_MIN_ROWS {
-                        SplitChunk::Undecoded(rows)
-                    } else {
-                        SplitChunk::Decoded(T::decode_async(&layout, &rows).await)
+                    let chunk = match task.await? {
+                        None => return Ok(None),
+                        Some(KeptRows::Rows(rows)) => {
+                            if !file_backed_dictionary {
+                                SplitChunk::Decoded(T::decode(&layout, &rows))
+                            } else if rows.len() < TASK_DECODE_MIN_ROWS {
+                                SplitChunk::Undecoded(rows)
+                            } else {
+                                SplitChunk::Decoded(T::decode_async(&layout, &rows).await)
+                            }
+                        }
+                        Some(KeptRows::Codes(codes)) => {
+                            let codes = quad_codes(codes).map_err(VortexError::from)?;
+                            if !file_backed_dictionary {
+                                SplitChunk::Decoded(T::decode_codes(&layout, &codes))
+                            } else if codes[0].len() < TASK_DECODE_MIN_ROWS {
+                                SplitChunk::UndecodedCodes(codes)
+                            } else {
+                                SplitChunk::Decoded(T::decode_codes_async(&layout, &codes).await)
+                            }
+                        }
                     };
                     Ok(Some(chunk))
                 }
@@ -521,11 +613,12 @@ const STREAM_DECODE_AHEAD: usize = 2;
 
 /// A chunk as a split task hands it on: decoded, or left for the stream to
 /// decode (a file-backed dictionary's: every chunk of a scan, and a split
-/// read's small one).
+/// read's small one), as rows or as the four code buffers a point read read.
 #[cfg(feature = "file-io")]
 enum SplitChunk<T> {
     Decoded(Vec<Result<T>>),
     Undecoded(ArrayRef),
+    UndecodedCodes([Buffer<TermCode>; 4]),
 }
 
 /// `chunk` finished on the stream: decoded rows as they are, an undecoded
@@ -544,6 +637,10 @@ fn finished_on_stream<T: ChunkDecode, D: ChunkDecoder<T>>(
             observe!(StreamDecode(chunk.len()));
             decoder.decode_async(chunk).right_future()
         }
+        Ok(SplitChunk::UndecodedCodes(codes)) => {
+            observe!(StreamDecode(codes[0].len()));
+            decoder.decode_codes_async(codes).right_future()
+        }
         Err(e) => future::ready(vec![Err(VortexRdfError::Vortex(e))]).left_future(),
     }
 }
@@ -557,6 +654,13 @@ trait ChunkDecoder<T>: Clone + Send + Sync + 'static {
     /// `chunk`'s rows, resolving a file-backed dictionary's codes with a read
     /// of its child.
     fn decode_async(&self, chunk: ArrayRef) -> BoxFuture<'static, Vec<Result<T>>>;
+    /// The rows of the four code buffers `codes` (live rows, read point by
+    /// point), resolving a file-backed dictionary's codes as
+    /// [`decode_async`](Self::decode_async) does.
+    fn decode_codes_async(
+        &self,
+        codes: [Buffer<TermCode>; 4],
+    ) -> BoxFuture<'static, Vec<Result<T>>>;
 }
 
 /// Chunks of the quad table's primary columns.
@@ -569,6 +673,14 @@ impl<T: ChunkDecode> ChunkDecoder<T> for ResolvedLayout {
     fn decode_async(&self, chunk: ArrayRef) -> BoxFuture<'static, Vec<Result<T>>> {
         let layout = self.clone();
         async move { T::decode_async(&layout, &chunk).await }.boxed()
+    }
+
+    fn decode_codes_async(
+        &self,
+        codes: [Buffer<TermCode>; 4],
+    ) -> BoxFuture<'static, Vec<Result<T>>> {
+        let layout = self.clone();
+        async move { T::decode_codes_async(&layout, &codes).await }.boxed()
     }
 }
 
@@ -597,6 +709,14 @@ impl<T: ChunkDecode> ChunkDecoder<T> for ServedDecoder {
                 .await
         }
         .boxed()
+    }
+
+    fn decode_codes_async(
+        &self,
+        codes: [Buffer<TermCode>; 4],
+    ) -> BoxFuture<'static, Vec<Result<T>>> {
+        let decode = self.decode.clone();
+        async move { decode.decode_codes_async::<T>(&codes).await }.boxed()
     }
 }
 

@@ -3,7 +3,9 @@
 //! (FSST-compressed in windows) or adopted from a written term column, and
 //! written as the `dictionary` child with its windows' zone-map bounds.
 
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use vortex_array::arrays::primitive::PrimitiveArrayExt as _;
 use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
@@ -24,6 +26,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
 use super::term_dict::{TermDictionary, lower_bound_by};
+use super::window_search::{SearchSamples, WindowBounds};
 
 /// The `dictionary` child's single column: non-nullable utf8, row i the term
 /// with code i, globally sorted. Wire contract, owned here per the rule in
@@ -37,16 +40,26 @@ pub(crate) const COL_DICT_TERM: &str = "_dict_term";
 const DICT_CHUNK_ROWS: usize = 64 * 1024;
 
 /// A dictionary's sorted terms in memory: one or more chunks (a built
-/// dictionary's FSST windows, or a written child's chunks as read back) and
-/// the start table mapping a global term index to (chunk, local index).
-/// Always at least one chunk; an empty column is one empty chunk. A chunk
-/// that arrives FSST stays FSST; any other encoding a writer chose is
+/// dictionary's FSST windows, or a written child's chunks as read back), the
+/// start table mapping a global term index to (chunk, local index), and each
+/// chunk's first and last term, by which a lookup finds its chunk before it
+/// reads a term ([`WindowBounds`]). Always at least one chunk; an empty
+/// column is one empty chunk, and only then is a chunk empty. A chunk that
+/// arrives FSST stays FSST; any other encoding a writer chose is
 /// canonicalized to plaintext.
 pub(super) struct ResidentChunks {
     chunks: Vec<TermChunk>,
-    /// `starts[i]` = global index of chunk i's first term; ascending.
-    starts: Vec<usize>,
-    len: usize,
+    /// Where each chunk starts, by which a global index finds its chunk.
+    starts: ChunkStarts,
+    /// Each chunk's first and last term, decoded when the column is put
+    /// together (two reads a chunk); none for an empty column.
+    bounds: Vec<ChunkBounds>,
+}
+
+/// A chunk's first and last term, decoded.
+struct ChunkBounds {
+    first: Box<[u8]>,
+    last: Box<[u8]>,
 }
 
 /// One chunk of a term column, in the encoding it is held in.
@@ -94,14 +107,26 @@ impl TermChunk {
 
     /// What a window cache charges for this chunk. An FSST chunk is charged
     /// its code offsets (4 bytes per term, plus 4), whether they view the
-    /// leaf's buffer or are a converted copy, but not the code bytes it only
-    /// references. A canonical chunk is charged its array's `nbytes()`,
+    /// leaf's buffer or are a converted copy, and the most its search
+    /// samples may take ([`SearchSamples::reserve`]), whether or not a
+    /// search has made them, but not the code bytes it only references. A canonical chunk is charged its array's `nbytes()`,
     /// which counts buffers sliced from a map too.
     #[cfg(feature = "file-io")]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             TermChunk::Canonical(a) => usize::try_from(a.nbytes()).unwrap_or(usize::MAX),
-            TermChunk::Fsst(f) => f.offsets.len() * size_of::<u32>(),
+            TermChunk::Fsst(f) => {
+                f.offsets.len() * size_of::<u32>() + SearchSamples::reserve(f.len())
+            }
+        }
+    }
+
+    /// The chunk's search samples, once a search has made them.
+    #[cfg(test)]
+    pub(super) fn search_samples(&self) -> Option<&SearchSamples> {
+        match self {
+            TermChunk::Canonical(_) => None,
+            TermChunk::Fsst(f) => f.samples.get(),
         }
     }
 
@@ -109,21 +134,105 @@ impl TermChunk {
     /// empty and grows to the terms it decodes, so a read allocates only for
     /// the chunks it touches.
     pub(super) fn cursor(&self) -> ChunkCursor<'_> {
+        self.cursor_with(Vec::new())
+    }
+
+    /// [`cursor`](Self::cursor) decoding into `scratch`, which a read across
+    /// chunks carries from one chunk's cursor to the next
+    /// ([`ChunkCursor::take_scratch`]), so it grows to the longest term read
+    /// rather than once per chunk. A canonical cursor holds it unused.
+    pub(super) fn cursor_with(&self, scratch: Vec<u8>) -> ChunkCursor<'_> {
         match self {
-            TermChunk::Canonical(a) => ChunkCursor::Canonical(StrColReader::new(a)),
-            TermChunk::Fsst(f) => ChunkCursor::Fsst {
-                terms: f,
-                scratch: Vec::new(),
+            TermChunk::Canonical(a) => ChunkCursor::Canonical {
+                terms: StrColReader::new(a),
+                scratch,
             },
+            TermChunk::Fsst(f) => ChunkCursor::Fsst { terms: f, scratch },
         }
     }
 }
 
-/// The chunk holding global index `i` of chunks starting at `starts`
-/// (ascending, `starts[0] == 0`), and `i` local to that chunk.
-pub(super) fn chunk_of(starts: &[usize], i: usize) -> (usize, usize) {
-    let chunk = starts.partition_point(|&s| s <= i) - 1;
-    (chunk, i - starts[chunk])
+/// Where each chunk of a term column starts, by which a global index finds
+/// the chunk holding it: by one shift when the chunks are windows of a
+/// power of two of terms (a built dictionary's, resident or as written),
+/// else by a binary search of the starts.
+pub(super) struct ChunkStarts {
+    /// `starts[c]` = global index of chunk c's first term, ascending from 0,
+    /// and one entry more, the column's length, where the last chunk ends.
+    starts: Vec<usize>,
+    /// The length every chunk but the last holds, and the last at most. A
+    /// lone chunk is its own window; chunks of uneven length, and an empty
+    /// column, have none.
+    window: Option<NonZeroUsize>,
+    /// `Some(s)` when chunk `c` holds the indices from `c << s` up to
+    /// `(c + 1) << s`, the last chunk cut at the column's length: windows of
+    /// a power of two of terms, or a lone chunk.
+    shift: Option<u32>,
+}
+
+impl ChunkStarts {
+    /// The starts of chunks of `lens` terms each, in column order.
+    pub(super) fn new(lens: impl IntoIterator<Item = usize>) -> Self {
+        let mut at = 0usize;
+        let mut starts = vec![0];
+        starts.extend(lens.into_iter().map(|n| {
+            at += n;
+            at
+        }));
+        let window = uniform_window(&starts);
+        let shift = window.and_then(|w| match starts.len() {
+            // One chunk: every index shifts to it past its length's bits.
+            2 => Some(w.get().next_power_of_two().trailing_zeros()),
+            _ => w.is_power_of_two().then(|| w.trailing_zeros()),
+        });
+        Self {
+            starts,
+            window,
+            shift,
+        }
+    }
+
+    /// The length every chunk but the last holds, and the last at most.
+    pub(super) fn window(&self) -> Option<NonZeroUsize> {
+        self.window
+    }
+
+    /// The column's length.
+    pub(super) fn len(&self) -> usize {
+        *self.starts.last().expect("the starts end with the length")
+    }
+
+    /// The chunk holding global index `i`, below the column's length, and
+    /// `i` local to that chunk.
+    #[inline]
+    pub(super) fn chunk_of(&self, i: usize) -> (usize, usize) {
+        match self.shift {
+            Some(s) => (i >> s, i & ((1 << s) - 1)),
+            None => {
+                // The length after the last start is above every index,
+                // and an empty chunk starts where the next one does.
+                let chunk = self.starts.partition_point(|&s| s <= i) - 1;
+                (chunk, i - self.starts[chunk])
+            }
+        }
+    }
+
+    /// Chunk `c`'s global indices.
+    #[inline]
+    pub(super) fn span(&self, c: usize) -> Range<usize> {
+        self.starts[c]..self.starts[c + 1]
+    }
+}
+
+/// The length every chunk of `starts` but the last holds, and the last at
+/// most; a lone chunk is its own window, and chunks of uneven length or
+/// none have none.
+fn uniform_window(starts: &[usize]) -> Option<NonZeroUsize> {
+    let mut lens = starts.windows(2).map(|w| w[1] - w[0]);
+    let last = lens.next_back()?;
+    let window = lens.next().unwrap_or(last);
+    let uniform = last <= window && lens.all(|n| n == window);
+    uniform.then(|| NonZeroUsize::new(window)).flatten()
 }
 
 /// Whether every IRI of the sorted terms `plain` (the run of terms starting
@@ -141,64 +250,79 @@ fn iris_bracketed(plain: &VarBinViewArray) -> bool {
 }
 
 impl ResidentChunks {
-    /// The column `chunks` concatenate to; at least one chunk.
+    /// The column `chunks` concatenate to; at least one chunk, and an empty
+    /// one only alone.
     fn new(chunks: Vec<TermChunk>) -> Self {
         debug_assert!(!chunks.is_empty(), "a term column holds at least one chunk");
-        let mut starts = Vec::with_capacity(chunks.len());
-        let mut len = 0usize;
-        for chunk in &chunks {
-            starts.push(len);
-            len += chunk.len();
-        }
+        let starts = ChunkStarts::new(chunks.iter().map(TermChunk::len));
+        let bounds = if starts.len() == 0 {
+            Vec::new()
+        } else {
+            debug_assert!(chunks.iter().all(|chunk| chunk.len() > 0), "an empty chunk");
+            let mut scratch = Vec::new();
+            chunks
+                .iter()
+                .map(|chunk| ChunkBounds {
+                    first: Box::from(chunk.bytes_into(0, &mut scratch)),
+                    last: Box::from(chunk.bytes_into(chunk.len() - 1, &mut scratch)),
+                })
+                .collect()
+        };
         Self {
             chunks,
             starts,
-            len,
+            bounds,
         }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.starts.len()
     }
 
-    /// The chunk holding global index `i`, and `i` local to it. A
-    /// one-chunk column answers without searching the start table.
+    /// Chunk `w`.
     #[inline]
-    fn locate(&self, i: usize) -> (&TermChunk, usize) {
-        match self.chunks.as_slice() {
-            [only] => (only, i),
-            chunks => {
-                let (chunk, local) = chunk_of(&self.starts, i);
-                (&chunks[chunk], local)
-            }
-        }
+    pub(super) fn chunk(&self, w: usize) -> &TermChunk {
+        &self.chunks[w]
+    }
+
+    /// The chunk holding global index `i`, and `i` local to it.
+    #[inline]
+    fn chunk_at(&self, i: usize) -> (&TermChunk, usize) {
+        let (chunk, local) = self.starts.chunk_of(i);
+        (&self.chunks[chunk], local)
     }
 
     /// Term `i`'s bytes: borrowed from a canonical chunk, or decoded into
     /// `scratch` from an FSST one. A single-term read passes one scratch
-    /// through all its probes, where a cursor holds one per chunk.
+    /// through all its probes, as a cursor carries one from chunk to chunk.
     pub(super) fn bytes_into<'a>(&'a self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(ScratchRead);
-        let (chunk, local) = self.locate(i);
+        let (chunk, local) = self.chunk_at(i);
         chunk.bytes_into(local, scratch)
     }
 
-    /// A cursor over the terms: one chunk cursor per chunk, each with its own
-    /// scratch; a one-chunk column's cursor builds only the first.
+    /// A cursor over the terms, with one scratch for every chunk it reads.
     pub(super) fn cursor(&self) -> DictCursor<'_> {
-        let (first, rest) = self
-            .chunks
-            .split_first()
-            .expect("a term column holds at least one chunk");
         DictCursor {
             store: self,
-            first: first.cursor(),
-            rest: if rest.is_empty() {
-                Vec::new()
-            } else {
-                rest.iter().map(TermChunk::cursor).collect()
-            },
+            scratch: Vec::new(),
         }
+    }
+}
+
+impl WindowBounds for ResidentChunks {
+    fn window_count(&self) -> usize {
+        self.bounds.len()
+    }
+
+    fn bounds(&self, w: usize) -> (&[u8], &[u8]) {
+        let ChunkBounds { first, last } = &self.bounds[w];
+        (first, last)
+    }
+
+    fn extent(&self, w: usize) -> (usize, usize) {
+        let span = self.starts.span(w);
+        (span.start, span.len())
     }
 }
 
@@ -335,6 +459,8 @@ pub(super) struct FsstTerms {
     /// offsets (`u32` or `i32`) are viewed in place, any other width is
     /// converted into a copy.
     offsets: Buffer<u32>,
+    /// The chunk's search samples, made on its first search.
+    samples: OnceLock<SearchSamples>,
 }
 
 impl FsstTerms {
@@ -370,11 +496,22 @@ impl FsstTerms {
                     .collect::<Result<_>>()?
             }),
         };
-        Ok(Self { array, offsets })
+        Ok(Self {
+            array,
+            offsets,
+            samples: OnceLock::new(),
+        })
     }
 
     fn len(&self) -> usize {
         self.array.len()
+    }
+
+    /// The chunk's search samples, made on its first search; `None` when it
+    /// is too short to have any.
+    fn samples(&self) -> Option<&SearchSamples> {
+        (SearchSamples::count(self.len()) > 0)
+            .then(|| self.samples.get_or_init(|| SearchSamples::new(self.len())))
     }
 
     /// Term `i` decoded into `scratch`, whose bytes it returns. The scratch is
@@ -382,6 +519,7 @@ impl FsstTerms {
     /// each plus [`FSST_DECODE_HEADROOM`], and to at least
     /// [`SCRATCH_SEED_BYTES`].
     fn decode_into<'a>(&self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        observe!(TermDecompressed);
         let (start, end) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
         let codes = &self.array.codes_bytes()[start..end];
         scratch.clear();
@@ -411,23 +549,39 @@ impl FsstTerms {
 /// quad's four roles) takes one cursor each.
 pub(super) struct DictCursor<'a> {
     store: &'a ResidentChunks,
-    /// The first chunk's cursor, held inline, so a one-chunk column's cursor
-    /// allocates nothing until a read grows its scratch.
-    first: ChunkCursor<'a>,
-    /// One cursor per further chunk, each with its own scratch.
-    rest: Vec<ChunkCursor<'a>>,
+    /// What an FSST read decodes into, whichever chunk it falls in: a cursor
+    /// allocates one buffer, grown to the longest term it reads.
+    scratch: Vec<u8>,
 }
 
-/// A cursor over one [`TermChunk`].
+/// A cursor over one [`TermChunk`], with the scratch an FSST read decodes
+/// into (a canonical read borrows the chunk's bytes, and its cursor only
+/// carries the scratch on).
 pub(super) enum ChunkCursor<'a> {
-    Canonical(StrColReader<'a>),
+    Canonical {
+        terms: StrColReader<'a>,
+        scratch: Vec<u8>,
+    },
     Fsst {
         terms: &'a FsstTerms,
         scratch: Vec<u8>,
     },
 }
 
-impl ChunkCursor<'_> {
+impl<'a> ChunkCursor<'a> {
+    /// The chunk's search samples ([`SearchSamples`]), made on its first
+    /// search: none for a plaintext chunk, whose reads decompress nothing, or
+    /// one too short to have any.
+    pub(super) fn samples(&self) -> Option<&'a SearchSamples> {
+        match self {
+            ChunkCursor::Canonical { .. } => None,
+            ChunkCursor::Fsst { terms, .. } => {
+                let terms: &'a FsstTerms = terms;
+                terms.samples()
+            }
+        }
+    }
+
     /// Term `local` as a `&str`, borrowed like [`bytes_at`](Self::bytes_at)
     /// and read unchecked ([`trusted_str`]): the chunk must be a Utf8 column
     /// of a store this crate wrote or the caller trusts.
@@ -441,25 +595,31 @@ impl ChunkCursor<'_> {
     #[inline]
     pub(super) fn bytes_at(&mut self, local: usize) -> &[u8] {
         match self {
-            ChunkCursor::Canonical(r) => r.bytes_at(local),
+            ChunkCursor::Canonical { terms, .. } => terms.bytes_at(local),
             ChunkCursor::Fsst { terms, scratch } => terms.decode_into(local, scratch),
+        }
+    }
+
+    /// The cursor's scratch, taken for the next chunk's cursor
+    /// ([`TermChunk::cursor_with`]); this one is left an empty one.
+    pub(super) fn take_scratch(&mut self) -> Vec<u8> {
+        match self {
+            ChunkCursor::Canonical { scratch, .. } | ChunkCursor::Fsst { scratch, .. } => {
+                std::mem::take(scratch)
+            }
         }
     }
 }
 
 impl DictCursor<'_> {
-    /// Term `i`'s bytes, borrowed from the cursor until the next read.
+    /// Term `i`'s bytes, borrowed from the cursor until the next read. Each
+    /// read finds its chunk afresh ([`ChunkStarts::chunk_of`]), by a shift
+    /// on a built dictionary: a scan whose terms move between chunks takes
+    /// no branch on whether they did.
     #[inline]
     pub(super) fn bytes_at(&mut self, i: usize) -> &[u8] {
-        if self.rest.is_empty() {
-            return self.first.bytes_at(i);
-        }
-        let (chunk, local) = chunk_of(&self.store.starts, i);
-        let cursor = match chunk {
-            0 => &mut self.first,
-            k => &mut self.rest[k - 1],
-        };
-        cursor.bytes_at(local)
+        let (chunk, local) = self.store.chunk_at(i);
+        chunk.bytes_into(local, &mut self.scratch)
     }
 
     /// Term `i` as a `&str`, borrowed like [`bytes_at`](Self::bytes_at) and
@@ -573,13 +733,8 @@ impl TermDictionary {
     /// for chunks of uneven length (adopted from a foreign file), which are
     /// written without a zone map. A single chunk is its own window; an empty
     /// dictionary has none.
-    pub(crate) fn uniform_window(&self) -> Option<std::num::NonZeroUsize> {
-        let (last, rest) = self.terms.chunks.split_last()?;
-        let window = rest.first().map_or(last.len(), TermChunk::len);
-        let uniform = rest.iter().all(|chunk| chunk.len() == window) && last.len() <= window;
-        uniform
-            .then(|| std::num::NonZeroUsize::new(window))
-            .flatten()
+    pub(crate) fn uniform_window(&self) -> Option<NonZeroUsize> {
+        self.terms.starts.window()
     }
 }
 

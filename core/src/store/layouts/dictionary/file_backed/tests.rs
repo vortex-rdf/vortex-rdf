@@ -1,5 +1,6 @@
 use super::fixtures::{native_over, windowed_handle};
 use super::*;
+use futures::FutureExt as _;
 use vortex_array::arrays::VarBinViewArray;
 
 /// The public handle on `fbd`, which shares its window cache.
@@ -235,6 +236,93 @@ async fn decode_many_with_visits_each_position_once_across_windows() {
     assert_eq!(got, want);
 }
 
+/// A decode whose windows are all cached reads them in place, with no read
+/// in flight, and visits as a decode that reads them does: out-of-range
+/// positions first, then window by window in input order. One that misses a
+/// window reads it, each window asked for once either way.
+#[tokio::test]
+async fn a_decode_of_cached_windows_reads_them_in_place() {
+    use crate::observe::{Event, Recorder};
+    let (fbd, terms) = windowed_handle(600, 100).await;
+    let codes: [TermCode; 7] = [450, 5, 105, 9999, 599, 5, 405];
+    let decode = |codes: &[TermCode]| {
+        let mut visits = Vec::new();
+        fbd.decode_many_with(codes, |i, term| visits.push((i, term.map(str::to_owned))))
+            .now_or_never()
+            .expect("a mapped file's reads complete on their first poll")
+            .unwrap();
+        visits
+    };
+    let want: Vec<(usize, Option<String>)> = [3, 1, 5, 2, 0, 6, 4]
+        .into_iter()
+        .map(|i| (i, terms.get(codes[i] as usize).cloned()))
+        .collect();
+    let mut rec = Recorder::start();
+    let asked = fbd.debug_windows_requested();
+    // Windows 0, 1, 4 and 5, none cached yet: read.
+    assert_eq!(decode(&codes), want);
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(4)), 0);
+    assert_eq!(fbd.debug_windows_requested() - asked, 4);
+    // All cached now: read in place, each asked for once.
+    assert_eq!(decode(&codes), want);
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(4)), 1);
+    assert_eq!(fbd.debug_windows_requested() - asked, 8);
+    // One window, cached: in place too.
+    assert_eq!(
+        decode(&[499, 9999, 450]),
+        [
+            (1, None),
+            (0, Some(terms[499].clone())),
+            (2, Some(terms[450].clone()))
+        ]
+    );
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(1)), 1);
+    // One window of four evicted: the decode reads it, the others from the
+    // cache, each asked for once.
+    fbd.debug_evict(4);
+    let (rebuilt, asked) = (fbd.debug_windows_rebuilt(), fbd.debug_windows_requested());
+    assert_eq!(decode(&codes), want);
+    assert_eq!(rec.take_count(&Event::CachedWindowsRead(4)), 0);
+    assert_eq!(fbd.debug_windows_rebuilt() - rebuilt, 1);
+    assert_eq!(fbd.debug_windows_requested() - asked, 4);
+}
+
+/// A batch decode reads every term into one scratch buffer, however many
+/// windows it reads and whether the cache holds them or not: it allocates
+/// one buffer. So does a decode of ascending codes.
+#[tokio::test]
+async fn a_batch_decode_allocates_one_scratch_across_windows() {
+    use crate::observe::{Event, Recorder};
+    let (fbd, terms) = windowed_handle(600, 100).await;
+    // Windows 0, 1, 4 and 5.
+    let codes: [TermCode; 6] = [450, 5, 105, 599, 5, 405];
+    let want: Vec<Option<String>> = codes
+        .iter()
+        .map(|&code| terms.get(code as usize).cloned())
+        .collect();
+    let mut rec = Recorder::start();
+    for round in ["read", "cached"] {
+        let mut got = vec![None; codes.len()];
+        fbd.decode_many_with(&codes, |i, term| got[i] = term.map(str::to_owned))
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{round}");
+        assert_eq!(
+            rec.take_count(&Event::ScratchGrown { fresh: true }),
+            1,
+            "{round}"
+        );
+    }
+    let ascending: [TermCode; 5] = [5, 105, 405, 450, 599];
+    let got = fbd.decode_many(&ascending).await.unwrap();
+    let want: Vec<&str> = ascending
+        .iter()
+        .map(|&c| terms[c as usize].as_str())
+        .collect();
+    assert_eq!(got.iter().map(|t| &**t).collect::<Vec<_>>(), want);
+    assert_eq!(rec.take_count(&Event::ScratchGrown { fresh: true }), 1);
+}
+
 /// A code list that is not strictly ascending is an error, however far
 /// the last code is in range: `[700, 800, 5]` once passed the last-code
 /// check and then looped on a run of nothing, `[150, 50]` underflowed
@@ -264,6 +352,59 @@ async fn unsorted_code_lists_are_errors_not_loops() {
         assert_eq!(&**term, terms[*code as usize].as_str());
     }
     assert!(fbd.decode_many(&[]).await.unwrap().is_empty());
+}
+
+/// A lookup decompresses the same terms whether the dictionary is resident
+/// or left in the file: both find the window by its bounds, then search its
+/// inner terms alike, one at a time and in a batch, cold and once the
+/// window's search samples are held.
+#[tokio::test]
+async fn lookups_decompress_alike_on_either_residency() {
+    use crate::observe::{Event, Recorder};
+    for (n, window) in [(4096, 256), (8192, 2048)] {
+        let (native, d, terms) = super::fixtures::windowed_native(n, window).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let mut probes: Vec<&str> = terms.iter().map(String::as_str).collect();
+        probes.extend([
+            "<http://example.org/term/0255x>",
+            "<http://example.org/term/1000x>",
+            "<http://example.org/a>",
+            "<http://example.org/zzz>",
+        ]);
+        let mut rec = Recorder::start();
+        let mut decompressed = || rec.take_count(&Event::TermDecompressed);
+        for pass in ["cold", "warm"] {
+            for probe in &probes {
+                let resident = d.encode_exact(probe);
+                let read_resident = decompressed();
+                assert_eq!(fbd.encode_exact(probe).await.unwrap(), resident, "{probe}");
+                assert_eq!(
+                    decompressed(),
+                    read_resident,
+                    "{pass} encode {probe}, windows of {window}"
+                );
+                let resident = d.lower_bound(probe.as_bytes());
+                let read_resident = decompressed();
+                assert_eq!(fbd.lower_bound(probe.as_bytes()).await.unwrap(), resident);
+                assert_eq!(
+                    decompressed(),
+                    read_resident,
+                    "{pass} lower_bound {probe}, windows of {window}"
+                );
+            }
+        }
+        for batch in [&probes[..], &probes[100..140], &probes[n - 6..]] {
+            let resident = d.encode_many(batch).unwrap();
+            let read_resident = decompressed();
+            assert_eq!(fbd.encode_many(batch).await.unwrap(), resident);
+            assert_eq!(
+                decompressed(),
+                read_resident,
+                "a batch of {}, windows of {window}",
+                batch.len()
+            );
+        }
+    }
 }
 
 /// Searches that cross windows — lower bounds, prefix ranges, the kind
@@ -629,4 +770,95 @@ async fn filter_codes_survives_foreign_spellings() {
     .unwrap();
     let (passed, _) = fbd.filter_codes(&iri, &all).await.unwrap();
     assert_eq!(passed.as_slice(), &[code("<http://ex.org/a>")]);
+}
+
+/// Lookups answer as a plain bisection of the sorted terms does, on either
+/// residency, in a first pass, which makes the search samples (a batch
+/// first), and again once they are made, at the window
+/// sizes where the samples' arithmetic changes: none (2, 3 and 513 rows),
+/// one at the last row inside (514), one with rows after it (515, 1,025),
+/// two (1,026) and a full window (65,536), each dictionary ending in a
+/// shorter window, one with samples of its own where it can hold any. A
+/// third of the terms are too long for every sample to keep its spelling.
+/// Probed: every term of the small windows, and around each sample and bound
+/// of the full ones with a spread between, each beside a spelling just past
+/// it, with spellings past both ends; and batches, sorted with repeats and
+/// absent spellings, as dense and as sparse as either side of the gallop
+/// crossover (about 22.6 rows a needle), and a sample apart.
+#[tokio::test]
+async fn lookups_answer_as_bisection_at_every_window_size() {
+    let spelled = |i: usize| {
+        let pad = if i.is_multiple_of(3) {
+            150 + i % 50
+        } else {
+            i % 7
+        };
+        format!("<http://example.org/term/{i:06}{}>", "-".repeat(pad))
+    };
+    // Spelled just past term `i`, before term `i + 1`.
+    let past = |i: usize| format!("<http://example.org/term/{i:06}x>");
+    for (window, n) in [
+        (2, 7),
+        (3, 11),
+        (513, 2 * 513 + 514),
+        (514, 2 * 514 + 513),
+        (515, 2 * 515 + 514),
+        (1_025, 2 * 1_025 + 1_024),
+        (1_026, 1_026 + 515),
+        (65_536, 65_536 + 1_026),
+    ] {
+        let terms: Vec<String> = (0..n).map(spelled).collect();
+        let (native, d) = native_over(&terms, window).await;
+        let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+        let probed = |i: usize| {
+            n <= 4_000 || matches!(i % 512, 0..=2 | 510..) || i + 3 >= n || i.is_multiple_of(97)
+        };
+        let mut probes = vec![
+            "<http://example.org/a>".to_owned(),
+            "<http://example.org/zzz>".to_owned(),
+        ];
+        for i in (0..n).filter(|&i| probed(i)) {
+            probes.extend([terms[i].clone(), past(i)]);
+        }
+        let found = |probe: &str| {
+            let rank = terms.partition_point(|t| t.as_str() < probe);
+            (terms.get(rank).map(String::as_str) == Some(probe)).then(|| d.code_at(rank))
+        };
+        let bound = |probe: &str| d.code_at(terms.partition_point(|t| t.as_str() < probe));
+        let absent: Vec<String> = (0..n).map(past).collect();
+        let mut batches: Vec<Vec<&str>> = [16, 32, 512]
+            .iter()
+            .map(|&step| {
+                (0..n)
+                    .step_by(step)
+                    .flat_map(|i| [terms[i].as_str(), terms[i].as_str(), absent[i].as_str()])
+                    .collect()
+            })
+            .collect();
+        batches.push(probes.iter().map(String::as_str).collect());
+        for pass in ["first", "again"] {
+            for batch in &batches {
+                let want: Vec<Option<TermCode>> = batch.iter().map(|p| found(p)).collect();
+                let case = format!("{pass}: a batch of {} in windows of {window}", batch.len());
+                assert_eq!(d.encode_many(batch).unwrap(), want, "{case}");
+                assert_eq!(fbd.encode_many(batch).await.unwrap(), want, "{case}");
+            }
+            for probe in &probes {
+                let case = format!("{pass}: {probe} in windows of {window}");
+                assert_eq!(d.encode_exact(probe), found(probe), "{case}");
+                assert_eq!(
+                    fbd.encode_exact(probe).await.unwrap(),
+                    found(probe),
+                    "{case}"
+                );
+                let needle = probe.as_bytes();
+                assert_eq!(d.lower_bound(needle), bound(probe), "{case}");
+                assert_eq!(
+                    fbd.lower_bound(needle).await.unwrap(),
+                    bound(probe),
+                    "{case}"
+                );
+            }
+        }
+    }
 }

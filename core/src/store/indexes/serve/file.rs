@@ -644,6 +644,7 @@ impl FileServePlan {
         let rows = live
             .as_ref()
             .map_or(positions.len(), |live| live.iter().filter(|&&l| l).count());
+        observe!(PointCodesRead(rows));
         let mut values = values.into_iter();
         Ok(Some(std::array::from_fn(|k| match pinned[k] {
             Some(code) => Buffer::from(vec![code; rows]),

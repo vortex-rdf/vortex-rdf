@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArray;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_buffer::Buffer;
 
 use crate::common::quad::NQuadLines;
 use crate::common::terms::{Trust, graph_name, named_node, subject, term};
@@ -24,7 +25,7 @@ use crate::store::schema::{COL_G, COL_O, COL_P, COL_S, PRIMARY_COLUMNS, TermCode
 use crate::store::{RawQuad, SharedQuad};
 
 #[cfg(feature = "file-io")]
-use super::file_backed::{FileBackedDict, HeldWindows};
+use super::file_backed::{FileBackedDict, HeldCursor, HeldWindows};
 use super::ingest::BorrowedTermCodeMap;
 use super::storage::DictCursor;
 use super::term_dict::{CodeSpace, TermDictionary, check_code};
@@ -148,10 +149,15 @@ fn code_slices(columns: &[PrimitiveArray; 4]) -> [&[TermCode]; 4] {
         .map(|column| column.as_slice::<TermCode>())
 }
 
+/// The code slices of a chunk's `[s, p, o, g]` code buffers, in the same
+/// order.
+fn buffer_slices(codes: &[Buffer<TermCode>; 4]) -> [&[TermCode]; 4] {
+    codes.each_ref().map(Buffer::as_slice)
+}
+
 /// Where a decode reads a code's term. The four roles are asked separately,
-/// so a dictionary-backed source can keep one cursor per role: the roles
-/// occupy different regions of the sorted terms, and each keeps its own
-/// chunk cursors warm.
+/// so a dictionary-backed source can keep one cursor per role, and a row
+/// holds its four terms at once, each in its own role's scratch.
 pub(crate) trait TermSource {
     /// A term as [`decode_rows_shared`] holds it from row to row.
     type Shared: SharedTerm;
@@ -284,13 +290,21 @@ impl<'a> TermSource for MappedTerms<'a> {
 
 /// Term strings read in place from a file-backed dictionary's windows
 /// ([`HeldWindows`]), as [`DictTerms`] reads a resident dictionary's chunks:
-/// a term is decompressed into its role's scratch. When the hold gives up
+/// through one cursor per role, whose scratch a term decompresses into. When the hold gives up
 /// ([`TermSource::gave_up`]), the chunk decodes the resolved way
 /// ([`resolve_chunk_terms`]).
 #[cfg(feature = "file-io")]
 struct FileTerms<'a> {
     held: HeldWindows<'a>,
-    scratch: [Vec<u8>; 4],
+    cursors: [HeldCursor; 4],
+}
+
+#[cfg(feature = "file-io")]
+impl<'a> FileTerms<'a> {
+    fn new(held: HeldWindows<'a>) -> Self {
+        let cursors = std::array::from_fn(|_| held.cursor());
+        Self { held, cursors }
+    }
 }
 
 #[cfg(feature = "file-io")]
@@ -298,7 +312,7 @@ impl TermSource for FileTerms<'_> {
     type Shared = Arc<str>;
 
     fn str_at(&mut self, role: usize, code: TermCode) -> Result<&str> {
-        self.held.str_at(code, &mut self.scratch[role])
+        self.held.str_at(code, &mut self.cursors[role])
     }
 
     fn shared_at(&mut self, role: usize, code: TermCode) -> Result<Arc<str>> {
@@ -313,8 +327,11 @@ impl TermSource for FileTerms<'_> {
 /// Most slots of a role memo, so a memo never grows with the data.
 const MEMO_MAX_SLOTS: usize = 1024;
 
-/// Chunks below this many rows decode without a memo: the table's own
-/// allocation would cost more than the few repeats it could catch.
+/// Chunks below this many rows decode without a memo table: the table's own
+/// allocation would cost more than the few repeats it could catch. A run of
+/// one code down such a chunk (a pattern's bound role) is still read once:
+/// a quad decode takes the row before's term ([`decode_rows`]), an
+/// admitting memo keeps its last ([`TermMemo::last`]).
 const MEMO_MIN_ROWS: usize = 16;
 
 /// Misses a memo's trial ([`TermMemo::new`]) counts before it decides
@@ -350,6 +367,10 @@ struct TermMemo<T> {
     slots: Vec<Option<(TermCode, T)>>,
     mask: usize,
     admission: Admission,
+    /// With no table (below [`MEMO_MIN_ROWS`] rows), the last term an
+    /// admitting memo decoded, whose copy is a reference-count bump: a run
+    /// of its code is read once.
+    last: Option<(TermCode, T)>,
 }
 
 impl<T: Clone> TermMemo<T> {
@@ -366,11 +387,13 @@ impl<T: Clone> TermMemo<T> {
             slots: vec![None; slots],
             mask: slots.saturating_sub(1),
             admission: Admission::Trial { misses: 0, hits: 0 },
+            last: None,
         }
     }
 
     /// [`new`](Self::new), keeping every term it decodes: for shared terms,
-    /// whose copy is a reference-count bump.
+    /// whose copy is a reference-count bump. With no table it keeps its last
+    /// ([`last`](Self::last)).
     fn admitting(rows: usize) -> Self {
         Self {
             admission: Admission::Admit,
@@ -380,7 +403,17 @@ impl<T: Clone> TermMemo<T> {
 
     fn get_or_insert(&mut self, code: TermCode, decode: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.slots.is_empty() {
-            return decode();
+            if !matches!(self.admission, Admission::Admit) {
+                return decode();
+            }
+            if let Some((held, term)) = &self.last
+                && *held == code
+            {
+                return Ok(term.clone());
+            }
+            let term = decode()?;
+            self.last = Some((code, term.clone()));
+            return Ok(term);
         }
         // The low bits pick the slot: `mask` is below the slot count, which
         // is a `usize`, so the masked code fits one on every target.
@@ -414,10 +447,28 @@ impl<T: Clone> TermMemo<T> {
 
 /// A chunk's `[s, p, o, g]` code columns decoded into quads through `src`,
 /// a code repeated down a column read and parsed once while its role's memo
-/// holds it ([`TermMemo`]). A row whose terms fail to read or parse is an `Err` at
-/// that row's position; the other rows decode normally, unless `src` gave
-/// up ([`TermSource::gave_up`]): the rows then end before that row.
+/// holds it ([`TermMemo`]); in a chunk too small for a memo table, a code
+/// repeating the row before's in its role takes that row's term (a
+/// pattern's bound roles, and the runs of a sorted column).
+/// A row whose terms fail to read or parse is an `Err` at that row's
+/// position; the other rows decode normally, unless `src` gave up
+/// ([`TermSource::gave_up`]): the rows then end before that row.
 fn decode_rows(cols: [&[TermCode]; 4], src: &mut impl TermSource) -> Vec<Result<Quad>> {
+    // Below [`MEMO_MIN_ROWS`] rows no memo table holds a run's term: the row
+    // before has it.
+    match cols[0].len() < MEMO_MIN_ROWS {
+        true => decode_quads::<true>(cols, src),
+        false => decode_quads::<false>(cols, src),
+    }
+}
+
+/// [`decode_rows`]' loop, a code repeating the row before's in its role
+/// taking that row's term when `RUNS` (a chunk too small for a memo table),
+/// so that a wider chunk's loop tests no row before.
+fn decode_quads<const RUNS: bool>(
+    cols: [&[TermCode]; 4],
+    src: &mut impl TermSource,
+) -> Vec<Result<Quad>> {
     let [s_codes, p_codes, o_codes, g_codes] = cols;
     let n = s_codes.len();
     let (mut sm, mut pm, mut om, mut gm) = (
@@ -426,21 +477,39 @@ fn decode_rows(cols: [&[TermCode]; 4], src: &mut impl TermSource) -> Vec<Result<
         TermMemo::new(n),
         TermMemo::new(n),
     );
-    let mut rows = Vec::with_capacity(n);
+    let mut rows: Vec<Result<Quad>> = Vec::with_capacity(n);
     for i in 0..n {
+        // The row before, when it decoded: rows are pushed one per row
+        // until a give-up ends them, so it is row `i - 1`.
+        let before = match RUNS {
+            true => rows.last().and_then(|row| row.as_ref().ok()),
+            false => None,
+        };
         let row = (|| {
-            let subject = sm.get_or_insert(s_codes[i], || {
-                subject(src.str_at(0, s_codes[i])?, Trust::Stored)
-            })?;
-            let predicate = pm.get_or_insert(p_codes[i], || {
-                named_node(src.str_at(1, p_codes[i])?, Trust::Stored)
-            })?;
-            let object = om.get_or_insert(o_codes[i], || {
-                term(src.str_at(2, o_codes[i])?, Trust::Stored)
-            })?;
-            let graph = gm.get_or_insert(g_codes[i], || {
-                graph_name(src.str_at(3, g_codes[i])?, Trust::Stored)
-            })?;
+            let subject = match before {
+                Some(quad) if s_codes[i] == s_codes[i - 1] => quad.subject.clone(),
+                _ => sm.get_or_insert(s_codes[i], || {
+                    subject(src.str_at(0, s_codes[i])?, Trust::Stored)
+                })?,
+            };
+            let predicate = match before {
+                Some(quad) if p_codes[i] == p_codes[i - 1] => quad.predicate.clone(),
+                _ => pm.get_or_insert(p_codes[i], || {
+                    named_node(src.str_at(1, p_codes[i])?, Trust::Stored)
+                })?,
+            };
+            let object = match before {
+                Some(quad) if o_codes[i] == o_codes[i - 1] => quad.object.clone(),
+                _ => om.get_or_insert(o_codes[i], || {
+                    term(src.str_at(2, o_codes[i])?, Trust::Stored)
+                })?,
+            };
+            let graph = match before {
+                Some(quad) if g_codes[i] == g_codes[i - 1] => quad.graph_name.clone(),
+                _ => gm.get_or_insert(g_codes[i], || {
+                    graph_name(src.str_at(3, g_codes[i])?, Trust::Stored)
+                })?,
+            };
             Ok(Quad::new(subject, predicate, object, graph))
         })();
         if row.is_err() && src.gave_up() {
@@ -581,6 +650,16 @@ pub(crate) fn decode_resident<T: DecodeRows>(
     T::from_codes(code_slices(&columns), &mut DictTerms::new(dict))
 }
 
+/// The rows of `codes`, a chunk's `[s, p, o, g]` code buffers (a point
+/// read's, read straight into them), decoded against the resident `dict` as
+/// [`decode_resident`] decodes a chunk's code columns.
+pub(crate) fn decode_resident_codes<T: DecodeRows>(
+    codes: &[Buffer<TermCode>; 4],
+    dict: &TermDictionary,
+) -> Vec<Result<T>> {
+    T::from_codes(buffer_slices(codes), &mut DictTerms::new(dict))
+}
+
 /// The distinct codes of a chunk's four code columns, ascending. A code
 /// equal to the one before it in its column is skipped ahead of the sort:
 /// `s` is sorted and `p` and `g` come in runs, so those columns add about one
@@ -614,12 +693,8 @@ async fn resolve_chunk_terms(fb: &FileBackedDict, columns: [&[TermCode]; 4]) -> 
 }
 
 /// A chunk decoded against a file-backed dictionary, its code columns read
-/// once. The rows decode in place first ([`FileTerms`]), as against a
-/// resident dictionary; when that gives up, or once the handle's window
-/// reads have had to wait, they decode against their distinct codes' terms
-/// ([`resolve_chunk_terms`]). A failure to read the columns or to resolve
-/// their codes is the chunk's one `Err`; in place, a code outside the
-/// dictionary fails as it does against a resident dictionary.
+/// once ([`decode_file_backed_slices`]). A failure to read the columns is
+/// the chunk's one `Err`.
 #[cfg(feature = "file-io")]
 pub(crate) async fn decode_file_backed<T: DecodeRows>(
     fb: &FileBackedDict,
@@ -629,12 +704,34 @@ pub(crate) async fn decode_file_backed<T: DecodeRows>(
         Ok(columns) => columns,
         Err(e) => return vec![Err(e)],
     };
-    let cols = code_slices(&columns);
+    decode_file_backed_slices(fb, code_slices(&columns)).await
+}
+
+/// The rows of `codes`, a chunk's `[s, p, o, g]` code buffers (a point
+/// read's, read straight into them), decoded against the file-backed `fb`
+/// as [`decode_file_backed`] decodes a chunk's code columns.
+#[cfg(feature = "file-io")]
+pub(crate) async fn decode_file_backed_codes<T: DecodeRows>(
+    fb: &FileBackedDict,
+    codes: &[Buffer<TermCode>; 4],
+) -> Vec<Result<T>> {
+    decode_file_backed_slices(fb, buffer_slices(codes)).await
+}
+
+/// A chunk's code slices `cols` decoded against a file-backed dictionary.
+/// The rows decode in place first ([`FileTerms`]), as against a resident
+/// dictionary; when that gives up, or once the handle's window reads have
+/// had to wait, they decode against their distinct codes' terms
+/// ([`resolve_chunk_terms`]). A failure to resolve their codes is the
+/// chunk's one `Err`; in place, a code outside the dictionary fails as it
+/// does against a resident dictionary.
+#[cfg(feature = "file-io")]
+async fn decode_file_backed_slices<T: DecodeRows>(
+    fb: &FileBackedDict,
+    cols: [&[TermCode]; 4],
+) -> Vec<Result<T>> {
     if let Some(held) = fb.hold_windows() {
-        let mut terms = FileTerms {
-            held,
-            scratch: Default::default(),
-        };
+        let mut terms = FileTerms::new(held);
         let rows = T::from_codes(cols, &mut terms);
         if !terms.gave_up() {
             return rows;

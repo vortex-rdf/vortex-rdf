@@ -209,41 +209,35 @@ impl CodeEqs {
         Ok(named_struct(columns, children, len)?.into_array())
     }
 
-    /// The `(s, p, o, g)` code columns of `kept` rows: each pinned one its
-    /// code repeated, each other one its buffer among `codes`, read in
-    /// `read_columns`' order.
-    pub(crate) fn fill_codes(
+    /// The code buffers of `columns`, in order, of `kept` rows read as
+    /// `read_columns` lists them ([`columns_to_read`](Self::columns_to_read)),
+    /// `codes` their buffers in that order: a pinned column its code
+    /// repeated, any other its read buffer.
+    pub(crate) fn fill_code_columns(
         &self,
         read_columns: &[&'static str],
-        mut codes: Vec<Buffer<TermCode>>,
+        codes: Vec<Buffer<TermCode>>,
         kept: usize,
-    ) -> Result<[Buffer<TermCode>; 4]> {
-        use crate::store::schema::{COL_G, COL_O, COL_P, COL_S};
-
-        let mut column = |name: &str| match self.code(name) {
-            Some(code) => Some(Buffer::full(code, kept)),
-            None => {
-                let at = read_columns.iter().position(|&c| c == name)?;
-                codes.get_mut(at).map(std::mem::take)
-            }
-        };
-        let filled = (|| {
-            Some([
-                column(COL_S)?,
-                column(COL_P)?,
-                column(COL_O)?,
-                column(COL_G)?,
-            ])
-        })();
-        filled.ok_or_else(|| {
-            let missing = [COL_S, COL_P, COL_O, COL_G]
-                .into_iter()
-                .find(|&name| self.code(name).is_none() && !read_columns.contains(&name))
-                .unwrap_or_default();
-            VortexRdfError::InvalidOperation(format!(
-                "a read neither read nor pinned the {missing} column"
-            ))
-        })
+        columns: &[&str],
+    ) -> Result<Vec<Buffer<TermCode>>> {
+        if self.is_empty() && read_columns == columns {
+            return Ok(codes);
+        }
+        columns
+            .iter()
+            .map(|&name| match self.code(name) {
+                Some(code) => Ok(Buffer::full(code, kept)),
+                None => read_columns
+                    .iter()
+                    .position(|&c| c == name)
+                    .and_then(|at| codes.get(at).cloned())
+                    .ok_or_else(|| {
+                        VortexRdfError::InvalidOperation(format!(
+                            "a read neither read nor pinned the {name} column"
+                        ))
+                    }),
+            })
+            .collect()
     }
 }
 

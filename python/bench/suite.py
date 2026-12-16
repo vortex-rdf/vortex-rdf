@@ -282,6 +282,8 @@ def suite_output(
         matched.update(c)
     out = {
         "provenance": provenance,
+        # The runner, which the dashboard's timed tiles name beside their figures.
+        "host": {"cpu": cpu_model(), "threads": os.cpu_count()},
         "results": run.rows,
         "memory": run.memory,
         "sizes": run.sizes,

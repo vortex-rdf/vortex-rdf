@@ -389,6 +389,7 @@ impl InMemoryServePlan {
         let [s, p, o, g] = PRIMARY_COLUMNS;
         let columns = [column(s)?, column(p)?, column(o)?, column(g)?];
         observe!(ServedComponentPoints(columns[0].len()));
+        observe!(PointCodesRead(columns[0].len()));
         Some(columns)
     }
 
@@ -437,7 +438,9 @@ impl InMemoryServePlan {
     /// The matched rows decoded from the index component's own rows as the
     /// primary `(s, p, o, g)`, read as [`RowsRead`] decides: point reads at
     /// the rows' global positions through the cached probes for kept rows
-    /// and a small run, else the component sliced to the run.
+    /// and a small run, decoded from their code buffers
+    /// ([`decode_points`](Self::decode_points)), else the component sliced to
+    /// the run.
     pub(crate) fn decode<T: ChunkDecode>(&self, deleted: Option<&Mask>) -> Vec<Result<T>> {
         let read = self.span.read(0..self.span_len());
         if let Some(columns) = self.point_columns(&read, deleted) {
@@ -474,12 +477,11 @@ impl InMemoryServePlan {
     }
 
     /// Four code columns read point by point, decoded as the primary
-    /// `(s, p, o, g)`.
+    /// `(s, p, o, g)` straight from their buffers
+    /// ([`ServeDecode::decode_codes`]): a probe reads only a code column, so
+    /// the copy is the Dictionary layout's.
     fn decode_points<T: ChunkDecode>(&self, columns: [Buffer<TermCode>; 4]) -> Vec<Result<T>> {
-        match primary_struct(columns) {
-            Ok(rows) => T::decode(&self.decode.decode_layout, &rows),
-            Err(e) => vec![Err(e)],
-        }
+        self.decode.decode_codes(&columns)
     }
 
     /// The component's rows `read` takes ([`chunk`](Self::chunk)), decoded,

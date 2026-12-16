@@ -2,16 +2,17 @@
 //! rebuilds: one per open file, bounded by a byte budget
 //! ([`WINDOW_CACHE_BYTES`]), the least recently used window evicted first.
 
-use std::collections::HashMap;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use super::super::storage::TermChunk;
 
 /// The charge one open file's window cache may hold: its windows' bytes
 /// ([`TermChunk::heap_bytes`]) plus [`WINDOW_ENTRY_OVERHEAD`] each, the least
 /// recently used evicted first. A 65,536-term FSST window is charged about
-/// 260 KiB (4 bytes of code offsets per term, plus the overhead), so about 15
-/// fit. Over a mapped file (every `from_file` store) a window's code bytes are
+/// 280 KiB (4 bytes of code offsets per term, the room of its search samples
+/// and the overhead), so 14 fit. Over a mapped file (every `from_file` store) a window's code bytes are
 /// slices of the map, so the charge bounds the heap the cache holds.
 pub(super) const WINDOW_CACHE_BYTES: usize = 4 << 20;
 
@@ -33,7 +34,7 @@ pub(super) struct WindowCache {
     pub(super) bytes: usize,
     /// The last recency stamp handed out.
     clock: u64,
-    pub(super) windows: HashMap<usize, CachedWindow>,
+    pub(super) windows: FxHashMap<usize, CachedWindow>,
 }
 
 /// A cached window, its charge and the stamp of its last use.
@@ -50,7 +51,7 @@ impl WindowCache {
             budget,
             bytes: 0,
             clock: 0,
-            windows: HashMap::new(),
+            windows: FxHashMap::default(),
         }
     }
 
@@ -63,6 +64,14 @@ impl WindowCache {
     /// ([`TermChunk::heap_bytes`]) plus [`WINDOW_ENTRY_OVERHEAD`].
     pub(super) fn charge(chunk: &TermChunk) -> usize {
         chunk.heap_bytes().saturating_add(WINDOW_ENTRY_OVERHEAD)
+    }
+
+    /// Drop window `w`'s entry, if there is one.
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, w: usize) {
+        if let Some(evicted) = self.windows.remove(&w) {
+            self.bytes -= evicted.bytes;
+        }
     }
 
     /// Window `w`'s chunk, marked the most recently used.
@@ -113,6 +122,7 @@ impl WindowCache {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::window_search::SearchSamples;
     use super::super::FileBackedDict;
     use super::super::fixtures::{windowed_handle, windowed_native};
     use super::*;
@@ -259,6 +269,22 @@ mod tests {
         let plain = VarBinViewArray::from_iter_str(["<a>", "<b>", "<c>"]);
         let nbytes = usize::try_from(plain.nbytes()).unwrap();
         assert_eq!(TermChunk::Canonical(plain).heap_bytes(), nbytes);
+    }
+
+    /// A cached window is charged its search samples' room too
+    /// ([`SearchSamples::reserve`]), whether or not a search has made them:
+    /// a window of 2,048 terms has three.
+    #[tokio::test]
+    async fn a_cached_window_is_charged_its_search_samples() {
+        let (fbd, terms) = windowed_handle(4096, 2048).await;
+        let reserve = SearchSamples::reserve(2048);
+        assert!(reserve > 0);
+        let window = 2049 * size_of::<u32>() + WINDOW_ENTRY_OVERHEAD + reserve;
+        assert_eq!(fbd.encode_exact(&terms[37]).await.unwrap(), Some(37));
+        assert_eq!(fbd.debug_cached_bytes(), window);
+        let got = fbd.decode_many(&[2048 + 37]).await.unwrap();
+        assert_eq!(&*got[0], terms[2048 + 37].as_str());
+        assert_eq!(fbd.debug_cached_bytes(), 2 * window);
     }
 
     /// Windows whose offsets cost far less than the per-entry overhead are

@@ -13,6 +13,7 @@ use futures::FutureExt as _;
 use futures::future::{self, BoxFuture};
 use oxrdf::Quad;
 use vortex_array::ArrayRef;
+use vortex_buffer::Buffer;
 
 use super::ResolvedLayout;
 #[cfg(feature = "file-io")]
@@ -20,8 +21,10 @@ use super::dictionary::FileBackedDict;
 use super::dictionary::{self, DecodeRows, DictAccess, TermDictionary};
 use super::strings::StringLayout;
 use crate::common::quad::{NQuadLines, SharedQuad};
-use crate::error::Result;
+use crate::error::{Result, VortexRdfError};
+use crate::observe::observe;
 use crate::store::RawQuad;
+use crate::store::schema::TermCode;
 
 /// Where a layout keeps its rows' terms.
 pub(crate) enum LayoutSource<'a> {
@@ -36,6 +39,12 @@ pub(crate) enum LayoutSource<'a> {
 }
 
 impl ResolvedLayout {
+    /// Whether this layout's rows hold term codes (the Dictionary layout's),
+    /// which decode from code buffers ([`ChunkDecode::decode_codes`]).
+    pub(crate) fn holds_codes(&self) -> bool {
+        matches!(self, ResolvedLayout::Dictionary(_))
+    }
+
     /// Where this layout keeps its rows' terms.
     pub(crate) fn source(&self) -> LayoutSource<'_> {
         match self {
@@ -100,12 +109,29 @@ pub(crate) trait ChunkDecode: DecodeRows + Sized + Send + 'static {
             LayoutSource::Strings(strings) => Self::from_strings(strings, chunk),
             LayoutSource::Resident(dict) => dictionary::decode_resident(chunk, dict),
             #[cfg(feature = "file-io")]
-            LayoutSource::FileBacked(_) => {
-                vec![Err(crate::error::VortexRdfError::Deserialization(
-                    "a file-backed dictionary decodes chunks through the async read path"
-                        .to_string(),
-                ))]
+            LayoutSource::FileBacked(_) => vec![Err(file_backed_decodes_async())],
+        }
+    }
+
+    /// The rows of a Dictionary layout's `[s, p, o, g]` code buffers (a
+    /// point read's, read straight into them, as the bindings' code reads
+    /// read them), decoded against its resident dictionary as
+    /// [`decode`](Self::decode) decodes a chunk's codes, with no row struct
+    /// built around them to be read back. A file-backed dictionary is a
+    /// chunk-level error, as in `decode` (its codes decode through
+    /// [`decode_codes_async`](Self::decode_codes_async)), and so is a string
+    /// layout, whose rows hold terms.
+    fn decode_codes(layout: &ResolvedLayout, codes: &[Buffer<TermCode>; 4]) -> Vec<Result<Self>> {
+        match layout.source() {
+            LayoutSource::Resident(dict) => {
+                observe!(CodesDecoded(codes[0].len()));
+                dictionary::decode_resident_codes(codes, dict)
             }
+            #[cfg(feature = "file-io")]
+            LayoutSource::FileBacked(_) => vec![Err(file_backed_decodes_async())],
+            LayoutSource::Strings(_) => vec![Err(VortexRdfError::InvalidOperation(
+                "a string layout's rows hold terms, not codes".to_string(),
+            ))],
         }
     }
 
@@ -125,6 +151,31 @@ pub(crate) trait ChunkDecode: DecodeRows + Sized + Send + 'static {
             _ => future::ready(Self::decode(layout, chunk)).boxed(),
         }
     }
+
+    /// [`decode_codes`](Self::decode_codes), a file-backed dictionary's
+    /// codes decoded against it as [`decode_async`](Self::decode_async)
+    /// decodes a chunk's.
+    #[cfg(feature = "file-io")]
+    fn decode_codes_async<'a>(
+        layout: &'a ResolvedLayout,
+        codes: &'a [Buffer<TermCode>; 4],
+    ) -> BoxFuture<'a, Vec<Result<Self>>> {
+        match layout.source() {
+            LayoutSource::FileBacked(fb) => {
+                observe!(CodesDecoded(codes[0].len()));
+                dictionary::decode_file_backed_codes(fb, codes).boxed()
+            }
+            _ => future::ready(Self::decode_codes(layout, codes)).boxed(),
+        }
+    }
+}
+
+/// A synchronous decode's error against a file-backed dictionary.
+#[cfg(feature = "file-io")]
+fn file_backed_decodes_async() -> VortexRdfError {
+    VortexRdfError::Deserialization(
+        "a file-backed dictionary decodes chunks through the async read path".to_string(),
+    )
 }
 
 /// A chunk-level result as the per-row convention has it: the rows, or the
