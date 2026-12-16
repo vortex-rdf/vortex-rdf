@@ -385,6 +385,30 @@ def test_decode_many_scattered(benchmark, scattered_store):
     benchmark(lambda: scattered_store.term_dict().decode_many(codes))
 
 
+# ─── encode::<residency>-<terms> (Python-only) ──────────────────────────────
+#
+# No JavaScript counterpart: these guard `encode_many`'s (python/src/dict.rs)
+# cost on the batches a query layer sends it — a pattern's constants, an IRI
+# keep — which hold a term or two. A resident dictionary answers such a batch
+# in place, the GIL held, as `encode` answers one term; a file-backed one is
+# asked detached. The batch is that small, so a call's fixed cost (argument
+# extraction, the GIL release, the runtime) weighs as much as its lookups.
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("terms", [1, 2])
+@pytest.mark.parametrize("residency", ["file", "memory"])
+def test_encode_many(benchmark, store_paths, residency, terms):
+    store = VortexRdfStore(store_paths["realistic"], in_memory=residency == "memory")
+    dictionary = store.term_dict()
+    assert dictionary.file_backed == (residency == "file")
+    n = len(dictionary)
+    codes = [n // 3, 2 * n // 3][:terms]
+    batch = [dictionary.decode(code) for code in codes]
+    assert dictionary.encode_many(batch) == codes
+    benchmark(lambda: dictionary.encode_many(batch))
+
+
 # ─── readback::<op> ─────────────────────────────────────────────────────────
 
 
