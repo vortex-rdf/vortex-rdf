@@ -187,6 +187,91 @@ fn decode_payload_matches_decode() {
     }
 }
 
+/// An in-memory store's dictionary answers `encode`, `decode`, `decode_many` and `ranges` in place: they answer on a
+/// thread that is already inside a runtime, where blocking on the bindings' runtime would panic. Their answers are
+/// those of the file-backed store, which still blocks on the runtime: each term's code and each code's term, a term
+/// or code the dictionary lacks, the spellings a lookup tolerates, a malformed term's error and the kinds' ranges.
+#[test]
+fn in_memory_lookups_answer_in_place_as_the_file_does() {
+    let quads = quads();
+    let dir = tempfile::tempdir().unwrap();
+    for built in builds()
+        .into_iter()
+        .filter(|b| b.layout == LayoutStrategy::Dictionary)
+    {
+        let path = write(dir.path(), &built, &quads);
+        let file = Store::open(&path, false).unwrap();
+        let memory = Store::open(&path, true).unwrap();
+        let tag = built.name;
+        let distinct: BTreeSet<&str> = quads
+            .iter()
+            .flat_map(|q| q.iter())
+            .map(String::as_str)
+            .collect();
+        let plain = distinct.iter().find(|t| t.starts_with("\"plain ")).unwrap();
+        let tagged = distinct.iter().find(|t| t.ends_with("\"@en")).unwrap();
+        // Another spelling of a stored term each: an IRI without its brackets, the default graph by name, a plain
+        // literal typed `xsd:string`, a language tag in upper case.
+        let tolerated = [
+            "http://example.org/s1".to_string(),
+            "default".to_string(),
+            format!("{plain}^^<http://www.w3.org/2001/XMLSchema#string>"),
+            format!("{}@EN", tagged.strip_suffix("@en").unwrap()),
+        ];
+        let mut spellings: Vec<&str> = distinct.iter().copied().collect();
+        spellings.push("<http://example.org/absent>");
+        spellings.extend(tolerated.iter().map(String::as_str));
+        let encoded: Vec<Option<u64>> = spellings.iter().map(|t| file.encode(t).unwrap()).collect();
+        let mut codes: Vec<u64> = (0..file.term_count().unwrap()).collect();
+        codes.extend([
+            u64::MAX,
+            file.term_count().unwrap(),
+            codes[3],
+            codes[0],
+            codes[3],
+        ]);
+        let decoded: Vec<Option<String>> = codes.iter().map(|&c| file.decode(c).unwrap()).collect();
+        let malformed = file.encode("\"unterminated").unwrap_err().to_string();
+        let ranges = file.ranges().unwrap();
+
+        let inside = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        inside.block_on(async {
+            for (term, want) in spellings.iter().zip(&encoded) {
+                assert_eq!(memory.encode(term).unwrap(), *want, "{tag}: encode {term}");
+            }
+            for (&code, want) in codes.iter().zip(&decoded) {
+                assert_eq!(memory.decode(code).unwrap(), *want, "{tag}: decode {code}");
+            }
+            assert_eq!(
+                memory.decode_many(&codes).unwrap(),
+                decoded,
+                "{tag}: decode_many"
+            );
+            assert_eq!(
+                memory.decode_many(&[]).unwrap(),
+                Vec::<Option<String>>::new(),
+                "{tag}: no codes"
+            );
+            assert_eq!(
+                memory.encode("\"unterminated").unwrap_err().to_string(),
+                malformed,
+                "{tag}: a malformed term"
+            );
+            assert_eq!(memory.ranges().unwrap(), ranges, "{tag}: ranges");
+        });
+        assert!(
+            encoded.iter().filter(|c| c.is_some()).count() > 100,
+            "{tag}: the terms were found"
+        );
+        assert!(
+            encoded[encoded.len() - 4..].iter().all(Option::is_some),
+            "{tag}: tolerated spellings"
+        );
+    }
+}
+
 /// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
 /// `""`, a free graph is `None`.
 #[test]
