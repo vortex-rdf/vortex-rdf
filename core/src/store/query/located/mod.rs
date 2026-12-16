@@ -7,25 +7,25 @@
 //! quad-table rows to read. A nested-loop join's per-binding probe is the
 //! caller: it holds codes, and its result is a few rows.
 //!
-//! A [`Probe`] with no keep is answered from a located run when one answers
-//! its pattern ([`count_probe`](VortexRdfStore::count_probe),
+//! A [`Probe`] is answered from a located run when one answers its pattern
+//! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
-//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)), its terms
-//! looked up as codes first, one dictionary search each, on a store whose
-//! rows are all in its term dictionary; and through the general match of
-//! its codes otherwise. A located run's rows that the
+//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
+//! keeps, its terms looked up as codes first, one dictionary search each,
+//! on a store whose rows are all in its term dictionary; and through the
+//! general match of its codes otherwise. A located run's rows that the
 //! other bound slots are checked at are checked as they are read, and
 //! nothing is kept on the store between calls: a window checks its run
 //! again, where a stream holds its position in the run and reads each row
 //! once.
 //!
-//! The run itself lives in four modules: [`plan`] chooses the run that
-//! answers a pattern, [`run`] reads it, [`column`] searches and reads its
-//! tables' columns, a file's or an in-memory base's alike, and
-//! [`statistics`] asks the base's whole-column bounds and zone maps which
-//! of its rows its checks keep. Only their file variants need the
-//! `file-io` feature: without it (wasm) an in-memory store locates runs as
-//! a native one does.
+//! The run itself lives in five modules: [`plan`] chooses the run that
+//! answers a pattern, [`keep`] applies a probe's keeps to it, [`run`] reads
+//! it, [`column`] searches and reads its tables' columns, a file's or an
+//! in-memory base's alike, and [`statistics`] asks the base's whole-column
+//! bounds and zone maps which of its rows its checks keep. Only their file
+//! variants need the `file-io` feature: without it (wasm) an in-memory
+//! store locates runs as a native one does.
 
 use vortex_buffer::Buffer;
 
@@ -102,16 +102,20 @@ impl VortexRdfStore {
     }
 
     /// The located run answering `probe`: a probe binding codes alone (the
-    /// reads look its terms up first, [`coded`](Self::coded)), with no keep,
-    /// whose pattern a run answers ([`locate_codes`](Self::locate_codes)
-    /// says when one does); `None` for any other probe.
+    /// reads look its terms up first, [`coded`](Self::coded)) whose pattern
+    /// a run answers ([`locate_codes`](Self::locate_codes) says when one
+    /// does), narrowed by the probe's keeps ([`LocatedRun::keep`]); `None`
+    /// for any other probe, and for one with a keep the run declines.
     async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
-        let run = match probe.code_pattern() {
-            Some(pattern) if probe.keeps.is_empty() => self.located_run(pattern).await?,
-            _ => None,
+        let Some(pattern) = probe.code_pattern() else {
+            return Ok(None);
         };
-        observe!(when run.is_some(), ProbeLocated);
-        Ok(run)
+        let Some(mut run) = self.located_run(pattern).await? else {
+            return Ok(None);
+        };
+        let answers = run.keep(&probe.keeps).await?;
+        observe!(when answers, ProbeLocated);
+        Ok(answers.then_some(run))
     }
 
     /// [`count_probe`](Self::count_probe) of a probe a located run answers
@@ -214,6 +218,7 @@ impl VortexRdfStore {
 }
 
 mod column;
+mod keep;
 mod plan;
 mod run;
 mod statistics;

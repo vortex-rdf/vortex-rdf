@@ -205,6 +205,7 @@ impl VortexRdfStore {
             let table = RunTable::Sorted {
                 columns: columns.clone(),
                 table: *store_table,
+                sorted_slot: order.get(prefix).copied(),
             };
             return Ok(Some(LocatedRun::new(codes, found, table, Vec::new())));
         }
@@ -246,6 +247,7 @@ impl VortexRdfStore {
                 let table = RunTable::Sorted {
                     columns: columns.clone(),
                     table: TABLES[table].0,
+                    sorted_slot: Some(order[prefix]),
                 };
                 let located = LocatedRun::new(codes, found, table, checks);
                 if let Some(located) = admit(located, &tables).await? {

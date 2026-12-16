@@ -27,11 +27,6 @@ fn coded_quads() -> Vec<Quad> {
     quads
 }
 
-/// A probe's code rows, as `probe_codes` reads them, in its order.
-async fn probe_rows(store: &VortexRdfStore, probe: &Probe) -> Vec<[TermCode; 4]> {
-    code_rows(&store.probe_codes(probe).await.unwrap())
-}
-
 /// Which slots of `(s, p, o, g)` a probe binds by code rather than by
 /// term: none, all, or the even ones.
 #[derive(Clone, Copy, Debug)]
@@ -175,27 +170,6 @@ async fn code_probes_read_the_located_run() {
     }
 }
 
-/// A probe's rows as `probe_code_chunks` streams them, `batch_rows` at a
-/// time, in its order.
-async fn chunked_rows(
-    store: &VortexRdfStore,
-    probe: &Probe,
-    batch_rows: usize,
-) -> Vec<[TermCode; 4]> {
-    use futures::TryStreamExt as _;
-    let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = store
-        .probe_code_chunks(probe, &QuadColumn::ALL, batch_rows)
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
-    chunks
-        .iter()
-        .flat_map(|chunk| code_rows::<4>(chunk))
-        .collect()
-}
-
 /// A probe binding terms, alone or beside codes, with no keep, reads the
 /// located run its codes would: its terms are looked up first, so its
 /// count, each window and its chunks are answered from the run, with the
@@ -270,16 +244,11 @@ async fn code_slots_resolve_no_term() {
     for (residency, store) in &stores[..2] {
         let row = row_list(store).await[7];
         for (mix, resolved) in [(Mix::Codes, 0), (Mix::Mixed, 2), (Mix::Terms, 4)] {
-            // A keep sends the probe through the general match.
-            let probe = probe_of(store, row, 0b1111, mix)
-                .await
-                .keep(QuadColumn::S, Keep::set([row[0]]));
+            // The probe's view is the general match's, its prelude and all.
+            let probe = probe_of(store, row, 0b1111, mix).await;
             let rec = Recorder::start();
-            assert_eq!(
-                store.count_probe(&probe).await.unwrap(),
-                1,
-                "{residency}, {mix:?}"
-            );
+            let view = store.run_probe(&probe).await.unwrap();
+            assert_eq!(view.size().await.unwrap(), 1, "{residency}, {mix:?}");
             assert_eq!(
                 rec.count(&Event::TermResolved),
                 resolved,
@@ -291,7 +260,8 @@ async fn code_slots_resolve_no_term() {
 
 /// A code no quad holds at its slot (a literal's as a subject or a graph, a
 /// blank node's as a predicate, one past the dictionary anywhere) matches
-/// nothing, through the located run and through the general match alike.
+/// nothing, with a keep and without, through the probe reads and through
+/// the general match (the probe's view) alike.
 #[tokio::test]
 async fn codes_no_quad_holds_match_nothing() {
     let quads = coded_quads();
@@ -317,6 +287,8 @@ async fn codes_no_quad_holds_match_nothing() {
                     let what = format!("{residency}: {pattern:?}, {} keeps", probe.keeps.len());
                     assert_eq!(store.count_probe(&probe).await.unwrap(), 0, "{what}");
                     assert!(probe_rows(store, &probe).await.is_empty(), "{what}: rows");
+                    let view = store.run_probe(&probe).await.unwrap();
+                    assert_eq!(view.size().await.unwrap(), 0, "{what}: the general match");
                 }
             }
         }
@@ -443,10 +415,9 @@ fn spelled_quads() -> Vec<Quad> {
     quads
 }
 
-/// Every spelling a term probe accepts reads, with no keep, the rows and
-/// count the general match answers for it (the same probe with a keep that
-/// keeps every row): the lookup that sends it to a located run resolves
-/// the term as the match itself does.
+/// Every spelling a term probe accepts reads the rows and count the general
+/// match (its view) answers for it: the lookup that sends it to a located
+/// run resolves the term as the match itself does.
 #[tokio::test]
 async fn spelled_terms_answer_as_the_general_match() {
     let objects = [
@@ -471,13 +442,12 @@ async fn spelled_terms_answer_as_the_general_match() {
     for indexes in index_sets() {
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
         for (residency, store) in &stores {
-            let past = store.dict_reader().unwrap().len() as TermCode + 3;
             let mut located = 0;
             for [s, p, o, g] in &patterns {
                 let what = format!("{residency}: {s:?} {p:?} {o:?} {g:?}");
                 let probe = Probe::parse(*s, *p, *o, *g).unwrap();
-                let general = probe.clone().keep(QuadColumn::G, Keep::range(0..past));
-                let want: BTreeSet<_> = probe_rows(store, &general).await.into_iter().collect();
+                let general = store.run_probe(&probe).await.unwrap();
+                let want: BTreeSet<_> = row_list(&general).await.into_iter().collect();
                 let rec = Recorder::start();
                 let got = probe_rows(store, &probe).await;
                 located += rec.count(&Event::ProbeLocated);
@@ -485,7 +455,7 @@ async fn spelled_terms_answer_as_the_general_match() {
                 assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), want, "{what}");
                 assert_eq!(
                     store.count_probe(&probe).await.unwrap(),
-                    store.count_probe(&general).await.unwrap(),
+                    general.size().await.unwrap(),
                     "{what}: count"
                 );
             }

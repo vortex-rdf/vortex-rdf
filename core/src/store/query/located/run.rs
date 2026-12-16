@@ -45,8 +45,14 @@ pub(super) struct LocatedRun {
 /// The table a [`LocatedRun`]'s positions are in.
 pub(super) enum RunTable {
     /// A sorted table: the positions are its rows, which its `(s, p, o, g)`
-    /// columns read.
-    Sorted { columns: Columns, table: StoreTable },
+    /// columns read. `sorted_slot` is the key after the run's bound prefix,
+    /// whose codes ascend over the run (`o` of `s p ? ?` in the quad table,
+    /// `s` of `? p o ?` in `index:posg`); `None` when every slot is bound.
+    Sorted {
+        columns: Columns,
+        table: StoreTable,
+        sorted_slot: Option<usize>,
+    },
     /// A reference child: `rid` lists, ascending, the quad-table row at each
     /// position, which the quad table's `(s, p, o, g)` columns (`quads`,
     /// whether or not it is sorted) read.
@@ -176,6 +182,19 @@ impl LocatedRun {
     /// The run, emptied: no row of it matches.
     pub(super) fn clear_rows(&mut self) {
         self.positions = self.positions.start..self.positions.start;
+    }
+
+    /// The run narrowed to `positions`, within its own: the rows a keep's
+    /// search leaves it (`located/keep.rs`).
+    pub(super) fn narrow(&mut self, positions: Range<u64>) {
+        debug_assert!(
+            self.positions.start <= positions.start
+                && positions.start <= positions.end
+                && positions.end <= self.positions.end,
+            "{positions:?} within {:?}",
+            self.positions
+        );
+        self.positions = positions;
     }
 
     /// The run's rows, before their checks.
