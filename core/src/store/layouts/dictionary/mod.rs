@@ -7,11 +7,13 @@
 //! [`file_backed`] reads the terms from the file on demand, [`handles`] is
 //! the residency seam and the public handles, [`predicates`] evaluates
 //! term predicates on spellings, and [`sharing`] finds a run of codes'
-//! distinct ones for a binding's decode.
+//! distinct ones for a binding's decode. [`decode_terms`] reads codes as the
+//! oxrdf terms their spellings name, on either handle.
 //!
 //! [`LayoutStrategy::Dictionary`]: super::LayoutStrategy::Dictionary
 
 mod codec;
+mod decode_terms;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_backed;
 mod handles;
