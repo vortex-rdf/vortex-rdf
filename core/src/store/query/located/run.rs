@@ -36,8 +36,9 @@ pub(super) struct LocatedRun {
     /// column of the run's own table first, then those by row id.
     pub(super) checks: Vec<Check>,
     /// The probe's keeps left to test on the rows its checks keep
-    /// ([`kept`](Self::kept)). A run with any asks no statistics: their
-    /// zones count the checks alone.
+    /// ([`kept`](Self::kept)). A run with any counts the rows it reads, the
+    /// statistics deciding its checks alone
+    /// ([`window_of_matches`](Self::window_of_matches)).
     pub(super) keeps: Vec<RunKeep>,
     /// What the run knows of its base's statistics: to ask, until a read
     /// needs them ([`ask_statistics`](Self::ask_statistics)); the zones of
@@ -582,12 +583,13 @@ impl LocatedRun {
     /// The rows of the window `offset..offset + limit` of the run's matches,
     /// beside the number of matches the reads counted: all of them, with no
     /// slot checked or with `whole`; otherwise those up to the window's last
-    /// row, where the checks stop. A run the statistics decide goes zone by
-    /// zone ([`zoned_window`](Self::zoned_window)), skipping the zones before
-    /// the window by their counts, from their classes and recorded values,
-    /// unread; any other checked run is
+    /// row, where the checks stop. A run the statistics decide, with no keep
+    /// left to test, goes zone by zone ([`zoned_window`](Self::zoned_window)),
+    /// skipping the zones before the window by their counts, from their
+    /// classes and recorded values, unread; any other checked or kept run is
     /// read a block at a time, [`FIRST_GAP_BLOCK`] rows first and each next
-    /// block twice as many, up to [`GAP_BLOCK`]: a window near the run's
+    /// block twice as many, up to [`GAP_BLOCK`], its checks still decided
+    /// zone by zone where the statistics class them: a window near the run's
     /// start reads little of it.
     pub(super) async fn window_of_matches(
         &self,
@@ -595,7 +597,10 @@ impl LocatedRun {
         limit: Option<usize>,
         whole: bool,
     ) -> Result<(u64, Rows)> {
-        if let Some(zones) = self.zones() {
+        // A zone's count is of the checks alone, which a keep narrows.
+        if self.keeps.is_empty()
+            && let Some(zones) = self.zones()
+        {
             return self.zoned_window(zones, offset, limit, whole).await;
         }
         let len = self.len();

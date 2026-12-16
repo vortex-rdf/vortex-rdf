@@ -9,15 +9,16 @@
 //! keep that match looks up for less than the test costs: one on the slot
 //! the run sorts, which it searches, or a set of subjects, which it locates
 //! in the base, sorted by subject ([`lookups_cost_less`]). So does a run
-//! longer than a checked run is read row by row ([`GAP_ROWS`]): a run whose
-//! keeps are tested asks no statistics.
+//! longer than a checked run is read row by row ([`GAP_ROWS`]). A run whose
+//! keeps are tested still has its checks decided by its base's statistics,
+//! but counts the rows it reads: a zone's count is of the checks alone.
 //!
 //! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
 use std::ops::Range;
 
 use super::run::{LocatedRun, Rows, RunTable};
-use super::statistics::{Statistics, gap_rows};
+use super::statistics::gap_rows;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::query::keep::cost::{LOCATED_TEST_ROWS, SEARCHED_TEST_ROWS, lookups_cost_less};
@@ -39,8 +40,8 @@ impl LocatedRun {
     /// alone; one on the slot the run sorts narrows it to the keep's span by
     /// binary search ([`searched`](Self::searched)), which applies a range,
     /// or a set of one code, whole. Every other keep is left to test on the
-    /// run's rows as its blocks are read ([`kept`](Self::kept)): such a run
-    /// asks no statistics, whose zones count its checks alone. `false`
+    /// run's rows as its blocks are read ([`kept`](Self::kept)), the
+    /// statistics still deciding the run's checks. `false`
     /// declines, for the general match, a run left with a keep that match
     /// looks up for less ([`looked_up`](Self::looked_up)), or longer, once
     /// every keep has narrowed it, than a checked run is read row by row
@@ -76,7 +77,6 @@ impl LocatedRun {
             return Ok(false);
         }
         observe!(LocatedKeepTested(rows));
-        self.statistics = Statistics::Settled;
         let rows = usize::try_from(rows).unwrap_or(usize::MAX);
         self.keeps = tested
             .into_iter()

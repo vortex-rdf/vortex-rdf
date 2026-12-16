@@ -498,9 +498,9 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
 
 /// A keep left to test declines a run longer than a checked run is read
 /// row by row (`GAP_ROWS`, here forced to 8), as a run whose keeps are
-/// tested asks no statistics to decide it: `s`'s 12 rows decline a graph
-/// keep, while `(s, p)`'s 4 test it, and so do `s`'s narrowed to one
-/// predicate's 4 by a keep beside it.
+/// tested reads every row its checks keep to count them: `s`'s 12 rows
+/// decline a graph keep, while `(s, p)`'s 4 test it, and so do `s`'s
+/// narrowed to one predicate's 4 by a keep beside it.
 #[tokio::test]
 async fn runs_longer_than_the_gap_rows_decline_tested_keeps() {
     use crate::store::test_hooks::ForcedGapRows;
