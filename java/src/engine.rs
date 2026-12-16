@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
-    DictReader, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
+    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -22,6 +22,11 @@ pub struct Store {
     /// when it races a token), and the store's own clone copies its view, a cost every call would pay.
     store: Arc<VortexRdfStore>,
     dict: Option<DictReader>,
+    /// The dictionary of a store loaded into memory, taken at open. A lookup in it waits on nothing, so it answers on
+    /// the caller's thread instead of blocking on the runtime. Taken once, since a store never changes, so that
+    /// concurrent lookups share no reference count. `None` for a dictionary left in its file, whose lookups may read
+    /// the file and so block on the runtime, and for a store without a dictionary.
+    resident: Option<DictSnapshot>,
     size: u64,
 }
 
@@ -37,9 +42,11 @@ impl Store {
         })?;
         let size = runtime().block_on(store.size())? as u64;
         let dict = store.dict_reader();
+        let resident = dict.as_ref().and_then(DictReader::snapshot);
         Ok(Store {
             store: Arc::new(store),
             dict,
+            resident,
             size,
         })
     }
@@ -187,23 +194,35 @@ impl Store {
 
     /// The code ranges of the term kinds.
     pub fn ranges(&self) -> Result<KindRanges> {
-        runtime().block_on(self.dict()?.kind_ranges())
+        match &self.resident {
+            Some(dict) => Ok(dict.kind_ranges()),
+            None => runtime().block_on(self.dict()?.kind_ranges()),
+        }
     }
 
     /// The code of a term, or `None` when the dictionary lacks it. The spelling is tolerated as in the Python
     /// bindings (an IRI with or without angle brackets, the default graph as `""`).
     pub fn encode(&self, term: &str) -> Result<Option<u64>> {
-        runtime().block_on(self.dict()?.encode(term))
+        match &self.resident {
+            Some(dict) => dict.encode(term),
+            None => runtime().block_on(self.dict()?.encode(term)),
+        }
     }
 
     /// The N-Triples spelling of a code, or `None` for a code outside the dictionary.
     pub fn decode(&self, code: u64) -> Result<Option<String>> {
-        runtime().block_on(self.dict()?.decode(code))
+        match &self.resident {
+            Some(dict) => Ok(dict.decode(code)),
+            None => runtime().block_on(self.dict()?.decode(code)),
+        }
     }
 
     /// [`decode`](Self::decode) of each code, in order, for codes in any order and with repeats.
     pub fn decode_many(&self, codes: &[u64]) -> Result<Vec<Option<String>>> {
-        runtime().block_on(self.dict()?.decode_many(codes))
+        match &self.resident {
+            Some(dict) => Ok(dict.decode_many(codes)),
+            None => runtime().block_on(self.dict()?.decode_many(codes)),
+        }
     }
 
     /// The terms of `codes` from the first, as one packed chunk under `limits`, and how many codes it holds
