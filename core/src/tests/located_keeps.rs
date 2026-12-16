@@ -847,12 +847,13 @@ async fn assert_located_or_declined(
 /// and last predicates (two codes, all 12 rows) and test that of its first
 /// two (8 rows), and test a graph or an object set of one code. Over `p`'s
 /// 160 rows, a set of 39 of its 40 subjects declines while all 40 are
-/// tested, in the copy index's `posg` run (sorted by `o`, where a subject
-/// is located) and the reference index's `ref-p` run (in the quad table's
-/// order, sorted by `s`, where a subject is searched); a range of subjects
-/// is tested on the first, which the general match does not look up, and
-/// declines the second; an object set of one code is searched whole on the
-/// first and tested on the second.
+/// tested in the reference index's `ref-p` run (in the quad table's order,
+/// sorted by `s`, where a subject is searched); the copy index's `posg` run
+/// (sorted by `o`, where a subject is located) tests both, the general
+/// match passing over its view rather than locating 39 subjects. A range of
+/// subjects is tested on the `posg` run, which the general match does not
+/// look up, and declines the `ref-p` run; an object set of one code is
+/// searched whole on the `posg` run and tested on the `ref-p` run.
 #[tokio::test]
 async fn keeps_the_general_match_looks_up_decline_the_run() {
     use crate::store::test_hooks::ForcedLookupTestRows;
@@ -894,7 +895,7 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
                 let some = Keep::set(subjects[1..].iter().copied());
                 let every = Keep::set(subjects.iter().copied());
                 let between = Keep::range(subjects[1]..subjects[39]);
-                cases.push((predicate, (QuadColumn::S, some), false));
+                cases.push((predicate, (QuadColumn::S, some), !reference));
                 cases.push((predicate, (QuadColumn::S, every), true));
                 cases.push((predicate, (QuadColumn::S, between), !reference));
                 cases.push((predicate, (QuadColumn::O, Keep::set([o])), true));
@@ -907,6 +908,47 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
                 };
                 assert_located_or_declined(store, &probe, located, &what).await;
             }
+        }
+    }
+}
+
+/// On a copy index's run, whose view the general match serves, a keep
+/// declines only while that match looks it up rather than passing over the
+/// view (`cheaper_than_pass`), which costs more than the run's test. Over
+/// `sub`'s 9,999 rows in `index:posg`, sorted by parent, it searches 35
+/// parents spread over the run but passes over 36 (512 rows of the pass a
+/// code, against the view's rows and 8,192 more), and locates 8 subjects but
+/// passes over 9 (2,048 a subject); the run declines the first of each
+/// and tests the second.
+#[tokio::test]
+async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(10_000);
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut nodes = Vec::new();
+        for i in 0..2_000 {
+            nodes.push(code_of(store, &format!("<http://example.org/n{i:04}>")).await);
+        }
+        let parents = |count: usize| {
+            (0..count)
+                .map(|i| nodes[i * 2_000 / count])
+                .collect::<Vec<_>>()
+        };
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        for (column, codes, located) in [
+            (QuadColumn::O, parents(35), false),
+            (QuadColumn::O, parents(36), true),
+            (QuadColumn::S, nodes[1..9].to_vec(), false),
+            (QuadColumn::S, nodes[1..10].to_vec(), true),
+        ] {
+            let what = format!("{residency}: {} codes on {column:?}", codes.len());
+            let kept = probe.clone().keep(column, Keep::set(codes));
+            assert_located_or_declined(store, &kept, located, &what).await;
         }
     }
 }

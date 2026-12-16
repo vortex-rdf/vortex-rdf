@@ -275,13 +275,15 @@ sorted by, or on the subject of a reference run, whose rows come in the
 quad table's order, which it searches (a set code by code, a range by its
 bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
 set of subjects, which it locates in the subject-sorted quad table, past
-1,024 rows a subject (`LOCATED_TEST_ROWS`). So it does for a run longer
-than a checked run is read row by row (2^23 rows, `GAP_ROWS`). Any other
-probe goes through the general match, a code slot taken as its own
-resolution (no dictionary search). Which of the two answers depends on the
-store and the probe alone, never on its window, so every window of one
-probe comes in the same order. A code past the dictionary, or one no quad
-holds at its position, matches nothing.
+1,024 rows a subject (`LOCATED_TEST_ROWS`); on a copy index's run, only
+where it looks the keep up rather than pass over the view
+(`cheaper_than_pass`), a pass costing more than the run's test. So it does
+for a run longer than a checked run is read row by row (2^23 rows,
+`GAP_ROWS`). Any other probe goes through the general match, a code slot
+taken as its own resolution (no dictionary search). Which of the two
+answers depends on the store and the probe alone, never on its window, so
+every window of one probe comes in the same order. A code past the
+dictionary, or one no quad holds at its position, matches nothing.
 
 Bound slots that are no such prefix, a bound slot after a free one
 (`(? p o g)` on `index:posg`, `(s p ? g)` or `(s ? o ?)` on the quad table),
