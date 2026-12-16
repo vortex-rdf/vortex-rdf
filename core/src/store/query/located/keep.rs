@@ -17,6 +17,7 @@
 
 use std::ops::Range;
 
+use super::plan::sorted_slot;
 use super::run::{LocatedRun, Rows, RunTable};
 use super::statistics::gap_rows;
 use crate::error::Result;
@@ -97,7 +98,15 @@ impl LocatedRun {
             if rows.is_empty() {
                 break;
             }
-            let codes = self.column(keep.slot, &rows).await?;
+            // A keep's slot is free (`keep` applies one on a bound slot), so
+            // its codes are read from the table's column, not through
+            // `column`: every read of a run calls that, and a third caller
+            // would have it called out of line on all of them.
+            let column = &self.table.columns()[keep.slot];
+            let codes = match &rows {
+                Rows::Run(run) => column.read(run.clone()).await?,
+                Rows::Ids(ids) => column.take(ids).await?,
+            };
             let admitted = rows
                 .into_ids()
                 .into_iter()
@@ -124,7 +133,7 @@ impl LocatedRun {
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64) -> bool {
         let subject = slot == QuadColumn::S.index();
         let searched = match &self.table {
-            RunTable::Sorted { sorted_slot, .. } => *sorted_slot == Some(slot),
+            RunTable::Sorted { table, .. } => sorted_slot(*table, &self.codes) == Some(slot),
             RunTable::Reference { .. } => subject,
         };
         let (lookups, per_lookup) = match keep {
@@ -158,47 +167,29 @@ impl LocatedRun {
     /// The run's positions from the first holding `keep`'s first code to the
     /// last holding its last, found by binary search in `slot`'s column,
     /// where the run is a sorted table's and `slot` the key after its bound
-    /// prefix: a range's `lo..hi`, a set's first code to its last. `None`
-    /// where the run does not sort `slot`, or a chunk declines a search.
+    /// prefix ([`sorted_slot`]): a range's `lo..hi`, a set's first code to
+    /// its last. `None` where the run does not sort `slot`, or a chunk
+    /// declines a search.
     async fn span(&self, slot: usize, keep: &Keep) -> Result<Option<Range<u64>>> {
-        let RunTable::Sorted {
-            columns,
-            sorted_slot: Some(sorted),
-            ..
-        } = &self.table
-        else {
+        let RunTable::Sorted { columns, table } = &self.table else {
             return Ok(None);
         };
-        if *sorted != slot {
+        if sorted_slot(*table, &self.codes) != Some(slot) {
             return Ok(None);
         }
-        let column = &columns[slot];
         let run = self.positions();
-        // `bounds_in` answers a code's rows: their start is where the code's
-        // first row is or would be, their end past its last.
-        let (from, to) = match keep {
-            Keep::Range(lo, hi) => {
-                let Some(from) = column.bounds_in(run.clone(), *lo).await? else {
-                    return Ok(None);
-                };
-                let Some(to) = column.bounds_in(from.start..run.end, *hi).await? else {
-                    return Ok(None);
-                };
-                (from.start, to.start)
-            }
-            Keep::Set(codes) => {
-                let (Some(&first), Some(&last)) = (codes.first(), codes.last()) else {
-                    return Ok(Some(run.start..run.start));
-                };
-                let Some(from) = column.bounds_in(run.clone(), first).await? else {
-                    return Ok(None);
-                };
-                let Some(to) = column.bounds_in(from.start..run.end, last).await? else {
-                    return Ok(None);
-                };
-                (from.start, to.end)
-            }
+        // A range's span ends where `hi`'s rows start, a set's past its last
+        // code's rows.
+        let (codes, past_last) = match keep {
+            Keep::Range(lo, hi) => ([*lo, *hi], false),
+            Keep::Set(codes) => match (codes.first(), codes.last()) {
+                (Some(&first), Some(&last)) => ([first, last], true),
+                _ => return Ok(Some(run.start..run.start)),
+            },
         };
-        Ok(Some(from..to))
+        let Some([from, to]) = columns[slot].bounds_of(run, codes).await? else {
+            return Ok(None);
+        };
+        Ok(Some(from.start..if past_last { to.end } else { to.start }))
     }
 }

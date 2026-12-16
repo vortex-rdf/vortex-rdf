@@ -29,6 +29,15 @@ const TABLES: [(StoreTable, [usize; 4]); 3] = [
     (StoreTable::Ospg, [2, 0, 1, 3]),
 ];
 
+/// The slot a run of `codes` in sorted table `table` ascends in: the key
+/// after the bound slots leading the table's order (`o` of `s p ? ?` in the
+/// quad table, `s` of `? p o ?` in `index:posg`), `None` where every slot
+/// is bound.
+pub(super) fn sorted_slot(table: StoreTable, codes: &[Option<TermCode>; 4]) -> Option<usize> {
+    let (_, order) = TABLES.iter().find(|(sorted, _)| *sorted == table)?;
+    order.iter().copied().find(|&slot| codes[slot].is_none())
+}
+
 /// The columns of the tables a located run is found in, each table's
 /// resolved on its first search and kept with its base: a file's
 /// ([`NativeStoreFile::located_tables`]) or an in-memory base's
@@ -205,7 +214,6 @@ impl VortexRdfStore {
             let table = RunTable::Sorted {
                 columns: columns.clone(),
                 table: *store_table,
-                sorted_slot: order.get(prefix).copied(),
             };
             return Ok(Some(LocatedRun::new(codes, found, table, Vec::new())));
         }
@@ -247,7 +255,6 @@ impl VortexRdfStore {
                 let table = RunTable::Sorted {
                     columns: columns.clone(),
                     table: TABLES[table].0,
-                    sorted_slot: Some(order[prefix]),
                 };
                 let located = LocatedRun::new(codes, found, table, checks);
                 if let Some(located) = admit(located, &tables).await? {

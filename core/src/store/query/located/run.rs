@@ -51,14 +51,9 @@ pub(super) struct LocatedRun {
 /// The table a [`LocatedRun`]'s positions are in.
 pub(super) enum RunTable {
     /// A sorted table: the positions are its rows, which its `(s, p, o, g)`
-    /// columns read. `sorted_slot` is the key after the run's bound prefix,
-    /// whose codes ascend over the run (`o` of `s p ? ?` in the quad table,
-    /// `s` of `? p o ?` in `index:posg`); `None` when every slot is bound.
-    Sorted {
-        columns: Columns,
-        table: StoreTable,
-        sorted_slot: Option<usize>,
-    },
+    /// columns read, ascending in the key after the run's bound prefix
+    /// ([`sorted_slot`](super::plan::sorted_slot)).
+    Sorted { columns: Columns, table: StoreTable },
     /// A reference child: `rid` lists, ascending, the quad-table row at each
     /// position, which the quad table's `(s, p, o, g)` columns (`quads`,
     /// whether or not it is sorted) read.
@@ -72,7 +67,7 @@ pub(super) enum RunTable {
 impl RunTable {
     /// The columns the run's rows are read from: the sorted table's at its
     /// positions, the quad table's at a reference run's row ids.
-    fn columns(&self) -> &Columns {
+    pub(super) fn columns(&self) -> &Columns {
         match self {
             RunTable::Sorted { columns, .. } => columns,
             RunTable::Reference { quads, .. } => quads,

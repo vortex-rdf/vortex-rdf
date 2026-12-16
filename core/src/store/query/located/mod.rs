@@ -34,7 +34,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::schema::TermCode;
-use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
+use crate::{CodeChunkStream, Probe, QuadColumn};
 use run::LocatedRun;
 
 /// Whether [`VortexRdfStore::locate_codes`] answers at all, and a probe
@@ -102,38 +102,21 @@ impl VortexRdfStore {
             && self.quads.selection.is_all()
     }
 
-    /// The located run answering `probe`: a probe binding codes alone (the
-    /// reads look its terms up first, [`coded`](Self::coded)) whose pattern
-    /// a run answers ([`locate_codes`](Self::locate_codes) says when one
-    /// does), narrowed by the probe's keeps ([`kept_run`](Self::kept_run));
-    /// `None` for any other probe, and for one with a keep the run declines.
+    /// The located run of `probe`'s pattern: a probe binding codes alone
+    /// (the reads look its terms up first, [`coded`](Self::coded)) whose
+    /// pattern a run answers ([`locate_codes`](Self::locate_codes) says when
+    /// one does); `None` for any other probe.
+    ///
+    /// Its reader narrows it by the probe's keeps in place
+    /// ([`LocatedRun::keep`]), and leaves the probe to the general match
+    /// where the run declines one. Narrowed here instead, the run would be
+    /// copied on its way to its reader on every probe, keeps or none, rather
+    /// than built where its reader keeps it.
     async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
-        let Some(pattern) = probe.code_pattern() else {
-            return Ok(None);
-        };
-        // Keeps narrow the run in `kept_run`: held here across the
-        // narrowing's searches, the run would be copied into this future's
-        // state and out on every probe, keeps or none.
-        let run = match probe.keeps.is_empty() {
-            true => self.located_run(pattern).await?,
-            false => self.kept_run(pattern, &probe.keeps).await?,
-        };
-        observe!(when run.is_some(), ProbeLocated);
-        Ok(run)
-    }
-
-    /// The located run of `pattern` narrowed by `keeps`
-    /// ([`LocatedRun::keep`]); `None` where no run answers the pattern, or
-    /// where the run declines a keep for the general match.
-    async fn kept_run(
-        &self,
-        pattern: CodePattern,
-        keeps: &[(QuadColumn, Keep)],
-    ) -> Result<Option<LocatedRun>> {
-        let Some(mut run) = self.located_run(pattern).await? else {
-            return Ok(None);
-        };
-        Ok(run.keep(keeps).await?.then_some(run))
+        match probe.code_pattern() {
+            Some(pattern) => self.located_run(pattern).await,
+            None => Ok(None),
+        }
     }
 
     /// [`count_probe`](Self::count_probe) of a probe a located run answers
@@ -144,10 +127,14 @@ impl VortexRdfStore {
         &self,
         probe: &Probe,
     ) -> Result<Option<usize>> {
-        match self.probe_run(probe).await? {
-            Some(mut run) => Ok(Some(run.count(probe.offset, probe.limit).await? as usize)),
-            None => Ok(None),
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+            return Ok(None);
         }
+        observe!(ProbeLocated);
+        Ok(Some(run.count(probe.offset, probe.limit).await? as usize))
     }
 
     /// [`probe_codes`](Self::probe_codes) of a probe a located run answers
@@ -159,10 +146,14 @@ impl VortexRdfStore {
         &self,
         probe: &Probe,
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
-        match self.probe_run(probe).await? {
-            Some(mut run) => run.window_rows(probe.offset, probe.limit).await.map(Some),
-            None => Ok(None),
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+            return Ok(None);
         }
+        observe!(ProbeLocated);
+        run.window_rows(probe.offset, probe.limit).await.map(Some)
     }
 
     /// [`probe_code_chunks`](Self::probe_code_chunks) of a probe a located
@@ -180,10 +171,19 @@ impl VortexRdfStore {
         columns: &[QuadColumn],
         batch_rows: usize,
     ) -> Result<Option<CodeChunkStream>> {
-        Ok(self
-            .probe_run(probe)
-            .await?
-            .map(|run| run.chunks(columns.to_vec(), batch_rows, probe.offset, probe.limit)))
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+            return Ok(None);
+        }
+        observe!(ProbeLocated);
+        Ok(Some(run.chunks(
+            columns.to_vec(),
+            batch_rows,
+            probe.offset,
+            probe.limit,
+        )))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed
