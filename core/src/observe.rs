@@ -214,8 +214,12 @@ pub(crate) enum Event {
     /// binary search to the keep's span.
     LocatedKeepSearched,
     /// A probe's located run declined for a keep it would have to test row
-    /// by row, for the general match to answer.
+    /// by row on more rows than a run tests, for the general match to
+    /// answer.
     LocatedKeepDeclined,
+    /// A probe's located run left keeps to test on its rows, row by row as
+    /// its blocks are read: a run of this many positions.
+    LocatedKeepTested(u64),
     /// A block of a located run's rows read, for a lookup's window or a
     /// stream's chunk: this many rows of the run, before its checks.
     LocatedBlock(u64),

@@ -4,6 +4,7 @@
 
 use super::LocatedCodes;
 use super::column::{Column, Columns};
+use super::keep::RunKeep;
 use super::statistics::Statistics;
 use crate::CodeChunkStream;
 use crate::error::Result;
@@ -34,6 +35,10 @@ pub(super) struct LocatedRun {
     /// The checks a position passes to match, in order: those reading a
     /// column of the run's own table first, then those by row id.
     pub(super) checks: Vec<Check>,
+    /// The probe's keeps left to test on the rows its checks keep
+    /// ([`kept`](Self::kept)). A run with any asks no statistics: their
+    /// zones count the checks alone.
+    pub(super) keeps: Vec<RunKeep>,
     /// What the run knows of its base's statistics: to ask, until a read
     /// needs them ([`ask_statistics`](Self::ask_statistics)); the zones of
     /// its positional checks over its table once asked, where zone maps
@@ -148,7 +153,7 @@ impl Rows {
     }
 
     /// The rows as ascending ids, a run's listed out.
-    fn into_ids(self) -> Vec<u64> {
+    pub(super) fn into_ids(self) -> Vec<u64> {
         match self {
             Rows::Run(run) => run.collect(),
             Rows::Ids(ids) => ids,
@@ -170,8 +175,16 @@ impl LocatedRun {
             positions,
             table,
             checks,
+            keeps: Vec::new(),
             statistics: Statistics::Settled,
         }
+    }
+
+    /// Whether every position of the run matches: no check, and no keep
+    /// left to test, so its length is its count and a window of it is cut
+    /// from its positions unread.
+    pub(super) fn exact(&self) -> bool {
+        self.checks.is_empty() && self.keeps.is_empty()
     }
 
     /// The run's positions in its table.
@@ -211,14 +224,22 @@ impl LocatedRun {
     }
 
     /// The rows at positions `at` of the run (not empty, within its
-    /// [`len`](Self::len)) that the checks keep, in the run's order: the
-    /// positional checks zone by zone where zones class them (none keeps
-    /// nothing, all keeps every row unread, a mixed zone checks the slots it
-    /// leaves unsettled), then the checks by row id. With no check, a sorted
-    /// run's own rows.
+    /// [`len`](Self::len)) that match, in the run's order: those its checks
+    /// keep ([`passing_checks`](Self::passing_checks)) that its keeps left
+    /// to test admit ([`kept`](Self::kept)).
     pub(super) async fn block(&self, at: Range<u64>) -> Result<Rows> {
         observe!(LocatedBlock(at.end - at.start));
         let span = self.positions.start + at.start..self.positions.start + at.end;
+        let rows = self.passing_checks(span).await?;
+        self.kept(rows).await
+    }
+
+    /// The rows at positions `span` of the run's table that the checks keep,
+    /// in the run's order: the positional checks zone by zone where zones
+    /// class them (none keeps nothing, all keeps every row unread, a mixed
+    /// zone checks the slots it leaves unsettled), then the checks by row
+    /// id. With no check, a sorted run's own rows.
+    async fn passing_checks(&self, span: Range<u64>) -> Result<Rows> {
         if self.checks.is_empty() && matches!(self.table, RunTable::Sorted { .. }) {
             return Ok(Rows::Run(span));
         }
@@ -479,7 +500,7 @@ impl LocatedRun {
 
     /// Slot `slot`'s codes at a block's `rows`: a bound slot's code repeated,
     /// a free one's read from its column ([`Column::read`], [`Column::take`]).
-    async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
+    pub(super) async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
         let read = &self.table.columns()[slot];
         Ok(match (self.codes[slot], rows) {
             (Some(code), _) => vortex_buffer::BufferMut::full(code, rows.len() as usize).freeze(),
@@ -574,7 +595,7 @@ impl LocatedRun {
             return self.zoned_window(zones, offset, limit, whole).await;
         }
         let len = self.len();
-        if self.checks.is_empty() {
+        if self.exact() {
             let w = Window::new(offset, limit).cut(len);
             let rows = match w.is_empty() {
                 // A count's window, or one past the end, reads nothing.
@@ -623,12 +644,12 @@ impl LocatedRun {
             move |(mut run, mut at, mut window, wanted)| async move {
                 run.ask_statistics().await?;
                 let len = run.len();
-                // With no check left every position matches, so the
-                // blocks before the window are passed over by their
-                // length, unread. A checked block's matches are known
-                // only by checking it, so a checked run is read from
+                // With no check or keep left every position matches, so
+                // the blocks before the window are passed over by their
+                // length, unread. A checked or kept block's matches are
+                // known only by reading it, so such a run is read from
                 // its start.
-                if run.checks.is_empty() {
+                if run.exact() {
                     at += window.pass_blocks(len - at, batch);
                 }
                 while at < len && !window.is_full() {

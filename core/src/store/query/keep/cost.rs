@@ -92,6 +92,25 @@ pub(super) fn set_is_located(codes: usize, rows: usize) -> bool {
 #[cfg(feature = "file-io")]
 pub(super) const POINT_KEEP_MAX_ROWS: usize = 4096;
 
+// ── A located run (`query/located/keep.rs`) ─────────────────────────────
+
+/// The most positions of a located run that a probe's keep is tested on
+/// row by row, after the run's checks (a keep neither on a slot the pattern
+/// binds nor applied whole by a search of the slot the run sorts): as many
+/// as a checked run's first block reads at once (`FIRST_GAP_BLOCK`,
+/// `located/run.rs`). A longer run declines, for the general match, whose
+/// keeps look their rows up where that costs less than the pass.
+pub(crate) const LOCATED_KEEP_MAX_ROWS: u64 = 4_096;
+
+/// [`LOCATED_KEEP_MAX_ROWS`], or what a test forced on this thread.
+pub(crate) fn located_keep_rows() -> u64 {
+    #[cfg(test)]
+    if let Some(rows) = crate::store::test_hooks::forced_located_keep_rows() {
+        return rows;
+    }
+    LOCATED_KEEP_MAX_ROWS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

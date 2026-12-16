@@ -11,13 +11,14 @@
 //! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
-//! keeps, its terms looked up as codes first, one dictionary search each,
-//! on a store whose rows are all in its term dictionary; and through the
-//! general match of its codes otherwise. A located run's rows that the
-//! other bound slots are checked at are checked as they are read, and
-//! nothing is kept on the store between calls: a window checks its run
-//! again, where a stream holds its position in the run and reads each row
-//! once.
+//! keeps: by a bound slot's code, by a search of the slot the run sorts, or
+//! by a test of a short run's rows. Its terms are looked up as codes first,
+//! one dictionary search each, on a store whose rows are all in its term
+//! dictionary; any other probe is answered through the general match of
+//! its codes. A located run's rows that the other bound slots are checked
+//! at, and its keeps tested at, are checked as they are read, and nothing
+//! is kept on the store between calls: a window checks its run again, where
+//! a stream holds its position in the run and reads each row once.
 //!
 //! The run itself lives in five modules: [`plan`] chooses the run that
 //! answers a pattern, [`keep`] applies a probe's keeps to it, [`run`] reads

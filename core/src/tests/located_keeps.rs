@@ -1,9 +1,10 @@
 //! A probe's keeps on the located run of its pattern: a keep on a slot the
 //! pattern binds keeps the run or nothing, by the bound code alone; one on
-//! the slot the run sorts narrows it by binary search; a term probe with
-//! keeps reads the run its codes would; and every probe with keeps answers
-//! the rows and count the general match answers for it, in every residency
-//! and under every index set.
+//! the slot the run sorts narrows it by binary search; any other is tested
+//! on a short run's rows, and a longer run takes the general match; a term
+//! probe with keeps reads the run its codes would; and every probe with
+//! keeps answers the rows and count the general match answers for it, in
+//! every residency and under every index set.
 
 use std::collections::BTreeSet;
 
@@ -218,6 +219,247 @@ async fn term_probes_with_keeps_read_the_run() {
         );
         assert_eq!(rec.count(&Event::TermResolved), 4, "{residency}: lookups");
         assert_eq!(rec.count(&Event::ProbeLocated), 2, "{residency}: the run");
+        // A term the dictionary lacks matches nothing, whatever the keeps.
+        let absent = Probe::parse(
+            Some("<http://example.org/absent>"),
+            Some(&p_term),
+            None,
+            None,
+        )
+        .unwrap()
+        .keep(QuadColumn::O, Keep::set([o]));
+        assert!(probe_rows(store, &absent).await.is_empty(), "{residency}");
+        assert_eq!(store.count_probe(&absent).await.unwrap(), 0, "{residency}");
+    }
+}
+
+/// The distinct codes `rows` hold at `slot`, ascending.
+fn slot_codes(rows: &[[TermCode; 4]], slot: usize) -> Vec<TermCode> {
+    let codes: BTreeSet<TermCode> = rows.iter().map(|row| row[slot]).collect();
+    codes.into_iter().collect()
+}
+
+/// A probe's rows, count, windows and chunks, against `want`, the unkept
+/// rows its keeps admit in their order; the events of its first read, of
+/// its rows.
+async fn assert_kept_reads(
+    store: &VortexRdfStore,
+    kept: &Probe,
+    want: &[[TermCode; 4]],
+    what: &str,
+) -> Vec<Event> {
+    let mut rec = Recorder::start();
+    assert_eq!(probe_rows(store, kept).await, want, "{what}: rows");
+    let first = rec.take();
+    assert_eq!(
+        store.count_probe(kept).await.unwrap(),
+        want.len(),
+        "{what}: count"
+    );
+    for (offset, limit) in [(0, Some(1)), (1, Some(2)), (1, None)] {
+        let window = kept.clone().window(offset, limit);
+        let end = limit.map_or(want.len(), |l| (offset + l).min(want.len()));
+        let cut = want.get(offset..end).unwrap_or_default();
+        assert_eq!(
+            probe_rows(store, &window).await,
+            cut,
+            "{what}: window {offset}, {limit:?}"
+        );
+        assert_eq!(
+            store.count_probe(&window).await.unwrap(),
+            cut.len(),
+            "{what}: count of window {offset}, {limit:?}"
+        );
+    }
+    assert_eq!(chunked_rows(store, kept, 2).await, want, "{what}: chunks");
+    first
+}
+
+/// A keep neither on a bound slot nor applied whole by a search of the slot
+/// the run sorts is tested on the run's rows, a block at a time after its
+/// checks: on a sorted run, after a wider set narrows it, beside a sorted
+/// keep, on a gap run checked on `g` and on reference runs, two on one
+/// slot, and beside a pinned one. Its rows are the unkept probe's rows it
+/// admits, in their order, window for window and chunk for chunk, and its
+/// count counts them; an empty keep beside it leaves no row.
+#[tokio::test]
+async fn tested_keeps_filter_the_run_rows() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = keep_quads();
+    for indexes in [vec![], vec![IndexType::SecondaryByReference]] {
+        let reference = !indexes.is_empty();
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+        for (residency, store) in &stores {
+            let past = store.dict_reader().unwrap().len() as TermCode + 3;
+            let all = row_list(store).await;
+            let [s, p, o, g] = all[all.len() / 2];
+            let (preds, objects, graphs) = (
+                slot_codes(&all, 1),
+                slot_codes(&all, 2),
+                slot_codes(&all, 3),
+            );
+            // The middle two of the four graphs, and two objects of seven.
+            let middle_graphs = Keep::range(graphs[1]..graphs[3]);
+            let two_objects = Keep::set([objects[1], objects[4]]);
+            let subject = CodePattern::new(Some(s), None, None, None);
+            let s_p = CodePattern::new(Some(s), Some(p), None, None);
+            let mut cases = vec![
+                // The quad table's run of `(s, p)`, sorted by `o`.
+                (s_p, vec![(QuadColumn::G, middle_graphs.clone())]),
+                (s_p, vec![(QuadColumn::G, Keep::set([g]))]),
+                // The run of `s`, sorted by `p`: a set of two predicates
+                // narrows it to their span, then is tested.
+                (subject, vec![(QuadColumn::O, two_objects.clone())]),
+                (
+                    subject,
+                    vec![(QuadColumn::P, Keep::set([preds[0], preds[2]]))],
+                ),
+                // A sorted keep and a tested one.
+                (
+                    subject,
+                    vec![
+                        (QuadColumn::G, middle_graphs.clone()),
+                        (QuadColumn::P, Keep::range(p..p + 1)),
+                    ],
+                ),
+                // Two on one slot, and a pinned one beside a tested one.
+                (
+                    subject,
+                    vec![
+                        (QuadColumn::O, two_objects.clone()),
+                        (QuadColumn::O, Keep::range(objects[1]..objects[2])),
+                    ],
+                ),
+                (
+                    s_p,
+                    vec![
+                        (QuadColumn::P, Keep::set([p])),
+                        (QuadColumn::G, middle_graphs.clone()),
+                    ],
+                ),
+                // The gap run `(s ? ? g)`, checked on `g`.
+                (
+                    CodePattern::new(Some(s), None, None, Some(g)),
+                    vec![(QuadColumn::O, Keep::set([o]))],
+                ),
+            ];
+            if reference {
+                // `index:ref-p`'s run of `p`, alone and checked on `g`, and
+                // `index:ref-o`'s of `o`.
+                let later_subjects = Keep::range(s..past);
+                cases.push((
+                    CodePattern::new(None, Some(p), None, None),
+                    vec![(QuadColumn::S, later_subjects.clone())],
+                ));
+                cases.push((
+                    CodePattern::new(None, Some(p), None, Some(g)),
+                    vec![(QuadColumn::S, later_subjects)],
+                ));
+                cases.push((
+                    CodePattern::new(None, None, Some(o), None),
+                    vec![(QuadColumn::G, middle_graphs.clone())],
+                ));
+            }
+            for (pattern, keeps) in cases {
+                let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
+                let probe = Probe::from(pattern);
+                let unkept = probe_rows(store, &probe).await;
+                let kept = Probe { keeps, ..probe };
+                let want = admitted(&unkept, &kept.keeps);
+                assert!(
+                    !want.is_empty() && want.len() < unkept.len(),
+                    "{what}: the keeps keep some of the run's {} rows",
+                    unkept.len()
+                );
+                let first = assert_kept_reads(store, &kept, &want, &what).await;
+                let count = |pick: fn(&Event) -> bool| first.iter().filter(|e| pick(e)).count();
+                assert_eq!(
+                    count(|event| *event == Event::ProbeLocated),
+                    1,
+                    "{what}: the run"
+                );
+                assert_eq!(
+                    count(|event| matches!(event, Event::LocatedKeepTested(_))),
+                    1,
+                    "{what}: tested"
+                );
+                let empty = kept.keep(QuadColumn::S, Keep::set([]));
+                assert!(probe_rows(store, &empty).await.is_empty(), "{what}");
+                assert_eq!(store.count_probe(&empty).await.unwrap(), 0, "{what}");
+            }
+        }
+    }
+}
+
+/// A keep left to test on a run longer than a run tests row by row declines
+/// the probe to the general match, which answers it; a run no longer than
+/// that, at its narrowest, tests it. With the cap at 8 rows: `s`'s 12 rows
+/// decline, the span of two of its predicates' 8 rows is tested, and so are
+/// `(s, p)`'s 4, and `s`'s narrowed to one predicate's.
+#[tokio::test]
+async fn long_runs_with_tested_keeps_take_the_general_match() {
+    use crate::store::test_hooks::ForcedLocatedKeepRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _cap = ForcedLocatedKeepRows::set(8);
+    let quads = keep_quads();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![]).await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let [s, p, _, g] = all[all.len() / 2];
+        let preds = slot_codes(&all, 1);
+        let subject = CodePattern::new(Some(s), None, None, None);
+        let on_g = (QuadColumn::G, Keep::set([g]));
+        for (pattern, keeps, tested) in [
+            (subject, vec![on_g.clone()], false),
+            (
+                subject,
+                vec![(QuadColumn::P, Keep::set([preds[0], preds[2]]))],
+                false,
+            ),
+            (
+                subject,
+                vec![(QuadColumn::P, Keep::set([preds[0], preds[1]]))],
+                true,
+            ),
+            (
+                CodePattern::new(Some(s), Some(p), None, None),
+                vec![on_g.clone()],
+                true,
+            ),
+            (
+                subject,
+                vec![on_g.clone(), (QuadColumn::P, Keep::range(p..p + 1))],
+                true,
+            ),
+        ] {
+            let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
+            let probe = Probe {
+                keeps,
+                ..Probe::from(pattern)
+            };
+            let want = general_rows(store, &probe).await;
+            assert!(!want.is_empty(), "{what}: the keeps keep a row");
+            let rec = Recorder::start();
+            let got = probe_rows(store, &probe).await;
+            assert_eq!(got.len(), want.len(), "{what}: rows");
+            assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), want, "{what}");
+            assert_eq!(
+                store.count_probe(&probe).await.unwrap(),
+                want.len(),
+                "{what}: count"
+            );
+            let located = rec.count(&Event::ProbeLocated);
+            let declined = rec.count(&Event::LocatedKeepDeclined);
+            match tested {
+                true => assert_eq!((located, declined), (2, 0), "{what}: tested"),
+                false => assert_eq!((located, declined), (0, 2), "{what}: declined"),
+            }
+        }
     }
 }
 

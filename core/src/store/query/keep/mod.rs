@@ -11,10 +11,12 @@
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
 //! the rows the pending filter leaves. A served view's keep stays served
-//! (`query/served/keep.rs`). Every keep that locates its rows by binary
-//! search searches through one handle, whichever backend holds the column
-//! ([`SortedColumn`]), and every rule that weighs a lookup against the pass
-//! is in `cost.rs`.
+//! (`query/served/keep.rs`). Every keep on a view that locates its rows by
+//! binary search searches through one handle, whichever backend holds the
+//! column ([`SortedColumn`]), and every rule that weighs a lookup against
+//! the pass is in `cost.rs`. A [`Probe`](crate::Probe)'s keeps are applied
+//! to the located run of its pattern where one answers it
+//! (`query/located/keep.rs`), through the run's own columns.
 
 pub(crate) mod cost;
 #[cfg(feature = "file-io")]

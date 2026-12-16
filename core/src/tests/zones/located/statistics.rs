@@ -419,3 +419,80 @@ async fn first_page_reads_the_first_block_before_statistics() {
         }
     }
 }
+
+/// A run whose keeps are tested row by row asks no statistics and counts
+/// the rows its keeps admit: the zones count the checks alone, which a keep
+/// narrows further. `(hub ? ? g1)`, a gap run of 40,000 rows checked on
+/// `g`, with a keep on its objects (not the `p` it sorts), the cap on a
+/// tested run lifted past it: its count is the general match's, and its
+/// pages and rows are the unkept run's that the keep admits, zones on and
+/// off.
+#[tokio::test]
+async fn tested_runs_ask_no_statistics() {
+    use crate::store::test_hooks::ForcedLocatedKeepRows;
+    use crate::{CodePattern, Keep, QuadColumn};
+
+    if !locate_enabled() {
+        return;
+    }
+    let _cap = ForcedLocatedKeepRows::set(u64::MAX);
+    let (_dir, path) = zone_file(ZoneFile::new(Graphs::Alternating, IndexConfig::NoIndex)).await;
+    let store = &VortexRdfStore::from_file(&path).await.unwrap();
+    let hub = code_of(store, "<http://example.org/hub>").await;
+    let g1 = code_of(store, "<http://example.org/g1>").await;
+    let first = code_of(store, "\"o00000\"").await;
+    let middle = code_of(store, &format!("\"o{:05}\"", RUN / 2)).await;
+    let pattern = CodePattern::new(Some(hub), None, None, Some(g1));
+    let keep = Keep::range(first..middle);
+    let probe = &Probe::from(pattern).keep(QuadColumn::O, keep.clone());
+    let unkept = code_rows::<4>(
+        &store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap(),
+    );
+    let want: Vec<[TermCode; 4]> = unkept
+        .into_iter()
+        .filter(|row| keep.admits(row[2]))
+        .collect();
+    // Graph 1 holds every fourth row, and the keep the first half's.
+    assert_eq!(want.len(), RUN / 8, "the rows the keep admits");
+    let general = store.run_probe(probe).await.unwrap().size().await.unwrap();
+    assert_eq!(general, want.len(), "the general match's count");
+
+    let count = || async { store.count_probe(probe).await.unwrap() };
+    let (got, rec) = zones_agree("the count", count).await;
+    assert_eq!(got, want.len(), "the count");
+    assert_eq!(
+        rec.count(&Event::ProbeLocated),
+        1,
+        "the count reads the run"
+    );
+    assert_eq!(statistics_asked(&rec), 0, "the count asks no statistics");
+    drop(rec);
+    for offset in [0, 64, want.len() - 10] {
+        let page = || async {
+            code_rows::<4>(
+                &store
+                    .probe_codes(&probe.clone().window(offset, Some(64)))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (rows, rec) = zones_agree(&format!("the page at {offset}"), page).await;
+        let end = (offset + 64).min(want.len());
+        assert_eq!(rows, want[offset..end], "the page at {offset}");
+        assert_eq!(statistics_asked(&rec), 0, "the page at {offset} asks none");
+    }
+    let rows = || async {
+        code_rows::<4>(
+            &store
+                .probe_codes(&probe.clone().window(0, None))
+                .await
+                .unwrap(),
+        )
+    };
+    let (rows, rec) = zones_agree("the rows", rows).await;
+    assert_eq!(rows, want, "the rows");
+    assert_eq!(statistics_asked(&rec), 0, "the rows ask none");
+}
