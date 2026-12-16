@@ -269,19 +269,19 @@ at 8 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
 taken as spread evenly over the run; any other keep is tested on the
 run's rows as they are read, after its checks. The general match takes
-the probe instead where it looks a keep's rows up for less than that test
-costs (never once a set is listed, whose rows it would test at every row
-of its view): a keep on the slot the run is sorted by, or on the subject
-of a reference run, whose rows come in the quad table's order, which it
-searches (a set code by code, a range by its bounds), past 64 rows of the
-run a search (`SEARCHED_TEST_ROWS`); and a set of subjects, which it
-locates in the subject-sorted quad table, past 1,024 rows a subject
-(`LOCATED_TEST_ROWS`). So it does for a run longer than a checked run is
-read row by row (2^23 rows, `GAP_ROWS`). Any other probe goes through the
-general match, a code slot taken as its own resolution (no dictionary
-search). Which of the two answers depends on the store and the probe
-alone, so every window of one probe comes in the same order. A code past
-the dictionary, or one no quad holds at its position, matches nothing.
+the probe instead, before any set is listed, where it looks a keep's rows
+up for less than the run's test costs: a keep on the slot the run is
+sorted by, or on the subject of a reference run, whose rows come in the
+quad table's order, which it searches (a set code by code, a range by its
+bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
+set of subjects, which it locates in the subject-sorted quad table, past
+1,024 rows a subject (`LOCATED_TEST_ROWS`). So it does for a run longer
+than a checked run is read row by row (2^23 rows, `GAP_ROWS`). Any other
+probe goes through the general match, a code slot taken as its own
+resolution (no dictionary search). Which of the two answers depends on the
+store and the probe alone, never on its window, so every window of one
+probe comes in the same order. A code past the dictionary, or one no quad
+holds at its position, matches nothing.
 
 Bound slots that are no such prefix, a bound slot after a free one
 (`(? p o g)` on `index:posg`, `(s p ? g)` or `(s ? o ?)` on the quad table),

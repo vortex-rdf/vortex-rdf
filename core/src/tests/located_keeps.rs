@@ -723,6 +723,53 @@ async fn listing_weighs_the_rows_a_window_reaches() {
     }
 }
 
+/// Which path answers a probe never depends on its window, so every window
+/// of it comes in the same order: a run the general match takes unlisted
+/// declines for a short window, which passes the listing up, and so for
+/// the whole read, which would list. Over `sub`'s 9,999 rows, kept to the
+/// 48 parents' 240, the run declines past 1,000 gap rows, and beside a set
+/// of 100 subjects, which the general match searches for less than the
+/// run's test.
+#[tokio::test]
+async fn the_window_never_chooses_the_path() {
+    use crate::store::test_hooks::{ForcedGapRows, ForcedListingTestRows};
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((100, 1));
+    let quads = tree_quads(10_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let (mut parents, mut subjects) = (Vec::new(), Vec::new());
+        for i in 0..48 {
+            let spelling = format!("<http://example.org/n{:04}>", i * 41);
+            parents.push(code_of(store, &spelling).await);
+        }
+        for i in 1..=100 {
+            let spelling = format!("<http://example.org/n{i:04}>");
+            subjects.push(code_of(store, &spelling).await);
+        }
+        let kept = Probe::from(CodePattern::new(None, Some(sub), None, None))
+            .keep(QuadColumn::O, Keep::set(parents));
+        let beside = kept.clone().keep(QuadColumn::S, Keep::set(subjects));
+        for (probe, gap, rows) in [(kept, Some(1_000), 240), (beside, None, 5)] {
+            let _gap = gap.map(ForcedGapRows::set);
+            for limit in [None, Some(1)] {
+                let what = format!("{residency}: {:?}, limit {limit:?}", probe.keeps);
+                let rec = Recorder::start();
+                let got = probe_rows(store, &probe.clone().window(0, limit)).await;
+                assert_eq!(got.len(), limit.unwrap_or(rows), "{what}: rows");
+                let runs = rec.count(&Event::ProbeLocated);
+                let declined = rec.count(&Event::LocatedKeepDeclined);
+                assert_eq!((runs, declined), (0, 1), "{what}: declined");
+            }
+        }
+    }
+}
+
 /// A set built as `Keep::Set` with a code twice lists each of its rows
 /// once: the rows and count are the set of the code once's.
 #[tokio::test]

@@ -8,13 +8,14 @@
 //! its codes' own runs where those cost less than the test, which a window
 //! ends at its last row ([`listed`](LocatedRun::listed)); any other keep is
 //! tested on the run's rows as its blocks are read
-//! ([`kept`](LocatedRun::kept)). The run declines, for the general match, a
-//! keep that match looks up for less than the test costs: one on the slot
-//! the run sorts, which it searches, or a set of subjects, which it locates
-//! in the base, sorted by subject ([`lookups_cost_less`]). So does a run
-//! longer than a checked run is read row by row ([`GAP_ROWS`]). A run whose
-//! keeps are tested still has its checks decided by its base's statistics,
-//! but counts the rows it reads: a zone's count is of the checks alone.
+//! ([`kept`](LocatedRun::kept)). Before any set is listed, the run
+//! declines, for the general match, a keep that match looks up for less
+//! than the test costs: one on the slot the run sorts, which it searches,
+//! or a set of subjects, which it locates in the base, sorted by subject
+//! ([`lookups_cost_less`]). So does a run longer than a checked run is read
+//! row by row ([`GAP_ROWS`]). A run whose keeps are tested still has its
+//! checks decided by its base's statistics, but counts the rows it reads: a
+//! zone's count is of the checks alone.
 //!
 //! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
@@ -44,17 +45,18 @@ impl LocatedRun {
     /// a bound slot leaves the run as it is or no row, by the bound code
     /// alone; one on the slot the run sorts narrows it to the keep's span
     /// by binary search ([`searched`](Self::searched)), which applies a
-    /// range, or a set of one code, whole; a set on the other reference
-    /// slot of a reference run turns it into the rows its codes list in
-    /// `store`'s index of that slot ([`listed`](Self::listed)), where they
-    /// cost less than the test of the rows a window reaching `reach` of the
-    /// run's matches reads (`usize::MAX`: all of them). Every other keep is
-    /// left to test on the run's rows as its blocks are read
-    /// ([`kept`](Self::kept)), the statistics still deciding the run's
-    /// checks. `false` declines, for the general match, a run left with a
-    /// keep that match looks up for less ([`looked_up`](Self::looked_up)),
-    /// or longer, once every keep has narrowed it, than a checked run is
-    /// read row by row ([`gap_rows`]).
+    /// range, or a set of one code, whole. `false` then declines, for the
+    /// general match, a run left with a keep that match looks up for less
+    /// ([`looked_up`](Self::looked_up)), or longer than a checked run is
+    /// read row by row ([`gap_rows`]): decided before any listing, by the
+    /// store and the probe alone, never by its window. A run that answers
+    /// turns a set on the other reference slot of a reference run into the
+    /// rows its codes list in `store`'s index of that slot
+    /// ([`listed`](Self::listed)), where they cost less than the test of
+    /// the rows a window reaching `reach` of the run's matches reads
+    /// (`usize::MAX`: all of them). Every other keep is left to test on the
+    /// run's rows as its blocks are read ([`kept`](Self::kept)), the
+    /// statistics still deciding the run's checks.
     pub(super) async fn keep(
         &mut self,
         store: &VortexRdfStore,
@@ -74,9 +76,7 @@ impl LocatedRun {
                 if !keep.admits(code) {
                     self.clear_rows();
                 }
-            } else if !self.searched(slot, keep).await?
-                && !self.listed(store, slot, keep, reach).await?
-            {
+            } else if !self.searched(slot, keep).await? {
                 tested.push((slot, keep));
             }
         }
@@ -91,6 +91,16 @@ impl LocatedRun {
         {
             observe!(LocatedKeepDeclined);
             return Ok(false);
+        }
+        let mut left = Vec::with_capacity(tested.len());
+        for (slot, keep) in tested {
+            if !self.listed(store, slot, keep, reach).await? {
+                left.push((slot, keep));
+            }
+        }
+        let (tested, rows) = (left, self.len());
+        if tested.is_empty() || rows == 0 {
+            return Ok(true);
         }
         observe!(LocatedKeepTested(rows));
         let rows = usize::try_from(rows).unwrap_or(usize::MAX);
@@ -144,8 +154,8 @@ impl LocatedRun {
     /// so a decline costs the run's test, never more than the general
     /// match); and a set of subjects, which it locates in the base, sorted
     /// by subject ([`LOCATED_TEST_ROWS`] a code). Any other keep it tests at
-    /// every row, as the run does. A listed run declines none: the general
-    /// match would test the keep it listed at every row of its view.
+    /// every row, as the run does. It is asked before any set is listed
+    /// ([`keep`](Self::keep)), so never of a listed run.
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64) -> bool {
         let subject = slot == QuadColumn::S.index();
         let searched = match &self.table {
