@@ -225,24 +225,28 @@ impl LocatedRun {
 
     /// The rows at positions `at` of the run (not empty, within its
     /// [`len`](Self::len)) that match, in the run's order: those its checks
-    /// keep ([`passing_checks`](Self::passing_checks)) that its keeps left
-    /// to test admit ([`kept`](Self::kept)).
+    /// keep (with no check, a sorted run's own positions, unread; otherwise
+    /// [`passing_checks`](Self::passing_checks)) that its keeps left to test
+    /// admit ([`kept`](Self::kept)).
     pub(super) async fn block(&self, at: Range<u64>) -> Result<Rows> {
         observe!(LocatedBlock(at.end - at.start));
         let span = self.positions.start + at.start..self.positions.start + at.end;
-        let rows = self.passing_checks(span).await?;
+        let rows = match (&self.table, self.checks.is_empty()) {
+            (RunTable::Sorted { .. }, true) => Rows::Run(span),
+            _ => Rows::Ids(self.passing_checks(span).await?),
+        };
+        if self.keeps.is_empty() {
+            return Ok(rows);
+        }
         self.kept(rows).await
     }
 
-    /// The rows at positions `span` of the run's table that the checks keep,
-    /// in the run's order: the positional checks zone by zone where zones
-    /// class them (none keeps nothing, all keeps every row unread, a mixed
-    /// zone checks the slots it leaves unsettled), then the checks by row
-    /// id. With no check, a sorted run's own rows.
-    async fn passing_checks(&self, span: Range<u64>) -> Result<Rows> {
-        if self.checks.is_empty() && matches!(self.table, RunTable::Sorted { .. }) {
-            return Ok(Rows::Run(span));
-        }
+    /// The row ids at positions `span` of the run's table that the checks
+    /// keep, in the run's order: the positional checks zone by zone where
+    /// zones class them (none keeps nothing, all keeps every row unread, a
+    /// mixed zone checks the slots it leaves unsettled), then the checks by
+    /// row id.
+    async fn passing_checks(&self, span: Range<u64>) -> Result<Vec<u64>> {
         let mut rows = match self.zones() {
             None => self.checked_rows(span, self.positional_bits()).await?,
             Some(zones) => {
@@ -275,7 +279,7 @@ impl LocatedRun {
                 rows = self.by_id(check, other.as_ref(), rows).await?;
             }
         }
-        Ok(Rows::Ids(rows))
+        Ok(rows)
     }
 
     /// The rows at the positions of `span` (contiguous) that pass every

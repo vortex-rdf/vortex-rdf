@@ -34,7 +34,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::schema::TermCode;
-use crate::{CodeChunkStream, Probe, QuadColumn};
+use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
 use run::LocatedRun;
 
 /// Whether [`VortexRdfStore::locate_codes`] answers at all, and a probe
@@ -105,18 +105,35 @@ impl VortexRdfStore {
     /// The located run answering `probe`: a probe binding codes alone (the
     /// reads look its terms up first, [`coded`](Self::coded)) whose pattern
     /// a run answers ([`locate_codes`](Self::locate_codes) says when one
-    /// does), narrowed by the probe's keeps ([`LocatedRun::keep`]); `None`
-    /// for any other probe, and for one with a keep the run declines.
+    /// does), narrowed by the probe's keeps ([`kept_run`](Self::kept_run));
+    /// `None` for any other probe, and for one with a keep the run declines.
     async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
         let Some(pattern) = probe.code_pattern() else {
             return Ok(None);
         };
+        // Keeps narrow the run in `kept_run`: held here across the
+        // narrowing's searches, the run would be copied into this future's
+        // state and out on every probe, keeps or none.
+        let run = match probe.keeps.is_empty() {
+            true => self.located_run(pattern).await?,
+            false => self.kept_run(pattern, &probe.keeps).await?,
+        };
+        observe!(when run.is_some(), ProbeLocated);
+        Ok(run)
+    }
+
+    /// The located run of `pattern` narrowed by `keeps`
+    /// ([`LocatedRun::keep`]); `None` where no run answers the pattern, or
+    /// where the run declines a keep for the general match.
+    async fn kept_run(
+        &self,
+        pattern: CodePattern,
+        keeps: &[(QuadColumn, Keep)],
+    ) -> Result<Option<LocatedRun>> {
         let Some(mut run) = self.located_run(pattern).await? else {
             return Ok(None);
         };
-        let answers = run.keep(&probe.keeps).await?;
-        observe!(when answers, ProbeLocated);
-        Ok(answers.then_some(run))
+        Ok(run.keep(keeps).await?.then_some(run))
     }
 
     /// [`count_probe`](Self::count_probe) of a probe a located run answers
