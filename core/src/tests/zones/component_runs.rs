@@ -368,10 +368,10 @@ async fn capped_counts_never_exceed_their_limit() {
 }
 
 /// By reference, the first page of `(? type ? g1)` on `Graphs::Alternating`
-/// and its ASK (a count capped at one) count the run's zones only until the
-/// page fills or the cap is met: the run's part of its first zone, a quarter
-/// of whose rows are graph 1's, fills both, so no other zone is counted.
-/// Both answer as with zones off.
+/// and its ASK (a count capped at one), through the general match, count
+/// the run's zones only until the page fills or the cap is met: the run's
+/// part of its first zone, a quarter of whose rows are graph 1's, fills
+/// both, so no other zone is counted. Both answer as with zones off.
 #[tokio::test]
 async fn component_first_pages_count_their_first_zone_alone() {
     let store = built_store(
@@ -400,7 +400,7 @@ async fn component_first_pages_count_their_first_zone_alone() {
         "the page: the first zone's part counted alone"
     );
     drop(rec);
-    let count = || async { store.count_probe(&ask).await.unwrap() };
+    let count = || async { store.matched_count(&ask).await.unwrap() };
     let (count, rec) = zones_agree("ASK", count).await;
     assert_eq!(count, 1, "ASK: capped at one");
     assert_eq!(

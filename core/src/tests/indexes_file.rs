@@ -782,7 +782,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
 /// none — point-read inside the point-read cap and taken by a range scan
 /// beyond it, under a cap of [`NARROW_CAP`] rows, which the fixture's runs
 /// straddle. What the run's width cannot answer (a residual term) reads the
-/// run.
+/// run in the general match.
 #[tokio::test]
 async fn test_reference_index_window_reads_only_its_rows() {
     use crate::store::Probe;
@@ -849,12 +849,18 @@ async fn test_reference_index_window_reads_only_its_rows() {
     )
     .await;
 
-    // What the run's width cannot answer reads the run: a residual term
-    // leaves the object's 129 ids to be filtered by the predicate.
+    // What the run's width cannot answer reads the run in the general match:
+    // a residual term leaves the object's 129 ids to be filtered by the
+    // predicate (the probe itself takes the located run, as a probe with no
+    // keep does).
     let reads = || store.debug_located_rid_reads().unwrap();
-    let before = reads();
     let both = Probe::new(None, Some(p1.clone()), Some(o2.clone()), None);
-    assert_eq!(store.count_many(&[both]).await.unwrap(), vec![43]);
+    assert_eq!(
+        store.count_many(std::slice::from_ref(&both)).await.unwrap(),
+        vec![43]
+    );
+    let before = reads();
+    assert_eq!(store.matched_count(&both).await.unwrap(), 43);
     assert_eq!(reads() - before, 129);
 }
 
@@ -1193,11 +1199,12 @@ async fn test_reference_index_runs_at_the_children_edges() {
 }
 
 /// With named graphs the graph term is the one a reference index's keys do
-/// not cover: a predicate-only or object-only count is the located run's
-/// width while the graph is free. Once the pattern binds one, a file count
-/// goes through the run's ids, and an in-memory one (zones on) checks the
-/// graph inside the run's component, its ids still pending. The counts and
-/// windows are the row path's either way, on both backends.
+/// not cover: a predicate-only or object-only count through the general
+/// match is the located run's width while the graph is free. Once the
+/// pattern binds one, a file count goes through the run's ids, and an
+/// in-memory one (zones on) checks the graph inside the run's component, its
+/// ids still pending. The counts and windows are the row path's either way,
+/// on both backends, a probe's included.
 #[tokio::test]
 async fn test_reference_index_counts_with_named_graphs() {
     use crate::store::{IdsNeed, Probe};
@@ -1265,8 +1272,11 @@ async fn test_reference_index_counts_with_named_graphs() {
                 );
                 assert_eq!(counted.size().await.unwrap(), want, "{label}");
                 let probe = Probe::new(None, p.cloned(), o.cloned(), graph.cloned());
-                let before = store.debug_located_rid_reads();
                 assert_eq!(store.count_probe(&probe).await.unwrap(), want, "{label}");
+                // The general match's count, which a probe takes where no
+                // located run answers it.
+                let before = store.debug_located_rid_reads();
+                assert_eq!(store.matched_count(&probe).await.unwrap(), want, "{label}");
                 if let Some(before) = before {
                     let read = store.debug_located_rid_reads().unwrap() - before;
                     assert_eq!(read, if graph.is_none() { 0 } else { run }, "{label}");

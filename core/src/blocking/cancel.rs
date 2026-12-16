@@ -72,6 +72,11 @@ impl Token {
 /// that has completed is returned whatever the token says since. A task the
 /// runtime aborts ends the same way. A panic in `fut` is re-raised on the
 /// calling thread.
+///
+/// Inlined into its callers, so that `fut` is built where the pull pins it.
+/// Compiled on its own, the pull copied each caller's future on every call:
+/// about 500 instructions, 4–7% of a small search through the Java binding.
+#[inline]
 pub fn pull<T, F>(runtime: &Runtime, token: Option<&Token>, fut: F) -> Result<T>
 where
     F: Future<Output = Result<T>> + Send + 'static,

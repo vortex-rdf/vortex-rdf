@@ -196,3 +196,40 @@ async fn test_only_a_wide_pending_view_chains_as_one_match() {
     // Every layout's copy index, in memory and on file.
     assert_eq!(pending_views, 6);
 }
+
+/// A term probe that binds the pending view's own role to its term again is
+/// one match of both patterns as well, counted or read. A pending view is
+/// never one a located run reads, so the probe's terms stay terms, as the
+/// view's pattern spells them, and its window of codes is the one its
+/// view's (`run_probe`'s) codes give.
+#[tokio::test]
+async fn test_a_term_probe_rebinding_a_pending_role_chains_as_one_match() {
+    let (_dirs, stores) = wide_chain_stores().await;
+    let (p1, o1) = (iri("p1"), plain_literal("o1"));
+    let mut pending_code_views = 0;
+    for (tag, store) in stores {
+        let by_p = matched_view(&store, None, Some(&p1), None, None).await;
+        let pending = selection_pending(&by_p);
+        let rec = Recorder::start();
+        let probe = Probe::new(None, Some(p1.clone()), Some(o1.clone()), None);
+        assert_eq!(by_p.count_probe(&probe).await.unwrap(), 220, "{tag}");
+        assert_eq!(
+            rec.count(&Event::ChainMerged),
+            usize::from(pending),
+            "{tag}"
+        );
+        if !by_p.is_code_view() {
+            continue;
+        }
+        pending_code_views += usize::from(pending);
+        let first = Probe::new(None, Some(p1.clone()), None, None).window(0, Some(1));
+        let view = by_p.run_probe(&first).await.unwrap();
+        assert_eq!(
+            by_p.probe_codes(&first).await.unwrap(),
+            view.code_columns_gathered().await.unwrap(),
+            "{tag}"
+        );
+    }
+    // The Dictionary layout's copy index, in memory and on file.
+    assert_eq!(pending_code_views, 2);
+}

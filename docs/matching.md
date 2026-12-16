@@ -589,12 +589,13 @@ Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the live rows they
 need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L169)). The
-bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe` with
-a limit) go through these: an ASK over a pattern every zone holds compares the
-first piece, not the store; the first piece is above the typed residual's
-caps, so the mask scan compares it.
+bindings' ASK (`count_probe` at a limit of one, where no located run answers
+it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
+pattern every zone holds compares the first piece, not the store; the first
+piece is above the typed residual's caps, so the mask scan compares it.
 
-A count without a limit (`size`, through `count_probe` too) counts a
+A count without a limit (`size`, through `count_probe` too where no located
+run answers it) counts a
 compare not yet run zone by zone
 ([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L381)): a
 "none" zone counts nothing, an "all" zone its selected live rows, and a mixed
@@ -1647,7 +1648,10 @@ bounded cache of rebuilt windows
 decodes a batch of codes in any order, with repeats, a file-backed one reading
 each window that holds a code once; `decode_many_with(codes, visit)` hands every
 position its term, borrowed for the call, instead of building a `String` per
-position.
+position. `decode_terms_with(codes, visit)` visits the same positions in the
+same order with the `oxrdf::Term` each spelling names, read as `quads()` reads
+the store's spellings; the default graph's code names no term and is an
+`InvalidInput` error.
 `filter_codes(&TermPredicate, codes)` evaluates the predicate over the
 *candidate* codes a query produced — sorted and unique — and answers
 `(passed, undecided)`, both subsets of the candidates; a candidate in

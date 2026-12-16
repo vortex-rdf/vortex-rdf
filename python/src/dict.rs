@@ -5,6 +5,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::PyString;
 use vortex_rdf_core::VortexRdfError as CoreError;
 use vortex_rdf_core::{CaseMap, DictReader, TermCode, TermPredicate, TextOptions, distinct_codes};
@@ -19,13 +20,24 @@ use crate::{detached, py_err};
 /// at a position or in a keep it matches nothing.
 pub(crate) const ABSENT: TermCode = i64::MAX as TermCode;
 
+/// The longest batch [`TermDict::encode_many`] answers in place on a
+/// resident dictionary, the GIL held, as [`TermDict::encode`] answers one
+/// term. That spares a detached call's GIL release and `block_on`, some
+/// 1,200 instructions: a tenth of a one-term batch's cost, under 0.3% of a
+/// 64-term one's. A longer batch releases the GIL, so other threads run
+/// while it is looked up.
+const ENCODE_IN_PLACE_MAX: usize = 64;
+
 /// An immutable handle on a store's term dictionary, resident or left in
 /// its file. Decodes term codes to their N-Triples strings. A handle on a
 /// file-backed dictionary keeps the file's mapping alive.
 ///
-/// A file-backed handle answers every call by reading the dictionary child
-/// (through a bounded cache of rebuilt windows), GIL released, on the
-/// bindings' runtime; a resident one answers in place.
+/// A file-backed handle answers every lookup by reading the dictionary
+/// child (through a bounded cache of rebuilt windows), GIL released, on the
+/// bindings' runtime. A resident one answers from memory: `decode`,
+/// `encode` and an `encode_many` of up to 64 terms in place, the GIL held;
+/// `decode_many`, `filter_codes`, `prefix_range`, `lower_bound` and a
+/// longer `encode_many` GIL-released.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermDict {
     pub(crate) reader: DictReader,
@@ -119,18 +131,26 @@ impl TermDict {
         Ok(code.unwrap_or(ABSENT))
     }
 
-    /// [`encode`](Self::encode) over a sequence of terms, in order, in one
-    /// GIL-released call. A malformed term raises `ValueError` before any
-    /// lookup.
-    fn encode_many(&self, py: Python<'_>, terms: Vec<String>) -> PyResult<Vec<TermCode>> {
-        detached(py, || async {
-            let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-            let codes = self.reader.encode_many(&refs).await?;
-            Ok(codes
-                .into_iter()
-                .map(|code| code.unwrap_or(ABSENT))
-                .collect())
-        })
+    /// [`encode`](Self::encode) over a sequence of terms, in order. A
+    /// resident dictionary answers a batch of up to 64
+    /// ([`ENCODE_IN_PLACE_MAX`]) terms in place, the GIL held, as `encode`
+    /// answers one term; a longer batch, and any batch on a file-backed
+    /// dictionary, is encoded in one GIL-released call. The terms are read
+    /// where their `str`s hold them, not copied. A malformed term raises
+    /// `ValueError`, and a term with no UTF-8 form (a lone surrogate)
+    /// `UnicodeEncodeError`.
+    fn encode_many(&self, py: Python<'_>, terms: Vec<PyBackedStr>) -> PyResult<Vec<TermCode>> {
+        let terms: Vec<&str> = terms.iter().map(|term| &**term).collect();
+        let codes = match self.reader.snapshot() {
+            Some(snapshot) if terms.len() <= ENCODE_IN_PLACE_MAX => {
+                snapshot.encode_many(&terms).map_err(py_err)?
+            }
+            _ => detached(py, || self.reader.encode_many(&terms))?,
+        };
+        Ok(codes
+            .into_iter()
+            .map(|code| code.unwrap_or(ABSENT))
+            .collect())
     }
 
     /// `kind` over the candidate `codes`: `(passed, undecided)`, both

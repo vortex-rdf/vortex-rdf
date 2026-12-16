@@ -1,9 +1,13 @@
 //! The dictionary handle ([`DictReader`]) under both residencies, with the
-//! spelling-tolerant encoder and the byte-order range probes it carries.
+//! spelling-tolerant encoder, the byte-order range probes it carries and its
+//! decode to oxrdf terms.
 
+use super::escaping::escaped_literal_cases;
 use super::*;
 use crate::store::{CaseMap, DictReader, TermPredicate, TextOptions};
 use oxrdf::{BlankNode, Literal};
+use std::collections::HashSet;
+use std::str::FromStr;
 
 /// Quads mixing every term kind the dictionary sorts: IRIs, blank nodes,
 /// plain, language-tagged and typed literals, a named graph beside the
@@ -150,12 +154,11 @@ fn snapshot_visited(
     (terms, visits)
 }
 
-/// The visitor delivers every position once with the term `decode_many`
-/// returns for it — any order, repeats, out-of-range codes, empty — through
-/// the reader and through the snapshot's synchronous twin.
-async fn assert_visitor_matches_decode_many(reader: &DictReader, oracle: &DictSnapshot, tag: &str) {
-    let len = reader.len() as TermCode;
-    // A fixed pseudo-random batch: many repeats, a tenth out of range.
+/// The batches of codes the visitors are driven with, for a dictionary of
+/// `len` terms: empty, out of range only, a mix with repeats, every code in
+/// reverse, and a fixed pseudo-random batch with many repeats, a tenth out
+/// of range.
+fn visit_batches(len: TermCode) -> [Vec<TermCode>; 6] {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let scattered: Vec<TermCode> = (0..4 * len)
         .map(|_| {
@@ -165,15 +168,21 @@ async fn assert_visitor_matches_decode_many(reader: &DictReader, oracle: &DictSn
             (state >> 33) % (len + len / 10 + 1)
         })
         .collect();
-    let batches: [Vec<TermCode>; 6] = [
+    [
         Vec::new(),
         vec![len],
         vec![len + 3, len, u64::MAX],
         vec![len - 1, 0, 3, 3, len, 1, len + 7, 1, 0],
         (0..len).rev().collect(),
         scattered,
-    ];
-    for batch in &batches {
+    ]
+}
+
+/// The visitor delivers every position once with the term `decode_many`
+/// returns for it — any order, repeats, out-of-range codes, empty — through
+/// the reader and through the snapshot's synchronous twin.
+async fn assert_visitor_matches_decode_many(reader: &DictReader, oracle: &DictSnapshot, tag: &str) {
+    for batch in &visit_batches(reader.len() as TermCode) {
         let want = reader.decode_many(batch).await.unwrap();
         let (terms, visits) = visited(reader, batch).await;
         assert_eq!(terms, want, "{tag}: visitor over {} codes", batch.len());
@@ -606,4 +615,174 @@ async fn test_dict_reader_file_backed_matches_resident() {
         let held = view.quads_vec().await.unwrap();
         assert_eq!(got, expected_rows(&held, |_| true), "{tag}");
     }
+}
+
+/// [`mixed_kind_quads`] plus objects whose stored spellings take more than
+/// slicing to read: the shared escaped literals, control characters stored
+/// as `\u` escapes, the empty literal (spelled `""`, where the default
+/// graph's spelling is empty), a non-canonical integer and a non-ASCII IRI.
+fn term_decode_quads() -> Vec<Quad> {
+    let mut objects = escaped_literal_cases();
+    objects.extend([
+        plain_literal("controls \u{1} \u{8} \u{c} \u{7f}"),
+        plain_literal(""),
+        Term::Literal(Literal::new_typed_literal(
+            "0042",
+            oxrdf::vocab::xsd::INTEGER,
+        )),
+        Term::NamedNode(NamedNode::new("http://example.org/ä/中文").unwrap()),
+    ]);
+    let mut quads = mixed_kind_quads();
+    quads.extend(objects.into_iter().enumerate().map(|(i, o)| {
+        Quad::new(
+            iri_subject(&format!("t{i:02}")),
+            iri("p"),
+            o,
+            GraphName::DefaultGraph,
+        )
+    }));
+    quads
+}
+
+/// The terms of `quad`: its subject, predicate, object and, unless it is the
+/// default graph, its graph name.
+fn quad_terms(quad: &Quad) -> Vec<Term> {
+    let mut terms = vec![
+        Term::from(quad.subject.clone()),
+        Term::from(quad.predicate.clone()),
+        quad.object.clone(),
+    ];
+    match &quad.graph_name {
+        GraphName::NamedNode(node) => terms.push(Term::from(node.clone())),
+        GraphName::BlankNode(node) => terms.push(Term::from(node.clone())),
+        GraphName::DefaultGraph => {}
+    }
+    terms
+}
+
+/// `decode_terms_with` over `codes` collected by position, with how often
+/// each position was visited, beside the call's result.
+async fn visited_terms(
+    reader: &DictReader,
+    codes: &[TermCode],
+) -> (crate::Result<()>, Vec<Option<Term>>, Vec<usize>) {
+    let mut terms = vec![None; codes.len()];
+    let mut visits = vec![0usize; codes.len()];
+    let result = reader
+        .decode_terms_with(codes, |i, term| {
+            visits[i] += 1;
+            terms[i] = term;
+        })
+        .await;
+    (result, terms, visits)
+}
+
+/// [`visited_terms`] through the snapshot's synchronous visitor.
+fn snapshot_visited_terms(
+    snapshot: &DictSnapshot,
+    codes: &[TermCode],
+) -> (crate::Result<()>, Vec<Option<Term>>, Vec<usize>) {
+    let mut terms = vec![None; codes.len()];
+    let mut visits = vec![0usize; codes.len()];
+    let result = snapshot.decode_terms_with(codes, |i, term| {
+        visits[i] += 1;
+        terms[i] = term;
+    });
+    (result, terms, visits)
+}
+
+/// `decode_terms_with` reads each code's spelling as the term the store was
+/// built from, which is how oxrdf parses it too, for codes in any order,
+/// with repeats and out-of-range codes (`None`): resident, file-backed and
+/// through the snapshot, each position visited once.
+#[tokio::test]
+async fn test_decode_terms_with_reads_the_built_terms() {
+    let quads = term_decode_quads();
+    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let file_backed = VortexRdfStore::from_file(&path).await.unwrap();
+    let readers = [
+        ("resident", resident.dict_reader().unwrap()),
+        ("file-backed", file_backed.dict_reader().unwrap()),
+    ];
+    assert!(readers[1].1.is_file_backed());
+    let snapshot = readers[0].1.snapshot().unwrap();
+    let default_graph = snapshot
+        .kind_ranges()
+        .default_graph
+        .expect("the fixture holds default-graph quads");
+    let len = snapshot.len() as TermCode;
+
+    // Every code but the default graph's reads as a term the store was built
+    // from, a different one for each code.
+    let built: HashSet<Term> = quads.iter().flat_map(quad_terms).collect();
+    let codes: Vec<TermCode> = (0..len).filter(|&c| c != default_graph).collect();
+    let (result, terms, _) = snapshot_visited_terms(&snapshot, &codes);
+    result.unwrap();
+    let decoded: HashSet<Term> = terms
+        .into_iter()
+        .map(|term| term.expect("every code below len decodes"))
+        .collect();
+    assert_eq!(decoded.len(), codes.len(), "one term per code");
+    assert_eq!(decoded, built);
+
+    // Any batch, through every handle, reads as oxrdf parses the spellings.
+    for batch in visit_batches(len) {
+        let batch: Vec<TermCode> = batch.into_iter().filter(|&c| c != default_graph).collect();
+        let want: Vec<Option<Term>> = snapshot
+            .decode_many(&batch)
+            .into_iter()
+            .map(|spelling| spelling.map(|s| Term::from_str(&s).unwrap()))
+            .collect();
+        for (tag, reader) in &readers {
+            let (result, terms, visits) = visited_terms(reader, &batch).await;
+            result.unwrap();
+            assert_eq!(terms, want, "{tag}: {} codes", batch.len());
+            assert!(visits.iter().all(|&n| n == 1), "{tag}: visits {visits:?}");
+        }
+        let (result, terms, visits) = snapshot_visited_terms(&snapshot, &batch);
+        result.unwrap();
+        assert_eq!(terms, want, "snapshot: {} codes", batch.len());
+        assert!(
+            visits.iter().all(|&n| n == 1),
+            "snapshot: visits {visits:?}"
+        );
+    }
+}
+
+/// The default graph's code names no term: `decode_terms_with` refuses it
+/// with an `InvalidInput` error and never visits its position. The visits
+/// end at the first failure, so a visitor that follows the order of `codes`
+/// (a resident dictionary's, the snapshot's) sees only the positions before
+/// it.
+#[tokio::test]
+async fn test_decode_terms_with_refuses_the_default_graph() {
+    let (_dir, path) =
+        write_store_file(mixed_kind_quads(), LayoutStrategy::Dictionary, vec![]).await;
+    let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let file_backed = VortexRdfStore::from_file(&path).await.unwrap();
+    let snapshot = resident.dict_reader().unwrap().snapshot().unwrap();
+    let default_graph = snapshot.kind_ranges().default_graph.unwrap();
+    let codes = [default_graph + 1, default_graph, default_graph + 2];
+    let refused = |result: crate::Result<()>| {
+        matches!(
+            result,
+            Err(crate::VortexRdfError::InvalidInput(message)) if message.contains("default graph")
+        )
+    };
+
+    let (result, _, visits) = snapshot_visited_terms(&snapshot, &codes);
+    assert!(refused(result), "snapshot");
+    assert_eq!(visits, [1, 0, 0], "snapshot");
+    let (result, _, visits) = visited_terms(&resident.dict_reader().unwrap(), &codes).await;
+    assert!(refused(result), "resident");
+    assert_eq!(visits, [1, 0, 0], "resident");
+    let reader = file_backed.dict_reader().unwrap();
+    assert!(reader.is_file_backed());
+    let (result, _, visits) = visited_terms(&reader, &codes).await;
+    assert!(refused(result), "file-backed");
+    assert_eq!(
+        visits[1], 0,
+        "file-backed: the default graph is never visited"
+    );
 }
