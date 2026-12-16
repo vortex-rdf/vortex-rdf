@@ -445,8 +445,10 @@ async fn code_of(store: &VortexRdfStore, spelling: &str) -> TermCode {
 /// runs in that slot's index, merged by row id and checked by id against
 /// the pattern, wherever they answer (their costs forced to nothing): its
 /// rows are the unkept probe's rows it admits, in their order, window for
-/// window and chunk for chunk, and its count counts them; a keep beside it
-/// is tested on the rows it lists, and a code no row holds lists none.
+/// window and chunk for chunk, and its count counts them. A keep beside it
+/// is tested on the rows it lists, a second set on its slot too, a pinned
+/// one leaves it to list, and an empty one leaves no row, listing nothing;
+/// a code no row holds lists none.
 #[tokio::test]
 async fn set_keeps_on_reference_runs_list_their_codes() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -492,6 +494,22 @@ async fn set_keeps_on_reference_runs_list_their_codes() {
                 ],
                 true,
             ),
+            // Two sets on one slot: the first listed, the second tested on
+            // the rows it lists.
+            (
+                predicate,
+                vec![
+                    two_objects.clone(),
+                    (QuadColumn::O, Keep::set([objects[4], objects[5]])),
+                ],
+                true,
+            ),
+            // A pinned keep beside the listed one.
+            (
+                predicate,
+                vec![(QuadColumn::P, Keep::set([p])), two_objects.clone()],
+                false,
+            ),
             // A code past the dictionary beside one the run holds.
             (
                 predicate,
@@ -527,7 +545,93 @@ async fn set_keeps_on_reference_runs_list_their_codes() {
                 usize::from(tested),
                 "{what}: tested"
             );
+            let empty = kept.keep(QuadColumn::O, Keep::set([]));
+            let mut rec = Recorder::start();
+            assert!(probe_rows(store, &empty).await.is_empty(), "{what}: empty");
+            assert!(
+                !rec.take()
+                    .iter()
+                    .any(|event| matches!(event, Event::LocatedKeepListed(_))),
+                "{what}: an empty keep lists nothing"
+            );
+            assert_eq!(store.count_probe(&empty).await.unwrap(), 0, "{what}");
         }
+    }
+}
+
+/// A hub subject `<h>` with 101 quads, `<h> <q{i}> "x"` for `i` below 5,
+/// `<h> <q{i}> "y{i}"` past them and `<h> <q0> "z"`, beside `<a> <q0> "x"`,
+/// `<a> <q2> "x"` and `<b> <q2> "x"`, in the default graph: `"x"`'s run in
+/// `index:ref-o` (8 rows) is shorter than `<h>`'s, and `<q0>`'s and
+/// `<q2>`'s runs in `index:ref-p` list rows of other subjects and of
+/// another object.
+fn hub_quads() -> Vec<Quad> {
+    let ex = |name: &str| format!("http://example.org/{name}");
+    let mut quads: Vec<Quad> = (0..100)
+        .map(|i| {
+            let object = if i < 5 {
+                "x".to_owned()
+            } else {
+                format!("y{i}")
+            };
+            make_quad(
+                &ex("h"),
+                &ex(&format!("q{i}")),
+                &object,
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    for (s, p, o) in [
+        ("h", "q0", "z"),
+        ("a", "q0", "x"),
+        ("a", "q2", "x"),
+        ("b", "q2", "x"),
+    ] {
+        quads.push(make_quad(&ex(s), &ex(p), o, GraphName::DefaultGraph));
+    }
+    quads
+}
+
+/// A listed run checks every slot its pattern binds by id: on
+/// `(<h> ? "x" ?)`, `"x"`'s run in `index:ref-o` answers in place of the
+/// hub's 101 rows, its subject checked by id, and a set of `<q0>` and
+/// `<q2>` listed from `index:ref-p` (its costs forced to nothing) keeps the
+/// hub's two rows of them with `"x"`: not the other subjects' (the
+/// subject's check) nor the hub's of `"z"` (the key's, against the run's
+/// own rows).
+#[tokio::test]
+async fn listed_runs_check_every_bound_slot_by_id() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = hub_quads();
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let hub = code_of(store, "<http://example.org/h>").await;
+        let x = code_of(store, "\"x\"").await;
+        let q0 = code_of(store, "<http://example.org/q0>").await;
+        let q2 = code_of(store, "<http://example.org/q2>").await;
+        let probe = Probe::from(CodePattern::new(Some(hub), None, Some(x), None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 5, "{residency}: the hub's rows of \"x\"");
+        let kept = probe.keep(QuadColumn::P, Keep::set([q0, q2]));
+        let want = admitted(&unkept, &kept.keeps);
+        assert_eq!(want.len(), 2, "{residency}: the hub's rows of q0 and q2");
+        let what = format!("{residency}: (h ? x ?) kept to q0 and q2");
+        let first = assert_kept_reads(store, &kept, &want, &what).await;
+        assert_eq!(
+            first
+                .iter()
+                .filter(|event| matches!(event, Event::LocatedKeepListed(6)))
+                .count(),
+            1,
+            "{what}: the six rows q0 and q2 list, listed: {first:?}"
+        );
     }
 }
 
