@@ -62,6 +62,11 @@ pub(super) enum RunTable {
         quads: Columns,
         table: StoreTable,
     },
+    /// The quad-table rows a set keep's codes list in a reference index
+    /// (`located/listed.rs`): `ids` lists them, ascending, one a position,
+    /// and the quad table's columns (`quads`) read them, as a reference
+    /// run's are read at its `rid`s.
+    Listed { ids: Buffer<u64>, quads: Columns },
 }
 
 impl RunTable {
@@ -70,14 +75,16 @@ impl RunTable {
     pub(super) fn columns(&self) -> &Columns {
         match self {
             RunTable::Sorted { columns, .. } => columns,
-            RunTable::Reference { quads, .. } => quads,
+            RunTable::Reference { quads, .. } | RunTable::Listed { quads, .. } => quads,
         }
     }
 
-    /// The table the positions are in, whose zone maps class them.
+    /// The table the positions are in, whose zone maps class them: a listed
+    /// run's are the quad table's own rows.
     pub(super) fn store_table(&self) -> StoreTable {
         match self {
             RunTable::Sorted { table, .. } | RunTable::Reference { table, .. } => *table,
+            RunTable::Listed { .. } => StoreTable::Quads,
         }
     }
 }
@@ -115,7 +122,7 @@ pub(super) struct OtherReference {
 }
 
 /// A block's rows of the table a [`LocatedRun`] reads: a contiguous run of
-/// it, or the ascending rows a reference run and the checks kept.
+/// it, or the ascending rows a reference or listed run and the checks kept.
 pub(super) enum Rows {
     Run(Range<u64>),
     Ids(Vec<u64>),
@@ -257,6 +264,9 @@ impl LocatedRun {
                                 RunTable::Reference { rid, .. } => {
                                     rows.extend(rid.read(part).await?.iter())
                                 }
+                                RunTable::Listed { ids, .. } => {
+                                    rows.extend(listed_at(ids, part).iter())
+                                }
                             }
                         }
                         ZoneClass::Mixed { unsettled } => {
@@ -284,7 +294,7 @@ impl LocatedRun {
     /// positions the checks before it kept. A sorted run's rows are those
     /// positions; a reference run's, the row ids `rid` lists there, read
     /// over the span beside its check (its child's own `g`, the one column it
-    /// holds) and picked in the same pass.
+    /// holds) and picked in the same pass; a listed run's, its ids there.
     async fn checked_rows(&self, span: Range<u64>, slots: u32) -> Result<Vec<u64>> {
         let checks: Vec<(&Check, &Column)> = self
             .checks
@@ -299,6 +309,7 @@ impl LocatedRun {
         let ids = match &self.table {
             RunTable::Sorted { .. } => None,
             RunTable::Reference { rid, .. } => Some(rid.read(span.clone()).await?),
+            RunTable::Listed { ids, .. } => Some(listed_at(ids, span.clone())),
         };
         let Some(&(first, column)) = checks.first() else {
             return Ok(match ids {
@@ -671,6 +682,11 @@ impl LocatedRun {
         )
         .boxed()
     }
+}
+
+/// A listed run's rows at its positions `at`, shared with its list.
+fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
+    ids.slice(at.start as usize..at.end as usize)
 }
 
 /// Rows of a checked run a window reads in its first block.

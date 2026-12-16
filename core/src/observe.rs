@@ -213,6 +213,10 @@ pub(crate) enum Event {
     /// A probe's keep on the slot its located run sorts, the run narrowed by
     /// binary search to the keep's span.
     LocatedKeepSearched,
+    /// A probe's set keep on the other reference slot of its located
+    /// reference run, read from its codes' own runs in that slot's index:
+    /// this many rows listed between them, before the run's checks.
+    LocatedKeepListed(u64),
     /// A probe's located run declined for the general match to answer: it
     /// holds a set the general match looks up for less than testing the
     /// run costs, or would test a keep on more rows than a checked run is

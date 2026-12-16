@@ -1,11 +1,13 @@
 //! A probe's keeps on the located run of its pattern: a keep on a slot the
 //! pattern binds keeps the run or nothing, by the bound code alone; one on
-//! the slot the run sorts narrows it by binary search; any other is tested
-//! on the run's rows, unless the general match looks a set up for less, or
-//! the run is longer than one read row by row, where the general match
-//! takes the probe; a term probe with keeps reads the run its codes would;
-//! and every probe with keeps answers the rows and count the general match
-//! answers for it, in every residency and under every index set.
+//! the slot the run sorts narrows it by binary search; a set on the other
+//! reference slot of a reference run is read from its codes' own runs in
+//! that slot's index, where they cost less than the test; any other is
+//! tested on the run's rows, unless the general match looks a set up for
+//! less, or the run is longer than one read row by row, where the general
+//! match takes the probe; a term probe with keeps reads the run its codes
+//! would; and every probe with keeps answers the rows and count the general
+//! match answers for it, in every residency and under every index set.
 
 use std::collections::BTreeSet;
 
@@ -394,6 +396,249 @@ async fn tested_keeps_filter_the_run_rows() {
     }
 }
 
+/// A tree of `nodes` nodes, five children a node, in the default graph:
+/// node `i` past the root is `<n{i}> <sub> <n{(i - 1) / 5}>`, and every node
+/// has a label (a literal) and the type `<Node>`. On a store indexed by
+/// reference, `sub`'s run in `index:ref-p` holds every child; in
+/// `index:ref-o`, a parent's run holds its children's rows of `sub` alone,
+/// `<Node>`'s a row per node, and a label's its node's one row of `label`.
+fn tree_quads(nodes: usize) -> Vec<Quad> {
+    let node = |i: usize| iri(&format!("n{i:04}"));
+    let mut quads = Vec::with_capacity(3 * nodes);
+    for i in 0..nodes {
+        let subject = NamedOrBlankNode::NamedNode(node(i));
+        if i > 0 {
+            let parent = Term::NamedNode(node((i - 1) / 5));
+            quads.push(Quad::new(
+                subject.clone(),
+                iri("sub"),
+                parent,
+                GraphName::DefaultGraph,
+            ));
+        }
+        let label = plain_literal(&format!("n{i}"));
+        quads.push(Quad::new(
+            subject.clone(),
+            iri("label"),
+            label,
+            GraphName::DefaultGraph,
+        ));
+        let node_type = Term::NamedNode(iri("Node"));
+        quads.push(Quad::new(
+            subject,
+            iri("type"),
+            node_type,
+            GraphName::DefaultGraph,
+        ));
+    }
+    quads
+}
+
+/// The code of the term spelled `spelling` in `store`'s dictionary.
+async fn code_of(store: &VortexRdfStore, spelling: &str) -> TermCode {
+    let dict = store.dict_reader().unwrap();
+    dict.encode(spelling).await.unwrap().expect(spelling)
+}
+
+/// A set keep on the other reference slot of a reference run (`o` of
+/// `index:ref-p`'s run, `p` of `index:ref-o`'s) is read from its codes' own
+/// runs in that slot's index, merged by row id and checked by id against
+/// the pattern, wherever they answer (their costs forced to nothing): its
+/// rows are the unkept probe's rows it admits, in their order, window for
+/// window and chunk for chunk, and its count counts them; a keep beside it
+/// is tested on the rows it lists, and a code no row holds lists none.
+#[tokio::test]
+async fn set_keeps_on_reference_runs_list_their_codes() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = keep_quads();
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let past = store.dict_reader().unwrap().len() as TermCode + 3;
+        let all = row_list(store).await;
+        let [_, p, o, g] = all[all.len() / 2];
+        let (preds, objects, graphs) = (
+            slot_codes(&all, 1),
+            slot_codes(&all, 2),
+            slot_codes(&all, 3),
+        );
+        let two_objects = (QuadColumn::O, Keep::set([objects[1], objects[4]]));
+        let predicate = CodePattern::new(None, Some(p), None, None);
+        let cases = [
+            // `index:ref-p`'s run of `p`, alone and checked on `g`.
+            (predicate, vec![two_objects.clone()], false),
+            (
+                CodePattern::new(None, Some(p), None, Some(g)),
+                vec![two_objects.clone()],
+                false,
+            ),
+            // `index:ref-o`'s run of `o`, two predicates kept.
+            (
+                CodePattern::new(None, None, Some(o), None),
+                vec![(QuadColumn::P, Keep::set([preds[0], preds[2]]))],
+                false,
+            ),
+            // A keep left to test beside the listed one.
+            (
+                predicate,
+                vec![
+                    (QuadColumn::G, Keep::range(graphs[1]..graphs[3])),
+                    two_objects.clone(),
+                ],
+                true,
+            ),
+            // A code past the dictionary beside one the run holds.
+            (
+                predicate,
+                vec![(QuadColumn::O, Keep::set([objects[1], past]))],
+                false,
+            ),
+        ];
+        for (pattern, keeps, tested) in cases {
+            let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
+            let probe = Probe::from(pattern);
+            let unkept = probe_rows(store, &probe).await;
+            let kept = Probe { keeps, ..probe };
+            let want = admitted(&unkept, &kept.keeps);
+            assert!(
+                !want.is_empty() && want.len() < unkept.len(),
+                "{what}: the keeps keep some of the run's {} rows",
+                unkept.len()
+            );
+            let first = assert_kept_reads(store, &kept, &want, &what).await;
+            let count = |pick: fn(&Event) -> bool| first.iter().filter(|e| pick(e)).count();
+            assert_eq!(
+                count(|event| *event == Event::ProbeLocated),
+                1,
+                "{what}: the run"
+            );
+            assert_eq!(
+                count(|event| matches!(event, Event::LocatedKeepListed(_))),
+                1,
+                "{what}: listed"
+            );
+            assert_eq!(
+                count(|event| matches!(event, Event::LocatedKeepTested(_))),
+                usize::from(tested),
+                "{what}: tested"
+            );
+        }
+    }
+}
+
+/// A listing is weighed against the run's test, its costs forced as
+/// `(per code, per row listed)`: on the tree's run of `sub` (399 rows),
+/// parents' runs of five rows list while their codes and rows cost less
+/// than the run's rows, and are tested past that; `<Node>`'s run (a row per
+/// node) stops the listing at its search, whatever the code beside it; a
+/// label's run (one row, of `label`) lists a row the run's pattern leaves
+/// out.
+#[tokio::test]
+async fn listing_weighs_its_codes_and_rows_against_the_test() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(400);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut parents = Vec::new();
+        for i in 1..=4 {
+            parents.push(code_of(store, &format!("<http://example.org/n{i:04}>")).await);
+        }
+        let node = code_of(store, "<http://example.org/Node>").await;
+        let label = code_of(store, "\"n3\"").await;
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 399, "{residency}: sub's run");
+        for (costs, objects, listed) in [
+            // 2 × 100 + 10 × 1 = 210 rows of the test, against 399.
+            ((100, 1), parents[..2].to_vec(), true),
+            // 4 × 100 + 20 × 1 = 420.
+            ((100, 1), parents.clone(), false),
+            // 400 rows listed for `<Node>` alone.
+            ((0, 1), vec![node], false),
+            ((0, 1), vec![parents[0], node], false),
+            ((0, 1), vec![label], true),
+        ] {
+            let what = format!("{residency}: costs {costs:?}, objects {objects:?}");
+            let _costs = ForcedListingTestRows::set(costs);
+            let kept = probe.clone().keep(QuadColumn::O, Keep::set(objects));
+            let want = admitted(&unkept, &kept.keeps);
+            let rec = Recorder::start();
+            assert_eq!(probe_rows(store, &kept).await, want, "{what}: rows");
+            assert_eq!(
+                store.count_probe(&kept).await.unwrap(),
+                want.len(),
+                "{what}: count"
+            );
+            let (lists, tests) = (
+                rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_))),
+                rec.count_where(|event| matches!(event, Event::LocatedKeepTested(_))),
+            );
+            match listed {
+                true => assert_eq!((lists, tests), (2, 0), "{what}: listed"),
+                false => assert_eq!((lists, tests), (0, 2), "{what}: tested"),
+            }
+            if kept.keeps[0].1 == Keep::set([parents[0], node]) {
+                // `<Node>` ranks first, and its search ends the listing.
+                assert_eq!(
+                    rec.count(&Event::ReferenceSearched { slot: 2 }),
+                    2,
+                    "{what}: one search a read"
+                );
+            }
+        }
+    }
+}
+
+/// A set built as `Keep::Set` with a code twice lists each of its rows
+/// once: the rows and count are the set of the code once's.
+#[tokio::test]
+async fn a_repeated_code_lists_its_rows_once() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = tree_quads(400);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let parent = code_of(store, "<http://example.org/n0002>").await;
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let once = probe.clone().keep(QuadColumn::O, Keep::set([parent]));
+        let twice = probe.keep(
+            QuadColumn::O,
+            Keep::Set(vortex_buffer::Buffer::from(vec![parent, parent])),
+        );
+        let want = probe_rows(store, &once).await;
+        assert_eq!(want.len(), 5, "{residency}: a parent's children");
+        let rec = Recorder::start();
+        assert_eq!(probe_rows(store, &twice).await, want, "{residency}: rows");
+        assert_eq!(
+            store.count_probe(&twice).await.unwrap(),
+            5,
+            "{residency}: count"
+        );
+        assert_eq!(
+            rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_))),
+            2,
+            "{residency}: listed"
+        );
+    }
+}
+
 /// A probe's rows and count, against the general match's, and that the
 /// located run answered both (`located`) or declined both for the general
 /// match.
@@ -578,61 +823,82 @@ fn keep_cases(
 /// window in the match's order, which an unwindowed read need not keep).
 #[tokio::test]
 async fn keeps_answer_as_the_general_match() {
-    let quads = keep_quads();
     for indexes in index_sets() {
-        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
-        for (residency, store) in &stores {
-            let past = store.dict_reader().unwrap().len() as TermCode + 3;
-            let all = row_list(store).await;
-            let other = all[all.len() / 3];
-            for row in all.iter().step_by(161) {
-                for mask in 1..16u8 {
-                    let slot = |i: usize| (mask & (1 << i) != 0).then_some(row[i]);
-                    let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
-                    for keeps in keep_cases(*row, other, past) {
-                        let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
-                        let probe = Probe {
-                            keeps,
-                            ..Probe::from(pattern)
-                        };
-                        let want = general_rows(store, &probe).await;
-                        let rec = Recorder::start();
-                        let got = probe_rows(store, &probe).await;
-                        assert_eq!(got.len(), want.len(), "{what}: rows");
-                        assert_eq!(got.iter().copied().collect::<BTreeSet<_>>(), want, "{what}");
-                        assert_eq!(
-                            store.count_probe(&probe).await.unwrap(),
-                            want.len(),
-                            "{what}: count"
-                        );
-                        let window = probe.clone().window(1, Some(2));
-                        let cut = got.get(1..3.min(got.len())).unwrap_or_default();
-                        let windowed = probe_rows(store, &window).await;
-                        // Which path answers is the probe's, whatever its
-                        // window.
-                        let located = rec.count(&Event::ProbeLocated);
+        assert_keeps_answer_as_the_general_match(indexes).await;
+    }
+}
+
+/// So do the keeps a reference run reads from their codes' own runs,
+/// wherever those answer (their costs forced to nothing).
+#[tokio::test]
+async fn listed_keeps_answer_as_the_general_match() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let indexes = vec![IndexType::SecondaryByReference];
+    let listed = assert_keeps_answer_as_the_general_match(indexes).await;
+    assert!(!locate_enabled() || listed > 0, "a keep listed");
+}
+
+/// [`keeps_answer_as_the_general_match`] under `indexes`: the number of
+/// reads that listed a keep.
+async fn assert_keeps_answer_as_the_general_match(indexes: Indexes) -> usize {
+    let quads = keep_quads();
+    let mut listed = 0;
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let past = store.dict_reader().unwrap().len() as TermCode + 3;
+        let all = row_list(store).await;
+        let other = all[all.len() / 3];
+        for row in all.iter().step_by(161) {
+            for mask in 1..16u8 {
+                let slot = |i: usize| (mask & (1 << i) != 0).then_some(row[i]);
+                let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
+                for keeps in keep_cases(*row, other, past) {
+                    let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
+                    let probe = Probe {
+                        keeps,
+                        ..Probe::from(pattern)
+                    };
+                    let want = general_rows(store, &probe).await;
+                    let rec = Recorder::start();
+                    let got = probe_rows(store, &probe).await;
+                    assert_eq!(got.len(), want.len(), "{what}: rows");
+                    assert_eq!(got.iter().copied().collect::<BTreeSet<_>>(), want, "{what}");
+                    assert_eq!(
+                        store.count_probe(&probe).await.unwrap(),
+                        want.len(),
+                        "{what}: count"
+                    );
+                    let window = probe.clone().window(1, Some(2));
+                    let cut = got.get(1..3.min(got.len())).unwrap_or_default();
+                    let windowed = probe_rows(store, &window).await;
+                    // Which path answers is the probe's, whatever its
+                    // window.
+                    let located = rec.count(&Event::ProbeLocated);
+                    assert!(
+                        located == 0 || located == 3,
+                        "{what}: {located} located reads"
+                    );
+                    if located == 3 {
+                        assert_eq!(windowed, cut, "{what}: window");
+                    } else {
+                        assert_eq!(windowed.len(), cut.len(), "{what}: window");
                         assert!(
-                            located == 0 || located == 3,
-                            "{what}: {located} located reads"
+                            windowed.iter().all(|row| want.contains(row)),
+                            "{what}: window"
                         );
-                        if located == 3 {
-                            assert_eq!(windowed, cut, "{what}: window");
-                        } else {
-                            assert_eq!(windowed.len(), cut.len(), "{what}: window");
-                            assert!(
-                                windowed.iter().all(|row| want.contains(row)),
-                                "{what}: window"
-                            );
-                        }
-                        assert_eq!(
-                            store.count_probe(&window).await.unwrap(),
-                            cut.len(),
-                            "{what}: windowed count"
-                        );
-                        assert_eq!(chunked_rows(store, &probe, 3).await, got, "{what}: chunks");
                     }
+                    assert_eq!(
+                        store.count_probe(&window).await.unwrap(),
+                        cut.len(),
+                        "{what}: windowed count"
+                    );
+                    assert_eq!(chunked_rows(store, &probe, 3).await, got, "{what}: chunks");
+                    listed += rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_)));
                 }
             }
         }
     }
+    listed
 }

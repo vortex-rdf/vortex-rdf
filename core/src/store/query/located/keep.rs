@@ -4,14 +4,17 @@
 //! A slot the pattern binds holds one code over the run, which the keep
 //! admits or not; the slot the run sorts, the key after its bound prefix,
 //! is searched for the keep's span, which a range, or a set of one code,
-//! fills; any other keep is tested on the run's rows as its blocks are read
-//! ([`kept`](LocatedRun::kept)). The run declines, for the general match, a
-//! keep that match looks up for less than the test costs: one on the slot
-//! the run sorts, which it searches, or a set of subjects, which it locates
-//! in the base, sorted by subject ([`lookups_cost_less`]). So does a run
-//! longer than a checked run is read row by row ([`GAP_ROWS`]). A run whose
-//! keeps are tested still has its checks decided by its base's statistics,
-//! but counts the rows it reads: a zone's count is of the checks alone.
+//! fills; a set on the other reference slot of a reference run is read
+//! from its codes' own runs where those cost less than the test
+//! ([`listed`](LocatedRun::listed)); any other keep is tested on the run's
+//! rows as its blocks are read ([`kept`](LocatedRun::kept)). The run
+//! declines, for the general match, a keep that match looks up for less
+//! than the test costs: one on the slot the run sorts, which it searches,
+//! or a set of subjects, which it locates in the base, sorted by subject
+//! ([`lookups_cost_less`]). So does a run longer than a checked run is read
+//! row by row ([`GAP_ROWS`]). A run whose keeps are tested still has its
+//! checks decided by its base's statistics, but counts the rows it reads: a
+//! zone's count is of the checks alone.
 //!
 //! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
@@ -22,6 +25,7 @@ use super::run::{LocatedRun, Rows, RunTable};
 use super::statistics::gap_rows;
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::VortexRdfStore;
 use crate::store::query::keep::cost::{LOCATED_TEST_ROWS, SEARCHED_TEST_ROWS, lookups_cost_less};
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
@@ -40,14 +44,20 @@ impl LocatedRun {
     /// bound slot leaves the run as it is or no row, by the bound code
     /// alone; one on the slot the run sorts narrows it to the keep's span by
     /// binary search ([`searched`](Self::searched)), which applies a range,
-    /// or a set of one code, whole. Every other keep is left to test on the
-    /// run's rows as its blocks are read ([`kept`](Self::kept)), the
-    /// statistics still deciding the run's checks. `false`
-    /// declines, for the general match, a run left with a keep that match
-    /// looks up for less ([`looked_up`](Self::looked_up)), or longer, once
-    /// every keep has narrowed it, than a checked run is read row by row
-    /// ([`gap_rows`]).
-    pub(super) async fn keep(&mut self, keeps: &[(QuadColumn, Keep)]) -> Result<bool> {
+    /// or a set of one code, whole; a set on the other reference slot of a
+    /// reference run turns it into the rows its codes list in `store`'s
+    /// index of that slot ([`listed`](Self::listed)), where they cost less
+    /// than the test. Every other keep is left to test on the run's rows as
+    /// its blocks are read ([`kept`](Self::kept)), the statistics still
+    /// deciding the run's checks. `false` declines, for the general match, a
+    /// run left with a keep that match looks up for less
+    /// ([`looked_up`](Self::looked_up)), or longer, once every keep has
+    /// narrowed it, than a checked run is read row by row ([`gap_rows`]).
+    pub(super) async fn keep(
+        &mut self,
+        store: &VortexRdfStore,
+        keeps: &[(QuadColumn, Keep)],
+    ) -> Result<bool> {
         let mut tested = Vec::new();
         for (column, keep) in keeps {
             if self.len() == 0 {
@@ -61,7 +71,7 @@ impl LocatedRun {
                 if !keep.admits(code) {
                     self.clear_rows();
                 }
-            } else if !self.searched(slot, keep).await? {
+            } else if !self.searched(slot, keep).await? && !self.listed(store, slot, keep).await? {
                 tested.push((slot, keep));
             }
         }
@@ -129,12 +139,14 @@ impl LocatedRun {
     /// so a decline costs the run's test, never more than the general
     /// match); and a set of subjects, which it locates in the base, sorted
     /// by subject ([`LOCATED_TEST_ROWS`] a code). Any other keep it tests at
-    /// every row, as the run does.
+    /// every row, as the run does. A listed run declines none: the general
+    /// match would test the keep it listed at every row of its view.
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64) -> bool {
         let subject = slot == QuadColumn::S.index();
         let searched = match &self.table {
             RunTable::Sorted { table, .. } => sorted_slot(*table, &self.codes) == Some(slot),
             RunTable::Reference { .. } => subject,
+            RunTable::Listed { .. } => return false,
         };
         let (lookups, per_lookup) = match keep {
             Keep::Set(codes) if searched => (codes.len(), SEARCHED_TEST_ROWS),

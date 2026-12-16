@@ -125,6 +125,33 @@ pub(crate) fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> b
     (lookups as u64).saturating_mul(per_lookup) < rows
 }
 
+// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+
+/// What one code of a set keep costs listed on a reference run, in rows of
+/// the run's test: a search of the kept slot's reference index for the
+/// code's run, and the read of its row ids. Provisional.
+pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 256;
+
+/// What one row a code's run lists costs, in rows of the run's test: its
+/// row id merged with the other codes', and checked by id against the
+/// run's pattern. Provisional.
+pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 4;
+
+/// Whether listing a set keep's `codes` codes, whose runs list `listed`
+/// rows between them, costs less than the run's test of its `rows` rows
+/// ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a row
+/// listed, or what a test forced on this thread).
+pub(crate) fn listing_costs_less(codes: usize, listed: u64, rows: u64) -> bool {
+    let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
+    #[cfg(test)]
+    let (per_code, per_row) =
+        crate::store::test_hooks::forced_listing_test_rows().unwrap_or((per_code, per_row));
+    (codes as u64)
+        .saturating_mul(per_code)
+        .saturating_add(listed.saturating_mul(per_row))
+        < rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
