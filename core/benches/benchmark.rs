@@ -685,8 +685,9 @@ fn dict_decode_matched(bencher: divan::Bencher, residency: &DictResidency) {
 // The restrictions a query engine pushes below a pattern, on the Group 4
 // file (both dictionary residencies where the dictionary is what answers):
 // a `keep` applied inside a predicate-bound file view, a `LIMIT` window and
-// an `ASK` over the same filtered view, a term predicate partitioning the
-// dictionary, and a batch of subject probes.
+// an `ASK` over the same filtered view, a subject's probe kept to two of its
+// objects, a term predicate partitioning the dictionary, and a batch of
+// subject probes.
 // ══════════════════════════════════════════════════════════════════════════
 
 /// A predicate-bound file view narrowed by a `keep` on its subject column:
@@ -869,6 +870,57 @@ fn probe_window(bencher: divan::Bencher, residency: &DictResidency) {
         rt().block_on(async {
             let view = store.run_probe(&probe).await.expect("run_probe");
             let columns = view.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// The store of `residency` beside subject 0's probe of codes (`s ? ? ?`,
+/// the subject's ten rows) kept to the objects of two of its rows, cut to
+/// `limit` rows: a join's per-binding probe under a `VALUES` block or a
+/// `FILTER` on the object, as a query engine holding codes sends it.
+fn subject_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let store = open_dict_store(residency, bench_size());
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let subject = dict
+            .encode(&format!("<{}>", dataset::subject_iri(0)))
+            .await
+            .unwrap()
+            .expect("subject 0's code");
+        let probe = Probe::from(CodePattern::new(Some(subject), None, None, None));
+        let rows = store.probe_codes(&probe).await.expect("subject 0's rows");
+        let objects = &rows[2];
+        assert!(objects.len() > 2, "subject 0 has rows to keep and to leave");
+        probe.keep(
+            QuadColumn::O,
+            Keep::set([objects[0], objects[objects.len() / 2]]),
+        )
+    });
+    (store, probe.window(0, limit))
+}
+
+/// `COUNT` of a per-binding probe with a keep ([`subject_keep_probe`]),
+/// through `count_probe`: the subject's located run, sorted by predicate,
+/// tests the keep on its ten rows, where the general match would build a
+/// view, match it and keep it.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = subject_keep_probe(*residency, None);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `LIMIT 64` of a per-binding probe with a keep ([`subject_keep_probe`]):
+/// its code columns through `probe_codes`, the read the bindings make.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = subject_keep_probe(*residency, Some(64));
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
             black_box(columns[0].len())
         })
     });
