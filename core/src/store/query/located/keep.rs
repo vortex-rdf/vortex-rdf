@@ -99,13 +99,18 @@ impl LocatedRun {
             observe!(LocatedKeepDeclined);
             return Ok(false);
         }
-        let mut left = Vec::with_capacity(tested.len());
-        for (slot, keep) in tested {
-            if !self.listed(store, slot, keep, reach).await? {
-                left.push((slot, keep));
+        // One set at most is listed: the run is then no reference run.
+        let mut listed = None;
+        for (at, &(slot, keep)) in tested.iter().enumerate() {
+            if self.listed(store, slot, keep, reach).await? {
+                listed = Some(at);
+                break;
             }
         }
-        let (tested, rows) = (left, self.len());
+        if let Some(at) = listed {
+            tested.remove(at);
+        }
+        let rows = self.len();
         if tested.is_empty() || rows == 0 {
             return Ok(true);
         }
