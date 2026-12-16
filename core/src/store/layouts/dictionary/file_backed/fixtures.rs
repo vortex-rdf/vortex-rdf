@@ -29,6 +29,23 @@ impl SegmentSource for WaitingSource {
     }
 }
 
+/// A segment source over another whose every read fails while `fail` is
+/// set.
+pub(super) struct FailingSource {
+    pub(super) inner: Arc<dyn SegmentSource>,
+    pub(super) fail: Arc<AtomicBool>,
+}
+
+impl SegmentSource for FailingSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            let failed = Err(vortex_error::vortex_err!("a failing segment read"));
+            return futures::future::ready(failed).boxed();
+        }
+        self.inner.request(id)
+    }
+}
+
 /// `terms` (sorted, unique) compressed in windows of `window` terms and
 /// written as a store's dictionary child: the opened file and the
 /// resident dictionary they were written from.

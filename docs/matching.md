@@ -1689,7 +1689,10 @@ bounded cache of rebuilt windows
 decodes a batch of codes in any order, with repeats, a file-backed one reading
 each window that holds a code once; `decode_many_with(codes, visit)` hands every
 position its term, borrowed for the call, instead of building a `String` per
-position.
+position. `decode_terms_with(codes, visit)` visits the same positions in the
+same order with the `oxrdf::Term` each spelling names, read as `quads()` reads
+the store's spellings; the default graph's code names no term and is an
+`InvalidInput` error.
 `filter_codes(&TermPredicate, codes)` evaluates the predicate over the
 *candidate* codes a query produced — sorted and unique — and answers
 `(passed, undecided)`, both subsets of the candidates; a candidate in
