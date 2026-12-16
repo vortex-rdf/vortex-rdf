@@ -83,18 +83,19 @@ run their batches of probes, through core's `blocking` module (the
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
-[`Probe::from_slots`](../core/src/store/query/batch.rs#L107) parses one
+[`Probe::from_slots`](../core/src/store/query/batch.rs#L108) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L373):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L374):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
-A probe with no keep that a located run answers (its terms looked up as
-codes first, on a store whose rows are all in its term dictionary) reads a
+A probe that a located run answers (its terms looked up as codes first,
+on a store whose rows are all in its term dictionary, and its keeps
+applied to the run, [§4](#4-narrowing-natively)) reads a
 block of `batch_rows` of the run's rows at a time, the rows each block
 keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L421) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L422) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -252,11 +253,24 @@ subject-sorted quad table (below) is read instead unless a shorter
 reference run answers in its place, so `s?o` reads the subject's few rows
 rather than a common object's many, and a rare object's few rather than a
 hub subject's many.
-A probe that binds terms, alone or beside codes, takes the same run with
-no keep, after one dictionary search per term, on a store whose rows are
-all in its term dictionary; a term the dictionary lacks matches nothing.
-Any other probe goes through the general match, a code slot taken as its
-own resolution (no dictionary search). Which of the two answers depends on
+A probe that binds terms, alone or beside codes, takes the same run,
+after one dictionary search per term, on a store whose rows are all in its
+term dictionary; a term the dictionary lacks matches nothing. A probe's
+keeps apply to its run: a keep on a slot the pattern binds keeps the run
+or none of it, by the bound code; one on the slot the run is sorted by
+(the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
+`index:posg`) narrows the run by binary search, a range or a set of one
+code wholly; any other keep is tested on the run's rows as they are read,
+after its checks. The general match takes the probe instead where it looks
+a keep's rows up for less than that test costs: a keep on the slot the run
+is sorted by, or on the subject of a reference run, whose rows come in the
+quad table's order, which it searches (a set code by code, a range by its
+bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
+set of subjects, which it locates in the subject-sorted quad table, past
+1,024 rows a subject (`LOCATED_TEST_ROWS`). So it does for a run longer
+than a checked run is read row by row (2^23 rows, `GAP_ROWS`). Any other
+probe goes through the general match, a code slot taken as its own
+resolution (no dictionary search). Which of the two answers depends on
 the store and the probe alone, so every window of one probe comes in the
 same order. A code past the dictionary, or one no quad holds at its
 position, matches nothing.
