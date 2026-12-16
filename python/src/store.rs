@@ -110,7 +110,7 @@ impl VortexRdfStore {
         token: Option<&Token>,
     ) -> PyResult<SpelledChunks> {
         let store = Arc::clone(&self.store);
-        raced(py, token, async move {
+        raced(py, token, || async move {
             let chunks = store.probe_row_chunks(&probe, &columns, batch_rows).await?;
             Ok(spell_chunks(chunks, columns))
         })
@@ -315,7 +315,7 @@ impl VortexRdfStore {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let token = token_of(cancel)?;
         let store = Arc::clone(&self.store);
-        raced(py, token.as_ref(), async move {
+        raced(py, token.as_ref(), || async move {
             store.count_probe(&probe).await
         })
     }
@@ -484,7 +484,7 @@ impl VortexRdfStore {
             return Ok(None);
         }
         let store = Arc::clone(&self.store);
-        let columns = raced(py, token.as_ref(), async move {
+        let columns = raced(py, token.as_ref(), || async move {
             store.probe_codes(&probe).await
         })?;
         Ok(Some(code_columns(columns)))
@@ -531,7 +531,7 @@ impl VortexRdfStore {
         }
         let store = Arc::clone(&self.store);
         let wanted = columns.clone();
-        let stream = raced(py, token.as_ref(), async move {
+        let stream = raced(py, token.as_ref(), || async move {
             store.probe_code_chunks(&probe, &wanted, batch_rows).await
         })?;
         Ok(Some(CodeChunks::new(stream, token, columns, batch_rows)))
