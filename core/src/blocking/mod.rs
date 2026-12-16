@@ -18,10 +18,11 @@ use tokio::runtime::Runtime;
 pub use batch::Batch;
 pub use cancel::{Token, pull, pull_next};
 
-/// The multi-threaded runtime a binding blocks on for every native call,
-/// one per process (per loaded binding library). Created on first use, so a
-/// process that forks before touching the bindings never inherits its
-/// threads.
+/// The multi-threaded runtime a binding blocks on for a native call that
+/// awaits a store's reads (a lookup a resident dictionary answers in place
+/// does not), one per process (per loaded binding library). Created on first
+/// use, so a process that forks before touching the bindings never inherits
+/// its threads.
 pub fn runtime() -> &'static Runtime {
     static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()

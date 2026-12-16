@@ -62,6 +62,20 @@ impl FileBackedDict {
         Self::open_over(native, WINDOW_CACHE_BYTES, source).await
     }
 
+    /// [`open`](Self::open) over a source whose every read fails while
+    /// `fail` is set.
+    #[cfg(test)]
+    pub(crate) async fn open_with_failing_reads(
+        native: &NativeStoreFile,
+        fail: Arc<AtomicBool>,
+    ) -> Result<Option<Self>> {
+        let source = Arc::new(super::fixtures::FailingSource {
+            inner: native.segment_source(),
+            fail,
+        });
+        Self::open_over(native, WINDOW_CACHE_BYTES, source).await
+    }
+
     /// [`open_with_budget`](Self::open_with_budget) reading the file's
     /// segments through `source`.
     async fn open_over(

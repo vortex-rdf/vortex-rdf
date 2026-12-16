@@ -165,6 +165,70 @@ def test_decode_many_of_a_batch_longer_than_the_text_reservation(wide_dictionary
     assert term_dict.decode_many(beyond) == [None] * len(beyond)
 
 
+# The largest batch a resident dictionary encodes in place, the GIL held
+# (`ENCODE_IN_PLACE_MAX` in `src/dict.rs`); a longer batch, and any batch on
+# a file-backed dictionary, is encoded detached.
+ENCODE_IN_PLACE_MAX = 64
+
+
+@pytest.mark.parametrize("size", [1, 2, ENCODE_IN_PLACE_MAX, ENCODE_IN_PLACE_MAX + 1, 300])
+def test_encode_many_matches_encode_either_side_of_the_in_place_bound(wide_dictionary, size):
+    """A batch at or under the bound and one over it take different paths on
+    a resident dictionary; both answer as `encode` does term by term,
+    spelling variants and a term the dictionary lacks included."""
+    term_dict, spellings = wide_dictionary
+    variants = [
+        "http://ex.org/s007",
+        f'"v007"^^<{XSD}string>',
+        "default",
+        "<http://ex.org/nobody>",
+    ]
+    batch = (variants + spellings[::-1])[:size]
+    want = [term_dict.encode(t) for t in batch]
+    assert (VortexRdfStore.ABSENT in want) == (size >= len(variants))
+    assert term_dict.encode_many(batch) == want
+    assert term_dict.encode_many(tuple(batch)) == want
+
+
+def test_encode_many_takes_str_subclasses(wide_dictionary):
+    """A `str` subclass, as rdflib's `URIRef`, encodes as its text on both
+    paths: one term, and a batch past the bound repeating one."""
+
+    class Iri(str):
+        pass
+
+    term_dict, _ = wide_dictionary
+    for batch in (
+        [Iri("http://ex.org/s001")],
+        [Iri("<http://ex.org/s001>")] * ENCODE_IN_PLACE_MAX + [Iri("<http://ex.org/p>")],
+    ):
+        got = term_dict.encode_many(batch)
+        assert got == [term_dict.encode(str(t)) for t in batch]
+        assert VortexRdfStore.ABSENT not in got
+
+
+def test_encode_many_refuses_non_str_input(dictionary_store):
+    """A bare `str` is not a batch, and every item must be a `str`."""
+    term_dict = dictionary_store.term_dict()
+    alice = "<http://ex.org/alice>"
+    for bad in (alice, [alice.encode()], [alice, 1], [None]):
+        with pytest.raises(TypeError):
+            term_dict.encode_many(bad)
+
+
+@pytest.mark.parametrize("size", [1, ENCODE_IN_PLACE_MAX + 1])
+def test_encode_many_refuses_unencodable_and_malformed_terms_on_both_paths(dictionary_store, size):
+    """A term with no UTF-8 form (a lone surrogate) raises
+    `UnicodeEncodeError` and a malformed one `ValueError`, whichever path
+    the batch takes."""
+    term_dict = dictionary_store.term_dict()
+    fill = ["<http://ex.org/alice>"] * (size - 1)
+    with pytest.raises(UnicodeEncodeError):
+        term_dict.encode_many(fill + ["<http://ex.org/\ud800>"])
+    with pytest.raises(ValueError):
+        term_dict.encode_many(fill + ['"unterminated'])
+
+
 def test_prefix_range_and_lower_bound(dictionary_store):
     """One call of each probe per residency: a present term, a probe past
     every term and the empty prefix. The byte-order sweep against brute
