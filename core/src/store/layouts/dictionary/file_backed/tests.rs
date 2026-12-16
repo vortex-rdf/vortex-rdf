@@ -183,6 +183,98 @@ async fn windows_of_widely_varying_term_lengths_resolve() {
     }
 }
 
+/// Six spellings, in windows of two, of which a store this crate writes
+/// holds only the default graph's empty one and the plain forms: an IRI
+/// with a space and an upper-case language tag come from elsewhere.
+fn stored_spellings() -> Vec<String> {
+    [
+        "",
+        "\"x\"@EN",
+        "\"y\"",
+        "<http://ex/a b>",
+        "<http://ex/c>",
+        "_:b0",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// `decode_terms_with` reads a file-backed dictionary's spellings as they
+/// are stored, window by window: no IRI or language tag is checked or
+/// normalized again. Out-of-range positions are visited first, then the
+/// windows in order, so the default graph's code in window 0 ends the
+/// visits before windows 1 and 2.
+#[tokio::test]
+async fn decode_terms_with_reads_stored_spellings_window_by_window() {
+    use oxrdf::{BlankNode, Literal, NamedNode, Term};
+
+    let (native, _) = native_over(&stored_spellings(), 2).await;
+    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
+    let reader = reader(&fbd);
+
+    let codes = [4, 3, 1, 99, 2, 5];
+    let mut terms = vec![None; codes.len()];
+    let mut visits = [0usize; 6];
+    reader
+        .decode_terms_with(&codes, |i, term| {
+            visits[i] += 1;
+            terms[i] = term;
+        })
+        .await
+        .unwrap();
+    assert_eq!(visits, [1; 6]);
+    assert_eq!(
+        terms,
+        [
+            Some(Term::from(NamedNode::new_unchecked("http://ex/c"))),
+            Some(Term::from(NamedNode::new_unchecked("http://ex/a b"))),
+            Some(Term::from(Literal::new_language_tagged_literal_unchecked(
+                "x", "EN"
+            ))),
+            None,
+            Some(Term::from(Literal::new_simple_literal("y"))),
+            Some(Term::from(BlankNode::new_unchecked("b0"))),
+        ]
+    );
+
+    let codes = [5, 0, 99, 3];
+    let mut visits = [0usize; 4];
+    let result = reader
+        .decode_terms_with(&codes, |i, _| visits[i] += 1)
+        .await;
+    assert!(
+        matches!(result, Err(VortexRdfError::InvalidInput(_))),
+        "{result:?}"
+    );
+    assert_eq!(visits, [0, 0, 1, 0]);
+}
+
+/// A spelling's failure is `decode_terms_with`'s error even when a later
+/// window's read then fails: window 0 is served from the cache and fails
+/// on the default graph's code, and window 2's read fails after it.
+#[tokio::test]
+async fn decode_terms_with_reports_a_spelling_failure_before_a_later_failed_read() {
+    let (native, _) = native_over(&stored_spellings(), 2).await;
+    let fail = Arc::new(AtomicBool::new(false));
+    let fbd = FileBackedDict::open_with_failing_reads(&native, Arc::clone(&fail))
+        .await
+        .unwrap()
+        .unwrap();
+    fbd.decode_many(&[1]).await.unwrap();
+    fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    fbd.decode_many(&[1]).await.expect("window 0 is cached");
+    assert!(
+        fbd.decode_many(&[5]).await.is_err(),
+        "window 2's read fails"
+    );
+
+    let result = reader(&fbd).decode_terms_with(&[0, 5], |_, _| {}).await;
+    assert!(
+        matches!(result, Err(VortexRdfError::InvalidInput(_))),
+        "{result:?}"
+    );
+}
+
 /// The visitor delivers each position once, in any order with repeats and
 /// out-of-range codes, reading each window holding a code once: the
 /// out-of-range positions first, then window by window, each window's
@@ -629,96 +721,4 @@ async fn filter_codes_survives_foreign_spellings() {
     .unwrap();
     let (passed, _) = fbd.filter_codes(&iri, &all).await.unwrap();
     assert_eq!(passed.as_slice(), &[code("<http://ex.org/a>")]);
-}
-
-/// Six spellings, in windows of two, of which a store this crate writes
-/// holds only the default graph's empty one and the plain forms: an IRI
-/// with a space and an upper-case language tag come from elsewhere.
-fn stored_spellings() -> Vec<String> {
-    [
-        "",
-        "\"x\"@EN",
-        "\"y\"",
-        "<http://ex/a b>",
-        "<http://ex/c>",
-        "_:b0",
-    ]
-    .map(String::from)
-    .to_vec()
-}
-
-/// `decode_terms_with` reads a file-backed dictionary's spellings as they
-/// are stored, window by window: no IRI or language tag is checked or
-/// normalized again. Out-of-range positions are visited first, then the
-/// windows in order, so the default graph's code in window 0 ends the
-/// visits before windows 1 and 2.
-#[tokio::test]
-async fn decode_terms_with_reads_stored_spellings_window_by_window() {
-    use oxrdf::{BlankNode, Literal, NamedNode, Term};
-
-    let (native, _) = native_over(&stored_spellings(), 2).await;
-    let fbd = FileBackedDict::open(&native).await.unwrap().unwrap();
-    let reader = reader(&fbd);
-
-    let codes = [4, 3, 1, 99, 2, 5];
-    let mut terms = vec![None; codes.len()];
-    let mut visits = [0usize; 6];
-    reader
-        .decode_terms_with(&codes, |i, term| {
-            visits[i] += 1;
-            terms[i] = term;
-        })
-        .await
-        .unwrap();
-    assert_eq!(visits, [1; 6]);
-    assert_eq!(
-        terms,
-        [
-            Some(Term::from(NamedNode::new_unchecked("http://ex/c"))),
-            Some(Term::from(NamedNode::new_unchecked("http://ex/a b"))),
-            Some(Term::from(Literal::new_language_tagged_literal_unchecked(
-                "x", "EN"
-            ))),
-            None,
-            Some(Term::from(Literal::new_simple_literal("y"))),
-            Some(Term::from(BlankNode::new_unchecked("b0"))),
-        ]
-    );
-
-    let codes = [5, 0, 99, 3];
-    let mut visits = [0usize; 4];
-    let result = reader
-        .decode_terms_with(&codes, |i, _| visits[i] += 1)
-        .await;
-    assert!(
-        matches!(result, Err(VortexRdfError::InvalidInput(_))),
-        "{result:?}"
-    );
-    assert_eq!(visits, [0, 0, 1, 0]);
-}
-
-/// A spelling's failure is `decode_terms_with`'s error even when a later
-/// window's read then fails: window 0 is served from the cache and fails
-/// on the default graph's code, and window 2's read fails after it.
-#[tokio::test]
-async fn decode_terms_with_reports_a_spelling_failure_before_a_later_failed_read() {
-    let (native, _) = native_over(&stored_spellings(), 2).await;
-    let fail = Arc::new(AtomicBool::new(false));
-    let fbd = FileBackedDict::open_with_failing_reads(&native, Arc::clone(&fail))
-        .await
-        .unwrap()
-        .unwrap();
-    fbd.decode_many(&[1]).await.unwrap();
-    fail.store(true, std::sync::atomic::Ordering::Relaxed);
-    fbd.decode_many(&[1]).await.expect("window 0 is cached");
-    assert!(
-        fbd.decode_many(&[5]).await.is_err(),
-        "window 2's read fails"
-    );
-
-    let result = reader(&fbd).decode_terms_with(&[0, 5], |_, _| {}).await;
-    assert!(
-        matches!(result, Err(VortexRdfError::InvalidInput(_))),
-        "{result:?}"
-    );
 }
