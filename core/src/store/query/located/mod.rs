@@ -132,7 +132,7 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(self, &probe.keeps, probe.reach()).await? {
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -151,7 +151,7 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(self, &probe.keeps, probe.reach()).await? {
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -176,7 +176,7 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(self, &probe.keeps, probe.reach()).await? {
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
             return Ok(None);
         }
         observe!(ProbeLocated);

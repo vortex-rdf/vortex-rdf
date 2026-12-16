@@ -26,6 +26,7 @@ use std::ops::Range;
 use super::plan::sorted_slot;
 use super::run::{LocatedRun, Rows, RunTable};
 use super::statistics::gap_rows;
+use crate::Probe;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -47,31 +48,26 @@ pub(super) struct RunKeep {
 }
 
 impl LocatedRun {
-    /// The run narrowed by `keeps`: an empty keep leaves no row; a keep on
-    /// a bound slot leaves the run as it is or no row, by the bound code
-    /// alone; one on the slot the run sorts narrows it to the keep's span
-    /// by binary search ([`searched`](Self::searched)), which applies a
-    /// range, or a set of one code, whole. `false` then declines, for the
+    /// The run narrowed by `probe`'s keeps: an empty keep leaves no row; a
+    /// keep on a bound slot leaves the run as it is or no row, by the bound
+    /// code alone; one on the slot the run sorts narrows it to the keep's
+    /// span by binary search ([`searched`](Self::searched)), which applies
+    /// a range, or a set of one code, whole. `false` then declines, for the
     /// general match, a run left with a keep that match looks up for less
     /// ([`looked_up`](Self::looked_up)), or longer than a checked run is
     /// read row by row ([`gap_rows`]): decided before any listing, by the
-    /// store and the probe alone, never by its window. A run that answers
-    /// turns a set on the other reference slot of a reference run into the
-    /// rows its codes list in `store`'s index of that slot
+    /// store and the probe alone, never by its window. A reference run that
+    /// answers turns a set on its other reference slot into the rows its
+    /// codes list in `store`'s index of that slot
     /// ([`listed`](Self::listed)), where they cost less than the test of
-    /// the rows a window reaching `reach` of the run's matches reads
-    /// (`usize::MAX`: all of them). Every other keep is left to test on the
-    /// run's rows as its blocks are read ([`kept`](Self::kept)), the
-    /// statistics still deciding the run's checks.
-    pub(super) async fn keep(
-        &mut self,
-        store: &VortexRdfStore,
-        keeps: &[(QuadColumn, Keep)],
-        reach: usize,
-    ) -> Result<bool> {
+    /// the rows the probe's window reaches (all of them, without a limit).
+    /// Every other keep is left to test on the run's rows as its blocks are
+    /// read ([`kept`](Self::kept)), the statistics still deciding the run's
+    /// checks.
+    pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
         let view = self.len();
         let mut tested = Vec::new();
-        for (column, keep) in keeps {
+        for (column, keep) in &probe.keeps {
             if self.len() == 0 {
                 return Ok(true);
             }
@@ -99,16 +95,17 @@ impl LocatedRun {
             observe!(LocatedKeepDeclined);
             return Ok(false);
         }
-        // One set at most is listed: the run is then no reference run.
-        let mut listed = None;
-        for (at, &(slot, keep)) in tested.iter().enumerate() {
-            if self.listed(store, slot, keep, reach).await? {
-                listed = Some(at);
-                break;
+        // A reference run lists one set at most, and is then no reference
+        // run; no other run lists one.
+        if let RunTable::Reference { .. } = self.table {
+            let reach = probe.reach();
+            for at in 0..tested.len() {
+                let (slot, keep) = tested[at];
+                if self.listed(store, slot, keep, reach).await? {
+                    tested.remove(at);
+                    break;
+                }
             }
-        }
-        if let Some(at) = listed {
-            tested.remove(at);
         }
         let rows = self.len();
         if tested.is_empty() || rows == 0 {
