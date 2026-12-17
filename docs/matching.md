@@ -1192,7 +1192,9 @@ or a stream reads its graph column.
   windowed keeps what the match left. Two patterns that bind a role to
   different terms are matched one after the other, as below.
 - A **narrowed served view** (a window, keep or partition of a served match,
-  or such a view chained before) is filtered in place
+  or such a view chained before; a subject set kept of the whole match and
+  located in the base is a view on the base instead, which composes as any
+  other) is filtered in place
   ([`served_chain`](../core/src/store/query/served.rs)): each bound
   term's probe value, as the copy spells it (a code, or an N-Triples string),
   is compared with the copy's own column at the view's live rows, read in the
@@ -1501,21 +1503,23 @@ over candidates (`DictReader::filter_codes`) are a set. The keep is applied
 `secondary-by-copy` index's match, or a window, keep, partition or chained
 match of one) keeps the admitted rows in its index's order and stays served
 ("index order, filtered"), the admitted rows kept on the plan beside their
-row ids, unsorted. Its rows lie in the run of the sort keys its terms pin
-from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o` of `??o?`), which
-the copy sorts by the keys after them, so the keep takes the first of these
-that applies
-([`served_keep`](../core/src/store/query/served/keep.rs#L45)). A set is
+row ids, unsorted, but for a subject set located in the base (below), kept
+as a view on the base, in base order. Its rows lie in the run of the sort
+keys its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o`
+of `??o?`), which the copy sorts by the keys after them, so the keep takes
+the first of these that applies
+([`served_keep`](../core/src/store/query/served/keep.rs#L55)). A set is
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
-the two were measured to cost the same, over views of 1,000 to 32,000 rows
-in memory and on file ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L36)).
+the two were measured to cost the same, in memory and on file (a search over
+views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
+212,342 rows) ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L41)).
 
 | Keep on | How |
 |---|---|
 | a column the view's terms pin (`p` of `?p??`, `p` and `o` of `?po?`, `o` of `??o?`; a bound graph too, on file and checked inside an in-memory run) | the pinned code answers: the view as it is, or the empty view |
 | the first sort key the terms leave free (`o` of `?p??`, `s` of `?po?` and `??o?`): a range, or a set of at most 16 codes plus one per 512 rows the view covers | binary search of the rows the view covers, from the first to the last, through the copy's probes (the component's in memory; on file the child's chunk probes, which fetch only the leaves the searches cross): a search per code, two lower bounds for a range. A run nothing tombstones stays a range while point-sized (at most 1,024 rows), on either backend; a longer one is listed and its rows read point by point, where a range that long would be sliced or scanned; any other result lists the rows, a range's row ids read off the rid column at the runs' rows |
-| `s` of a view whose run sorts another key first (`?p??` by `index:posg`): a set of at most 4 codes plus one per 2,048 rows the view covers, whose rows in the base, narrowed to the view's predicate, are as few | located in the base, which is sorted by subject: each subject's run and the view's predicate inside it by binary search; each live row's free sort keys read off the base (a row of another graph than the view's left out); each quad then found in the copy by binary search inside the rows the view covers. Only those searches touch the view's rows (on file an unlocated run is located first) |
+| `s` of a whole view whose run sorts another key first (`?p??` by `index:posg`, and `?p?g`, its graph pinned past the object): a set of at most 32 codes plus one per 256 rows the view covers | located in the base, which is sorted by subject: each subject's run and the view's predicate inside it by binary search, each live row's graph read off the base where the view pins one (a row of another graph left out). The kept view is a view on the base: an exact selection of those rows, unserved, read in base order (`sort_order` `Spog`), its file filter resolved, since finding the rows in the copy would cost a search a row. None of the view's rows is read (on file an unlocated run is located first). A window, keep, partition or chained match of the view takes the last row instead |
 | anything else | the column is read at the view's live rows in that order (in memory the base's code column at their row ids, else the component's at their positions; on file the child's over its located range or at its kept rows, an unlocated run read once by row index first), and each row tested |
 
 Any other view is narrowed in the first way that applies:

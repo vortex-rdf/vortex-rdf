@@ -315,8 +315,9 @@ public final class VortexRdfStore implements AutoCloseable {
 	/**
 	 * {@return the rows a probe keeps of its match, within its window, as {@code {s, p, o, g}} spellings, in the match's
 	 * order: base row order ({@code (s, p, o, g)}) except on a pattern a {@code secondary-by-copy} index serves, read in
-	 * that index's order} The rows of {@link #iterateQuads(Probe)}, read in one go, which takes a short match faster
-	 * than a read by chunks; read a long one with {@code iterateQuads}, which holds a chunk at a time.
+	 * that index's order, but where a set of subjects it keeps is located in the base, read in base order} The rows of
+	 * {@link #iterateQuads(Probe)}, read in one go, which takes a short match faster than a read by chunks; read a long
+	 * one with {@code iterateQuads}, which holds a chunk at a time.
 	 *
 	 * @param probe the pattern and what to keep of its match
 	 */
