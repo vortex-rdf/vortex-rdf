@@ -15,8 +15,9 @@
 //! or a set of subjects, which it locates in the base, sorted by subject
 //! ([`lookups_cost_less`]), on a copy index's run only while that match
 //! looks the keep up rather than pass over its view
-//! ([`cheaper_than_pass`]). So does a run longer than a checked run is read
-//! row by row ([`GAP_ROWS`]). A run whose keeps are tested still has its
+//! ([`cheaper_than_pass`]), its read of a gap run's checks counted in
+//! ([`declines`](LocatedRun::declines)). So does a run longer than a
+//! checked run is read row by row ([`GAP_ROWS`]). A run whose keeps are tested still has its
 //! checks decided by its base's statistics, but counts the rows it reads: a
 //! zone's count is of the checks alone.
 //!
@@ -26,18 +27,28 @@ use std::ops::Range;
 
 use super::plan::sorted_slot;
 use super::run::{LocatedRun, Rows, RunTable};
-use super::statistics::gap_rows;
+use super::statistics::{gap_rows, passing};
 use crate::Probe;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::StoreTable;
 use crate::store::query::keep::cost::{
-    LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
-    cheaper_than_pass, lookups_cost_less,
+    GAP_VIEW_ROWS_PER_TEST_ROW, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, SEARCHED_CODE_ROWS,
+    SEARCHED_TEST_ROWS, cheaper_than_pass, lookups_cost_less,
 };
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
+
+/// The general match's view of a located run's rows, as the run weighs
+/// declining a keep to it ([`declines`](LocatedRun::declines)): the rows it
+/// holds, which that match passes over or looks the keep up in, and the
+/// rows whose checks it reads first, none for an exact run.
+#[derive(Clone, Copy)]
+struct GeneralView {
+    rows: u64,
+    checked: u64,
+}
 
 /// A probe's keep that a [`LocatedRun`] tests on its rows as they are read
 /// ([`kept`](LocatedRun::kept)).
@@ -55,7 +66,7 @@ impl LocatedRun {
     /// span by binary search ([`searched`](Self::searched)), which applies
     /// a range, or a set of one code, whole. `false` then declines, for the
     /// general match, a run left with a keep that match looks up for less
-    /// ([`looked_up`](Self::looked_up)), or longer than a checked run is
+    /// ([`declines`](Self::declines)), or longer than a checked run is
     /// read row by row ([`gap_rows`]): decided before any listing, by the
     /// store and the probe alone, never by its window. A reference run that
     /// answers turns a set on its other reference slot into the rows its
@@ -68,7 +79,7 @@ impl LocatedRun {
     /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
     /// statistics still deciding the run's checks.
     pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
-        let view = self.len();
+        let view = self.positions();
         let mut tested = Vec::new();
         for (column, keep) in &probe.keeps {
             if self.len() == 0 {
@@ -90,11 +101,7 @@ impl LocatedRun {
         if tested.is_empty() || rows == 0 {
             return Ok(true);
         }
-        if rows > gap_rows()
-            || tested
-                .iter()
-                .any(|&(slot, keep)| self.looked_up(slot, keep, rows, view))
-        {
+        if rows > gap_rows() || self.declines(&tested, view).await? {
             observe!(LocatedKeepDeclined);
             return Ok(false);
         }
@@ -163,15 +170,17 @@ impl LocatedRun {
     /// match); and a set of subjects, which it locates in the base, sorted
     /// by subject ([`LOCATED_TEST_ROWS`] a code). On a copy index's run,
     /// whose view the general match serves, only while it looks them up
-    /// rather than pass over the `view` rows the run had before its keeps
+    /// rather than pass over the rows of its view, `general`
     /// ([`cheaper_than_pass`]: [`SEARCHED_CODE_ROWS`] a code searched,
     /// [`LOCATED_CODE_ROWS`] a subject located), as that pass costs more
     /// than the run's test: by copy, over a predicate's 99,999 rows kept to
     /// 256 to 1,024 objects, 1.5 to 1.9 times on file and 5.4 to 5.8 in
-    /// memory. Any other keep it tests at every row, as the run does. It is
-    /// asked before any set is listed ([`keep`](Self::keep)), so never of a
-    /// listed run.
-    fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, view: u64) -> bool {
+    /// memory. The general match reads the checks of a gap run's view first,
+    /// which the lookups are weighed with ([`GAP_VIEW_ROWS_PER_TEST_ROW`]
+    /// rows read a row of the test). Any other keep it tests at every row,
+    /// as the run does. It is asked before any set is listed
+    /// ([`keep`](Self::keep)), so never of a listed run.
+    fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, general: GeneralView) -> bool {
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {
             RunTable::Sorted { table, .. } => (
@@ -187,9 +196,53 @@ impl LocatedRun {
             Keep::Set(codes) if subject => (codes.len(), LOCATED_TEST_ROWS, LOCATED_CODE_ROWS),
             _ => return false,
         };
-        let view = usize::try_from(view).unwrap_or(usize::MAX);
+        let view = usize::try_from(general.rows).unwrap_or(usize::MAX);
+        let tested = rows.saturating_sub(general.checked / GAP_VIEW_ROWS_PER_TEST_ROW);
         (!copy || cheaper_than_pass(lookups, per_pass, view))
-            && lookups_cost_less(lookups, per_lookup, rows)
+            && lookups_cost_less(lookups, per_lookup, tested)
+    }
+
+    /// Whether the run declines its keeps left to test, `tested`, for the
+    /// general match: one that match looks up for less than the run's test
+    /// costs ([`looked_up`](Self::looked_up)), its view the run's positions
+    /// before its keeps, `view`. Where that view would decline a gap run of
+    /// a copy index, the run asks its statistics, as the general match
+    /// serving the index reads the view's checks at every row before it
+    /// looks a keep up in the rows they pass, or passes over those: a check
+    /// the column's bounds settle is dropped, as the general match drops it;
+    /// with none left the view stands, and with some, its rows are those
+    /// the zones count them passing ([`passing`]), the read of every row's
+    /// checks charged to the general match.
+    async fn declines(&mut self, tested: &[(usize, &Keep)], view: Range<u64>) -> Result<bool> {
+        let rows = self.len();
+        let declines = |run: &Self, general| {
+            tested
+                .iter()
+                .any(|&(slot, keep)| run.looked_up(slot, keep, rows, general))
+        };
+        let len = view.end - view.start;
+        let exact = GeneralView {
+            rows: len,
+            checked: 0,
+        };
+        let copy =
+            matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads);
+        let declined = declines(self, exact);
+        if !declined || !copy || self.checks.is_empty() {
+            return Ok(declined);
+        }
+        self.ask_statistics().await?;
+        if self.len() == 0 {
+            return Ok(false);
+        }
+        let general = match self.checks.is_empty() {
+            true => exact,
+            false => GeneralView {
+                rows: self.zones().map_or(len, |zones| passing(zones, view)),
+                checked: len,
+            },
+        };
+        Ok(declines(self, general))
     }
 
     /// Whether `keep` on `slot` is applied whole by searching the run: on

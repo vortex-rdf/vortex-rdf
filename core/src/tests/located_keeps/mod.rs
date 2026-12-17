@@ -18,6 +18,7 @@ use crate::store::indexes::IndexType;
 use crate::store::query::located::locate_enabled;
 use crate::{CodePattern, Keep, Probe, QuadColumn};
 
+mod gap;
 mod listed;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the

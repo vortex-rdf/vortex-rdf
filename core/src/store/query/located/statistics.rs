@@ -19,7 +19,8 @@ use crate::zone_stats::rules::zones_enabled;
 #[cfg(feature = "file-io")]
 use crate::zone_stats::zone_map::footer_bounds;
 use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds};
-use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
+use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZoneSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What a located run knows of its base's statistics.
@@ -180,6 +181,29 @@ pub(super) async fn decide_by_statistics(
         run.statistics = Statistics::Zoned(zones);
     }
     Ok(())
+}
+
+/// The rows of `positions` (of a run's table) that the checks of `zones`
+/// pass, as the zones count them unread: none of a zone of class none,
+/// every row of one of class all, and of a whole mixed zone with one check
+/// unsettled there, the rows its zone map records holding the check's code
+/// ([`ZoneSet::recorded_in`]); every row of any other part. So at least the
+/// rows the checks pass, exactly where every part records them.
+pub(super) fn passing(zones: &ZoneSet, positions: Range<u64>) -> u64 {
+    zones
+        .parts(positions)
+        .map(|part| {
+            let rows = part.rows.end - part.rows.start;
+            match zones.class(part.zone) {
+                ZoneClass::None => 0,
+                ZoneClass::All => rows,
+                ZoneClass::Mixed { unsettled } if unsettled.count_ones() == 1 => zones
+                    .recorded_in(unsettled.trailing_zeros(), &part)
+                    .unwrap_or(rows),
+                ZoneClass::Mixed { .. } => rows,
+            }
+        })
+        .sum()
 }
 
 /// The zone checks of `run`'s checks, each named by its slot, over the

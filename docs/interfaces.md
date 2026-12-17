@@ -282,7 +282,13 @@ bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
 set of subjects, which it locates in the subject-sorted quad table, past
 1,024 rows a subject (`LOCATED_TEST_ROWS`); on a copy index's run, only
 where it looks the keep up rather than pass over the view
-(`cheaper_than_pass`), a pass costing more than the run's test. So it does
+(`cheaper_than_pass`), a pass costing more than the run's test; and on a
+run checked against a slot past its prefix (below), whose check that match
+reads at every row of the view before any lookup, only where its lookups
+and that read, at half the test's cost a row
+(`GAP_VIEW_ROWS_PER_TEST_ROW`), cost less than the test, its pass over the
+rows the zones count passing the check (a check the column's bounds settle
+is dropped first, as that match drops it). So it does
 for a run longer than a checked run is read row by row (2^23 rows,
 `GAP_ROWS`). Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two
