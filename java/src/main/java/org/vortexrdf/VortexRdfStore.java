@@ -412,10 +412,10 @@ public final class VortexRdfStore implements AutoCloseable {
 	/**
 	 * The rows a probe keeps of its match, within its window, as their codes, read at most {@code batchRows} rows at a
 	 * time: the rows of {@link #matchCodes(Probe, ByteBuffer, int)} in its order, base row order except on a pattern a
-	 * {@code secondary-by-copy} index serves, read in that index's order. Each row is read once, the chunks holding their
-	 * place in the match until they are closed: read a long match this way rather than paging {@code matchCodes} through
-	 * it, whose every call finds its window anew. Needs a store with a term dictionary. Close the chunks, or drain them,
-	 * when done.
+	 * {@code secondary-by-copy} index serves, read in that index's order, but where a set of subjects it keeps is
+	 * located in the base, read in base order. Each row is read once, the chunks holding their place in the match until
+	 * they are closed: read a long match this way rather than paging {@code matchCodes} through it, whose every call
+	 * finds its window anew. Needs a store with a term dictionary. Close the chunks, or drain them, when done.
 	 *
 	 * @param probe the pattern and what to keep of its match
 	 * @param batchRows the most rows read at a time, at least 1

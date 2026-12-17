@@ -15,8 +15,8 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L90), [`code_chunks`](../core/src/store/read/chunks.rs#L130) |
-| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L166), [`index_components`](../core/src/store/read/metadata.rs#L240), [`partitions`](../core/src/store/query/partitions.rs#L29) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L91), [`code_chunks`](../core/src/store/read/chunks.rs#L131) |
+| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L166), [`index_components`](../core/src/store/read/metadata.rs#L240), [`partitions`](../core/src/store/query/partitions.rs#L30) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L196)), see [matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L154), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L275) |
@@ -29,8 +29,9 @@ tests pin each interface
 Two streams read a view's rows as chunks, lazily (nothing is gathered or
 scanned until the first poll), in the view's order, every chunk holding at
 most `batch_rows` rows: a served view's (a match a `secondary-by-copy`
-index answers, and every window, keep, partition and chained match of one)
-in that index's order, any other view's in base row order. `sort_order` in
+index answers, and every window, keep, partition and chained match of one,
+but a set of subjects kept of its whole run and located in the base) in
+that index's order, any other view's in base row order. `sort_order` in
 `view_statistics` says which ([§3](#3-what-a-view-promises-before-it-is-read)):
 
 - `row_chunks(batch_rows)` — struct chunks in the layout's primary dtype;
@@ -100,7 +101,7 @@ any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L157), each distinct
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L158), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
 store's chunks hold codes, which `dict_reader` decodes). The bindings'
 chunked term reads are built on it (Java's `iterateQuads`, Python's
@@ -282,7 +283,9 @@ bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
 set of subjects, which it locates in the subject-sorted quad table, past
 64 rows a subject (`LOCATED_TEST_ROWS`); on a copy index's run, only
 where it looks the keep up rather than pass over the view
-(`cheaper_than_pass`), a pass costing more than the run's test; and on a
+(`cheaper_than_pass`), a pass costing more than the run's test (a
+location's reads of its subjects' rows in every graph, which the run cannot
+count, taken to fit); and on a
 run checked against a slot past its prefix (below), whose check that match
 reads at every row of the view before any lookup, only where its lookups
 and that read, at half the test's cost a row

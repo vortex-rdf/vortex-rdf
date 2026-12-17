@@ -669,7 +669,10 @@ range, a keep or a chained match keeps the rows it admits (as child
 positions beside their row ids, in the index's order), and a partition is a
 window. Such a view still reads off the index in its order, its ids pending
 and never sorted ([§11](#11-chained-matches),
-[§16](#16-narrowing-beyond-a-pattern)).
+[§16](#16-narrowing-beyond-a-pattern)). A set of subjects kept of a whole
+`?p??` or `?p?g` view and located in the base drops the plan: that keep is a
+view on the base, read in base order
+([§16.1](#161-keep--a-code-set-or-range-per-column)).
 
 ---
 
@@ -1026,7 +1029,7 @@ longer list for each of the shorter's instead of merging the two.
 | Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L734) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L524)); unlocated: the pushed-down projected+filtered scan of the index child |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
-| Kept by | a window, keep, partition or chained match of the served view, narrowed ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
+| Kept by | a window, keep, partition or chained match of the served view, narrowed, but a set of subjects located in the base, which drops it ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
 | Tombstones | applied through the plan's `rid` column | applied through the plan's `rid` column |
 
 Both decode through the shared `ServeDecode` tail, reading the copy's
@@ -1282,7 +1285,7 @@ instead: filling costs it a few thousand instructions, more than the values
 so few rows skip. A window over such a filter
 ([§16.2](#162-window-size_capped-exists)), whether it keeps the filter's
 masks or resolves the filter into its matches' ids, keeps the filter's
-equalities ([`FileFilter`](../core/src/store/view/mod.rs#L157)): its reads
+equalities ([`FileFilter`](../core/src/store/view/mod.rs#L160)): its reads
 by id, one-shot or streamed, read only the free columns and fill the pinned
 ones in the same way, a point read only from 64 rows. `quads_vec` and `shared_quads_vec` read and decode a take or a
 projection split by split, spawning the split reads when there is more than
@@ -1508,18 +1511,19 @@ as a view on the base, in base order. Its rows lie in the run of the sort
 keys its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o`
 of `??o?`), which the copy sorts by the keys after them, so the keep takes
 the first of these that applies
-([`served_keep`](../core/src/store/query/served/keep.rs#L55)). A set is
+([`served_keep`](../core/src/store/query/served/keep.rs#L59)). A set is
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, in memory and on file (a search over
 views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
-212,342 rows) ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L41)).
+212,342 rows, its graph reads over graph-bound views of 20,096 and 200,096)
+([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L51)).
 
 | Keep on | How |
 |---|---|
 | a column the view's terms pin (`p` of `?p??`, `p` and `o` of `?po?`, `o` of `??o?`; a bound graph too, on file and checked inside an in-memory run) | the pinned code answers: the view as it is, or the empty view |
 | the first sort key the terms leave free (`o` of `?p??`, `s` of `?po?` and `??o?`): a range, or a set of at most 16 codes plus one per 512 rows the view covers | binary search of the rows the view covers, from the first to the last, through the copy's probes (the component's in memory; on file the child's chunk probes, which fetch only the leaves the searches cross): a search per code, two lower bounds for a range. A run nothing tombstones stays a range while point-sized (at most 1,024 rows), on either backend; a longer one is listed and its rows read point by point, where a range that long would be sliced or scanned; any other result lists the rows, a range's row ids read off the rid column at the runs' rows |
-| `s` of a whole view whose run sorts another key first (`?p??` by `index:posg`, and `?p?g`, its graph pinned past the object): a set of at most 32 codes plus one per 256 rows the view covers | located in the base, which is sorted by subject: each subject's run and the view's predicate inside it by binary search, each live row's graph read off the base where the view pins one (a row of another graph left out). The kept view is a view on the base: an exact selection of those rows, unserved, read in base order (`sort_order` `Spog`), its file filter resolved, since finding the rows in the copy would cost a search a row. None of the view's rows is read (on file an unlocated run is located first). A window, keep, partition or chained match of the view takes the last row instead |
+| `s` of a whole view whose run sorts another key first (`?p??` by `index:posg`, and `?p?g`, its graph pinned past the object): a set of at most 32 codes plus one per 256 rows the view covers, and for `?p?g` whose subjects hold at most 2,730 rows of the predicate in every graph plus one per 3 rows the view covers | located in the base, which is sorted by subject: each subject's run and the view's predicate inside it by binary search, each live row's graph read off the base where the view pins one (a row of another graph left out). The kept view is a view on the base: an exact selection of those rows, unserved, read in base order (`sort_order` `Spog`), its file filter resolved, since finding the rows in the copy would cost a search a row. None of the view's rows is read (on file an unlocated run is located first). A window, keep, partition or chained match of the view takes the last row instead |
 | anything else | the column is read at the view's live rows in that order (in memory the base's code column at their row ids, else the component's at their positions; on file the child's over its located range or at its kept rows, an unlocated run read once by row index first), and each row tested |
 
 Any other view is narrowed in the first way that applies:
@@ -1571,20 +1575,21 @@ evaluates the filter's split masks, as below, and finds whether it cuts,
 the view's statistics exact from then on.
 
 A window of a served view (a `secondary-by-copy` index's match, or a window,
-keep, partition or chained match of one) is served too: rows
-`offset..offset + limit` of the view in its index's order, then the tail's,
-read off the index as the view's are, its ids pending and never sorted. In
-memory it narrows the plan's range of the component (or slices its kept
-rows); on file it narrows the located run of the index child, reading only
-its rid column under tombstones, which the cut steps over. A file run whose
-width is unknown until it is read (an index child the resolver could not
-locate: under the Default and TypedObject layouts, a Dictionary leaf
-without a chunk probe, or a run a residual graph term filters) is read once
-by row index first, the child position beside the row id of each of its
-rows, kept on the plan for every narrowing of the view: a run whose rows
-are contiguous in the child is then a located range, a residual-filtered
-one kept rows. The order is the same on every call, so paging by repeated
-windows reads each row once.
+keep, partition or chained match of one, but a set of subjects located in
+the base, [§16.1](#161-keep--a-code-set-or-range-per-column)) is served too:
+rows `offset..offset + limit` of the view in its index's order, then the
+tail's, read off the index as the view's are, its ids pending and never
+sorted. In memory it narrows the plan's range of the component (or slices
+its kept rows); on file it narrows the located run of the index child,
+reading only its rid column under tombstones, which the cut steps over. A
+file run whose width is unknown until it is read (an index child the
+resolver could not locate: under the Default and TypedObject layouts, a
+Dictionary leaf without a chunk probe, or a run a residual graph term
+filters) is read once by row index first, the child position beside the row
+id of each of its rows, kept on the plan for every narrowing of the view: a
+run whose rows are contiguous in the child is then a located range, a
+residual-filtered one kept rows. The order is the same on every call, so
+paging by repeated windows reads each row once.
 
 Any other window is a position range over base order, in read order — base
 rows in base row order, then the tail's — with no serve plan. In

@@ -21,7 +21,8 @@
 //! narrowed it to, so an operation that cannot honor it (materialization in
 //! base order) reads through the ids instead. A match keeps the plan only
 //! while its resolution is the view's sole restriction; the narrowings of a
-//! served view keep it, narrowed (see `MemoryBase`, `FileBase`). A plan is
+//! served view keep it, narrowed, but a set of subjects a keep locates in
+//! the base, which drops it (see `MemoryBase`, `FileBase`). A plan is
 //! what lets the resolution defer the ids (`LazyRowIds`): reads through the
 //! plan never touch them.
 

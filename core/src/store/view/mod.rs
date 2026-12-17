@@ -114,7 +114,8 @@ pub(crate) struct MemoryBase {
     /// when its resolution is the view's sole restriction; a window, keep,
     /// partition or chained match of a served view narrows it (its range, or
     /// the rows it kept), the selection staying pending beside it (see
-    /// [`ViewSelection`]).
+    /// [`ViewSelection`]), but a set of subjects a keep locates in the base,
+    /// which drops it (`query/served/keep.rs`).
     pub(crate) serve: Option<InMemoryServePlan>,
     /// The columns of the tables a located run of a code pattern searches
     /// and reads ([`LocatedTables`]): `base`'s and its index components',
@@ -144,7 +145,9 @@ pub(crate) struct FileBase {
     /// leaves beside the plan is a residual the plan's terms cover); a
     /// window, keep, partition or chained match of a served view narrows it
     /// (its located range, or the rows it kept), the selection staying
-    /// pending and the filter resolved beside it (see [`ViewSelection`]).
+    /// pending and the filter resolved beside it (see [`ViewSelection`]),
+    /// but a set of subjects a keep locates in the base, which drops it
+    /// (`query/served/keep.rs`).
     pub(crate) serve: Option<FileServePlan>,
 }
 

@@ -159,8 +159,8 @@ pub(crate) enum Event {
     /// rows kept.
     ServedKeepSearched(usize),
     /// A served view's subject keep located in the subject-sorted base and
-    /// mapped onto the index: this many base rows of the kept subjects and
-    /// the view's predicate located.
+    /// kept as a view on it, in base order: this many base rows of the kept
+    /// subjects and the view's predicate located, in every graph.
     ServedKeepLocated(usize),
     /// A served view's keep that tested every row the view covers, this
     /// many.
