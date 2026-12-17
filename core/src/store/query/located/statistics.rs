@@ -101,8 +101,12 @@ impl StatisticsSource {
 /// checked row by row, declines (`None`), as without zones.
 pub(super) async fn admit(mut run: LocatedRun, tables: &Tables<'_>) -> Result<Option<LocatedRun>> {
     let decidable = !run.checks.is_empty() && run.checks.iter().all(Check::is_positional);
-    if decidable && zones_enabled() && run.len() >= STATISTICS_ROWS {
-        run.statistics = Statistics::Unasked(tables.statistics(run.table.store_table()));
+    if decidable
+        && zones_enabled()
+        && run.len() >= STATISTICS_ROWS
+        && let Some(table) = run.table.store_table()
+    {
+        run.statistics = Statistics::Unasked(tables.statistics(table));
         if run.len() > gap_rows() {
             run.ask_statistics().await?;
         }
@@ -181,13 +185,16 @@ pub(super) async fn decide_by_statistics(
 /// The zone checks of `run`'s checks, each named by its slot, over the
 /// run's table ([`ZoneSet`]): its positional checks' columns' zone maps
 /// ([`StatisticsSource::zones`]), a file's read once per file. `None` when a
-/// check reads by row id or a checked column has no zone map, for the run to
-/// check every row.
+/// check reads by row id, a checked column has no zone map, or the run's
+/// positions are in no table (a listed run's), for the run to check every
+/// row.
 pub(super) async fn run_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
 ) -> Result<Option<ZoneSet>> {
-    let table = run.table.store_table();
+    let Some(table) = run.table.store_table() else {
+        return Ok(None);
+    };
     let mut checks = Vec::with_capacity(run.checks.len());
     for check in &run.checks {
         if !check.is_positional() {

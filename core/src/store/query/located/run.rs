@@ -79,12 +79,13 @@ impl RunTable {
         }
     }
 
-    /// The table the positions are in, whose zone maps class them: a listed
-    /// run's are the quad table's own rows.
-    pub(super) fn store_table(&self) -> StoreTable {
+    /// The table the positions are in, whose zone maps class them; `None`
+    /// for a listed run, whose positions are in its list of row ids, which
+    /// no zone map classes.
+    pub(super) fn store_table(&self) -> Option<StoreTable> {
         match self {
-            RunTable::Sorted { table, .. } | RunTable::Reference { table, .. } => *table,
-            RunTable::Listed { .. } => StoreTable::Quads,
+            RunTable::Sorted { table, .. } | RunTable::Reference { table, .. } => Some(*table),
+            RunTable::Listed { .. } => None,
         }
     }
 }
