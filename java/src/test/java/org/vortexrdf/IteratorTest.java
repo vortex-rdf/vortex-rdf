@@ -298,4 +298,17 @@ class IteratorTest {
 		it.next();
 		assertEquals(1, Native.openHandles());
 	}
+
+	@Test
+	void streamsDefaultTo8192RowBatches() {
+		ByteBuffer out = ByteBuffer.allocateDirect(65_536 * VortexRdfStore.ROW_BYTES).order(ByteOrder.nativeOrder());
+		try (VortexRdfStore store = VortexRdfStoreTest.open("long", true);
+				CodeChunks chunks = store.matchCodeChunks(VortexRdfStore.NONE, VortexRdfStore.NONE, VortexRdfStore.NONE,
+						VortexRdfStore.NONE)) {
+			// One next() takes the rows of one native batch at most.
+			assertEquals(8_192, chunks.next(out, 65_536));
+			assertEquals(1_808, chunks.next(out, 65_536));
+			assertEquals(0, chunks.next(out, 65_536));
+		}
+	}
 }
