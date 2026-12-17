@@ -638,7 +638,7 @@ impl LocatedRun {
             if !whole && cursor.is_full() {
                 break;
             }
-            if self.relisted(at).await? {
+            if self.relisting.is_some() && self.relisted(at).await? {
                 at = 0;
                 continue;
             }
@@ -691,7 +691,7 @@ impl LocatedRun {
                     at += window.pass_blocks(run.len() - at, batch);
                 }
                 while at < run.len() && !window.is_full() {
-                    if run.relisted(at).await? {
+                    if run.relisting.is_some() && run.relisted(at).await? {
                         at = 0;
                         continue;
                     }
