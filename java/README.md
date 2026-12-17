@@ -141,7 +141,7 @@ try (CodeChunks chunks = store.matchCodeChunks(byName)) {
 - A pattern that cannot match gives no rows, not an error: `ABSENT`, a code past the dictionary, or a literal in the subject position.
 - `countCodes(s, p, o, g)`, `matchCodes(s, p, o, g, offset, out, maxRows)` and `matchCodeChunks(s, p, o, g)` read the probe `Probe.ofCodes(s, p, o, g)`.
 
-When a store can locate a probe's rows by binary search, a probe with no keep is one located run: a prefix of the quad table's `(s, p, o, g)` order, or with `secondary-by-copy` the predicate- and object-led orders, in a file or in memory. A probe binding codes alone needs no dictionary search; one binding terms needs one search per term, on a store whose rows are all in its dictionary (a term the dictionary lacks matches nothing). Any other probe takes the general match, which returns the same rows. A pattern with a bound slot past the located prefix (a bound graph after a free position) checks the run's rows against it, a zone at a time: the store's statistics settle most zones whole (none of their rows hold the graph, or all do), so a count reads only the zones holding the graph among other graphs, on their encoding, and a window reads only those zones' rows. A first window that the run's first 4,096 rows fill, such as a 64-row first page, is read from those rows without asking the statistics. Every `matchCodes` window still finds its place anew, while `matchCodeChunks` reads each row it checks once.
+When a store can locate a probe's rows by binary search, a probe is one located run: a prefix of the quad table's `(s, p, o, g)` order, with `secondary-by-copy` one of the predicate- and object-led orders, or with `secondary-by-reference` a predicate's or an object's rows, which its reference index lists in the quad table's order, in a file or in memory. A probe binding codes alone needs no dictionary search; one binding terms needs one search per term, on a store whose rows are all in its dictionary (a term the dictionary lacks matches nothing). Its keeps narrow the run: a keep on a bound position by its code, one on the position the run is sorted by (the first after the bound ones) by binary search, a set of objects on a predicate's reference run (or of predicates on an object's) by reading those codes' own runs in their reference index, merged in the run's order, where that costs less than testing the rows the probe reads (64 rows of the run a code, and 8 a row the codes list), and any other by testing the run's rows. Any other probe takes the general match, which returns the same rows, and so does one with a keep the general match looks up for less than that test: a keep on the position the run is sorted by, or on the subject of a reference run, which it searches, over more than 64 rows of the run a code, or a set of subjects, which it locates, over more than 1,024 rows a subject; on a `secondary-by-copy` order, only while the general match looks them up rather than reading the whole run, up to (the run's rows + 8,192) / 512 codes searched, or / 2,048 subjects located. A pattern with a bound slot past the located prefix (a bound graph after a free position) checks the run's rows against it, a zone at a time: the store's statistics settle most zones whole (none of their rows hold the graph, or all do), so a count reads only the zones holding the graph among other graphs, on their encoding, and a window reads only those zones' rows. A first window that the run's first 4,096 rows fill, such as a 64-row first page, is read from those rows without asking the statistics. Every `matchCodes` window still finds its place anew, while `matchCodeChunks` reads each row it checks once.
 
 For measurements, three switches are read once when the native library loads: `VORTEX_RDF_LOCATE=0` makes every probe take the general match, `VORTEX_RDF_ZONES=0` makes a located run check every row instead of deciding zones from the store's statistics, and leaves the general match's zone pruning to the bounds, without the recorded graphs, and `VORTEX_RDF_COUNTERS=1` makes `VortexRdfStore.engineCounters()` count the encoded-search work (leaves searched encoded or decoded, probes, gathers, equality scans), a located run's zone decisions (`zone_column`, `zone_none`, `zone_all`, `zone_recorded`, `zone_counted`) and the rows it reads to check (`check_read`); all zero without it.
 
@@ -156,7 +156,7 @@ try (QuadIterator rows = store.iterateQuads(null, "<http://xmlns.com/foaf/0.1/na
     }
 }
 
-try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  // 4,096 rows a chunk, 65,536 by default
+try (Stream<String[]> rows = store.iterateQuads(s, p, o, g, 4096).stream()) {  // 4,096 rows a chunk, 8,192 by default
     rows.limit(10).forEach(quad -> System.out.println(quad[2]));                // closing the stream closes the iterator
 }
 ```
@@ -172,7 +172,7 @@ import org.vortexrdf.CancelToken;
 
 CancelToken cancel = new CancelToken();
 long[] counts = store.countMany(probes, 64, cancel);       // every read a query makes can share one token
-try (QuadIterator rows = store.iterateQuads(names, 65_536, cancel)) {
+try (QuadIterator rows = store.iterateQuads(names, VortexRdfStore.DEFAULT_BATCH_ROWS, cancel)) {
     // ...
 }
 cancel.cancel();                                         // from any thread: the reads racing it stop

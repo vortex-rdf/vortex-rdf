@@ -462,3 +462,19 @@ def test_column_chunks_refuse_bad_arguments(files, store):
             each.match_column_chunks(columns=("x",))
         with pytest.raises(ValueError, match="pattern subject"):
             each.match_column_chunks(s="<not an iri>")
+
+
+def test_streams_default_to_8192_row_chunks(tmp_path):
+    """Without `batch_rows`, each stream cuts 8,192-row chunks."""
+    rows = [f"<http://ex.org/s/{i}> <http://ex.org/p> <http://ex.org/o/{i}> ." for i in range(10_000)]
+    store = VortexRdfStore(serialized(tmp_path, "long", rows, layout="dictionary"), in_memory=True)
+    assert [len(chunk[0]) for chunk in store.match_code_chunks()] == [8192, 1808]
+    assert [len(chunk[0]) for chunk in store.match_column_chunks()] == [8192, 1808]
+    token = CancelToken()
+    quads = store.iter_quads(cancel=token)
+    rows_read = [next(quads)]
+    token.cancel()  # the rest of the first chunk still comes; the next pull raises
+    with pytest.raises(Cancelled):
+        while True:
+            rows_read.append(next(quads))
+    assert len(rows_read) == 8192

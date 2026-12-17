@@ -179,6 +179,17 @@ override_hook! {
     /// While alive, this thread's located runs check a gap run row by row
     /// only when it holds at most `rows` rows, in place of `GAP_ROWS`.
     GAP_ROWS: u64, forced_gap_rows, ForcedGapRows;
+
+    /// While alive, this thread's located runs weigh each lookup of the
+    /// general match as `rows` rows of their test, in place of
+    /// `SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS`.
+    LOOKUP_TEST_ROWS: u64, forced_lookup_test_rows, ForcedLookupTestRows;
+
+    /// While alive, this thread's located runs weigh a set keep's listing
+    /// as `(per code, per row listed)` rows of their test, in place of
+    /// `LISTED_CODE_TEST_ROWS` and `LISTED_ROW_TEST_ROWS`: `(0, 0)` lists
+    /// wherever a listing answers.
+    LISTING_TEST_ROWS: (u64, u64), forced_listing_test_rows, ForcedListingTestRows;
 }
 
 thread_local! {

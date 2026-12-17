@@ -1,12 +1,13 @@
-//! When a keep looks its rows up instead of testing every row the view
-//! selects: the rules that weigh a lookup against that pass, for a served
-//! view, in memory and on file, with the constants behind each. Each rule
-//! comes from its own measurement, so the constants are not
-//! interchangeable.
+//! When a keep looks its rows up, or lists them, instead of testing every
+//! row the view or run selects: the rules that weigh a lookup or a listing
+//! against that pass, for a served view, in memory, on file and on a
+//! located run, with the constants behind each. Each rule comes from its
+//! own measurement, so the constants are not interchangeable.
 
 use std::ops::Range;
 
 use super::Keep;
+use crate::store::query::located::FIRST_GAP_BLOCK;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 
 // ── A served view (`query/served/keep.rs`) ──────────────────────────────
@@ -92,6 +93,153 @@ pub(super) fn set_is_located(codes: usize, rows: usize) -> bool {
 #[cfg(feature = "file-io")]
 pub(super) const POINT_KEEP_MAX_ROWS: usize = 4096;
 
+// ── A located run (`query/located/keep.rs`) ─────────────────────────────
+
+/// What the general match's search of a keep costs, in rows of a located
+/// run's test of it, a search being a set's code or a range's bounds found
+/// in the view's run that the keep's slot orders (a copy index's run, or
+/// the subject-sorted quad table a reference run's rows come from), against
+/// the run reading the slot at each row. On BSBM's predicate runs of 305 to
+/// 69,862 rows, the test of a run's first and last objects cost 1.3 times
+/// their search at 305 rows, 3.2 to 4.4 times at 1,980 and 9.7 to 34
+/// times at 21,153, and a test of one subject on a reference run 6.4 times
+/// its search at 305 rows on file. At 64 rows a search, no measured keep
+/// the run tests costs more than the general match.
+pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
+
+/// What the general match's location of a subject costs, in rows of a
+/// located run's test of it: its rows found in the subject-sorted base and
+/// mapped onto the copy index the run reads (`served/keep.rs`), against the
+/// run reading its subjects at each row. On BSBM's `index:posg` predicate
+/// runs, the test of one subject broke even with its location near 2,000
+/// rows on file and 1,300 in memory; at 1,024 rows a subject, no measured
+/// subject set the run tests costs more than the general match.
+pub(crate) const LOCATED_TEST_ROWS: u64 = 1_024;
+
+/// Whether `lookups` of the general match, at `per_lookup` rows of a
+/// located run's test each ([`SEARCHED_TEST_ROWS`], [`LOCATED_TEST_ROWS`],
+/// or what a test forced on this thread), cost less than the run's test of
+/// its `rows` rows.
+pub(crate) fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> bool {
+    #[cfg(test)]
+    let per_lookup = crate::store::test_hooks::forced_lookup_test_rows().unwrap_or(per_lookup);
+    (lookups as u64).saturating_mul(per_lookup) < rows
+}
+
+/// Rows of its view whose checks the general match reads for one row of a
+/// located run's test, on a gap run of a copy index (its graph checked row
+/// by row): it reads them at every row of the view before any lookup, to
+/// find the rows they pass (`FileServePlan::located_span` on file, the
+/// checked run's row ids in memory), at about half the test's cost a row.
+/// Over `(? p ? g1)` on `index:posg`, 100,000 rows in two graphs by turns,
+/// that read cost 39 instructions a row of the view on file and 48 in
+/// memory, against 79 and 75 a row of the run's test (callgrind). Where
+/// the graphs cluster by object, a file's scan prunes most of that read
+/// and its pass reads the rows the check passes as one range: there a set
+/// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
+/// the general match's on file, but a 64-row window half of it.
+pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
+
+// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+
+/// What one code of a set keep costs listed on a reference run, in rows of
+/// the run's test: a search of the kept slot's reference index for the
+/// code's run, and the read of its row ids. On a tree's and BSBM's
+/// predicate runs of 10,000 to 336,255 rows, kept to 1 to 16,384 of their
+/// objects, a code cost 150 ns listed in memory and 245 ns on file, where
+/// the test cost 3.9 to 15 ns a row (4.3 at least on file): 39 and 57 rows
+/// of the cheapest test, 26 and 34 of the median one.
+pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 64;
+
+/// What one row a code's run lists costs, in rows of the run's test: its
+/// row id merged with the other codes', and checked by id against the
+/// run's pattern. On the same runs a row listed cost 12 to 14 ns, 2 to 4
+/// rows of the cheapest test; rows a code lists one to a few, apart in the
+/// quad table, cost up to 55 ns, and one long run's as little as 5 ns.
+pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
+
+/// Whether listing a set keep's `codes` codes, whose runs list `listed`
+/// rows between them, costs less than the run's test of the `tested` rows
+/// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
+/// row listed, or what a test forced on this thread). At 1.1 to 1.6 times
+/// what a code was measured to cost in rows of the cheapest test (1.9 to
+/// 2.5 of the median one), and 2 to 4 times what a row cost, the rule
+/// could list 208 of 484 measured reads (counts, whole reads and windows
+/// of 1 to 1,000 rows, in memory and on file), each faster listed than
+/// tested, at 0.69 of the test's time at most; together the 484 took 249
+/// ms by the rule, 400 ms tested, and 240 ms each read the faster way. It
+/// passes up a code's long run, whose rows list cheaper than that: one
+/// class's 100,000 rows of 336,255 counted listed in 0.24 of the test's
+/// time.
+pub(crate) fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
+    let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
+    #[cfg(test)]
+    let (per_code, per_row) =
+        crate::store::test_hooks::forced_listing_test_rows().unwrap_or((per_code, per_row));
+    (codes as u64)
+        .saturating_mul(per_code)
+        .saturating_add(listed.saturating_mul(per_row))
+        < tested
+}
+
+/// The search from which a listing takes the codes not yet searched to list
+/// as many rows each as those searched did ([`listing_pays`]): before it, a
+/// long run among the first codes would end a listing the others make
+/// cheap; from it, a set of runs too long to list ends at that search
+/// rather than near its last, where the rows listed alone would show it.
+const PROJECTED_SEARCHES: usize = 16;
+
+/// Whether listing a set of `codes` codes on a reference run of `rows` rows
+/// costs less than the run's test for a window reaching `reach` of its
+/// matches (`usize::MAX`: all of them), its first `searched` codes' runs
+/// having listed `listed` rows ([`listing_costs_less`]): weighed before the
+/// first search, and after each with the rows listed so far, or from the
+/// [`PROJECTED_SEARCHES`]th on with those the codes not yet searched would
+/// list at the same rate. The test reads the run in order and stops at the
+/// window's last kept row, having read at least its first block
+/// ([`FIRST_GAP_BLOCK`]): the kept rows taken as spread evenly, as many as
+/// the rows listed, and at least one a code, a window short of them all
+/// reads its share of the run. A listing this ends has spent its searches
+/// alone, its row ids read after the last: fewer than its codes, which cost
+/// less than the test where the listing began.
+pub(crate) fn listing_pays(
+    codes: usize,
+    searched: usize,
+    listed: u64,
+    rows: u64,
+    reach: usize,
+) -> bool {
+    let listed = match searched < PROJECTED_SEARCHES {
+        true => listed,
+        false => listed.saturating_mul(codes as u64) / searched as u64,
+    };
+    let kept = listed.max(codes as u64).max(1);
+    let tested = (reach as u64).saturating_mul(rows) / kept;
+    listing_costs_less(codes, listed, tested.max(FIRST_GAP_BLOCK).min(rows))
+}
+
+/// Whether a window that [`listing_pays`] left to test a set of `codes`
+/// codes on a reference run, having read the first `tested` of the run's
+/// `rows` rows without filling, takes its next step to list the rest of
+/// them instead: while the codes are not yet searched (`listed`: `None`),
+/// their searches, once the test has cost more rows than they do; once
+/// they have shown the rows their runs list, the listing, once the test has
+/// cost more than all of it. Either step is taken only while it costs less
+/// than the rest of the run's test. That estimate takes the rows the codes
+/// list as all in the run, so a set the run rarely holds would have the
+/// window read the whole run; this way a window costs about twice the
+/// cheaper of its test and the listing at most, and the rows of the block
+/// it reads past a step.
+pub(crate) fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> bool {
+    let rest = rows.saturating_sub(tested);
+    match listed {
+        None => listing_costs_less(codes, 0, tested) && listing_costs_less(codes, 0, rest),
+        Some(listed) => {
+            listing_costs_less(codes, listed, tested) && listing_costs_less(0, listed, rest)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +257,73 @@ mod tests {
         assert!(!cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_047));
         assert!(cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_048));
         assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
+    }
+
+    /// A located run declines a keep the general match looks up while the
+    /// run holds more rows per lookup than one costs: 64 a search, 1,024 a
+    /// subject located.
+    #[test]
+    fn lookups_beat_a_located_test_past_their_rows() {
+        assert!(!lookups_cost_less(1, SEARCHED_TEST_ROWS, 64));
+        assert!(lookups_cost_less(1, SEARCHED_TEST_ROWS, 65));
+        assert!(!lookups_cost_less(2, SEARCHED_TEST_ROWS, 128));
+        assert!(!lookups_cost_less(16, LOCATED_TEST_ROWS, 16_384));
+        assert!(lookups_cost_less(16, LOCATED_TEST_ROWS, 16_385));
+        assert!(!lookups_cost_less(usize::MAX, LOCATED_TEST_ROWS, u64::MAX));
+    }
+
+    /// A reference run lists a set while its codes, at 64 rows of the test
+    /// each, and the rows they list, at 8 each, cost fewer rows than the
+    /// test reads.
+    #[test]
+    fn listing_is_bounded_by_the_test() {
+        assert!(!listing_costs_less(1, 0, 64));
+        assert!(listing_costs_less(1, 0, 65));
+        assert!(!listing_costs_less(16, 128, 2_048));
+        assert!(listing_costs_less(16, 128, 2_049));
+        assert!(!listing_costs_less(0, 1 << 20, 1 << 23));
+        assert!(listing_costs_less(0, (1 << 20) - 1, 1 << 23));
+        assert!(!listing_costs_less(usize::MAX, 0, u64::MAX));
+        assert!(!listing_costs_less(1, u64::MAX, u64::MAX));
+    }
+
+    /// A listing of 64 codes and 100 rows, 4,896 rows of the test, is
+    /// weighed against the whole run for a read of every row, and against
+    /// a window's share of it, the first block at least: a window reaching
+    /// 5 of the 100 kept rows of a 100,000-row run reads 5,000 of its rows,
+    /// one reaching 1 the first block's 4,096. From the sixteenth search,
+    /// the codes not yet searched list as many rows each as those searched:
+    /// 32 codes whose first 16 listed 160 rows list 320, 4,608 rows of the
+    /// test; at the fifteenth, the 150 rows listed cost 3,248.
+    #[test]
+    fn listing_weighs_the_rows_a_window_reaches() {
+        assert!(!listing_pays(64, 64, 100, 4_896, usize::MAX));
+        assert!(listing_pays(64, 64, 100, 4_897, usize::MAX));
+        assert!(listing_pays(64, 64, 100, 100_000, 5));
+        assert!(!listing_pays(64, 64, 100, 100_000, 1));
+        assert!(!listing_pays(32, 16, 160, 4_608, usize::MAX));
+        assert!(listing_pays(32, 16, 160, 4_609, usize::MAX));
+        assert!(!listing_pays(32, 15, 150, 3_248, usize::MAX));
+        assert!(listing_pays(32, 15, 150, 3_249, usize::MAX));
+        assert!(!listing_pays(1, 0, 0, 64, usize::MAX));
+        assert!(listing_pays(1, 0, 0, 65, usize::MAX));
+    }
+
+    /// A window left to test a set of 61 codes searches them, 3,904 rows of
+    /// the test, once it has tested more rows than that, while they cost
+    /// less than the rest of the run's test; and lists the 65 rows they
+    /// list, 520 more, once it has tested more than the whole listing's
+    /// 4,424 rows, while those 520 cost less than the rest.
+    #[test]
+    fn relisting_follows_the_rows_the_test_has_cost() {
+        assert!(!relisting_pays(61, None, 3_904, 100_000));
+        assert!(relisting_pays(61, None, 3_905, 100_000));
+        assert!(!relisting_pays(61, None, 5_000, 8_904));
+        assert!(relisting_pays(61, None, 5_000, 8_905));
+        assert!(!relisting_pays(61, Some(65), 4_424, 100_000));
+        assert!(relisting_pays(61, Some(65), 4_425, 100_000));
+        assert!(!relisting_pays(61, Some(65), 5_000, 5_520));
+        assert!(relisting_pays(61, Some(65), 5_000, 5_521));
     }
 
     /// A set is looked up while it has at most one code per sixteen rows of

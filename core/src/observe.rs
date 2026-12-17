@@ -199,6 +199,24 @@ pub(crate) enum Event {
     /// A probe's count, window or chunks answered from the located run of
     /// its pattern (`probe_run`), not through the general match.
     ProbeLocated,
+    /// A probe's keep on a slot its pattern binds, decided on its located
+    /// run by the bound code alone: the run as it is, or no row.
+    LocatedKeepPinned,
+    /// A probe's keep on the slot its located run sorts, the run narrowed by
+    /// binary search to the keep's span.
+    LocatedKeepSearched,
+    /// A probe's set keep on the other reference slot of its located
+    /// reference run, read from its codes' own runs in that slot's index:
+    /// this many rows listed between them, before the run's checks.
+    LocatedKeepListed(u64),
+    /// A probe's located run declined for the general match to answer: it
+    /// holds a set the general match looks up for less than testing the
+    /// run costs, or would test a keep on more rows than a checked run is
+    /// read row by row.
+    LocatedKeepDeclined,
+    /// A probe's located run left keeps to test on its rows, row by row as
+    /// its blocks are read: a run of this many positions.
+    LocatedKeepTested(u64),
     /// A block of a located run's rows read, for a lookup's window or a
     /// stream's chunk: this many rows of the run, before its checks.
     LocatedBlock(u64),

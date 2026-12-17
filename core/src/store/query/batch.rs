@@ -2,9 +2,10 @@
 //! keeps and window, counted, matched to a view, or read as the bindings
 //! read them (code columns, or rows decoded to terms, whole or in chunks);
 //! batches of them answered in input order, a file-backed store overlapping
-//! the probes' I/O. A probe with no keep is answered from a located run when
-//! one answers its pattern (`query::located`), its terms looked up as codes
-//! first on a store whose rows are all in its term dictionary.
+//! the probes' I/O. A probe is answered from a located run when one answers
+//! its pattern (`query::located`), its terms looked up as codes first on a
+//! store whose rows are all in its term dictionary, and its keeps applied to
+//! the run where the run can apply them.
 
 use std::num::NonZero;
 use std::sync::LazyLock;
@@ -138,7 +139,7 @@ impl Probe {
 
     /// The rows of the match this probe's window reaches: the offset's and
     /// the limit's, or every row without a limit.
-    fn reach(&self) -> usize {
+    pub(super) fn reach(&self) -> usize {
         self.limit
             .map_or(usize::MAX, |limit| self.offset.saturating_add(limit))
     }
@@ -267,13 +268,13 @@ impl VortexRdfStore {
             .try_collect()
     }
 
-    /// The row count of one probe's match, its window included. A probe with
-    /// no keep, its terms looked up as codes where a run can answer
-    /// ([`coded`](Self::coded)), counts the located
-    /// run answering its pattern when one does: with a limit, the window's
-    /// rows, the run checked no further than its last; without one, the
-    /// whole run less the offset. Any other is counted through the general
-    /// match ([`matched_count`](Self::matched_count)).
+    /// The row count of one probe's match, its window included. A probe, its
+    /// terms looked up as codes where a run can answer
+    /// ([`coded`](Self::coded)), counts the located run answering its
+    /// pattern when one does and can apply its keeps: with a limit, the
+    /// window's rows, the run checked no further than its last; without
+    /// one, the whole run less the offset. Any other is counted through the
+    /// general match ([`matched_count`](Self::matched_count)).
     pub async fn count_probe(&self, probe: &Probe) -> Result<usize> {
         let Some(coded) = self.coded(probe).await? else {
             return Ok(0);
@@ -307,8 +308,8 @@ impl VortexRdfStore {
 
     /// One probe's view: its pattern, keeps and window, through the general
     /// match (a view is what a caller chains on and reads its own way; the
-    /// reads below answer a probe with no keep from a located run instead,
-    /// where one answers).
+    /// reads below answer a probe from a located run instead, where one
+    /// answers).
     pub async fn run_probe(&self, probe: &Probe) -> Result<Self> {
         // A windowed match is only windowed, which resolves what the window
         // reaches, so its ids may wait; an unwindowed one is read row by row.
@@ -340,10 +341,10 @@ impl VortexRdfStore {
     }
 
     /// The `(s, p, o, g)` code columns of one probe's rows: a located run's
-    /// window, in its table's order, for a probe with no keep whose pattern,
-    /// its terms looked up as codes ([`coded`](Self::coded)), a run answers
-    /// (the run checked from its start only as far as the window's last
-    /// row); otherwise [`code_columns_gathered`](Self::code_columns_gathered)
+    /// window, in its table's order, for a probe whose pattern, its terms
+    /// looked up as codes ([`coded`](Self::coded)), a run answers, its keeps
+    /// applied to the run (the run checked from its start only as far as
+    /// the window's last row); otherwise [`code_columns_gathered`](Self::code_columns_gathered)
     /// of its view, in the view's order. Which of the two answers depends on
     /// the store and the probe alone, so every window of one probe comes in
     /// the same order. An
@@ -455,20 +456,20 @@ impl VortexRdfStore {
     }
 
     /// `probe` as the reads above answer it. On a view a located run can
-    /// answer ([`can_locate`](Self::can_locate)), a probe with no keep that
-    /// binds a term has every term looked up as its code by the general
-    /// match's own prelude
+    /// answer ([`can_locate`](Self::can_locate)), a probe that binds a term
+    /// has every term looked up as its code by the general match's own
+    /// prelude
     /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern)),
-    /// so the located run of its pattern can answer it, and the general
-    /// match, where none does, takes the codes without looking the terms up
-    /// again; `None` when the dictionary lacks a term, so no row matches.
-    /// Any other probe comes back as it is, and its match looks its terms up
-    /// itself: one of codes alone, one with a keep (which no run answers),
-    /// or one on a view no run reads. On a pending view, so, a probe that
+    /// its keeps and window kept, so the located run of its pattern can
+    /// answer it, and the general match, where none does, takes the codes
+    /// without looking the terms up again; `None` when the dictionary lacks
+    /// a term, so no row matches. Any other probe comes back as it is, and
+    /// its match looks its terms up itself: one of codes alone, or one on a
+    /// view no run reads. On a pending view, so, a probe that
     /// binds the view's role to the same term is one match of both patterns,
     /// as the pending pattern spells it.
     async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Coded<'p>>> {
-        if !probe.keeps.is_empty() || probe.code_pattern().is_some() || !self.can_locate() {
+        if probe.code_pattern().is_some() || !self.can_locate() {
             return Ok(Some(Coded::Given(probe)));
         }
         let pattern = probe.pattern();
@@ -486,7 +487,11 @@ impl VortexRdfStore {
         }
         let [subject, predicate, object, graph] = slots;
         let pattern = CodePattern::new(subject, predicate, object, graph);
-        let coded = Probe::from(pattern).window(probe.offset, probe.limit);
+        let coded = Probe {
+            keeps: probe.keeps.clone(),
+            ..Probe::from(pattern)
+        }
+        .window(probe.offset, probe.limit);
         Ok(Some(Coded::Codes(Box::new(coded))))
     }
 

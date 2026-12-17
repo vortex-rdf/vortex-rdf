@@ -29,6 +29,15 @@ const TABLES: [(StoreTable, [usize; 4]); 3] = [
     (StoreTable::Ospg, [2, 0, 1, 3]),
 ];
 
+/// The slot a run of `codes` in sorted table `table` ascends in: the key
+/// after the bound slots leading the table's order (`o` of `s p ? ?` in the
+/// quad table, `s` of `? p o ?` in `index:posg`), `None` where every slot
+/// is bound.
+pub(super) fn sorted_slot(table: StoreTable, codes: &[Option<TermCode>; 4]) -> Option<usize> {
+    let (_, order) = TABLES.iter().find(|(sorted, _)| *sorted == table)?;
+    order.iter().copied().find(|&slot| codes[slot].is_none())
+}
+
 /// The columns of the tables a located run is found in, each table's
 /// resolved on its first search and kept with its base: a file's
 /// ([`NativeStoreFile::located_tables`]) or an in-memory base's
@@ -66,7 +75,7 @@ impl<'a> Tables<'a> {
     /// view: one over its base's every row, neither served (a served view
     /// reads its index's own run) nor filtered on file (whose rows are fewer
     /// than its base's). The caller checks the selection and tombstones.
-    fn of(store: &'a VortexRdfStore) -> Option<Self> {
+    pub(super) fn of(store: &'a VortexRdfStore) -> Option<Self> {
         let (cache, base) = match &store.quads.backend {
             Backend::InMemory(memory) if memory.serve.is_none() => {
                 (&*memory.located, Base::Memory(memory))
@@ -96,7 +105,7 @@ impl<'a> Tables<'a> {
     }
 
     /// The `(val, rid)` of reference index `index` (a [`REFERENCES`] index).
-    fn reference(&self, index: usize) -> Option<&'a [Column; 2]> {
+    pub(super) fn reference(&self, index: usize) -> Option<&'a [Column; 2]> {
         let cache: &'a LocatedTables = self.cache;
         cache.references[index]
             .get_or_init(|| {

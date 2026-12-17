@@ -29,6 +29,7 @@ mod indexes;
 mod indexes_file;
 mod leaf_geometry;
 mod locate_codes;
+mod located_keeps;
 mod located_windows;
 mod mapping;
 mod masks_first;
@@ -1258,6 +1259,31 @@ fn code_rows<const N: usize>(columns: &[vortex_buffer::Buffer<TermCode>]) -> Vec
 async fn row_list(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
     let cols = view.code_columns_gathered().await.unwrap();
     code_rows(&cols)
+}
+
+/// A probe's code rows, as `probe_codes` reads them, in its order.
+async fn probe_rows(store: &VortexRdfStore, probe: &crate::Probe) -> Vec<[TermCode; 4]> {
+    code_rows(&store.probe_codes(probe).await.unwrap())
+}
+
+/// A probe's rows as `probe_code_chunks` streams them, `batch_rows` at a
+/// time, in its order.
+async fn chunked_rows(
+    store: &VortexRdfStore,
+    probe: &crate::Probe,
+    batch_rows: usize,
+) -> Vec<[TermCode; 4]> {
+    let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = store
+        .probe_code_chunks(probe, &crate::QuadColumn::ALL, batch_rows)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    chunks
+        .iter()
+        .flat_map(|chunk| code_rows::<4>(chunk))
+        .collect()
 }
 
 /// The row tuples of a view's gathered codes, sorted — order-free, since a

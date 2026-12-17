@@ -486,7 +486,7 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> Optional[CodeChunks]:
         """`match_codes` in chunks: an iterator (`CodeChunks`) of at most
@@ -570,7 +570,7 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> QuadIterator:
         """`get_quads` as an iterator (`QuadIterator`): the same rows, order and spelling, read
@@ -624,7 +624,7 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> ColumnChunks:
         """`match_columns` in chunks: an iterator (`ColumnChunks`) of at most
@@ -633,8 +633,7 @@ class VortexRdfStore:
         (``"s"``, ``"p"``, ``"o"``, ``"g"``, in the order given; a name given
         twice is read once, into two lists of the same strings). A chunk's
         lists keep all its strings until the chunk is let go, so at the same
-        `batch_rows` a read peaks up to about twice as high as `iter_quads`';
-        ``batch_rows=16384`` peaks below `iter_quads` at its default.
+        `batch_rows` a read peaks up to about twice as high as `iter_quads`'.
         Available on every layout, as `match_columns` is. `keep`, `limit`
         and `offset` narrow the match as for `match_columns`. This call
         matches the pattern; each chunk is read when the iteration reaches

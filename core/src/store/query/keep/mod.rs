@@ -11,10 +11,13 @@
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
 //! the rows the pending filter leaves. A served view's keep stays served
-//! (`query/served/keep.rs`). Every keep that locates its rows by binary
-//! search searches through one handle, whichever backend holds the column
-//! ([`SortedColumn`]), and every rule that weighs a lookup against the pass
-//! is in `cost.rs`.
+//! (`query/served/keep.rs`). Every keep on a view that locates its rows by
+//! binary search searches through one handle, whichever backend holds the
+//! column ([`SortedColumn`]), and every rule that weighs a lookup against
+//! the pass, or a located run's listing against its test, is in `cost.rs`.
+//! A [`Probe`](crate::Probe)'s keeps are applied to the located run of its
+//! pattern where one answers it (`query/located/keep.rs`), through the
+//! run's own columns.
 
 pub(crate) mod cost;
 #[cfg(feature = "file-io")]
@@ -202,16 +205,22 @@ pub(in crate::store::query) enum KeepTest {
 }
 
 impl KeepTest {
+    /// Whether the keep admits `code`. A range, and a bitmap's span, bound
+    /// the code with one unsigned compare of its offset from `lo` (a code
+    /// below `lo` wraps past any span), not one compare a side: where codes
+    /// fall either side of a narrow span in no order, as a subject's do in
+    /// a run sorted by object, the branch on each side is taken at random.
     #[inline]
     pub(in crate::store::query) fn admits(&self, code: TermCode) -> bool {
         match self {
-            KeepTest::Range(lo, hi) => (*lo..*hi).contains(&code),
+            KeepTest::Range(lo, hi) => code.wrapping_sub(*lo) < hi.saturating_sub(*lo),
             KeepTest::Bitmap { lo, hi, bits } => {
-                if code < *lo || code > *hi {
+                let offset = code.wrapping_sub(*lo);
+                if offset > hi - lo {
                     return false;
                 }
-                // `lo <= code <= hi`, a span the bitmap was sized for.
-                let bit = (code - lo) as usize;
+                // `offset <= hi - lo`, a span the bitmap was sized for.
+                let bit = offset as usize;
                 bits[bit / 64] & (1u64 << (bit % 64)) != 0
             }
             KeepTest::Sorted(codes) => codes.as_slice().binary_search(&code).is_ok(),
@@ -352,14 +361,34 @@ mod tests {
         let far = BITMAP_SPAN_FLOOR as TermCode + 2;
         let sparse = Keep::set([1, 1_000, far]);
         let range = Keep::range(10..20);
+        // A set of one code, a bitmap of no span, at either end of the
+        // codes; a range up to the last code; one built reversed, empty.
+        let one = Keep::set([500]);
+        let first = Keep::set([0]);
+        let last = Keep::set([TermCode::MAX]);
+        let widest = Keep::range(1..TermCode::MAX);
+        let reversed = Keep::Range(20, 10);
         let rows = usize::MAX;
-        for keep in [&dense, &spread, &sparse, &range] {
+        for keep in [
+            &dense, &spread, &sparse, &range, &one, &first, &last, &widest, &reversed,
+        ] {
             let test = keep.test(rows);
-            let edges = [999_999, 1_000_000, 1_000_001, far - 1, far, far + 1];
+            let edges = [
+                999_999,
+                1_000_000,
+                1_000_001,
+                far - 1,
+                far,
+                far + 1,
+                TermCode::MAX - 1,
+                TermCode::MAX,
+            ];
             for code in (0..1_100).chain(edges) {
                 assert_eq!(test.admits(code), keep.admits(code), "{keep:?} at {code}");
             }
         }
+        assert!(matches!(one.test(rows), KeepTest::Bitmap { .. }));
+        assert!(matches!(last.test(rows), KeepTest::Bitmap { .. }));
         assert!(matches!(dense.test(rows), KeepTest::Bitmap { .. }));
         assert!(matches!(spread.test(rows), KeepTest::Bitmap { .. }));
         assert!(matches!(sparse.test(rows), KeepTest::Sorted(_)));
