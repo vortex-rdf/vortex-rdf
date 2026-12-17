@@ -700,7 +700,7 @@ fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
 }
 
 /// Rows of a checked run a window reads in its first block.
-pub(super) const FIRST_GAP_BLOCK: u64 = 1 << 12;
+pub(in crate::store::query) const FIRST_GAP_BLOCK: u64 = 1 << 12;
 
 /// Rows of a checked run a window reads per block at most.
 pub(super) const GAP_BLOCK: u64 = 1 << 16;

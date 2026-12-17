@@ -16,13 +16,13 @@ use vortex_buffer::Buffer;
 
 use super::column::Column;
 use super::plan::{REFERENCES, Tables};
-use super::run::{Check, CheckKind, FIRST_GAP_BLOCK, LocatedRun, OtherReference, RunTable};
+use super::run::{Check, CheckKind, LocatedRun, OtherReference, RunTable};
 use super::statistics::gap_rows;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::query::keep::Keep;
-use crate::store::query::keep::cost::listing_costs_less;
+use crate::store::query::keep::cost::listing_pays;
 use crate::store::schema::TermCode;
 
 impl LocatedRun {
@@ -55,7 +55,7 @@ impl LocatedRun {
             return Ok(false);
         };
         let rows = self.len();
-        if !listing_pays(codes.len(), 0, rows, reach) {
+        if !listing_pays(codes.len(), 0, 0, rows, reach) {
             return Ok(false);
         }
         let Some(index) = Tables::of(store).and_then(|tables| tables.reference(kept)) else {
@@ -98,22 +98,13 @@ impl LocatedRun {
     }
 }
 
-/// Searches after which a listing takes the codes not yet searched to list
-/// as many rows each as those searched did ([`listed_rows`]): before, a
-/// long run among the first codes would end a listing the others make
-/// cheap; after, a set of runs too long to list ends at that search rather
-/// than near its last, where the rows listed alone would show it.
-const PROJECTED_SEARCHES: u64 = 16;
-
 /// The quad-table rows `codes` (ascending) list at `slot` in its reference
 /// index `[val, rid]`, merged by row id, for a run of `rows` rows and a
 /// window reaching `reach` of its matches: each code's run in `val`,
-/// weighed after each search with the rows listed so far, and from the
-/// [`PROJECTED_SEARCHES`]th on with those the codes not yet searched would
-/// list at the same rate, so a long run ends the listing at its own search;
-/// then their `rid`s read and merged. `None` where the listing costs more
-/// than the run's test ([`listing_pays`]), lists more rows than a checked
-/// run reads ([`gap_rows`]), or a file chunk declines a search.
+/// weighed after each search ([`listing_pays`]), so a long run ends the
+/// listing at its own search; then their `rid`s read and merged. `None`
+/// where the listing costs more than the run's test, lists more rows than
+/// a checked run reads ([`gap_rows`]), or a file chunk declines a search.
 async fn listed_rows(
     [val, rid]: &[Column; 2],
     // Named only by the searches' events, which tests alone record.
@@ -132,11 +123,7 @@ async fn listed_rows(
             return Ok(None);
         };
         listed += run.end - run.start;
-        let projected = match searched < PROJECTED_SEARCHES {
-            true => listed,
-            false => listed.saturating_mul(codes.len() as u64) / searched,
-        };
-        if listed > gap_rows() || !listing_pays(codes.len(), projected, rows, reach) {
+        if listed > gap_rows() || !listing_pays(codes.len(), searched, listed, rows, reach) {
             return Ok(None);
         }
         runs.push(run);
@@ -151,17 +138,4 @@ async fn listed_rows(
     ids.sort_unstable();
     debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
     Ok(Some(ids))
-}
-
-/// Whether listing `codes` codes, whose runs list `listed` rows between
-/// them, costs less than the test of a run of `rows` rows for a window
-/// reaching `reach` of its matches ([`listing_costs_less`]). The test reads
-/// the run in order and stops at the window's last kept row, having read
-/// at least its first block ([`FIRST_GAP_BLOCK`]): the kept rows taken as
-/// spread evenly, as many as the rows listed, and at least one a code, a
-/// window short of them all reads its share of the run.
-fn listing_pays(codes: usize, listed: u64, rows: u64, reach: usize) -> bool {
-    let kept = listed.max(codes as u64).max(1);
-    let tested = (reach as u64).saturating_mul(rows) / kept;
-    listing_costs_less(codes, listed, tested.max(FIRST_GAP_BLOCK).min(rows))
 }
