@@ -134,7 +134,11 @@ async fn listed_rows(
         ids.extend(rid.read(run).await?.iter());
     }
     // Each code's rows ascend, and no row holds two of the codes: merged,
-    // they come in row-id order, each once.
+    // they come in row-id order, each once. Sorted in place, which takes
+    // runs already in order (a tree's) in one pass and many short runs
+    // faster than a stable sort merges them; a heap's k-way merge was
+    // slower on every shape measured, and a stable sort faster only on a
+    // few long runs, at a scratch buffer as long as the rows.
     ids.sort_unstable();
     debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
     Ok(Some(ids))
