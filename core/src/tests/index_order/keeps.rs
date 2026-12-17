@@ -420,8 +420,8 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
             for (shape, view, rows) in views {
                 // A few of the predicate's subjects (one deleted when
                 // tombstoned), one of the narrowed view's own, another
-                // predicate's subject and a code no subject has, at most
-                // four a keep, as few as the smallest view locates.
+                // predicate's subject and a code no subject has: the whole
+                // view locates them, a narrowed one tests its rows.
                 let sets = [
                     vec![subjects[0], doomed_code, subjects[500], other],
                     vec![
@@ -445,6 +445,20 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
                         assert_passed_once(&kept, paths, &expected, "index:posg", &tag).await;
                     }
                 }
+            }
+            // Subjects without a live row in the view: none of the
+            // predicate's, or (tombstoned) only its deleted row. Located all
+            // the same, they keep nothing.
+            let mut lifeless = vec![(vec![other, absent], 0)];
+            if written == "tombstoned" {
+                lifeless.push((vec![doomed_code], 1));
+            }
+            for (codes, located) in lifeless {
+                let tag = format!("{residency}, {written}: {codes:?}, none live in the view");
+                let keep = Keep::set(codes.iter().copied());
+                let (kept, paths) = keep_recorded(&p, QuadColumn::S, &keep).await;
+                assert_located(&kept, paths, KeepPaths::located(located), &[], &tag).await;
+                assert_eq!(kept.size().await.unwrap(), 0, "{tag}: size");
             }
             // More codes than cost less to locate than testing the view's
             // rows: every row of the predicate's run (a tombstoned one among
@@ -502,6 +516,90 @@ async fn subject_keeps_of_a_graph_bound_view_locate_in_the_base() {
             "{residency}: some located rows are in another graph"
         );
         assert_located(&kept, paths, KeepPaths::located(4), &expected, residency).await;
+    }
+}
+
+/// The quads of `hub`: `view` subjects with one row each in the default
+/// graph, and 32 hubs (`h00` to `h31`) with one row there, their objects
+/// running against their subjects' order, and `spread` rows each in `g1`.
+fn hub_quads(view: usize, spread: usize) -> Vec<Quad> {
+    let hub = "http://example.org/hub";
+    let mut quads: Vec<Quad> = (0..view)
+        .map(|i| {
+            let subject = format!("http://example.org/a{i:04}");
+            make_quad(
+                &subject,
+                hub,
+                &format!("object {i}"),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    for h in 0..32 {
+        let subject = format!("http://example.org/h{h:02}");
+        let home = format!("home {:02}", 31 - h);
+        quads.push(make_quad(&subject, hub, &home, GraphName::DefaultGraph));
+        for i in 0..spread {
+            quads.push(make_quad(
+                &subject,
+                hub,
+                &format!("object {i}"),
+                iri_graph("g1"),
+            ));
+        }
+    }
+    quads
+}
+
+/// A subject keep of a graph-bound view (`?hub? <default>`, 132 rows) is
+/// located while the subjects' rows of the predicate in every graph, whose
+/// graphs it reads at 3 rows of the pass a row, cost no more than testing
+/// the view's rows: 8 hubs hold 2,408 rows (301 each), 7,224 rows of the
+/// pass, within the view's 132 and the pass's 8,192 more. All 32 hubs hold
+/// 9,632, past them: the view's rows are tested, served, in the index's
+/// order, which runs the hubs in reverse. In memory and on file.
+#[tokio::test]
+async fn graph_bound_locations_weigh_the_rows_they_read() {
+    let quads = hub_quads(100, 300);
+    let (_dir, path) = write_store_file(
+        quads.clone(),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let memory = built_store(
+        quads,
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let default = GraphName::DefaultGraph;
+    for (residency, store) in [("file", file), ("memory", memory)] {
+        let view = matched_view(&store, None, Some(&iri("hub")), None, Some(&default)).await;
+        assert_eq!(served_component(&view), Some("index:posg"), "{residency}");
+        assert_eq!(view.size().await.unwrap(), 132, "{residency}");
+        let mut hubs: Vec<TermCode> = vec![];
+        for h in 0..32 {
+            hubs.push(code_of(&store, &format!("<http://example.org/h{h:02}>")).await);
+        }
+
+        let few = Keep::set(hubs[..8].iter().copied());
+        let (kept, paths) = keep_recorded(&view, QuadColumn::S, &few).await;
+        let expected = kept_of(&base_ordered_codes(&view).await, QuadColumn::S, &few);
+        assert_eq!(expected.len(), 8, "{residency}: one row a hub in the view");
+        let tag = format!("{residency}: 8 hubs");
+        assert_located(&kept, paths, KeepPaths::located(8 * 301), &expected, &tag).await;
+
+        let all = Keep::set(hubs.iter().copied());
+        let (kept, paths) = keep_recorded(&view, QuadColumn::S, &all).await;
+        let expected = kept_of(&window_rows(&view).await, QuadColumn::S, &all);
+        assert_ne!(
+            expected,
+            kept_of(&base_ordered_codes(&view).await, QuadColumn::S, &all)
+        );
+        let tag = format!("{residency}: 32 hubs");
+        assert_passed_once(&kept, paths, &expected, "index:posg", &tag).await;
     }
 }
 

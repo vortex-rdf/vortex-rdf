@@ -24,12 +24,22 @@ pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
 /// What one subject costs located in the base, in rows of the pass: binary
 /// searches of the subject-sorted base for it and each column the view pins
 /// next in base order, its rows then read off the base as a view in base
-/// order (a column pinned past those read at the rows, which costs about
-/// nothing). On BSBM-10K's `index:posg` runs of `rdfs:label` (21,153 rows,
-/// one a subject) and `bsbm:productFeature` (212,342, about 21 a subject),
-/// a subject cost 27 to 52 rows of the pass in memory and 49 to 122 on
-/// file, the most on the label run.
+/// order (a column pinned past those read at the rows, weighed apart:
+/// [`CHECKED_ROW_ROWS`]). On BSBM-10K's `index:posg` runs of `rdfs:label`
+/// (21,153 rows, one a subject) and `bsbm:productFeature` (212,342, about 21
+/// a subject), a subject cost 27 to 33 rows of the pass in memory and 49 to
+/// 122 on file, the most on the label run.
 pub(crate) const LOCATED_CODE_ROWS: usize = 256;
+
+/// What one row of a located subject's run costs checked, in rows of the
+/// pass: the codes the view pins past the base's prefix (a bound graph)
+/// read off the base at the row. The runs hold the subjects' rows in every
+/// graph, kept or not, so their reads are weighed against the pass apart
+/// from the subjects' searches. On predicates of 20,096 and 200,096 rows in
+/// the default graph, whose kept subjects held 17 to 32,784 rows of them in
+/// another graph too, a row read cost 1.1 to 1.6 rows of the pass on file
+/// and 0.3 to 0.6 in memory.
+pub(crate) const CHECKED_ROW_ROWS: usize = 3;
 
 /// Whether `lookups` lookups costing `cost` rows of the pass each cost less
 /// than a pass over the view's `rows` rows, its fixed cost included. The
@@ -116,8 +126,8 @@ pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
 /// located run's test of it: its rows found in the subject-sorted base and
 /// read off it in base order (`served/keep.rs`), against the run reading
 /// its subjects at each row. On BSBM-10K's `index:posg` runs of
-/// `rdfs:label` (21,153 rows, one a subject, the default graph bound or
-/// not) and `bsbm:productFeature` (212,342, about 21 a subject), in memory
+/// `rdfs:label` (21,153 rows, one a subject) and `bsbm:productFeature`
+/// (212,342, about 21 a subject), in memory
 /// and on file, counted or read, the run's test of a subject set cost 0.3
 /// to 0.9 times the location at 41 and 52 rows a subject, and 1.02 to 2.2
 /// times at 165 and 207; at 64 rows a subject, no measured set the run
@@ -265,6 +275,17 @@ mod tests {
         assert!(!cheaper_than_pass(33, LOCATED_CODE_ROWS, 255));
         assert!(cheaper_than_pass(33, LOCATED_CODE_ROWS, 256));
         assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
+    }
+
+    /// A graph-bound location reads its subjects' rows in every graph up to
+    /// 2,730 plus one per 3 rows of the view.
+    #[test]
+    fn checked_rows_are_bounded_by_the_pass() {
+        assert!(cheaper_than_pass(2_730, CHECKED_ROW_ROWS, 0));
+        assert!(!cheaper_than_pass(2_731, CHECKED_ROW_ROWS, 0));
+        assert!(cheaper_than_pass(2_731, CHECKED_ROW_ROWS, 3));
+        assert!(cheaper_than_pass(9_429, CHECKED_ROW_ROWS, 20_096));
+        assert!(!cheaper_than_pass(9_430, CHECKED_ROW_ROWS, 20_096));
     }
 
     /// A located run declines a keep the general match looks up while the

@@ -186,8 +186,13 @@ impl LocatedRun {
     /// [`SEARCHED_CODE_ROWS`] a code searched, [`LOCATED_CODE_ROWS`] a subject
     /// located), as that pass costs more than the run's test: by copy, over a
     /// predicate's 99,999 rows kept to 256 to 1,024 objects, 1.5 to 1.9 times
-    /// on file and 5.4 to 5.8 in memory. The general match reads the checks of
-    /// a gap run's view first, which the lookups are weighed with
+    /// on file and 5.4 to 5.8 in memory. The rows a location reads in every
+    /// graph, where the view binds one
+    /// ([`CHECKED_ROW_ROWS`](crate::store::query::keep::cost::CHECKED_ROW_ROWS)),
+    /// are not known before it searches for them: the run declines as though
+    /// they fit the pass, and the general match passes over a view whose kept
+    /// subjects hold more rows in other graphs. The general match reads the
+    /// checks of a gap run's view first, which the lookups are weighed with
     /// ([`GAP_VIEW_ROWS_PER_TEST_ROW`] rows read a row of the test). Any other
     /// keep it tests at every row, as the run does. It is asked before any set
     /// is listed ([`keep`](Self::keep)), so never of a listed run.

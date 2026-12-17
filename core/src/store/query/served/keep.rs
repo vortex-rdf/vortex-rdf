@@ -11,11 +11,13 @@
 //!    is searched: each kept code's rows are a run of the view's run, found
 //!    by binary search ([`Served::searched`]).
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
-//!    `?p?g`, whose graph is pinned past the object), is located in the
-//!    base, which is sorted by subject, for a set kept of the view's whole
-//!    run: each kept subject's rows found by binary search and narrowed to
-//!    the view's pinned prefix the same way, a column pinned past it read at
-//!    the rows ([`Served::located_subjects`]). The kept view is a view on
+//!    `?p?g`, whose graph is pinned past the object), is located in the base,
+//!    which is sorted by subject, for a set kept of the view's whole run:
+//!    each kept subject's rows found by binary search and narrowed to the
+//!    view's pinned prefix the same way ([`Served::located_subjects`]). A
+//!    column pinned past that prefix is read at those rows, which hold the
+//!    subjects' rows in every graph, so a graph-bound view is located only
+//!    while those reads cost less than the pass. The kept view is a view on
 //!    the base, read in base order, since finding those rows in the index
 //!    would cost a search a row. A narrowed view (a window, partition, keep
 //!    or chained match) passes (4), since the rows it covers are a part of
@@ -37,7 +39,9 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedSpan, is_live};
 use crate::store::query::keep::Keep;
-use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
+use crate::store::query::keep::cost::{
+    CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass,
+};
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, ViewSelection};
 
@@ -85,7 +89,9 @@ impl VortexRdfStore {
         } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
             && !served.is_narrowed()
             && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, span.len())
-            && let Some(rows) = served.located_subjects(keys, codes.as_slice()).await?
+            && let Some(rows) = served
+                .located_subjects(keys, codes.as_slice(), span.len())
+                .await?
         {
             if rows.is_empty() {
                 return Ok(Some(self.empty_view()));
@@ -142,27 +148,38 @@ impl Served<'_> {
     /// the codes the view pins past that prefix (a bound graph), read off
     /// the base at them. Every row returned holds the view's pinned codes;
     /// the index is not read. `None` declines to the pass: a base not sorted
-    /// by subject, or a column without probes.
+    /// by subject, a column without probes, or, where the view pins a column
+    /// past the prefix, runs whose rows would cost more to read than testing
+    /// the view's `span_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold
+    /// the subjects' rows in every graph, not the view's alone.
     async fn located_subjects(
         &self,
         keys: ServedKeys,
         codes: &[TermCode],
+        span_rows: usize,
     ) -> Result<Option<Vec<u64>>> {
         let Some(runs) = self.subject_runs(keys, codes).await? else {
             return Ok(None);
         };
-        let deleted = self.deleted();
-        let mut rows: Vec<u64> = runs
-            .iter()
-            .flat_map(Range::clone)
-            .filter(|&row| is_live(deleted, row))
-            .collect();
+        // The base rows the subjects' runs hold, tombstoned or not.
+        let located: usize = runs.iter().map(|run| (run.end - run.start) as usize).sum();
         let (columns, pinned): (Vec<QuadColumn>, Vec<TermCode>) =
             [QuadColumn::P, QuadColumn::O, QuadColumn::G]
                 .into_iter()
                 .skip_while(|&column| keys.pinned(column).is_some())
                 .filter_map(|column| keys.pinned(column).map(|code| (column, code)))
                 .unzip();
+        // A column pinned past the prefix is read at every row the runs
+        // hold, whether the view holds it or not.
+        if !columns.is_empty() && !cheaper_than_pass(located, CHECKED_ROW_ROWS, span_rows) {
+            return Ok(None);
+        }
+        let deleted = self.deleted();
+        let mut rows: Vec<u64> = runs
+            .iter()
+            .flat_map(Range::clone)
+            .filter(|&row| is_live(deleted, row))
+            .collect();
         if !columns.is_empty() && !rows.is_empty() {
             let Some(values) = self.base_codes_at(&columns, &rows).await? else {
                 return Ok(None);
@@ -174,10 +191,7 @@ impl Served<'_> {
                 .map(|(_, &row)| row)
                 .collect();
         }
-        // The base rows the subjects' runs hold, tombstoned or not.
-        observe!(ServedKeepLocated(
-            runs.iter().map(|run| (run.end - run.start) as usize).sum()
-        ));
+        observe!(ServedKeepLocated(located));
         Ok(Some(rows))
     }
 
