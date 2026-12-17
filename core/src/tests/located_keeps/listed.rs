@@ -394,6 +394,192 @@ async fn listing_weighs_the_rows_a_window_reaches() {
     }
 }
 
+/// Of a read's `events`, the rows its run's blocks read before it listed a
+/// set, and the rows it listed (`None`: it listed none).
+fn tested_then_listed(events: &[Event]) -> (u64, Option<u64>) {
+    let listing = events
+        .iter()
+        .position(|event| matches!(event, Event::LocatedKeepListed(_)));
+    let tested = events[..listing.unwrap_or(events.len())]
+        .iter()
+        .map(|event| match event {
+            Event::LocatedBlock(rows) => *rows,
+            _ => 0,
+        })
+        .sum();
+    let listed = listing.map(|at| match events[at] {
+        Event::LocatedKeepListed(rows) => rows,
+        _ => unreachable!("a listing's event"),
+    });
+    (tested, listed)
+}
+
+/// A window the listing's estimate leaves to the test, which takes the rows
+/// the codes list as all in the run, lists the rest of the run once its test
+/// has read as many rows as the listing costs, having searched the codes
+/// once it read as many as their searches cost: the window then costs about
+/// twice the cheaper way at most, where its test could read the whole run.
+/// Over `sub`'s 19,999 rows in a tree of 20,000 nodes, the labels of 60
+/// nodes (each a `label` row's object, none a `sub` row's) and `n1998`, the
+/// parent of five of the run's last rows (`n9991` to `n9995`), list 65 rows
+/// for 61 × 100 + 65 = 6,165 rows of the test, where a window of one row or
+/// of three estimates the test at the first block's 4,096 and passes the
+/// listing up: its test finds no kept row in its first two blocks (12,288
+/// rows), then searches the 61 codes and lists the rest of the run. Its
+/// rows, count and chunks are the test's. Beside `n0001`, the parent of
+/// five of the run's first rows, the window fills in the first block,
+/// which searches nothing; beside `<Node>`, every node's type, the codes
+/// list more rows than the rest of the run costs tested, which the search
+/// of `<Node>` shows, and the window is tested to the run's end.
+#[tokio::test]
+async fn a_window_lists_the_rest_once_its_test_costs_the_listing() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((100, 1));
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut labels = Vec::new();
+        for i in 0..60 {
+            labels.push(code_of(store, &format!("\"n{}\"", i * 300)).await);
+        }
+        let late = code_of(store, "<http://example.org/n1998>").await;
+        let early = code_of(store, "<http://example.org/n0001>").await;
+        let node = code_of(store, "<http://example.org/Node>").await;
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 19_999, "{residency}: sub's run");
+        for other in [late, early, node] {
+            let objects = Keep::set(labels.iter().copied().chain([other]));
+            let Keep::Set(codes) = &objects else {
+                unreachable!("a set")
+            };
+            // `<Node>`'s search, which ends the listing, is the last made.
+            let searched = codes.iter().position(|&code| code == node).map(|at| at + 1);
+            let (tested, listed, searches) = match other {
+                _ if other == late => (12_288, Some(65), 61),
+                _ if other == early => (4_096, None, 0),
+                _ => (19_999, None, searched.unwrap()),
+            };
+            let kept = probe.clone().keep(QuadColumn::O, objects.clone());
+            let every = admitted(&unkept, &kept.keeps);
+            assert_eq!(
+                every.len(),
+                usize::from(other != node) * 5,
+                "{residency}: the parent's children"
+            );
+            for (offset, limit) in [(0, 1), (1, 2)] {
+                let what = format!("{residency}: beside {other}, window {offset}, {limit}");
+                let windowed = kept.clone().window(offset, Some(limit));
+                let want = every.get(offset..offset + limit).unwrap_or_default();
+                let mut rec = Recorder::start();
+                assert_eq!(probe_rows(store, &windowed).await, want, "{what}: rows");
+                let events = rec.take();
+                assert_eq!(
+                    tested_then_listed(&events),
+                    (tested, listed),
+                    "{what}: rows tested, then listed"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| **event == Event::ReferenceSearched { slot: 2 })
+                        .count(),
+                    searches,
+                    "{what}: searches"
+                );
+                assert_eq!(
+                    store.count_probe(&windowed).await.unwrap(),
+                    want.len(),
+                    "{what}: count"
+                );
+                assert_eq!(
+                    chunked_rows(store, &windowed, 2).await,
+                    want,
+                    "{what}: chunks"
+                );
+            }
+        }
+    }
+}
+
+/// A window that lists the rest of its run goes on from the rows its test
+/// kept: beside the 60 labels of
+/// [`a_window_lists_the_rest_once_its_test_costs_the_listing`], `n0001`,
+/// the parent of five of `sub`'s first rows, and `n1998`, of five of its
+/// last, list 70 rows for 62 × 100 + 70 = 6,270 rows of the test, which a
+/// window of up to ten rows estimates at the first block's 4,096. A window
+/// reaching past the first five kept rows takes them from its test, finds
+/// no other in its first two blocks (12,288 rows), and takes the rest from
+/// the listing, which lists the first five too, cut at the row the test
+/// stopped at: its rows, count and chunks are the test's, each row once. A
+/// range kept before the set, short of `n1998`, is still tested on the rows
+/// listed, which it leaves none of.
+#[tokio::test]
+async fn a_window_goes_on_from_its_test_to_its_listing() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((100, 1));
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut objects = Vec::new();
+        for i in 0..60 {
+            objects.push(code_of(store, &format!("\"n{}\"", i * 300)).await);
+        }
+        objects.push(code_of(store, "<http://example.org/n0001>").await);
+        let late = code_of(store, "<http://example.org/n1998>").await;
+        objects.push(late);
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        let set = (QuadColumn::O, Keep::set(objects));
+        let kept = probe.clone().keep(set.0, set.1.clone());
+        let ranged = Probe {
+            keeps: vec![(QuadColumn::O, Keep::range(0..late)), set],
+            ..probe
+        };
+        for (kept, rows) in [(kept, 10), (ranged, 5)] {
+            let every = admitted(&unkept, &kept.keeps);
+            assert_eq!(every.len(), rows, "{residency}: the parents' children");
+            for (offset, limit) in [(0, 7), (3, 4), (5, 5)] {
+                let what = format!("{residency}: {:?}, window {offset}, {limit}", kept.keeps);
+                let windowed = kept.clone().window(offset, Some(limit));
+                let past = every.get(offset..).unwrap_or_default();
+                let want = &past[..limit.min(past.len())];
+                let mut rec = Recorder::start();
+                assert_eq!(probe_rows(store, &windowed).await, want, "{what}: rows");
+                assert_eq!(
+                    tested_then_listed(&rec.take()),
+                    (12_288, Some(70)),
+                    "{what}: rows tested, then listed"
+                );
+                assert_eq!(
+                    store.count_probe(&windowed).await.unwrap(),
+                    want.len(),
+                    "{what}: count"
+                );
+                for batch in [2, 4_096] {
+                    assert_eq!(
+                        chunked_rows(store, &windowed, batch).await,
+                        want,
+                        "{what}: chunks of {batch}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The listed-keep benches' probe (`listed_keep_probe` in
 /// `benches/benchmark.rs`) lists its set under the measured costs, the
 /// path the benches mean to time, which they cannot see: `(? sub ?)` over

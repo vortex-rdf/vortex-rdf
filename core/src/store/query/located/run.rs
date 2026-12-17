@@ -5,6 +5,7 @@
 use super::LocatedCodes;
 use super::column::{Column, Columns};
 use super::keep::RunKeep;
+use super::listed::Relisting;
 use super::statistics::Statistics;
 use crate::CodeChunkStream;
 use crate::error::Result;
@@ -40,6 +41,10 @@ pub(super) struct LocatedRun {
     /// statistics deciding its checks alone
     /// ([`window_of_matches`](Self::window_of_matches)).
     pub(super) keeps: Vec<RunKeep>,
+    /// A set among the keeps left to test that a window may still list
+    /// ([`relisted`](Self::relisted)), passed up for the rows the window
+    /// was estimated to reach.
+    pub(super) relisting: Option<Box<Relisting>>,
     /// What the run knows of its base's statistics: to ask, until a read
     /// needs them ([`ask_statistics`](Self::ask_statistics)); the zones of
     /// its positional checks over its table once asked, where zone maps
@@ -180,6 +185,7 @@ impl LocatedRun {
             table,
             checks,
             keeps: Vec::new(),
+            relisting: None,
             statistics: Statistics::Settled,
         }
     }
@@ -601,9 +607,11 @@ impl LocatedRun {
     /// read a block at a time, [`FIRST_GAP_BLOCK`] rows first and each next
     /// block twice as many, up to [`GAP_BLOCK`], its checks still decided
     /// zone by zone where the statistics class them: a window near the run's
-    /// start reads little of it.
+    /// start reads little of it, and one whose test has cost more than its
+    /// set's listing reads the rest of the run listed
+    /// ([`relisted`](Self::relisted)).
     pub(super) async fn window_of_matches(
-        &self,
+        &mut self,
         offset: usize,
         limit: Option<usize>,
         whole: bool,
@@ -614,8 +622,8 @@ impl LocatedRun {
         {
             return self.zoned_window(zones, offset, limit, whole).await;
         }
-        let len = self.len();
         if self.exact() {
+            let len = self.len();
             let w = Window::new(offset, limit).cut(len);
             let rows = match w.is_empty() {
                 // A count's window, or one past the end, reads nothing.
@@ -626,17 +634,21 @@ impl LocatedRun {
         }
         let mut cursor = WindowCursor::new(offset, limit);
         let (mut at, mut block) = (0, FIRST_GAP_BLOCK);
-        while at < len {
+        while at < self.len() {
             if !whole && cursor.is_full() {
                 break;
             }
-            let next = at.saturating_add(block).min(len);
+            if self.relisted(at).await? {
+                at = 0;
+                continue;
+            }
+            let next = at.saturating_add(block).min(self.len());
             let kept = self.block(at..next).await?.into_ids();
             cursor.take(&kept);
             at = next;
             block = (block * 2).min(GAP_BLOCK);
         }
-        let (window, live) = cursor.finish(at >= len);
+        let (window, live) = cursor.finish(at >= self.len());
         Ok((live.at_least() as u64, Rows::Ids(window)))
     }
 
@@ -645,8 +657,9 @@ impl LocatedRun {
     /// order: a block of `batch_rows` rows of the run (not 0: the caller
     /// checks) read per chunk, a block keeping no row of the window yielding
     /// none, so a chunk holds at most `batch_rows` rows. A checked run is
-    /// read once from its first row to the window's last; a run with no
-    /// check, whose every position matches, from the block holding the
+    /// read once from its first row to the window's last, the rest listed
+    /// where its test costs more ([`relisted`](Self::relisted)); a run with
+    /// no check, whose every position matches, from the block holding the
     /// window's first row. The stream holds the run, its position in it and
     /// the columns wanted.
     pub(super) fn chunks(
@@ -668,17 +681,21 @@ impl LocatedRun {
                     return Ok(None);
                 }
                 run.ask_statistics().await?;
-                let len = run.len();
                 // With no check or keep left every position matches, so
                 // the blocks before the window are passed over by their
                 // length, unread. A checked or kept block's matches are
                 // known only by reading it, so such a run is read from
-                // its start.
+                // its start, the rest of it listed once its test costs
+                // more than its set's listing.
                 if run.exact() {
-                    at += window.pass_blocks(len - at, batch);
+                    at += window.pass_blocks(run.len() - at, batch);
                 }
-                while at < len && !window.is_full() {
-                    let next = at.saturating_add(batch).min(len);
+                while at < run.len() && !window.is_full() {
+                    if run.relisted(at).await? {
+                        at = 0;
+                        continue;
+                    }
+                    let next = at.saturating_add(batch).min(run.len());
                     let rows = run.block(at..next).await?.windowed(&mut window);
                     at = next;
                     if rows.is_empty() {

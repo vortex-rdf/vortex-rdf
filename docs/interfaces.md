@@ -267,8 +267,13 @@ merged by row id and checked against the pattern, where its codes, at 64
 rows of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list,
 at 8 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
-taken as spread evenly over the run; any other keep is tested on the
-run's rows as they are read, after its checks. The general match takes
+taken as spread evenly over the run. A window that estimate leaves to the
+test lists the rest of the run once its test has read more rows than the
+listing costs, having searched the codes once it read more than their
+searches cost (`relisting_pays`), so a set whose rows the run seldom holds
+costs a window about twice the cheaper way at most, not a read of every
+row. Any other keep is tested on the run's rows as they are read, after
+its checks. The general match takes
 the probe instead, before any set is listed, where it looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
 sorted by, or on the subject of a reference run, whose rows come in the

@@ -6,8 +6,9 @@
 //! is searched for the keep's span, which a range, or a set of one code,
 //! fills; a set on the other reference slot of a reference run is read from
 //! its codes' own runs where those cost less than the test, which a window
-//! ends at its last row ([`listed`](LocatedRun::listed)); any other keep is
-//! tested on the run's rows as its blocks are read
+//! ends at its last row ([`listed`](LocatedRun::listed)), or by a window
+//! from where its test has cost more ([`relisted`](LocatedRun::relisted));
+//! any other keep is tested on the run's rows as its blocks are read
 //! ([`kept`](LocatedRun::kept)). Before any set is listed, the run
 //! declines, for the general match, a keep that match looks up for less
 //! than the test costs: one on the slot the run sorts, which it searches,
@@ -61,10 +62,11 @@ impl LocatedRun {
     /// codes list in `store`'s index of that slot
     /// ([`listed`](Self::listed)), where they cost less than the test of
     /// the rows the probe's window reaches (all of them without a limit,
-    /// none for a window taking no row).
-    /// Every other keep is left to test on the run's rows as its blocks are
-    /// read ([`kept`](Self::kept)), the statistics still deciding the run's
-    /// checks.
+    /// none for a window taking no row), or leaves one a window passes up
+    /// for the window to list once its test costs more
+    /// ([`relisted`](Self::relisted)). Every other keep is left to test on
+    /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
+    /// statistics still deciding the run's checks.
     pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
         let view = self.len();
         let mut tested = Vec::new();
@@ -99,17 +101,10 @@ impl LocatedRun {
         // A reference run lists one set at most, and is then no reference
         // run; no other run lists one. A window taking no row reads none of
         // the run, which no listing beats.
-        if let RunTable::Reference { .. } = self.table
-            && probe.limit != Some(0)
+        if probe.limit != Some(0)
+            && let Some(at) = self.listed(store, &tested, probe.reach()).await?
         {
-            let reach = probe.reach();
-            for at in 0..tested.len() {
-                let (slot, keep) = tested[at];
-                if self.listed(store, slot, keep, reach).await? {
-                    tested.remove(at);
-                    break;
-                }
-            }
+            tested.remove(at);
         }
         let rows = self.len();
         if tested.is_empty() || rows == 0 {

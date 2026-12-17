@@ -204,6 +204,28 @@ pub(crate) fn listing_pays(
     listing_costs_less(codes, listed, tested.max(FIRST_GAP_BLOCK).min(rows))
 }
 
+/// Whether a window that [`listing_pays`] left to test a set of `codes`
+/// codes on a reference run, having read the first `tested` of the run's
+/// `rows` rows without filling, takes its next step to list the rest of
+/// them instead: while the codes are not yet searched (`listed`: `None`),
+/// their searches, once the test has cost more rows than they do; once
+/// they have shown the rows their runs list, the listing, once the test has
+/// cost more than all of it. Either step is taken only while it costs less
+/// than the rest of the run's test. That estimate takes the rows the codes
+/// list as all in the run, so a set the run rarely holds would have the
+/// window read the whole run; this way a window costs about twice the
+/// cheaper of its test and the listing at most, and the rows of the block
+/// it reads past a step.
+pub(crate) fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> bool {
+    let rest = rows.saturating_sub(tested);
+    match listed {
+        None => listing_costs_less(codes, 0, tested) && listing_costs_less(codes, 0, rest),
+        Some(listed) => {
+            listing_costs_less(codes, listed, tested) && listing_costs_less(0, listed, rest)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +293,23 @@ mod tests {
         assert!(listing_pays(32, 15, 150, 3_249, usize::MAX));
         assert!(!listing_pays(1, 0, 0, 64, usize::MAX));
         assert!(listing_pays(1, 0, 0, 65, usize::MAX));
+    }
+
+    /// A window left to test a set of 61 codes searches them, 3,904 rows of
+    /// the test, once it has tested more rows than that, while they cost
+    /// less than the rest of the run's test; and lists the 65 rows they
+    /// list, 520 more, once it has tested more than the whole listing's
+    /// 4,424 rows, while those 520 cost less than the rest.
+    #[test]
+    fn relisting_follows_the_rows_the_test_has_cost() {
+        assert!(!relisting_pays(61, None, 3_904, 100_000));
+        assert!(relisting_pays(61, None, 3_905, 100_000));
+        assert!(!relisting_pays(61, None, 5_000, 8_904));
+        assert!(relisting_pays(61, None, 5_000, 8_905));
+        assert!(!relisting_pays(61, Some(65), 4_424, 100_000));
+        assert!(relisting_pays(61, Some(65), 4_425, 100_000));
+        assert!(!relisting_pays(61, Some(65), 5_000, 5_520));
+        assert!(relisting_pays(61, Some(65), 5_000, 5_521));
     }
 
     /// A set is looked up while it has at most one code per sixteen rows of
