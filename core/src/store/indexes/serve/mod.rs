@@ -363,17 +363,6 @@ impl ServedRows {
         }
     }
 
-    /// Those of these rows (positions ascending) whose position `others`
-    /// (positions ascending) holds too, in order: a merge of the two.
-    pub(crate) fn among(&self, others: &ServedRows) -> Self {
-        let theirs = others.positions.as_slice();
-        let mut from = 0;
-        Self::collect(self.positions_and_rids(), self.len(), |(position, rid)| {
-            from += theirs[from..].partition_point(|&p| p < position);
-            (theirs.get(from) == Some(&position)).then_some((position, rid))
-        })
-    }
-
     /// Those of these rows (positions ascending) inside `runs` (ascending,
     /// disjoint), in order: two searches of the positions a run, and the
     /// buffers shared when a single run holds them.

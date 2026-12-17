@@ -10,8 +10,8 @@
 //! (`memory.rs`) as a binary search inside a sorted run or a pass over the
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
-//! the rows the pending filter leaves. A served view's keep stays served
-//! (`query/served/keep.rs`). Every keep on a view that locates its rows by
+//! the rows the pending filter leaves. A served view's keep stays served,
+//! but for a subject set located in the base (`query/served/keep.rs`). Every keep on a view that locates its rows by
 //! binary search searches through one handle, whichever backend holds the
 //! column ([`SortedColumn`]), and every rule that weighs a lookup against
 //! the pass, or a located run's listing against its test, is in `cost.rs`.
@@ -266,10 +266,13 @@ impl VortexRdfStore {
     /// the view's terms pin is answered by its code; one on the column the
     /// view's run is sorted by (the object of `?p??`, the subject of `?po?`
     /// and `??o?`) by binary search of the run, a range or a set small
-    /// against the view; a small subject set of a `?p??` view located in the
-    /// subject-sorted base and found in the index by binary search; any other
-    /// keep tests the view's rows in the index's order (on file an unlocated
-    /// run is read once by row index first). In memory that pass
+    /// against the view; any other keep tests the view's rows in the index's
+    /// order (on file an unlocated run is read once by row index first). A
+    /// small subject set of a whole `?p??` or `?p?g` view, whose run sorts
+    /// the subject behind the object, is located in the subject-sorted base
+    /// instead, and kept as a view on the base, read in base order: finding
+    /// its rows in the index would cost a search a row. A window, partition,
+    /// keep or chained match of such a view tests its rows. In memory that pass
     /// needs the column's codes from the base's code cache or the serving
     /// component's probes; a column neither reads (an encoding the probes
     /// decline) is kept as an unserved view is, in base order. Any other
@@ -282,7 +285,8 @@ impl VortexRdfStore {
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
-        // A served view's keep is served too, in the index's order.
+        // A served view's keep: served too, in the index's order, or a
+        // subject set located in the base, in base order.
         if let Some(kept) = self.served_keep(column, keep).await? {
             return Ok(kept);
         }

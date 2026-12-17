@@ -87,9 +87,11 @@ pub struct ViewStatistics {
     /// [`code_chunks`](VortexRdfStore::code_chunks), the exports). `Posg` for
     /// a view the `index:posg` copy serves with the object unbound (`?p??`,
     /// and on file `?p?g`) and for its windows, keeps, partitions and chained
-    /// matches; `Spog` for any other view over a globally sorted base (every
-    /// base this crate writes), a served one's index order being base order
-    /// within its bound terms. A view that reads any tail row has none,
+    /// matches, but a subject set kept of its whole run, which is located in
+    /// the base ([`keep`](VortexRdfStore::keep)); `Spog` for any other view
+    /// over a globally sorted base (every base this crate writes), that keep
+    /// among them, a served one's index order being base order within its
+    /// bound terms. A view that reads any tail row has none,
     /// since the tail's rows follow the base's in append order.
     pub sort_order: Option<SortOrder>,
     /// Per column (`s`, `p`, `o`, `g`), the inclusive code range the view's
@@ -103,7 +105,9 @@ pub struct ViewStatistics {
     /// The index child that answered the match and serves every read of the
     /// view, in its own order (see [`sort_order`](Self::sort_order)), if
     /// any. A window, keep, partition or chained match of a served view is
-    /// served by the same child.
+    /// served by the same child, but a subject set kept of the view's whole
+    /// run and located in the base, which reads off the base
+    /// ([`keep`](VortexRdfStore::keep)).
     pub served_component: Option<&'static str>,
     /// Whether a pushed-down file filter is still to be evaluated, or an
     /// in-memory compare still to run: then the row count is a bound, and

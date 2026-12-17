@@ -21,18 +21,23 @@ const PASS_FIXED_ROWS: usize = 8192;
 /// copy's probes.
 pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
 
-/// What one subject, and one of its located rows, costs located in the base
-/// and found in the copy, in rows of the pass: binary searches of the base
-/// for the subject and each pinned column, a point read of each free key,
-/// and a binary search of the run for each.
-pub(crate) const LOCATED_CODE_ROWS: usize = 2048;
+/// What one subject costs located in the base, in rows of the pass: binary
+/// searches of the subject-sorted base for it and each column the view pins
+/// next in base order, its rows then read off the base as a view in base
+/// order (a column pinned past those read at the rows, which costs about
+/// nothing). On BSBM-10K's `index:posg` runs of `rdfs:label` (21,153 rows,
+/// one a subject) and `bsbm:productFeature` (212,342, about 21 a subject),
+/// a subject cost 27 to 52 rows of the pass in memory and 49 to 122 on
+/// file, the most on the label run.
+pub(crate) const LOCATED_CODE_ROWS: usize = 256;
 
 /// Whether `lookups` lookups costing `cost` rows of the pass each cost less
 /// than a pass over the view's `rows` rows, its fixed cost included. The
 /// costs are about twice what a lookup was measured to cost against the
-/// pass, over views of 1,000 to 32,000 rows in memory and on file, so a
-/// lookup taken beats the pass by a margin: a search allows 16 codes plus
-/// one per 512 rows, a location 4 plus one per 2,048.
+/// pass, in memory and on file (a search over views of 1,000 to 32,000
+/// rows, a location over runs of 21,153 and 212,342), so a lookup taken
+/// beats the pass by a margin: a search allows 16 codes plus one per 512
+/// rows, a location 32 subjects plus one per 256.
 pub(crate) fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
 }
@@ -245,7 +250,7 @@ mod tests {
     use super::*;
 
     /// A search takes up to 16 codes plus one per 512 rows of the view, a
-    /// location up to 4 plus one per 2,048.
+    /// location up to 32 subjects plus one per 256.
     #[test]
     fn lookups_are_bounded_by_the_pass() {
         assert!(cheaper_than_pass(16, SEARCHED_CODE_ROWS, 0));
@@ -253,9 +258,9 @@ mod tests {
         assert!(cheaper_than_pass(17, SEARCHED_CODE_ROWS, 512));
         assert!(cheaper_than_pass(2_064, SEARCHED_CODE_ROWS, 1 << 20));
         assert!(!cheaper_than_pass(2_065, SEARCHED_CODE_ROWS, 1 << 20));
-        assert!(cheaper_than_pass(4, LOCATED_CODE_ROWS, 0));
-        assert!(!cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_047));
-        assert!(cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_048));
+        assert!(cheaper_than_pass(32, LOCATED_CODE_ROWS, 0));
+        assert!(!cheaper_than_pass(33, LOCATED_CODE_ROWS, 255));
+        assert!(cheaper_than_pass(33, LOCATED_CODE_ROWS, 256));
         assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
     }
 
