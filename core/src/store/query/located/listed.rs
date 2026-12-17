@@ -124,7 +124,9 @@ async fn listed_rows(
 ) -> Result<Option<Vec<u64>>> {
     let mut runs = Vec::with_capacity(codes.len());
     let mut listed = 0;
-    for (searched, &code) in (1..).zip(codes) {
+    // A set built as `Keep::Set` directly may repeat a code: searched once.
+    let distinct = codes.chunk_by(|a, b| a == b).map(|same| same[0]);
+    for (searched, code) in (1..).zip(distinct) {
         observe!(ReferenceSearched { slot });
         let Some(run) = val.bounds(code).await? else {
             return Ok(None);
@@ -144,10 +146,10 @@ async fn listed_rows(
     for run in runs.into_iter().filter(|run| !run.is_empty()) {
         ids.extend(rid.read(run).await?.iter());
     }
-    // Each code's rows ascend; merged, they come in row-id order. A set
-    // built as `Keep::Set` directly may hold a code twice.
+    // Each code's rows ascend, and no row holds two of the codes: merged,
+    // they come in row-id order, each once.
     ids.sort_unstable();
-    ids.dedup();
+    debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
     Ok(Some(ids))
 }
 

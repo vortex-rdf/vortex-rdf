@@ -441,8 +441,9 @@ async fn the_window_never_chooses_the_path() {
     }
 }
 
-/// A set built as `Keep::Set` with a code twice lists each of its rows
-/// once: the rows and count are the set of the code once's.
+/// A set built as `Keep::Set` with a code twice searches the code once and
+/// lists each of its rows once: the rows and count are the set of the code
+/// once's, and each read lists the code's five rows.
 #[tokio::test]
 async fn a_repeated_code_lists_its_rows_once() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -473,9 +474,14 @@ async fn a_repeated_code_lists_its_rows_once() {
             "{residency}: count"
         );
         assert_eq!(
-            rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_))),
+            rec.count(&Event::LocatedKeepListed(5)),
             2,
-            "{residency}: listed"
+            "{residency}: each read lists the code's rows once"
+        );
+        assert_eq!(
+            rec.count(&Event::ReferenceSearched { slot: 2 }),
+            2,
+            "{residency}: each read searches the code once"
         );
     }
 }
