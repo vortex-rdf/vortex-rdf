@@ -1602,8 +1602,7 @@ left pending, and `exists()` is `size_capped(1) > 0` —
 what `contains` reads, so a membership test over a filtered file view
 stops at its first matching block. An uncapped count (`size()`) has nothing
 to stop at: it evaluates every split the selection touches
-(`count_matching_rows`), as a delete does to find the rows it tombstones
-(`matching_file_rows`), the splits spawned onto the runtime's workers from
+(`count_matching_rows`), the splits spawned onto the runtime's workers from
 two up, four per unit of available parallelism in flight, and counted as
 they finish.
 

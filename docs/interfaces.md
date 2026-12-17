@@ -155,11 +155,10 @@ Every read is lazy, and a stream's first poll decides how it runs:
   finds a runtime, and run inline without one
   ([file-format.md §8](file-format.md#8-reading-a-file)). A filtered file view's capped count,
   window and one-shot reads evaluate the filter split by split under the
-  same rule. Its uncapped count, a delete's search for the rows it
-  tombstones and a `keep`'s pass spawn their splits, as `quads_vec` and
-  `shared_quads_vec` spawn their split reads, whenever there is more than
-  one and a runtime is current: each such call, once it has spawned, must
-  be polled to completion inside that runtime.
+  same rule. Its uncapped count and a `keep`'s pass spawn their splits, as
+  `quads_vec` and `shared_quads_vec` spawn their split reads, whenever there
+  is more than one and a runtime is current: each such call, once it has
+  spawned, must be polled to completion inside that runtime.
 
 An engine that polls on tokio, as DataFusion does, meets every one of
 these. A consumer polling outside tokio gets the inline driver on a view's
