@@ -80,18 +80,21 @@ where
         .map_err(py_err)
 }
 
-/// Drives `fut` to completion on the bindings' [`runtime`] with the GIL
-/// released, raising its error as [`py_err`] maps it ([`Cancelled`] for a
-/// cancelled pull). Given the call's cancel token, `fut` runs as a task
-/// raced with it while the calling thread waits (see [`pull`]); without one
-/// it runs on the calling thread, pinned in place, as [`detached`] runs a
-/// future.
-pub(crate) fn raced<T, Fut>(py: Python<'_>, token: Option<&Token>, fut: Fut) -> PyResult<T>
+/// Builds the future `task` returns and drives it to completion on the
+/// bindings' [`runtime`], both with the GIL released, raising its error as
+/// [`py_err`] maps it ([`Cancelled`] for a cancelled pull). Given the call's
+/// cancel token, the future runs as a task raced with it while the calling
+/// thread waits (see [`pull`]); without one it runs on the calling thread,
+/// pinned where it is built, as [`detached`] runs a future. Taking the
+/// builder rather than the future keeps the future out of the closure that
+/// runs GIL-released, which would otherwise copy it in on every call.
+pub(crate) fn raced<T, F, Fut>(py: Python<'_>, token: Option<&Token>, task: F) -> PyResult<T>
 where
     T: Send + 'static,
+    F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T, CoreError>> + Send + 'static,
 {
-    py.detach(|| pull(runtime(), token, fut)).map_err(py_err)
+    py.detach(|| pull(runtime(), token, task())).map_err(py_err)
 }
 
 /// A cancel token for one query's long calls: passed as `cancel=` to the
