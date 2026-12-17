@@ -16,12 +16,14 @@ use crate::observe::observe;
 use crate::store::array::{
     column_is_sorted, into_struct_array, search_sorted_bounds, unsigned_value,
 };
-use crate::store::indexes::{IndexResolution, resolve_indexes_in_memory};
+use crate::store::indexes::{
+    IndexResolution, LazyRowIds, ResolvedRowIds, resolve_indexes_in_memory,
+};
 use crate::store::layouts::{Constraints, PatternCodes, QuadPattern, TermRef};
 use crate::store::probes::StructProbes;
 use crate::store::scan::residual;
 use crate::store::schema;
-use crate::store::view::pending::PendingResidual;
+use crate::store::view::pending::residual_selection;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, VortexRdfStore};
 
@@ -34,13 +36,15 @@ impl VortexRdfStore {
     /// here, except that an index resolution that is the view's sole
     /// restriction leaves them pending (`LazyRowIds`) when its plan serves
     /// the view's reads, or when the caller only counts or windows the view
-    /// (`need`), and a residual compare a count or a window may stop short of
-    /// is left pending too ([`PendingResidual`]).
+    /// (`need`), and a residual compare over more rows than one piece holds
+    /// is left pending until a read needs it ([`residual_selection`]).
     ///
     /// Tombstones are not consulted: every read applies them, so a match may
     /// name deleted rows the result never shows, and the mask scan's
     /// positions stay aligned with `selection.apply`, which `refine` maps
-    /// back through.
+    /// back through. A served run its graph check narrowed is the exception:
+    /// its plan serves only live rows, found here
+    /// ([`InMemoryServePlan::located`](crate::store::indexes::InMemoryServePlan::located)).
     pub(super) fn match_base_in_memory(
         &self,
         memory: &MemoryBase,
@@ -90,15 +94,13 @@ impl VortexRdfStore {
         let worth_indexing = !prefix_narrowed || selection.len(base_len) >= INDEX_ROUTING_MIN_ROWS;
         let (mut resolved, mut serve) = (None, None);
         if !selection.is_empty(base_len) && pat.any_bound() && worth_indexing {
-            // A view only windowed or capped reaches its rows in base order.
-            let windowed = matches!(need, IdsNeed::CountOrWindow { reach } if reach < usize::MAX);
             match resolve_indexes_in_memory(
                 &self.indexes,
                 components,
                 &self.layout,
                 pat,
                 codes,
-                windowed,
+                need.windows(),
             )? {
                 // The probed term is absent from the data: nothing matches.
                 IndexResolution::Empty => {
@@ -132,6 +134,24 @@ impl VortexRdfStore {
         // run's width is the count); the pending ids are then the whole
         // selection. Anything else needs them now.
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
+        // A run its graph check narrowed keeps only some of the rows its plan
+        // covers: the plan serves a view read row by row, the run its sole
+        // restriction, once those rows are found; else the run's ids answer.
+        if let Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(checked))) = &resolved {
+            let checked = Arc::clone(checked);
+            serve = match serve.take() {
+                Some(plan) if sole && need == IdsNeed::Rows => {
+                    let Some((plan, ids)) = plan.located(&checked, self.quads.deleted.as_ref())?
+                    else {
+                        debug::step!(t, "[match_pattern] In-memory checked run held no live row");
+                        return Ok(self.empty_view());
+                    };
+                    resolved = Some(ResolvedRowIds::Lazy(ids));
+                    Some(plan)
+                }
+                _ => None,
+            };
+        }
         let selection = match resolved {
             Some(row_ids) => {
                 let defer = sole && (serve.is_some() || need.counts_or_windows());
@@ -151,8 +171,7 @@ impl VortexRdfStore {
         // bound.
         let (selection, residual_narrowed) = match selection {
             ViewSelection::Exact(exact) if !exact.is_empty(base_len) && pat.any_bound() => {
-                let Some(narrowed) = Self::residual_narrow(memory, exact, pat, codes, need, t)?
-                else {
+                let Some(narrowed) = Self::residual_narrow(memory, exact, pat, codes, t)? else {
                     return Ok(self.empty_view());
                 };
                 (narrowed, true)
@@ -269,17 +288,15 @@ impl VortexRdfStore {
 
     /// The residual column filter: `selection` narrowed to its rows matching
     /// every role the fast paths left bound in `pat`, compared column-wise
-    /// over those rows only ([`ResidualCompare`](residual::ResidualCompare)). A view
-    /// only counted or windowed short of the selection's rows (`need`) leaves
-    /// a compare over more rows than one piece holds pending instead
-    /// ([`PendingResidual`]), compared only as far as the count or the window
-    /// reaches. `None` when the residual compiles to `AlwaysFalse`.
+    /// over those rows only ([`ResidualCompare`](residual::ResidualCompare)),
+    /// and over more rows than one piece holds left pending until a read
+    /// needs it ([`residual_selection`]). `None` when the residual compiles
+    /// to `AlwaysFalse`.
     pub(super) fn residual_narrow(
         memory: &MemoryBase,
         selection: RowSelection,
         pat: QuadPattern<'_>,
         codes: &mut PatternCodes,
-        need: IdsNeed,
         t: Option<Instant>,
     ) -> Result<Option<ViewSelection>> {
         // The residual binds a subset of the roles the caller's gate
@@ -317,20 +334,8 @@ impl VortexRdfStore {
                 let classes = residual::unasked_classes(memory, &eqs);
                 (eqs, classes)
             };
-        if need.defers_residual(rows) {
-            debug::step!(t, "[match_pattern] In-memory residual left pending");
-            let pending = PendingResidual::new(memory.clone(), selection, eqs, classes);
-            return Ok(Some(ViewSelection::Residual(Arc::new(pending))));
-        }
-        let narrowed = residual::ResidualCompare {
-            table: residual::ResidualTable::base(memory),
-            selection: &selection,
-            eqs: &eqs,
-            classes: &classes,
-            deleted: None,
-            t,
-        }
-        .rows()?;
-        Ok(Some(ViewSelection::Exact(narrowed)))
+        Ok(Some(residual_selection(
+            memory, selection, eqs, classes, t,
+        )?))
     }
 }

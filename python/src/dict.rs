@@ -1,75 +1,43 @@
-//! The dictionary handle ([`TermDict`]) and the batch decode it shares with
-//! the string matchers ([`decode_slice`]): a repeated code is decoded once
-//! while a small cache still holds it, and no per-occurrence term string is
-//! built. With the zero-copy code columns ([`U64Column`]) it mirrors the JS
-//! bindings' lazy payload (`js/src/store.rs::match_payload`).
-
-use std::ops::Range;
+//! The dictionary handle ([`TermDict`]) and its batch decode
+//! ([`decode_slice`]): a repeated code is decoded once while a small cache
+//! still holds it, and no per-occurrence term string is built. A match's
+//! code rows are spelled the same way ([`crate::decode`]).
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::PyString;
 use vortex_rdf_core::VortexRdfError as CoreError;
 use vortex_rdf_core::{CaseMap, DictReader, TermCode, TermPredicate, TextOptions, distinct_codes};
 
+use crate::decode::PackedTerms;
 use crate::kernels::U64Column;
 use crate::u64s::extract_u64s;
 use crate::{detached, py_err};
 
-/// Bytes of text a [`PackedTerms`] reserves per position up front: a short
-/// IRI or literal is longer, so the buffer grows only a few times.
-const PACKED_TEXT_PER_POSITION: usize = 32;
+/// The code [`TermDict::encode`] answers for a term the dictionary lacks,
+/// `VortexRdfStore.ABSENT`: 2^63 - 1, as Java's, past every dictionary, so
+/// at a position or in a keep it matches nothing.
+pub(crate) const ABSENT: TermCode = i64::MAX as TermCode;
 
-/// The most a [`PackedTerms`] reserves up front however long the batch. The
-/// buffer grows from there as terms are written, so a batch of mostly
-/// out-of-range codes does not reserve text it never fills.
-const PACKED_TEXT_RESERVE_MAX: usize = 1 << 20;
-
-/// Terms decoded GIL-released, packed into one buffer and indexed by the
-/// position of their code in the batch. A term is a range of `text`; a
-/// position holding none (an out-of-range code) has no range. Positions may
-/// be filled in any order.
-struct PackedTerms {
-    text: String,
-    ranges: Vec<Option<Range<usize>>>,
-}
-
-impl PackedTerms {
-    fn new(len: usize) -> Self {
-        let reserve = len
-            .saturating_mul(PACKED_TEXT_PER_POSITION)
-            .min(PACKED_TEXT_RESERVE_MAX);
-        Self {
-            text: String::with_capacity(reserve),
-            ranges: vec![None; len],
-        }
-    }
-
-    /// Store position `i`'s term, copying its bytes into `text`.
-    fn set(&mut self, i: usize, term: Option<&str>) {
-        self.ranges[i] = term.map(|term| {
-            let start = self.text.len();
-            self.text.push_str(term);
-            start..self.text.len()
-        });
-    }
-
-    fn len(&self) -> usize {
-        self.ranges.len()
-    }
-
-    fn get(&self, i: usize) -> Option<&str> {
-        self.ranges[i].clone().map(|range| &self.text[range])
-    }
-}
+/// The longest batch [`TermDict::encode_many`] answers in place on a
+/// resident dictionary, the GIL held, as [`TermDict::encode`] answers one
+/// term. That spares a detached call's GIL release and `block_on`, some
+/// 1,200 instructions: a tenth of a one-term batch's cost, under 0.3% of a
+/// 64-term one's. A longer batch releases the GIL, so other threads run
+/// while it is looked up.
+const ENCODE_IN_PLACE_MAX: usize = 64;
 
 /// An immutable handle on a store's term dictionary, resident or left in
 /// its file. Decodes term codes to their N-Triples strings. A handle on a
 /// file-backed dictionary keeps the file's mapping alive.
 ///
-/// A file-backed handle answers every call by reading the dictionary child
-/// (through a bounded cache of rebuilt windows), GIL released, on the
-/// bindings' runtime; a resident one answers in place.
+/// A file-backed handle answers every lookup by reading the dictionary
+/// child (through a bounded cache of rebuilt windows), GIL released, on the
+/// bindings' runtime. A resident one answers from memory: `decode`,
+/// `encode` and an `encode_many` of up to 64 terms in place, the GIL held;
+/// `decode_many`, `filter_codes`, `prefix_range`, `lower_bound` and a
+/// longer `encode_many` GIL-released.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct TermDict {
     pub(crate) reader: DictReader,
@@ -78,8 +46,7 @@ pub struct TermDict {
 /// Decodes `codes` through `reader` GIL-released into Python strings, a
 /// repeated code sharing its string while the cache below still holds it.
 /// `codes` is Rust-owned memory, never a view borrowed from a Python buffer,
-/// which cannot cross the GIL release: callers pass a column's buffer or the
-/// buffer [`extract_u64s`] returns.
+/// which cannot cross the GIL release: the buffer [`extract_u64s`] returns.
 ///
 /// The distinct codes are found as every binding finds them
 /// ([`distinct_codes`]): a direct-mapped cache of recent codes, indexed by
@@ -97,7 +64,7 @@ pub struct TermDict {
 /// slice of that buffer and clone a reference per occurrence. When
 /// nothing was shared those indices are the identity, and the strings are
 /// built straight from the decode order.
-pub(crate) fn decode_slice(
+fn decode_slice(
     py: Python<'_>,
     reader: &DictReader,
     codes: &[TermCode],
@@ -148,28 +115,42 @@ impl TermDict {
         detached(py, || self.reader.decode(code))
     }
 
-    /// The code of the term `term`, or `None` when this dictionary does not
-    /// hold it. The inverse of [`decode`](Self::decode), tolerant of
-    /// spelling: an IRI with or without angle brackets, a literal with
-    /// escape variants or an explicit `xsd:string` type, an upper-case
-    /// language tag, and the default graph as `""`, `default` or `[]` all
-    /// resolve to the stored form's code. A malformed term raises
-    /// `ValueError`.
-    fn encode(&self, py: Python<'_>, term: &str) -> PyResult<Option<TermCode>> {
-        if let Some(snapshot) = self.reader.snapshot() {
-            return snapshot.encode(term).map_err(py_err);
-        }
-        detached(py, || self.reader.encode(term))
+    /// The code of the term `term`, or [`ABSENT`] when this dictionary does
+    /// not hold it: a code past every dictionary, so the answer can be bound
+    /// to a position as it is, where a term the dictionary lacks matches no
+    /// quad. The inverse of [`decode`](Self::decode), tolerant of spelling:
+    /// an IRI with or without angle brackets, a literal with escape variants
+    /// or an explicit `xsd:string` type, an upper-case language tag, and the
+    /// default graph as `""`, `default` or `[]` all resolve to the stored
+    /// form's code. A malformed term raises `ValueError`.
+    fn encode(&self, py: Python<'_>, term: &str) -> PyResult<TermCode> {
+        let code = match self.reader.snapshot() {
+            Some(snapshot) => snapshot.encode(term).map_err(py_err)?,
+            None => detached(py, || self.reader.encode(term))?,
+        };
+        Ok(code.unwrap_or(ABSENT))
     }
 
-    /// [`encode`](Self::encode) over a sequence of terms, in order, in one
-    /// GIL-released call. A malformed term raises `ValueError` before any
-    /// lookup.
-    fn encode_many(&self, py: Python<'_>, terms: Vec<String>) -> PyResult<Vec<Option<TermCode>>> {
-        detached(py, || async {
-            let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-            self.reader.encode_many(&refs).await
-        })
+    /// [`encode`](Self::encode) over a sequence of terms, in order. A
+    /// resident dictionary answers a batch of up to 64
+    /// ([`ENCODE_IN_PLACE_MAX`]) terms in place, the GIL held, as `encode`
+    /// answers one term; a longer batch, and any batch on a file-backed
+    /// dictionary, is encoded in one GIL-released call. The terms are read
+    /// where their `str`s hold them, not copied. A malformed term raises
+    /// `ValueError`, and a term with no UTF-8 form (a lone surrogate)
+    /// `UnicodeEncodeError`.
+    fn encode_many(&self, py: Python<'_>, terms: Vec<PyBackedStr>) -> PyResult<Vec<TermCode>> {
+        let terms: Vec<&str> = terms.iter().map(|term| &**term).collect();
+        let codes = match self.reader.snapshot() {
+            Some(snapshot) if terms.len() <= ENCODE_IN_PLACE_MAX => {
+                snapshot.encode_many(&terms).map_err(py_err)?
+            }
+            _ => detached(py, || self.reader.encode_many(&terms))?,
+        };
+        Ok(codes
+            .into_iter()
+            .map(|code| code.unwrap_or(ABSENT))
+            .collect())
     }
 
     /// `kind` over the candidate `codes`: `(passed, undecided)`, both

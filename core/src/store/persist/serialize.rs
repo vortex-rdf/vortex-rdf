@@ -19,20 +19,15 @@ impl BuiltArray {
     /// as the one chunk, each component as a write, the dictionary beside
     /// them, and the rows' subject stamp as the root's `quads_sorted`. A
     /// Dictionary-layout primary comes with its dictionary
-    /// (`to_serializable_parts` always pairs them). Refuses while the
-    /// experimental patched-array switch is on
-    /// ([`refuse_experimental_patches`]) before it packs any component, so a
-    /// write that cannot happen materializes no deferred index child.
+    /// (`to_serializable_parts` always pairs them).
     ///
     /// [`BuiltStream`]: crate::store::builders::BuiltStream
-    /// [`refuse_experimental_patches`]: crate::io::write::refuse_experimental_patches
     pub(crate) fn into_stream(self) -> Result<crate::store::builders::BuiltStream> {
         use crate::store::array::subject_sorted;
         use crate::store::indexes::IndexComponent;
         use crate::store::layouts::LayoutStrategy;
         use futures::StreamExt as _;
 
-        crate::io::write::refuse_experimental_patches()?;
         let BuiltArray {
             array,
             components,

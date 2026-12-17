@@ -329,7 +329,7 @@ impl IndexComponent {
     /// `None` when the column's encoding declines (callers fall back to the
     /// per-call search). Resolving materializes a deferred component, exactly
     /// like [`rows`](Self::rows).
-    pub(super) fn probe(
+    pub(crate) fn probe(
         &self,
         column: &str,
     ) -> Option<Arc<vortex_rdf_encoded_search::OwnedSortedProbe>> {

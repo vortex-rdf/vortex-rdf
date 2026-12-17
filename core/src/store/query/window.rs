@@ -33,10 +33,14 @@ impl VortexRdfStore {
     /// pending filter and row order included: one with no `offset` whose
     /// `limit` is at least the view's row count, or a bound on it, known
     /// without reading (the `rows.upper_bound` of
-    /// [`view_statistics`](Self::view_statistics)). A file view whose reads
-    /// take a pending filter of code equalities by its masks first is never
-    /// the view as it is: its window evaluates the filter whatever the bound,
-    /// as below, and so finds whether it cuts.
+    /// [`view_statistics`](Self::view_statistics)). Two views are never the
+    /// view as it is, whatever the bound, as their windows read what their
+    /// reads would anyway: a file view whose reads take a pending filter of
+    /// code equalities by its masks first, whose window evaluates the filter,
+    /// as below, and so finds whether it cuts; and an in-memory view whose
+    /// residual compare is still pending, whose window compares as far as it
+    /// reaches (the whole compare, its matches kept for the view, under such
+    /// a limit) and holds the window's ids.
     ///
     /// A window of a view a by-copy index serves is served too: rows
     /// `offset..offset + limit` of the view in its index's order, then the

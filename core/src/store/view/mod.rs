@@ -23,6 +23,7 @@ use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout, StringLayout};
 use crate::store::probes::StructProbes;
+use crate::store::query::located::LocatedTables;
 use crate::store::read::live::Live;
 use crate::store::resident::CodeAccess;
 use crate::store::scan::gather::gather_live;
@@ -69,6 +70,22 @@ pub(crate) enum Backend {
     File(FileBase),
 }
 
+impl Backend {
+    /// The exact `(min, max)` of the base's whole code column `column`: an
+    /// in-memory base's zone map keeps them, as a file's footer does. `None`
+    /// for a column without them (a string layout's).
+    pub(crate) fn column_bounds(&self, column: &str) -> Option<(u64, u64)> {
+        match self {
+            Backend::InMemory(memory) => memory
+                .zones
+                .of_column(column)
+                .and_then(|zones| zones.column_bounds()),
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => crate::zone_stats::zone_map::footer_bounds(&base.file, column),
+        }
+    }
+}
+
 /// An in-memory base: the array, the index components and probes held
 /// beside it, and the serve plan of a served view.
 #[derive(Clone)]
@@ -99,6 +116,11 @@ pub(crate) struct MemoryBase {
     /// the rows it kept), the selection staying pending beside it (see
     /// [`ViewSelection`]).
     pub(crate) serve: Option<InMemoryServePlan>,
+    /// The columns of the tables a located run of a code pattern searches
+    /// and reads ([`LocatedTables`]): `base`'s and its index components',
+    /// each table resolved on its first search and shared by every view of
+    /// this base, as a file keeps its own.
+    pub(crate) located: Arc<LocatedTables>,
 }
 
 /// A file base: the file handle, the filter a match pushed down to its
@@ -257,12 +279,20 @@ impl QuadsSource {
         Some((&base.file, base.filter.to_evaluate()?))
     }
 
-    /// Whether the selection is pending with no serve plan: a view built only
-    /// to be counted or windowed (`IdsNeed::CountOrWindow`). Counting,
-    /// windowing or keeping resolves it; nothing that reads rows holds one,
-    /// so no view a caller gets back is in this state.
+    /// Whether the selection is pending with no serve plan: an index run's
+    /// ids deferred ([`defers_run_without_plan`](Self::defers_run_without_plan))
+    /// or an in-memory compare left pending, which a window resolves only as
+    /// far as it reaches.
     pub(crate) fn is_pending_without_plan(&self) -> bool {
         !matches!(self.selection, ViewSelection::Exact(_)) && self.served_component().is_none()
+    }
+
+    /// Whether an index run's ids are deferred with no serve plan: a view
+    /// built only to be counted or windowed (`IdsNeed::CountOrWindow`).
+    /// Counting, windowing or keeping resolves it; nothing that reads rows
+    /// holds one, so no view a caller gets back is in this state.
+    pub(crate) fn defers_run_without_plan(&self) -> bool {
+        matches!(self.selection, ViewSelection::Pending { .. }) && self.served_component().is_none()
     }
 
     /// Whether this source still covers every base row: no pushed-down
@@ -425,6 +455,7 @@ impl QuadsSource {
                 zones: Arc::clone(&memory.zones),
                 code_access: memory.code_access,
                 serve,
+                located: Arc::clone(&memory.located),
             }),
         }
     }
@@ -456,7 +487,7 @@ impl QuadsSource {
     /// the filter its rows must still pass, pending
     /// ([`FileFilter::derived`]). A pending `selection` keeps its deferred
     /// ids without a plan, which only a view built to be counted or windowed
-    /// may hold ([`is_pending_without_plan`](Self::is_pending_without_plan)).
+    /// may hold ([`defers_run_without_plan`](Self::defers_run_without_plan)).
     #[inline]
     pub(crate) fn with_selection(&self, selection: ViewSelection) -> Self {
         match &self.backend {

@@ -26,9 +26,13 @@ def _stub_tree():
 
 
 def _stub_classes(tree):
+    """Each class's declared names: its methods and its class constants."""
     return {
         node.name: {
-            item.name for item in node.body if isinstance(item, ast.FunctionDef)
+            item.name if isinstance(item, ast.FunctionDef) else item.target.id
+            for item in node.body
+            if isinstance(item, ast.FunctionDef)
+            or (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name))
         }
         for node in tree.body
         if isinstance(node, ast.ClassDef)
@@ -80,6 +84,7 @@ def _runtime_methods(cls):
         "CodeGroups",
         "ProbeAnswers",
         "CodeChunks",
+        "ColumnChunks",
         "QuadIterator",
         "CancelToken",
     ],

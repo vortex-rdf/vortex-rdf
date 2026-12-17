@@ -29,13 +29,11 @@ wasm-bindgen-futures = "0.4.76"
 js-sys.workspace = true
 futures.workspace = true
 console_error_panic_hook.workspace = true
-# Never referenced from this crate's sources: both entries exist to turn on the
+# Never referenced from this crate's sources: the entry exists to turn on the
 # `wasm_js` backend, which has no default on wasm32 and so must be enabled by a
-# crate in the graph. Two majors because two sets of transitive dependents want
-# different ones -- 0.3 through rand_core 0.9 (oxrdf, vortex-onpair), 0.4
-# through rand 0.10 (vortex-array) and codspeed.
-getrandom = { version = "0.3.4", features = ["wasm_js"] }
-getrandom_04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"] }
+# crate in the graph. Its transitive dependents (rand 0.10 through oxrdf and
+# vortex-array, ahash through arrow) all want 0.4.
+getrandom = { version = "0.4.4", features = ["wasm_js"] }
 oxrdf.workspace = true
 
 # The core dependency is target-conditional so that the crate builds on both

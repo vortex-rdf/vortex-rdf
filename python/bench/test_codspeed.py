@@ -17,8 +17,9 @@ Where the two suites cannot correspond:
 
 * `mutate::*` has no Python counterpart — the bindings expose no add/delete.
 * `readback::toRdf_*` has none — there is no export API.
-* `readpath::match_stream` has none — the bindings stream code chunks
-  (`test_pushdown_chunks`), not quads.
+* `readpath::match_stream` has no exact counterpart: the bindings stream a
+  match as quads (`iter_quads`), as string columns in chunks
+  (`test_readpath_column_chunks`) or as code chunks (`test_pushdown_chunks`).
 * Building takes a *file*, so every `build::*` task is parse-and-build. That
   makes it the analogue of the JS suite's `build::fromString_nquads` as much as
   of its `fromQuads` variants, and the two are not comparable in absolute
@@ -266,6 +267,23 @@ def test_readpath(benchmark, stores, op):
 
 
 @pytest.mark.benchmark
+def test_readpath_column_chunks(benchmark, stores):
+    """The chunked twin of `readpath[match_columns]`: the same store and
+    pattern, the match drained through `match_column_chunks` (one chunk at
+    the default size) with a `zip` over each chunk's columns, as a caller
+    walking the rows does."""
+    store = stores["triples::dict"]
+    p = TRIPLE_PATTERNS[0]  # S
+
+    def drain():
+        for chunk in store.match_column_chunks(p.s, p.p, p.o, p.g):
+            for _ in zip(*chunk):
+                pass
+
+    benchmark(drain)
+
+
+@pytest.mark.benchmark
 def test_readpath_full_decoded(benchmark, stores):
     """Every row, every term — every distinct code resolved once.
 
@@ -365,6 +383,30 @@ def test_decode_many_scattered(benchmark, scattered_store):
     )
     _assert_shape("scattered", codes)
     benchmark(lambda: scattered_store.term_dict().decode_many(codes))
+
+
+# ─── encode::<residency>-<terms> (Python-only) ──────────────────────────────
+#
+# No JavaScript counterpart: these guard `encode_many`'s (python/src/dict.rs)
+# cost on the batches a query layer sends it — a pattern's constants, an IRI
+# keep — which hold a term or two. A resident dictionary answers such a batch
+# in place, the GIL held, as `encode` answers one term; a file-backed one is
+# asked detached. The batch is that small, so a call's fixed cost (argument
+# extraction, the GIL release, the runtime) weighs as much as its lookups.
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("terms", [1, 2])
+@pytest.mark.parametrize("residency", ["file", "memory"])
+def test_encode_many(benchmark, store_paths, residency, terms):
+    store = VortexRdfStore(store_paths["realistic"], in_memory=residency == "memory")
+    dictionary = store.term_dict()
+    assert dictionary.file_backed == (residency == "file")
+    n = len(dictionary)
+    codes = [n // 3, 2 * n // 3][:terms]
+    batch = [dictionary.decode(code) for code in codes]
+    assert dictionary.encode_many(batch) == codes
+    benchmark(lambda: dictionary.encode_many(batch))
 
 
 # ─── readback::<op> ─────────────────────────────────────────────────────────

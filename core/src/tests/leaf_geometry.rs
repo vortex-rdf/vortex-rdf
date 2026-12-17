@@ -137,7 +137,10 @@ async fn id_columns_keep_their_u32_rows_per_leaf() {
 /// At 1 MiB for both targets the id-column override is the stock pipeline,
 /// byte for byte, over plain and dictionary-encoded columns — so an upgrade
 /// that changes Vortex's stock pipeline fails here rather than leaving the id
-/// columns on a stale copy of it. 600,000 rows cut the plain columns into
+/// columns on a stale copy of it. (The two stock steps the override leaves
+/// out are pinned on their own, by
+/// `id_column_override_leaves_out_the_constant_step_and_fallback_dictionaries`.)
+/// 600,000 rows cut the plain columns into
 /// five 1 MiB leaves and the dictionary-encoded column's u16 codes into two,
 /// so the coalescing of both the plain data and the dictionary codes is
 /// compared across a leaf boundary.
@@ -161,6 +164,131 @@ async fn id_column_override_at_one_mebibyte_is_the_stock_pipeline() {
             ("quad-source/rid".to_string(), cut(rows, 131_072)),
         ],
         "the comparison crosses a leaf of each column"
+    );
+}
+
+/// A quad-table-shaped struct of `rows` rows whose columns reach the two
+/// steps of the stock pipeline the id-column override leaves out: `g` holds
+/// one graph in every row, as a triples-only store's graph column does, and
+/// `o` holds unique values in its first 8,192 rows (the block the dictionary
+/// step probes, so the column is not dictionary-encoded) and then 48 values
+/// spread over the `u64` range, which an integer dictionary compresses
+/// best. `s` (unique, ascending, plain) is written alike both ways.
+fn deviating_table(rows: u64) -> vortex_array::ArrayRef {
+    let s: Buffer<u64> = (0..rows).collect();
+    let o: Buffer<u64> = (0..rows)
+        .map(|i| {
+            if i < 8_192 {
+                i
+            } else {
+                (i % 48) * 300_000_000_000
+            }
+        })
+        .collect();
+    let g: Buffer<u64> = (0..rows).map(|_| 7).collect();
+    StructArray::try_new(
+        FieldNames::from(["s", "o", "g"]),
+        vec![s.into_array(), o.into_array(), g.into_array()],
+        rows as usize,
+        Validity::NonNullable,
+    )
+    .unwrap()
+    .into_array()
+}
+
+/// The encodings of the quad child's `column` in the store file `bytes`,
+/// one tree a scan chunk, each chunk in its stored encoding.
+async fn column_encodings(bytes: Vec<u8>, column: &str) -> Vec<String> {
+    let file = crate::session::VORTEX_SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::from(bytes))
+        .unwrap();
+    let root = file.footer().layout().clone();
+    let child = |node: &LayoutRef, wanted: &str| {
+        node.child_names()
+            .zip(node.children().unwrap())
+            .find(|(name, _)| name.as_ref() == wanted)
+            .unwrap_or_else(|| panic!("no {wanted} child"))
+            .1
+    };
+    let quads = child(&root, "quad-source");
+    let reader = child(&quads, column)
+        .new_reader(
+            column.into(),
+            file.segment_source(),
+            &crate::session::VORTEX_SESSION,
+            &Default::default(),
+        )
+        .unwrap();
+    crate::io::read::scan_reader_chunks(reader)
+        .await
+        .unwrap()
+        .iter()
+        .map(|chunk| format!("{}", chunk.display_tree_encodings_only()))
+        .collect()
+}
+
+/// The two steps of Vortex's stock pipeline (vortex-file 0.97) the id-column
+/// override leaves out on purpose, so that at 1 MiB and 1 MiB it differs from
+/// the stock pipeline in these columns only, and an upgrade that changes
+/// either step shows here:
+///
+/// - a column with one value in every row: the stock pipeline writes it as
+///   one constant leaf, unzoned, where the override writes it as any other
+///   column, zoned 8,192 rows a zone and coalesced into 1 MiB leaves, so a
+///   graph column's zones still record its graph;
+/// - a column the dictionary step does not encode: the stock fallback
+///   compressor may encode its chunks as integer dictionaries, whose codes
+///   follow the order the encoder met the values in, not the values' order,
+///   so the probes could not walk them in place; the override's fallback
+///   leaves integer dictionaries out, as it leaves out FastLanes delta.
+#[tokio::test]
+async fn id_column_override_leaves_out_the_constant_step_and_fallback_dictionaries() {
+    let rows = 300_000;
+    let table = deviating_table(rows);
+    let stock = written(table.clone(), container::default_child_strategy()).await;
+    let overridden = written(
+        table.clone(),
+        child_strategy_with(table.dtype(), ONE_MEG, ONE_MEG),
+    )
+    .await;
+
+    let plain = cut(rows, 131_072);
+    assert_eq!(
+        store_leaves(stock.clone()),
+        vec![
+            ("quad-source/s".to_string(), plain.clone()),
+            ("quad-source/o".to_string(), plain.clone()),
+            ("quad-source/g".to_string(), vec![rows]),
+        ],
+        "the stock pipeline writes the constant column as one leaf"
+    );
+    assert_eq!(
+        store_leaves(overridden.clone()),
+        vec![
+            ("quad-source/s".to_string(), plain.clone()),
+            ("quad-source/o".to_string(), plain.clone()),
+            ("quad-source/g".to_string(), plain),
+        ],
+        "the override cuts the constant column as any other"
+    );
+
+    let dictionaries = |trees: &[String]| {
+        trees
+            .iter()
+            .filter(|tree| tree.contains("vortex.dict"))
+            .count()
+    };
+    let stock_o = column_encodings(stock, "o").await;
+    let overridden_o = column_encodings(overridden, "o").await;
+    assert!(
+        dictionaries(&stock_o) > 0,
+        "the stock fallback encodes some chunk as an integer dictionary:\n{stock_o:#?}"
+    );
+    assert_eq!(
+        dictionaries(&overridden_o),
+        0,
+        "the override's fallback leaves integer dictionaries out:\n{overridden_o:#?}"
     );
 }
 

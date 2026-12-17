@@ -1,6 +1,8 @@
 //! Runs of a file's sorted subject column, located through its chunk probes:
 //! a bound subject's run, narrowed by the roles behind it (the file mirror of
-//! the in-memory prefix probe), and the runs a keep's subject codes hold.
+//! the in-memory prefix probe), and the run a keep's range of subject codes
+//! holds. A set's runs are found by the search every keep shares
+//! (`query::keep::SortedColumn`).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use oxrdf::NamedOrBlankNode;
 use crate::error::{Result, VortexRdfError};
 use crate::store::layouts::{PatternCodes, QuadPattern, TermRef};
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::schema::{self, TermCode};
+use crate::store::schema::{self, Slot, TermCode};
 
 /// The exact row range of `subject`'s run in a sorted file, by binary search
 /// over the subject column's encoded chunks (the column's codes ascend, as
@@ -21,7 +23,7 @@ use crate::store::schema::{self, TermCode};
 pub(crate) async fn locate_subject_run(
     file: &NativeStoreFile,
     codes: &mut PatternCodes,
-    subject: &NamedOrBlankNode,
+    subject: Slot<&NamedOrBlankNode>,
 ) -> Result<Option<Range<u64>>> {
     if !file.quads_sorted() {
         return Ok(None);
@@ -76,7 +78,7 @@ pub(crate) async fn narrow_subject_run(
 /// The subject column's chunk-probe handle for a file sorted by subject.
 /// `None` declines: an unsorted file, or a column whose chunk shape has no
 /// probe.
-fn sorted_subject_chunks(
+pub(crate) fn sorted_subject_chunks(
     file: &NativeStoreFile,
 ) -> Option<Arc<vortex_rdf_encoded_search::ColumnChunks>> {
     if !file.quads_sorted() {
@@ -122,36 +124,4 @@ pub(crate) async fn locate_subject_code_range(
         return Ok(None);
     };
     Ok(Some(from..to.max(from)))
-}
-
-/// The rows holding each subject code of `codes` (ascending and unique, as
-/// [`Keep::set`](crate::store::Keep::set) builds them) in a sorted file, as
-/// ascending disjoint runs: a code without rows adds none, and codes whose
-/// rows abut share one run. One binary search per code, over chunks fetched
-/// once for the call. `None` declines as [`locate_subject_code_range`] does.
-pub(crate) async fn locate_subject_code_runs(
-    file: &NativeStoreFile,
-    codes: &[TermCode],
-) -> Result<Option<Vec<Range<u64>>>> {
-    debug_assert!(
-        codes.windows(2).all(|pair| pair[0] < pair[1]),
-        "a set's codes are ascending and unique"
-    );
-    let Some(chunks) = sorted_subject_chunks(file) else {
-        return Ok(None);
-    };
-    let mut runs: Vec<Range<u64>> = Vec::new();
-    for &code in codes {
-        let Some(run) = subject_code_bounds(&chunks, file, code).await? else {
-            return Ok(None);
-        };
-        if run.is_empty() {
-            continue;
-        }
-        match runs.last_mut() {
-            Some(last) if last.end == run.start => last.end = run.end,
-            _ => runs.push(run),
-        }
-    }
-    Ok(Some(runs))
 }

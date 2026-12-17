@@ -49,13 +49,14 @@ compile_error!(
      and wasm32-unknown-unknown without default features. Enable `file-io` for a native build."
 );
 
+#[cfg(feature = "blocking")]
+pub mod blocking;
 pub mod columns;
 pub mod common;
 pub mod counters;
 pub(crate) mod debug;
 mod error;
 pub mod io;
-mod kernels;
 pub(crate) mod observe;
 mod session;
 // The quad store. Its public items, like `error`'s, are re-exported below and
@@ -70,10 +71,11 @@ pub use store::ArrowBuilder;
 pub use store::{
     BuiltArray, CaseMap, CodeChunkStream, CodePattern, DictReader, DictSnapshot,
     DictionaryQuadSink, IndexComponentInfo, IndexType, Indexes, Keep, KindRanges, LayoutStrategy,
-    LocatedCodes, NumOp, Number, Probe, QuadColumn, RawQuad, RowChunkStream, RowCountHint, RowId,
-    SelectionKind, SharedQuad, SortOrder, SortedInMemoryBuilder, TermCode, TermPredicate,
-    TextOptions, TextPredicate, Verdict, ViewStatistics, VortexArrayBuilder, VortexRdfStore,
-    distinct_codes, export_rdf,
+    LocatedCodes, NumOp, Number, Probe, QuadColumn, QuadRows, QuadRowsStream, RawQuad,
+    RowChunkStream, RowCountHint, RowId, SelectionKind, SharedQuad, Slot, SortOrder,
+    SortedInMemoryBuilder, TermCode, TermPredicate, TextOptions, TextPredicate, Verdict,
+    ViewStatistics, VortexArrayBuilder, VortexRdfStore, default_lookahead, distinct_codes,
+    export_rdf,
 };
 
 /// The vortex session holding this crate's store layout, encodings and write

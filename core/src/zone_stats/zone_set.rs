@@ -25,6 +25,7 @@ pub(crate) enum ZoneClass {
 /// A check of `x = code` against a column's zone map, named by `bit` in a
 /// class's `unsettled` bits: a located run's slot, a residual equality's
 /// place.
+#[derive(Clone)]
 pub(crate) struct ZoneCheck {
     pub(crate) bit: u32,
     pub(crate) code: u64,
@@ -44,6 +45,7 @@ pub(crate) struct ZonePart {
 /// ([`class`](Self::class)), a range of its rows cut at its zones
 /// ([`parts`](Self::parts)), and a zone's recorded rows of a check's code
 /// ([`recorded_in`](Self::recorded_in)).
+#[derive(Clone)]
 pub(crate) struct ZoneSet {
     checks: Vec<ZoneCheck>,
     /// The bits of the checks no zone map speaks for, unsettled in every

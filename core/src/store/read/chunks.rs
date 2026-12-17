@@ -38,8 +38,8 @@ use vortex_array::{ArrayRef, VortexSessionExecute as _};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
-use super::deferred;
 use super::rows::{gather_codes, gather_column};
+use super::{deferred, ending_at_error};
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -48,23 +48,28 @@ use crate::store::FileBase;
 use crate::store::array::{batch_ranges, field_as, into_struct_array, rechunk};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 #[cfg(feature = "file-io")]
-use crate::store::read::file_plan::StreamedPlan;
-use crate::store::scan::gather::gather_rows_at;
+use crate::store::read::file_plan::{FileReadScope, StreamedPlan};
+use crate::store::scan::gather::{self, gather_rows_at};
 #[cfg(feature = "file-io")]
 use crate::store::scan::{
-    file_reads::take_file_rows, file_scans::stream_split_reads, read_plan::ExactRead,
+    file_reads::{KeptRows, take_file_rows},
+    file_scans::stream_split_reads,
+    read_plan::ExactRead,
 };
 use crate::store::schema::{QuadColumn, RowId, TermCode};
-use crate::store::view::selection::{RowSelection, SelectedRows};
+use crate::store::view::selection::{RowSelection, SelectedRows, point_sized};
 use crate::store::{MemoryBase, SharedQuad, VortexRdfStore};
 
 /// A view's rows as struct chunks in the layout's primary dtype, each of at
-/// most the requested `batch_rows` rows.
+/// most the requested `batch_rows` rows. Like every chunk stream core hands
+/// out, it ends at its first error, and answers `None` when polled after its
+/// end.
 pub type RowChunkStream = BoxStream<'static, Result<ArrayRef>>;
 
 /// A view's rows as [`TermCode`] columns, one buffer per requested column in
 /// the requested order, each chunk of at most the requested `batch_rows`
-/// rows.
+/// rows. It ends at its first error, and answers `None` when polled after
+/// its end.
 pub type CodeChunkStream = BoxStream<'static, Result<Vec<Buffer<TermCode>>>>;
 
 impl VortexRdfStore {
@@ -77,7 +82,7 @@ impl VortexRdfStore {
     /// its chunks follow the splits, cut to the cap).
     /// Tombstoned rows are skipped; under a string layout the tail's live
     /// rows come last. Nothing is read until the first poll, and a read error
-    /// is a stream item.
+    /// is the stream's last item.
     ///
     /// Errors: `batch_rows == 0` (invalid input); a Dictionary view with a
     /// non-empty tail, whose strings have no code (an invalid operation:
@@ -86,10 +91,10 @@ impl VortexRdfStore {
         check_batch(batch_rows)?;
         self.ensure_no_dictionary_tail("row_chunks")?;
         let store = self.clone();
-        Ok(deferred(
+        Ok(ending_at_error(deferred(
             async move { store.row_chunk_source(batch_rows).await },
             Err,
-        ))
+        )))
     }
 
     /// The rows this view selects as [`TermCode`] columns, one buffer per
@@ -98,22 +103,26 @@ impl VortexRdfStore {
     /// most `batch_rows` rows: the chunked twin of
     /// [`code_columns_gathered`](Self::code_columns_gathered), in the codes of
     /// the store's dictionary ([`dict_reader`](Self::dict_reader) decodes
-    /// them). Nothing is read until the first poll, and a read error is a
-    /// stream item.
+    /// them). Nothing is read until the first poll, and a read error is the
+    /// stream's last item.
     ///
     /// In memory, over code columns the shared cache hands out as primitives,
     /// a contiguous selection without tombstones is sliced zero-copy, and any
     /// other has only `columns` gathered, one window of live ids per chunk (a
     /// served view's ids in its index's order);
     /// columns the cache cannot hand out (chunked or wire-encoded) are read
-    /// as row chunks and decoded chunk by chunk. On file a served view's
+    /// point by point straight into code buffers where the rows are few (the
+    /// view's, or a window's), and as row chunks, their codes read chunk by
+    /// chunk, where they are many. On file a served view's
     /// codes are its index child's chunks, cut to the cap; any other
     /// selection taken by id is taken one chunk's ids per pull, and a pending
     /// filter the reads
     /// by id leave to the scan is read by its masks first, a split at a time
-    /// as the stream reaches it. The masked reads and the scan read only
-    /// `columns` at the rows they keep (a pending filter's columns are read
-    /// to evaluate it), as does a read by id with no filter pending; one
+    /// as the stream reaches it; rows read point by point (a point-sized
+    /// read by id, a split's few kept rows) land straight in code buffers,
+    /// as the one-shot read reads them. The masked reads and the scan read
+    /// only `columns` at the rows they keep (a pending filter's columns are
+    /// read to evaluate it), as does a read by id with no filter pending; one
     /// under a pending filter reads every primary column. Errors:
     /// `batch_rows == 0` or no columns (invalid input), or a view whose rows
     /// are not code-addressable (an invalid operation: a string layout, or a
@@ -132,10 +141,10 @@ impl VortexRdfStore {
         self.ensure_code_view("code_chunks")?;
         let columns = columns.to_vec();
         let store = self.clone();
-        Ok(deferred(
+        Ok(ending_at_error(deferred(
             async move { store.code_chunk_source(&columns, batch_rows).await },
             Err,
-        ))
+        )))
     }
 
     /// The rows of one of this store's [`row_chunks`](Self::row_chunks) as
@@ -200,11 +209,72 @@ impl VortexRdfStore {
                 MemoryRows::Windows(windows) => gathered_code_chunks(all, asked, columns, windows),
             });
         }
-        // A file view, or a base whose code columns the shared cache cannot
-        // hand out: its rows, chunked, their codes read per chunk by name.
         let names: Vec<&'static str> = columns.iter().map(|c| c.name()).collect();
+        if let Some(memory) = self.quads.in_memory() {
+            // A few rows of an encoded base, read point by point straight
+            // into code buffers.
+            if let Some(codes) = self.in_memory_point_codes(memory, &names)? {
+                return Ok(stream::iter(code_batches(codes, batch_rows)).boxed());
+            }
+            // More, a window of live ids per chunk, each small window read
+            // so too.
+            if let MemoryRows::Windows(windows) = self.memory_rows(batch_rows)? {
+                return gathered_base_code_chunks(memory, names, windows);
+            }
+        }
+        #[cfg(feature = "file-io")]
+        if let Some(base) = self.quads.file() {
+            return self.file_code_chunks(base, names, batch_rows).await;
+        }
+        // A base whose code columns the shared cache cannot hand out: its
+        // rows, chunked, their codes read per chunk by name.
         let base = self.base_chunks(&names, batch_rows).await?;
         Ok(base.map(move |chunk| extract_codes(chunk?, &names)).boxed())
+    }
+
+    /// A file view's code chunks of `names` (primary column names), read as
+    /// a stream's plan has it ([`StreamedPlan`]), each of at most
+    /// `batch_rows` rows: rows read point by point (a point-sized read by
+    /// id, or the rows a pending filter's mask keeps of a split) straight
+    /// into code buffers, as the one-shot code read reads them, with no row
+    /// struct built; any other read's rows
+    /// ([`exact_row_chunks`], a split's kept rows) with their codes read.
+    #[cfg(feature = "file-io")]
+    async fn file_code_chunks(
+        &self,
+        base: &FileBase,
+        names: Vec<&'static str>,
+        batch_rows: usize,
+    ) -> Result<CodeChunkStream> {
+        let names: Arc<[&'static str]> = Arc::from(names);
+        let (scope, read) = match self.streamed_plan::<KeptRows>(base, &names).await? {
+            StreamedPlan::SplitReads(reads) => {
+                let names = Arc::clone(&names);
+                return Ok(cut_each(stream_split_reads(reads), move |kept| {
+                    let chunks: Box<dyn Iterator<Item = _> + Send> = match kept {
+                        KeptRows::Codes(codes) => Box::new(code_batches(codes, batch_rows)),
+                        KeptRows::Rows(rows) => {
+                            let names = Arc::clone(&names);
+                            Box::new(
+                                rechunk(rows, batch_rows)
+                                    .map(move |chunk| extract_codes(chunk?, &names)),
+                            )
+                        }
+                    };
+                    chunks
+                }));
+            }
+            StreamedPlan::Exact(scope, read) => (scope, read),
+        };
+        let rows = match read {
+            ExactRead::Points(rows) => match scope.point_codes(rows).await? {
+                Some(codes) => return Ok(stream::iter(code_batches(codes, batch_rows)).boxed()),
+                // Declined as the row read would decline: the scan reads.
+                None => scope.rows(ExactRead::Scan).await?.chunks(batch_rows)?,
+            },
+            read => exact_row_chunks(scope, read, batch_rows).await?,
+        };
+        Ok(rows.map(move |chunk| extract_codes(chunk?, &names)).boxed())
     }
 
     /// The base's code primitives an in-memory code read of `columns` takes
@@ -281,11 +351,8 @@ impl VortexRdfStore {
     /// A file view's base chunks, read as a stream's plan has it
     /// ([`StreamedPlan`]): a pending filter the reads by id leave to the
     /// masks split by split as the stream reaches them, only `columns` read
-    /// at the rows each split's mask keeps; a selection taken by id cut into
-    /// windows of at most `batch_rows` live ids, each taken
-    /// ([`take_file_rows`]) when its chunk is pulled; a point or scan read
-    /// [`FileReadScope::rows`](crate::store::read::file_plan::FileReadScope::rows)'s.
-    /// Every chunk is cut to the cap.
+    /// at the rows each split's mask keeps; any other read as
+    /// [`exact_row_chunks`] reads it. Every chunk is cut to the cap.
     #[cfg(feature = "file-io")]
     async fn file_base_chunks(
         &self,
@@ -293,44 +360,14 @@ impl VortexRdfStore {
         columns: &[&'static str],
         batch_rows: usize,
     ) -> Result<RowChunkStream> {
-        let (scope, read) = match self.streamed_plan(base, columns).await? {
+        match self.streamed_plan::<ArrayRef>(base, columns).await? {
             StreamedPlan::SplitReads(reads) => {
-                return Ok(cut_each(stream_split_reads(reads), move |rows| {
+                Ok(cut_each(stream_split_reads(reads), move |rows| {
                     rechunk(rows, batch_rows)
-                }));
+                }))
             }
-            StreamedPlan::Exact(scope, read) => (scope, read),
-        };
-        let ids = match read {
-            ExactRead::Take(ids) => ids,
-            read => return scope.rows(read).await?.chunks(batch_rows),
-        };
-        let file = Arc::clone(&base.file);
-        let columns: Arc<[&'static str]> = Arc::from(scope.by_id_columns);
-        // Each take reads the columns a window's filter left free and fills
-        // the ones it pinned ([`FileFilter::pins`](crate::store::FileFilter::pins)).
-        let pins = scope.pins.clone();
-        let read_columns: Arc<[&'static str]> = Arc::from(pins.columns_to_read(&columns));
-        Ok(stream::iter(id_windows(ids, batch_rows).enumerate())
-            .then(move |(k, window)| {
-                let (file, columns) = (Arc::clone(&file), Arc::clone(&columns));
-                let (pins, read_columns) = (pins.clone(), Arc::clone(&read_columns));
-                async move {
-                    // A take declines only an empty id list, and no
-                    // window is empty: a decline is a broken invariant.
-                    let rows = take_file_rows(&file, &read_columns, &window)
-                        .await?
-                        .ok_or_else(|| {
-                            VortexRdfError::Vortex(vortex_error::vortex_err!(
-                                "the take of id window {k} ({} ids from base row {}) declined",
-                                window.len(),
-                                window.first().copied().unwrap_or_default()
-                            ))
-                        })?;
-                    pins.fill_rows(rows, &columns)
-                }
-            })
-            .boxed())
+            StreamedPlan::Exact(scope, read) => exact_row_chunks(scope, read, batch_rows).await,
+        }
     }
 
     /// The tail's live rows cut to `batch_rows`, each slice cut when it is
@@ -364,6 +401,50 @@ enum MemoryRows {
 /// Windows of base row ids, a chunk's rows each.
 type IdWindows = Box<dyn Iterator<Item = Buffer<RowId>> + Send>;
 
+/// The base chunks of `read` over `scope` (a stream's exact read), each of
+/// at most `batch_rows` rows: a selection taken by id cut into windows of at
+/// most `batch_rows` live ids, each taken ([`take_file_rows`]) when its chunk
+/// is pulled; a point or scan read
+/// [`FileReadScope::rows`](crate::store::read::file_plan::FileReadScope::rows)'s,
+/// cut to the cap.
+#[cfg(feature = "file-io")]
+async fn exact_row_chunks(
+    scope: FileReadScope<'_>,
+    read: ExactRead,
+    batch_rows: usize,
+) -> Result<RowChunkStream> {
+    let ids = match read {
+        ExactRead::Take(ids) => ids,
+        read => return scope.rows(read).await?.chunks(batch_rows),
+    };
+    let file = Arc::clone(scope.file);
+    let columns: Arc<[&'static str]> = Arc::from(scope.by_id_columns);
+    // Each take reads the columns a window's filter left free and fills
+    // the ones it pinned ([`FileFilter::pins`](crate::store::FileFilter::pins)).
+    let pins = scope.pins.clone();
+    let read_columns: Arc<[&'static str]> = Arc::from(pins.columns_to_read(&columns));
+    Ok(stream::iter(id_windows(ids, batch_rows).enumerate())
+        .then(move |(k, window)| {
+            let (file, columns) = (Arc::clone(&file), Arc::clone(&columns));
+            let (pins, read_columns) = (pins.clone(), Arc::clone(&read_columns));
+            async move {
+                // A take declines only an empty id list, and no
+                // window is empty: a decline is a broken invariant.
+                let rows = take_file_rows(&file, &read_columns, &window)
+                    .await?
+                    .ok_or_else(|| {
+                        VortexRdfError::Vortex(vortex_error::vortex_err!(
+                            "the take of id window {k} ({} ids from base row {}) declined",
+                            window.len(),
+                            window.first().copied().unwrap_or_default()
+                        ))
+                    })?;
+                pins.fill_rows(rows, &columns)
+            }
+        })
+        .boxed())
+}
+
 /// Code chunks of `columns`, one per window of base row ids, each gathered
 /// when its chunk is pulled: from `all` four primitives in one pass when
 /// every column is asked for, else from the `asked` ones alone.
@@ -389,23 +470,69 @@ pub(super) fn gathered_code_chunks(
     .boxed()
 }
 
+/// Code chunks of `names` (primary column names) off `memory`'s encoded
+/// base, one per window of base row ids (each id once and live, in any
+/// order), each read when its chunk is pulled: point by point straight into
+/// code buffers when the window is small ([`gather::point_codes_at`]), with
+/// no row struct built, else gathered as rows ([`gather_rows_at`]) and
+/// their codes read.
+fn gathered_base_code_chunks(
+    memory: &MemoryBase,
+    names: Vec<&'static str>,
+    windows: impl Iterator<Item = Buffer<RowId>> + Send + 'static,
+) -> Result<CodeChunkStream> {
+    let base = memory.base.clone();
+    let projected = projected(&memory.base, &names)?;
+    let probes = Arc::clone(&memory.probes);
+    Ok(stream::iter(windows.map(move |ids| {
+        observe!(Gather {
+            width: projected
+                .dtype()
+                .as_struct_fields_opt()
+                .map(|f| f.nfields())
+        });
+        if point_sized(ids.len() as u64) {
+            let positions: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+            if let Some(codes) = gather::point_codes_at(&base, &names, &positions, Some(&probes)) {
+                return Ok(codes);
+            }
+        }
+        extract_codes(gather_rows_at(&projected, &ids, Some(&probes))?, &names)
+    }))
+    .boxed())
+}
+
 /// Row chunks of `columns` (primary column names), one per window of base
 /// row ids (each id once and live, in any order), each gathered off
-/// `memory`'s base when its chunk is pulled ([`gather_rows_at`]): only the
-/// columns asked for, point by point through the base's probes when the
-/// window is small, else by one take.
+/// `memory`'s base when its chunk is pulled: only the columns asked for,
+/// point by point off the base itself, through the probes it resolved once,
+/// when the window is small ([`gather::point_rows_at`]), else by one take
+/// ([`gather_rows_at`]).
 pub(super) fn gathered_row_chunks(
     memory: &MemoryBase,
     columns: &[&'static str],
     windows: impl Iterator<Item = Buffer<RowId>> + Send + 'static,
 ) -> Result<RowChunkStream> {
-    let base = projected(&memory.base, columns)?;
+    let base = memory.base.clone();
+    let projected = projected(&memory.base, columns)?;
+    let names = projected
+        .dtype()
+        .as_struct_fields_opt()
+        .map(|fields| fields.names().clone());
     let probes = Arc::clone(&memory.probes);
     Ok(stream::iter(windows.map(move |ids| {
         observe!(Gather {
-            width: base.dtype().as_struct_fields_opt().map(|f| f.nfields())
+            width: names.as_ref().map(|names| names.len())
         });
-        gather_rows_at(&base, &ids, Some(&probes))
+        if let Some(names) = &names
+            && point_sized(ids.len() as u64)
+        {
+            let positions: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+            if let Some(rows) = gather::point_rows_at(&base, names, &positions, Some(&probes))? {
+                return Ok(rows);
+            }
+        }
+        gather_rows_at(&projected, &ids, Some(&probes))
     }))
     .boxed())
 }
@@ -441,6 +568,17 @@ where
             Err(e) => stream::iter([Err(e)]).right_stream(),
         })
         .boxed()
+}
+
+/// `codes` (code buffers of equal length) cut into chunks of at most
+/// `batch_rows` rows, each a slice of every buffer, in order.
+fn code_batches(
+    codes: Vec<Buffer<TermCode>>,
+    batch_rows: usize,
+) -> impl Iterator<Item = Result<Vec<Buffer<TermCode>>>> + Send + 'static {
+    let rows = codes.first().map_or(0, Buffer::len);
+    batch_ranges(rows, batch_rows)
+        .map(move |range| Ok(codes.iter().map(|c| c.slice(range.clone())).collect()))
 }
 
 /// The live ids of `selection` over a base of `base_len` rows, the `deleted`

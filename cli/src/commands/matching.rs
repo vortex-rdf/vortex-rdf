@@ -1,15 +1,17 @@
 //! The `match` arm (named `matching` because `match` is a keyword): filter a
-//! store by a quad pattern and export the matches as RDF text.
+//! store by a quad pattern, window the matches, and export them as RDF text
+//! or print their count.
 
 use anyhow::{Context, Result};
 use log::{debug, info};
 use std::fs::File;
+use std::io::Write;
 use std::time::Instant;
 
 use vortex_rdf_core::common::terms::parse_quads_from_reader;
 use vortex_rdf_core::{LayoutStrategy, Probe, VortexRdfError, VortexRdfStore};
 
-use super::{export_to_output, input_format, output_format};
+use super::{create_output, export_to_output, input_format, output_format};
 use crate::MatchArgs;
 
 /// What each pattern flag accepts, keyed by the position core names at the
@@ -60,6 +62,9 @@ pub async fn run(args: MatchArgs) -> Result<()> {
         predicate,
         object,
         graph,
+        offset,
+        limit,
+        count,
     } = args;
 
     let start = Instant::now();
@@ -72,7 +77,8 @@ pub async fn run(args: MatchArgs) -> Result<()> {
         object.as_deref(),
         graph.as_deref(),
     )
-    .map_err(flag_error)?;
+    .map_err(flag_error)?
+    .window(offset, limit);
 
     let output_format = output_format(explicit_format, output.as_deref());
 
@@ -95,22 +101,33 @@ pub async fn run(args: MatchArgs) -> Result<()> {
         store
     };
 
-    let match_start = Instant::now();
-    let filtered = store
-        .run_probe(&probe)
-        .await
-        .context("Failed to match pattern")?;
-    debug!("Applying match pattern took {:?}", match_start.elapsed());
-
     // The output file is created once the input has been read and matched, so
     // a failure before that leaves an existing output file as it was.
-    export_to_output(
-        filtered,
-        output.as_deref(),
-        output_format,
-        "Failed to export filtered results",
-    )
-    .await?;
+    let match_start = Instant::now();
+    if count {
+        let matches = store
+            .count_probe(&probe)
+            .await
+            .context("Failed to count matches")?;
+        debug!("Counting the matches took {:?}", match_start.elapsed());
+        let mut output = create_output(output.as_deref())?;
+        writeln!(output, "{matches}")
+            .and_then(|()| output.flush())
+            .context("Failed to write the count")?;
+    } else {
+        let filtered = store
+            .run_probe(&probe)
+            .await
+            .context("Failed to match pattern")?;
+        debug!("Applying match pattern took {:?}", match_start.elapsed());
+        export_to_output(
+            filtered,
+            output.as_deref(),
+            output_format,
+            "Failed to export filtered results",
+        )
+        .await?;
+    }
 
     info!("Full matching operation took {:?}", start.elapsed());
 

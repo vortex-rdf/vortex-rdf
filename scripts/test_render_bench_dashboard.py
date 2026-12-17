@@ -34,7 +34,8 @@ benchmark  fastest │ slowest │ median │ mean │ samples │ iters
 """
 
 HOSTS = ("compare-footprint-panels", "js-memory-panels", "py-footprint-panels", "java-footprint-panels",
-         "js-query-panels", "js-ingest-panels", "js-failures")
+         "js-query-panels", "js-ingest-panels", "js-failures",
+         "kpi-row", "js-kpi-row", "py-kpi-row", "java-kpi-row", "decode-panels")
 
 PAGE_RUNNER = r"""
 const vm = require("vm");
@@ -57,7 +58,9 @@ const byId = new Map();
 const document = {
   getElementById(id){ if (!byId.has(id)) byId.set(id, element("div")); return byId.get(id); },
   createElement: element,
-  querySelector: () => element("div"),
+  // An id selector finds the element `getElementById` gives, so the KPI rows
+  // the page fills through `querySelector` can be read back.
+  querySelector: (sel) => sel.startsWith("#") ? document.getElementById(sel.slice(1)) : element("div"),
   querySelectorAll: () => [],
   documentElement: element("html"),
 };
@@ -348,3 +351,101 @@ def test_a_js_phase_that_could_not_complete_reads_failed_and_is_listed(tmp_path)
     hdt = match["rows"]["hdt"]
     assert hdt and not any(c["failed"] for c in hdt)
     assert hdt[3]["text"] == "1 ms"                                     # S, warm, materialized: the row is real
+
+
+# The Rust internals' full scans beside `decode_all`, and the host that ran them.
+# `decode_all` is far faster here and the cold scan faster still, so a tile
+# that read either would show it.
+RUST_SCAN_LOG = """\
+benchmark                      fastest │ slowest │ median │ mean  │ samples │ iters
+├─ decode_all                          │         │        │       │         │
+│  ╰─ dictionary_file          1 ms    │ 1 ms    │ 1 ms   │ 1 ms  │ 3       │ 3
+├─ full_scan                           │         │        │       │         │
+│  ├─ dictionary_file          20 ms   │ 30 ms   │ 25 ms  │ 25 ms │ 3       │ 3
+│  ╰─ dictionary_in_memory     10 ms   │ 20 ms   │ 16 ms  │ 16 ms │ 3       │ 3
+├─ full_scan_cold                      │         │        │       │         │
+│  ╰─ dictionary_in_memory     5 ms    │ 5 ms    │ 5 ms   │ 5 ms  │ 3       │ 3
+╰─ match_warm_dict_noindex_file        │         │        │       │         │
+   ╰─ S                        8 µs    │ 9 µs    │ 8 µs   │ 8 µs  │ 100     │ 100
+#dataset {"quads":1600000,"subjects":6,"predicates":35,"objects":37,"graphs":11,"terms":89,"matched":{"S":6}}
+#machine {"cpu": "Rust Runner CPU", "threads": 4}
+"""
+
+
+def scan_suite(path: Path, cpu: str, threads: int, full_ms: float) -> Path:
+    """A suite's results file: one Vortex build's warm full scan and point lookup, and its runner."""
+    path.write_text(json.dumps({
+        "results": [
+            {"id": "vortex_dict::full", "median": f"{full_ms} ms", "median_ns": full_ms * 1e6},
+            {"id": "vortex_dict::full", "median": "1 ms", "median_ns": 1e6, "regime": "cold"},
+            {"id": "vortex_dict::S", "median": "10 µs", "median_ns": 1e4},
+        ],
+        "config": {"triplesCount": 1_600_000, "matchedRows": {"full": 1_600_000}},
+        "host": {"cpu": cpu, "threads": threads},
+    }), encoding="utf-8")
+    return path
+
+
+def kpi_tile(html: str, label: str) -> str:
+    """The text of the KPI tile labelled `label`, tags stripped, lines joined by ` | `."""
+    for body in re.findall(r'<div class="kpi">(.*?)</div>', html, re.S):
+        spans = [re.sub(r"<[^>]+>", "", s) for s in re.findall(r"<span[^>]*>(.*?)</span>", body, re.S)]
+        if spans and spans[0] == label:
+            return " | ".join(spans[1:])
+    raise AssertionError(f"no {label!r} tile in {html!r}")
+
+
+@pytest.fixture(scope="module")
+def scan_tiles(tmp_path_factory):
+    out = tmp_path_factory.mktemp("scan")
+    rust = out / "rust.txt"
+    rust.write_text(RUST_SCAN_LOG, encoding="utf-8")
+    compare = out / "rust-compare.json"
+    compare.write_text(json.dumps({"results": [{"id": "vortex_dict::S", "median": "5 µs", "median_ns": 5e3}],
+                                   "config": {"triplesCount": 1_600_000}}), encoding="utf-8")
+    index = out / "index.html"
+    subprocess.run([sys.executable, str(RENDERER), str(rust), str(index), "--rust-compare", str(compare),
+                    "--js", str(scan_suite(out / "js.json", "JS Runner CPU", 2, 32.0)),
+                    "--python", str(scan_suite(out / "python.json", "Py Runner CPU", 8, 64.0)),
+                    "--java", str(scan_suite(out / "java.json", "Java Runner CPU", 16, 20.0))], check=True)
+    return rendered_hosts(index.read_text(encoding="utf-8"))
+
+
+def test_the_rust_full_scan_tile_reads_the_warm_shared_chunk_scan(scan_tiles):
+    tile = kpi_tile(scan_tiles["kpi-row"], "Full-scan throughput")
+    # 1.6M quads in the fastest warm `full_scan` cell, 16 ms: neither
+    # `decode_all` (1 ms) nor the cold scan (5 ms).
+    assert tile.startswith("100.0M quads/s | ")
+    assert "shared_quad_chunks, warm" in tile and "dictionary_in_memory" in tile
+    assert "decode_all" not in tile
+
+
+def test_every_tab_names_its_full_scan_call(scan_tiles):
+    assert "match(), warm" in kpi_tile(scan_tiles["js-kpi-row"], "Full-scan throughput")
+    assert "iter_quads, warm" in kpi_tile(scan_tiles["py-kpi-row"], "Full-scan throughput")
+    assert "iterateQuads, warm" in kpi_tile(scan_tiles["java-kpi-row"], "Full-scan throughput")
+    # Each over its own warm `full` cell: 1.6M quads in 32, 64 and 20 ms.
+    assert kpi_tile(scan_tiles["js-kpi-row"], "Full-scan throughput").startswith("50.0M quads/s")
+    assert kpi_tile(scan_tiles["py-kpi-row"], "Full-scan throughput").startswith("25.0M quads/s")
+    assert kpi_tile(scan_tiles["java-kpi-row"], "Full-scan throughput").startswith("80.0M quads/s")
+
+
+@pytest.mark.parametrize("row, cpu", [
+    ("kpi-row", "Rust Runner CPU · 4 threads"),
+    ("js-kpi-row", "JS Runner CPU · 2 threads"),
+    ("py-kpi-row", "Py Runner CPU · 8 threads"),
+    ("java-kpi-row", "Java Runner CPU · 16 threads"),
+])
+def test_each_timed_tile_names_the_runner_cpu_of_its_tab(scan_tiles, row, cpu):
+    # The tabs run on different runners, so a figure is read with its CPU.
+    for label in ("Fastest point lookup", "Fastest Vortex lookup", "Full-scan throughput"):
+        assert kpi_tile(scan_tiles[row], label).endswith(f" | {cpu}"), label
+    # The facts about the dataset name no CPU.
+    assert "Runner CPU" not in kpi_tile(scan_tiles[row], "Quads")
+
+
+def test_the_rust_tab_shows_the_full_scans_warm_and_cold(scan_tiles):
+    [scans] = [p for p in footprint_panels("", scan_tiles)["decode-panels"] if p["title"].startswith("Full scan")]
+    assert scans["head"] == ["Source", "Warm", "Cold"]
+    assert {label: [c["text"] for c in cells] for label, cells in scans["rows"].items()} == {
+        "File": ["25 ms", "—"], "In-memory": ["16 ms", "5 ms"]}

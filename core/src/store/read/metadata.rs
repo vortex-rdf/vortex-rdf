@@ -105,11 +105,12 @@ pub struct ViewStatistics {
     /// any. A window, keep, partition or chained match of a served view is
     /// served by the same child.
     pub served_component: Option<&'static str>,
-    /// Whether a pushed-down file filter is still to be evaluated: then the
-    /// row count is a bound, and every read runs the filter. A filter a
-    /// window has evaluated over every row, finding it cuts none, is not
-    /// pending: its matches are counted exactly and read without running it
-    /// again.
+    /// Whether a pushed-down file filter is still to be evaluated, or an
+    /// in-memory compare still to run: then the row count is a bound, and
+    /// every read runs the filter (the compare runs once, on first need, and
+    /// keeps its matches). A filter a window has evaluated over every row,
+    /// finding it cuts none, is not pending: its matches are counted exactly
+    /// and read without running it again.
     pub pending_filter: bool,
     /// Rows tombstoned in the base (never counted).
     pub tombstones: usize,
@@ -152,17 +153,20 @@ impl VortexRdfStore {
 
     /// What this view promises about its rows before they are read (see
     /// [`ViewStatistics`]), without I/O: a count that would need a scan is a
-    /// bound, a code range that would need a read is `None`. It is not a pure
-    /// read in one case: to count an in-memory pending run's live rows under
-    /// tombstones, it decodes the run's row ids, cached in the run's shared
-    /// `LazyRowIds` for the view and every clone of it; that decode is the
-    /// one way it fails.
+    /// bound, a code range that would need a read is `None`, and an in-memory
+    /// compare left pending is not run, its rows bounding the count. It is
+    /// not a pure read in one case: to count an in-memory pending run's live
+    /// rows under tombstones, it decodes the run's row ids, cached in the
+    /// run's shared `LazyRowIds` for the view and every clone of it; that
+    /// decode is the one way it fails.
     pub fn view_statistics(&self) -> Result<ViewStatistics> {
         let tail_rows = self.tail_size();
         // A filter whose masks a window kept is evaluated: the masks count
         // the base's live rows, an explicit set of them.
         let evaluated = self.quads.evaluated_len();
-        let filtered = self.quads.has_filter() && evaluated.is_none();
+        // An in-memory compare not yet run stands as a pending filter does.
+        let filtered = (self.quads.has_filter() && evaluated.is_none())
+            || self.quads.selection.rows_to_compare().is_some();
         let selection = &self.quads.selection;
         // The base's live rows when known without I/O; else at most the
         // selection's rows before tombstones (a pending run's width), or the
@@ -266,15 +270,17 @@ fn row_count_hint(base: BaseRows, filtered: bool, tail_rows: usize) -> RowCountH
 }
 
 fn selection_kind(selection: &ViewSelection) -> SelectionKind {
-    match selection {
-        ViewSelection::Exact(RowSelection::All) => SelectionKind::All,
-        ViewSelection::Exact(RowSelection::Range(_)) => SelectionKind::Range,
-        ViewSelection::Exact(RowSelection::Ids(_)) => SelectionKind::Ids,
-        // A pending residual sits only on a view built to be counted or
-        // windowed, which no caller holds.
-        ViewSelection::Pending { .. } | ViewSelection::Residual(_) => {
-            SelectionKind::PendingIndexRun
-        }
+    let rows = match selection {
+        ViewSelection::Exact(rows) => rows,
+        // A compare left pending is its matches once compared, else the rows
+        // it compares, as a pending filter's view is the rows it filters.
+        ViewSelection::Residual(residual) => residual.known_rows(),
+        ViewSelection::Pending { .. } => return SelectionKind::PendingIndexRun,
+    };
+    match rows {
+        RowSelection::All => SelectionKind::All,
+        RowSelection::Range(_) => SelectionKind::Range,
+        RowSelection::Ids(_) => SelectionKind::Ids,
     }
 }
 

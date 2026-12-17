@@ -122,7 +122,7 @@ BINDING_DEPS=(src Cargo.toml ../core/src ../core/Cargo.toml
 # then converted by the hdt crate's own CLI at the version js/bench/hdt-wasm
 # reads it with, since the crate builds no HDT file under wasm. Rebuilt every
 # run: seconds, once the CLI is installed in target/hdt-cli.
-HDT_CLI_VERSION=0.7.3
+HDT_CLI_VERSION=0.8.0
 hdt_artifact() {
   local dir=target/bench_js
   mkdir -p "$dir"

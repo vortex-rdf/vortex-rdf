@@ -145,14 +145,15 @@ pub(crate) fn split_window() -> usize {
     SPLITS_IN_FLIGHT_PER_CORE * available_parallelism()
 }
 
-/// `reads` (one future per split, in split order, each the split's rows or
-/// none) streamed as a row scan's splits are ([`stream_rows`]): the driver
-/// is [`ScanDriver::for_row_scan`]'s, [`split_window`] in flight when
+/// `reads` (one future per split, in split order, each the split's rows, as
+/// `R`, or none) streamed as a row scan's splits are ([`stream_rows`]): the
+/// driver is [`ScanDriver::for_row_scan`]'s, [`split_window`] in flight when
 /// spawned. The rows come in split order, the splits that
 /// keep none dropped, a split's error as one error item.
-pub(crate) fn stream_split_reads<F>(reads: Vec<F>) -> BoxStream<'static, Result<ArrayRef>>
+pub(crate) fn stream_split_reads<F, R>(reads: Vec<F>) -> BoxStream<'static, Result<R>>
 where
-    F: Future<Output = VortexResult<Option<ArrayRef>>> + Send + 'static,
+    F: Future<Output = VortexResult<Option<R>>> + Send + 'static,
+    R: Send + 'static,
 {
     let window = split_window();
     let splits = match ScanDriver::for_row_scan(reads.len()) {
@@ -178,7 +179,7 @@ impl RowSelection {
     /// This selection and the `deleted` tombstones applied to a file scan.
     ///
     /// A range sets the scan's row range and an id list its [`Selection`].
-    /// A `RowSelection` never holds both, though Vortex 0.90 would read their
+    /// A `RowSelection` never holds both, though Vortex would read their
     /// intersection. `All` keeps the full row range (every file row is a quad
     /// row).
     ///
@@ -241,10 +242,9 @@ pub(super) fn strict_ids(ids: &Buffer<RowId>) -> StrictSortedBuffer<RowId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::expr::root;
-
     use crate::observe::{Event, Recorder};
     use crate::store::test_hooks::ForcedLimit;
+    use vortex_expr::root;
 
     use crate::store::persist::native_file::NativeStoreFile;
     use crate::store::scan::file_exprs::QUAD_SCOPE;
@@ -252,7 +252,7 @@ mod tests {
     use std::ops::Range;
     use vortex_array::VortexSessionExecute as _;
     use vortex_array::arrays::{PrimitiveArray, StructArray};
-    use vortex_array::expr::{eq, get_item, lit};
+    use vortex_expr::{eq, get_item, lit};
     use vortex_layout::scan::split_by::SplitBy;
 
     use crate::store::schema;
@@ -433,7 +433,7 @@ mod tests {
         );
     }
 
-    /// Vortex 0.90 intersects a scan's row range with its row indices, the
+    /// Vortex intersects a scan's row range with its row indices, the
     /// pairing [`RowSelection::restrict_scan`] never builds: of the ids 5, 12,
     /// 30 and 45, a scan of rows `10..40` reads 12 and 30.
     #[tokio::test]

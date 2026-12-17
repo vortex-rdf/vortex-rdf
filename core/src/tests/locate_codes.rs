@@ -1,7 +1,8 @@
-//! `locate_codes` against the term path: a located run over a file store
-//! answers every shape of the store's own codes as the term path does, by
-//! subject, by object and through the reference indexes, in pages and
-//! streams, under tombstones and narrowed views (which it declines); and the
+//! `locate_codes` against the term path: a located run over a file store or
+//! an in-memory one answers every shape of the store's own codes as the term
+//! path does, by subject, by object and through the reference indexes, in
+//! pages and streams, under tombstones and narrowed views (which it
+//! declines), each window of an in-memory store's run as its file's; and the
 //! planner's choices between its runs: the shorter of a subject's and an
 //! object's, the reference runs a gap run searches, and the gap run a capped
 //! reference run leaves to answer. With `VORTEX_RDF_LOCATE=0` no located run
@@ -93,7 +94,7 @@ async fn subject_and_object_read_the_shorter_run() {
             .copied()
             .collect();
         let rec = Recorder::start();
-        let count = store.count_code_pattern(pattern).await.unwrap();
+        let count = store.count_probe(&Probe::from(pattern)).await.unwrap() as u64;
         let blocks = located_blocks(&rec);
         drop(rec);
         assert_eq!(count, want.len() as u64, "{pattern:?}: the count");
@@ -102,7 +103,10 @@ async fn subject_and_object_read_the_shorter_run() {
             read as u64,
             "{pattern:?}: rows read"
         );
-        let got = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        let got = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         assert_eq!(code_rows::<4>(&got), want, "{pattern:?}: the rows");
     }
 }
@@ -221,15 +225,19 @@ async fn a_capped_reference_run_leaves_the_gap_run_to_answer() {
             .is_some(),
         "the subject's run, decided by its zones"
     );
-    assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 5_000);
+    assert_eq!(
+        store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+        5_000
+    );
 }
 
 /// `locate_codes` answers exactly what the term path answers: for every bound
-/// subset of a store's own quads' codes, on every file open and index set
-/// (the suite's fixture, and [`multiplicity_quads`] and [`hub_quads`]
-/// mapped), the total is `size()` and the rows are the match's, in pages that
-/// cover them once. It declines (`None`) rather than answer a tombstoned or
-/// narrowed view; a code no quad holds matches nothing.
+/// subset of a store's own quads' codes, on every file open (mapped, loaded
+/// in memory, adopted from bytes) and index set (the suite's fixture, and
+/// [`multiplicity_quads`] and [`hub_quads`] mapped), the total is `size()`
+/// and the rows are the match's, in pages that cover them once. It declines
+/// (`None`) rather than answer a tombstoned or narrowed view; a code no quad
+/// holds matches nothing.
 #[tokio::test]
 async fn test_locate_codes_matches_the_term_path() {
     if !locate_enabled() {
@@ -315,18 +323,14 @@ async fn test_locate_codes_matches_the_term_path() {
     for fixture in file_stores().await {
         check_code_patterns(&fixture).await;
     }
-    // A store without a term dictionary has no code patterns, streamed or
-    // not; a stream whose chunks would hold no row (`batch_rows` 0) is
-    // refused, whatever its pattern.
+    // A store without a term dictionary streams no codes, whatever the
+    // probe (code_probes.rs checks that its code slots are refused); a
+    // stream whose chunks would hold no row (`batch_rows` 0) is refused,
+    // whatever its pattern.
     let (_dir, path) = write_store_file(fixture_quads(), LayoutStrategy::Default, vec![]).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let error = store
-        .count_code_pattern(crate::CodePattern::default())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("no term dictionary"), "{error}");
-    let error = store
-        .match_code_chunks(crate::CodePattern::default(), 7)
+        .probe_code_chunks(&Probe::default(), &QuadColumn::ALL, 7)
         .await
         .err()
         .expect("no code stream without a dictionary");
@@ -336,8 +340,141 @@ async fn test_locate_codes_matches_the_term_path() {
     let past = store.dict_reader().unwrap().len() as TermCode + 7;
     let nothing = crate::CodePattern::new(Some(past), None, None, None);
     for pattern in [crate::CodePattern::default(), nothing] {
-        let error = store.match_code_chunks(pattern, 0).await.err();
+        let error = store
+            .probe_code_chunks(&Probe::from(pattern), &QuadColumn::ALL, 0)
+            .await
+            .err();
         assert!(error.is_some(), "{pattern:?}: batch_rows 0");
+    }
+}
+
+/// [`test_locate_codes_matches_the_term_path`] on stores built in memory:
+/// the fixture and [`multiplicity_quads`] under each index set, and
+/// [`hub_quads`] under the reference index, each answering as the term path
+/// does. A test of its own, run beside the file stores'.
+#[tokio::test]
+async fn built_in_memory_stores_locate_as_the_term_path_does() {
+    if !locate_enabled() {
+        return;
+    }
+    let mut stores = Vec::new();
+    for index in IndexConfig::ALL {
+        stores.push(("fixture", fixture_quads(), index, 97));
+        stores.push(("multiplicity", multiplicity_quads(), index, 3));
+    }
+    stores.push(("hub", hub_quads(), IndexConfig::Reference, 3));
+    for (name, quads, index, step) in stores {
+        let fixture = FixtureStore {
+            index,
+            open: None,
+            store: streamed_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await,
+            _dir: None,
+        };
+        check_locate_codes(&format!("{name}/{}", fixture.tag()), &fixture, &quads, step).await;
+    }
+}
+
+/// An in-memory store's located run is its file's: every bound subset of
+/// the fixture's quads' codes answers on the file loaded in memory and
+/// adopted from its bytes exactly as on the mapped file, or declines as it
+/// does, with the same rows in the same order, whole and in a window from
+/// the middle, so a caller paging through a match sees one order whichever
+/// way the store was opened.
+#[tokio::test]
+async fn in_memory_opens_locate_as_the_mapped_file_does() {
+    use crate::CodePattern;
+
+    if !locate_enabled() {
+        return;
+    }
+    let stores = file_stores().await;
+    for index in IndexConfig::ALL {
+        let opens: Vec<&FixtureStore> = stores.iter().filter(|f| f.index == index).collect();
+        let mapped = opens.iter().find(|f| f.mapped()).expect("a mapped open");
+        let all = row_list(&mapped.store).await;
+        for quad in all.iter().step_by(97) {
+            for mask in 1..16u8 {
+                let slot = |i: usize| (mask & (1 << i) != 0).then_some(quad[i]);
+                let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
+                let whole = mapped.store.locate_codes(pattern, 0, None).await.unwrap();
+                let middle = whole.as_ref().map(|run| run.total as usize / 2);
+                let window = match middle {
+                    Some(middle) => mapped
+                        .store
+                        .locate_codes(pattern, middle, Some(3))
+                        .await
+                        .unwrap(),
+                    None => None,
+                };
+                for fixture in opens.iter().filter(|f| !f.mapped()) {
+                    let tag = format!("{} {pattern:?}", fixture.tag());
+                    let store = &fixture.store;
+                    let got = store.locate_codes(pattern, 0, None).await.unwrap();
+                    assert_eq!(got, whole, "{tag}: the run");
+                    if let Some(middle) = middle {
+                        let got = store.locate_codes(pattern, middle, Some(3)).await.unwrap();
+                        assert_eq!(got, window, "{tag}: a window from the middle");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A window from the middle of a long in-memory run reads its own rows
+/// alone, as a file's does: a predicate's run of 5,000 quads, in
+/// `index:posg` by copy and in `index:ref-p` by reference, read one row at
+/// its middle reads one block of one row, the row the whole match holds
+/// there; and its count reads none.
+#[tokio::test]
+async fn a_window_of_a_long_in_memory_run_reads_its_own_rows() {
+    use crate::CodePattern;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads: Vec<Quad> = (0..5_000)
+        .map(|k| {
+            make_quad(
+                &format!("http://example.org/s{k:04}"),
+                "http://example.org/product",
+                &format!("http://example.org/item{}", k % 97),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    for index in [IndexConfig::Copy, IndexConfig::Reference] {
+        let tag = index.name();
+        let store = streamed_store(quads.clone(), LayoutStrategy::Dictionary, index.types()).await;
+        let product = code_of(&store, "<http://example.org/product>").await;
+        let pattern = CodePattern::new(None, Some(product), None, None);
+        let whole = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
+        let rows = code_rows::<4>(&whole);
+        assert_eq!(rows.len(), 5_000, "{tag}");
+        let rec = Recorder::start();
+        let middle = store
+            .probe_codes(&Probe::from(pattern).window(2_500, Some(1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            located_blocks(&rec),
+            [1u64],
+            "{tag}: the window's row alone"
+        );
+        drop(rec);
+        assert_eq!(code_rows::<4>(&middle), rows[2_500..2_501], "{tag}");
+        let rec = Recorder::start();
+        assert_eq!(
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+            5_000
+        );
+        assert!(
+            located_blocks(&rec).is_empty(),
+            "{tag}: a count reads no row"
+        );
     }
 }
 
@@ -350,12 +487,102 @@ fn located_blocks(rec: &Recorder) -> Vec<u64> {
     })
 }
 
-/// `count_code_pattern` and `match_code_pattern` answer every shape of a
+/// A located run's block past the point-read cap reads through probes on
+/// file and by Vortex in memory: a subject's run of 5,000 quads, between
+/// other subjects' runs, streamed in blocks of 4,096 rows and read in a
+/// window of 3,000, reads no code by Vortex on file, across leaves of 1,000
+/// rows, where in memory each free column slices the blocks past the cap;
+/// both answer as the term path does.
+#[tokio::test]
+async fn a_located_run_past_the_point_read_cap_reads_through_probes_on_file() {
+    use crate::CodePattern;
+
+    if !locate_enabled() {
+        return;
+    }
+    let subject = |name: &str, k: usize| {
+        make_quad(
+            &format!("http://example.org/{name}"),
+            &format!("http://example.org/p{}", k % 7),
+            &format!("http://example.org/o{k:04}"),
+            GraphName::DefaultGraph,
+        )
+    };
+    let quads: Vec<Quad> = (0..700)
+        .map(|k| subject("a", k))
+        .chain((0..5_000).map(|k| subject("hub", k)))
+        .chain((0..300).map(|k| subject("z", k)))
+        .collect();
+    let (_dir, path) = write_chunked_store_file(&quads, 1_000).await;
+    // Rows read by Vortex, the stream's and the window's: none on file; in
+    // memory those of the free columns (p, o, g) in each block past the cap,
+    // the stream's first 4,096 rows (not its last 904) and the window's 3,000.
+    let stores = [
+        (
+            "on file",
+            VortexRdfStore::from_file(&path).await.unwrap(),
+            [0, 0],
+        ),
+        (
+            "in memory",
+            streamed_store(
+                quads.clone(),
+                LayoutStrategy::Dictionary,
+                IndexConfig::NoIndex.types(),
+            )
+            .await,
+            [3 * 4_096, 3 * 3_000],
+        ),
+    ];
+    for (tag, store, [stream_reads, window_reads]) in stores {
+        let hub = code_of(&store, "<http://example.org/hub>").await;
+        let pattern = CodePattern::new(Some(hub), None, None, None);
+        let rec = Recorder::start();
+        let stream = streamed(&store, pattern, 4_096).await;
+        assert_eq!(
+            located_blocks(&rec),
+            [4_096, 904],
+            "{tag}: the run, in blocks"
+        );
+        assert_eq!(
+            vortex_reads(&rec),
+            stream_reads,
+            "{tag}: the stream's reads by Vortex"
+        );
+        drop(rec);
+        let mut sorted = stream.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, term_rows(&store, pattern).await, "{tag}");
+        let rec = Recorder::start();
+        let window = store
+            .probe_codes(&Probe::from(pattern).window(1_000, Some(3_000)))
+            .await
+            .unwrap();
+        assert_eq!(located_blocks(&rec), [3_000], "{tag}: the window's rows");
+        assert_eq!(
+            vortex_reads(&rec),
+            window_reads,
+            "{tag}: the window's reads by Vortex"
+        );
+        assert_eq!(code_rows::<4>(&window), stream[1_000..4_000], "{tag}");
+    }
+}
+
+/// The rows of a located run's columns that `rec` saw read by Vortex rather
+/// than through probes.
+fn vortex_reads(rec: &Recorder) -> u64 {
+    rec.rows(|event| match event {
+        Event::LocatedVortexRead(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// A probe of codes (`count_probe`, `probe_codes`) answers every shape of a
 /// store's own codes as the term path does, whether a located run answers it
 /// or the general match: the count is the match's size, pages cover its rows
-/// once, and `match_code_chunks` streams the unwindowed match's rows in its
-/// order. A code in a position its term kind cannot take, or past the
-/// dictionary, matches nothing.
+/// once, and `probe_code_chunks` streams the unwindowed match's rows in its
+/// order. A code in a position no quad holds it at, or past the dictionary,
+/// matches nothing.
 async fn check_code_patterns(fixture: &FixtureStore) {
     use crate::CodePattern;
     let tag = fixture.tag();
@@ -374,7 +601,7 @@ async fn check_code_patterns(fixture: &FixtureStore) {
         let want = term_rows(store, pattern).await;
         let tag = format!("{tag} {pattern:?}");
         assert_eq!(
-            store.count_code_pattern(pattern).await.unwrap(),
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
             want.len() as u64,
             "{tag}: count"
         );
@@ -384,7 +611,7 @@ async fn check_code_patterns(fixture: &FixtureStore) {
         let mut offset = 0;
         loop {
             let got = store
-                .match_code_pattern(pattern, offset, Some(page))
+                .probe_codes(&Probe::from(pattern).window(offset, Some(page)))
                 .await
                 .unwrap();
             let n = got[0].len();
@@ -397,7 +624,10 @@ async fn check_code_patterns(fixture: &FixtureStore) {
         seen.sort_unstable();
         assert_eq!(seen, want, "{tag}: pages of {page}");
         // Streamed: the unwindowed match's rows, in its order.
-        let whole = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        let whole = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         assert_eq!(
             streamed(store, pattern, page).await,
             code_rows::<4>(&whole),
@@ -425,8 +655,15 @@ async fn check_code_patterns(fixture: &FixtureStore) {
     }
     for pattern in nothing {
         let tag = format!("{tag} {pattern:?}");
-        assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 0, "{tag}");
-        let got = store.match_code_pattern(pattern, 0, None).await.unwrap();
+        assert_eq!(
+            store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+            0,
+            "{tag}"
+        );
+        let got = store
+            .probe_codes(&Probe::from(pattern).window(0, None))
+            .await
+            .unwrap();
         assert!(got.iter().all(|column| column.is_empty()), "{tag}");
         assert!(
             streamed(store, pattern, 7).await.is_empty(),
@@ -477,7 +714,10 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             let pattern = CodePattern::new(None, Some(row[1]), Some(row[2]), Some(graph));
             let want = term_rows(&store, pattern).await;
             assert_eq!(want.len(), 20_000);
-            assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 20_000);
+            assert_eq!(
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+                20_000
+            );
             let mut seen = Vec::new();
             let mut offset = 0;
             while offset < want.len() {
@@ -497,7 +737,7 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             // own rows; a count checks the whole run.
             let rec = Recorder::start();
             let first = store
-                .match_code_pattern(pattern, 0, Some(64))
+                .probe_codes(&Probe::from(pattern).window(0, Some(64)))
                 .await
                 .unwrap();
             let read: u64 = located_blocks(&rec).iter().sum();
@@ -511,7 +751,10 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             // mixed here and, lying whole within the run, counted from the
             // graphs it records; a reference run's rows are read and checked.
             let rec = Recorder::start();
-            assert_eq!(store.count_code_pattern(pattern).await.unwrap(), 20_000);
+            assert_eq!(
+                store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
+                20_000
+            );
             if matches!(index, IndexConfig::Copy) && crate::zone_stats::rules::zones_enabled() {
                 let rows = |counted_from_records: bool| -> u64 {
                     rec.rows(|e| match (e, counted_from_records) {
@@ -561,10 +804,9 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
             let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
             let located = store.locate_codes(pattern, 0, None).await.unwrap();
             // A stream reads from the located run exactly when a window does:
-            // checked for a declined pattern where a run can answer, a mapped
-            // file, on its first eight quads, as the general match's stream
-            // costs a scan.
-            if located.is_none() && (!fixture.mapped() || k >= 8) {
+            // checked for a declined pattern on its first eight quads, as the
+            // general match's stream costs a file a scan.
+            if located.is_none() && k >= 8 {
                 continue;
             }
             let rec = Recorder::start();
@@ -650,20 +892,18 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
             }
         }
     }
-    // Masks over (s, p, o, g) = bits 0..4. A mapped sorted file answers the
-    // subject prefixes; the copy index also the posg and ospg ones (`s?o`
-    // among them); the reference index every shape with `p` or `o` bound, the
-    // other bound slots checked at its rows; the no-index file none of the
-    // index-only shapes, and nothing answers `s??g`.
-    if fixture.mapped() {
-        for mask in [0b0001, 0b0011, 0b0111, 0b1111] {
-            assert!(
-                answered.contains(&mask),
-                "{tag}: mask {mask:04b} not answered"
-            );
-        }
+    // Masks over (s, p, o, g) = bits 0..4. A sorted quad table, on file or
+    // in memory, answers the subject prefixes; the copy index also the posg
+    // and ospg ones (`s?o` among them); the reference index every shape with
+    // `p` or `o` bound, the other bound slots checked at its rows; a store
+    // without an index none of the index-only shapes.
+    for mask in [0b0001, 0b0011, 0b0111, 0b1111] {
+        assert!(
+            answered.contains(&mask),
+            "{tag}: mask {mask:04b} not answered"
+        );
     }
-    if fixture.index == IndexConfig::Copy && fixture.mapped() {
+    if fixture.index == IndexConfig::Copy {
         for mask in [0b0010, 0b0110, 0b0100, 0b0101] {
             assert!(
                 answered.contains(&mask),
@@ -671,7 +911,7 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
             );
         }
     }
-    if fixture.index == IndexConfig::Reference && fixture.mapped() {
+    if fixture.index == IndexConfig::Reference {
         for mask in [0b0010, 0b0110, 0b0100, 0b0101, 0b1010, 0b1100, 0b1110] {
             assert!(
                 answered.contains(&mask),
@@ -688,17 +928,15 @@ async fn check_locate_codes(tag: &str, fixture: &FixtureStore, quads: &[Quad], s
         }
     }
     // A bound graph after a free slot is the longest bound prefix's run,
-    // checked: `s??g` and `sp?g` on a mapped sorted file, and the shapes
-    // of the copy index's orders too.
-    if fixture.mapped() {
-        for mask in [0b1001, 0b1011] {
-            assert!(
-                answered.contains(&mask),
-                "{tag}: mask {mask:04b} not answered"
-            );
-        }
+    // checked: `s??g` and `sp?g` on a sorted quad table, and the shapes of
+    // the copy index's orders too.
+    for mask in [0b1001, 0b1011] {
+        assert!(
+            answered.contains(&mask),
+            "{tag}: mask {mask:04b} not answered"
+        );
     }
-    if fixture.index == IndexConfig::Copy && fixture.mapped() {
+    if fixture.index == IndexConfig::Copy {
         for mask in [0b1010, 0b1100, 0b1101, 0b1110] {
             assert!(
                 answered.contains(&mask),

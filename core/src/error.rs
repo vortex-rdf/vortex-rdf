@@ -5,8 +5,10 @@ use vortex_error::VortexError;
 
 use crate::store::builders::error::BuilderError;
 
-/// Every failure the crate reports, by origin.
+/// Every failure the crate reports, by origin. New variants may come in a
+/// minor release, so a `match` on it needs a wildcard arm.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum VortexRdfError {
     /// A failure inside the Vortex array, layout, or file machinery.
     #[error("Vortex error: {0}")]
@@ -44,6 +46,13 @@ pub enum VortexRdfError {
     /// a document holds never raises it.
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    /// A read its cancel token stopped before it completed (the `blocking`
+    /// feature's `Token`, which the Python and Java bindings race their
+    /// reads with): the work it had in flight is dropped. Also a read whose
+    /// task the runtime aborted before it completed.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// This crate's error as a vortex error. A wrapped [`VortexError`] passes

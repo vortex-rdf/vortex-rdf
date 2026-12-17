@@ -21,12 +21,12 @@ vortex-fsst.workspace = true
 vortex-mask.workspace = true
 vortex-layout.workspace = true
 vortex-edition.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-aggregates.workspace = true
 vortex-file.workspace = true
 vortex-scan.workspace = true
 vortex-buffer.workspace = true
-# Encodings the store session's own kernels execute (`kernels.rs`).
-vortex-fastlanes.workspace = true
-vortex-runend.workspace = true
 # Memory-mapped store files (`VortexRdfStore::from_file`); enabled by `file-io`
 # together with vortex-buffer's `memmap2` feature (`ByteBuffer: From<Mmap>`).
 memmap2 = { version = "0.9", optional = true }
@@ -88,6 +88,12 @@ file-io = [
 # Opt-in: let a binary that depends on this crate have it install mimalloc as
 # the process's global allocator, instead of picking one itself.
 mimalloc = ["dep:mimalloc"]
+# Opt-in: the `blocking` module, how a binding that calls from its own threads
+# (Python's, Java's) waits for the async reads: the shared multi-threaded tokio
+# runtime, cancel tokens, cancellable pulls and bounded probe batches. Needs no
+# dependency core lacks, only tokio's multi-threaded scheduler; off by default,
+# so the wasm build and the CLI never compile it.
+blocking = ["tokio/rt-multi-thread"]
 # Opt-in: derive `clap::ValueEnum` on the builder/layout/index strategy enums,
 # so a CLI can take them as arguments. Off by default — the wasm and python
 # builds have no use for an argument parser.
@@ -116,9 +122,6 @@ harness = false
 
 [[test]]
 name = "bench_dataset"
-
-[[test]]
-name = "experimental_patched"
 
 [[test]]
 name = "replace_mapped_store"

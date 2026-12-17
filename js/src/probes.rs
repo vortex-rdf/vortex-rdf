@@ -1,19 +1,20 @@
 //! Read narrowing and probes from JS values: the `keep`, `limit` and
-//! `offset` options of `matchCodes`, `countQuads` and `matchCodeChunks`, the
-//! chunk options of `matchCodeChunks` (`columns`, `batchRows`, `signal`), the
-//! options of `matchCodesMany`, and the probe list of the `*Many` calls.
+//! `offset` options of `match`, `getQuads`, `matchCodes`, `countQuads` and
+//! `matchCodeChunks`, the chunk options of `matchCodeChunks` (`columns`,
+//! `batchRows`, `signal`), the options of `matchCodesMany`, and the probe
+//! list of the `*Many` calls.
 //! Everything is parsed before any evaluation, so a malformed option or
 //! probe throws before the store is read: a value of the wrong type or shape
 //! throws a `TypeError`, a number outside its range a `RangeError`. An
 //! option that is `undefined` or `null` is absent, and so is an options
 //! object (the bindings take it as an `Option`, which is `None` for both).
 
-use js_sys::{Array, Float64Array, Object, Reflect};
+use js_sys::{Array, ArrayBuffer, Float64Array, Object, Reflect};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, TermCode};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::codes::{code_from_js, safe_u64};
+use crate::codes::{MAX_JS_CODE, code_from_js, safe_u64};
 use crate::error::{js_range_err, js_type_err};
 use crate::terms::pattern_probe;
 
@@ -21,7 +22,7 @@ use crate::terms::pattern_probe;
 /// `batchRows`.
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
 
-/// The options of `matchCodes` and `countQuads`.
+/// The options of `match`, `getQuads`, `matchCodes` and `countQuads`.
 const READ_OPTIONS: [&str; 3] = ["keep", "limit", "offset"];
 /// The options of `matchCodeChunks`.
 const CHUNK_OPTIONS: [&str; 6] = ["keep", "limit", "offset", "columns", "batchRows", "signal"];
@@ -31,10 +32,12 @@ const BATCH_OPTIONS: [&str; 1] = ["signal"];
 const PROBE_KEYS: [&str; 7] = ["s", "p", "o", "g", "keep", "limit", "offset"];
 /// The positions a `keep` names.
 const POSITIONS: [&str; 4] = ["s", "p", "o", "g"];
+/// The keys of a keep's code range.
+const RANGE_KEYS: [&str; 2] = ["start", "end"];
 
 /// How a chunked read is cut: the columns each chunk holds, in `(s, p, o, g)`
 /// order, the most rows a chunk holds, and the signal whose abort ends the
-/// iteration.
+/// iteration with its reason.
 pub(crate) struct ChunkShape {
     pub(crate) columns: Vec<QuadColumn>,
     pub(crate) batch_rows: usize,
@@ -45,11 +48,23 @@ pub(crate) struct ChunkShape {
 /// it had already aborted when the options were read.
 pub(crate) struct Signal {
     pub(crate) value: JsValue,
-    pub(crate) aborted: bool,
+    aborted: bool,
 }
 
-/// The probe of `matchCodes` and `countQuads`: the pattern `probe` narrowed
-/// by the `keep`, `limit` and `offset` of `options`.
+impl Signal {
+    /// The signal's `reason` as the error when it had already aborted, as
+    /// `signal.throwIfAborted()` throws it: a call so refused starts no work.
+    pub(crate) fn refuse_if_aborted(&self) -> Result<(), JsValue> {
+        if self.aborted {
+            return Err(Reflect::get(&self.value, &JsValue::from_str("reason"))?);
+        }
+        Ok(())
+    }
+}
+
+/// The probe of `match`, `getQuads`, `matchCodes` and `countQuads`: the
+/// pattern `probe` narrowed by the `keep`, `limit` and `offset` of
+/// `options`.
 pub(crate) fn read_probe(probe: Probe, options: Option<&JsValue>) -> Result<Probe, JsValue> {
     let mut options = Fields::read(options, "options", "option", &READ_OPTIONS)?;
     narrowed(probe, &mut options)
@@ -102,10 +117,11 @@ pub(crate) fn parse_probes(probes: &JsValue) -> Result<Vec<Probe>, JsValue> {
     Ok(parsed)
 }
 
-/// A probe: an array `[s, p, o, g]` of pattern terms, or an object with keys
-/// `s`, `p`, `o`, `g`, `keep`, `limit` and `offset`, each optional. A pattern
-/// term reads as in `match`: a wildcard when absent, a NamedNode IRI when a
-/// bare string, else an RDF/JS term of its position's kind.
+/// A probe: an array `[s, p, o, g]` of pattern positions, or an object with
+/// keys `s`, `p`, `o`, `g`, `keep`, `limit` and `offset`, each optional. A
+/// position reads as in `match`: a wildcard when absent, a term code when a
+/// number, a NamedNode IRI when a bare string, else an RDF/JS term of its
+/// position's kind.
 fn parse_probe(probe: &JsValue) -> Result<Probe, JsValue> {
     if Array::is_array(probe) {
         let slots = probe.unchecked_ref::<Array>();
@@ -161,18 +177,13 @@ fn parse_keeps(keep: &JsValue) -> Result<Vec<(QuadColumn, Keep)>, JsValue> {
     Ok(keeps)
 }
 
-/// One keep: an array of two codes `[lo, hi]` is the code range, the
-/// half-open codes `lo <= code < hi`; a `Float64Array`, or an array of any
-/// other length, is a code set.
+/// One keep: an array or a `Float64Array` of codes is a code set, whatever
+/// its length; an object `{ start, end }` is the code range, the half-open
+/// codes `start <= code < end`.
 fn parse_keep(spec: &JsValue) -> Result<Keep, JsValue> {
     if Array::is_array(spec) {
-        let items = spec.unchecked_ref::<Array>();
-        if items.length() == 2 {
-            let lo = keep_code(&items.get(0))?;
-            let hi = keep_code(&items.get(1))?;
-            return Ok(Keep::range(lo..hi));
-        }
-        let codes = items
+        let codes = spec
+            .unchecked_ref::<Array>()
             .iter()
             .map(|item| keep_code(&item))
             .collect::<Result<Vec<_>, _>>()?;
@@ -186,9 +197,18 @@ fn parse_keep(spec: &JsValue) -> Result<Keep, JsValue> {
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Keep::set(codes));
     }
+    if spec.is_object() && !ArrayBuffer::is_view(spec) {
+        let mut ends = Fields::read(Some(spec), "a keep range", "keep range key", &RANGE_KEYS)?;
+        let (Some(start), Some(end)) = (ends.take("start"), ends.take("end")) else {
+            return Err(js_type_err(
+                "a keep range has a start and an end: { start, end }",
+            ));
+        };
+        return Ok(Keep::range(keep_code(&start)?..keep_range_end(&end)?));
+    }
     Err(js_type_err(
-        "a keep is a code set (a Float64Array, or an array of codes of any length but two) or a \
-         code range (an array [lo, hi], the half-open codes lo <= code < hi)",
+        "a keep is a code set (an array or a Float64Array of codes) or a code range \
+         ({ start, end }, the half-open codes start <= code < end)",
     ))
 }
 
@@ -198,6 +218,18 @@ fn keep_code(value: &JsValue) -> Result<TermCode, JsValue> {
         .as_f64()
         .ok_or_else(|| js_type_err(format!("a keep code is a number, got {}", type_of(value))))?;
     code_from_js(number).map_err(js_range_err)
+}
+
+/// The end of a keep range: a code ([`keep_code`]), or 2^53, one past the
+/// last code a JS number holds and exactly a JS number itself, so a range can
+/// hold `VortexRdfStore.ABSENT` as a set does (`{ start: ABSENT, end: ABSENT
+/// + 1 }`).
+fn keep_range_end(value: &JsValue) -> Result<TermCode, JsValue> {
+    const PAST_JS_CODES: TermCode = MAX_JS_CODE + 1;
+    if value.as_f64() == Some(PAST_JS_CODES as f64) {
+        return Ok(PAST_JS_CODES);
+    }
+    keep_code(value)
 }
 
 /// A row count option (`limit`, `offset`, `batchRows`): an integer from

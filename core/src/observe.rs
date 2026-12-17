@@ -24,8 +24,6 @@ use std::ops::Range;
 #[cfg(test)]
 use std::path::PathBuf;
 
-#[cfg(test)]
-use crate::kernels::Kernel;
 #[cfg(all(test, feature = "file-io"))]
 use crate::store::scan::read_plan::MaskedRead;
 
@@ -38,10 +36,6 @@ pub(crate) enum Event {
     FileMapped,
     /// A split future spawned onto the runtime (`io::read::spawned_splits`).
     SplitSpawned,
-
-    // ── Kernels ──────────────────────────────────────────────────────────
-    /// One of the store's own kernels answered an execution (`kernels`).
-    Kernel(Kernel),
 
     // ── Building ─────────────────────────────────────────────────────────
     /// A slice cut off an array by `rechunk`.
@@ -65,6 +59,11 @@ pub(crate) enum Event {
     /// A cursor's scratch grown to hold a term: `fresh` when it held nothing
     /// before.
     ScratchGrown { fresh: bool },
+    /// A term decompressed from an FSST chunk of a dictionary.
+    TermDecompressed,
+    /// A file-backed decode found every window it reads cached, this many,
+    /// and read them in place, with no read in flight.
+    CachedWindowsRead(usize),
     /// A pattern term resolved to its code by the match prelude.
     TermResolved,
 
@@ -107,7 +106,8 @@ pub(crate) enum Event {
     TailKeyed(usize),
     /// A file index child's row ids scanned.
     RidScan,
-    /// A served run read point by point.
+    /// A served view's rows read point by point in one read: its kept rows,
+    /// or a run within the point-read cap.
     ServePointRead,
     /// A served file view's codes read point by point straight into code
     /// buffers: the index child's columns read (those its terms do not pin,
@@ -117,16 +117,28 @@ pub(crate) enum Event {
     /// (where no probe reads the child's columns), bounded to these child
     /// rows: the splits Vortex plans for it lie inside them.
     ServedPositionsScanned(Range<u64>),
-    /// A served in-memory view's chunk read off its index component (a slice
-    /// of its run, or a take at its live rows), the base's code columns being
-    /// encoded (a store read off a file), this many rows.
+    /// A served in-memory view's chunk read off its index component by
+    /// Vortex (a slice of its run, or a take at its live rows where a column
+    /// has no probe), the base's code columns being encoded (a store read off
+    /// a file), this many rows.
     ServedComponentChunk(usize),
+    /// A served in-memory view's rows read point by point through its index
+    /// component's probes, as a file view's are: rows at positions (kept
+    /// rows, or a tombstoned run's live ones), or a run a point read takes,
+    /// this many rows.
+    ServedComponentPoints(usize),
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
     ServedRunChunks,
     /// A served file run its index did not locate read once by row index,
     /// its rows' child positions and row ids.
     ServedRunLocated,
+    /// A bound graph left out of a base match, as every quad of the base (a
+    /// file's, or an in-memory one) is in it.
+    GraphImplied,
+    /// A keep of a small, sparse file selection tested by point reads, this
+    /// many rows.
+    KeepByPoints(usize),
     /// A stream's pending filter read by its masks, a split at a time.
     MasksFirstStream,
 
@@ -139,6 +151,20 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// A served view's keep on a column its terms pin, answered by the
+    /// pinned code alone: the view as it is, or the empty view.
+    ServedKeepPinned,
+    /// A served view's keep on the sort key after the ones its terms pin,
+    /// answered by searching the view's run for the kept codes: this many
+    /// rows kept.
+    ServedKeepSearched(usize),
+    /// A served view's subject keep located in the subject-sorted base and
+    /// mapped onto the index: this many base rows of the kept subjects and
+    /// the view's predicate located.
+    ServedKeepLocated(usize),
+    /// A served view's keep that tested every row the view covers, this
+    /// many.
+    ServedKeepPass(usize),
     /// A live count made under tombstones.
     LiveCount,
 
@@ -154,8 +180,21 @@ pub(crate) enum Event {
     /// of this many rows: base rows (a served view's covered rows,
     /// tombstoned ones among them) or tail rows.
     InMemoryChunk(usize),
-    /// An in-memory gather of a window of ids: `width`, the columns of a row
-    /// gather; `None` for a code gather.
+    /// A chunk of a Dictionary view's quads decoded from its codes read
+    /// straight into code buffers, as the bindings' code reads read them
+    /// (with no row struct built and read back), of this many rows.
+    CodesDecoded(usize),
+    /// Rows read point by point straight into code buffers, with no row
+    /// struct built and read back, this many of them: an unserved view's off
+    /// its base, a served view's off its index child.
+    PointCodesRead(usize),
+    /// A point read resolved a column's encoded-search probe for itself, the
+    /// store's probe cache not answering for the array it reads (a transient
+    /// one: a tail, served rows, a projection of the base).
+    ProbeResolved,
+    /// An in-memory gather of a window of ids: `width`, the columns gathered
+    /// off the base (as rows, or point by point into code buffers); `None`
+    /// for a gather of the shared caches' code primitives.
     Gather { width: Option<usize> },
     /// A cut of an in-memory run's code buffers.
     RunCut,
@@ -165,9 +204,17 @@ pub(crate) enum Event {
     ColumnsRead(Vec<String>),
     /// A take by id: through the chunk probes, else split by split.
     Take { through_chunks: bool },
+    /// A probe's count, window or chunks answered from the located run of
+    /// its pattern (`probe_run`), not through the general match.
+    ProbeLocated,
     /// A block of a located run's rows read, for a lookup's window or a
     /// stream's chunk: this many rows of the run, before its checks.
     LocatedBlock(u64),
+    /// A located run's codes read by Vortex instead of through probes, this
+    /// many rows of one column: in memory those of a run past the point-read
+    /// cap, sliced and decoded; on file those of a leaf whose encoding
+    /// declines its probe, taken.
+    LocatedVortexRead(u64),
     /// A located run's, an in-memory residual's or a checked in-memory index
     /// run's rows of a mixed zone counted on the checked column's encoding,
     /// this many rows.

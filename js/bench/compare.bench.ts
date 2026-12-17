@@ -283,7 +283,9 @@ async function main(): Promise<void> {
     };
 
     mkdirSync(dirname(OUT), { recursive: true });
-    writeFileSync(OUT, JSON.stringify({ provenance: provenance(oxigraphVersion), results, memory, config, failures }, null, 2));
+    // `host` is the runner, which the dashboard's timed tiles name beside their figures.
+    const host = { cpu: cpus()[0]?.model ?? 'unknown CPU', threads: cpus().length };
+    writeFileSync(OUT, JSON.stringify({ provenance: provenance(oxigraphVersion), host, results, memory, config, failures }, null, 2));
     console.log(`\nWrote ${results.length} benchmark rows, ${memory.length} memory readings`
         + `${failures.length ? `, ${failures.length} unmeasurable phase(s)` : ''} → ${OUT}`);
     for (const f of failures) console.log(`  missing: ${f.label} / ${f.role} / ${f.phase}`);
@@ -310,7 +312,7 @@ function provenance(oxigraphVersion: string): string {
         `${N_TRIPLES.toLocaleString()} quads over ${SHAPE.nGraph} named graphs ` +
         `(${SHAPE.terms.toLocaleString()} terms; hdt reads their triples projection), ` +
         `MUT_BATCH=${MUT_BATCH.toLocaleString()} · tinybench ${depVersion('tinybench')}, wall-clock · ` +
-        `vortex-rdf-store ${require('../package.json').version}, rdf-stores ${depVersion('rdf-stores')}, oxigraph ${oxigraphVersion} (built from source), hdt 0.7 (wasm, read-only) · ` +
+        `vortex-rdf-store ${require('../package.json').version}, rdf-stores ${depVersion('rdf-stores')}, oxigraph ${oxigraphVersion} (built from source), hdt 0.8 (wasm, read-only) · ` +
         `one adapter per process, isolated`
     );
 }

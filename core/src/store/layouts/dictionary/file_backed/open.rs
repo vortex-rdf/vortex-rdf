@@ -23,7 +23,7 @@ use crate::store::array::StrColReader;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::zone_stats::zone_map::ExactZoneMap;
 
-use super::super::storage::{COL_DICT_TERM, TermChunk};
+use super::super::storage::{COL_DICT_TERM, ChunkStarts, TermChunk};
 use super::super::term_dict::{CodeSpace, next_dictionary_id};
 use super::cache::{WINDOW_CACHE_BYTES, WindowCache};
 use super::{FileBackedDict, Window, Windows};
@@ -62,6 +62,20 @@ impl FileBackedDict {
         Self::open_over(native, WINDOW_CACHE_BYTES, source).await
     }
 
+    /// [`open`](Self::open) over a source whose every read fails while
+    /// `fail` is set.
+    #[cfg(test)]
+    pub(crate) async fn open_with_failing_reads(
+        native: &NativeStoreFile,
+        fail: Arc<AtomicBool>,
+    ) -> Result<Option<Self>> {
+        let source = Arc::new(super::fixtures::FailingSource {
+            inner: native.segment_source(),
+            fail,
+        });
+        Self::open_over(native, WINDOW_CACHE_BYTES, source).await
+    }
+
     /// [`open_with_budget`](Self::open_with_budget) reading the file's
     /// segments through `source`.
     async fn open_over(
@@ -94,10 +108,8 @@ impl FileBackedDict {
             ));
         }
         let mut windows = Vec::with_capacity(leaves.len());
-        let mut starts = Vec::with_capacity(leaves.len());
         let mut start = 0usize;
         for ((layout, rows), (first, last)) in leaves.into_iter().zip(bounds) {
-            starts.push(start);
             windows.push(Window {
                 layout,
                 start,
@@ -107,6 +119,7 @@ impl FileBackedDict {
             });
             start += rows;
         }
+        let starts = ChunkStarts::new(windows.iter().map(|window| window.rows));
         Ok(Some(Self(Arc::new(Windows {
             id: next_dictionary_id(),
             reader,
@@ -314,8 +327,10 @@ mod tests {
         let zoned = column
             .as_opt::<Zoned>()
             .expect("the term column is zone-mapped");
-        assert_eq!(zoned.nzones(), 6);
-        assert_eq!(zoned.zone_len(), 100);
+        let [zone_map] = zoned.zone_maps() else {
+            panic!("the term column has one zone map");
+        };
+        assert_eq!(zone_map.zone_len(), 100);
         // The zone table holds the maximum, then the minimum.
         let names: Vec<String> = exact_bound_aggregates()
             .iter()
@@ -328,7 +343,9 @@ mod tests {
                 "{name}"
             );
         }
+        // The zone table, child 1, holds one row per zone.
         let zones = column.slot(1).unwrap().unwrap();
+        assert_eq!(zones.row_count(), 6);
         let reader = zones
             .new_reader(
                 "zones".into(),

@@ -146,3 +146,61 @@ describe('term validation and malformed input', () => {
         expect(store.countQuads(null, null, null, 'http://example.org/g1')).toBe(1);
     });
 });
+
+// A JS error type per kind of fault: a `TypeError` for an argument of the
+// wrong kind or shape (an argument core refuses included), a `RangeError` for
+// a number outside its range, an `Error` for a read the store cannot do.
+describe('error types', () => {
+    const badQuad = {} as unknown as Quad;
+
+    test('a malformed term, quad or name is a TypeError', async () => {
+        const store = await nquadsStore();
+        expect(() => store.getQuads(df.literal('x'), null, null, null)).toThrow(TypeError);
+        expect(() => store.match(null, null, null, df.literal('g'))).toThrow(TypeError);
+        expect(() => store.countQuads(null, { termType: 'Nope', value: '' } as unknown as Term)).toThrow(TypeError);
+        expect(() => store.countQuads(10n as unknown as Term)).toThrow(TypeError);
+        expect(() => store.has(badQuad)).toThrow(TypeError);
+        await expect(store.addQuad(badQuad)).rejects.toThrow(TypeError);
+        await expect(store.deleteQuad(badQuad)).rejects.toThrow(TypeError);
+        await expect(store.addQuads([NEW_QUAD, badQuad])).rejects.toThrow(TypeError);
+        // The packer and the Rust-side term constructors alike.
+        await expect(VortexRdfStore.fromQuads([badQuad])).rejects.toThrow(TypeError);
+        const badIri = df.quad(df.namedNode('not an iri'), ex('p'), df.literal('o'));
+        await expect(VortexRdfStore.fromQuads([badIri])).rejects.toThrow(TypeError);
+        await expect(VortexRdfStore.fromQuads(Readable.from([badQuad], { objectMode: true }))).rejects.toThrow(TypeError);
+        await expect(VortexRdfStore.fromQuads(42 as unknown as Quad[])).rejects.toThrow(TypeError);
+        // Names and spellings core refuses.
+        await expect(VortexRdfStore.fromString('', 'nope' as never)).rejects.toThrow(TypeError);
+        await expect(store.toRdf('nope' as never)).rejects.toThrow(TypeError);
+        expect(() => store.termDict()!.encode('"unterminated')).toThrow(TypeError);
+        // Build options.
+        for (const options of [{ layout: 'nope' }, { layout: 5 }, { indexes: 'nope' }, { indexes: ['nope'] }, { indexes: [5] }]) {
+            await expect(nquadsStore(options as never), JSON.stringify(options)).rejects.toThrow(TypeError);
+        }
+    });
+
+    test('a number that is no term code is a RangeError, a code that is no number a TypeError', async () => {
+        const store = await nquadsStore();
+        const dict = store.termDict()!;
+        expect(() => dict.decode(-1)).toThrow(RangeError);
+        expect(() => dict.decode(1.5)).toThrow(RangeError);
+        expect(() => dict.decode('1' as unknown as number)).toThrow(TypeError);
+        expect(() => store.countQuads(-1)).toThrow(RangeError);
+    });
+
+    test('what the store cannot do is an Error of no narrower type', async () => {
+        const strings = await nquadsStore({ layout: 'default' });
+        for (const read of [() => strings.countQuads(0), () => strings.getQuads(null, null, null, null, { keep: { p: [0] } })]) {
+            let thrown: unknown;
+            try {
+                read();
+            } catch (error) {
+                thrown = error;
+            }
+            expect(thrown).toBeInstanceOf(Error);
+            expect(thrown).not.toBeInstanceOf(TypeError);
+            expect(thrown).not.toBeInstanceOf(RangeError);
+        }
+        await expect(VortexRdfStore.fromBytes(new Uint8Array([1, 2, 3]))).rejects.not.toThrow(TypeError);
+    });
+});

@@ -285,8 +285,8 @@ async fn checked_run_lengths_read_nothing_until_counted() {
 /// A view bound to a graph that a checked run answers reports its rows
 /// exactly in its statistics, as every in-memory view does (interfaces.md
 /// §3): only a count or a window leaves the run pending, uncounted, and a
-/// view built for its rows holds the run's matches; by copy and by
-/// reference.
+/// view built for its rows holds the run's matches, by copy served with
+/// their ids pending; by copy and by reference.
 #[tokio::test]
 async fn graph_bound_views_report_exact_statistics() {
     use crate::store::IdsNeed;
@@ -302,7 +302,13 @@ async fn graph_bound_views_report_exact_statistics() {
         let (ty, g1) = (iri("type"), numbered_graph(1));
         let tag = index.name();
         let counted = store
-            .match_pattern_for(None, Some(&ty), None, Some(&g1), IdsNeed::Count)
+            .match_pattern_for(
+                None,
+                Some(&ty),
+                None,
+                Some(&g1),
+                IdsNeed::CountOrWindow { reach: usize::MAX },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -314,7 +320,11 @@ async fn graph_bound_views_report_exact_statistics() {
             .match_pattern(None, Some(&ty), None, Some(&g1))
             .await
             .unwrap();
-        assert_eq!(view.debug_pending_len(), None, "{tag}: the run's matches");
+        let size = view.size().await.unwrap();
+        // By copy the run's matches are served, their ids pending; by
+        // reference they are the view's ids.
+        let served = (index == IndexConfig::Copy).then_some(Some(size));
+        assert_eq!(view.debug_pending_len(), served, "{tag}: the run's matches");
         assert_eq!(
             view.view_statistics().unwrap().rows,
             RowCountHint::exact(view.size().await.unwrap()),
@@ -399,10 +409,10 @@ async fn capped_counts_never_exceed_their_limit() {
 }
 
 /// By reference, the first page of `(? type ? g1)` on `Graphs::Alternating`
-/// and its ASK (a count capped at one) count the run's zones only until the
-/// page fills or the cap is met: the run's part of its first zone, a quarter
-/// of whose rows are graph 1's, fills both, so no other zone is counted.
-/// Both answer as with zones off.
+/// and its ASK (a count capped at one), through the general match, count
+/// the run's zones only until the page fills or the cap is met: the run's
+/// part of its first zone, a quarter of whose rows are graph 1's, fills
+/// both, so no other zone is counted. Both answer as with zones off.
 #[tokio::test]
 async fn component_first_pages_count_their_first_zone_alone() {
     let store = built_store(
@@ -431,7 +441,7 @@ async fn component_first_pages_count_their_first_zone_alone() {
         "the page: the first zone's part counted alone"
     );
     drop(rec);
-    let count = || async { store.count_probe(&ask).await.unwrap() };
+    let count = || async { store.matched_count(&ask).await.unwrap() };
     let (count, rec) = zones_agree("ASK", count).await;
     assert_eq!(count, 1, "ASK: capped at one");
     assert_eq!(
@@ -480,10 +490,12 @@ async fn component_runs_skip_zones_counted_empty() {
 
 /// `(? type ? g1)` by copy on `Graphs::Stretches`, the `type` run's objects
 /// in the reverse of its subjects' order: `index:posg` lists the run by
-/// object, so its rows do not ascend, and the checked run still answers in
-/// base order, its counts, windows and rows as with zones off. A window with
-/// no limit and a kept window reach every match, so they check the run
-/// inside the component and take their rows from its sorted ids.
+/// object, so its rows do not ascend, and the checked run's counts and
+/// windows still answer in base order, as with zones off. A window with no
+/// limit and a kept window reach every match, so they check the run inside
+/// the component and take their rows from its sorted ids. Read row by row,
+/// the checked run is served off the component, in its order: the rows
+/// zones off reads in base order.
 #[tokio::test]
 async fn copy_pg_answers_in_base_order() {
     let quads: Vec<Quad> = zone_quads(Graphs::Stretches)
@@ -529,8 +541,27 @@ async fn copy_pg_answers_in_base_order() {
     };
     let (on, on_reads, on_count) = read(true).await;
     let (off, off_reads, off_count) = read(false).await;
-    assert_eq!(on, off, "counts, windows and rows, as with zones off");
+    assert_eq!(
+        (on.count, on.capped, &on.windows),
+        (off.count, off.capped, &off.windows),
+        "counts and windows, as with zones off"
+    );
+    let sorted = |rows: &[String]| {
+        let mut rows = rows.to_vec();
+        rows.sort_unstable();
+        rows
+    };
+    assert_eq!(
+        sorted(&on.rows),
+        sorted(&off.rows),
+        "rows, as with zones off"
+    );
     assert_eq!(on_count, off_count, "the kept window's count");
+    {
+        let _zones = ForcedZones::set(true);
+        let served = store.run_probe(&probe).await.unwrap();
+        assert_eq!(served_component(&served), Some("index:posg"));
+    }
     let lens = [RUN / 4, RUN / 4 - RUN / 8, 64];
     for (((label, len), (on_rows, checked)), (off_rows, unchecked)) in ["rows", "wide", "kept"]
         .into_iter()
@@ -539,10 +570,17 @@ async fn copy_pg_answers_in_base_order() {
         .zip(&off_reads)
     {
         assert_eq!(on_rows.len(), len, "{label}: graph 1's rows");
-        assert_eq!(on_rows, off_rows, "{label}: as with zones off");
         let mut sorted = on_rows.clone();
         sorted.sort_unstable();
-        assert_eq!(on_rows, &sorted, "{label}: base row order");
+        if label == "rows" {
+            let mut by_index = sorted.clone();
+            by_index.sort_unstable_by_key(|row| (row[1], row[2], row[0], row[3]));
+            assert_eq!(on_rows, &by_index, "{label}: the index's order");
+            assert_eq!(&sorted, off_rows, "{label}: zones off, in base order");
+        } else {
+            assert_eq!(on_rows, off_rows, "{label}: as with zones off");
+            assert_eq!(on_rows, &sorted, "{label}: base row order");
+        }
         assert!(
             *checked > 0,
             "{label}: checked inside the component with zones on"

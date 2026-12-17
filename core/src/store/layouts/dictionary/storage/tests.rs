@@ -278,7 +278,7 @@ fn windowed_compress_probe_parity() {
     let windowed = TermDictionary::compress_windowed(plain.clone(), 64).unwrap();
     let c = &windowed.terms;
     assert_eq!(c.chunks.len(), 1_000usize.div_ceil(64));
-    assert_eq!(c.len, 1_000);
+    assert_eq!(c.len(), 1_000);
     assert!(c.chunks.iter().all(|ch| matches!(ch, TermChunk::Fsst(_))));
     let single = TermDictionary::compress_windowed(plain, usize::MAX).unwrap();
     assert!(matches!(single.terms.chunks[..], [TermChunk::Fsst(_)]));
@@ -319,8 +319,8 @@ fn plaintext_terms_adopt_canonical() {
     let chunked = TermDictionary::from_term_chunks(pieces, &mut ctx, true).unwrap();
     let c = &chunked.terms;
     assert_eq!(c.chunks.len(), 2);
-    assert_eq!(c.starts, vec![0, 120]);
-    assert_eq!(c.len, 300);
+    assert_eq!((c.starts.span(0), c.starts.span(1)), (0..120, 120..300));
+    assert_eq!(c.len(), 300);
     assert!(
         c.chunks
             .iter()
@@ -335,6 +335,48 @@ fn plaintext_terms_adopt_canonical() {
     }
     assert_eq!(chunked.encode_exact("<http://absent>"), None);
     assert_eq!(chunked.decode(300), None);
+}
+
+/// A global index finds the chunk holding it, and its index in that chunk:
+/// by one shift when every chunk but the last holds the same power-of-two
+/// count of terms (a built dictionary's windows) and the last no more, or
+/// when there is one chunk, else by a search of the starts, which passes
+/// over empty chunks.
+#[test]
+fn chunk_starts_find_the_chunk_holding_an_index() {
+    let cases: [(&[usize], Option<u32>); 12] = [
+        (&[4, 4, 4, 2], Some(2)),
+        (&[4, 4, 4, 4], Some(2)),
+        (&[1, 1, 1], Some(0)),
+        (&[4, 4, 0], Some(2)),
+        (&[4], Some(2)),
+        (&[3], Some(2)),
+        (&[0], None),
+        (&[3, 3, 2], None),
+        (&[4, 4, 5], None),
+        (&[4, 2, 4], None),
+        (&[8, 4, 4], None),
+        (&[4, 0, 4], None),
+    ];
+    for (lens, shift) in cases {
+        let starts = ChunkStarts::new(lens.iter().copied());
+        assert_eq!(starts.shift, shift, "{lens:?}");
+        let mut first = 0;
+        for (c, &n) in lens.iter().enumerate() {
+            assert_eq!(starts.span(c), first..first + n, "{lens:?} chunk {c}");
+            first += n;
+        }
+        assert_eq!(starts.len(), first, "{lens:?}");
+        for i in 0..first {
+            let (c, local) = starts.chunk_of(i);
+            let span = starts.span(c);
+            assert!(
+                span.contains(&i),
+                "{lens:?}: {i} is not in chunk {c}, {span:?}"
+            );
+            assert_eq!(local, i - span.start, "{lens:?} index {i}");
+        }
+    }
 }
 
 /// Chunks that are not one uniform window (adopted from a foreign file)

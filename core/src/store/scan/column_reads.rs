@@ -16,8 +16,10 @@ use vortex_rdf_encoded_search::ColumnChunks;
 use vortex_session::VortexSession;
 
 use crate::error::Result;
+use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::schema::TermCode;
+use crate::store::view::selection::point_sized;
 
 /// The segments a file's reads fetch.
 type Source = Arc<dyn SegmentSource>;
@@ -66,13 +68,11 @@ pub(crate) async fn listed_in(
     Ok(Some(kept))
 }
 
-/// Rows up to which a column is read value by value through its leaves'
-/// probes, each leaf found once for the rows inside it; more rows are taken
-/// from their leaves at once, a take's fixed cost then being the smaller.
-const POINT_CODES: usize = 1_024;
-
-/// The codes of `column` at `rows`: a short run inside one leaf through that
-/// leaf's probe, any other run through [`take_codes`].
+/// The codes of `column` at `rows`, a run of any length: each leaf it spans
+/// read in place through that leaf's probe, found once, a leaf whose
+/// encoding declines its probe taken on its own. A take of a run's positions
+/// costs more at every length: Vortex's decodes each chunk it touches into
+/// scratch, then gathers from there.
 pub(crate) async fn read_codes(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -80,31 +80,41 @@ pub(crate) async fn read_codes(
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
     // A count's window, or a run past the end, reads nothing.
-    if rows.is_empty() {
-        return Ok(Buffer::empty());
+    let mut codes = BufferMut::with_capacity((rows.end - rows.start) as usize);
+    let mut from = rows.start;
+    while from < rows.end {
+        let to = column.leaf_end(from).min(rows.end);
+        match column.leaf_rows(from..to, source, session).await? {
+            Some(leaf) => {
+                let at = codes.len();
+                codes.push_n(0, (to - from) as usize);
+                leaf.read_into(from, &mut codes.as_mut_slice()[at..]);
+            }
+            None => {
+                observe!(LocatedVortexRead(to - from));
+                let ids: Vec<u64> = (from..to).collect();
+                codes.extend_from_slice(&taken_codes(column, &ids, source, session).await?);
+            }
+        }
+        from = to;
     }
-    // A run inside one leaf reads through that leaf's probe, found once.
-    if rows.end - rows.start <= POINT_CODES as u64
-        && let Some(leaf) = column.leaf_rows(rows.clone(), source, session).await?
-    {
-        let mut codes = vec![0; (rows.end - rows.start) as usize];
-        leaf.read_into(rows.start, &mut codes);
-        return Ok(Buffer::from(codes));
-    }
-    let ids: Vec<u64> = rows.collect();
-    take_codes(column, &ids, source, session).await
+    Ok(codes.freeze())
 }
 
 /// The codes of `column` at `rows` (ascending): read leaf by leaf through
-/// the leaves' probes for up to [`POINT_CODES`] rows, a leaf whose encoding
-/// declines its probe taken instead, and one take of every leaf otherwise.
+/// the leaves' probes for up to [`LOCATED_POINT_READ_MAX_ROWS`] rows, each leaf
+/// found once for the rows inside it, a leaf whose encoding declines its
+/// probe taken instead; more rows are taken from their leaves at once, a
+/// take's fixed cost then being the smaller.
+///
+/// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
 pub(crate) async fn take_codes(
     column: &ColumnChunks,
     rows: &[u64],
     source: &Source,
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
-    if rows.len() > POINT_CODES {
+    if !point_sized(rows.len() as u64) {
         return taken_codes(column, rows, source, session).await;
     }
     let mut codes = BufferMut::with_capacity(rows.len());

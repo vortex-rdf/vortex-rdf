@@ -18,6 +18,7 @@ mod builders;
 mod chained;
 mod chunk_reads;
 mod chunks;
+mod code_probes;
 mod dictionary;
 mod dictionary_file_backed;
 mod dictionary_handle;
@@ -30,6 +31,7 @@ mod indexes;
 mod indexes_file;
 mod leaf_geometry;
 mod locate_codes;
+mod located_windows;
 mod mapping;
 mod masks_first;
 mod matching;
@@ -43,6 +45,7 @@ mod rebuild;
 mod roundtrip;
 mod row_limit;
 mod serialization;
+mod small_reads;
 mod streaming;
 mod tail_keys;
 mod unique_quads;
@@ -300,8 +303,15 @@ async fn write_chunked_store(
             use vortex_layout::layouts::dict::writer::DictStrategy;
             use vortex_layout::layouts::table::TableStrategy;
             // Every chunk dictionary-encodes, so each level is a dictionary.
+            // The strategy's probe sample is its first rows, chunked or
+            // sliced, and `dict_encode` takes primitive or string arrays
+            // alone, so a chunk is made canonical first.
             let always = |chunk: &vortex_array::ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
-                vortex_array::builders::dict::dict_encode(chunk, ctx).map(|dict| dict.into_array())
+                let chunk = chunk
+                    .clone()
+                    .execute::<vortex_array::Canonical>(ctx)?
+                    .into_array();
+                vortex_array::builders::dict::dict_encode(&chunk, ctx).map(|dict| dict.into_array())
             };
             let inner = DictStrategy::new(
                 leaves.clone(),
@@ -462,6 +472,29 @@ pub(crate) async fn built_store(
         .await
         .unwrap();
     VortexRdfStore::from_built(built).unwrap()
+}
+
+/// `quads` under `layout` with `indexes` in each residency, beside its name:
+/// built in memory ([`built_store`]), written and read into memory, and read
+/// off that file. Keep the `TempDir` alive while the stores are used.
+async fn residencies(
+    quads: &[Quad],
+    layout: LayoutStrategy,
+    indexes: Indexes,
+) -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 3]) {
+    let (dir, path) = write_store_file(quads.to_vec(), layout, indexes.clone()).await;
+    let stores = [
+        (
+            "built in memory",
+            built_store(quads.to_vec(), layout, indexes).await,
+        ),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    (dir, stores)
 }
 
 /// The store [`VortexRdfStore::from_quads`] builds from `quads`, unwrapped:
@@ -1270,11 +1303,7 @@ fn code_rows<const N: usize>(columns: &[vortex_buffer::Buffer<TermCode>]) -> Vec
 
 /// The row tuples of a view's gathered codes, in the order gathered.
 async fn row_list(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
-    let cols = view
-        .code_columns_gathered()
-        .await
-        .unwrap()
-        .expect("a Dictionary-layout view without a tail gathers codes");
+    let cols = view.code_columns_gathered().await.unwrap();
     code_rows(&cols)
 }
 

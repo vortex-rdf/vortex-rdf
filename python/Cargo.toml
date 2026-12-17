@@ -12,10 +12,9 @@ publish = false
 # The compiled module is imported as `vortex_rdf._native` (see
 # `[tool.maturin] module-name` in pyproject.toml). `test = false` keeps
 # `cargo test --workspace` from producing a test binary that would need to
-# link libpython — the crate's behavior is covered by the pytest suite, apart
-# from the bounded batch driver (`src/batch.rs`) and the cancellable pull
-# (`src/cancel.rs`), both free of Python types, which `tests/batch.rs` and
-# `tests/cancel.rs` compile on their own.
+# link libpython — the crate's behavior is covered by the pytest suite. The
+# bounded batch driver and the cancellable pull it waits through are
+# core's `blocking` module's, tested there.
 [lib]
 name = "_native"
 crate-type = ["cdylib"]
@@ -23,15 +22,17 @@ test = false
 doctest = false
 
 [dependencies]
-vortex-rdf-core = {workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
-pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }
+vortex-rdf-core = { workspace = true, features = ["blocking"] }
 futures = { workspace = true }
+pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }
 vortex-buffer.workspace = true
 arrow-pyarrow = { workspace = true, optional = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 arrow-cast = { workspace = true, optional = true }
+# Fast hasher for the address-keyed map that shares a decoded chunk's
+# repeated terms as one Python string, as core hashes its code-keyed maps.
+rustc-hash = "2.1.3"
 
 [features]
 arrow = [

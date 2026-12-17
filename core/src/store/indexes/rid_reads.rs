@@ -40,7 +40,7 @@ pub(super) async fn rid_point_reads(
     let Some(chunks) = file.component_column_chunks(child.name, COL_RID) else {
         return Ok(None);
     };
-    // A point-read run is at most `POINT_GATHER_MAX_ROWS` wide.
+    // A point-read run is at most `LOCATED_POINT_READ_MAX_ROWS` wide.
     let rows: Vec<u64> = range.collect();
     let Some(mut ids) = values_at(file, &chunks, &rows).await? else {
         return Ok(None);

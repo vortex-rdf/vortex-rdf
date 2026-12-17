@@ -42,11 +42,12 @@ impl DictAccess {
     /// Resolve the bound terms of `pattern` into `codes`, the witness the
     /// async prelude
     /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern))
-    /// minted. A resident dictionary resolves them one by one, in `s`, `p`,
-    /// `o`, `g` order, and stops at the first it lacks: the pattern is then
-    /// provably empty (`Prepared::Empty`), so no match reads the
-    /// codes of the roles after it. A file-backed one searches every bound
-    /// role at once, its window reads overlapped.
+    /// minted with its code slots already taken. A resident dictionary
+    /// resolves them one by one, in `s`, `p`, `o`, `g` order, and stops at
+    /// the first it lacks: the pattern is then provably empty
+    /// (`Prepared::Empty`), so no match reads the codes of the roles after
+    /// it. A file-backed one searches every term slot at once, its window
+    /// reads overlapped.
     pub(in crate::store::layouts) async fn resolve_pattern(
         &self,
         pattern: QuadPattern<'_>,
@@ -60,15 +61,19 @@ impl DictAccess {
                     }
                 }
             }
-            // One window search per bound role. The searches are independent
-            // and run overlapped, so each term is rendered into its own
-            // String.
+            // One window search per term slot (a code slot is taken). The
+            // searches are independent and run overlapped, so each term is
+            // rendered into its own String.
             #[cfg(feature = "file-io")]
             DictAccess::FileBacked(fb) => {
-                let rendered: Vec<String> = pattern.bound_roles().map(|t| t.to_string()).collect();
+                let terms: Vec<_> = pattern
+                    .bound_roles()
+                    .filter(|term| term.code().is_none())
+                    .collect();
+                let rendered: Vec<String> = terms.iter().map(ToString::to_string).collect();
                 let resolved =
                     futures::future::join_all(rendered.iter().map(|t| fb.encode_exact(t))).await;
-                for (term, code) in pattern.bound_roles().zip(resolved) {
+                for (term, code) in terms.into_iter().zip(resolved) {
                     codes.seed(term, code?);
                 }
             }
@@ -302,9 +307,10 @@ impl DictReader {
     /// the spelling borrowed for the call (`None` for an out-of-range code).
     /// Codes may come in any order and repeat. A resident dictionary visits
     /// in the order of `codes`; a file-backed one visits the out-of-range
-    /// positions first, then reads each window holding a code once (the
-    /// reads overlapped) and visits the window's positions in the order of
-    /// `codes`, window by window. The `Result` reports a failed read of the
+    /// positions first, then reads each window holding a code once (a
+    /// window its cache holds in place, the others' reads overlapped) and
+    /// visits the window's positions in the order of `codes`, window by
+    /// window. The `Result` reports a failed read of the
     /// file. Terms are read as UTF-8 unchecked, so the store must be one this
     /// crate wrote or the caller trusts.
     pub async fn decode_many_with(

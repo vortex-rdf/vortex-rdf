@@ -36,6 +36,15 @@ fn output_format(explicit: Option<RdfFormat>, path: Option<&Path>) -> RdfFormat 
         .unwrap_or(RdfFormat::NQuads)
 }
 
+/// The file at `path`, created, or stdout when there is no `path`: where a
+/// command writes what it answers.
+fn create_output(path: Option<&Path>) -> Result<Box<dyn Write>> {
+    Ok(match path {
+        Some(p) => Box::new(File::create(p).context("Failed to create output file")?),
+        None => Box::new(stdout().lock()),
+    })
+}
+
 /// Exports `store` as `format` to the file at `path`, creating it, or to stdout
 /// when there is no `path`. A failed export is reported with the context
 /// `failure`, whether a write or the final flush failed.
@@ -50,11 +59,7 @@ async fn export_to_output(
     format: RdfFormat,
     failure: &'static str,
 ) -> Result<()> {
-    let output: Box<dyn Write> = match path {
-        Some(p) => Box::new(File::create(p).context("Failed to create output file")?),
-        None => Box::new(stdout().lock()),
-    };
-    let mut writer = BufWriter::new(output);
+    let mut writer = BufWriter::new(create_output(path)?);
     export_rdf(store, &mut writer, format)
         .await
         .context(failure)?;

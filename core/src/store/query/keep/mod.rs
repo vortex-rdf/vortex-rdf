@@ -10,11 +10,19 @@
 //! (`memory.rs`) as a binary search inside a sorted run or a pass over the
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
-//! the rows the pending filter leaves.
+//! the rows the pending filter leaves. A served view's keep stays served
+//! (`query/served/keep.rs`). Every keep that locates its rows by binary
+//! search searches through one handle, whichever backend holds the column
+//! ([`SortedColumn`]), and every rule that weighs a lookup against the pass
+//! is in `cost.rs`.
 
+pub(crate) mod cost;
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
+mod sorted;
+
+pub(in crate::store::query) use sorted::SortedColumn;
 
 use std::ops::Range;
 
@@ -110,9 +118,10 @@ impl Keep {
         use std::sync::Arc;
 
         use vortex_array::arrays::{BoolArray, PrimitiveArray};
-        use vortex_array::expr::{between, lit, root};
-        use vortex_array::scalar_fn::fns::between::{BetweenOptions, StrictComparison};
         use vortex_buffer::BitBuffer;
+        use vortex_expr::{ArrayExprExt as _, lit, root};
+        use vortex_functions::between::{BetweenOptions, StrictComparison};
+        use vortex_functions::expr::between;
         use vortex_mask::Mask;
 
         match self {
@@ -231,7 +240,10 @@ impl VortexRdfStore {
     /// column's selected rows: read in place from a canonical column, else a
     /// piece of a chunk at a time, decoded and compared where the selected
     /// rows are dense and read row by row through the column's probe where
-    /// they are sparse or point-sized. On file, a keep on
+    /// they are sparse or few. A match's compare left pending is narrowed by
+    /// that binary search to the rows it admits, and stays pending over them
+    /// (compared at once where they fit one piece), as a file view's pending
+    /// filter does; any other keep compares it first. On file, a keep on
     /// the subject column of a store sorted by it is located: the rows it
     /// admits are runs of that column, found in the mapped leaf metadata and
     /// intersected with the view's rows, so nothing is read and a pending
@@ -241,13 +253,19 @@ impl VortexRdfStore {
     /// the column at the rows it left and tests them (a range by Vortex's
     /// `between` kernel, a set against the decoded codes), never as a scan
     /// expression. A view a by-copy index serves is kept in its index's order
-    /// and stays served: its rows are tested in that order and the kept ones
-    /// read off the index (on file an unlocated run is read once by row index
-    /// first). In memory that needs the column's codes from the base's code
-    /// cache or the serving component's probes; a column neither reads (an
-    /// encoding the probes decline) is kept as an unserved view is, in base
-    /// order. Any other pending view's deferred row ids (a run held for a
-    /// count) materialize first.
+    /// and stays served, the kept rows read off the index: a keep on a column
+    /// the view's terms pin is answered by its code; one on the column the
+    /// view's run is sorted by (the object of `?p??`, the subject of `?po?`
+    /// and `??o?`) by binary search of the run, a range or a set small
+    /// against the view; a small subject set of a `?p??` view located in the
+    /// subject-sorted base and found in the index by binary search; any other
+    /// keep tests the view's rows in the index's order (on file an unlocated
+    /// run is read once by row index first). In memory that pass
+    /// needs the column's codes from the base's code cache or the serving
+    /// component's probes; a column neither reads (an encoding the probes
+    /// decline) is kept as an unserved view is, in base order. Any other
+    /// pending view's deferred row ids (a run held for a count) materialize
+    /// first.
     ///
     /// [`match_pattern`]: Self::match_pattern
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
@@ -260,7 +278,7 @@ impl VortexRdfStore {
             return Ok(kept);
         }
         match &self.quads.backend {
-            Backend::InMemory(memory) => self.keep_in_memory(memory, column, keep),
+            Backend::InMemory(memory) => self.keep_in_memory(memory, column, keep).await,
             #[cfg(feature = "file-io")]
             Backend::File(base) => self.keep_file(base, column, keep).await,
         }
@@ -280,6 +298,20 @@ impl VortexRdfStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keep futures are `Send`, so a binding layer can await a keep on
+    /// its runtime's workers.
+    #[test]
+    fn keep_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        fn check(view: &VortexRdfStore, keep: &Keep, keeps: &[(QuadColumn, Keep)]) {
+            let fut = view.keep(QuadColumn::S, keep);
+            assert_send(&fut);
+            let fut = view.keep_many(keeps);
+            assert_send(&fut);
+        }
+        let _ = check;
+    }
 
     #[test]
     fn keep_set_sorts_and_dedups() {

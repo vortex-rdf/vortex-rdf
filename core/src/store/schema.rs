@@ -19,6 +19,46 @@ use vortex_array::dtype::{DType, Nullability, PType};
 /// than a `u32` can count.
 pub type TermCode = u64;
 
+/// A bound position of a quad pattern: a term, or its [`TermCode`] in the
+/// store's term dictionary, which a caller holding codes (a join's bindings)
+/// probes with as they are, no term spelled out and searched for. A code
+/// binds only a store whose rows are all in its dictionary (a Dictionary
+/// layout without a tail); a code past the dictionary, or one no quad holds
+/// at its position, matches nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot<T> {
+    Term(T),
+    Code(TermCode),
+}
+
+impl<T> Slot<T> {
+    /// The slot, its term borrowed.
+    pub fn as_ref(&self) -> Slot<&T> {
+        match self {
+            Slot::Term(term) => Slot::Term(term),
+            Slot::Code(code) => Slot::Code(*code),
+        }
+    }
+
+    /// The code the slot binds, when it binds one rather than a term.
+    pub fn code(&self) -> Option<TermCode> {
+        match self {
+            Slot::Term(_) => None,
+            Slot::Code(code) => Some(*code),
+        }
+    }
+}
+
+impl<T: Clone> Slot<&T> {
+    /// The slot, its term owned.
+    pub fn cloned(self) -> Slot<T> {
+        match self {
+            Slot::Term(term) => Slot::Term(term.clone()),
+            Slot::Code(code) => Slot::Code(code),
+        }
+    }
+}
+
 /// The primitive type of a code column on the wire: non-nullable `u64`
 /// ([`TermCode`]). A Dictionary-layout quad table is recognized by its `s`
 /// column having this type; a code column of any other integer width is a

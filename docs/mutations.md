@@ -17,12 +17,12 @@ A store never rewrites its data in place to answer a mutation; it follows a
 pattern. The store you built or opened — the **base**: its sorted rows, its
 secondary indexes, its file bytes — stays exactly as it was written, and
 mutations are layered on top of it as two side structures
-([`QuadsSource`](../core/src/store/view/mod.rs#L48)):
+([`QuadsSource`](../core/src/store/view/mod.rs#L49)):
 
 | Layer | For | Held as |
 |---|---|---|
-| **Tail** | additions | an in-memory array of appended rows beside the base ([`Tail`](../core/src/store/view/mod.rs#L537)) |
-| **Tombstones** | deletions | one bit per base row, `None` until the first delete (the source's [`deleted`](../core/src/store/view/mod.rs#L57) field, whichever backend holds the base) |
+| **Tail** | additions | an in-memory array of appended rows beside the base ([`Tail`](../core/src/store/view/mod.rs#L568)) |
+| **Tombstones** | deletions | one bit per base row, `None` until the first delete (the source's [`deleted`](../core/src/store/view/mod.rs#L58) field, whichever backend holds the base) |
 
 ```mermaid
 flowchart LR
@@ -74,7 +74,7 @@ flowchart TD
 - **Set semantics.** A quad equal to one already in the store, or to an
   earlier quad of the batch, is skipped: a hash table over the batch's kept
   quads catches the latter, and each remaining quad is checked with
-  [`contains`](../core/src/store/query/matching/mod.rs#L212) — one fully bound
+  [`contains`](../core/src/store/query/matching/mod.rs#L224) — one fully bound
   `match_pattern` over base and tail, which reads the tail rows its row key
   names rather than every tail row ([matching.md §9](matching.md#9-the-tail)).
 - **Accretion.** Each batch joins the tail as one more chunk of a chunked
@@ -82,8 +82,8 @@ flowchart TD
   geometrically — once their rows rival the flat prefix (with a floor so a
   small tail does not flatten on every add), or once enough chunks pile up
   that tail scans, which visit every chunk, would stop being dense
-  ([`TAIL_FLATTEN_FLOOR`](../core/src/store/view/mod.rs#L559),
-  [`TAIL_MAX_CHUNKS`](../core/src/store/view/mod.rs#L563)). Amortized, each
+  ([`TAIL_FLATTEN_FLOOR`](../core/src/store/view/mod.rs#L590),
+  [`TAIL_MAX_CHUNKS`](../core/src/store/view/mod.rs#L594)). Amortized, each
   appended row is copied O(1) times. An append keys only its own rows
   ([`TailKeys`](../core/src/store/view/tail_keys.rs)); the one that drops a
   tombstoned row renumbers the tail and keys it again.
@@ -95,17 +95,17 @@ flowchart TD
   selections are `All`.
 - **Every layout, Dictionary included.** An appended term has no code in the
   base's frozen sorted dictionary, so under the Dictionary layout the tail
-  stores Default-layout N-Triples strings ([`Tail::layout_for`](../core/src/store/view/mod.rs#L570));
+  stores Default-layout N-Triples strings ([`Tail::layout_for`](../core/src/store/view/mod.rs#L601));
   under the other layouts it uses the store's own columns. Patterns probe the
   base by code and the tail by string, and a query that touches both unions
   the results.
-- **Matching.** [`match_pattern`](../core/src/store/query/matching/mod.rs#L81) runs the
+- **Matching.** [`match_pattern`](../core/src/store/query/matching/mod.rs#L66) runs the
   base's normal routing (prefix probe / index / scan) and, independently, a
   mask scan over the tail ([`match_tail`](../core/src/store/query/matching/tail.rs#L25)),
   then unions the two. A base short-circuit (a term with no code in the
   dictionary) never skips the tail, since that term may exist in the tail's
   plain strings.
-- **Watching it.** [`tail_len`](../core/src/store/mod.rs#L156) is the number
+- **Watching it.** [`tail_len`](../core/src/store/mod.rs#L159) is the number
   of physical tail rows — the store's only unindexed, unsorted region, and the
   number to watch when tuning compaction.
 
@@ -135,7 +135,7 @@ flowchart TD
   That set is folded into `deleted: Option<Mask>` — one bit per base row —
   carried beside the base, and separately beside the tail. A later delete
   unions into the existing mask
-  ([`union_deleted`](../core/src/store/view/mod.rs#L720)), so it composes
+  ([`union_deleted`](../core/src/store/view/mod.rs#L751)), so it composes
   with rows already tombstoned; the matcher does not consult the existing
   tombstones, and the union absorbs a doomed set that names already-dead
   rows.
@@ -146,19 +146,19 @@ flowchart TD
 - **The contract.** `match_pattern` deliberately does **not** subtract
   tombstones when it computes a selection (keeping its row positions aligned
   for mask-based refinement); every *read* path does.
-  [`RowSelection::live_mask`](../core/src/store/view/selection.rs#L481) answers
+  [`RowSelection::live_mask`](../core/src/store/view/selection.rs#L490) answers
   "which of this selection's own rows are not tombstoned", and the in-memory
-  reads all go through [`gather_live`](../core/src/store/scan/gather.rs#L23)
+  reads all go through [`gather_live`](../core/src/store/scan/gather.rs#L24)
   — the single place a view becomes rows — so applying the mask cannot be
   forgotten by one of them. [`size`](../core/src/store/read/count.rs#L15) counts
   the live bits without gathering; the tail applies its own mask through
-  [`Tail::live_rows`](../core/src/store/view/mod.rs#L637).
+  [`Tail::live_rows`](../core/src/store/view/mod.rs#L668).
 - **File-backed stores** tombstone the same way (a file cannot be rewritten
   on delete). The doomed set is evaluated to a file-wide mask by
   [`matching_file_row_mask`](../core/src/store/write/mutation.rs#L227) (through
-  [`matching_file_rows`](../core/src/store/scan/file_filter.rs#L784)), and on
+  [`matching_file_rows`](../core/src/store/scan/file_filter.rs#L792)), and on
   every later read the mask is applied **inside the scan**
-  ([`restrict_scan`](../core/src/store/scan/file_scans.rs#L190)) — as an
+  ([`restrict_scan`](../core/src/store/scan/file_scans.rs#L191)) — as an
   `ExcludeByIndex` selection of the deleted ids for an `All` or `Range`
   selection, or subtracted up front from an id list — so it composes with a
   pushed-down filter, whose output carries no row ids to re-align against.
@@ -176,7 +176,7 @@ flowchart TD
 | `compact()` | every live row, base first | every live tail row, then re-sorted with the base |
 
 Both rebuild the same way
-([`rebuilt_parts`](../core/src/store/write/compaction.rs#L85)). Under the
+([`rebuilt_parts`](../core/src/store/write/compaction.rs#L83)). Under the
 Dictionary layout with its dictionary in memory, from the base rows' codes
 ([`rebuild_from_codes`](../core/src/store/layouts/dictionary/ingest.rs#L97)):
 the live base rows are read as codes, only the distinct terms they use are
@@ -184,9 +184,9 @@ decoded, once each, and merged with the tail's terms into the fresh
 dictionary, every base code moves to its term's new code (code order being
 term order) and the rows, the tail's beside them, sort as integers, each
 quad once. Otherwise from the quads spelled out
-([`live_raw_quads`](../core/src/store/read/rows.rs#L370): base rows first, in
+([`live_raw_quads`](../core/src/store/read/rows.rs#L389): base rows first, in
 view order, then tail rows, tombstones already excluded), put in order by
-[`sorted_live_raw_quads`](../core/src/store/write/compaction.rs#L108): the tail
+[`sorted_live_raw_quads`](../core/src/store/write/compaction.rs#L105): the tail
 is sorted alone and merged into the sorted base in one linear pass (a base
 without the sorted stamp is sorted whole), and repeated quads are dropped.
 Both give the same parts, byte for byte.
@@ -195,8 +195,8 @@ Both give the same parts, byte for byte.
 
 ## 5. Compaction
 
-[`compact`](../core/src/store/write/compaction.rs#L31) (keep the current index set)
-/ [`compact_with_indexes`](../core/src/store/write/compaction.rs#L59) (rebuild a
+[`compact`](../core/src/store/write/compaction.rs#L29) (keep the current index set)
+/ [`compact_with_indexes`](../core/src/store/write/compaction.rs#L57) (rebuild a
 chosen set) are the only operations that rewrite data. A compaction:
 
 1. Reads every *live* row the view covers — base rows first, then tail rows,
@@ -233,9 +233,9 @@ flowchart TD
 ```
 
 - **A file-backed owner stays file-backed**
-  ([`stream_compacted_to_file`](../core/src/store/write/compaction.rs#L139)): the
+  ([`stream_compacted_to_file`](../core/src/store/write/compaction.rs#L136)): the
   writer is prepared first
-  ([`PendingStore::create`](../core/src/io/pending.rs#L106), the one writer every
+  ([`PendingStore::create`](../core/src/io/pending.rs#L105), the one writer every
   path-taking build shares), so a source file the process cannot write (a
   read-only file) is refused with `PermissionDenied` before a quad is
   gathered or built ([`add_quads`'s auto-compaction](#51-auto-compaction)
@@ -245,7 +245,7 @@ flowchart TD
   are then streamed through the out-of-core builder
   ([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L232))
   into it
-  ([`built_stream_to_vortex_writer`](../core/src/io/write.rs#L79)), which is
+  ([`built_stream_to_vortex_writer`](../core/src/io/write.rs#L76)), which is
   then renamed over the original path, and the store is reopened
   memory-mapped. Only the file the store opened is replaced: the file's
   device and inode are recorded at open and checked against the path before
@@ -259,14 +259,14 @@ flowchart TD
   there a file-backed store cannot compact over its own path: the compaction
   fails with the I/O error and the file stays as it was. The builder's spill
   runs are placed in the temp file's directory
-  ([`spill_site`](../core/src/io/pending.rs#L252), [`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L100)):
+  ([`spill_site`](../core/src/io/pending.rs#L250), [`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L100)):
   beside the file being replaced, links followed (a store opened through a
   link spills where the link points, not where the link is), the one volume
   known to fit the data (`VORTEX_RDF_SPILL_DIR` outranks that default), in a
   run directory named after that file.
 - **An in-memory store**, and any *derived view* of a file (whose rows are a
   subset of a file other readers share), rebuilds in memory
-  ([`rebuilt_parts`](../core/src/store/write/compaction.rs#L85): from codes
+  ([`rebuilt_parts`](../core/src/store/write/compaction.rs#L83): from codes
   under a resident dictionary, else through
   [`build_parts_from_raws`](../core/src/store/builders/mod.rs#L223)) and adopts
   the result through [`from_built`](../core/src/store/construct.rs#L113), in the
@@ -277,8 +277,8 @@ flowchart TD
 
 `add_quads` is append-then-check: the append itself is policy-free, and
 whichever call pushes the tail past a threshold
-([`should_auto_compact`](../core/src/store/write/compaction.rs#L164) →
-[`tail_needs_compaction`](../core/src/store/write/compaction.rs#L167)) pays for
+([`should_auto_compact`](../core/src/store/write/compaction.rs#L161) →
+[`tail_needs_compaction`](../core/src/store/write/compaction.rs#L164)) pays for
 folding it back into the base, which amortizes the O(n log n) rebuild to
 roughly constant cost per appended row. The tail is folded once it reaches
 either of:
@@ -300,8 +300,8 @@ that crosses a threshold on such a store does not fail and does not lose the
 batch: the batch stays in the in-memory tail, where matches and counts see it
 like any appended row, and the call returns `Ok` with the store. Only the
 writer's own refusal is absorbed
-([`is_unwritable`](../core/src/error.rs#L105)): the
-[`PendingStore::create`](../core/src/io/pending.rs#L106) that finds, before a quad
+([`is_unwritable`](../core/src/error.rs#L114)): the
+[`PendingStore::create`](../core/src/io/pending.rs#L105) that finds, before a quad
 is gathered, that the file or its directory cannot be written
 (`PermissionDenied`, or a read-only filesystem). Any other failure of the
 compaction is returned, a permission error from later in the rewrite (a spill
@@ -313,7 +313,7 @@ open of the file and no rebuild (a debug-level log line says so), and every
 later append over the threshold retries the same way, folding the tail as soon
 as the file can be written again. An explicit `compact()` of such a store still
 fails with `PermissionDenied`: it is the call that reports why the tail is not
-being folded, and [`tail_len`](../core/src/store/mod.rs#L156) shows the tail
+being folded, and [`tail_len`](../core/src/store/mod.rs#L159) shows the tail
 growing. The tail then has no bound but memory, and every query mask-scans it,
 so a read-only store is for reading: append to a copy.
 
@@ -344,11 +344,11 @@ runs the mutation on the store the view came from.
 
 | Constant | Value | Defined in | Meaning |
 |---|---|---|---|
-| `TAIL_FLATTEN_FLOOR` | 1,024 | [`view/mod.rs`](../core/src/store/view/mod.rs#L559) | accreted tail chunks are folded into the flat prefix once their rows reach `max(flat_len, TAIL_FLATTEN_FLOOR)` |
-| `TAIL_MAX_CHUNKS` | 64 | [`view/mod.rs`](../core/src/store/view/mod.rs#L563) | the tail is flattened once it holds more chunks than this, whatever their row counts |
-| `AUTO_COMPACT_TAIL_FLOOR` | 4,096 | [`compaction.rs`](../core/src/store/write/compaction.rs#L173) | below this many tail rows `add_quads` never compacts |
-| `AUTO_COMPACT_BASE_RATIO` | 10 | [`compaction.rs`](../core/src/store/write/compaction.rs#L177) | compact once the tail reaches base / 10 |
-| `AUTO_COMPACT_TAIL_CAP` | 100,000 (= `DEFAULT_CHUNK_ROWS`) | [`compaction.rs`](../core/src/store/write/compaction.rs#L183) | compact once the tail could fill a builder chunk, however large the base |
+| `TAIL_FLATTEN_FLOOR` | 1,024 | [`view/mod.rs`](../core/src/store/view/mod.rs#L590) | accreted tail chunks are folded into the flat prefix once their rows reach `max(flat_len, TAIL_FLATTEN_FLOOR)` |
+| `TAIL_MAX_CHUNKS` | 64 | [`view/mod.rs`](../core/src/store/view/mod.rs#L594) | the tail is flattened once it holds more chunks than this, whatever their row counts |
+| `AUTO_COMPACT_TAIL_FLOOR` | 4,096 | [`compaction.rs`](../core/src/store/write/compaction.rs#L170) | below this many tail rows `add_quads` never compacts |
+| `AUTO_COMPACT_BASE_RATIO` | 10 | [`compaction.rs`](../core/src/store/write/compaction.rs#L174) | compact once the tail reaches base / 10 |
+| `AUTO_COMPACT_TAIL_CAP` | 100,000 (= `DEFAULT_CHUNK_ROWS`) | [`compaction.rs`](../core/src/store/write/compaction.rs#L180) | compact once the tail could fill a builder chunk, however large the base |
 
 ---
 

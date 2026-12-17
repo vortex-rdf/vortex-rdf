@@ -1,5 +1,5 @@
 //! The zone maps of a store file's code columns ([`ZoneMaps`]): one per
-//! table ([`FileTable`]) and `(s, p, o, g)` slot, each read from its zone
+//! table ([`StoreTable`]) and `(s, p, o, g)` slot, each read from its zone
 //! table on first use and kept with the file. Located runs check their rows
 //! against them, and a filter of code equalities takes the quad table's
 //! zones where every row holds every code from them.
@@ -11,47 +11,25 @@ use vortex_layout::segments::SegmentSource;
 
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::indexes::StoreTable;
 use crate::zone_stats::zone_map::ColumnZones;
 
-/// A table of a store file whose code columns' zone maps a read may ask for:
-/// the quad table, a copy index's child or a reference index's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FileTable {
-    Quads,
-    Posg,
-    Ospg,
-    RefP,
-    RefO,
-}
+/// Every table, in the order [`ZoneMaps`] keeps them: [`StoreTable`]'s own,
+/// which [`ZoneMaps::get`] indexes by.
+pub(crate) const TABLES: [StoreTable; 5] = [
+    StoreTable::Quads,
+    StoreTable::Posg,
+    StoreTable::Ospg,
+    StoreTable::RefP,
+    StoreTable::RefO,
+];
 
-impl FileTable {
-    /// Every table, in the order [`ZoneMaps`] keeps them.
-    pub(crate) const ALL: [FileTable; 5] = [
-        FileTable::Quads,
-        FileTable::Posg,
-        FileTable::Ospg,
-        FileTable::RefP,
-        FileTable::RefO,
-    ];
-
-    /// The index child holding the table, `None` for the quad table.
-    pub(crate) fn component(self) -> Option<&'static str> {
-        match self {
-            FileTable::Quads => None,
-            FileTable::Posg => Some("index:posg"),
-            FileTable::Ospg => Some("index:ospg"),
-            FileTable::RefP => Some("index:ref-p"),
-            FileTable::RefO => Some("index:ref-o"),
-        }
-    }
-}
-
-/// The layouts of every table's `(s, p, o, g)` code columns, in
-/// [`FileTable::ALL`] order; `None` for a column a table lacks (a reference
-/// child holds `g` alone).
+/// The layouts of every table's `(s, p, o, g)` code columns, in [`TABLES`]
+/// order; `None` for a column a table lacks (a reference child holds `g`
+/// alone).
 pub(crate) type TableColumns = [[Option<LayoutRef>; 4]; 5];
 
-/// The zone maps of a store file's code columns, per table ([`FileTable`])
+/// The zone maps of a store file's code columns, per table ([`StoreTable`])
 /// and `(s, p, o, g)` slot, each read from its zone table on first use
 /// ([`ColumnZones::read`]): `None` for a column the table lacks or one
 /// without exact zone bounds. A shared handle, as split tasks hold it past a
@@ -81,7 +59,7 @@ impl ZoneMaps {
     /// The zone map of `table`'s column at `slot`, read on first use.
     pub(crate) async fn get(
         &self,
-        table: FileTable,
+        table: StoreTable,
         slot: usize,
     ) -> Result<Option<Arc<ColumnZones>>> {
         let inner = &*self.0;
@@ -166,7 +144,7 @@ mod tests {
         let maps = ZoneMaps::new(native.zone_map_layouts(), source);
         let rec = Recorder::start();
         let (first, second) =
-            futures::join!(maps.get(FileTable::RefP, 3), maps.get(FileTable::RefP, 3));
+            futures::join!(maps.get(StoreTable::RefP, 3), maps.get(StoreTable::RefP, 3));
         let first = first.unwrap().expect("index:ref-p's g map");
         let second = second.unwrap().expect("index:ref-p's g map");
         assert!(Arc::ptr_eq(&first, &second), "the one map");
@@ -186,11 +164,11 @@ mod tests {
         let maps = ZoneMaps::new(native.zone_map_layouts(), source);
         let rec = Recorder::start();
         assert!(
-            maps.get(FileTable::RefP, 3).await.is_err(),
+            maps.get(StoreTable::RefP, 3).await.is_err(),
             "the failing read"
         );
         assert!(
-            maps.get(FileTable::RefP, 3).await.unwrap().is_some(),
+            maps.get(StoreTable::RefP, 3).await.unwrap().is_some(),
             "read again"
         );
         assert_eq!(rec.count(&Event::ZoneMapRead), 2, "two reads");

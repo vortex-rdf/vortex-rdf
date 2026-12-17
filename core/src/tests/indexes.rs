@@ -842,7 +842,7 @@ async fn test_in_memory_copy_index_serving() {
     // both read the matched quads, tombstones dropped. Their code read takes
     // the same path: the codes of the rows `quads()` reads, in its order, the
     // run's ids left pending.
-    let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
+    let quads = graph_modular_quads(3_600, 4, 3, 7, &[GraphName::DefaultGraph]);
     let store = built_store(
         quads.clone(),
         LayoutStrategy::Dictionary,
@@ -852,7 +852,7 @@ async fn test_in_memory_copy_index_serving() {
     // Quad 1 binds `p1` and `o1`: it is in both runs.
     let tombstoned = store.delete_quad(&quads[1]).await.unwrap();
     let o1 = plain_literal("o1");
-    for (object, width, point_read) in [(Some(&o1), 43, true), (None, 300, false)] {
+    for (object, width, point_read) in [(Some(&o1), 172, true), (None, 1_200, false)] {
         for (store, deleted) in [(&store, None), (&tombstoned, Some(1))] {
             let tag = format!("{width} rows, deleted {deleted:?}");
             let by_p = matched_view(store, None, Some(&p1), object, None).await;

@@ -1,5 +1,5 @@
 //! A chunk decode's hold on a [`FileBackedDict`]'s windows: the terms of a
-//! chunk's codes read in place, as a resident dictionary's cursor reads its
+//! chunk's codes read in place, as a resident dictionary's cursors read its
 //! chunks, each window taken once and held until the decode ends.
 
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use crate::error::{Result, VortexRdfError};
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
-use super::super::storage::{TermChunk, chunk_of};
+use super::super::storage::TermChunk;
 use super::super::term_dict::check_code;
 use super::cache::WindowCache;
 use super::{FileBackedDict, Windows};
@@ -31,6 +31,13 @@ pub(in crate::store::layouts::dictionary) struct HeldWindows<'a> {
     gave_up: bool,
 }
 
+/// One role's reads through a [`HeldWindows`], as a resident dictionary
+/// cursor reads its chunks: the scratch an FSST read decompresses into,
+/// whichever window it falls in.
+pub(in crate::store::layouts::dictionary) struct HeldCursor {
+    scratch: Vec<u8>,
+}
+
 impl FileBackedDict {
     /// A hold on this dictionary's windows for one chunk decode; `None` once
     /// a window read has had to wait ([`Windows::reads_wait`]).
@@ -50,22 +57,31 @@ impl FileBackedDict {
 }
 
 impl HeldWindows<'_> {
-    /// The term with `code`, decompressed into `scratch` from an FSST
-    /// window: an error when `code` is outside the dictionary, or when the
-    /// hold gives up on its window.
+    /// A cursor for one role's reads; a window is taken at the first read
+    /// that falls in it.
+    pub(in crate::store::layouts::dictionary) fn cursor(&self) -> HeldCursor {
+        HeldCursor {
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The term with `code`, read through `cursor`: decompressed into its
+    /// scratch from an FSST window. Each read finds its window afresh, as a
+    /// resident cursor's read finds its chunk. An error when `code` is
+    /// outside the dictionary, or when the hold gives up on its window.
     #[inline]
     pub(in crate::store::layouts::dictionary) fn str_at<'s>(
         &'s mut self,
         code: TermCode,
-        scratch: &'s mut Vec<u8>,
+        cursor: &'s mut HeldCursor,
     ) -> Result<&'s str> {
         let rank = check_code(code, self.dict.code_space)?;
-        let (w, local) = chunk_of(&self.dict.starts, rank);
+        let (w, local) = self.dict.starts.chunk_of(rank);
         if self.held[w].is_none() {
             self.take(w)?;
         }
         let chunk = self.held[w].as_deref().expect("window taken above");
-        Ok(trusted_str(chunk.bytes_into(local, scratch)))
+        Ok(trusted_str(chunk.bytes_into(local, &mut cursor.scratch)))
     }
 
     /// Whether the hold gave up on a window.

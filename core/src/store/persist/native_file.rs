@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vortex_array::ArrayRef;
-use vortex_array::expr::{BoundExpression, Expression, root, select};
 use vortex_error::VortexResult;
+use vortex_expr::{BoundExpression, Expression, root};
+use vortex_functions::expr::select;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::{Layout, LayoutReaderRef, LayoutRef};
 
@@ -22,7 +23,7 @@ use crate::io::file::{FileIdentity, OpenedFile};
 use crate::store::persist::open::{ComponentRoster, IndexChild};
 use crate::store::query::located::LocatedTables;
 use crate::store::schema;
-use crate::zone_stats::file_maps::{FileTable, TableColumns, ZoneMaps};
+use crate::zone_stats::file_maps::{TABLES, TableColumns, ZoneMaps};
 
 /// An opened native store file: the [`vortex_file::VortexFile`] plus its
 /// classified component roster and reader tree.
@@ -78,9 +79,9 @@ pub(crate) struct NativeStoreFile {
     /// The index components' chunk-probe handles, by component name and
     /// column, held and bounded as the quad table's are.
     component_chunks: ChunkMemo<String>,
-    /// The located-run tables' four code-column handles, resolved once (see
-    /// `located_tables`).
-    located: OnceLock<LocatedTables>,
+    /// The columns of the tables located runs read, each table resolved on
+    /// its first search (see `located_tables`).
+    located: LocatedTables,
     /// One bound tree per (scope, filter shape): see [`BoundExprMemo`].
     bound_exprs: Arc<BoundExprMemo>,
     /// Whether the file is read through a memory mapping, as the open found
@@ -244,7 +245,7 @@ impl NativeStoreFile {
             quad_chunks: ChunkMemo::default(),
             code_column_chunks: Default::default(),
             component_chunks: ChunkMemo::default(),
-            located: OnceLock::new(),
+            located: LocatedTables::default(),
             bound_exprs: Arc::new(BoundExprMemo::new()),
             mapped,
             identity,
@@ -336,9 +337,10 @@ impl NativeStoreFile {
         })
     }
 
-    /// The located-run tables' handles, built by `build` on first use.
-    pub(crate) fn located_tables(&self, build: impl FnOnce() -> LocatedTables) -> &LocatedTables {
-        self.located.get_or_init(build)
+    /// The columns of the tables located runs read, each table resolved on
+    /// its first search.
+    pub(crate) fn located_tables(&self) -> &LocatedTables {
+        &self.located
     }
 
     /// The quad table's natural splits, memoized. Shadows the inner file's
@@ -381,7 +383,7 @@ impl NativeStoreFile {
     /// The layouts of every table's code columns, as [`ZoneMaps`] reads
     /// them.
     pub(crate) fn zone_map_layouts(&self) -> TableColumns {
-        FileTable::ALL.map(|table| {
+        TABLES.map(|table| {
             schema::PRIMARY_COLUMNS
                 .map(|column| self.table_column_layout(table.component(), column))
         })
@@ -537,8 +539,7 @@ impl NativeStoreFile {
 mod tests {
     use super::*;
     use crate::store::persist::memo::BIND_MEMO_MAX;
-    use vortex_array::expr::{eq, get_item, lit, root};
-
+    use vortex_expr::{eq, get_item, lit, root};
     /// Chunk-probe handles are memoized, one per quad column and one per
     /// (index component, column): every call hands out the same handle, so
     /// the leaves it fetched stay probed between calls, and a column that

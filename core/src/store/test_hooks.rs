@@ -30,7 +30,7 @@ use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::{DictSnapshot, RowId, TermCode, VortexRdfStore};
+use crate::store::{DictSnapshot, RowId, Slot, TermCode, VortexRdfStore};
 
 pub(crate) use crate::store::view::{TAIL_FLATTEN_FLOOR, TAIL_MAX_CHUNKS};
 
@@ -155,6 +155,13 @@ override_hook! {
     /// `shared_quad_chunks`, the N-Triples/N-Quads export) hold at most
     /// `rows` rows a chunk, in place of the production cap.
     CHUNK_ROWS: usize, forced_chunk_rows, ForcedChunkRows;
+
+    /// While alive, this thread's reads of located rows read at most `rows`
+    /// rows point by point, in place of
+    /// [`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS):
+    /// a fixture too small for a run past the production cap still has runs
+    /// past this one.
+    POINT_CAP: usize, forced_point_cap, ForcedPointCap;
 
     /// While alive, this thread's reads decide their checked rows zone by
     /// zone (`true`) or row by row (`false`), whatever `VORTEX_RDF_ZONES`
@@ -426,11 +433,11 @@ impl VortexRdfStore {
             .map(|base| base.file.count(FileCounter::ColumnStreams))
     }
 
-    /// Whether this view's selection is pending with no serve plan to read
-    /// through: the state only a view built to be counted or windowed may be
-    /// in, and none a caller gets back is.
+    /// Whether this view defers an index run's ids with no serve plan to
+    /// read through: the state only a view built to be counted or windowed
+    /// may be in, and none a caller gets back is.
     pub(crate) fn debug_pending_without_plan(&self) -> bool {
-        self.quads.is_pending_without_plan()
+        self.quads.defers_run_without_plan()
     }
 
     /// The base columns with zone bounds, of an in-memory view; none for any
@@ -652,7 +659,7 @@ impl VortexRdfStore {
         let Prepared::Codes(mut codes) = self.layout.prepare_pattern(pattern).await? else {
             return Ok(None);
         };
-        subject_runs::locate_subject_run(file, &mut codes, subject).await
+        subject_runs::locate_subject_run(file, &mut codes, Slot::Term(subject)).await
     }
 
     /// The index-child run the reference index's file resolution locates for

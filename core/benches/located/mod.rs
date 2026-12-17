@@ -6,16 +6,14 @@
 //!
 //! **Checked runs** (`copy_*`, `ref_*`) are read as the Java binding reads
 //! them, with `countCodes`, `matchCodes` and `matchCodeChunks` (core's
-//! `count_code_pattern`, `match_code_pattern` and `match_code_chunks`), each
-//! pattern binding the graph after a free slot. On a mapped file a located run
-//! answers it: the run of the pattern's longest bound prefix in a sorted
-//! table, its rows checked against the graph, a path no other bench reaches.
-//! Loaded in memory, where no located run answers, the general match takes
-//! the run of the bound predicate or object in an index component and checks
-//! the graph inside the component, where the run's rows are contiguous: on
-//! the component's own `g` a zone at a time, by its zone map, not at the base
-//! rows the run lists. By copy, a window with a limit leaves the graph to the
-//! residual compare over the run's ids.
+//! `count_probe`, `probe_codes` and `probe_code_chunks` of a probe of codes), each
+//! pattern binding the graph after a free slot. A located run answers it, on
+//! a mapped file and loaded in memory alike: the run of the pattern's longest
+//! bound prefix in a sorted table, or of its bound predicate or object in a
+//! reference index, its rows checked against the graph a zone at a time, by
+//! the graph column's zone map, a path no other bench reaches. On a file the
+//! run reads its columns' chunk leaves; in memory the base's and the index
+//! components' probes, the graph zones those keep beside them.
 //!
 //! Two Dictionary files, one by copy and one by reference, hold the same
 //! quads: a run of [`CHECKED_RUN_ROWS`] rows (8 zones of 8,192) for each of
@@ -63,7 +61,9 @@ use std::sync::OnceLock;
 
 use futures::{StreamExt, stream};
 use oxrdf::{GraphName, NamedNode, Quad};
-use vortex_rdf_core::{CodePattern, LayoutStrategy, RawQuad, VortexRdfStore, io};
+use vortex_rdf_core::{
+    CodePattern, LayoutStrategy, Probe, QuadColumn, RawQuad, VortexRdfStore, io,
+};
 
 use crate::support::{Index, rt};
 use crate::{DictResidency, gathered_rows};
@@ -302,7 +302,7 @@ impl Run {
         }
     }
 
-    /// Whether a located run answers this run on its mapped file.
+    /// Whether a located run answers this run, on file and in memory.
     fn located(self) -> bool {
         matches!(
             self,
@@ -363,15 +363,15 @@ impl Run {
 /// One read of a run.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Read {
-    /// `count_code_pattern` (`countCodes`).
+    /// `count_probe` (`countCodes`).
     Count,
-    /// `match_code_pattern` of the first [`FIRST_PAGE_ROWS`] matches
+    /// `probe_codes` of the first [`FIRST_PAGE_ROWS`] matches
     /// (`matchCodes`).
     FirstPage,
-    /// `match_code_pattern` of [`PAGE_ROWS`] matches from the middle of the
+    /// `probe_codes` of [`PAGE_ROWS`] matches from the middle of the
     /// matches ([`Run::middle`]).
     MiddlePage,
-    /// Every chunk of `match_code_chunks`, [`PAGE_ROWS`] rows a chunk
+    /// Every chunk of `probe_code_chunks`, [`PAGE_ROWS`] rows a chunk
     /// (`matchCodeChunks`).
     Stream,
     /// `match_pattern`'s `size`.
@@ -509,22 +509,22 @@ impl Cell {
     /// This cell's code read of `pattern`.
     async fn code_rows(self, store: &VortexRdfStore, pattern: CodePattern) -> usize {
         match self.read {
-            Read::Count => {
-                let count = store.count_code_pattern(pattern).await.expect("count");
-                usize::try_from(count).expect("a count fits usize")
-            }
+            Read::Count => store
+                .count_probe(&Probe::from(pattern))
+                .await
+                .expect("count"),
             Read::FirstPage => {
-                let columns = store.match_code_pattern(pattern, 0, Some(FIRST_PAGE_ROWS));
-                columns.await.expect("window")[0].len()
+                let page = Probe::from(pattern).window(0, Some(FIRST_PAGE_ROWS));
+                store.probe_codes(&page).await.expect("window")[0].len()
             }
             Read::MiddlePage => {
-                let offset = self.run.middle();
-                let columns = store.match_code_pattern(pattern, offset, Some(PAGE_ROWS));
-                columns.await.expect("window")[0].len()
+                let page = Probe::from(pattern).window(self.run.middle(), Some(PAGE_ROWS));
+                store.probe_codes(&page).await.expect("window")[0].len()
             }
             Read::Stream => {
-                let chunks = store.match_code_chunks(pattern, PAGE_ROWS).await;
-                let mut chunks = chunks.expect("stream");
+                let probe = Probe::from(pattern);
+                let chunks = store.probe_code_chunks(&probe, &QuadColumn::ALL, PAGE_ROWS);
+                let mut chunks = chunks.await.expect("stream");
                 let mut rows = 0;
                 while let Some(chunk) = chunks.next().await {
                     rows += chunk.expect("chunk")[0].len();
@@ -571,14 +571,13 @@ fn locating() -> bool {
 
 /// Times `cell`'s read of a store opened before timing, once its query is
 /// resolved. The setup panics, naming the cell, unless the read returns the
-/// rows it should and, on a mapped file, a located run answers a checked
-/// run's pattern (unless `VORTEX_RDF_LOCATE=0` turns located runs off, as a
-/// measurement of the general match does).
+/// rows it should and a located run answers a checked run's pattern (unless
+/// `VORTEX_RDF_LOCATE=0` turns located runs off, as a measurement of the
+/// general match does).
 pub(crate) fn time(bencher: divan::Bencher, cell: Cell) {
     let store = rt().block_on(cell.residency.open(&cell.run.file().path()));
     let query = rt().block_on(cell.query(&store));
-    if let (DictResidency::FileBacked, true, Query::Codes(pattern)) =
-        (cell.residency, cell.run.located(), &query)
+    if let (true, Query::Codes(pattern)) = (cell.run.located(), &query)
         && locating()
     {
         let located = rt().block_on(store.locate_codes(*pattern, 0, Some(0)));

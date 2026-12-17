@@ -6,7 +6,6 @@
 
 use crate::error::{Result, VortexRdfError, path_error};
 use crate::io::file::FileIdentity;
-use crate::io::write::refuse_experimental_patches;
 
 /// A store file about to be written all-or-nothing: the path has been checked,
 /// the file that takes the bytes is open, and nothing has been built yet.
@@ -113,7 +112,6 @@ impl PendingStore {
         path: &std::path::Path,
         opened: Option<FileIdentity>,
     ) -> Result<Self> {
-        refuse_experimental_patches()?;
         let io_error = |what: &str, e: std::io::Error| path_error(what, path, e);
         // The refusal to write this path: an error like `io_error`'s, marked as
         // the writer's own (see `StoreNotWritable`).

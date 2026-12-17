@@ -66,6 +66,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use futures::future::try_join_all;
 use futures::{StreamExt, stream};
 use oxrdf::{NamedNode, NamedOrBlankNode};
 
@@ -340,6 +341,63 @@ fn decode_all_shared(bencher: divan::Bencher, cfg: &DecodeCfg) {
                 black_box(quads.len())
             })
         });
+}
+
+/// The stores [`full_scan`] reads: the Dictionary layout, which every binding
+/// suite's full scan reads too, on file and in memory.
+const FULL_SCAN_CONFIGS: &[DecodeCfg] = &[
+    DecodeCfg {
+        layout: Layout::Dictionary,
+        source: Source::File,
+    },
+    DecodeCfg {
+        layout: Layout::Dictionary,
+        source: Source::InMemory,
+    },
+];
+
+/// Every quad's four terms streamed a chunk at a time and each one read
+/// ([`scan_terms`]): the full scan the bindings' suites time (Java's
+/// `iterateQuads`, Python's `iter_quads`, JavaScript's `match()`), so the
+/// dashboard's throughput tiles read one contract on every tab. Warm: one
+/// store, scanned once untimed, then reused by every sample.
+#[divan::bench(args = FULL_SCAN_CONFIGS, sample_count = HEAVY_SAMPLES)]
+fn full_scan(bencher: divan::Bencher, cfg: &DecodeCfg) {
+    let store = make_store(cfg.source, cfg.layout, Index::None, bench_size());
+    assert_eq!(
+        scan_terms(&store),
+        bench_size(),
+        "a full scan reads every quad"
+    );
+    bencher.bench(|| scan_terms(&store));
+}
+
+/// [`full_scan`] on a store opened for each sample (untimed).
+#[divan::bench(args = FULL_SCAN_CONFIGS, sample_count = HEAVY_SAMPLES)]
+fn full_scan_cold(bencher: divan::Bencher, cfg: &DecodeCfg) {
+    let cfg = *cfg;
+    bencher
+        .with_inputs(|| make_store(cfg.source, cfg.layout, Index::None, bench_size()))
+        .bench_refs(|store| scan_terms(store));
+}
+
+/// The full scan's read: the store's quads as `shared_quad_chunks()` streams
+/// them, each term's length summed so every term is read, as the bindings'
+/// scans read theirs. Returns the rows read.
+fn scan_terms(store: &VortexRdfStore) -> usize {
+    rt().block_on(async {
+        let mut chunks = store.shared_quad_chunks();
+        let (mut rows, mut bytes) = (0, 0);
+        while let Some(chunk) = chunks.next().await {
+            for quad in chunk {
+                let quad = quad.expect("full scan");
+                bytes += quad.s.len() + quad.p.len() + quad.o.len() + quad.g.len();
+                rows += 1;
+            }
+        }
+        black_box(bytes);
+        rows
+    })
 }
 
 /// Export every quad as N-Quads into a `Vec` (`export_rdf`, behind the
@@ -667,7 +725,7 @@ fn narrow_keep_range(bencher: divan::Bencher, residency: &DictResidency) {
                 .await
                 .expect("keep");
             let columns = narrowed.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -695,7 +753,7 @@ fn narrow_keep_object_set(bencher: divan::Bencher, residency: &DictResidency) {
         rt().block_on(async {
             let kept = store.keep(QuadColumn::O, &keep).await.expect("keep");
             let columns = kept.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -725,7 +783,7 @@ fn narrow_keep_literal_objects(bencher: divan::Bencher, residency: &DictResidenc
                 .await
                 .expect("keep");
             let columns = kept.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -748,7 +806,7 @@ fn narrow_window(bencher: divan::Bencher, residency: &DictResidency) {
                 .await
                 .expect("window");
             let columns = windowed.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -811,7 +869,7 @@ fn probe_window(bencher: divan::Bencher, residency: &DictResidency) {
         rt().block_on(async {
             let view = store.run_probe(&probe).await.expect("run_probe");
             let columns = view.code_columns_gathered().await.expect("gather");
-            black_box(columns.map(|c| c[0].len()))
+            black_box(columns[0].len())
         })
     });
 }
@@ -897,9 +955,11 @@ fn narrow_encode_many(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
-/// A batch of 64 subject probes in one `match_many`, gathered: the
-/// nested-loop join's shape, where a file-backed store overlaps the probes'
-/// reads.
+/// A batch of 64 subject probes, each matched (`run_probe`) and the views
+/// joined concurrently, then gathered: the nested-loop join's shape, where a
+/// file-backed store overlaps the probes' reads. Named after the
+/// `match_many` call it timed until core dropped it, so its history carries
+/// on.
 #[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
 fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
     let store = open_dict_store(*residency, bench_size());
@@ -914,14 +974,12 @@ fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
         .collect();
     bencher.bench(|| {
         rt().block_on(async {
-            let views = store.match_many(&probes).await.expect("match_many");
+            let views = try_join_all(probes.iter().map(|probe| store.run_probe(probe)))
+                .await
+                .expect("run_probe");
             let mut rows = 0usize;
             for view in &views {
-                rows += view
-                    .code_columns_gathered()
-                    .await
-                    .expect("gather")
-                    .map_or(0, |c| c[0].len());
+                rows += view.code_columns_gathered().await.expect("gather")[0].len();
             }
             black_box(rows)
         })
@@ -1013,7 +1071,7 @@ const PYTHON_BATCH: usize = 65_536;
 /// The rows of `view`'s code columns, gathered: the bindings' `match_codes`.
 async fn gathered_rows(view: &VortexRdfStore) -> usize {
     let columns = view.code_columns_gathered().await.expect("gather");
-    columns.expect("a Dictionary view has code columns")[0].len()
+    columns[0].len()
 }
 
 /// The rows of `view`'s code chunks of `columns`, drained `batch` rows a chunk.
@@ -1188,7 +1246,8 @@ fn chunks_codes_cold(bencher: divan::Bencher, columns: &ChunkColumns) {
 // predicate-bound (`P`) view of the Group 2 by-copy Dictionary store, whose
 // rows are one run of `index:posg`. Each cell is one read of that view: a
 // window near its start and a deep one, a keep of a sparse and of a dense set
-// of objects, the sparse keep's count, four partitions, the code-chunk stream
+// of objects, a keep of a few subjects, the sparse keep's count, four
+// partitions, the code-chunk stream
 // at the Python binding's default batch and at a small one, and (reused only)
 // the decoded quads. Every view a read returns is gathered
 // (`code_columns_gathered`), as the bindings' `match_codes` reads it.
@@ -1210,6 +1269,9 @@ enum ServedRead {
     KeepSparse,
     /// `keep` of the lower half of the objects' code range.
     KeepDense,
+    /// `keep` of 11 of the view's subjects, spread over them: the shape a
+    /// hash join's build side pushes into a predicate's scan.
+    KeepSubjects,
     /// The sparse keep's `size`.
     CountKeep,
     /// `partitions(4)`, each gathered.
@@ -1229,6 +1291,7 @@ impl fmt::Debug for ServedRead {
             Self::DeepWindow => "deep_window",
             Self::KeepSparse => "keep_sparse",
             Self::KeepDense => "keep_dense",
+            Self::KeepSubjects => "keep_subjects",
             Self::CountKeep => "count_keep",
             Self::Partitions => "partitions",
             Self::Chunks => "chunks",
@@ -1245,6 +1308,7 @@ const SERVED_REUSED_READS: &[ServedRead] = &[
     ServedRead::DeepWindow,
     ServedRead::KeepSparse,
     ServedRead::KeepDense,
+    ServedRead::KeepSubjects,
     ServedRead::CountKeep,
     ServedRead::Partitions,
     ServedRead::Chunks,
@@ -1266,16 +1330,25 @@ enum ServedMatch {
 }
 
 /// What a served read needs besides its view, derived once, untimed, from the
-/// view: its row count and the two keeps.
+/// view: its row count and the keeps.
 struct ServedInputs {
     rows: usize,
     sparse: vortex_rdf_core::Keep,
     dense: vortex_rdf_core::Keep,
+    subjects: vortex_rdf_core::Keep,
 }
 
 /// `view` kept to the rows whose object `keep` admits.
 async fn kept_objects(view: &VortexRdfStore, keep: &vortex_rdf_core::Keep) -> VortexRdfStore {
     view.keep(QuadColumn::O, keep).await.expect("keep")
+}
+
+/// Every `step`th of `codes`, sorted and each once, as a set keep.
+fn spread_keep(mut codes: Vec<vortex_rdf_core::TermCode>, step: usize) -> vortex_rdf_core::Keep {
+    codes.sort_unstable();
+    codes.dedup();
+    let step = (codes.len() / step).max(1);
+    vortex_rdf_core::Keep::set(codes.into_iter().step_by(step))
 }
 
 impl ServedRead {
@@ -1289,6 +1362,13 @@ impl ServedRead {
             }
             Self::KeepSparse => gathered_rows(&kept_objects(view, &inputs.sparse).await).await,
             Self::KeepDense => gathered_rows(&kept_objects(view, &inputs.dense).await).await,
+            Self::KeepSubjects => {
+                let kept = view
+                    .keep(QuadColumn::S, &inputs.subjects)
+                    .await
+                    .expect("keep");
+                gathered_rows(&kept).await
+            }
             Self::CountKeep => {
                 let kept = kept_objects(view, &inputs.sparse).await;
                 kept.size().await.expect("size")
@@ -1334,7 +1414,6 @@ fn served_read(
     let view = rt().block_on(view_of());
     let inputs = rt().block_on(async {
         let columns = view.code_columns_gathered().await.expect("gather");
-        let columns = columns.expect("a Dictionary view has code columns");
         let mut objects: Vec<TermCode> = columns[2].iter().copied().collect();
         objects.sort_unstable();
         objects.dedup();
@@ -1342,6 +1421,7 @@ fn served_read(
             rows: view.size().await.expect("size"),
             sparse: Keep::set(objects.iter().step_by((objects.len() / 16).max(1)).copied()),
             dense: Keep::range(objects[0]..objects[objects.len() / 2]),
+            subjects: spread_keep(columns[0].iter().copied().collect(), 11),
         }
     });
     let rows = rt().block_on(read.rows(&view, &inputs));
@@ -1387,11 +1467,11 @@ served_reads!(
 // Groups 4f-4j — LOCATED READS (checked runs and graph-bound general matches)
 //
 // One parameterized group, its cells listed and documented in `located/`: a
-// checked run's code reads (`countCodes`, `matchCodes`, `matchCodeChunks`) on
-// a mapped file, by copy or by reference, where a located run answers them,
-// and on the file loaded in memory, where the index run is checked inside its
-// component; and a graph-bound general match's counts, rows and middle page
-// over zones that each hold a few graphs, or one graph whole.
+// checked run's code reads (`countCodes`, `matchCodes`, `matchCodeChunks`),
+// by copy or by reference, which a located run answers on a mapped file and
+// on the file loaded in memory alike; and a graph-bound general match's
+// counts, rows and middle page over zones that each hold a few graphs, or one
+// graph whole.
 // ══════════════════════════════════════════════════════════════════════════
 
 #[divan::bench(args = located::cells(), sample_count = QUERY_SAMPLES)]

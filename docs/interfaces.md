@@ -15,12 +15,12 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L85), [`code_chunks`](../core/src/store/read/chunks.rs#L121) |
-| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L160), [`index_components`](../core/src/store/read/metadata.rs#L232), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L193)), see [matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle) |
-| Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `match_many` — [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L149), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
-| A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L80) ([§6](#6-a-store-file-through-vortexs-reader)) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L90), [`code_chunks`](../core/src/store/read/chunks.rs#L130) |
+| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L162), [`index_components`](../core/src/store/read/metadata.rs#L236), [`partitions`](../core/src/store/query/partitions.rs#L29) |
+| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L196)), see [matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle) |
+| Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L149), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L275) |
+| A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
 
 ---
 
@@ -72,29 +72,41 @@ split at its mask. The streams read such a view the same way, a split at a
 time as they are pulled. The chunk stream is the form for a match consumed
 incrementally or of unknown size, and the bindings reach it through
 `match_code_chunks` (Python) and `matchCodeChunks` (JS and Java), and
-Java's `iterateQuads`, Python's `iter_quads` and JS's `match()` as terms, a
-chunk decoded at a time. A Python `match_codes` call given a cancel token
-returns its result when its gather completes before the cancel is observed,
-and raises `Cancelled` when the token is cancelled before the call or while
-the call waits for data.
+Java's `iterateQuads`, Python's `iter_quads` and `match_column_chunks` and
+JS's `match()` as terms, a chunk decoded at a time. A Python `match_codes`
+or Java `matchCodes` call given a cancel token returns its result when its
+gather completes before the cancel is observed, and raises `Cancelled`
+(Java: `CancellationException`) when the token is cancelled before the
+call or while the call waits for data; both bindings race their tokens, and
+run their batches of probes, through core's `blocking` module (the
+`blocking` feature).
 
-A `CodePattern` streams through
-[`match_code_chunks`](../core/src/store/query/located/mod.rs#L159):
-`match_code_pattern`'s rows in its order, as chunks of all four code
-columns. A located run that answers the pattern is read a block of
-`batch_rows` of its rows at a time, the rows each block keeps checked as it
-is read, so the run is read once and the stream holds only its place in it;
-any other pattern streams the general match's `code_chunks`. Java's
-`matchCodeChunks` is built on it. Two calls let a binding build its own
-chunked read of a pattern:
-[`code_probe`](../core/src/store/query/located/mod.rs#L187) turns a `CodePattern` into
-the `Probe` that `match_code_pattern` runs when no located run answers it
-(`None` when no quad can match), for `run_probe` and then `code_chunks`;
-and [`decode_row_chunk`](../core/src/store/read/chunks.rs#L148) decodes one of
-a string layout's `row_chunks` into `SharedQuad`s, each distinct term of the
-chunk once, as `shared_quads_vec` decodes it (a Dictionary store's chunks
-hold codes, which `dict_reader` decodes). Java's `iterateQuads` is built on
-the second for a store without a dictionary.
+A `Probe` binds each position to a term or to its code (`Slot`; a
+`CodePattern` converts to a probe of codes, and
+[`Probe::from_slots`](../core/src/store/query/batch.rs#L107) parses one
+from the spelled terms and codes the bindings take), and streams through
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L373):
+`probe_codes`' rows in its order, as chunks of the code columns asked for.
+A probe with no keep that a located run answers (its terms looked up as
+codes first, on a store whose rows are all in its term dictionary) reads a
+block of `batch_rows` of the run's rows at a time, the rows each block
+keeps checked as it is read, so the run is read once up to the window's
+last row and the stream holds only its place in it; any other probe
+streams its view's `code_chunks`. Every binding's code chunks are built on
+it (`match_code_chunks`, `matchCodeChunks`).
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L421) reads a probe of
+any store in chunks (`QuadRows`): a store whose rows are all in its
+dictionary as code columns beside the `DictReader` that spells them, any
+other as `SharedQuad`s, each chunk of its
+view's `row_chunks` decoded by
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L157), each distinct
+term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
+store's chunks hold codes, which `dict_reader` decodes). The bindings'
+chunked term reads are built on it (Java's `iterateQuads`, Python's
+`iter_quads` and `match_column_chunks`, JS's `match()`), and their whole
+term reads on `probe_rows` (Java's `quads`, Python's `get_quads` and
+`match_columns`, JS's `getQuads`), the same rows read whole, which takes a
+short match faster than chunks do.
 
 **To Arrow.** vortex converts a chunk through its own session:
 `vortex_session().arrow().execute_arrow(chunk, None, &mut ctx)` (the
@@ -163,12 +175,12 @@ is the one way it fails.
 
 | Field | Meaning |
 |---|---|
-| `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view, and every file view without a pending filter except one whose index run is unread and of unknown width or under tombstones; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter has yet to test, or an unread index run's width, or the base's rows when that width is unknown. The tail's live rows count in both. |
+| `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare still to run, and every file view without a pending filter except one whose index run is unread and of unknown width or under tombstones; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter or compare has yet to test (their live rows under tombstones), or an unread index run's width, or the base's rows when that width is unknown. The tail's live rows count in both. |
 | `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort and the view reads no tail row. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and on file `?p?g`) and for its windows, keeps, partitions and chained matches; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), a served one's index order being base order within its bound terms. `None` for a view that reads tail rows (they follow the base in append order). |
 | `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a tombstone-free contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). |
-| `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. |
+| `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. A view whose filter or compare is pending reads as the rows it tests. |
 | `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. |
-| `pending_filter` | Whether every read runs a pushed-down file filter. A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
+| `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
 | `tombstones`, `tail_rows` | Rows tombstoned in the base (never counted) and live rows in the append tail (counted, read last). |
 | `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots-and-mutation)). |
 
@@ -200,7 +212,7 @@ Everything in [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern)
 is the engine's pushdown vocabulary: `keep`/`keep_many` (a code set or range
 per column, applied through the store's probes, zone maps or a scan
 conjunct), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
-reading past the answer), `match_many`/`count_many` (a batch of probes;
+reading past the answer), `count_many` (a batch of probes counted;
 `run_probe`/`count_probe` for one), and the dictionary handle's
 `encode_many`, `prefix_range`, `filter_codes` and `kind_ranges`.
 `encode_many` looks its terms up in byte order, each search running only
@@ -220,8 +232,9 @@ predicate's `filter_codes` passes, a namespace's `prefix_range`), apply
 ([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
 
 An engine that already holds term codes, as a nested-loop join's
-per-binding probe does, asks `count_code_pattern(CodePattern)` and
-`match_code_pattern(CodePattern, offset, limit)`. When the bound codes are a
+per-binding probe does, asks `count_probe` and `probe_codes` of a probe of
+those codes (`Probe::from(CodePattern)`, windowed by `window(offset,
+limit)`). When the bound codes are a
 prefix of a sorted table's key order (the quad table's `(s, p, o, g)`, the
 copy index's `index:posg` `(p, o, s, g)` or `index:ospg` `(o, s, p, g)`),
 one located run answers the match's size and the window's code columns, with
@@ -239,9 +252,14 @@ subject-sorted quad table (below) is read instead unless a shorter
 reference run answers in its place, so `s?o` reads the subject's few rows
 rather than a common object's many, and a rare object's few rather than a
 hub subject's many.
-Any other pattern goes through the general match of the codes' terms. Which of the two answers depends on the
-store and the pattern alone, so every window of one pattern comes in the
-same order. A code in a position its term kind cannot take matches nothing.
+A probe that binds terms, alone or beside codes, takes the same run with
+no keep, after one dictionary search per term, on a store whose rows are
+all in its term dictionary; a term the dictionary lacks matches nothing.
+Any other probe goes through the general match, a code slot taken as its
+own resolution (no dictionary search). Which of the two answers depends on
+the store and the probe alone, so every window of one probe comes in the
+same order. A code past the dictionary, or one no quad holds at its
+position, matches nothing.
 
 Bound slots that are no such prefix, a bound slot after a free one
 (`(? p o g)` on `index:posg`, `(s p ? g)` or `(s ? o ?)` on the quad table),
@@ -260,7 +278,9 @@ reading no rows either way, and checks its rows when two are; a window finds
 its first zone from those counts and reads from there. A graph column
 records each zone's graphs with their rows up to 16 of them (files written
 since the `vortexrdf 2026.11.0` edition); a zone of more, or a file written
-before, keeps its bounds alone.
+before, keeps its bounds alone. In memory the zone maps are those kept
+beside the base, of its quad columns, and beside each index component, of
+its graph column; a check of an index's other columns is made row by row.
 A run shorter than a zone checks its few rows directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
 only when a read needs them: a first window that the run's first 4,096 rows
@@ -279,7 +299,8 @@ checks every row instead, and leaves the general match's zone pruning to the
 bounds, without the recorded graphs.
 With `VORTEX_RDF_COUNTERS=1` the engine counters count a located run's
 decisions, not the general match's or the residual compare's: the slots the
-footer settles (`zone_column`), the zones settled none and all (`zone_none`,
+whole-column bounds settle (`zone_column`: a file's footer, an in-memory
+base's zone maps), the zones settled none and all (`zone_none`,
 `zone_all`), the mixed zones counted from their recorded graphs
 (`zone_recorded`) or on their encoding (`zone_counted`) and the rows read to
 check (`check_read`: a run's span at its first check, the rows kept so far at
@@ -287,8 +308,12 @@ each later one, and a reference run's rows at the quad table), each with its
 rows.
 
 `locate_codes(CodePattern, offset, limit)` is the located run alone: it
-answers only a whole file-backed Dictionary store (no tail, tombstones or
-narrowing) and returns `None` otherwise.
+answers only a whole Dictionary store (no tail, tombstones or narrowing),
+mapped from a file or held in memory, and returns `None` otherwise. Both
+locate the same run, so a store answers a pattern with the same rows in the
+same order however it was opened; in memory the run reads the base's and the
+index components' probes, and builds without the `file-io` feature (wasm)
+locate in memory as native ones do.
 
 ## 5. Snapshots and mutation
 
@@ -327,14 +352,14 @@ valid.
 
 ## 6. A store file through vortex's reader
 
-[`vortex_session`](../core/src/lib.rs#L80) holds this crate's store layout,
+[`vortex_session`](../core/src/lib.rs#L82) holds this crate's store layout,
 encodings and write editions. vortex's own reader opens a store file through
 it, and the file scans as the quad table: the root hands its dtype, row
 count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) decodes.
 That is the file's base alone: a view's narrowing, tombstones and tail live
 in the store, and its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion
@@ -346,7 +371,8 @@ integration can register the file through vortex's own data source over it
 
 | Concern | File |
 |---|---|
-| `count_code_pattern`, `match_code_pattern`, `match_code_chunks`, `code_probe`, `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
+| `Probe`, `count_probe`, `probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
+| `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
 | `row_chunks`, `code_chunks`, `decode_row_chunk` | [`core/src/store/read/chunks.rs`](../core/src/store/read/chunks.rs) |
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |
 | `partitions` | [`core/src/store/query/partitions.rs`](../core/src/store/query/partitions.rs) |

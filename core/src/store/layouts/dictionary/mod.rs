@@ -4,14 +4,17 @@
 //! decodes chunks, [`ingest`] collects and interns terms at build time,
 //! [`storage`] holds a resident dictionary's terms and reads and writes the
 //! `dictionary` child, [`term_dict`] is the frozen dictionary,
-//! [`file_backed`] reads the terms from the file on demand, [`handles`] is
-//! the residency seam and the public handles, [`predicates`] evaluates
+//! [`file_backed`] reads the terms from the file on demand,
+//! [`window_search`] is the term lookup both residencies run, [`handles`]
+//! is the residency seam and the public handles, [`predicates`] evaluates
 //! term predicates on spellings, and [`sharing`] finds a run of codes'
-//! distinct ones for a binding's decode.
+//! distinct ones for a binding's decode. [`decode_terms`] reads codes as the
+//! oxrdf terms their spellings name, on either handle.
 //!
 //! [`LayoutStrategy::Dictionary`]: super::LayoutStrategy::Dictionary
 
 mod codec;
+mod decode_terms;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_backed;
 mod handles;
@@ -20,12 +23,13 @@ pub mod predicates;
 mod sharing;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
+mod window_search;
 
-#[cfg(feature = "file-io")]
-pub(crate) use self::codec::decode_file_backed;
 pub(crate) use self::codec::{
-    DecodeRows, QuadCodes, build_code_chunk, decode_resident, encode_quads,
+    DecodeRows, QuadCodes, build_code_chunk, decode_resident, decode_resident_codes, encode_quads,
 };
+#[cfg(feature = "file-io")]
+pub(crate) use self::codec::{decode_file_backed, decode_file_backed_codes};
 #[cfg(feature = "file-io")]
 pub(crate) use self::file_backed::FileBackedDict;
 pub(crate) use self::handles::DictAccess;

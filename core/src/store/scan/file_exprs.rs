@@ -8,11 +8,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldName;
-use vortex_array::expr::forms::conjuncts;
-use vortex_array::expr::{Expression, and_collect, eq, get_item, lit, root};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray as _};
 use vortex_buffer::Buffer;
+use vortex_expr::forms::conjuncts;
+use vortex_expr::{Expression, and_collect, eq, get_item, lit, root};
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::array::named_struct;
@@ -105,16 +105,16 @@ impl CodeEqs {
     /// term equalities): such a filter cannot be applied as per-row equality
     /// tests.
     pub(crate) fn of(filter: &Expression) -> Option<Self> {
-        use vortex_array::scalar_fn::fns::binary::Binary;
-        use vortex_array::scalar_fn::fns::get_item::GetItem;
-        use vortex_array::scalar_fn::fns::literal::Literal;
-        use vortex_array::scalar_fn::fns::operators::Operator;
+        use vortex_array::scalar_fn::builtin::compare::Compare;
+        use vortex_array::scalar_fn::builtin::get_item::GetItem;
+        use vortex_array::scalar_fn::builtin::literal::Literal;
+        use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 
         let pairs = conjuncts(filter)
             .iter()
             .map(|c| {
-                let op = c.as_opt::<Binary>()?;
-                if *op != Operator::Eq {
+                let op = c.as_opt::<Compare>()?;
+                if op.operator() != CompareOperator::Eq {
                     return None;
                 }
                 let field = c.child(0).as_opt::<GetItem>()?;
@@ -209,49 +209,42 @@ impl CodeEqs {
         Ok(named_struct(columns, children, len)?.into_array())
     }
 
-    /// The `(s, p, o, g)` code columns of `kept` rows: each pinned one its
-    /// code repeated, each other one its buffer among `codes`, read in
-    /// `read_columns`' order.
-    pub(crate) fn fill_codes(
+    /// The code buffers of `columns`, in order, of `kept` rows read as
+    /// `read_columns` lists them ([`columns_to_read`](Self::columns_to_read)),
+    /// `codes` their buffers in that order: a pinned column its code
+    /// repeated, any other its read buffer.
+    pub(crate) fn fill_code_columns(
         &self,
         read_columns: &[&'static str],
-        mut codes: Vec<Buffer<TermCode>>,
+        codes: Vec<Buffer<TermCode>>,
         kept: usize,
-    ) -> Result<[Buffer<TermCode>; 4]> {
-        use crate::store::schema::{COL_G, COL_O, COL_P, COL_S};
-
-        let mut column = |name: &str| match self.code(name) {
-            Some(code) => Some(Buffer::full(code, kept)),
-            None => {
-                let at = read_columns.iter().position(|&c| c == name)?;
-                codes.get_mut(at).map(std::mem::take)
-            }
-        };
-        let filled = (|| {
-            Some([
-                column(COL_S)?,
-                column(COL_P)?,
-                column(COL_O)?,
-                column(COL_G)?,
-            ])
-        })();
-        filled.ok_or_else(|| {
-            let missing = [COL_S, COL_P, COL_O, COL_G]
-                .into_iter()
-                .find(|&name| self.code(name).is_none() && !read_columns.contains(&name))
-                .unwrap_or_default();
-            VortexRdfError::InvalidOperation(format!(
-                "a read neither read nor pinned the {missing} column"
-            ))
-        })
+        columns: &[&str],
+    ) -> Result<Vec<Buffer<TermCode>>> {
+        if self.is_empty() && read_columns == columns {
+            return Ok(codes);
+        }
+        columns
+            .iter()
+            .map(|&name| match self.code(name) {
+                Some(code) => Ok(Buffer::full(code, kept)),
+                None => read_columns
+                    .iter()
+                    .position(|&c| c == name)
+                    .and_then(|at| codes.get(at).cloned())
+                    .ok_or_else(|| {
+                        VortexRdfError::InvalidOperation(format!(
+                            "a read neither read nor pinned the {name} column"
+                        ))
+                    }),
+            })
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex_array::expr::and;
-
+    use vortex_expr::and;
     /// Only a conjunction of `field == literal` over root fields decodes to
     /// `(column, code)` pairs; any other shape declines.
     #[test]

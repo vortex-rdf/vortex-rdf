@@ -338,7 +338,7 @@ async fn test_chunks_in_memory_match_gathered() {
             let exact = assert_chunks_match(&view, &tag).await;
             assert!(exact, "{tag}: exact in memory");
         }
-        let [s, ..] = store.code_columns_gathered().await.unwrap().unwrap();
+        let [s, ..] = store.code_columns_gathered().await.unwrap();
         let mut chunks = store.code_chunks(&[QuadColumn::S], usize::MAX).unwrap();
         let chunk = chunks.next().await.unwrap().unwrap();
         assert!(chunks.next().await.is_none(), "one chunk under the cap");
@@ -513,8 +513,8 @@ async fn test_chunks_file_backed_match_gathered() {
     );
 }
 
-/// A file view of exact ids past the point-read cap and sparse in their
-/// split — every 20th subject of 20,000 — is read by taking its ids, as the
+/// A file view of more exact ids than a file reads point by point, sparse in
+/// their split — every 20th subject of 20,000 — is read by taking its ids, as the
 /// whole-view gather is, one chunk's ids per take: at 256 rows a chunk each
 /// export's first pull takes one window of its 1,000 ids through the chunk
 /// probes and the whole stream four, and the exports answer the codes of

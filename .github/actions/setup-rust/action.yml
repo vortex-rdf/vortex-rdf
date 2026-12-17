@@ -25,7 +25,7 @@ runs:
     # The action's ref is the toolchain: dtolnay/rust-toolchain keeps one ref
     # per Rust release, and installs it as the job's default toolchain.
     - id: toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@1.100.1
       with:
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}

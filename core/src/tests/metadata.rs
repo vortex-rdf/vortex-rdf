@@ -311,9 +311,11 @@ async fn test_view_statistics_in_memory() {
 /// and a pending run's ids are unread, when the run's width bounds it; a
 /// pushed-down equality bounds its column by its code, and a served match
 /// names the index child serving it. Every open of a file describes its views
-/// as the file's own.
+/// as the file's own. Read under a point-read cap of 256 rows, past which
+/// the fixture's 600-row predicate runs are wide: their ids stay pending.
 #[tokio::test]
 async fn test_view_statistics_file_backed() {
+    let _cap = crate::store::test_hooks::ForcedPointCap::set(256);
     let quads = fixture_quads();
     let stores = file_stores().await;
     for fixture in &stores {

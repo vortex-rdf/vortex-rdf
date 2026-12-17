@@ -468,11 +468,9 @@ impl ColumnChunks {
 
     /// Exact values at global `rows`, in their order: each chunk leaf holding
     /// some of them fetched (and cached) once for the rows that follow one
-    /// another in it, and each run of consecutive rows read in one pass
-    /// through the leaf's probe ([`SortedProbe::read_into`]), a lone row
-    /// point-read, where [`Self::value_at`] finds a row's leaf and reads it
-    /// alone. Needs no sort order. `Ok(None)` when a leaf the rows reach
-    /// declines the probe.
+    /// another in it, and those rows read through the leaf's probe as
+    /// [`SortedProbe::read_at`] reads them. Needs no sort order. `Ok(None)`
+    /// when a leaf the rows reach declines the probe.
     ///
     /// # Panics
     /// Panics if a row is `>= self.row_count()`.
@@ -482,9 +480,6 @@ impl ColumnChunks {
         source: &Arc<dyn SegmentSource>,
         session: &VortexSession,
     ) -> VortexResult<Option<Vec<u64>>> {
-        if let [row] = rows {
-            return Ok(self.value_at(*row, source, session).await?.map(|v| vec![v]));
-        }
         let mut values = vec![0; rows.len()];
         let mut i = 0;
         while i < rows.len() {
@@ -496,19 +491,13 @@ impl ColumnChunks {
             let Some(probe) = self.chunk_probe(idx, source, session).await? else {
                 return Ok(None);
             };
-            let probe = probe.probe();
-            while i < end {
-                let run = crate::consecutive_run(&rows[i..end], |row| row + 1);
-                // The local row is below the leaf's row count, which its fetch
-                // checked fits a `usize`.
-                let local = (rows[i] - leaf.row_offset) as usize;
-                if run == 1 {
-                    values[i] = probe.value_at(local);
-                } else {
-                    probe.read_into(local, &mut values[i..i + run]);
-                }
-                i += run;
-            }
+            read_leaf_rows(
+                probe.probe(),
+                leaf.row_offset,
+                &rows[i..end],
+                &mut values[i..end],
+            );
+            i = end;
         }
         Ok(Some(values))
     }
@@ -519,6 +508,12 @@ impl ColumnChunks {
     /// those leaves are fetched and cached. A leaf whose encoding declines
     /// the probe is taken from all the same.
     ///
+    /// Rows inside one leaf come back as the leaf's take, still to decode.
+    /// Rows spanning leaves come back as one part per leaf, each decoded
+    /// already: decoding a chunk of takes appends every part to one builder,
+    /// which decodes the whole leaf behind a part before it gathers the
+    /// part's rows, where a part decoded on its own decodes only its rows.
+    ///
     /// # Panics
     /// Panics if a row is `>= self.row_count()`.
     pub async fn take(
@@ -527,6 +522,7 @@ impl ColumnChunks {
         source: &Arc<dyn SegmentSource>,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
+        use vortex_array::Canonical;
         use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 
         let mut parts = Vec::new();
@@ -543,10 +539,15 @@ impl ColumnChunks {
             parts.push(array.take(offsets.into_array())?);
             rest = &rest[inside..];
         }
-        Ok(match parts.len() {
-            1 => parts.pop().vortex_expect("one part"),
-            _ => ChunkedArray::try_new(parts, self.dtype.clone())?.into_array(),
-        })
+        if parts.len() == 1 {
+            return Ok(parts.pop().vortex_expect("one part"));
+        }
+        let mut ctx = session.create_execution_ctx();
+        let parts = parts
+            .into_iter()
+            .map(|part| Ok(part.execute::<Canonical>(&mut ctx)?.into_array()))
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(ChunkedArray::try_new(parts, self.dtype.clone())?.into_array())
     }
 
     /// How many of the values at `rows` (absolute) equal `needle`: each leaf
@@ -698,25 +699,36 @@ impl LeafRows<'_> {
             .read_into((first - self.row_offset) as usize, out);
     }
 
-    /// The values at the absolute `rows`, in their order, into `out`: each
-    /// run of consecutive rows read in one pass ([`Self::read_into`]), a lone
-    /// row point-read.
+    /// The values at the absolute `rows`, in their order, into `out`, read
+    /// through the leaf's probe as [`SortedProbe::read_at`] reads them.
     ///
     /// # Panics
     /// Panics if a row is outside the window or `out` is not as long as
     /// `rows`.
     pub fn values_at(&self, rows: &[u64], out: &mut [u64]) {
-        assert_eq!(rows.len(), out.len(), "one value per row");
-        let mut i = 0;
-        while i < rows.len() {
-            let run = crate::consecutive_run(&rows[i..], |row| row + 1);
-            if run == 1 {
-                out[i] = self.value_at(rows[i]);
-            } else {
-                self.read_into(rows[i], &mut out[i..i + run]);
-            }
-            i += run;
+        let window = self.rows();
+        if let Some(row) = rows.iter().find(|row| !window.contains(row)) {
+            panic!("row {row} outside the window {window:?}");
         }
+        read_leaf_rows(self.probe, self.row_offset, rows, out);
+    }
+}
+
+/// The values at the absolute `rows` of a chunk leaf starting at row
+/// `row_offset`, in their order, into `out`: [`SortedProbe::read_at`] at the
+/// rows' local indices, gathered onto the stack for up to 256 rows. Requires
+/// every row inside the leaf, whose fetch checked its row count fits a
+/// `usize`.
+fn read_leaf_rows(probe: &SortedProbe<'_>, row_offset: u64, rows: &[u64], out: &mut [u64]) {
+    let local = |row: &u64| (row - row_offset) as usize;
+    if rows.len() <= 256 {
+        let mut indices = [0usize; 256];
+        for (index, row) in indices.iter_mut().zip(rows) {
+            *index = local(row);
+        }
+        probe.read_at(&indices[..rows.len()], out);
+    } else {
+        probe.read_at(&rows.iter().map(local).collect::<Vec<_>>(), out);
     }
 }
 

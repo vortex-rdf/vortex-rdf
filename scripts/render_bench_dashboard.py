@@ -363,6 +363,8 @@ def load_suite(path, stage):
         per library's on-disk artifact; `bytes` is null for a store that lives
         only in memory.
       - `provenance` (JavaScript, Python, Java): the suite's own provenance line.
+      - `host` (JavaScript, Python, Java): the runner, `{cpu, threads}`, which
+        the tab's timed tiles name beside their figures.
       - `failures` (JavaScript, Java): the phases a worker could not measure.
       - `config`: the dataset sizes and iteration counts the run used.
 
@@ -379,7 +381,8 @@ def load_suite(path, stage):
             raise SuiteError(f"cannot read {path} ({e}) -- {rerun}.") from None
         if not isinstance(data, dict):
             raise SuiteError(f"{path} holds a JSON {type(data).__name__}, not a results object -- {rerun}.")
-    defaults = {"results": [], "provenance": "", "memory": [], "failures": [], "sizes": [], "config": {}}
+    defaults = {"results": [], "provenance": "", "host": None, "memory": [], "failures": [], "sizes": [],
+                "config": {}}
     return {key: data.get(key, default) for key, default in defaults.items()}
 
 
@@ -431,11 +434,13 @@ def main():
     for rows in (results, compare["results"], js["results"], py["results"], java["results"]):
         normalize_durations(rows)
 
-    # The template's placeholders, each filled with its value as JSON.
+    # The template's placeholders, each filled with its value as JSON. The
+    # Rust tab's host measured both of its suites (they share a runner).
+    host = parse_machine(bench_text)
     values = {
         "__BENCH_DATA__": results,
-        "__PROVENANCE__": build_provenance(results, timer_precision, quads, args.rust_log,
-                                           parse_machine(bench_text)),
+        "__PROVENANCE__": build_provenance(results, timer_precision, quads, args.rust_log, host),
+        "__RUST_HOST__": host,
         "__RUST_CONFIG_DATA__": {"benchSize": quads, "dataset": dataset},
         "__RUST_COMPARE_DATA__": compare["results"],
         "__RUST_COMPARE_SIZES__": compare["sizes"],
@@ -443,16 +448,19 @@ def main():
         "__RUST_COMPARE_CONFIG__": compare["config"],
         "__JS_BENCH_DATA__": js["results"],
         "__JS_PROVENANCE__": js["provenance"],
+        "__JS_HOST__": js["host"],
         "__JS_MEMORY_DATA__": js["memory"],
         "__JS_FAILURE_DATA__": js["failures"],
         "__JS_CONFIG_DATA__": js["config"],
         "__PY_BENCH_DATA__": py["results"],
         "__PY_PROVENANCE__": py["provenance"],
+        "__PY_HOST__": py["host"],
         "__PY_MEMORY_DATA__": py["memory"],
         "__PY_SIZE_DATA__": py["sizes"],
         "__PY_CONFIG_DATA__": py["config"],
         "__JAVA_BENCH_DATA__": java["results"],
         "__JAVA_PROVENANCE__": java["provenance"],
+        "__JAVA_HOST__": java["host"],
         "__JAVA_MEMORY_DATA__": java["memory"],
         "__JAVA_SIZE_DATA__": java["sizes"],
         "__JAVA_CONFIG_DATA__": java["config"],

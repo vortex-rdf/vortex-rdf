@@ -6,6 +6,7 @@
 use vortex_array::ArrayRef;
 use vortex_array::arrays::chunked::ChunkedArrayExt as _;
 use vortex_array::arrays::dict::DictSlots;
+use vortex_array::arrays::runend::{RunEnd, RunEndArrayExt as _, RunEndSlots};
 use vortex_array::arrays::slice::SliceSlots;
 use vortex_array::arrays::{Chunked, Constant, Dict, Primitive, Slice};
 use vortex_array::dtype::PType;
@@ -15,13 +16,14 @@ use vortex_fastlanes::{
     DeltaSlots, FoR, FoRArrayExt as _, FoRReferences, FoRSlots, RLE, RLESlots,
 };
 use vortex_layout::arrays::shared::{Shared, SharedSlots};
-use vortex_runend::{RunEnd, RunEndArrayExt as _, RunEndSlots};
 use vortex_sequence::Sequence;
 use vortex_sparse::{Sparse, SparseSlots};
 
 use crate::bitpacked::PackedNode;
 use crate::delta::{DeltaNode, DeltaWidth};
+use crate::dict::DictNode;
 use crate::node::{Chunk, Node, PatchProbe};
+use crate::runend::RunEndNode;
 use crate::words::Words;
 
 /// Child array at a fixed slot index, `'a`-borrowed from the erased slots.
@@ -77,12 +79,12 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         if ends.len() != values.len() {
             return None;
         }
-        return Some(Node::RunEnd {
-            ends: Box::new(ends),
-            values: Box::new(values),
-            offset: view.offset(),
-            len: arr.len(),
-        });
+        return Some(Node::RunEnd(RunEndNode::new(
+            ends,
+            values,
+            view.offset(),
+            arr.len(),
+        )));
     }
 
     if let Some(view) = arr.as_opt::<FoR>() {
@@ -114,11 +116,11 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         let slots = view.slots();
         return Some(Node::Sparse {
             fill: u64::try_from(data.fill_scalar()).ok()?,
-            patches: PatchProbe {
-                indices: Box::new(resolve_node(slot(slots, SparseSlots::PATCH_INDICES)?)?),
-                values: Box::new(resolve_node(slot(slots, SparseSlots::PATCH_VALUES)?)?),
-                offset: data.offset(),
-            },
+            patches: PatchProbe::new(
+                resolve_node(slot(slots, SparseSlots::PATCH_INDICES)?)?,
+                resolve_node(slot(slots, SparseSlots::PATCH_VALUES)?)?,
+                data.offset(),
+            ),
             len: arr.len(),
         });
     }
@@ -166,13 +168,13 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         let patch_values = slot(slots, BitPackedSlots::PATCH_VALUES);
         let patches = match (patch_indices, patch_values) {
             (None, None) => None,
-            (Some(indices), Some(values)) => Some(PatchProbe {
-                indices: Box::new(resolve_node(indices)?),
-                values: Box::new(resolve_node(values)?),
-                // Patch indices hold absolute positions; the chunk-offsets
-                // slot is only a lookup acceleration and needs no handling.
-                offset: view.patches()?.offset(),
-            }),
+            // Patch indices hold absolute positions; the chunk-offsets slot
+            // is only a lookup acceleration and needs no handling.
+            (Some(indices), Some(values)) => Some(PatchProbe::new(
+                resolve_node(indices)?,
+                resolve_node(values)?,
+                view.patches()?.offset(),
+            )),
             _ => return None,
         };
         return PackedNode::new(
@@ -204,11 +206,7 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
     if let Some(view) = arr.as_opt::<Slice>() {
         let child = resolve_node(slot(view.slots(), SliceSlots::CHILD)?)?;
         let range = view.data().slice_range();
-        return Some(Node::Slice {
-            child: Box::new(child),
-            start: range.start,
-            len: range.end - range.start,
-        });
+        return Node::window(child, range.start, range.end - range.start);
     }
 
     if let Some(view) = arr.as_opt::<Dict>() {
@@ -221,10 +219,7 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
         if codes.len() != arr.len() {
             return None;
         }
-        return Some(Node::Dict {
-            codes: Box::new(codes),
-            values: Box::new(values),
-        });
+        return Some(Node::Dict(DictNode::new(codes, values)));
     }
 
     if let Some(view) = arr.as_opt::<Shared>() {
@@ -270,11 +265,7 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
                 }
                 chunks.push(Chunk::new(
                     start,
-                    Node::Slice {
-                        child: Box::new(resolve_node(parent)?),
-                        start: range.start,
-                        len: range.end - range.start,
-                    },
+                    Node::window(resolve_node(parent)?, range.start, range.end - range.start)?,
                 ));
                 i = j;
                 continue;

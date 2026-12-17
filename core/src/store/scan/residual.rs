@@ -32,7 +32,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
@@ -152,6 +152,7 @@ fn unzoned(eqs: usize, checks: &[ZoneCheck]) -> u32 {
 
 /// How a residual's selection is walked ([`ask_statistics`],
 /// [`unasked_classes`]).
+#[derive(Clone)]
 pub(crate) enum Classes {
     /// Zone by zone: each equality whose column has a zone map is a check,
     /// named by its place among the residual's equalities, the rest
@@ -373,40 +374,56 @@ impl ResidualCompare<'_> {
     }
 
     /// How many live rows match, stopping once `cap` are counted (`None`:
-    /// every one): the count, or at least `cap` and never more than the
-    /// count. A capped count goes part by part, each counted unread where
-    /// it can be ([`unread`](Self::unread)) and compared otherwise, as it may
-    /// stop at its first. A full count by zones plans every zone first
-    /// ([`full_count`](Self::full_count)); one in pieces compares the whole
-    /// selection once.
+    /// every one, [`full_count`](Self::full_count)): the count, or at least
+    /// `cap` and never more than the count. A capped count goes part by
+    /// part, each counted unread where it can be ([`unread`](Self::unread))
+    /// and compared otherwise, as it may stop at its first.
     pub(crate) fn count(&self, cap: Option<usize>) -> Result<usize> {
+        let Some(cap) = cap else {
+            return Ok(self.full_count()?.0);
+        };
         let Some(span) = span(&self.selected_rows()) else {
             return Ok(0);
         };
-        match (cap, self.classes) {
-            (None, Classes::Zoned(set)) => self.full_count(set, span),
-            (None, Classes::Pieces { .. }) => Ok(self.live(&self.rows()?)),
-            (Some(cap), _) => {
-                let mut count = 0;
-                for part in self.parts(span, cap) {
-                    if count >= cap {
-                        break;
-                    }
-                    count += match self.unread(&part) {
-                        Some(matches) => matches,
-                        None => self.live(&self.matched(&part)?),
-                    };
-                }
-                Ok(count)
+        let mut count = 0;
+        for part in self.parts(span, cap) {
+            if count >= cap {
+                break;
+            }
+            count += match self.unread(&part) {
+                Some(matches) => matches,
+                None => self.live(&self.matched(&part)?),
+            };
+        }
+        Ok(count)
+    }
+
+    /// How many live rows match, beside every match where the count
+    /// compared the whole selection once to find them, for a caller that
+    /// keeps them: in pieces always; by zones, which plan every zone first
+    /// ([`zone_count`](Self::zone_count)), where their compares would hold
+    /// enough of it ([`compares_whole`](Self::compares_whole)). The matches,
+    /// tombstoned rows among them, are [`rows`](Self::rows)'.
+    pub(crate) fn full_count(&self) -> Result<(usize, Option<RowSelection>)> {
+        let Some(span) = span(&self.selected_rows()) else {
+            return Ok((0, None));
+        };
+        match self.classes {
+            Classes::Zoned(set) => self.zone_count(set, span),
+            Classes::Pieces { .. } => {
+                let matches = self.rows()?;
+                Ok((self.live(&matches), Some(matches)))
             }
         }
     }
 
-    /// [`count`](Self::count) of every match, by zones: the walk's steps
+    /// [`full_count`](Self::full_count) by zones: the walk's steps
     /// ([`steps`](Self::steps)), a mixed zone counted unread where it can be
     /// ([`unread_plan`](Self::unread_plan)), summed; or the whole selection
-    /// compared once where the compares are fragmented ([`compares_whole`]).
-    fn full_count(&self, set: &ZoneSet, span: Range<u64>) -> Result<usize> {
+    /// compared once instead ([`compares_whole`](Self::compares_whole)),
+    /// its matches handed back. Where this compares whole, so does
+    /// [`rows_by`](Self::rows_by), its steps comparing every mixed zone.
+    fn zone_count(&self, set: &ZoneSet, span: Range<u64>) -> Result<(usize, Option<RowSelection>)> {
         let rows = self.selected_rows();
         let steps = self.steps(set, &rows, span, |zone, selected, bits| {
             match self.unread_plan(set, zone, selected, bits) {
@@ -414,9 +431,10 @@ impl ResidualCompare<'_> {
                 None => Step::Compare(bits),
             }
         });
-        if compares_whole(&rows, &steps, self.work(), self.len()) {
+        if self.compares_whole(&rows, &steps, self.work()) {
             let every = every_eq(self.eqs.len());
-            return Ok(self.live(&self.compare(self.selection.clone(), every)?));
+            let matches = self.compare(self.selection.clone(), every)?;
+            return Ok((self.live(&matches), Some(matches)));
         }
         let mut count = 0;
         for (run, step) in steps {
@@ -431,7 +449,7 @@ impl ResidualCompare<'_> {
                 Step::Compare(bits) => self.live(&self.compare(part_of(&rows, run), bits)?),
             };
         }
-        Ok(count)
+        Ok((count, None))
     }
 
     /// The live matches `offset..offset + limit`, in table order, beside the
@@ -587,8 +605,8 @@ impl ResidualCompare<'_> {
     /// The matches of `selection`, zone by zone by `set`'s classes: the
     /// walk's steps ([`steps`](Self::steps)), "none" zones skipped, "all"
     /// zones taken uncompared and the rest compared on the equalities they
-    /// leave unsettled; or the whole selection compared once where the
-    /// compares are fragmented ([`compares_whole`]).
+    /// leave unsettled; or the whole selection compared once instead
+    /// ([`compares_whole`](Self::compares_whole)).
     fn rows_by(&self, set: &ZoneSet, selection: RowSelection) -> Result<RowSelection> {
         let len = self.len();
         let rows = selection.as_rows(len);
@@ -608,7 +626,7 @@ impl ResidualCompare<'_> {
             }
             return Ok(selection);
         }
-        if compares_whole(&rows, &steps, selection.len(len), len) {
+        if self.compares_whole(&rows, &steps, selection.len(len)) {
             return self.compare(selection, every_eq(self.eqs.len()));
         }
         if !self.table.component && steps.iter().any(|(_, step)| matches!(step, Step::Skip)) {
@@ -648,24 +666,31 @@ impl ResidualCompare<'_> {
             observe!(ResidualZoneTaken(_part.len(self.len()) as u64));
         }
     }
-}
 
-/// Whether the compares among `steps`, over the `selected` rows of `rows`
-/// (of a table of `len` rows), are one compare of the whole selection
-/// instead: several, holding more than half of it, as comparing every row
-/// once costs less than comparing such runs apart.
-fn compares_whole<C>(
-    rows: &SelectedRows<'_>,
-    steps: &[(Range<u64>, Step<C>)],
-    selected: usize,
-    len: usize,
-) -> bool {
-    let compares: Vec<usize> = steps
-        .iter()
-        .filter(|(_, step)| matches!(step, Step::Compare(_)))
-        .map(|(run, _)| part_of(rows, run.clone()).len(len))
-        .collect();
-    compares.len() > 1 && compares.iter().sum::<usize>().saturating_mul(2) > selected
+    /// Whether the compares among `steps`, over the `selected` rows of
+    /// `rows`, are one compare of the whole selection instead, where they
+    /// hold more than half of it: if they are several, as comparing every
+    /// row once costs less than comparing such runs apart, or if the
+    /// selection is every row of the base, as Vortex compares the whole base
+    /// on its encodings but decodes the bit-packed chunks of a run, a slice
+    /// of it, before comparing them. One run of a narrower selection, a
+    /// slice either way, or of a component, compared on its encoding either
+    /// way, is compared alone.
+    fn compares_whole<C>(
+        &self,
+        rows: &SelectedRows<'_>,
+        steps: &[(Range<u64>, Step<C>)],
+        selected: usize,
+    ) -> bool {
+        let compares: Vec<usize> = steps
+            .iter()
+            .filter(|(_, step)| matches!(step, Step::Compare(_)))
+            .map(|(run, _)| part_of(rows, run.clone()).len(self.len()))
+            .collect();
+        let whole_base = !self.table.component && selected == self.len();
+        (compares.len() > 1 || whole_base)
+            && compares.iter().sum::<usize>().saturating_mul(2) > selected
+    }
 }
 
 /// How a mixed zone's matches are counted without reading them
@@ -892,9 +917,9 @@ pub(crate) fn mask_for(array: &ArrayRef, eqs: &[(&'static str, Scalar)]) -> Resu
         // `o_kind` compares against a scalar of its type and nullability.
         let scalar = value.cast(col.dtype())?;
         let rhs = ConstantArray::new(scalar, col.len()).into_array();
-        let m = col.binary(rhs, Operator::Eq)?;
+        let m = col.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
         mask = Some(match mask.take() {
-            Some(prev) => prev.binary(m, Operator::And)?,
+            Some(prev) => prev.boolean(m, BooleanOperator::And)?,
             None => m,
         });
     }

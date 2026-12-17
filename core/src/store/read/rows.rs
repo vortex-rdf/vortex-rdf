@@ -2,6 +2,8 @@
 //! through ([`BaseRead`]), code columns, and the selected-rows plumbing the
 //! serialization and compaction paths share.
 
+use std::borrow::Cow;
+
 use crate::error::{Result, VortexRdfError};
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
@@ -14,11 +16,11 @@ use crate::store::read::chunks::{RowChunkStream, extract_codes};
 use crate::store::read::file_plan::{CollectedPlan, masked_codes};
 use crate::store::read::served::{MemoryRead, ReadShape};
 use crate::store::resident::CodeAccess;
-use crate::store::scan::gather::gather_live;
+#[cfg(feature = "file-io")]
+use crate::store::scan::file_scans;
+use crate::store::scan::gather::{self, gather_live};
 #[cfg(feature = "file-io")]
 use crate::store::scan::read_plan::ExactRead;
-#[cfg(feature = "file-io")]
-use crate::store::scan::{file_reads, file_scans};
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
 use crate::store::view::selection::SelectedRows;
 use crate::store::{Backend, MemoryBase};
@@ -230,15 +232,21 @@ impl VortexRdfStore {
     /// that a read by id cannot serve is evaluated to its split masks first,
     /// and the rows they keep are read point by point, by one take, or by
     /// projecting each split at its mask, whichever their density makes
-    /// cheapest. `None` only where codes are not the store's vocabulary: a
-    /// non-Dictionary layout, or a non-empty tail, whose terms the dictionary
-    /// lacks. The bindings' code-column reads go through here.
-    pub async fn code_columns_gathered(&self) -> Result<Option<[Buffer<TermCode>; 4]>> {
+    /// cheapest. An [`InvalidOperation`](crate::VortexRdfError::InvalidOperation)
+    /// where codes are not the store's vocabulary: a non-Dictionary layout,
+    /// or a non-empty tail, whose terms the dictionary lacks. The bindings'
+    /// code-column reads go through here.
+    pub async fn code_columns_gathered(&self) -> Result<[Buffer<TermCode>; 4]> {
+        self.ensure_code_view("code_columns_gathered")?;
         if let Some(columns) = self.code_columns()? {
-            return Ok(Some(columns));
+            return Ok(columns);
         }
-        if !self.is_code_view() {
-            return Ok(None);
+        // A few rows of an encoded in-memory base, read point by point
+        // straight into the code buffers.
+        if let Backend::InMemory(memory) = &self.quads.backend
+            && let Some(codes) = self.in_memory_point_codes(memory, &schema::PRIMARY_COLUMNS)?
+        {
+            return quad_codes(codes);
         }
         // Codes off the index's run, in its order: no row ids read, no
         // gather.
@@ -249,10 +257,7 @@ impl VortexRdfStore {
             ..
         }) = self.quads.file()
         {
-            return plan
-                .code_columns(file, self.quads.deleted.as_ref())
-                .await
-                .map(Some);
+            return plan.code_columns(file, self.quads.deleted.as_ref()).await;
         }
         // On file the read is a one-shot read's plan (`collected_plan`): a
         // filter's kept rows read straight into the code buffers, point by
@@ -262,37 +267,27 @@ impl VortexRdfStore {
         #[cfg(feature = "file-io")]
         if let Backend::File(base) = &self.quads.backend {
             let (scope, read) = match self.collected_plan(base, &schema::PRIMARY_COLUMNS).await? {
-                CollectedPlan::Masked(masked) => return masked_codes(&masked).await.map(Some),
+                CollectedPlan::Masked(masked) => return masked_codes(&masked).await,
                 CollectedPlan::Exact(scope, read) => (scope, read),
             };
             let rows = match read {
-                ExactRead::Points(rows) => {
-                    let pins = scope.pins.for_points(rows.len());
-                    let read_columns = pins.columns_to_read(scope.by_id_columns);
-                    if let Some(codes) =
-                        file_reads::file_point_codes(scope.file, &read_columns, scope.filter, rows)
-                            .await?
-                    {
-                        // The read columns in `(s, p, o, g)` order, the pinned
-                        // ones filled: every primary column is read or pinned.
-                        let kept = codes.first().map_or(0, Buffer::len);
-                        return pins.fill_codes(&read_columns, codes, kept).map(Some);
-                    }
+                ExactRead::Points(rows) => match scope.point_codes(rows).await? {
+                    Some(codes) => return quad_codes(codes),
                     // Declined as the row read would decline: the scan reads.
-                    BaseRead::Scan(Box::new(scope.scan()?))
-                }
+                    None => BaseRead::Scan(Box::new(scope.scan()?)),
+                },
                 read => scope.rows(read).await?,
             }
             .collect()
             .await?;
-            return primary_codes(rows).map(Some);
+            return primary_codes(rows);
         }
         let rows = self
             .base_read(&schema::PRIMARY_COLUMNS)
             .await?
             .collect()
             .await?;
-        primary_codes(rows).map(Some)
+        primary_codes(rows)
     }
 
     /// The base rows this view covers, without the tail, in base row order,
@@ -303,9 +298,11 @@ impl VortexRdfStore {
     ///
     /// The read is over the exact selection: a served view's pending
     /// selection materializes here, since its plan orders the rows by the
-    /// index; a pending one without a plan sits only on a view built to be
-    /// counted or windowed, which is never read (`expect_exact`). In memory
-    /// the live selected rows are gathered, every primary column
+    /// index, and so does an in-memory compare left pending, compared once
+    /// and kept; deferred ids without a plan sit only on a view built to be
+    /// counted or windowed, which is never read
+    /// ([`unserved_rows`](crate::store::view::selection::ViewSelection::unserved_rows)).
+    /// In memory the live selected rows are gathered, every primary column
     /// ([`in_memory_base_rows`](Self::in_memory_base_rows)). On file it is a
     /// one-shot read's plan ([`collected_plan`](Self::collected_plan)): a
     /// filter's kept rows, a window's masks or a pending filter's evaluated
@@ -330,20 +327,42 @@ impl VortexRdfStore {
     /// [`base_read`](Self::base_read)) gathered with the tombstones dropped,
     /// point by point through the base's probes when the selection is small.
     pub(in crate::store) fn in_memory_base_rows(&self, memory: &MemoryBase) -> Result<ArrayRef> {
-        let materialized;
         let selection = match &memory.serve {
-            Some(_) => {
-                materialized = self.quads.selection.materialized()?;
-                &materialized
-            }
-            None => self.quads.selection.expect_exact(),
+            Some(_) => Cow::Owned(self.quads.selection.materialized()?),
+            None => self.quads.selection.unserved_rows()?,
         };
         gather_live(
             &memory.base,
-            selection,
+            &selection,
             self.quads.deleted.as_ref(),
             Some(&memory.probes),
         )
+    }
+
+    /// An unserved in-memory Dictionary view's live base rows, `memory` its
+    /// base, as the code buffers of `columns` (primary column names), in that
+    /// order, read point by point through the base's probes when they are
+    /// few ([`gather::point_codes`]), as
+    /// [`in_memory_base_rows`](Self::in_memory_base_rows) reads them into a
+    /// struct: what its quad reads decode, and the bindings' code reads
+    /// return. `None` for a served view (its plan reads its index's run), a
+    /// string layout, a wider selection, or where a probe declines.
+    pub(in crate::store) fn in_memory_point_codes(
+        &self,
+        memory: &MemoryBase,
+        columns: &[&str],
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
+        if memory.serve.is_some() || !self.layout.holds_codes() {
+            return Ok(None);
+        }
+        let selection = self.quads.selection.unserved_rows()?;
+        Ok(gather::point_codes(
+            &memory.base,
+            columns,
+            &selection,
+            self.quads.deleted.as_ref(),
+            Some(&memory.probes),
+        ))
     }
 
     /// The base rows this view covers, without the tail, as one array: the
@@ -380,6 +399,17 @@ impl VortexRdfStore {
 }
 
 /// The `(s, p, o, g)` code columns of a read of the primary columns.
+/// `codes`, a read's code buffers of the primary columns in `(s, p, o, g)`
+/// order, as the four a quad decode and the one-shot code read take.
+pub(in crate::store) fn quad_codes(codes: Vec<Buffer<TermCode>>) -> Result<[Buffer<TermCode>; 4]> {
+    let read = codes.len();
+    codes.try_into().map_err(|_| {
+        VortexRdfError::InvalidOperation(format!(
+            "a read of a quad's four code columns returned {read}"
+        ))
+    })
+}
+
 fn primary_codes(rows: ArrayRef) -> Result<[Buffer<TermCode>; 4]> {
     Ok(extract_codes(rows, &schema::PRIMARY_COLUMNS)?
         .try_into()

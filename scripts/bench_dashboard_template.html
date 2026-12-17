@@ -171,6 +171,7 @@
   .kpi .value.mono { font-variant-numeric: normal; }
   .kpi .sub { font-size:12px; color:var(--ink-2); }
   .kpi .sub .mono { font-size:11.5px; }
+  .kpi .host { font-size:11px; color:var(--ink-muted); }
 
   /* ---- sections ---- */
   section.group { margin-bottom: 52px; scroll-margin-top: 84px; }
@@ -905,22 +906,28 @@ const JS_MEMORY = __JS_MEMORY_DATA__;
 const JS_CONFIG = __JS_CONFIG_DATA__;
 const JS_FAILURES = __JS_FAILURE_DATA__;
 const RUST_PROVENANCE = __PROVENANCE__;
+// Each tab's runner, `{cpu, threads}` (null when its run recorded none): the
+// Rust tab's two suites share one, and each binding suite runs on its own.
+const RUST_HOST = __RUST_HOST__;
 const RUST_CONFIG = __RUST_CONFIG_DATA__;
 const RC_DATA = __RUST_COMPARE_DATA__;
 const RC_SIZES = __RUST_COMPARE_SIZES__;
 const RC_MEMORY = __RUST_COMPARE_MEMORY__;
 const RC_CONFIG = __RUST_COMPARE_CONFIG__;
 const JS_PROVENANCE = __JS_PROVENANCE__;
+const JS_HOST = __JS_HOST__;
 const PY_DATA = __PY_BENCH_DATA__;
 const PY_MEMORY = __PY_MEMORY_DATA__;
 const PY_SIZES = __PY_SIZE_DATA__;
 const PY_CONFIG = __PY_CONFIG_DATA__;
 const PY_PROVENANCE = __PY_PROVENANCE__;
+const PY_HOST = __PY_HOST__;
 const JAVA_DATA = __JAVA_BENCH_DATA__;
 const JAVA_MEMORY = __JAVA_MEMORY_DATA__;
 const JAVA_SIZES = __JAVA_SIZE_DATA__;
 const JAVA_CONFIG = __JAVA_CONFIG_DATA__;
 const JAVA_PROVENANCE = __JAVA_PROVENANCE__;
+const JAVA_HOST = __JAVA_HOST__;
 const JAVA_FAILURES = __JAVA_FAILURE_DATA__;
 // Cold and warm measurements of one pattern share an id and differ only by
 // `regime`, so the key carries it. The Rust tab needs no suffix: its regimes are
@@ -1272,6 +1279,19 @@ const decodeLifecyclePanel = {
   ],
 };
 
+// The full scan every tab's throughput tile reads, here in Rust: the
+// bindings' streaming term read, so the four tabs time one contract.
+const fullScanPanel = {
+  title:"Full scan, the bindings' read (Dictionary layout)",
+  note:"Every quad's four terms streamed a chunk at a time through <code>shared_quad_chunks</code>, each term's length summed: the read the Java, Python and JavaScript full scans make (<code>iterateQuads</code>, <code>iter_quads</code>, <code>match()</code>). <b>Warm</b> reuses one open store; <b>cold</b> scans a store opened for each sample, the open itself not measured.",
+  rowHeaders:["Source"],
+  columns:["Warm","Cold"],
+  rows:[
+    {labels:["File"],      ids:["full_scan::dictionary_file","full_scan_cold::dictionary_file"]},
+    {labels:["In-memory"], ids:["full_scan::dictionary_in_memory","full_scan_cold::dictionary_in_memory"]},
+  ],
+};
+
 /** The fastest of a set of `{id, desc}` measurements, or null when the run
  *  carries none of them. */
 function fastestOf(byId, entries){
@@ -1284,42 +1304,52 @@ function fastestOf(byId, entries){
   return best;
 }
 
+/** A runner as the timed tiles name it, `cpu · N threads`; null when the run
+ *  recorded none. The tabs run on different runners, so each figure is read
+ *  beside the CPU that produced it. */
+function hostLine(host){
+  if (!host || !host.cpu) return null;
+  return host.threads ? `${host.cpu} · ${host.threads} threads` : host.cpu;
+}
+
 /** The fastest warm point lookup in a set of `slug::S` ids, as a KPI tile.
  *  Every tab leads with the same figure so the three can be read against each
- *  other; `S` is the one probe shape all three measure identically. */
-function fastestPointTile(byId, entries){
+ *  other; `S` is the one probe shape all three measure identically. `host` is
+ *  the tab's runner ([`hostLine`]), as on every timed tile. */
+function fastestPointTile(byId, entries, host){
   const best = fastestOf(byId, entries);
   return best ? [{ label:"Fastest point lookup", value:best.rec.median,
-                   sub:`S, warm — ${best.desc}` }] : [];
+                   sub:`S, warm — ${best.desc}`, host:hostLine(host) }] : [];
 }
 
 /** The same lookup over the Vortex builds alone. The tile above reports the
  *  field's best, this one reports ours; where Vortex is the fastest entrant the
  *  two carry the same figure and differ only in what the sub names. */
-function fastestVortexTile(byId, entries){
+function fastestVortexTile(byId, entries, host){
   const best = fastestOf(byId, entries);
   return best ? [{ label:"Fastest Vortex lookup", value:best.rec.median,
-                   sub:`S, warm — ${best.desc}` }] : [];
+                   sub:`S, warm — ${best.desc}`, host:hostLine(host) }] : [];
 }
 
 /** The cheapest open of an already-built store: what a fresh process pays
  *  before its first query. `what` names the measurement, since what each tab
  *  opens differs — a Vortex file here, a byte snapshot in the browser. */
-function fileOpenTile(byId, entries, what){
+function fileOpenTile(byId, entries, what, host){
   const best = fastestOf(byId, entries);
   return best ? [{ label:"File open", value:best.rec.median,
-                   sub:`${what} — ${best.desc}` }] : [];
+                   sub:`${what} — ${best.desc}`, host:hostLine(host) }] : [];
 }
 
-/** Rows per second of the fastest Vortex full scan, over the `rows` that scan
- *  covers. `what` names the measurement, since each tab scans with the call its
- *  own suite exercises. */
-function fullScanTile(byId, entries, rows, what){
+/** Rows per second of the fastest warm Vortex full scan, over the `rows` that
+ *  scan covers. Every tab scans by one contract: each quad's four terms
+ *  streamed a chunk at a time and every term read, on a store already open.
+ *  `what` names the call that tab's language makes to do it. */
+function fullScanTile(byId, entries, rows, what, host){
   const best = fastestOf(byId, entries);
   if (!best || !rows) return [];
   return [{ label:"Full-scan throughput",
             value:(rows / (best.rec.median_ns/1e9) / 1e6).toFixed(1) + "M quads/s",
-            sub:`${what} — ${best.desc} (${best.rec.median})` }];
+            sub:`${what} — ${best.desc} (${best.rec.median})`, host:hostLine(host) }];
 }
 
 // ---- generic KPI + data table (used by all three tabs) ----
@@ -1329,7 +1359,8 @@ function renderKpis(hostSel, tiles){
   for (const t of tiles){
     const el = document.createElement("div");
     el.className = "kpi";
-    el.innerHTML = `<span class="label">${t.label}</span><span class="value mono">${t.value}</span><span class="sub mono">${t.sub}</span>`;
+    el.innerHTML = `<span class="label">${t.label}</span><span class="value mono">${t.value}</span><span class="sub mono">${t.sub}</span>` +
+      (t.host ? `<span class="host mono">${t.host}</span>` : "");
     host.appendChild(el);
   }
 }
@@ -1409,18 +1440,19 @@ function renderRust(){
 
   const decodeHost = document.getElementById("decode-panels");
   renderMatrixPanel(decodeHost, decodeLifecyclePanel, rustById);
+  renderMatrixPanel(decodeHost, fullScanPanel, rustById);
 
   // Read-side headline KPIs, computed from the run itself. The Vortex lookup is
   // the fastest fully-selective probe in the whole match matrix; the full scan
-  // is `decode_all`, this suite's whole-store read. The size is the run's own
+  // is `full_scan`, the warm whole-store read by the bindings' contract
+  // (`shared_quad_chunks`, every term read). The size is the run's own
   // `#dataset` stamp, which the render requires.
   const RUST_QUADS = RUST_CONFIG.benchSize;
   const vortexPoints = MATCH_INDEXES.flatMap(([ixLabel, ix]) =>
     MATCH_LAYOUTS.map(v => ({ id:`${v.group(ix, "warm")}::S`,
       desc:`${v.labels[0]} · ${v.labels[1]} · ${ixLabel.toLowerCase()}` })));
-  const decodeScans = ["default_file","typed_object_file","dictionary_file",
-    "default_in_memory","typed_object_in_memory","dictionary_in_memory"]
-    .map(v => ({ id:`decode_all::${v}`, desc:v }));
+  const fullScans = ["dictionary_file","dictionary_in_memory"]
+    .map(v => ({ id:`full_scan::${v}`, desc:v }));
   const fileOpens = [["default","Default layout"],["typed_object","Typed-object layout"],
     ["dictionary","Dictionary layout"]]
     .map(([v, desc]) => ({ id:`open_file::${v}`, desc }));
@@ -1458,10 +1490,10 @@ function renderRust(){
     ...(RC_CONFIG.distinctTerms ? [{ label:"Distinct terms",
       value:RC_CONFIG.distinctTerms.toLocaleString(),
       sub:"in the shared file; the internals suite generates the same shape" }] : []),
-    ...fastestPointTile(rcById, RC_ADAPTERS.map(a => ({ id:`${a.slug}::S`, desc:a.label }))),
-    ...fastestVortexTile(rustById, vortexPoints),
-    ...fullScanTile(rustById, decodeScans, RUST_QUADS, "decode_all"),
-    ...fileOpenTile(rustById, fileOpens, "open_file, footer-only read"),
+    ...fastestPointTile(rcById, RC_ADAPTERS.map(a => ({ id:`${a.slug}::S`, desc:a.label })), RUST_HOST),
+    ...fastestVortexTile(rustById, vortexPoints, RUST_HOST),
+    ...fullScanTile(rustById, fullScans, RUST_QUADS, "shared_quad_chunks, warm", RUST_HOST),
+    ...fileOpenTile(rustById, fileOpens, "open_file, footer-only read", RUST_HOST),
   ];
   renderKpis("#kpi-row", tiles);
 
@@ -1657,16 +1689,17 @@ function renderJs(){
     // it a reader cannot tell whether a store's dictionary was under any load.
     { label:"Distinct terms", value:(JS_CONFIG.cardinality?.terms||0).toLocaleString(),
       sub:"in the dataset every store builds from" },
-    ...fastestPointTile(jsById, JS_ADAPTERS.map(a => ({ id:`${a.slug}::S`, desc:a.label }))),
-    ...fastestVortexTile(jsById, JS_VORTEX.map(a => ({ id:`${a.slug}::S`, desc:a.label }))),
-    // The full scan this tab measures is the `full` pattern, over the rows the
-    // run reports it matched rather than an assumed dataset size.
+    ...fastestPointTile(jsById, JS_ADAPTERS.map(a => ({ id:`${a.slug}::S`, desc:a.label })), JS_HOST),
+    ...fastestVortexTile(jsById, JS_VORTEX.map(a => ({ id:`${a.slug}::S`, desc:a.label })), JS_HOST),
+    // The full scan this tab measures is the `full` pattern read through
+    // `match()`, over the rows the run reports it matched rather than an
+    // assumed dataset size.
     ...fullScanTile(jsById, JS_VORTEX.map(a => ({ id:`${a.slug}::full`, desc:a.label })),
-      JS_CONFIG.matchedRows?.full ?? JS_CONFIG.triplesCount, "full"),
+      JS_CONFIG.matchedRows?.full ?? JS_CONFIG.triplesCount, "match(), warm", JS_HOST),
     // No file in the browser: the persistent form is a byte snapshot, and
     // opening it is adopting those bytes.
     ...fileOpenTile(jsById, JS_VORTEX.map(a => ({ id:`open::${a.slug}`, desc:a.label })),
-      "open, snapshot adopt"),
+      "open, snapshot adopt", JS_HOST),
   ]);
   renderMatchedRows(JS_CONFIG.matchedRows);
   // Rendered only when the run recorded the check — an older results file
@@ -1798,13 +1831,14 @@ function renderBindingsTab(t){
       sub:`one dataset, ${t.config.cardinality?.n_graph ?? "?"} named graphs` },
     { label:"Distinct terms", value:(t.config.cardinality?.terms||0).toLocaleString(),
       sub:"in the dataset every store builds from" },
-    ...fastestPointTile(byId, adapters.map(a => ({ id:`${a.slug}::S`, desc:a.label }))),
-    ...fastestVortexTile(byId, t.vortex.map(a => ({ id:`${a.slug}::S`, desc:a.label }))),
-    // As on the other tabs: the `full` pattern, over the rows the run reports it
-    // matched rather than an assumed dataset size.
+    ...fastestPointTile(byId, adapters.map(a => ({ id:`${a.slug}::S`, desc:a.label })), t.host),
+    ...fastestVortexTile(byId, t.vortex.map(a => ({ id:`${a.slug}::S`, desc:a.label })), t.host),
+    // As on the other tabs: the `full` pattern through the tab's streaming
+    // term read, over the rows the run reports it matched rather than an
+    // assumed dataset size.
     ...fullScanTile(byId, t.vortex.map(a => ({ id:`${a.slug}::full`, desc:a.label })),
-      t.config.matchedRows?.full ?? t.config.triplesCount, "full"),
-    ...fileOpenTile(byId, t.vortex.map(a => ({ id:`open::${a.slug}`, desc:a.label })), "open"),
+      t.config.matchedRows?.full ?? t.config.triplesCount, `${t.scanCall}, warm`, t.host),
+    ...fileOpenTile(byId, t.vortex.map(a => ({ id:`open::${a.slug}`, desc:a.label })), "open", t.host),
   ]);
   renderMatchedRows(t.config.matchedRows, `${t.key}-matched-rows`);
 
@@ -1864,6 +1898,7 @@ const PY_OTHER_LIBS = [
 const PY_LIBRARIES = [{ slug:PY_VORTEX[0].slug, label:"vortex-rdf" }, ...PY_OTHER_LIBS];
 const PY_TAB = {
   key:"py", data:PY_DATA, memory:PY_MEMORY, sizes:PY_SIZES, config:PY_CONFIG, provenance:PY_PROVENANCE,
+  host:PY_HOST, scanCall:"iter_quads",
   failures:[], vortex:PY_VORTEX, others:PY_OTHER_LIBS, libraries:PY_LIBRARIES,
   libraryCount:PY_LIBRARIES.length, librariesSub:"vortex · pyoxigraph · pycottas · rdflib",
   emptyLabel:"No Python results",
@@ -1887,7 +1922,8 @@ const JAVA_OTHER_LIBS = [
 ];
 const JAVA_TAB = {
   key:"java", data:JAVA_DATA, memory:JAVA_MEMORY, sizes:JAVA_SIZES, config:JAVA_CONFIG,
-  provenance:JAVA_PROVENANCE, failures:JAVA_FAILURES, vortex:PY_VORTEX, others:JAVA_OTHER_LIBS,
+  provenance:JAVA_PROVENANCE, host:JAVA_HOST, scanCall:"iterateQuads",
+  failures:JAVA_FAILURES, vortex:PY_VORTEX, others:JAVA_OTHER_LIBS,
   // One row per store for the mutation panel: each Java store is its own library here.
   libraries:[{ slug:PY_VORTEX[0].slug, label:"vortex-rdf" }, ...JAVA_OTHER_LIBS],
   libraryCount:5, librariesSub:"vortex · hdt-java · qEndpoint · Jena · RDF4J",
