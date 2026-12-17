@@ -566,8 +566,12 @@ impl LocatedRun {
     /// window that the run's first block ([`FIRST_GAP_BLOCK`] rows) fills is
     /// taken from that block, row by row, before the base's statistics are
     /// asked, which on file cost more than the block (70 against 15 µs); a
-    /// window the block leaves short asks them.
+    /// window the block leaves short asks them. A window taking no row
+    /// reads none and asks nothing.
     async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
+        if limit == Some(0) {
+            return Ok(Rows::Ids(Vec::new()));
+        }
         if matches!(self.statistics, Statistics::Unasked(_))
             && offset == 0
             && let Some(limit) = limit.filter(|&limit| limit as u64 <= FIRST_GAP_BLOCK)
@@ -657,6 +661,11 @@ impl LocatedRun {
         futures::stream::try_unfold(
             (self, 0u64, Window::new(offset, limit), wanted),
             move |(mut run, mut at, mut window, wanted)| async move {
+                // A full window, as one taking no row is from the start,
+                // reads no more of the run and asks nothing.
+                if window.is_full() {
+                    return Ok(None);
+                }
                 run.ask_statistics().await?;
                 let len = run.len();
                 // With no check or keep left every position matches, so

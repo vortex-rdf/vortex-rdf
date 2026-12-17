@@ -135,6 +135,51 @@ async fn streams_ask_statistics_once() {
     assert_eq!(got, want);
 }
 
+/// A window taking no row reads none of the run and asks nothing of the
+/// file: `(? type ? g1)` by copy on alternating graphs, a long checked run
+/// whose first page is read from its first block, windowed to no row from
+/// its first row or past it, counts none, reads no row and streams no
+/// chunk, reading no block and asking no statistics.
+#[tokio::test]
+async fn a_window_taking_no_row_reads_nothing() {
+    use crate::CodePattern;
+    use crate::store::test_hooks::ForcedZones;
+
+    if !locate_enabled() {
+        return;
+    }
+
+    let (_dir, path) = zone_file(ZoneFile::new(Graphs::Alternating, IndexConfig::Copy)).await;
+    let store = &VortexRdfStore::from_file(&path).await.unwrap();
+    let ty = code_of(store, "<http://example.org/type>").await;
+    let g1 = code_of(store, "<http://example.org/g1>").await;
+    let pattern = CodePattern::new(None, Some(ty), None, Some(g1));
+    let _on = ForcedZones::set(true);
+    for offset in [0, 3] {
+        let what = format!("offset {offset}");
+        let window = Probe::from(pattern).window(offset, Some(0));
+        let rec = Recorder::start();
+        let count = store.count_probe(&window).await.unwrap();
+        assert_eq!(count, 0, "{what}: count");
+        let rows = store.probe_codes(&window).await.unwrap();
+        assert!(rows.iter().all(|codes| codes.is_empty()), "{what}: rows");
+        let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = store
+            .probe_code_chunks(&window, &QuadColumn::ALL, 4096)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(chunks.is_empty(), "{what}: chunks");
+        let read = (
+            rec.count(&Event::ProbeLocated),
+            rec.count_where(|event| matches!(event, Event::LocatedBlock(_))),
+            statistics_asked(&rec),
+        );
+        assert_eq!(read, (3, 0, 0), "{what}: located, blocks, statistics");
+    }
+}
+
 /// The footer settles a checked slot for the whole file before any zone map
 /// is read: on a one-graph store a graph check needs no reading at all, and a
 /// graph code no row holds (here the `type` predicate's) matches nothing,
