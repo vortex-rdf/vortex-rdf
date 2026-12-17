@@ -11,17 +11,19 @@
 //! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
-//! keeps: by a bound slot's code, by a search of the slot the run sorts, or
-//! by a test of a short run's rows. Its terms are looked up as codes first,
-//! one dictionary search each, on a store whose rows are all in its term
-//! dictionary; any other probe is answered through the general match of
-//! its codes. A located run's rows that the other bound slots are checked
-//! at, and its keeps tested at, are checked as they are read, and nothing
-//! is kept on the store between calls: a window checks its run again, where
-//! a stream holds its position in the run and reads each row once.
+//! keeps: by a bound slot's code, by a search of the slot the run sorts, by
+//! the rows a set's codes list in their own reference index, or by a test
+//! of a short run's rows. Its terms are looked up as codes first, one
+//! dictionary search each, on a store whose rows are all in its term
+//! dictionary; any other probe is answered through the general match of its
+//! codes. A located run's rows that the other bound slots are checked at,
+//! and its keeps tested at, are checked as they are read, and nothing is
+//! kept on the store between calls: a window checks its run again, where a
+//! stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in five modules: [`plan`] chooses the run that
-//! answers a pattern, [`keep`] applies a probe's keeps to it, [`run`] reads
+//! The run itself lives in six modules: [`plan`] chooses the run that
+//! answers a pattern, [`keep`] applies a probe's keeps to it, [`listed`]
+//! reads a reference run's set keep from its codes' own runs, [`run`] reads
 //! it, [`column`] searches and reads its tables' columns, a file's or an
 //! in-memory base's alike, and [`statistics`] asks the base's whole-column
 //! bounds and zone maps which of its rows its checks keep. Only their file
@@ -130,7 +132,7 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -149,7 +151,7 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -174,7 +176,7 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -237,8 +239,10 @@ impl VortexRdfStore {
 
 mod column;
 mod keep;
+mod listed;
 mod plan;
 mod run;
 mod statistics;
 
 pub(crate) use plan::LocatedTables;
+pub(in crate::store::query) use run::FIRST_GAP_BLOCK;

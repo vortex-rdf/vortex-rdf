@@ -5,6 +5,7 @@
 use super::LocatedCodes;
 use super::column::{Column, Columns};
 use super::keep::RunKeep;
+use super::listed::Relisting;
 use super::statistics::Statistics;
 use crate::CodeChunkStream;
 use crate::error::Result;
@@ -40,6 +41,10 @@ pub(super) struct LocatedRun {
     /// statistics deciding its checks alone
     /// ([`window_of_matches`](Self::window_of_matches)).
     pub(super) keeps: Vec<RunKeep>,
+    /// A set among the keeps left to test that a window may still list
+    /// ([`relisted`](Self::relisted)), passed up for the rows the window
+    /// was estimated to reach.
+    pub(super) relisting: Option<Box<Relisting>>,
     /// What the run knows of its base's statistics: to ask, until a read
     /// needs them ([`ask_statistics`](Self::ask_statistics)); the zones of
     /// its positional checks over its table once asked, where zone maps
@@ -62,6 +67,11 @@ pub(super) enum RunTable {
         quads: Columns,
         table: StoreTable,
     },
+    /// The quad-table rows a set keep's codes list in a reference index
+    /// (`located/listed.rs`): `ids` lists them, ascending, one a position,
+    /// and the quad table's columns (`quads`) read them, as a reference
+    /// run's are read at its `rid`s.
+    Listed { ids: Buffer<u64>, quads: Columns },
 }
 
 impl RunTable {
@@ -70,14 +80,17 @@ impl RunTable {
     pub(super) fn columns(&self) -> &Columns {
         match self {
             RunTable::Sorted { columns, .. } => columns,
-            RunTable::Reference { quads, .. } => quads,
+            RunTable::Reference { quads, .. } | RunTable::Listed { quads, .. } => quads,
         }
     }
 
-    /// The table the positions are in, whose zone maps class them.
-    pub(super) fn store_table(&self) -> StoreTable {
+    /// The table the positions are in, whose zone maps class them; `None`
+    /// for a listed run, whose positions are in its list of row ids, which
+    /// no zone map classes.
+    pub(super) fn store_table(&self) -> Option<StoreTable> {
         match self {
-            RunTable::Sorted { table, .. } | RunTable::Reference { table, .. } => *table,
+            RunTable::Sorted { table, .. } | RunTable::Reference { table, .. } => Some(*table),
+            RunTable::Listed { .. } => None,
         }
     }
 }
@@ -115,7 +128,7 @@ pub(super) struct OtherReference {
 }
 
 /// A block's rows of the table a [`LocatedRun`] reads: a contiguous run of
-/// it, or the ascending rows a reference run and the checks kept.
+/// it, or the ascending rows a reference or listed run and the checks kept.
 pub(super) enum Rows {
     Run(Range<u64>),
     Ids(Vec<u64>),
@@ -172,6 +185,7 @@ impl LocatedRun {
             table,
             checks,
             keeps: Vec::new(),
+            relisting: None,
             statistics: Statistics::Settled,
         }
     }
@@ -257,6 +271,9 @@ impl LocatedRun {
                                 RunTable::Reference { rid, .. } => {
                                     rows.extend(rid.read(part).await?.iter())
                                 }
+                                RunTable::Listed { ids, .. } => {
+                                    rows.extend(listed_at(ids, part).iter())
+                                }
                             }
                         }
                         ZoneClass::Mixed { unsettled } => {
@@ -284,7 +301,7 @@ impl LocatedRun {
     /// positions the checks before it kept. A sorted run's rows are those
     /// positions; a reference run's, the row ids `rid` lists there, read
     /// over the span beside its check (its child's own `g`, the one column it
-    /// holds) and picked in the same pass.
+    /// holds) and picked in the same pass; a listed run's, its ids there.
     async fn checked_rows(&self, span: Range<u64>, slots: u32) -> Result<Vec<u64>> {
         let checks: Vec<(&Check, &Column)> = self
             .checks
@@ -299,6 +316,7 @@ impl LocatedRun {
         let ids = match &self.table {
             RunTable::Sorted { .. } => None,
             RunTable::Reference { rid, .. } => Some(rid.read(span.clone()).await?),
+            RunTable::Listed { ids, .. } => Some(listed_at(ids, span.clone())),
         };
         let Some(&(first, column)) = checks.first() else {
             return Ok(match ids {
@@ -555,8 +573,12 @@ impl LocatedRun {
     /// window that the run's first block ([`FIRST_GAP_BLOCK`] rows) fills is
     /// taken from that block, row by row, before the base's statistics are
     /// asked, which on file cost more than the block (70 against 15 µs); a
-    /// window the block leaves short asks them.
+    /// window the block leaves short asks them. A window taking no row
+    /// reads none and asks nothing.
     async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
+        if limit == Some(0) {
+            return Ok(Rows::Ids(Vec::new()));
+        }
         if matches!(self.statistics, Statistics::Unasked(_))
             && offset == 0
             && let Some(limit) = limit.filter(|&limit| limit as u64 <= FIRST_GAP_BLOCK)
@@ -585,9 +607,11 @@ impl LocatedRun {
     /// read a block at a time, [`FIRST_GAP_BLOCK`] rows first and each next
     /// block twice as many, up to [`GAP_BLOCK`], its checks still decided
     /// zone by zone where the statistics class them: a window near the run's
-    /// start reads little of it.
+    /// start reads little of it, and one whose test has cost more than its
+    /// set's listing reads the rest of the run listed
+    /// ([`relisted`](Self::relisted)).
     pub(super) async fn window_of_matches(
-        &self,
+        &mut self,
         offset: usize,
         limit: Option<usize>,
         whole: bool,
@@ -598,8 +622,8 @@ impl LocatedRun {
         {
             return self.zoned_window(zones, offset, limit, whole).await;
         }
-        let len = self.len();
         if self.exact() {
+            let len = self.len();
             let w = Window::new(offset, limit).cut(len);
             let rows = match w.is_empty() {
                 // A count's window, or one past the end, reads nothing.
@@ -610,17 +634,21 @@ impl LocatedRun {
         }
         let mut cursor = WindowCursor::new(offset, limit);
         let (mut at, mut block) = (0, FIRST_GAP_BLOCK);
-        while at < len {
+        while at < self.len() {
             if !whole && cursor.is_full() {
                 break;
             }
-            let next = at.saturating_add(block).min(len);
+            if self.relisting.is_some() && self.relisted(at).await? {
+                at = 0;
+                continue;
+            }
+            let next = at.saturating_add(block).min(self.len());
             let kept = self.block(at..next).await?.into_ids();
             cursor.take(&kept);
             at = next;
             block = (block * 2).min(GAP_BLOCK);
         }
-        let (window, live) = cursor.finish(at >= len);
+        let (window, live) = cursor.finish(at >= self.len());
         Ok((live.at_least() as u64, Rows::Ids(window)))
     }
 
@@ -629,8 +657,9 @@ impl LocatedRun {
     /// order: a block of `batch_rows` rows of the run (not 0: the caller
     /// checks) read per chunk, a block keeping no row of the window yielding
     /// none, so a chunk holds at most `batch_rows` rows. A checked run is
-    /// read once from its first row to the window's last; a run with no
-    /// check, whose every position matches, from the block holding the
+    /// read once from its first row to the window's last, the rest listed
+    /// where its test costs more ([`relisted`](Self::relisted)); a run with
+    /// no check, whose every position matches, from the block holding the
     /// window's first row. The stream holds the run, its position in it and
     /// the columns wanted.
     pub(super) fn chunks(
@@ -646,18 +675,27 @@ impl LocatedRun {
         futures::stream::try_unfold(
             (self, 0u64, Window::new(offset, limit), wanted),
             move |(mut run, mut at, mut window, wanted)| async move {
+                // A full window, as one taking no row is from the start,
+                // reads no more of the run and asks nothing.
+                if window.is_full() {
+                    return Ok(None);
+                }
                 run.ask_statistics().await?;
-                let len = run.len();
                 // With no check or keep left every position matches, so
                 // the blocks before the window are passed over by their
                 // length, unread. A checked or kept block's matches are
                 // known only by reading it, so such a run is read from
-                // its start.
+                // its start, the rest of it listed once its test costs
+                // more than its set's listing.
                 if run.exact() {
-                    at += window.pass_blocks(len - at, batch);
+                    at += window.pass_blocks(run.len() - at, batch);
                 }
-                while at < len && !window.is_full() {
-                    let next = at.saturating_add(batch).min(len);
+                while at < run.len() && !window.is_full() {
+                    if run.relisting.is_some() && run.relisted(at).await? {
+                        at = 0;
+                        continue;
+                    }
+                    let next = at.saturating_add(batch).min(run.len());
                     let rows = run.block(at..next).await?.windowed(&mut window);
                     at = next;
                     if rows.is_empty() {
@@ -673,8 +711,13 @@ impl LocatedRun {
     }
 }
 
+/// A listed run's rows at its positions `at`, shared with its list.
+fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
+    ids.slice(at.start as usize..at.end as usize)
+}
+
 /// Rows of a checked run a window reads in its first block.
-pub(super) const FIRST_GAP_BLOCK: u64 = 1 << 12;
+pub(in crate::store::query) const FIRST_GAP_BLOCK: u64 = 1 << 12;
 
 /// Rows of a checked run a window reads per block at most.
 pub(super) const GAP_BLOCK: u64 = 1 << 16;

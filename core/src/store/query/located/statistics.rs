@@ -19,7 +19,8 @@ use crate::zone_stats::rules::zones_enabled;
 #[cfg(feature = "file-io")]
 use crate::zone_stats::zone_map::footer_bounds;
 use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds};
-use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
+use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZoneSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What a located run knows of its base's statistics.
@@ -101,8 +102,12 @@ impl StatisticsSource {
 /// checked row by row, declines (`None`), as without zones.
 pub(super) async fn admit(mut run: LocatedRun, tables: &Tables<'_>) -> Result<Option<LocatedRun>> {
     let decidable = !run.checks.is_empty() && run.checks.iter().all(Check::is_positional);
-    if decidable && zones_enabled() && run.len() >= STATISTICS_ROWS {
-        run.statistics = Statistics::Unasked(tables.statistics(run.table.store_table()));
+    if decidable
+        && zones_enabled()
+        && run.len() >= STATISTICS_ROWS
+        && let Some(table) = run.table.store_table()
+    {
+        run.statistics = Statistics::Unasked(tables.statistics(table));
         if run.len() > gap_rows() {
             run.ask_statistics().await?;
         }
@@ -178,16 +183,42 @@ pub(super) async fn decide_by_statistics(
     Ok(())
 }
 
+/// The rows of `positions` (of a run's table) that the checks of `zones`
+/// pass, as the zones count them unread: none of a zone of class none,
+/// every row of one of class all, and of a whole mixed zone with one check
+/// unsettled there, the rows its zone map records holding the check's code
+/// ([`ZoneSet::recorded_in`]); every row of any other part. So at least the
+/// rows the checks pass, exactly where every part records them.
+pub(super) fn passing(zones: &ZoneSet, positions: Range<u64>) -> u64 {
+    zones
+        .parts(positions)
+        .map(|part| {
+            let rows = part.rows.end - part.rows.start;
+            match zones.class(part.zone) {
+                ZoneClass::None => 0,
+                ZoneClass::All => rows,
+                ZoneClass::Mixed { unsettled } if unsettled.count_ones() == 1 => zones
+                    .recorded_in(unsettled.trailing_zeros(), &part)
+                    .unwrap_or(rows),
+                ZoneClass::Mixed { .. } => rows,
+            }
+        })
+        .sum()
+}
+
 /// The zone checks of `run`'s checks, each named by its slot, over the
 /// run's table ([`ZoneSet`]): its positional checks' columns' zone maps
 /// ([`StatisticsSource::zones`]), a file's read once per file. `None` when a
-/// check reads by row id or a checked column has no zone map, for the run to
-/// check every row.
+/// check reads by row id, a checked column has no zone map, or the run's
+/// positions are in no table (a listed run's), for the run to check every
+/// row.
 pub(super) async fn run_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
 ) -> Result<Option<ZoneSet>> {
-    let table = run.table.store_table();
+    let Some(table) = run.table.store_table() else {
+        return Ok(None);
+    };
     let mut checks = Vec::with_capacity(run.checks.len());
     for check in &run.checks {
         if !check.is_positional() {

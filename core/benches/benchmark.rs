@@ -926,6 +926,109 @@ fn probe_keep_window(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
+/// Nodes of the by-reference tree ([`tree_file`]).
+const TREE_NODES: usize = 20_000;
+
+/// The by-reference tree's IRI named `name`.
+fn tree_iri(name: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("http://example.org/tree/{name}"))
+}
+
+/// A tree of [`TREE_NODES`] nodes with `index:ref-p` and `index:ref-o`,
+/// written once under `target/bench_vortex_files`: every node a label and a
+/// type, and each but the root `sub` its parent, node `(i - 1) / 5`.
+fn tree_file() -> PathBuf {
+    use oxrdf::{GraphName, Literal, Quad};
+    use vortex_rdf_core::RawQuad;
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let node = |i: usize| tree_iri(&format!("n{i:05}"));
+        let quad =
+            |s, p, o: oxrdf::Term| RawQuad::from_quad(&Quad::new(s, p, o, GraphName::DefaultGraph));
+        let quads = (0..TREE_NODES).flat_map(move |i| {
+            let parent = (i > 0).then(|| quad(node(i), tree_iri("sub"), node((i - 1) / 5).into()));
+            let label = quad(
+                node(i),
+                tree_iri("label"),
+                Literal::new_simple_literal(format!("n{i}")).into(),
+            );
+            let kind = quad(node(i), tree_iri("type"), tree_iri("Node").into());
+            parent.into_iter().chain([label, kind])
+        });
+        let dir = PathBuf::from("target/bench_vortex_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tree_by_reference.vortex");
+        rt().block_on(async {
+            io::quads_stream_to_vortex_file(
+                stream::iter(quads.map(Ok)),
+                &path,
+                LayoutStrategy::Dictionary,
+                Index::ByReference.types(),
+            )
+            .await
+            .expect("write the tree bench file");
+        });
+        path
+    })
+    .clone()
+}
+
+/// The tree's store of `residency` beside `(? sub ?)`'s probe, its 19,999
+/// rows kept to the 40 children of eight parents spread over the tree, cut
+/// to `limit` rows: the `VALUES` of a nested loop's parents, which the
+/// run of `sub` in `index:ref-p` lists from `index:ref-o` (eight searches
+/// and 40 rows) rather than testing its every row. A bench cannot see the
+/// path it times: the core test `the_listed_keep_benches_list` holds that
+/// this probe lists, counted and read to 64 rows.
+fn listed_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let store = rt().block_on(residency.open(&tree_file()));
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let names =
+            std::iter::once("sub".to_owned()).chain((0..8).map(|i| format!("n{:05}", i * 500)));
+        let mut codes = Vec::new();
+        for name in names {
+            let spelling = format!("<{}>", tree_iri(&name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a tree term's code"),
+            );
+        }
+        let probe = Probe::from(CodePattern::new(None, Some(codes[0]), None, None))
+            .keep(QuadColumn::O, Keep::set(codes[1..].iter().copied()));
+        let kept = store.count_probe(&probe).await.expect("the kept children");
+        assert_eq!(kept, 40, "five children of each of eight parents");
+        probe
+    });
+    (store, probe.window(0, limit))
+}
+
+/// `COUNT` of a set keep a reference run lists ([`listed_keep_probe`]),
+/// through `count_probe`.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_listed_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_keep_probe(*residency, None);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `LIMIT 64` of a set keep a reference run lists ([`listed_keep_probe`]):
+/// its code columns through `probe_codes`, the read the bindings make.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_keep_probe(*residency, Some(64));
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
+            black_box(columns[0].len())
+        })
+    });
+}
+
 /// A term predicate over 4,096 candidate codes spread across the dictionary:
 /// the per-query FILTER evaluation (resident: a cursor read per code read;
 /// file-backed: the windows holding them).

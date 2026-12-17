@@ -75,7 +75,7 @@ impl<'a> Tables<'a> {
     /// view: one over its base's every row, neither served (a served view
     /// reads its index's own run) nor filtered on file (whose rows are fewer
     /// than its base's). The caller checks the selection and tombstones.
-    fn of(store: &'a VortexRdfStore) -> Option<Self> {
+    pub(super) fn of(store: &'a VortexRdfStore) -> Option<Self> {
         let (cache, base) = match &store.quads.backend {
             Backend::InMemory(memory) if memory.serve.is_none() => {
                 (&*memory.located, Base::Memory(memory))
@@ -105,7 +105,7 @@ impl<'a> Tables<'a> {
     }
 
     /// The `(val, rid)` of reference index `index` (a [`REFERENCES`] index).
-    fn reference(&self, index: usize) -> Option<&'a [Column; 2]> {
+    pub(super) fn reference(&self, index: usize) -> Option<&'a [Column; 2]> {
         let cache: &'a LocatedTables = self.cache;
         cache.references[index]
             .get_or_init(|| {

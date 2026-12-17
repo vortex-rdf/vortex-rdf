@@ -139,7 +139,7 @@ impl Probe {
 
     /// The rows of the match this probe's window reaches: the offset's and
     /// the limit's, or every row without a limit.
-    fn reach(&self) -> usize {
+    pub(super) fn reach(&self) -> usize {
         self.limit
             .map_or(usize::MAX, |limit| self.offset.saturating_add(limit))
     }

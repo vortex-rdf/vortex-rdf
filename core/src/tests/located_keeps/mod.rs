@@ -1,11 +1,14 @@
 //! A probe's keeps on the located run of its pattern: a keep on a slot the
 //! pattern binds keeps the run or nothing, by the bound code alone; one on
-//! the slot the run sorts narrows it by binary search; any other is tested
-//! on the run's rows, unless the general match looks a set up for less, or
-//! the run is longer than one read row by row, where the general match
-//! takes the probe; a term probe with keeps reads the run its codes would;
-//! and every probe with keeps answers the rows and count the general match
-//! answers for it, in every residency and under every index set.
+//! the slot the run sorts narrows it by binary search; a set on the other
+//! reference slot of a reference run is read from its codes' own runs in
+//! that slot's index, where they cost less than the test (`listed`); any
+//! other is tested on the run's rows, unless the general match looks a set
+//! up for less, or the run is longer than one read row by row, where the
+//! general match takes the probe; a term probe with keeps reads the run its
+//! codes would; and every probe with keeps answers the rows and count the
+//! general match answers for it, in every residency and under every index
+//! set.
 
 use std::collections::BTreeSet;
 
@@ -14,6 +17,9 @@ use crate::observe::Event;
 use crate::store::indexes::IndexType;
 use crate::store::query::located::locate_enabled;
 use crate::{CodePattern, Keep, Probe, QuadColumn};
+
+mod gap;
+mod listed;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the
 /// default graph, then `g1` to `g3`): a subject's 12 rows hold every
@@ -394,6 +400,50 @@ async fn tested_keeps_filter_the_run_rows() {
     }
 }
 
+/// A tree of `nodes` nodes, five children a node, in the default graph:
+/// node `i` past the root is `<n{i}> <sub> <n{(i - 1) / 5}>`, and every node
+/// has a label (a literal) and the type `<Node>`. On a store indexed by
+/// reference, `sub`'s run in `index:ref-p` holds every child; in
+/// `index:ref-o`, a parent's run holds its children's rows of `sub` alone,
+/// `<Node>`'s a row per node, and a label's its node's one row of `label`.
+fn tree_quads(nodes: usize) -> Vec<Quad> {
+    let node = |i: usize| iri(&format!("n{i:04}"));
+    let mut quads = Vec::with_capacity(3 * nodes);
+    for i in 0..nodes {
+        let subject = NamedOrBlankNode::NamedNode(node(i));
+        if i > 0 {
+            let parent = Term::NamedNode(node((i - 1) / 5));
+            quads.push(Quad::new(
+                subject.clone(),
+                iri("sub"),
+                parent,
+                GraphName::DefaultGraph,
+            ));
+        }
+        let label = plain_literal(&format!("n{i}"));
+        quads.push(Quad::new(
+            subject.clone(),
+            iri("label"),
+            label,
+            GraphName::DefaultGraph,
+        ));
+        let node_type = Term::NamedNode(iri("Node"));
+        quads.push(Quad::new(
+            subject,
+            iri("type"),
+            node_type,
+            GraphName::DefaultGraph,
+        ));
+    }
+    quads
+}
+
+/// The code of the term spelled `spelling` in `store`'s dictionary.
+async fn code_of(store: &VortexRdfStore, spelling: &str) -> TermCode {
+    let dict = store.dict_reader().unwrap();
+    dict.encode(spelling).await.unwrap().expect(spelling)
+}
+
 /// A probe's rows and count, against the general match's, and that the
 /// located run answered both (`located`) or declined both for the general
 /// match.
@@ -432,12 +482,13 @@ async fn assert_located_or_declined(
 /// and last predicates (two codes, all 12 rows) and test that of its first
 /// two (8 rows), and test a graph or an object set of one code. Over `p`'s
 /// 160 rows, a set of 39 of its 40 subjects declines while all 40 are
-/// tested, in the copy index's `posg` run (sorted by `o`, where a subject
-/// is located) and the reference index's `ref-p` run (in the quad table's
-/// order, sorted by `s`, where a subject is searched); a range of subjects
-/// is tested on the first, which the general match does not look up, and
-/// declines the second; an object set of one code is searched whole on the
-/// first and tested on the second.
+/// tested in the reference index's `ref-p` run (in the quad table's order,
+/// sorted by `s`, where a subject is searched); the copy index's `posg` run
+/// (sorted by `o`, where a subject is located) tests both, the general
+/// match passing over its view rather than locating 39 subjects. A range of
+/// subjects is tested on the `posg` run, which the general match does not
+/// look up, and declines the `ref-p` run; an object set of one code is
+/// searched whole on the `posg` run and tested on the `ref-p` run.
 #[tokio::test]
 async fn keeps_the_general_match_looks_up_decline_the_run() {
     use crate::store::test_hooks::ForcedLookupTestRows;
@@ -479,7 +530,7 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
                 let some = Keep::set(subjects[1..].iter().copied());
                 let every = Keep::set(subjects.iter().copied());
                 let between = Keep::range(subjects[1]..subjects[39]);
-                cases.push((predicate, (QuadColumn::S, some), false));
+                cases.push((predicate, (QuadColumn::S, some), !reference));
                 cases.push((predicate, (QuadColumn::S, every), true));
                 cases.push((predicate, (QuadColumn::S, between), !reference));
                 cases.push((predicate, (QuadColumn::O, Keep::set([o])), true));
@@ -492,6 +543,47 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
                 };
                 assert_located_or_declined(store, &probe, located, &what).await;
             }
+        }
+    }
+}
+
+/// On a copy index's run, whose view the general match serves, a keep
+/// declines only while that match looks it up rather than passing over the
+/// view (`cheaper_than_pass`), which costs more than the run's test. Over
+/// `sub`'s 9,999 rows in `index:posg`, sorted by parent, it searches 35
+/// parents spread over the run but passes over 36 (512 rows of the pass a
+/// code, against the view's rows and 8,192 more), and locates 8 subjects but
+/// passes over 9 (2,048 a subject); the run declines the first of each
+/// and tests the second.
+#[tokio::test]
+async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(10_000);
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut nodes = Vec::new();
+        for i in 0..2_000 {
+            nodes.push(code_of(store, &format!("<http://example.org/n{i:04}>")).await);
+        }
+        let parents = |count: usize| {
+            (0..count)
+                .map(|i| nodes[i * 2_000 / count])
+                .collect::<Vec<_>>()
+        };
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        for (column, codes, located) in [
+            (QuadColumn::O, parents(35), false),
+            (QuadColumn::O, parents(36), true),
+            (QuadColumn::S, nodes[1..9].to_vec(), false),
+            (QuadColumn::S, nodes[1..10].to_vec(), true),
+        ] {
+            let what = format!("{residency}: {} codes on {column:?}", codes.len());
+            let kept = probe.clone().keep(column, Keep::set(codes));
+            assert_located_or_declined(store, &kept, located, &what).await;
         }
     }
 }
@@ -578,61 +670,70 @@ fn keep_cases(
 /// window in the match's order, which an unwindowed read need not keep).
 #[tokio::test]
 async fn keeps_answer_as_the_general_match() {
-    let quads = keep_quads();
     for indexes in index_sets() {
-        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
-        for (residency, store) in &stores {
-            let past = store.dict_reader().unwrap().len() as TermCode + 3;
-            let all = row_list(store).await;
-            let other = all[all.len() / 3];
-            for row in all.iter().step_by(161) {
-                for mask in 1..16u8 {
-                    let slot = |i: usize| (mask & (1 << i) != 0).then_some(row[i]);
-                    let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
-                    for keeps in keep_cases(*row, other, past) {
-                        let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
-                        let probe = Probe {
-                            keeps,
-                            ..Probe::from(pattern)
-                        };
-                        let want = general_rows(store, &probe).await;
-                        let rec = Recorder::start();
-                        let got = probe_rows(store, &probe).await;
-                        assert_eq!(got.len(), want.len(), "{what}: rows");
-                        assert_eq!(got.iter().copied().collect::<BTreeSet<_>>(), want, "{what}");
-                        assert_eq!(
-                            store.count_probe(&probe).await.unwrap(),
-                            want.len(),
-                            "{what}: count"
-                        );
-                        let window = probe.clone().window(1, Some(2));
-                        let cut = got.get(1..3.min(got.len())).unwrap_or_default();
-                        let windowed = probe_rows(store, &window).await;
-                        // Which path answers is the probe's, whatever its
-                        // window.
-                        let located = rec.count(&Event::ProbeLocated);
+        assert_keeps_answer_as_the_general_match(indexes).await;
+    }
+}
+
+/// [`keeps_answer_as_the_general_match`] under `indexes`: the number of
+/// reads that listed a keep.
+async fn assert_keeps_answer_as_the_general_match(indexes: Indexes) -> usize {
+    let quads = keep_quads();
+    let mut listed = 0;
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let past = store.dict_reader().unwrap().len() as TermCode + 3;
+        let all = row_list(store).await;
+        let other = all[all.len() / 3];
+        for row in all.iter().step_by(161) {
+            for mask in 1..16u8 {
+                let slot = |i: usize| (mask & (1 << i) != 0).then_some(row[i]);
+                let pattern = CodePattern::new(slot(0), slot(1), slot(2), slot(3));
+                for keeps in keep_cases(*row, other, past) {
+                    let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
+                    let probe = Probe {
+                        keeps,
+                        ..Probe::from(pattern)
+                    };
+                    let want = general_rows(store, &probe).await;
+                    let rec = Recorder::start();
+                    let got = probe_rows(store, &probe).await;
+                    assert_eq!(got.len(), want.len(), "{what}: rows");
+                    assert_eq!(got.iter().copied().collect::<BTreeSet<_>>(), want, "{what}");
+                    assert_eq!(
+                        store.count_probe(&probe).await.unwrap(),
+                        want.len(),
+                        "{what}: count"
+                    );
+                    let window = probe.clone().window(1, Some(2));
+                    let cut = got.get(1..3.min(got.len())).unwrap_or_default();
+                    let windowed = probe_rows(store, &window).await;
+                    // Which path answers is the probe's, whatever its
+                    // window.
+                    let located = rec.count(&Event::ProbeLocated);
+                    assert!(
+                        located == 0 || located == 3,
+                        "{what}: {located} located reads"
+                    );
+                    if located == 3 {
+                        assert_eq!(windowed, cut, "{what}: window");
+                    } else {
+                        assert_eq!(windowed.len(), cut.len(), "{what}: window");
                         assert!(
-                            located == 0 || located == 3,
-                            "{what}: {located} located reads"
+                            windowed.iter().all(|row| want.contains(row)),
+                            "{what}: window"
                         );
-                        if located == 3 {
-                            assert_eq!(windowed, cut, "{what}: window");
-                        } else {
-                            assert_eq!(windowed.len(), cut.len(), "{what}: window");
-                            assert!(
-                                windowed.iter().all(|row| want.contains(row)),
-                                "{what}: window"
-                            );
-                        }
-                        assert_eq!(
-                            store.count_probe(&window).await.unwrap(),
-                            cut.len(),
-                            "{what}: windowed count"
-                        );
-                        assert_eq!(chunked_rows(store, &probe, 3).await, got, "{what}: chunks");
                     }
+                    assert_eq!(
+                        store.count_probe(&window).await.unwrap(),
+                        cut.len(),
+                        "{what}: windowed count"
+                    );
+                    assert_eq!(chunked_rows(store, &probe, 3).await, got, "{what}: chunks");
+                    listed += rec.count_where(|event| matches!(event, Event::LocatedKeepListed(_)));
                 }
             }
         }
     }
+    listed
 }
