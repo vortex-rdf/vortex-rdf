@@ -110,7 +110,7 @@ impl VortexRdfStore {
         token: Option<&Token>,
     ) -> PyResult<SpelledChunks> {
         let store = Arc::clone(&self.store);
-        raced(py, token, async move {
+        raced(py, token, || async move {
             let chunks = store.probe_row_chunks(&probe, &columns, batch_rows).await?;
             Ok(spell_chunks(chunks, columns))
         })
@@ -259,7 +259,7 @@ impl VortexRdfStore {
     // the chunk shape.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, batch_rows=65536,
+        s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0, batch_rows=8192,
         cancel=None
     ))]
     fn iter_quads(
@@ -315,7 +315,7 @@ impl VortexRdfStore {
         let probe = narrowed_probe([s, p, o, g], keep, limit, offset)?;
         let token = token_of(cancel)?;
         let store = Arc::clone(&self.store);
-        raced(py, token.as_ref(), async move {
+        raced(py, token.as_ref(), || async move {
             store.count_probe(&probe).await
         })
     }
@@ -401,7 +401,7 @@ impl VortexRdfStore {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0,
-        columns=every_column(), batch_rows=65536, cancel=None
+        columns=every_column(), batch_rows=8192, cancel=None
     ))]
     fn match_column_chunks(
         &self,
@@ -484,7 +484,7 @@ impl VortexRdfStore {
             return Ok(None);
         }
         let store = Arc::clone(&self.store);
-        let columns = raced(py, token.as_ref(), async move {
+        let columns = raced(py, token.as_ref(), || async move {
             store.probe_codes(&probe).await
         })?;
         Ok(Some(code_columns(columns)))
@@ -506,7 +506,7 @@ impl VortexRdfStore {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         s=None, p=None, o=None, g=None, *, keep=None, limit=None, offset=0,
-        columns=every_column(), batch_rows=65536, cancel=None
+        columns=every_column(), batch_rows=8192, cancel=None
     ))]
     fn match_code_chunks(
         &self,
@@ -531,7 +531,7 @@ impl VortexRdfStore {
         }
         let store = Arc::clone(&self.store);
         let wanted = columns.clone();
-        let stream = raced(py, token.as_ref(), async move {
+        let stream = raced(py, token.as_ref(), || async move {
             store.probe_code_chunks(&probe, &wanted, batch_rows).await
         })?;
         Ok(Some(CodeChunks::new(stream, token, columns, batch_rows)))
