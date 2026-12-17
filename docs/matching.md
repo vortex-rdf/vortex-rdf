@@ -1509,7 +1509,7 @@ that applies
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, over views of 1,000 to 32,000 rows
-in memory and on file ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L35)).
+in memory and on file ([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L36)).
 
 | Keep on | How |
 |---|---|
