@@ -92,6 +92,39 @@ pub(super) fn set_is_located(codes: usize, rows: usize) -> bool {
 #[cfg(feature = "file-io")]
 pub(super) const POINT_KEEP_MAX_ROWS: usize = 4096;
 
+// ── A located run (`query/located/keep.rs`) ─────────────────────────────
+
+/// What the general match's search of a keep costs, in rows of a located
+/// run's test of it, a search being a set's code or a range's bounds found
+/// in the view's run that the keep's slot orders (a copy index's run, or
+/// the subject-sorted quad table a reference run's rows come from), against
+/// the run reading the slot at each row. On BSBM's predicate runs of 305 to
+/// 69,862 rows, the test of a run's first and last objects cost 1.3 times
+/// their search at 305 rows, 3.2 to 4.4 times at 1,980 and 9.7 to 34
+/// times at 21,153, and a test of one subject on a reference run 6.4 times
+/// its search at 305 rows on file. At 64 rows a search, no measured keep
+/// the run tests costs more than the general match.
+pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
+
+/// What the general match's location of a subject costs, in rows of a
+/// located run's test of it: its rows found in the subject-sorted base and
+/// mapped onto the copy index the run reads (`served/keep.rs`), against the
+/// run reading its subjects at each row. On BSBM's `index:posg` predicate
+/// runs, the test of one subject broke even with its location near 2,000
+/// rows on file and 1,300 in memory; at 1,024 rows a subject, no measured
+/// subject set the run tests costs more than the general match.
+pub(crate) const LOCATED_TEST_ROWS: u64 = 1_024;
+
+/// Whether `lookups` of the general match, at `per_lookup` rows of a
+/// located run's test each ([`SEARCHED_TEST_ROWS`], [`LOCATED_TEST_ROWS`],
+/// or what a test forced on this thread), cost less than the run's test of
+/// its `rows` rows.
+pub(crate) fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> bool {
+    #[cfg(test)]
+    let per_lookup = crate::store::test_hooks::forced_lookup_test_rows().unwrap_or(per_lookup);
+    (lookups as u64).saturating_mul(per_lookup) < rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +142,19 @@ mod tests {
         assert!(!cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_047));
         assert!(cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_048));
         assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
+    }
+
+    /// A located run declines a keep the general match looks up while the
+    /// run holds more rows per lookup than one costs: 64 a search, 1,024 a
+    /// subject located.
+    #[test]
+    fn lookups_beat_a_located_test_past_their_rows() {
+        assert!(!lookups_cost_less(1, SEARCHED_TEST_ROWS, 64));
+        assert!(lookups_cost_less(1, SEARCHED_TEST_ROWS, 65));
+        assert!(!lookups_cost_less(2, SEARCHED_TEST_ROWS, 128));
+        assert!(!lookups_cost_less(16, LOCATED_TEST_ROWS, 16_384));
+        assert!(lookups_cost_less(16, LOCATED_TEST_ROWS, 16_385));
+        assert!(!lookups_cost_less(usize::MAX, LOCATED_TEST_ROWS, u64::MAX));
     }
 
     /// A set is looked up while it has at most one code per sixteen rows of

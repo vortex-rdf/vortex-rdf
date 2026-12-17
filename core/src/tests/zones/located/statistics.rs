@@ -419,3 +419,104 @@ async fn first_page_reads_the_first_block_before_statistics() {
         }
     }
 }
+
+/// A run whose keeps are tested row by row has its checks decided by the
+/// statistics, as a run with none does, but counts the rows it reads: a
+/// zone's count is of the checks alone, which a keep narrows further.
+/// `(hub ? ? g1)`, a gap run of 40,000 rows checked on `g`, with a keep on
+/// its objects (not the `p` it sorts), a range the general match does not
+/// look up: its count is the general match's, and its pages and rows are
+/// the unkept run's that the keep admits, zones on and off. Where every row
+/// is in `g1` the footer settles the check, and no row is read for it;
+/// where `g1` holds the run's first half the zones settle all but the zones
+/// it shares, and fewer than half the rows are read; where the graphs
+/// alternate every zone is mixed, and every row is read.
+#[tokio::test]
+async fn tested_runs_decide_their_checks_by_statistics() {
+    use crate::{CodePattern, Keep, QuadColumn};
+
+    if !locate_enabled() {
+        return;
+    }
+    for (graphs, admitted) in [
+        (Graphs::One, RUN / 2),
+        (Graphs::Long, RUN / 2),
+        (Graphs::Alternating, RUN / 8),
+    ] {
+        let tag = format!("{graphs:?}");
+        let (_dir, path) = zone_file(ZoneFile::new(graphs, IndexConfig::NoIndex)).await;
+        let store = &VortexRdfStore::from_file(&path).await.unwrap();
+        let hub = code_of(store, "<http://example.org/hub>").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let first = code_of(store, "\"o00000\"").await;
+        let middle = code_of(store, &format!("\"o{:05}\"", RUN / 2)).await;
+        let pattern = CodePattern::new(Some(hub), None, None, Some(g1));
+        let keep = Keep::range(first..middle);
+        let probe = &Probe::from(pattern).keep(QuadColumn::O, keep.clone());
+        let unkept = code_rows::<4>(
+            &store
+                .probe_codes(&Probe::from(pattern).window(0, None))
+                .await
+                .unwrap(),
+        );
+        let want: Vec<[TermCode; 4]> = unkept
+            .into_iter()
+            .filter(|row| keep.admits(row[2]))
+            .collect();
+        assert_eq!(want.len(), admitted, "{tag}: the rows the keep admits");
+        let general = store.run_probe(probe).await.unwrap().size().await.unwrap();
+        assert_eq!(general, want.len(), "{tag}: the general match's count");
+
+        let count = || async { store.count_probe(probe).await.unwrap() };
+        let (got, rec) = zones_agree(&format!("{tag}: the count"), count).await;
+        assert_eq!(got, want.len(), "{tag}: the count");
+        assert_eq!(
+            rec.count(&Event::ProbeLocated),
+            1,
+            "{tag}: the count reads the run"
+        );
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: the count asks the statistics"
+        );
+        let read = zone_work(&rec).1;
+        match graphs {
+            Graphs::One => assert_eq!(read, 0, "{tag}: the footer settles the check"),
+            Graphs::Long => assert!(
+                read < RUN as u64 / 2,
+                "{tag}: the zones settle most rows, {read} read"
+            ),
+            _ => assert_eq!(read, RUN as u64, "{tag}: every zone mixed, every row read"),
+        }
+        drop(rec);
+        for offset in [0, 64, want.len() - 10] {
+            let page = || async {
+                code_rows::<4>(
+                    &store
+                        .probe_codes(&probe.clone().window(offset, Some(64)))
+                        .await
+                        .unwrap(),
+                )
+            };
+            let (rows, _) = zones_agree(&format!("{tag}: the page at {offset}"), page).await;
+            let end = (offset + 64).min(want.len());
+            assert_eq!(rows, want[offset..end], "{tag}: the page at {offset}");
+        }
+        let rows = || async {
+            code_rows::<4>(
+                &store
+                    .probe_codes(&probe.clone().window(0, None))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (rows, rec) = zones_agree(&format!("{tag}: the rows"), rows).await;
+        assert_eq!(rows, want, "{tag}: the rows");
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: the rows ask the statistics"
+        );
+    }
+}

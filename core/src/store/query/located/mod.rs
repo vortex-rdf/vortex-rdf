@@ -7,25 +7,26 @@
 //! quad-table rows to read. A nested-loop join's per-binding probe is the
 //! caller: it holds codes, and its result is a few rows.
 //!
-//! A [`Probe`] with no keep is answered from a located run when one answers
-//! its pattern ([`count_probe`](VortexRdfStore::count_probe),
+//! A [`Probe`] is answered from a located run when one answers its pattern
+//! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
-//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)), its terms
-//! looked up as codes first, one dictionary search each, on a store whose
-//! rows are all in its term dictionary; and through the general match of
-//! its codes otherwise. A located run's rows that the
-//! other bound slots are checked at are checked as they are read, and
-//! nothing is kept on the store between calls: a window checks its run
-//! again, where a stream holds its position in the run and reads each row
-//! once.
+//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
+//! keeps: by a bound slot's code, by a search of the slot the run sorts, or
+//! by a test of a short run's rows. Its terms are looked up as codes first,
+//! one dictionary search each, on a store whose rows are all in its term
+//! dictionary; any other probe is answered through the general match of
+//! its codes. A located run's rows that the other bound slots are checked
+//! at, and its keeps tested at, are checked as they are read, and nothing
+//! is kept on the store between calls: a window checks its run again, where
+//! a stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in four modules: [`plan`] chooses the run that
-//! answers a pattern, [`run`] reads it, [`column`] searches and reads its
-//! tables' columns, a file's or an in-memory base's alike, and
-//! [`statistics`] asks the base's whole-column bounds and zone maps which
-//! of its rows its checks keep. Only their file variants need the
-//! `file-io` feature: without it (wasm) an in-memory store locates runs as
-//! a native one does.
+//! The run itself lives in five modules: [`plan`] chooses the run that
+//! answers a pattern, [`keep`] applies a probe's keeps to it, [`run`] reads
+//! it, [`column`] searches and reads its tables' columns, a file's or an
+//! in-memory base's alike, and [`statistics`] asks the base's whole-column
+//! bounds and zone maps which of its rows its checks keep. Only their file
+//! variants need the `file-io` feature: without it (wasm) an in-memory
+//! store locates runs as a native one does.
 
 use vortex_buffer::Buffer;
 
@@ -101,17 +102,21 @@ impl VortexRdfStore {
             && self.quads.selection.is_all()
     }
 
-    /// The located run answering `probe`: a probe binding codes alone (the
-    /// reads look its terms up first, [`coded`](Self::coded)), with no keep,
-    /// whose pattern a run answers ([`locate_codes`](Self::locate_codes)
-    /// says when one does); `None` for any other probe.
+    /// The located run of `probe`'s pattern: a probe binding codes alone
+    /// (the reads look its terms up first, [`coded`](Self::coded)) whose
+    /// pattern a run answers ([`locate_codes`](Self::locate_codes) says when
+    /// one does); `None` for any other probe.
+    ///
+    /// Its reader narrows it by the probe's keeps in place
+    /// ([`LocatedRun::keep`]), and leaves the probe to the general match
+    /// where the run declines one. Narrowed here instead, the run would be
+    /// copied on its way to its reader on every probe, keeps or none, rather
+    /// than built where its reader keeps it.
     async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
-        let run = match probe.code_pattern() {
-            Some(pattern) if probe.keeps.is_empty() => self.located_run(pattern).await?,
-            _ => None,
-        };
-        observe!(when run.is_some(), ProbeLocated);
-        Ok(run)
+        match probe.code_pattern() {
+            Some(pattern) => self.located_run(pattern).await,
+            None => Ok(None),
+        }
     }
 
     /// [`count_probe`](Self::count_probe) of a probe a located run answers
@@ -122,10 +127,14 @@ impl VortexRdfStore {
         &self,
         probe: &Probe,
     ) -> Result<Option<usize>> {
-        match self.probe_run(probe).await? {
-            Some(mut run) => Ok(Some(run.count(probe.offset, probe.limit).await? as usize)),
-            None => Ok(None),
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+            return Ok(None);
         }
+        observe!(ProbeLocated);
+        Ok(Some(run.count(probe.offset, probe.limit).await? as usize))
     }
 
     /// [`probe_codes`](Self::probe_codes) of a probe a located run answers
@@ -137,10 +146,14 @@ impl VortexRdfStore {
         &self,
         probe: &Probe,
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
-        match self.probe_run(probe).await? {
-            Some(mut run) => run.window_rows(probe.offset, probe.limit).await.map(Some),
-            None => Ok(None),
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+            return Ok(None);
         }
+        observe!(ProbeLocated);
+        run.window_rows(probe.offset, probe.limit).await.map(Some)
     }
 
     /// [`probe_code_chunks`](Self::probe_code_chunks) of a probe a located
@@ -158,10 +171,19 @@ impl VortexRdfStore {
         columns: &[QuadColumn],
         batch_rows: usize,
     ) -> Result<Option<CodeChunkStream>> {
-        Ok(self
-            .probe_run(probe)
-            .await?
-            .map(|run| run.chunks(columns.to_vec(), batch_rows, probe.offset, probe.limit)))
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(&probe.keeps).await? {
+            return Ok(None);
+        }
+        observe!(ProbeLocated);
+        Ok(Some(run.chunks(
+            columns.to_vec(),
+            batch_rows,
+            probe.offset,
+            probe.limit,
+        )))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed
@@ -214,6 +236,7 @@ impl VortexRdfStore {
 }
 
 mod column;
+mod keep;
 mod plan;
 mod run;
 mod statistics;
