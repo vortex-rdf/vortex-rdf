@@ -86,13 +86,14 @@ pub struct ViewStatistics {
     /// [`row_chunks`](VortexRdfStore::row_chunks),
     /// [`code_chunks`](VortexRdfStore::code_chunks), the exports). `Posg` for
     /// a view the `index:posg` copy serves with the object unbound (`?p??`,
-    /// and on file `?p?g`) and for its windows, keeps, partitions and chained
-    /// matches, but a subject set kept of its whole run, which is located in
-    /// the base ([`keep`](VortexRdfStore::keep)); `Spog` for any other view
-    /// over a globally sorted base (every base this crate writes), that keep
-    /// among them, a served one's index order being base order within its
-    /// bound terms. A view that reads any tail row has none,
-    /// since the tail's rows follow the base's in append order.
+    /// and `?p?g` on file or with its graph checked inside an in-memory run)
+    /// and for its windows, keeps, partitions and chained matches, but a
+    /// subject set kept of its whole run, which is located in the base
+    /// ([`keep`](VortexRdfStore::keep)); `Spog` for any other view over a
+    /// globally sorted base (every base this crate writes), that keep among
+    /// them, a served one's index order being base order within its bound
+    /// terms. A view that reads any tail row has none, since the tail's rows
+    /// follow the base's in append order.
     pub sort_order: Option<SortOrder>,
     /// Per column (`s`, `p`, `o`, `g`), the inclusive code range the view's
     /// base rows are known to lie in (a pushed-down equality's code, a
