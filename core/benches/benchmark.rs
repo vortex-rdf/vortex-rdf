@@ -977,7 +977,9 @@ fn tree_file() -> PathBuf {
 /// rows kept to the 40 children of eight parents spread over the tree, cut
 /// to `limit` rows: the `VALUES` of a nested loop's parents, which the
 /// run of `sub` in `index:ref-p` lists from `index:ref-o` (eight searches
-/// and 40 rows) rather than testing its every row.
+/// and 40 rows) rather than testing its every row. A bench cannot see the
+/// path it times: the core test `the_listed_keep_benches_list` holds that
+/// this probe lists, counted and read to 64 rows.
 fn listed_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
     use vortex_rdf_core::{CodePattern, Keep};
     let store = rt().block_on(residency.open(&tree_file()));

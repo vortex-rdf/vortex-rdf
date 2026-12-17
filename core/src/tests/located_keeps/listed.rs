@@ -394,6 +394,41 @@ async fn listing_weighs_the_rows_a_window_reaches() {
     }
 }
 
+/// The listed-keep benches' probe (`listed_keep_probe` in
+/// `benches/benchmark.rs`) lists its set under the measured costs, the
+/// path the benches mean to time, which they cannot see: `(? sub ?)` over
+/// a tree of 20,000 nodes by reference, its 19,999 rows kept to the 40
+/// children of eight parents spread over the tree (`n{i * 500}`), counted
+/// and read to 64 rows, searches eight codes and lists their 40 rows.
+#[tokio::test]
+async fn the_listed_keep_benches_list() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let mut parents = Vec::new();
+        for i in 0..8 {
+            let spelling = format!("<http://example.org/n{:04}>", i * 500);
+            parents.push(code_of(store, &spelling).await);
+        }
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 19_999, "{residency}: sub's run");
+        let kept = probe.keep(QuadColumn::O, Keep::set(parents));
+        let want = admitted(&unkept, &kept.keeps);
+        assert_eq!(want.len(), 40, "{residency}: five children a parent");
+        for limit in [None, Some(64)] {
+            let what = format!("{residency}: limit {limit:?}");
+            let windowed = kept.clone().window(0, limit);
+            assert_listing(store, &windowed, &want, (true, 8), &what).await;
+        }
+    }
+}
+
 /// A window that takes no row reads none of the run, which no listing
 /// beats: with the listing's costs forced to nothing, a parent's children
 /// windowed to no row, from the run's first row or past it, search no code
