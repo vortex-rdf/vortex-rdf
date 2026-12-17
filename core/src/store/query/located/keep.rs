@@ -172,26 +172,25 @@ impl LocatedRun {
     }
 
     /// Whether the general match finds the rows `keep` on `slot` admits for
-    /// less than testing the run's `rows` rows costs
-    /// ([`lookups_cost_less`]): a keep it searches, a set code by code and
-    /// a range by its bounds ([`SEARCHED_TEST_ROWS`] each), on the slot a
-    /// sorted run sorts or on the subject of a reference run, whose rows
-    /// come in the quad table's order (by subject where the store sorts it,
-    /// as the general match then searches them; on another it tests the
-    /// keep, so a decline costs the run's test, never more than the general
-    /// match); and a set of subjects, which it locates in the base, sorted
-    /// by subject ([`LOCATED_TEST_ROWS`] a code). On a copy index's run,
-    /// whose view the general match serves, only while it looks them up
-    /// rather than pass over the rows of its view, `general`
-    /// ([`cheaper_than_pass`]: [`SEARCHED_CODE_ROWS`] a code searched,
-    /// [`LOCATED_CODE_ROWS`] a subject located), as that pass costs more
-    /// than the run's test: by copy, over a predicate's 99,999 rows kept to
-    /// 256 to 1,024 objects, 1.5 to 1.9 times on file and 5.4 to 5.8 in
-    /// memory. The general match reads the checks of a gap run's view first,
-    /// which the lookups are weighed with ([`GAP_VIEW_ROWS_PER_TEST_ROW`]
-    /// rows read a row of the test). Any other keep it tests at every row,
-    /// as the run does. It is asked before any set is listed
-    /// ([`keep`](Self::keep)), so never of a listed run.
+    /// less than testing the run's `rows` rows costs ([`lookups_cost_less`]): a
+    /// keep it searches, a set code by code and a range by its bounds
+    /// ([`SEARCHED_TEST_ROWS`] each), on the slot a sorted run sorts or on the
+    /// subject of a reference run, whose rows come in the quad table's order
+    /// (by subject where the store sorts it, as the general match then searches
+    /// them; on another it tests the keep, so a decline costs the run's test,
+    /// never more than the general match); and a set of subjects, which it
+    /// locates in the base, sorted by subject, and reads there in base order
+    /// ([`LOCATED_TEST_ROWS`] a code). On a copy index's run, whose view the
+    /// general match serves, only while it looks them up rather than pass over
+    /// the rows of its view, `general` ([`cheaper_than_pass`]:
+    /// [`SEARCHED_CODE_ROWS`] a code searched, [`LOCATED_CODE_ROWS`] a subject
+    /// located), as that pass costs more than the run's test: by copy, over a
+    /// predicate's 99,999 rows kept to 256 to 1,024 objects, 1.5 to 1.9 times
+    /// on file and 5.4 to 5.8 in memory. The general match reads the checks of
+    /// a gap run's view first, which the lookups are weighed with
+    /// ([`GAP_VIEW_ROWS_PER_TEST_ROW`] rows read a row of the test). Any other
+    /// keep it tests at every row, as the run does. It is asked before any set
+    /// is listed ([`keep`](Self::keep)), so never of a listed run.
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, general: GeneralView) -> bool {
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {

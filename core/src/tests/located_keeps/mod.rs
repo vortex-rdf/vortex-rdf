@@ -593,6 +593,54 @@ async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
     }
 }
 
+/// A subject set a probe's copy run declines for the general match is
+/// located there in the subject-sorted base, and read in base order, the
+/// same on every call. Over `p2`'s 2,857 rows of `modular_quads(20_000, 7,
+/// 11)` in `index:posg`, sorted by object, 4 subjects cost 256 rows of the
+/// run's test (64 a subject): the run declines them, the general match
+/// locates their 4 rows, whose objects run against their subjects' order,
+/// and reads them in base order.
+#[tokio::test]
+async fn declined_subject_sets_read_in_base_order() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = modular_quads(20_000, 7, 11);
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let p2 = code_of(store, "<http://example.org/p2>").await;
+        let mut subjects = Vec::new();
+        for row in [2, 9, 16, 23] {
+            subjects.push(code_of(store, &format!("<http://example.org/s{row:02}>")).await);
+        }
+        let keep = Keep::set(subjects);
+        let probe = Probe::from(CodePattern::new(None, Some(p2), None, None))
+            .keep(QuadColumn::S, keep.clone());
+        let keeps = [(QuadColumn::P, Keep::set([p2])), (QuadColumn::S, keep)];
+        let want = admitted(&row_list(store).await, &keeps);
+        assert_eq!(want.len(), 4, "{residency}: one row a subject");
+        assert_ne!(want, posg(want.clone()), "{residency}: the orders differ");
+        let rec = Recorder::start();
+        assert_eq!(
+            probe_rows(store, &probe).await,
+            want,
+            "{residency}: base order"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepDeclined),
+            1,
+            "{residency}: declined"
+        );
+        let located = rec.picked(|e| match e {
+            Event::ServedKeepLocated(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(located, vec![4], "{residency}: located");
+        assert_eq!(probe_rows(store, &probe).await, want, "{residency}: again");
+    }
+}
+
 /// A keep left to test declines a run longer than a checked run is read
 /// row by row (`GAP_ROWS`, here forced to 8), as a run whose keeps are
 /// tested reads every row its checks keep to count them: `s`'s 12 rows
