@@ -394,6 +394,34 @@ async fn listing_weighs_the_rows_a_window_reaches() {
     }
 }
 
+/// A window that takes no row reads none of the run, which no listing
+/// beats: with the listing's costs forced to nothing, a parent's children
+/// windowed to no row, from the run's first row or past it, search no code
+/// and list nothing, and answer no row.
+#[tokio::test]
+async fn a_window_taking_no_row_lists_nothing() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = tree_quads(400);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let parent = code_of(store, "<http://example.org/n0002>").await;
+        let kept = Probe::from(CodePattern::new(None, Some(sub), None, None))
+            .keep(QuadColumn::O, Keep::set([parent]));
+        for offset in [0, 3] {
+            let what = format!("{residency}: offset {offset}");
+            let windowed = kept.clone().window(offset, Some(0));
+            assert_listing(store, &windowed, &[], (false, 0), &what).await;
+        }
+    }
+}
+
 /// Which path answers a probe never depends on its window, so every window
 /// of it comes in the same order: a run the general match takes unlisted
 /// declines for a short window, which passes the listing up, and so for

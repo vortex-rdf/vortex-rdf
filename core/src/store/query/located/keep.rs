@@ -60,7 +60,8 @@ impl LocatedRun {
     /// answers turns a set on its other reference slot into the rows its
     /// codes list in `store`'s index of that slot
     /// ([`listed`](Self::listed)), where they cost less than the test of
-    /// the rows the probe's window reaches (all of them, without a limit).
+    /// the rows the probe's window reaches (all of them without a limit,
+    /// none for a window taking no row).
     /// Every other keep is left to test on the run's rows as its blocks are
     /// read ([`kept`](Self::kept)), the statistics still deciding the run's
     /// checks.
@@ -96,8 +97,11 @@ impl LocatedRun {
             return Ok(false);
         }
         // A reference run lists one set at most, and is then no reference
-        // run; no other run lists one.
-        if let RunTable::Reference { .. } = self.table {
+        // run; no other run lists one. A window taking no row reads none of
+        // the run, which no listing beats.
+        if let RunTable::Reference { .. } = self.table
+            && probe.limit != Some(0)
+        {
             let reach = probe.reach();
             for at in 0..tested.len() {
                 let (slot, keep) = tested[at];
