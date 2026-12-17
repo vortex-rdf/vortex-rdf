@@ -448,7 +448,7 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
             }
             // Subjects without a live row in the view: none of the
             // predicate's, or (tombstoned) only its deleted row. Located all
-            // the same, they keep nothing.
+            // the same, they keep nothing: the empty view.
             let mut lifeless = vec![(vec![other, absent], 0)];
             if written == "tombstoned" {
                 lifeless.push((vec![doomed_code], 1));
@@ -459,6 +459,11 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
                 let (kept, paths) = keep_recorded(&p, QuadColumn::S, &keep).await;
                 assert_located(&kept, paths, KeepPaths::located(located), &[], &tag).await;
                 assert_eq!(kept.size().await.unwrap(), 0, "{tag}: size");
+                assert_eq!(
+                    kept.view_statistics().unwrap(),
+                    p.empty_view().view_statistics().unwrap(),
+                    "{tag}: the empty view"
+                );
             }
             // More codes than cost less to locate than testing the view's
             // rows: every row of the predicate's run (a tombstoned one among
@@ -819,24 +824,13 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
         let tombstoned = delete_all(&store, [&doomed]).await;
         for (written, store) in [("as written", store), ("tombstoned", tombstoned)] {
             let views = [
-                (
-                    "?s feature ?o",
-                    matched_view(&store, None, Some(&feature), None, None).await,
-                ),
-                (
-                    "?s type ?o",
-                    matched_view(&store, None, Some(&kind), None, None).await,
-                ),
-                (
-                    "?s feature f03",
-                    matched_view(&store, None, Some(&feature), Some(&f03), None).await,
-                ),
-                (
-                    "?s ?p f03",
-                    matched_view(&store, None, None, Some(&f03), None).await,
-                ),
+                ("?s feature ?o", Some(&feature), None),
+                ("?s type ?o", Some(&kind), None),
+                ("?s feature f03", Some(&feature), Some(&f03)),
+                ("?s ?p f03", None, Some(&f03)),
             ];
-            for (shape, view) in views {
+            for (shape, p, o) in views {
+                let view = matched_view(&store, None, p, o, None).await;
                 let component = served_component(&view);
                 assert!(
                     component.is_some(),
@@ -844,7 +838,15 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                 );
                 let rows = read_order_codes(&view).await;
                 let in_base = base_ordered_codes(&view).await;
-                let size = rows.len();
+                // The rows the view's run covers, tombstoned ones included,
+                // which the rules weigh a keep's lookups against.
+                let span = quads
+                    .iter()
+                    .filter(|quad| {
+                        p.is_none_or(|p| quad.predicate == *p)
+                            && o.is_none_or(|o| quad.object == *o)
+                    })
+                    .count();
                 let subjects = subject_codes(&rows);
                 let objects = objects_of(&rows);
                 let mut keeps = vec![];
@@ -875,7 +877,7 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                         Keep::Set(codes) => codes.len(),
                         Keep::Range(..) => 0,
                     };
-                    let searchable = cheaper_than_pass(codes, SEARCHED_CODE_ROWS, size);
+                    let searchable = cheaper_than_pass(codes, SEARCHED_CODE_ROWS, span);
                     let sorted = matches!(
                         (shape, column),
                         ("?s feature ?o", QuadColumn::O)
@@ -890,7 +892,7 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                     let located = column == QuadColumn::S
                         && !sorted
                         && codes > 0
-                        && cheaper_than_pass(codes, LOCATED_CODE_ROWS, size);
+                        && cheaper_than_pass(codes, LOCATED_CODE_ROWS, span);
                     let expected = kept_of(if located { &in_base } else { &rows }, column, &keep);
                     assert_eq!(window_rows(&kept).await, expected, "{tag}");
                     if !expected.is_empty() {
