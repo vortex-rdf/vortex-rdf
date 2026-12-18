@@ -374,14 +374,16 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
         .await
         .unwrap();
     let mid = lo + (hi - lo) / 2;
+    // The keeps of every subject leave out the first: the column's bounds
+    // settle a keep of all of them unsearched.
     for (keep, searched) in [
-        (Keep::range(lo..hi), true),
+        (Keep::range(lo + 1..hi), true),
         (Keep::range(lo + 7..mid), true),
         (Keep::range(mid..mid + 1), true),
         (Keep::set([lo, lo + 41, mid, hi - 1]), true),
         (Keep::set((lo..hi).step_by(100).take(15)), true),
         (Keep::set((lo..hi).step_by(100).take(16)), false),
-        (Keep::set(lo..hi), false),
+        (Keep::set(lo + 1..hi), false),
     ] {
         let rec = Recorder::start();
         let narrowed = store.keep(QuadColumn::S, &keep).await.unwrap();
@@ -425,14 +427,15 @@ async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
         .unwrap();
     let mid = lo + (hi - lo) / 2;
     for (keep, searched) in [
-        (Keep::range(lo..hi), true),
+        (Keep::range(lo + 1..hi), true),
         (Keep::range(lo + 7..mid), true),
         (Keep::range(mid..mid + 1), true),
-        (Keep::range(hi..hi + 3), true),
+        // Past the column's codes: its bounds settle the keep unsearched.
+        (Keep::range(hi..hi + 3), false),
         (Keep::set([lo + 1, mid]), true),
         (Keep::set([lo + 1, lo + 41, mid, hi - 1]), true),
         (Keep::set([lo + 1, lo + 41, mid, mid + 9, hi - 1]), false),
-        (Keep::set(lo..hi), false),
+        (Keep::set(lo + 1..hi), false),
     ] {
         let rec = Recorder::start();
         let narrowed = by_p.keep(QuadColumn::S, &keep).await.unwrap();

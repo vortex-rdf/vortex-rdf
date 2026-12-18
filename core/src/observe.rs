@@ -176,6 +176,10 @@ pub(crate) enum Event {
         taken: u64,
         tested: u64,
     },
+    /// A keep settled by its column's bounds over the whole base, no row
+    /// read: the view emptied where they hold none of its codes (`none`),
+    /// kept as it is where they hold only its codes.
+    KeepSettled { none: bool },
     /// A probe's in-memory keep pass, stopped by its window or capped
     /// count, tested a part of this many rows: a pending compare's part's
     /// matches, or a piece of an exact selection.

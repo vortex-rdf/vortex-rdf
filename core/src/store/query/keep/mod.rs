@@ -293,6 +293,9 @@ impl VortexRdfStore {
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
+        if let Some(all) = self.settled_by_bounds(column, keep) {
+            return Ok(if all { self.clone() } else { self.empty_view() });
+        }
         // A served view's keep: served too, in the index's order, or a
         // subject set located in the base, in base order.
         if let Some(kept) = self.served_keep(column, keep).await? {
@@ -348,6 +351,11 @@ impl VortexRdfStore {
         for (column, keep) in keeps {
             if keep.is_empty() {
                 return Ok(self.empty_view());
+            }
+            match view.settled_by_bounds(*column, keep) {
+                Some(true) => continue,
+                Some(false) => return Ok(self.empty_view()),
+                None => {}
             }
             match view.keep_without_pass(*column, keep).await? {
                 Some(kept) => view = kept,

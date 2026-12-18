@@ -6,6 +6,8 @@
 //! ([`keep_by_pass`](VortexRdfStore::keep_by_pass)), and the taken and the
 //! passed rows are merged in base order. With zones off
 //! (`VORTEX_RDF_ZONES=0`) the bounds alone skip zones and none is taken.
+//! Before any of it, the column's bounds over the whole base may settle the
+//! keep for every view ([`settled_by_bounds`](VortexRdfStore::settled_by_bounds)).
 
 use std::sync::Arc;
 
@@ -61,6 +63,22 @@ pub(super) fn keep_zone_set(
 }
 
 impl VortexRdfStore {
+    /// Whether `column`'s bounds over the whole base settle `keep` for every
+    /// view of it, no row read: `Some(false)` where they hold none of its
+    /// codes, `Some(true)` where they hold only its codes, with zones on
+    /// (with them off the bounds only refute, as a zone's do); `None` where
+    /// they hold some, or the column has no exact bounds
+    /// ([`Backend::column_bounds`](crate::store::Backend::column_bounds)).
+    pub(super) fn settled_by_bounds(&self, column: QuadColumn, keep: &Keep) -> Option<bool> {
+        let (min, max) = self.quads.backend.column_bounds(column.name())?;
+        let all = keep
+            .zone_codes()
+            .on_bounds(min, max)
+            .filter(|&all| !all || zones_enabled())?;
+        observe!(KeepSettled { none: !all });
+        Some(all)
+    }
+
     /// The rows of `selection` whose code in `column` the keep's `test`
     /// admits, its zones classed first where `zones` has the keep's checks
     /// ([`keep_zone_set`]): the selected rows in zones holding none of its

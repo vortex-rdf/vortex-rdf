@@ -81,24 +81,29 @@ type KeptCase = (&'static str, Probe, Vec<(QuadColumn, Keep)>);
 
 /// The probe cases of a store whose rows, in base order, are `all`, each
 /// beside its name: `p0`'s rows kept to a sparse object, two dense ones, a
-/// range of objects, two dense objects and every graph (two passes), a
-/// subject range beside the dense objects in either order (a keep searched
-/// or located beside a pass), and every object (a keep admitting every
-/// row); and every row kept to the dense objects (an exact selection).
+/// range of objects, the two dense objects and then a range of objects
+/// holding one of them (two passes), a subject range beside the dense
+/// objects in either order (a keep searched or located beside a pass), and
+/// every object (a keep admitting every row, which the column's bounds
+/// settle with zones on); and every row kept to the dense objects (an exact
+/// selection).
 fn kept_cases(all: &[[TermCode; 4]]) -> Vec<KeptCase> {
     let p0 = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
     let every = Probe::from(CodePattern::new(None, None, None, None));
     let sparse = (QuadColumn::O, Keep::set([all[7][2]]));
     let dense = (QuadColumn::O, Keep::set([all[1][2], all[2][2]]));
     let objects = (QuadColumn::O, Keep::range(all[10][2]..all[19][2] + 1));
-    let graphs = (QuadColumn::G, Keep::range(0..TermCode::MAX));
+    // `"o2"` to `"o3"`: `"o2"`, `"o20"` to `"o29"` and `"o3"`. A keep of
+    // the graph would not pass: every row is in the default graph, so the
+    // column's bounds settle any.
+    let from_o2 = (QuadColumn::O, Keep::range(all[2][2]..all[3][2] + 1));
     let subjects = (QuadColumn::S, Keep::range(all[100][0]..all[20_000][0]));
     let admits_all = (QuadColumn::O, Keep::set(all[..50].iter().map(|row| row[2])));
     vec![
         ("a: a sparse object", p0.clone(), vec![sparse]),
         ("b: dense objects", p0.clone(), vec![dense.clone()]),
         ("c: a range of objects", p0.clone(), vec![objects]),
-        ("d: two passes", p0.clone(), vec![dense.clone(), graphs]),
+        ("d: two passes", p0.clone(), vec![dense.clone(), from_o2]),
         (
             "e: subjects, then objects",
             p0.clone(),

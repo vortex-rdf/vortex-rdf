@@ -303,9 +303,10 @@ async fn assert_passed_once(
 /// predicate) keeps the runs of its codes inside the view's run, found by
 /// binary search, and tests none of the view's rows: it keeps the rows brute
 /// force keeps, in the index's order, and stays served. A code no row holds
-/// keeps nothing. So too over a window of the view and over a view a
-/// subject keep narrowed to rows scattered over the run. In memory and on
-/// file.
+/// keeps nothing: searched for beside held codes, and, alone and outside the
+/// column's bounds, settled by them unsearched. So too over a window of the
+/// view and over a view a subject keep narrowed to rows scattered over the
+/// run. In memory and on file.
 #[tokio::test]
 async fn object_keeps_search_the_predicate_run() {
     for (residency, _dir, store) in served_stores().await {
@@ -332,7 +333,6 @@ async fn object_keeps_search_the_predicate_run() {
                 Keep::set([objects[1], objects[4]]),
                 Keep::set([objects[0], objects[objects.len() - 1], absent]),
                 Keep::range(objects[2]..objects[5]),
-                Keep::set([absent]),
             ] {
                 let tag = format!("{residency}, {shape}: {keep:?}");
                 let (kept, paths) = keep_recorded(&view, QuadColumn::O, &keep).await;
@@ -340,6 +340,9 @@ async fn object_keeps_search_the_predicate_run() {
                 let searched = KeepPaths::searched(expected.len());
                 assert_kept(&kept, paths, searched, &expected, "index:posg", &tag).await;
             }
+            let tag = format!("{residency}, {shape}: absent");
+            let (kept, paths) = keep_recorded(&view, QuadColumn::O, &Keep::set([absent])).await;
+            assert_kept(&kept, paths, KeepPaths::default(), &[], "index:posg", &tag).await;
         }
     }
 }
@@ -627,7 +630,8 @@ async fn located_subject_keeps_read_in_one_order() {
 /// terms (`?s p2 "object 3"`, which `index:posg` serves, and
 /// `?s ?p "object 3"`, which `index:ospg` serves) is searched inside the
 /// view's run, as an object keep of a predicate's view is: the rows brute
-/// force keeps, in the view's order, served, none tested. In memory and on
+/// force keeps, in the view's order, served, none tested; a code outside the
+/// column's bounds alone is settled by them unsearched. In memory and on
 /// file.
 #[tokio::test]
 async fn subject_keeps_search_runs_sorted_by_subject() {
@@ -663,7 +667,6 @@ async fn subject_keeps_search_runs_sorted_by_subject() {
                 ),
                 Keep::set([subjects[1], absent]),
                 Keep::range(subjects[3]..subjects[40]),
-                Keep::set([absent]),
             ] {
                 let tag = format!("{residency}, {shape}: {keep:?}");
                 let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
@@ -671,6 +674,9 @@ async fn subject_keeps_search_runs_sorted_by_subject() {
                 let searched = KeepPaths::searched(expected.len());
                 assert_kept(&kept, paths, searched, &expected, component, &tag).await;
             }
+            let tag = format!("{residency}, {shape}: absent");
+            let (kept, paths) = keep_recorded(&view, QuadColumn::S, &Keep::set([absent])).await;
+            assert_kept(&kept, paths, KeepPaths::default(), &[], component, &tag).await;
         }
     }
 }

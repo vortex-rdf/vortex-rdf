@@ -114,6 +114,15 @@ fn keep_zone_rows(rec: &Recorder) -> (u64, u64, u64) {
     })
 }
 
+/// Whether each keep `rec` saw settled by its column's whole bounds held
+/// none of the column's codes, in order.
+fn keeps_settled(rec: &Recorder) -> Vec<bool> {
+    rec.picked(|e| match e {
+        Event::KeepSettled { none } => Some(*none),
+        _ => None,
+    })
+}
+
 /// A keep over every row answers as its rows do, zones on and off, in
 /// every residency: sets whose codes fill a zone, cross two zones or fill
 /// one and part of another, a range filling a zone and part of the next, a
@@ -274,6 +283,75 @@ async fn windows_over_zoned_keeps_are_slices_of_the_whole_match() {
             })
             .await;
             assert_eq!(count, slice.len(), "{what}: count");
+        }
+    }
+}
+
+/// A keep of every code its column holds keeps the view as it is, no row
+/// read, with zones on, in every residency: a set of every object and a
+/// range from the first object past the last, alone and as a probe's keep
+/// under a window. With zones off no bounds settle a keep whole, and the
+/// pass keeps every row.
+#[tokio::test]
+async fn a_keep_of_every_code_in_its_column_keeps_the_view() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let mut codes = Vec::new();
+        for k in 0..=ROWS / OBJECT_ROWS {
+            codes.push(object(store, k).await);
+        }
+        let p0 = Keep::set([all[0][1]]);
+        let p0_rows = admitted(&all, &[(QuadColumn::P, p0.clone())]);
+        let pattern = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
+        for keep in [
+            Keep::set(codes.clone()),
+            Keep::range(codes[0]..codes[codes.len() - 1] + 1),
+        ] {
+            let what = format!("{residency}: {keep:?}");
+            let keeps = [(QuadColumn::O, keep.clone())];
+            {
+                let _zones = ForcedZones::set(false);
+                let rec = Recorder::start();
+                assert_eq!(kept_rows(store, &keeps).await, all, "{what}: zones off");
+                assert!(keeps_settled(&rec).is_empty(), "{what}: zones off");
+            }
+            let _zones = ForcedZones::set(true);
+            let rec = Recorder::start();
+            assert_eq!(kept_rows(store, &keeps).await, all, "{what}: rows");
+            assert_eq!(keeps_settled(&rec), [false], "{what}: settled");
+            assert!(keep_zones(&rec).is_empty(), "{what}: no pass");
+            let ten = pattern
+                .clone()
+                .keep(QuadColumn::O, keep)
+                .window(0, Some(10));
+            let rec = Recorder::start();
+            assert_eq!(probe_rows(store, &ten).await, p0_rows[..10], "{what}: ten");
+            assert_eq!(keeps_settled(&rec), [false], "{what}: ten settled");
+        }
+    }
+}
+
+/// A keep of no code its column holds empties the view, no row read, zones
+/// on and off, in every residency: a set of a subject's code, which sorts
+/// past every object, and a range below the first object.
+#[tokio::test]
+async fn a_keep_of_no_code_in_its_column_empties_the_view() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let first = object(store, 0).await;
+        assert!(first > 0, "{residency}: a code below the objects");
+        for keep in [Keep::set([all[0][0]]), Keep::range(0..first)] {
+            let keeps = [(QuadColumn::O, keep.clone())];
+            for zones in [false, true] {
+                let what = format!("{residency}: {keep:?}, zones {zones}");
+                let _zones = ForcedZones::set(zones);
+                let rec = Recorder::start();
+                assert!(kept_rows(store, &keeps).await.is_empty(), "{what}: rows");
+                assert_eq!(keeps_settled(&rec), [true], "{what}: settled");
+                assert!(keep_zones(&rec).is_empty(), "{what}: no pass");
+            }
         }
     }
 }
