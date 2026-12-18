@@ -174,7 +174,7 @@ flowchart TD
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L269); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L266); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
@@ -277,7 +277,7 @@ byte order, and maps each id to its term's rank. A rank keeps its term's order
 sorted by its terms is sorted by rank tuple once its ids are read as ranks: no
 spilled run is sorted again. The in-memory run of a build that spilled nothing
 is sorted here, its ids replaced by their ranks
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L227)), so its
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), so its
 sort compares integers where a spilled run's compares terms. Under the
 Dictionary layout the ranked terms stream into the term dictionary's windows
 ([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L57)), a
@@ -293,7 +293,7 @@ buffers cost what four-byte ranks always did.
 
 **Freeze, several batches.** A build that closed a batch closes its last one
 too, then merges the batches' term files
-([`merge_terms`](../core/src/store/builders/batches/term_merge.rs#L435)): a
+([`merge_terms`](../core/src/store/builders/batches/term_merge.rs#L449)): a
 K-way merge in byte order gives each distinct term the next global rank, a
 `u64` from 0, and records it for every batch the term was in, in `granks.bin`
 (a region per batch, 8 bytes per term of the batch, filled in order); a term
@@ -322,7 +322,7 @@ symbol table is trained on a sample any split of the terms draws identically
 string-layout build spells every rank of every row back into its term as it
 writes: the quad table's columns and its index children's. One batch keeps
 its sorted terms in memory for that; a build of several writes them to a
-block store instead ([`BlockStore`](../core/src/store/builders/batches/blocks.rs#L146)):
+block store instead ([`BlockStore`](../core/src/store/builders/batches/blocks.rs#L147)):
 the terms in rank order, 64 to a block (rank *r* in block *r* / 64), each
 block an FSST array compressed with the symbol table trained on the terms'
 sample, so a term decodes without its neighbours, and an index of where each block starts. The
@@ -352,7 +352,7 @@ under the common open-file limits. A build that spilled more pre-merges first
 ([`pre_merge`](../core/src/store/builders/runs/mod.rs#L377)): each pass merges
 the oldest runs into one, 128 or just enough to leave 128, and deletes them.
 The quad runs pass right after the freeze
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L227)), into
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), into
 runs of ranks at the build's width, so the merges then read id runs and rank
 runs side by side; each index family's runs pass once the first merge has
 ended, into runs that hold each row id whole, as a merged run may span more
@@ -364,13 +364,13 @@ size) pays nothing; one of 128² runs (about 17 billion quads) passes over its
 quads once more.
 
 **Phase 3 — emission.** Without indexes the merge is lazy
-([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L314)):
+([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L321)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
 under the string layouts, as their terms again, from the sorted terms or the
 block store
-([`build_struct_array`](../core/src/store/builders/mod.rs#L269)). With indexes a
+([`build_struct_array`](../core/src/store/builders/mod.rs#L266)). With indexes a
 first merge runs to completion
 ([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L165)):
 row ids are only known as the merge assigns them, and an index child is a
@@ -458,7 +458,7 @@ merge opens up to 128 runs at once and suggests raising the open-file limit
 ### 6.1 The memory budget
 
 A build reads its budget once, when it starts, from `VORTEX_RDF_BUILD_MEMORY`
-([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L31)): a whole
+([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L32)): a whole
 number of bytes, optionally followed by a binary multiple, `K`, `M`, `G` or
 `T` in any case (`1G`, `512M`, `1073741824`); unset, 1 GiB. A value that is
 not a byte count (`1.5G`, `1GiB`, an empty string, a count past `u64::MAX`)
@@ -468,10 +468,10 @@ error names. Both are reported before any input is read. The budget is per
 build: two builds running at once, two threads of one Python process or two
 CLI processes, take a budget each.
 
-The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L153))
+The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L159))
 into a *reserve* for what does not grow with its distinct terms, and the
 *term share* left beside it, which bounds one batch of terms
-([`term_share`](../core/src/store/builders/budget.rs#L221)). The reserve's
+([`term_share`](../core/src/store/builders/budget.rs#L227)). The reserve's
 parts are each estimated at their fullest:
 
 | Part | Bytes |
@@ -485,7 +485,7 @@ parts are each estimated at their fullest:
 | the writer's share | an eighth of the budget |
 
 The writer's share sets how many chunks each of the writer's column pipelines
-compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L240)):
+compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L246)):
 the share split across the widest table's columns, 2 MiB of each column's
 for its buffered output and 4 MiB for each chunk in compression, at least
 one chunk and at most one a core. At the default budget a four-column table
@@ -522,17 +522,27 @@ What the budget does not hold:
 - **Long terms.** The reserve counts a dictionary window, built whole, at
   16 MiB, about 250 bytes for each of its 65,536 terms all told, and a
   string column's cell at 96 bytes, its view and its term's bytes. A build of
-  longer terms holds more than that while a window or a chunk is built.
+  longer terms holds more than that while a window or a chunk is built, and
+  while the term merge holds a long term as a batch's next, or the block
+  store reads a block bigger than its cache: it empties the cache first and
+  holds that block alone. A merge's buffer that a term past 8 KiB grew gives
+  the rest back once a shorter term follows.
+- **Very many batches.** The term merge holds each batch's global ranks until
+  it writes them, 1 MiB shared out over the batches but at least 512 bytes a
+  batch, and 32 bytes of counts a batch beside them: past 2,048 batches they
+  grow by 544 bytes a batch. The term share they come out of holds them up
+  to its least, 64 MiB: over 120,000 batches.
 - **The process and its allocator.** The budget bounds what the build
   allocates, not the process's resident memory: the process's code and
   runtime are outside it, and an allocator keeps freed memory a while before
   it gives it back. Measured with the release CLI on a build of 4M distinct
-  terms, the peak resident memory took 70 to 87% of a 256 MiB budget under
-  the Dictionary layout, and 106% of its 149 MiB floor; under the Default
-  layout at its 294 MiB floor it took 112 to 122%, the CLI's allocator,
-  mimalloc, holding the writer's freed buffers through its purge delay,
-  where glibc's allocator took 102 to 108%. `MIMALLOC_PURGE_DELAY=0`
-  brought that build to 60 to 66%, for about 6% more build time.
+  terms, the peak resident memory took 59 to 71% of a 256 MiB budget under
+  the Dictionary layout, and 105 to 121% of its 155 MiB floor; under the
+  Default layout at its 299 MiB floor it took 113 to 119%, the CLI's
+  allocator, mimalloc, holding freed buffers through its purge delay. Under
+  glibc's allocator the same builds took 92 to 98% and 93 to 103% of those
+  floors, and `MIMALLOC_PURGE_DELAY=0` brought the Default build to 57 to
+  62%, in about the same wall time and 7% more CPU time.
 
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
 it holds the dataset and its terms in memory, and caps the Dictionary
@@ -569,17 +579,18 @@ term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
 FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/mod.rs#L397)):
 one symbol table is trained on a sample of the terms
-([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L231);
-a build of several batches merges theirs,
-[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L137)), and the
+([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L235);
+a build of several batches folds each batch's terms into one
+[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L148) as the
+batch closes), and the
 terms are compressed in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
 (65,536) terms, each window a self-contained FSST array. The sample is the
-distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L37),
+distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L44),
 up to 65,536 terms and 16 MiB of them: a set the build's batches draw
 identically however they split the terms, so the dictionary's bytes do not
 depend on its budget. A dictionary within both limits is its own sample,
-trained on whole as it always was.
+trained on whole as it always was, with no term hashed.
 
 A file's dictionary has no limit on its terms, and neither has the
 out-of-core build ([§6](#6-pipeline-b--sorted-out-of-core)). The in-memory
@@ -628,7 +639,7 @@ Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L295)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L292)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L145),
 or the code tuple under Dictionary), then gather the columns through that
@@ -693,7 +704,7 @@ flowchart TD
 - **Concurrency.** Vortex's pipeline compresses, and aggregates zone
   statistics for, a chunk a core at once in each column. A build's write
   compresses as many as its memory budget allows instead
-  ([`write_concurrency`](../core/src/store/builders/budget.rs#L240),
+  ([`write_concurrency`](../core/src/store/builders/budget.rs#L246),
   [§6.1](#61-the-memory-budget)), its every column but the id columns
   taking the stock pipeline at that concurrency
   ([`string_column_strategy`](../core/src/io/container/sources.rs#L389)), so
