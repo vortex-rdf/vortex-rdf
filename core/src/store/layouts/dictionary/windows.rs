@@ -118,7 +118,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::session::VORTEX_SESSION;
     use crate::store::array::serialized_bytes;
-    use crate::store::layouts::dictionary::sample::TermSample;
     use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
     use crate::store::layouts::dictionary::term_dict::lower_bound_by;
     use crate::tests::heap::peak_growth;
@@ -151,9 +150,7 @@ pub(crate) mod tests {
     /// The windows the whole column compressed in slices gives: what the
     /// dictionary was built as before the windows were streamed.
     fn sliced(terms: &[String], window: usize) -> Vec<Vec<u8>> {
-        let compressor = TermSample::of(terms.iter().map(String::as_str))
-            .train()
-            .unwrap();
+        let compressor = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
         let column = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array();
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         if terms.len() <= window {
@@ -176,9 +173,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn built<S: WindowSink>(terms: &[String], window: usize, sink: S) -> (S, Windows) {
-        let compressor = TermSample::of(terms.iter().map(String::as_str))
-            .train()
-            .unwrap();
+        let compressor = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
         let mut builder = WindowBuilder::new(compressor, window, sink);
         for term in terms {
             builder.push(term).unwrap();
@@ -223,11 +218,7 @@ pub(crate) mod tests {
             .map(|i| format!("\"{:0>98}\"", i.wrapping_mul(0x9e37_79b9)))
             .collect();
         terms.sort_unstable();
-        let train = || {
-            TermSample::of(terms.iter().map(String::as_str))
-                .train()
-                .unwrap()
-        };
+        let train = || TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
         let (whole_compressor, compressor) = (train(), train());
         let (_, whole) = peak_growth(|| {
             let column = VarBinViewArray::from_iter_str(&terms).into_array();

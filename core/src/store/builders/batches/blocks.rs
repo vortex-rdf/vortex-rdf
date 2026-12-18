@@ -292,7 +292,6 @@ mod tests {
     use super::*;
     use crate::error::VortexRdfError;
     use crate::observe::{Event, Recorder};
-    use crate::store::layouts::dictionary::sample::TermSample;
     use crate::store::layouts::dictionary::windows::tests::sorted_terms;
 
     /// 1,000 distinct terms in byte order: IRIs, an unclosed one, non-ASCII
@@ -308,9 +307,7 @@ mod tests {
     /// The block store of `terms`, written under `dir` with a compressor
     /// trained on them.
     fn store_of(dir: &Path, terms: &[String]) -> BlockStore {
-        let compressor = TermSample::of(terms.iter().map(String::as_str))
-            .train()
-            .unwrap();
+        let compressor = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
         let mut writer = BlockStoreWriter::create(dir, compressor).unwrap();
         for term in terms {
             writer.push(term).unwrap();

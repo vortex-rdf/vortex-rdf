@@ -25,7 +25,7 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
-use super::sample::TermSample;
+use super::sample::TermCompressor;
 use super::term_dict::TermDictionary;
 use super::window_search::{SearchSamples, WindowBounds};
 use super::windows::{ResidentWindows, WindowBuilder, Windows};
@@ -388,7 +388,7 @@ impl TermDictionary {
     }
 
     /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms: one
-    /// symbol table trained on the column's [`TermSample`] (the whole
+    /// symbol table trained on the column's sample ([`TermCompressor::train`]; the whole
     /// column, when it is within the sample's limits), each window
     /// compressed with it into a self-contained array. The writer writes each window verbatim
     /// as one flat leaf (no re-encoding, no parent buffers dragged along),
@@ -404,7 +404,7 @@ impl TermDictionary {
         let start = debug::timer();
         let len = plain.len();
         let terms = StrColReader::new(&plain);
-        let compressor = TermSample::of((0..len).map(|i| terms.str_at(i))).train()?;
+        let compressor = TermCompressor::train((0..len).map(|i| terms.str_at(i)))?;
         let mut windows = WindowBuilder::new(compressor, window, ResidentWindows::new());
         for i in 0..len {
             windows.push(terms.str_at(i))?;
@@ -425,7 +425,7 @@ impl TermDictionary {
     /// windows fill, so the terms are never held twice.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn from_sorted_terms(sorted: Vec<Box<str>>) -> Result<Self> {
-        let compressor = TermSample::of(sorted.iter().map(|t| &**t)).train()?;
+        let compressor = TermCompressor::train(sorted.iter().map(|t| &**t))?;
         let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, ResidentWindows::new());
         for term in sorted {
             windows.push(&term)?;

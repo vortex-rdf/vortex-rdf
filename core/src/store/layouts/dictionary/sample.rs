@@ -6,6 +6,7 @@
 //! both limits is its own sample, trained on in byte order as the whole
 //! column always was, so its bytes do not change.
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::collections::BTreeSet;
 
 use vortex_array::arrays::VarBinViewArray;
@@ -63,89 +64,111 @@ fn limits() -> (usize, usize) {
     (SAMPLE_TERMS, SAMPLE_BYTES)
 }
 
-/// A term's place in a sample's order: its [`stable_hash`], then its bytes.
-type Key = (u64, Box<str>);
+/// A term's place in a sample's order: its [`stable_hash`], then its
+/// bytes, borrowed while a sample is drawn and owned in a [`TermSample`].
+type Key<T = Box<str>> = (u64, T);
+
+/// The least keys of `terms`' candidates, the terms no longer than the
+/// byte limit, ascending: one more than the term limit, so the key past the
+/// prefix is at hand whichever limit ends it. They are kept in a buffer cut
+/// back to them whenever it fills twice over, every key past the greatest
+/// kept passed over: in sequence, where a heap of them took a scattered
+/// sift a key.
+fn least<'a>(terms: impl IntoIterator<Item = &'a str>) -> Vec<Key<&'a str>> {
+    let (max_terms, max_bytes) = limits();
+    let keep = max_terms.saturating_add(1);
+    let terms = terms.into_iter();
+    let mut least = Vec::with_capacity(terms.size_hint().0.min(keep.saturating_mul(2)));
+    // No key at or past it is among the least `keep`.
+    let mut bound = None;
+    for term in terms.filter(|t| t.len() <= max_bytes) {
+        let key = (stable_hash(term.as_bytes()), term);
+        if bound.is_some_and(|bound| key >= bound) {
+            continue;
+        }
+        least.push(key);
+        if least.len() == keep.saturating_mul(2) {
+            bound = Some(cut(&mut least, keep));
+        }
+    }
+    if least.len() > keep {
+        cut(&mut least, keep);
+    }
+    least.sort_unstable();
+    least
+}
+
+/// `keys` cut back to their least `keep`, and the greatest of those.
+fn cut<'a>(keys: &mut Vec<Key<&'a str>>, keep: usize) -> Key<&'a str> {
+    let (_, greatest, _) = keys.select_nth_unstable(keep - 1);
+    let greatest = *greatest;
+    keys.truncate(keep);
+    greatest
+}
+
+/// The longest prefix of `ordered`, ascending keys, within a sample's
+/// limits, and the key right past it when they leave one out.
+fn take_prefix<T: AsRef<str>>(
+    ordered: impl Iterator<Item = Key<T>>,
+) -> (Vec<Key<T>>, Option<Key<T>>) {
+    let (max_terms, max_bytes) = limits();
+    let mut picked = Vec::new();
+    let mut bytes = 0;
+    for key in ordered {
+        let len = key.1.as_ref().len();
+        if picked.len() == max_terms || bytes + len > max_bytes {
+            return (picked, Some(key));
+        }
+        bytes += len;
+        picked.push(key);
+    }
+    (picked, None)
+}
 
 /// The training sample of a set of distinct terms: of the terms no longer
 /// than the byte limit, ordered by [`Key`], the longest prefix within both
 /// limits. The terms past the byte limit could never be sampled, so they are
 /// no candidates and end nothing. The sample of a set's batches, merged,
-/// is the sample of the set ([`merge`](Self::merge)).
+/// is the sample of the set ([`merge`](Self::merge)): the out-of-core build
+/// holds its batches' samples to merge them. A build that trains while it
+/// holds its terms draws their sample borrowed ([`TermCompressor::train`]),
+/// so wasm32, which builds in memory, has no use for one.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct TermSample {
     picked: BTreeSet<Key>,
-    /// The picked terms' bytes.
-    bytes: usize,
     /// The candidate right past the prefix, when the limits left one out:
     /// what keeps a merge from taking a term the whole set's sample would
     /// not reach.
     past: Option<Key>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl TermSample {
     /// The sample of no terms.
     pub(crate) fn new() -> Self {
         Self {
             picked: BTreeSet::new(),
-            bytes: 0,
             past: None,
         }
     }
 
-    /// The sample of `terms`, which are distinct. Keeps the least keys, one
-    /// more than the term limit so the term past the prefix is at hand
-    /// whichever limit ends it, in a buffer cut back to them whenever it
-    /// fills twice over, every key past the greatest kept passed over: in
-    /// sequence, where a heap of them took a scattered sift a key.
+    /// The sample of `terms`, which are distinct.
     pub(crate) fn of<'a>(terms: impl IntoIterator<Item = &'a str>) -> Self {
-        let (max_terms, max_bytes) = limits();
-        let keep = max_terms.saturating_add(1);
-        let terms = terms.into_iter();
-        let mut least = Vec::with_capacity(terms.size_hint().0.min(keep.saturating_mul(2)));
-        // No key at or past it is among the least `keep`.
-        let mut bound = None;
-        for term in terms.filter(|t| t.len() <= max_bytes) {
-            let key = (stable_hash(term.as_bytes()), term);
-            if bound.is_some_and(|bound| key >= bound) {
-                continue;
-            }
-            least.push(key);
-            if least.len() == keep.saturating_mul(2) {
-                bound = Some(Self::cut(&mut least, keep));
-            }
-        }
-        if least.len() > keep {
-            Self::cut(&mut least, keep);
-        }
-        least.sort_unstable();
         Self::prefix(
-            least
+            least(terms)
                 .into_iter()
                 .map(|(hash, term)| (hash, Box::from(term))),
         )
     }
 
-    /// `keys` cut back to their least `keep`, and the greatest of those.
-    fn cut<'a>(keys: &mut Vec<(u64, &'a str)>, keep: usize) -> (u64, &'a str) {
-        let (_, greatest, _) = keys.select_nth_unstable(keep - 1);
-        let greatest = *greatest;
-        keys.truncate(keep);
-        greatest
-    }
-
     /// The longest prefix of `ordered`, ascending keys, within the limits,
     /// and the key right past it.
     fn prefix(ordered: impl Iterator<Item = Key>) -> Self {
-        let (max_terms, max_bytes) = limits();
-        let mut sample = Self::new();
-        for key in ordered {
-            if sample.picked.len() == max_terms || sample.bytes + key.1.len() > max_bytes {
-                sample.past = Some(key);
-                break;
-            }
-            sample.bytes += key.1.len();
-            sample.picked.insert(key);
+        let (picked, past) = take_prefix(ordered);
+        Self {
+            picked: picked.into_iter().collect(),
+            past,
         }
-        sample
     }
 
     /// Fold in `other`, the sample of terms disjoint from or overlapping
@@ -157,10 +180,7 @@ impl TermSample {
     /// union's prefix ends at it or before. Below the least `past`, the
     /// union's candidates are all in the two samples, so the prefix of the
     /// merged keys under the limits is the union's, and the first key it
-    /// leaves out, or the least `past`, is the union's `past`. The
-    /// out-of-core build folds its batches' samples, so wasm32 has no use
-    /// for it.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    /// leaves out, or the least `past`, is the union's `past`.
     pub(crate) fn merge(&mut self, other: TermSample) {
         let past = match (self.past.take(), other.past) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -189,12 +209,7 @@ impl TermSample {
 
     /// An FSST compressor trained on the sample in byte order.
     pub(crate) fn train(&self) -> Result<TermCompressor> {
-        let sample = VarBinViewArray::from_iter_str(self.byte_ordered()).into_array();
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let compressor = fsst_train_compressor(&sample, &mut ctx)?;
-        Ok(TermCompressor {
-            compress: Box::new(move |array, ctx| fsst_compress(array, &compressor, ctx)),
-        })
+        TermCompressor::train_in_order(self.byte_ordered())
     }
 }
 
@@ -210,6 +225,27 @@ pub(crate) struct TermCompressor {
 type CompressFn = dyn Fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<FSSTArray> + Send + Sync;
 
 impl TermCompressor {
+    /// A compressor trained on the sample of `terms`, which are distinct:
+    /// the one [`TermSample::of`]`(terms)` trains, drawn without copying a
+    /// term out, for a build that trains while it holds its terms.
+    pub(crate) fn train<'a>(terms: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        let (picked, _) = take_prefix(least(terms).into_iter());
+        let mut picked: Vec<&str> = picked.into_iter().map(|(_, term)| term).collect();
+        picked.sort_unstable();
+        Self::train_in_order(picked)
+    }
+
+    /// A compressor trained on `terms` in the order given: a sample's, in
+    /// byte order.
+    fn train_in_order(terms: Vec<&str>) -> Result<Self> {
+        let sample = VarBinViewArray::from_iter_str(terms).into_array();
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        let compressor = fsst_train_compressor(&sample, &mut ctx)?;
+        Ok(Self {
+            compress: Box::new(move |array, ctx| fsst_compress(array, &compressor, ctx)),
+        })
+    }
+
     /// `array`, a `VarBinView` string column, FSST-compressed with this
     /// compressor's symbol table.
     pub(crate) fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<FSSTArray> {
@@ -329,7 +365,6 @@ mod tests {
                     .map(|t| (stable_hash(t.as_bytes()), Box::from(*t))),
             );
             assert_eq!(drawn.picked, every.picked, "{limits:?}");
-            assert_eq!(drawn.bytes, every.bytes, "{limits:?}");
             assert_eq!(drawn.past, every.past, "{limits:?}");
         }
     }
@@ -463,6 +498,54 @@ mod tests {
             sample.byte_ordered(),
             byte_order(terms.iter().map(String::as_str).collect())
         );
+    }
+
+    /// Distinct terms of words and numbers in byte order, as a build hands
+    /// them over: varied enough that a sample of other terms, or of the same
+    /// terms in another order, trains another symbol table.
+    fn worded(n: usize) -> Vec<String> {
+        const WORDS: [&str; 8] = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+        ];
+        let mut terms: Vec<String> = (0..n)
+            .map(|i| match i % 3 {
+                0 => format!(
+                    "<http://example.org/{}/{}>",
+                    WORDS[i % 8],
+                    i * 7_919 % 10_007
+                ),
+                1 => format!("\"{} {} {i}\"@en", WORDS[i * 5 % 8], WORDS[i * 3 % 8]),
+                _ => format!("\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>", i * 31),
+            })
+            .collect();
+        terms.sort_unstable();
+        terms
+    }
+
+    /// Trained on borrowed terms, a compressor is the one their sample,
+    /// copied out, trains: the same terms in the same order, whichever limit
+    /// ends the sample, or none.
+    #[test]
+    fn training_on_borrowed_terms_trains_the_sampled_compressor() {
+        let terms = worded(400);
+        let probe = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array();
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        for limits in [
+            (1, usize::MAX),
+            (40, usize::MAX),
+            (40, 600),
+            (1_000, 2_000),
+            (1_000, usize::MAX),
+        ] {
+            let _size = SampleSize::set(limits);
+            let borrowed = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
+            let copied = sample_of(&terms).train().unwrap();
+            assert_eq!(
+                serialized_bytes(&borrowed.compress(&probe, &mut ctx).unwrap().into_array()),
+                serialized_bytes(&copied.compress(&probe, &mut ctx).unwrap().into_array()),
+                "{limits:?}"
+            );
+        }
     }
 
     #[test]
