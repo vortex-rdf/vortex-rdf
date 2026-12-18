@@ -329,7 +329,7 @@ full) or to a writable directory (any other failure).
 | Build | Peak memory |
 |---|---|
 | no indexes | the distinct terms (the interner during ingest, then the term dictionary, or the sorted terms under the string layouts) + a run buffer of up to 1,048,576 quads (16 MB) + heap heads + one chunk |
-| with indexes | as above, plus each family spiller's buffer of up to 1,048,576 entries (16 MB a reference spiller, 24 MB a copy spiller), plus the components' compressed segments the writer holds until the quad table finishes ([`write_stream`](../core/src/io/container/write.rs#L94)) |
+| with indexes | as above, plus each family spiller's buffer of up to 1,048,576 entries (16 MB a reference spiller, 24 MB a copy spiller); the components are written after the quad table, one at a time ([`write_stream`](../core/src/io/container/write.rs#L93)), so none waits in the writer |
 
 ---
 
@@ -424,15 +424,15 @@ the writer sets `true` for the term resolvers of 0.14 and earlier
 ## 9. Writing the container
 
 Whatever produced the parts, one function writes them:
-[`write_store`](../core/src/io/container/write.rs#L161). It installs the store's
-own write strategy, [`RdfStoreWriteStrategy`](../core/src/io/container/write.rs#L63),
+[`write_store`](../core/src/io/container/write.rs#L155). It installs the store's
+own write strategy, [`RdfStoreWriteStrategy`](../core/src/io/container/write.rs#L58),
 on a stock Vortex file write:
 
 ```mermaid
 flowchart TD
     W["write_store(session, writer, quad stream, quads_sorted, components)"] --> S["RdfStoreWriteStrategy::write_stream"]
     S --> Q["quad stream → child 0 (transparent quad-source)<br/>through the default Vortex write strategy,<br/>plain id columns coalesced to ~2 MiB"]
-    S --> C["each component → one auxiliary child,<br/>at most two compressing at a time"]
+    S --> C["each component → one auxiliary child,<br/>written after the quad table, one at a time"]
     C --> C1["index children: the same default strategy"]
     C --> C2["dictionary: its own strategy —<br/>every FSST window written verbatim as one flat leaf,<br/>one zone per window"]
     Q --> R["root layout vortex-rdf.store.v2<br/>metadata: quads_sorted + component inventory"]
@@ -482,6 +482,11 @@ flowchart TD
   component an ordered sibling subtree, so the quad table's segments land ahead
   of every component's, in inventory order; the descriptors and `quads_sorted`
   are encoded into the root layout's metadata ([file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)).
+  The children are written in that order too: the quad table to its end, then
+  each component in turn, its source opened only then. A component's segments
+  therefore never wait in the sink for an earlier child's, so the writer holds
+  at most one child's compression in flight, and an out-of-core build's index
+  merger opens its run files only after the quad merge has closed its own.
 - **Provenance.** `quads_sorted` is read off the primary's own `s` stamp when a
   store re-serializes ([`into_stream`](../core/src/store/persist/serialize.rs#L25)) and is
   `true` by construction for a builder's stream. Every index child's descriptor
