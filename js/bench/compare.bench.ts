@@ -38,7 +38,7 @@ import { dirname, resolve } from 'node:path';
 
 import {
     ADAPTERS, MUT_ADAPTERS, N_TRIPLES, GRAPHS, MUT_BATCH,
-    QUERY_OPTS, HEAVY_OPTS, FULL_SCAN_OPTS, moduli, unsupportedRow,
+    QUERY_OPTS, HEAVY_OPTS, FULL_SCAN_OPTS, VORTEX_MUTATION_UNSUPPORTED, moduli, unsupportedRow,
     type Obtained, type Row, type WorkerOutput,
 } from './shared.js';
 import {
@@ -258,13 +258,18 @@ async function main(): Promise<void> {
         }
     }
 
-    // A library whose model rules mutation out entirely (hdt: the file is
-    // immutable once built) is not in MUT_ADAPTERS, but its cells should still
-    // say why, so they read as unsupported, not as benchmarks nobody ran.
-    for (const a of ADAPTERS) {
-        if (!a.mutationUnsupported) continue;
-        for (const id of ['add', 'add_batch', 'delete']) {
-            results.push(unsupportedRow(`${id}::${a.slug}`, a.mutationUnsupported));
+    // A library whose model rules mutation out entirely (Vortex and hdt: the
+    // store is immutable once built) is not in MUT_ADAPTERS, but its cells
+    // should still say why, so they read as unsupported, not as benchmarks
+    // nobody ran. Vortex's carry the one `vortex` slug of the mutation table,
+    // not each build variant's.
+    const immutable = [
+        VORTEX_MUTATION_UNSUPPORTED,
+        ...ADAPTERS.flatMap((a) => (a.mutationUnsupported ? [{ slug: a.slug, reason: a.mutationUnsupported }] : [])),
+    ];
+    for (const { slug, reason } of immutable) {
+        for (const id of ['add', 'delete']) {
+            results.push(unsupportedRow(`${id}::${slug}`, reason));
         }
     }
 

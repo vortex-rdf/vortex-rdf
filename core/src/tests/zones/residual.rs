@@ -39,8 +39,7 @@ async fn assert_zones_answer_as_rows_do(tag: &str, store: &VortexRdfStore) {
 
 /// Zones on or off, a residual answers the same: counts, windows and every
 /// row in order, on built and loaded stores of every graph layout, with no
-/// index and with the copy index, and with tombstones and a tail. One test
-/// per layout.
+/// index and with the copy index. One test per layout.
 mod residual_zones_answer_as_rows_do {
     use super::*;
 
@@ -61,9 +60,6 @@ async fn residual_zones_answer_as_rows_do_on(graphs: Graphs) {
         for (backend, store) in [("built", built), ("loaded", loaded)] {
             let tag = format!("{graphs:?} {index:?} {backend}");
             assert_zones_answer_as_rows_do(&tag, &store).await;
-            assert_zones_answer_as_rows_do(&format!("{tag} tombstoned"), &tombstoned(&store).await)
-                .await;
-            assert_zones_answer_as_rows_do(&format!("{tag} tailed"), &tailed(&store).await).await;
         }
     }
 }
@@ -210,82 +206,6 @@ async fn residual_counts_settle_zones() {
         "the range's partial zone counted on the encoding"
     );
     assert_eq!(recorded + counted, RUN as u64, "every row of the range");
-}
-
-/// Counts after deleting a row in an "all" zone of `(? ? ? g1)` and rows of
-/// both graphs in a mixed one, on `Graphs::Long` in memory: they equal the
-/// rows', and the mixed zone with tombstones is compared, not counted from
-/// its record.
-#[tokio::test]
-async fn residual_counts_respect_tombstones() {
-    let store = built_store(zone_quads(Graphs::Long), LayoutStrategy::Dictionary, vec![]).await;
-    let g1 = iri_graph("g1");
-    // Each zone's graphs, in base order.
-    let quads = store.quads_vec().await.unwrap();
-    let zones: Vec<&[Quad]> = quads.chunks(ZONE_ROWS).collect();
-    let holds_g1 = |zone: &[Quad]| zone.iter().filter(|q| q.graph_name == g1).count();
-    let all = zones
-        .iter()
-        .position(|zone| holds_g1(zone) == zone.len())
-        .expect("a zone of graph 1 alone");
-    let mixed = zones
-        .iter()
-        .position(|zone| (1..zone.len()).contains(&holds_g1(zone)))
-        .expect("a zone of both graphs");
-    let doomed = [
-        zones[all][0].clone(),
-        zones[mixed]
-            .iter()
-            .find(|q| q.graph_name == g1)
-            .unwrap()
-            .clone(),
-        zones[mixed]
-            .iter()
-            .find(|q| q.graph_name != g1)
-            .unwrap()
-            .clone(),
-    ];
-    let mut deleted = store.clone();
-    for quad in &doomed {
-        let object = quad.object.clone();
-        deleted = deleted
-            .delete_matching(
-                Some(&quad.subject),
-                Some(&quad.predicate),
-                Some(&object),
-                Some(&quad.graph_name),
-            )
-            .await
-            .unwrap();
-    }
-    let code = code_of(&store, "<http://example.org/g1>").await;
-    let pattern = crate::CodePattern::new(None, None, None, Some(code));
-    let count = || async { deleted.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
-    let (count, rec) = zones_agree("the count", count).await;
-    assert_eq!(count, (RUN - 2) as u64, "graph 1's rows, two deleted");
-    let (taken, recorded, _, compared) = zone_rows_seen(&rec);
-    assert_eq!(
-        compared, ZONE_ROWS as u64,
-        "the mixed zone with tombstones compared"
-    );
-    let mixed_zones = zones
-        .iter()
-        .filter(|zone| (1..zone.len()).contains(&holds_g1(zone)))
-        .count() as u64;
-    assert_eq!(
-        recorded,
-        (mixed_zones - 1) * ZONE_ROWS as u64,
-        "the other mixed zones, from their records"
-    );
-    let all_zones = zones
-        .iter()
-        .filter(|zone| holds_g1(zone) == zone.len())
-        .count() as u64;
-    assert_eq!(
-        taken,
-        all_zones * ZONE_ROWS as u64,
-        "the all zones taken, their tombstone left out of the count"
-    );
 }
 
 /// A 64-row window from the middle of `(? ? ? g1)` on `Graphs::Alternating`

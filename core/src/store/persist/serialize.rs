@@ -57,43 +57,25 @@ impl BuiltArray {
 
 impl VortexRdfStore {
     /// This store's serializable parts, as a [`BuiltArray`]: the rows this
-    /// view covers, base and tail combined, as one array of primary columns,
-    /// their sortedness traveling as their `s` column's stamp, the index
-    /// components describing them and, under the Dictionary layout, the term
-    /// dictionary their codes address. `to_bytes` writes them
+    /// view covers, as one array of primary columns, their sortedness
+    /// traveling as their `s` column's stamp, the index components
+    /// describing them and, under the Dictionary layout, the term dictionary
+    /// their codes address. `to_bytes` writes them
     /// ([`BuiltArray::into_stream`]) and the in-memory open
     /// (`from_file_in_memory`) adopts them back
     /// ([`from_parts`](Self::from_parts)).
     ///
     /// Components come only when their `rid`s address the returned rows: an
-    /// unrefined, untombstoned view without a tail passes its components
-    /// through (in memory) or lifts its index children (file); a view with a
-    /// tail, or an unrefined tombstoned one with indexes, rebuilds them over
-    /// the surviving rows (the held components' rids predate the mutation);
-    /// any other narrowed view returns none, its gathered rows being
-    /// renumbered (re-indexing a view is compaction's job).
+    /// unrefined, untombstoned view passes its components through (in
+    /// memory) or lifts its index children (file); a narrowed view returns
+    /// none, its gathered rows being renumbered.
     ///
-    /// A rebuild re-emits the surviving rows in `(s, p, o, g)` order, each
-    /// once (`sorted_live_raw_quads`, as compaction does), so the output
-    /// carries the subject stamp: serialization preserves the store's quads,
-    /// not their row numbering. Under the Dictionary layout it re-encodes them
-    /// against a fresh dictionary, which the parts carry (the cached one
-    /// predates the tail). A view that does not rebuild carries the store's
-    /// own dictionary, a file-backed one lifted resident for the write, and
-    /// its rows are read alone (`base_read`), which never materializes
-    /// components.
+    /// The parts carry the store's own dictionary, a file-backed one lifted
+    /// resident for the write, and the rows are read alone (`base_read`),
+    /// which never materializes components.
     pub(crate) async fn to_serializable_parts(&self) -> Result<BuiltArray> {
         let owner_shaped = self.quads.is_unrefined();
         let tombstoned = self.quads.deleted.is_some();
-        let rebuild =
-            self.tail.is_some() || (owner_shaped && tombstoned && !self.indexes.is_empty());
-        if rebuild {
-            // A rebuild re-emits every surviving row in (s, p, o, g) order,
-            // each once, as every builder's output is, so the written
-            // artifact carries the subject stamp and readers keep the
-            // subject binary search and, on a file, the subject chunk probe.
-            return self.rebuilt_parts(&self.indexes).await;
-        }
         let base = self.base_selected_rows().await?;
         let components = if owner_shaped && !tombstoned {
             match &self.quads.backend {

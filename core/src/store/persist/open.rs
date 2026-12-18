@@ -81,8 +81,8 @@ enum ComponentKind {
 /// implementation or of a version newer than
 /// [`DICT_VERSION`](container::DICT_VERSION), an index child newer than
 /// [`INDEX_VERSION`](container::INDEX_VERSION) or with id columns of another
-/// width, and an *uninterpretable required* component, since skipping one (a
-/// future change set, say) would change query results. An index child is
+/// width, and an *uninterpretable required* component, since skipping one
+/// would change query results. An index child is
 /// classified by its implementation slug alone, never by its name.
 fn classify_component(descriptor: &container::StoreComponentDescriptor) -> Result<ComponentKind> {
     if descriptor.name == container::DICT_COMPONENT_NAME {
@@ -253,8 +253,8 @@ impl VortexRdfStore {
     /// Dictionary layout, the dictionary child's per-window term bounds.
     ///
     /// The file is read in place for the store's lifetime: it must not be
-    /// truncated or rewritten while open. Replacing it by a rename (as
-    /// [`compact`](Self::compact) and the file writers do) is fine on Unix,
+    /// truncated or rewritten while open. Replacing it by a rename (as the
+    /// file writers do) is fine on Unix,
     /// where the mapping keeps the old file; Windows refuses to rename over a
     /// mapped file. Network filesystems are not supported for mapping.
     #[cfg(feature = "file-io")]

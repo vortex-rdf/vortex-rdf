@@ -296,8 +296,8 @@ pub(crate) fn typed_residual_ids_reading(
 /// The positions (in `applied`'s own row order) matching every constraint,
 /// by the typed comparisons of [`TypedEq`]: the tail counterpart of
 /// [`typed_residual_ids`]. Takes a flat canonical struct or a chunked
-/// accretion of them (the shape `VortexRdfStore::add_quads` builds); `None`
-/// on any other shape, which falls back to the mask pipeline.
+/// array of them; `None` on any other shape, which falls back to the mask
+/// pipeline.
 pub(crate) fn typed_positions(
     applied: &ArrayRef,
     eqs: &[(&'static str, Scalar)],

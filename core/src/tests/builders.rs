@@ -452,7 +452,7 @@ async fn test_spilled_children_equal_in_memory_children() {
 #[tokio::test]
 async fn test_spilled_string_layouts_decode_terms_verbatim() {
     use crate::common::terms::parse_quads_from_reader;
-    use crate::store::layouts::ResolvedLayout;
+    use crate::store::layouts::{ChunkDecode as _, ResolvedLayout};
     use oxrdfio::RdfFormat;
 
     let text = concat!(
@@ -485,11 +485,9 @@ async fn test_spilled_string_layouts_decode_terms_verbatim() {
         )
         .await
         .unwrap();
-        let got: Vec<_> = resolved
-            .raw_quads(&built.array)
-            .unwrap()
-            .iter()
-            .map(row)
+        let got: Vec<_> = crate::store::RawQuad::decode(&resolved, &built.array)
+            .into_iter()
+            .map(|quad| row(&quad.unwrap()))
             .collect();
         assert_eq!(got, expected, "{layout:?}");
     }

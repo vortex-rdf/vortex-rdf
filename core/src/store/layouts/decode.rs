@@ -55,35 +55,6 @@ impl ResolvedLayout {
             ResolvedLayout::Dictionary(DictAccess::FileBacked(fb)) => LayoutSource::FileBacked(fb),
         }
     }
-
-    /// An array of this layout's rows decoded back into [`RawQuad`]s, each
-    /// term in its N-Triples string form, without an oxrdf parse round-trip.
-    ///
-    /// The inverse of the build-time column encoding, for the operations that
-    /// rebuild a store from its quads (compaction, and reads that must merge a
-    /// string tail into a Dictionary-encoded base). A file-backed dictionary
-    /// is an error here; see [`raw_quads_async`](Self::raw_quads_async).
-    pub(crate) fn raw_quads(&self, rows: &ArrayRef) -> Result<Vec<RawQuad>> {
-        RawQuad::decode(self, rows).into_iter().collect()
-    }
-
-    /// [`raw_quads`](Self::raw_quads) with the file-backed Dictionary case
-    /// handled: the whole dictionary is lifted resident transiently, then the
-    /// sync decode runs unchanged. Its one caller, `live_raw_quads`, serves
-    /// whole-base reads only (compaction and serialization), which touch most
-    /// of the dictionary anyway; every chunk a read streams decodes through
-    /// [`ChunkDecode::decode_async`] instead.
-    pub(crate) async fn raw_quads_async(&self, rows: &ArrayRef) -> Result<Vec<RawQuad>> {
-        #[cfg(feature = "file-io")]
-        if let ResolvedLayout::Dictionary(access) = self
-            && access.is_file_backed()
-        {
-            let dict = access.ensure_resident().await?;
-            let resident = ResolvedLayout::Dictionary(DictAccess::Resident(dict));
-            return resident.raw_quads(rows);
-        }
-        self.raw_quads(rows)
-    }
 }
 
 /// A representation a chunk's rows decode into. Each pipeline over chunks

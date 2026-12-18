@@ -7,7 +7,7 @@ use crate::error::{Result, VortexRdfError};
 use crate::store::builders::SortedInMemoryBuilder;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::store::builders::SortedStreamBuilder;
-use crate::store::builders::{BuiltArray, VortexArrayBuilder, build_struct_array};
+use crate::store::builders::{BuiltArray, VortexArrayBuilder};
 use crate::store::indexes::{IndexComponent, Indexes};
 use crate::store::layouts::{DictAccess, LayoutStrategy, ResolvedLayout};
 use crate::store::resident::CodeAccess;
@@ -186,18 +186,5 @@ impl VortexRdfStore {
             })),
             tail: None,
         })
-    }
-
-    /// Create an empty in-memory store with Default layout.
-    pub fn empty() -> Self {
-        let base = build_struct_array(&[], LayoutStrategy::Default, false)
-            .expect("the empty Default-layout chunk builds");
-        Self::assemble_resident(
-            base,
-            Vec::new(),
-            ResolvedLayout::Default,
-            QuadZones::default(),
-        )
-        .expect("an empty base assembles")
     }
 }

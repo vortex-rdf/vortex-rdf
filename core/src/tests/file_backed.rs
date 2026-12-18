@@ -151,7 +151,7 @@ async fn test_file_backed_subject_metadata_range_for_missing_subject() {
         0
     );
 
-    // An append's presence check, a fully bound pattern, on the missing
+    // A presence check (`contains`), a fully bound pattern, on the missing
     // subject: its subject conjunct alone proves the envelope empty, so the
     // envelope binds that conjunct and none of the three after it.
     let fresh = VortexRdfStore::from_file(&path).await.unwrap();
@@ -164,27 +164,6 @@ async fn test_file_backed_subject_metadata_range_for_missing_subject() {
     let bound = fresh.debug_bound_exprs().unwrap();
     assert!(!fresh.contains(&absent).await.unwrap());
     assert_eq!(fresh.debug_bound_exprs().unwrap(), bound + 1);
-}
-
-/// A file view's `size()` counts its pending filter's rows minus the
-/// tombstones over them, so it agrees with the rows the view streams.
-#[tokio::test]
-async fn test_file_backed_filtered_size_skips_tombstones() {
-    let quads = modular_quads(12, 3, 4);
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Default, vec![]).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-
-    // Row 3: s03 p0 "object 3".
-    let deleted = store.delete_quad(&quads[3]).await.unwrap();
-    let p0 = iri("p0");
-    let matched = matched_view(&deleted, None, Some(&p0), None, None).await;
-    // p0 is on rows 0, 3, 6, 9; row 3 is gone.
-    assert_eq!(matched.size().await.unwrap(), 3);
-    assert_eq!(matched.size().await.unwrap(), matched.quads().count().await);
-    assert_eq!(
-        view_strings(&matched).await,
-        expected_strings(&quads, |i| i % 3 == 0 && i != 3)
-    );
 }
 
 // ─── Subject chunk probe ───────────────────────────────────────────────
@@ -267,39 +246,6 @@ async fn test_file_backed_subject_chunk_probe_matches_memory() {
     let absent = iri_subject("zz");
     let empty = matched_view(&store, Some(&absent), None, None, None).await;
     assert_eq!(empty.size().await.unwrap(), 0);
-}
-
-/// Tombstones and tails compose with the probed range: a deleted quad
-/// leaves the run, an added quad joins it through the tail.
-#[tokio::test]
-async fn test_file_backed_subject_chunk_probe_with_mutation() {
-    let quads = probe_path_quads(100);
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-
-    let s50 = subject_node(50, 4);
-    let doomed = quads[50 * 3].clone();
-    let store = store.delete_quad(&doomed).await.unwrap();
-    let matched = matched_view(&store, Some(&s50), None, None, None).await;
-    assert_eq!(
-        matched.size().await.unwrap(),
-        2,
-        "tombstone must leave the run"
-    );
-
-    let fresh = make_quad(
-        "http://example.org/s0050",
-        "http://example.org/pnew",
-        "fresh",
-        GraphName::DefaultGraph,
-    );
-    let store = store.add_quads([fresh]).await.unwrap();
-    let matched = matched_view(&store, Some(&s50), None, None, None).await;
-    assert_eq!(
-        matched.size().await.unwrap(),
-        3,
-        "the tail must rejoin the run"
-    );
 }
 
 /// A chained match composes: narrowing by predicate first, then by subject,
@@ -443,9 +389,8 @@ async fn test_match_file_dictionary() {
 /// A file store's code columns are the codes of the same quads read in
 /// memory, on every open and index set: subject-bound patterns (which a
 /// point-sized read by id fills straight from the chunk probes), one leaving
-/// a code filter pending (`s?o`), windows past their first row, and
-/// tombstoned rows. Rows compare as sorted sets: a served view returns them
-/// in its index's order.
+/// a code filter pending (`s?o`), and windows past their first row. Rows
+/// compare as sorted sets: a served view returns them in its index's order.
 #[tokio::test]
 async fn test_file_code_columns_match_memory() {
     let quads = fixture_quads();
@@ -484,16 +429,6 @@ async fn test_file_code_columns_match_memory() {
     for fixture in file_stores().await {
         check(&fixture.tag(), &fixture.store, &memory).await;
     }
-    // Tombstones: the same deletions on a file store and in memory.
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
-    let doomed = quads.iter().step_by(7).take(60);
-    let file = delete_all(
-        &VortexRdfStore::from_file(&path).await.unwrap(),
-        doomed.clone(),
-    )
-    .await;
-    let mem = delete_all(&memory, doomed).await;
-    check("file/tombstoned", &file, &mem).await;
 }
 
 /// Object codes of 12 bits but for a few past them, which the writer packs at

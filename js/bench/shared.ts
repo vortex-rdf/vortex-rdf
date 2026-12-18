@@ -89,7 +89,6 @@ export interface StoreAdapter<H = unknown> {
     build(quads: Quad[]): Promise<H> | H; // ingest (idiomatic bulk API per lib)
     newEmpty(): Promise<H> | H; // empty store (add phase)
     addAll(h: H, quads: Quad[]): Promise<void> | void; // per-quad add loop
-    addBatch?(h: H, quads: Quad[]): Promise<void> | void; // optional batch add (Vortex)
     deleteAll(h: H, quads: Quad[]): Promise<void> | void; // per-quad delete loop
     countMatch(h: H, p: Pat): Promise<number> | number; // count by consuming — every result term is read (consumeStream, consumeQuads)
     /** Resolve the pattern and return only the match count — no term value is
@@ -110,7 +109,8 @@ export interface StoreAdapter<H = unknown> {
     // timing anything: `ingestUnsupported` covers build-from-quads (hdt's wasm
     // surface is read-only — `build` opens a pre-built artifact instead),
     // `quadsUnsupported` covers the named-graph dataset (the HDT model has no
-    // graphs), and `mutationUnsupported` covers add/delete. Same vocabulary as
+    // graphs), and `mutationUnsupported` covers add/delete (an HDT file never
+    // changes once built; Vortex's own cells are in VORTEX_MUTATION_UNSUPPORTED). Same vocabulary as
     // the Rust and Python tabs' unsupported rows.
     ingestUnsupported?: string;
     quadsUnsupported?: string;
@@ -169,10 +169,9 @@ export function vortexAdapter(variant: { slug: string; label: string; options: B
         obtained: 'built',
         counter: async () => vortexCounter(),
         build: (quads) => VortexRdfStore.fromQuads(quads, variant.options),
-        newEmpty: () => VortexRdfStore.empty(),
-        addAll: async (h, quads) => { for (const q of quads) await h.addQuad(q); },
-        addBatch: (h, quads) => h.addQuads(quads),
-        deleteAll: async (h, quads) => { for (const q of quads) await h.deleteQuad(q); },
+        newEmpty: () => { throw new Error('vortex-rdf stores are immutable'); },
+        addAll: () => { throw new Error('vortex-rdf stores are immutable'); },
+        deleteAll: () => { throw new Error('vortex-rdf stores are immutable'); },
         countMatch: (h, p) => consumeStream(h.match(p.s, p.p, p.o, p.g)),
         countOnly: (h, p) => h.countQuads(p.s, p.p, p.o, p.g),
         snapshot: (h) => h.toBytes(),
@@ -405,9 +404,13 @@ export const ADAPTERS: StoreAdapter[] = [
     hdtAdapter(),
 ];
 
-// Representative subset for mutations (per-quad add/delete is the fair cross-lib path).
+/** Vortex's add and delete cells: a store never changes once built, so the
+ *  mutation table reads them as unsupported under its one `vortex` slug. */
+export const VORTEX_MUTATION_UNSUPPORTED = { slug: 'vortex', reason: 'a vortex-rdf store is immutable once built' };
+
+// Representative subset for mutations (per-quad add/delete is the fair cross-lib
+// path); the libraries whose stores never change report them as unsupported.
 export const MUT_ADAPTERS: StoreAdapter[] = [
-    vortexAdapter({ slug: 'vortex', label: 'Vortex', options: { layout: 'dictionary' } }),
     rdfStoresAdapter('default', 'rdf-stores (default)'),
     oxigraphAdapter(),
 ];
@@ -450,15 +453,15 @@ export interface WorkerOutput {
 export interface DictMemoryPoint {
     slug: string; n: number; subjectRatio?: number; objectRatio?: number;
     cardinality: { terms: number; [k: string]: unknown };
-    stores: number; deletes: number;
+    stores: number;
     wasmPerStore: (number | null)[];
     wasmAfterInit: number | null; wasmAfterGen: number | null;
     wasmAfterFirstQuery: number | null; wasmAfterFullScan: number | null;
-    wasmAfterRebuild: number | null; wasmAfterFree: number | null;
+    wasmAfterFree: number | null;
     jsAfterInit: number; jsAfterBuild: number; jsAfterFirstQuery: number;
-    jsAfterFullScan: number; jsAfterRebuild: number;
+    jsAfterFullScan: number;
     rssAfterBuild: number | null; peakRssMb: number | null;
-    scanMs: number; decodeMs: number; mutateQueryMs: number;
+    scanMs: number; decodeMs: number;
     fullRows: number; firstQueryRows: number; decodedChars: number;
 }
 

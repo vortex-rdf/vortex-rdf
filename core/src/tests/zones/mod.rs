@@ -10,11 +10,10 @@
 //! [`zone_stores`]) and their files, each [`ZoneFile`] written once per
 //! process ([`zone_file`]); the codes and rows their reads answer
 //! ([`code_of`], [`streamed`], [`term_rows`], [`code_answers`],
-//! [`probe_answers`]); the stores a residual reads under tombstones and with
-//! a tail ([`tombstoned`], [`tailed`]); the harness that reads zones off,
-//! then on, and holds the answers equal ([`zones_agree`]); and what a
-//! recorder saw of their zones ([`zone_work`], [`zone_recorded`],
-//! [`zone_maps_read`], [`statistics_asked`]).
+//! [`probe_answers`]); the harness that reads zones off, then on, and holds
+//! the answers equal ([`zones_agree`]); and what a recorder saw of their
+//! zones ([`zone_work`], [`zone_recorded`], [`zone_maps_read`],
+//! [`statistics_asked`]).
 
 use super::*;
 use crate::zone_stats::zone_map::ZONE_ROWS;
@@ -640,8 +639,7 @@ async fn code_answers(store: &VortexRdfStore, pattern: crate::CodePattern) -> Co
 
 /// What a read of `probe` answers on `store`: its count, a count capped
 /// from its middle, its windows from its first, middle and last row, one
-/// row and 64 rows long, and every row in order (base rows, then tail
-/// rows).
+/// row and 64 rows long, and every row in order.
 #[derive(Debug, PartialEq, Eq)]
 struct ProbeAnswers {
     count: usize,
@@ -651,7 +649,7 @@ struct ProbeAnswers {
 }
 
 /// The rows of `view`, in the order its reads yield them: their codes, or
-/// for a view with a tail (which has none to gather) its quads.
+/// for a view of a string layout (which has none to gather) its quads.
 async fn quads_of(view: &VortexRdfStore) -> Vec<String> {
     if view.dict_reader().is_some() {
         let columns = view.code_columns_gathered().await.unwrap();
@@ -704,38 +702,6 @@ async fn probe_answers(store: &VortexRdfStore, probe: &Probe) -> ProbeAnswers {
         windows,
         rows,
     }
-}
-
-/// `store` with a tombstone in every zone: the first row of each zone of
-/// both runs, deleted by subject or by object.
-async fn tombstoned(store: &VortexRdfStore) -> VortexRdfStore {
-    let mut store = store.clone();
-    for i in (0..RUN).step_by(ZONE_ROWS) {
-        let subject = NamedOrBlankNode::from(iri(&format!("s{i:05}")));
-        store = store
-            .delete_matching(Some(&subject), None, None, None)
-            .await
-            .unwrap();
-        let object = plain_literal(&format!("o{i:05}"));
-        store = store
-            .delete_matching(None, None, Some(&object), None)
-            .await
-            .unwrap();
-    }
-    store
-}
-
-/// `store` with a tail of quads in graphs 1 and 3 and the default graph.
-async fn tailed(store: &VortexRdfStore) -> VortexRdfStore {
-    let quads = (0..4).map(|k| {
-        make_quad(
-            &format!("http://example.org/tail{k}"),
-            "http://example.org/type",
-            "Taxon",
-            numbered_graph([0, 1, 3, 1][k]),
-        )
-    });
-    store.add_quads(quads).await.unwrap()
 }
 
 /// Whether `column` is zoned with the statistic among its aggregates.

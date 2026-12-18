@@ -343,15 +343,6 @@ impl RowSelection {
         }
     }
 
-    /// Whether the selection holds row `row`.
-    pub(crate) fn contains(&self, row: RowId) -> bool {
-        match self {
-            RowSelection::All => true,
-            RowSelection::Range(range) => range.contains(&row),
-            RowSelection::Ids(ids) => ids.binary_search(&row).is_ok(),
-        }
-    }
-
     /// Narrow to the base rows also named by `ids`, which must be ascending
     /// and unique.
     pub(crate) fn intersect_ids(self, ids: Buffer<RowId>) -> Self {
@@ -461,26 +452,6 @@ impl RowSelection {
     ) -> Option<Vec<u64>> {
         self.holds_at_most(rows)
             .then(|| self.filter_rows(base_len, move |id| deleted.is_none_or(|d| !d.value(id))))
-    }
-
-    /// This selection as a mask over the whole base, one bit per base row, to
-    /// fold into another base-wide mask (the tombstones).
-    pub(crate) fn to_mask(&self, base_len: usize) -> Mask {
-        match self {
-            RowSelection::All => Mask::new_true(base_len),
-            RowSelection::Range(range) => {
-                let range = clamped(range, base_len);
-                // `from_slices` rejects an empty slice, which the canonical
-                // empty selection (`0..0`) is.
-                if range.is_empty() {
-                    return Mask::new_false(base_len);
-                }
-                Mask::from_slices(base_len, vec![(range.start, range.end)])
-            }
-            RowSelection::Ids(ids) => {
-                Mask::from_indices(base_len, ids.iter().map(|&id| id as usize))
-            }
-        }
     }
 
     /// Which of this selection's own rows are not tombstoned: one bit per row
@@ -878,19 +849,6 @@ mod tests {
             as_vec(&RowSelection::Ids(ids(&[1, 3, 5, 9])).intersect_ids(ids(&[3, 4, 9]))),
             vec![3, 9]
         );
-    }
-
-    #[test]
-    fn to_mask_covers_the_selected_base_rows() {
-        assert!(RowSelection::All.to_mask(3).all_true());
-        assert_eq!(set_bits(&RowSelection::Range(1..3).to_mask(4)), vec![1, 2]);
-        assert_eq!(
-            set_bits(&RowSelection::Ids(ids(&[0, 3])).to_mask(4)),
-            vec![0, 3]
-        );
-        // The canonical empty selection is an empty range, which the mask
-        // builder would otherwise reject outright.
-        assert!(RowSelection::empty().to_mask(4).all_false());
     }
 
     #[test]

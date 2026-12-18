@@ -30,9 +30,6 @@ export function nquadsStore(options?: BuildOptions): Promise<VortexRdfStore> {
 /** A quad no term of `NQUADS` appears in: absent from any store built from it. */
 export const NEW_QUAD = df.quad(ex('s9'), ex('p9'), df.literal('new'));
 
-/** The first quad of `NQUADS`: present in any store built from it. */
-export const EXISTING_QUAD = df.quad(ex('s1'), ex('p1'), ex('o1'));
-
 /** Every build variant reachable from JS, in the canonical kebab-case
  *  vocabulary — the only spellings accepted, and what `layout()` reports. */
 export const VARIANTS: { name: string; options: BuildOptions }[] = [

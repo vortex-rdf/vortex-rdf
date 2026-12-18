@@ -7,7 +7,6 @@
 //! reader tree is retired whenever the bound-tree memo clears.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vortex_array::ArrayRef;
@@ -19,7 +18,7 @@ use vortex_layout::{Layout, LayoutReaderRef, LayoutRef};
 
 use super::memo::{BoundExprMemo, BoundedMemo, ChunkMemo, ColumnHandle};
 use crate::io::container::{self, RdfStoreLayoutVTable};
-use crate::io::file::{FileIdentity, OpenedFile};
+use crate::io::file::OpenedFile;
 use crate::store::persist::open::{ComponentRoster, IndexChild};
 use crate::store::query::located::LocatedTables;
 use crate::store::schema;
@@ -87,12 +86,6 @@ pub(crate) struct NativeStoreFile {
     /// Whether the file is read through a memory mapping, as the open found
     /// it.
     mapped: bool,
-    /// The identity of the file this handle maps, where the platform has one.
-    identity: Option<FileIdentity>,
-    /// The absolute path the file was opened from, which an owner's
-    /// compaction rewrites its rows over; none for a file opened over a
-    /// buffer.
-    path: Option<PathBuf>,
     /// The whole file's bytes when the open mapped it, which `to_bytes` of
     /// an untouched store copies; none otherwise.
     bytes: Option<vortex_buffer::ByteBuffer>,
@@ -226,8 +219,6 @@ impl NativeStoreFile {
         let OpenedFile {
             file,
             mapped,
-            identity,
-            path,
             bytes,
         } = opened.into();
         let roster = ComponentRoster::of(&file)?;
@@ -248,8 +239,6 @@ impl NativeStoreFile {
             located: LocatedTables::default(),
             bound_exprs: Arc::new(BoundExprMemo::new()),
             mapped,
-            identity,
-            path,
             bytes,
             #[cfg(test)]
             counters: Default::default(),
@@ -283,17 +272,6 @@ impl NativeStoreFile {
     /// Whether the file is read through a memory mapping.
     pub(crate) fn is_mapped(&self) -> bool {
         self.mapped
-    }
-
-    /// The identity of the mapped file, to tell whether its path still names it.
-    pub(crate) fn identity(&self) -> Option<FileIdentity> {
-        self.identity
-    }
-
-    /// The absolute path the file was opened from; `None` for a file opened
-    /// over a buffer.
-    pub(crate) fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     /// The whole file's bytes, where the open mapped it; `None` for a file

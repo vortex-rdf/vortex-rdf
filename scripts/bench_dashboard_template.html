@@ -410,9 +410,8 @@
     <p class="group-desc">
       Per-quad addition into an empty store and per-quad deletion from the full store
       (reopened or rebuilt per iteration, untimed), over a batch of
-      <span id="rc-mut-batch">—</span> quads. Vortex checks presence on every add (set semantics)
-      and tombstones deletes; its <code>add_quads</code> batch column is the recommended
-      path. hdt is immutable once built.
+      <span id="rc-mut-batch">—</span> quads. Vortex stores and hdt files are immutable once
+      built: row-level changes to Vortex stores belong to a table format above the files.
     </p>
     <div class="panel-grid" id="compare-mut-panels"></div>
   </section>
@@ -569,7 +568,8 @@
       <span class="chan-tag mono">MUTATE</span>
       <h2>Add &amp; delete</h2>
     </div>
-    <p class="group-desc">Incremental per-quad additions and deletions of a fixed batch.</p>
+    <p class="group-desc">Incremental per-quad additions and deletions of a fixed batch. Vortex
+      stores and hdt files are immutable once built.</p>
     <div class="panel-grid" id="js-mut-panels"></div>
   </section>
 
@@ -693,7 +693,7 @@
     </div>
     <p class="group-desc">
       Per-quad addition and deletion of a fixed batch. Only two of the four libraries support mutations:
-      the Vortex <em>Python</em> bindings expose no mutation API so far, and pycottas's store raises
+      a Vortex store is immutable once built, and pycottas's store raises
       <span class="mono">“The COTTAS store is read only!”</span>.
     </p>
     <div class="panel-grid" id="py-mut-panels"></div>
@@ -1579,10 +1579,10 @@ function renderRustCompare(){
 
   renderMatrixPanel(document.getElementById("compare-mut-panels"), {
     title:"Mutations: add & delete",
-    note:"Per-quad add into an empty store, each library's one-call batch path (Vortex <code>add_quads</code>, oxigraph's bulk loader), and per-quad delete from the full store (setup untimed).",
+    note:"Per-quad add into an empty store, each library's one-call batch path (oxigraph's bulk loader), and per-quad delete from the full store (setup untimed). Vortex and hdt stores are immutable once built, so their cells read as unsupported.",
     rowHeaders:["Library"], columns:["Add (per-quad)","Add (batch)","Delete (per-quad)"],
     rows:[
-      {labels:["Vortex (empty store; delete from Dict file)"],
+      {labels:["Vortex"],
        ids:["add::vortex_dict","add_batch::vortex_dict","delete::vortex_dict"]},
       {labels:["oxigraph (memory)"], ids:["add::oxigraph","add_batch::oxigraph","delete::oxigraph"]},
       {labels:["oxigraph (rocksdb)"], ids:["add::oxigraph_rocksdb","add_batch::oxigraph_rocksdb","delete::oxigraph_rocksdb"]},
@@ -1666,13 +1666,13 @@ function renderJs(){
   // Mutations — add & delete in one table
   renderMatrixPanel(document.getElementById("js-mut-panels"), {
     title:"Mutations: add & delete",
-    note:"Per-quad add/delete of a fixed batch, plus Vortex's recommended addQuads batch path (batch has no per-quad equivalent in the other stores).",
-    rowHeaders:["Store"], columns:["Add (per-quad)","Add (batch)","Delete (per-quad)"],
+    note:"Per-quad add/delete of a fixed batch. Vortex and hdt stores are immutable once built, so their cells read as unsupported.",
+    rowHeaders:["Store"], columns:["Add (per-quad)","Delete (per-quad)"],
     rows:[
-      {labels:["Vortex"],     ids:["add::vortex","add_batch::vortex","delete::vortex"]},
-      {labels:["rdf-stores"], ids:["add::rdfstores_default",null,"delete::rdfstores_default"], break:true},
-      {labels:["oxigraph"],   ids:["add::oxigraph",null,"delete::oxigraph"]},
-      {labels:["hdt"], ids:["add::hdt","add_batch::hdt","delete::hdt"]},
+      {labels:["Vortex"],     ids:["add::vortex","delete::vortex"]},
+      {labels:["rdf-stores"], ids:["add::rdfstores_default","delete::rdfstores_default"], break:true},
+      {labels:["oxigraph"],   ids:["add::oxigraph","delete::oxigraph"]},
+      {labels:["hdt"], ids:["add::hdt","delete::hdt"]},
     ],
   }, jsById);
 

@@ -4,8 +4,8 @@
 //! table's sortedness provenance (`quads_sorted`) onto the root metadata a
 //! reader trusts; the
 //! `quads_stream_to_*` entry points; and [`write_sorted_store`], the sorted
-//! build into a file that the file writer and a compaction share, through
-//! [`PendingStore`], the one way a store reaches a path on disk.
+//! build into a file, through [`PendingStore`], the one way a store reaches
+//! a path on disk.
 
 use crate::error::{Result, VortexRdfError};
 
@@ -71,7 +71,7 @@ where
 /// Drive a built chunk stream into `writer`: the primary chunks as the
 /// transparent root child, each component and the dictionary as auxiliary
 /// children. Every store write ends here (`to_bytes` with a store's parts as
-/// one chunk, the two file writers and compaction with a builder's stream).
+/// one chunk, the two file writers with a builder's stream).
 /// The memory bound is `RdfStoreWriteStrategy::write_stream`'s.
 pub(crate) async fn built_stream_to_vortex_writer<W>(
     built: BuiltStream,
@@ -159,8 +159,8 @@ where
 
 /// Build `quads` through the out-of-core global sort and write the store
 /// into `pending`, renamed into place once complete: the one path of a sorted
-/// build into a file, which [`quads_stream_to_vortex_file`] and a file-backed
-/// store's compaction share. The sort spills its runs at the pending store's
+/// build into a file, which [`quads_stream_to_vortex_file`] takes. The sort
+/// spills its runs at the pending store's
 /// [`spill_site`](PendingStore::spill_site), beside the file it replaces
 /// (`VORTEX_RDF_SPILL_DIR` outranks that). The caller creates `pending` before
 /// it reads any input, so a path that cannot take a store is refused first.

@@ -19,8 +19,6 @@
 //! index modules own those columns and their names (see
 //! [`IndexType`](crate::store::indexes::IndexType)).
 
-use std::sync::Arc;
-
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 
@@ -218,15 +216,6 @@ pub(crate) enum ResolvedLayout {
 }
 
 impl ResolvedLayout {
-    /// The term dictionary, when it is in memory: `None` for the string
-    /// layouts and for a dictionary left in its file.
-    pub(crate) fn resident_dictionary(&self) -> Option<&Arc<dictionary::TermDictionary>> {
-        match self {
-            ResolvedLayout::Dictionary(access) => access.resident(),
-            _ => None,
-        }
-    }
-
     /// The build-time strategy tag this layout was resolved from.
     pub(crate) fn strategy(&self) -> LayoutStrategy {
         match self {

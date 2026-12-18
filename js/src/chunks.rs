@@ -8,7 +8,7 @@
 //! probe on the calling thread: no wasm read path performs I/O, so nothing is
 //! spawned and a pull never suspends (see `resolve_now`). A handle reads
 //! through its own reference to the store's rows, so it reads the store as
-//! it was when the handle was made, freed or mutated since.
+//! it was when the handle was made, freed since or not.
 
 use futures::stream::{self, LocalBoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};

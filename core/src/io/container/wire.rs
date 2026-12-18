@@ -2,8 +2,8 @@
 //! name, role, implementation slug, version, required and sorted flags, and
 //! column shape in a small field-kind vocabulary (no serialized DTypes), as
 //! JSON in the root layout's metadata. A reader skips an unknown *optional*
-//! component and must fail the open on an unknown *required* one: a reader
-//! that skipped a required change set would resurrect deleted rows.
+//! component and must fail the open on an unknown *required* one, whose
+//! rows a query would otherwise miss or misread.
 
 use std::sync::Arc;
 
@@ -15,15 +15,14 @@ use super::QUAD_SOURCE_NAME;
 
 const STORE_METADATA_VERSION: u32 = 1;
 
-/// Persisted role of an auxiliary child. `ChangeSet` is reserved for
-/// immutable delta components (written `required: true`: see the module doc);
-/// `Other` keeps the vocabulary open without a wire break.
+/// Persisted role of an auxiliary child. `Other` keeps the vocabulary open
+/// without a wire break. A file is immutable, so no role carries deltas:
+/// row-level changes belong to the table format above the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum StoreComponentRole {
     Dictionary,
     Index,
-    ChangeSet,
     Other,
 }
 

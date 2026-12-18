@@ -17,9 +17,9 @@ use super::{ResolvedLayout, default, typed_object};
 use crate::common::quad::{NQuadLines, SharedQuad};
 use crate::error::Result;
 use crate::session::VORTEX_SESSION;
+use crate::store::RawQuad;
 use crate::store::array::{StrColReader, field_as};
 use crate::store::schema::{COL_G, COL_O, COL_P, COL_S};
-use crate::store::{LayoutStrategy, RawQuad};
 
 /// A layout that stores its terms as N-Triples strings, read in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,14 +40,6 @@ impl From<StringLayout> for ResolvedLayout {
 }
 
 impl StringLayout {
-    /// The build-time strategy tag of this layout.
-    pub(crate) fn strategy(self) -> LayoutStrategy {
-        match self {
-            StringLayout::Default => LayoutStrategy::Default,
-            StringLayout::TypedObject => LayoutStrategy::TypedObject,
-        }
-    }
-
     /// `chunk`'s rows as oxrdf quads, each term parsed from its column.
     pub(super) fn quads(self, chunk: &ArrayRef) -> Vec<Result<Quad>> {
         match self {

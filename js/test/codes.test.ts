@@ -10,7 +10,7 @@ import {
     type Probe,
     type ReadOptions,
 } from '@vortex-rdf/vortex-rdf-store';
-import { NEW_QUAD, columnArrays, df, drainChunks, ex, nquadsStore } from './support.js';
+import { columnArrays, df, drainChunks, ex, nquadsStore } from './support.js';
 
 /** What `call` throws: fails the test when it returns. */
 function thrownBy(call: () => unknown): unknown {
@@ -66,16 +66,6 @@ describe('matchCodes / termDict gates', () => {
             expect(() => store.matchCodes(null, null, null, df.literal('g'))).toThrow(/Invalid graph term/);
         });
     }
-
-    test('a pending append closes the code path', async () => {
-        const store = await nquadsStore({ layout: 'dictionary' });
-        expect(store.matchCodes(null, p1, null, null)).not.toBeNull();
-        await store.addQuad(NEW_QUAD);
-        expect(store.matchCodes(null, p1, null, null)).toBeNull();
-        expect(store.termDict()).toBeUndefined();
-        // The term path still answers.
-        expect(store.getQuads(null, p1, null, null).length).toBe(3);
-    });
 
     test('TermDict edges: out-of-range decode is undefined, unknown encode is ABSENT', async () => {
         const store = await nquadsStore({ layout: 'dictionary' });

@@ -1,13 +1,12 @@
 //! The row/code read surface: the one base-row seam every row reader goes
-//! through ([`BaseRead`]), code columns, and the selected-rows plumbing the
-//! serialization and compaction paths share.
+//! through ([`BaseRead`]), code columns, and the selected-rows plumbing
+//! serialization reads through.
 
 use std::borrow::Cow;
 
 use crate::error::{Result, VortexRdfError};
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
-use crate::store::RawQuad;
 use crate::store::array::{rechunk, with_subject_stamp};
 #[cfg(feature = "file-io")]
 use crate::store::read::chunks::cut_each;
@@ -292,8 +291,8 @@ impl VortexRdfStore {
 
     /// The base rows this view covers, without the tail, in base row order,
     /// as [`BaseRead`] carries them, read whole: at least the `columns`
-    /// (primary column names), each found by name. The whole-base reads
-    /// (compaction, serialization) read the base through here; the served
+    /// (primary column names), each found by name. The whole-base read
+    /// (serialization) reads the base through here; the served
     /// fast paths read the answering index instead.
     ///
     /// The read is over the exact selection: a served view's pending
@@ -380,21 +379,6 @@ impl VortexRdfStore {
             .collect()
             .await?;
         with_subject_stamp(rows, self.quads.subject_sorted())
-    }
-
-    /// Every live quad this view covers, decoded to raw N-Triples term strings
-    /// (a file-backed dictionary lifted resident for the decode), base rows
-    /// first in base row order, then the tail's live rows, and how many of
-    /// them came from the base.
-    pub(in crate::store) async fn live_raw_quads(&self) -> Result<(Vec<RawQuad>, usize)> {
-        observe!(RawQuadsGathered);
-        let base = self.base_selected_rows().await?;
-        let mut raws = self.layout.raw_quads_async(&base).await?;
-        let base_rows = raws.len();
-        if let Some(tail) = &self.tail {
-            raws.extend(tail.raw_quads()?);
-        }
-        Ok((raws, base_rows))
     }
 }
 
