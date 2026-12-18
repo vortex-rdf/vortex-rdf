@@ -234,6 +234,41 @@ async fn a_kept_window_on_file_reads_only_the_splits_up_to_its_last_row() {
     );
 }
 
+/// A keep a sorted run answers is searched or located beside a kept pass,
+/// never passed, in whichever order the probe lists it: of `p0`'s rows kept
+/// to a run of subjects and to the dense objects, ten rows search the
+/// subjects' run in memory, and on file locate it and pass only the
+/// objects' column, from the run's first row.
+#[tokio::test]
+async fn a_kept_window_searches_or_locates_a_sorted_keep_beside_its_pass() {
+    let (_dir, stores) = kept_stores().await;
+    for residency in ["built in memory", "read into memory", "on file"] {
+        for case in ["e: subjects, then objects", "e: objects, then subjects"] {
+            let what = format!("{residency}, {case}");
+            let (store, probe, whole) = kept_case(&stores, residency, case).await;
+            let ten = probe.window(0, Some(10));
+            let streams = store.debug_column_streams();
+            let mut rec = Recorder::start();
+            assert_eq!(probe_rows(store, &ten).await, &whole[..10], "{what}");
+            match streams {
+                None => assert!(
+                    rec.count(&Event::SortedRunKeep) > 0,
+                    "{what}: the subjects' run searched"
+                ),
+                Some(before) => {
+                    assert_eq!(
+                        store.debug_column_streams().unwrap() - before,
+                        1,
+                        "{what}: only the objects' column passed"
+                    );
+                    let first = consumed_ranges(&mut rec).first().map(|range| range.start);
+                    assert_eq!(first, Some(100), "{what}: from the run's first row");
+                }
+            }
+        }
+    }
+}
+
 /// The rows of each residual piece `rec` saw compared since its last take,
 /// and those of each part a probe's keep pass tested, in order.
 fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
