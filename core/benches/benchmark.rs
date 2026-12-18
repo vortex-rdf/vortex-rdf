@@ -1085,6 +1085,37 @@ fn narrow_filter_codes_text(bencher: divan::Bencher, kind: &str) {
     });
 }
 
+/// `?x < c` over the literals of an in-memory store of one datatype
+/// ([`cached_numeric_store`]), each read once: `xsd:integer`, `xsd:int`,
+/// `xsd:decimal` and `xsd:double` spellings against the integer `500`, and
+/// `xsd:integer` spellings against the decimal `500.5`. BSBM's numbers are
+/// all `xsd:integer`, compared with integers. `xsd:dateTime` spellings and
+/// `USD` ones, a datatype outside XSD as BSBM's prices have, hold no number:
+/// every numeric fast path declines them.
+#[divan::bench(
+    args = ["integer", "int", "decimal", "double", "integer_vs_decimal", "dateTime", "USD"],
+    sample_count = QUERY_SAMPLES
+)]
+fn narrow_filter_codes_numeric(bencher: divan::Bencher, case: &str) {
+    use vortex_rdf_core::{TermCode, TermPredicate};
+    let (datatype, constant) = match case {
+        "integer_vs_decimal" => ("integer", "500.5"),
+        datatype => (datatype, "500"),
+    };
+    let store = cached_numeric_store(datatype);
+    let predicate = TermPredicate::parse("num_lt", constant).unwrap();
+    let dict = store.dict_reader().expect("dictionary handle");
+    let ranges = rt().block_on(dict.kind_ranges()).expect("kind ranges");
+    let codes: Vec<TermCode> = ranges.literals.collect();
+    assert_eq!(codes.len(), NUMERIC_VALUES, "one literal a value");
+    bencher.bench(|| {
+        rt().block_on(async {
+            let (passed, undecided) = dict.filter_codes(&predicate, &codes).await.expect("filter");
+            black_box((passed.len(), undecided.len()))
+        })
+    });
+}
+
 /// 256 subject IRIs spread across the dictionary encoded in one
 /// `encode_many`: the batch lookup a query engine runs over a `VALUES` block
 /// or a join's bound side.

@@ -443,3 +443,50 @@ pub fn cached_literal_store(size: usize) -> VortexRdfStore {
     });
     VortexRdfStore::from_built(built).expect("failed to build literal store")
 }
+
+/// The distinct values of [`cached_numeric_store`].
+pub const NUMERIC_VALUES: usize = 4_096;
+
+/// A Dictionary/no-index store, in memory, of [`NUMERIC_VALUES`] distinct
+/// values of one datatype, objects of one predicate: `(i × 7,919) mod
+/// 100,000` for each subject `i` (distinct, 7,919 being prime to 100,000),
+/// spelled as `integer` and `int` spell it, divided by 100 as `decimal` and
+/// `USD` (two decimals, `"123.45"`) and `double` (`"1.2345E2"`) spell it, and
+/// as that many seconds into 2008 as `dateTime` spells it
+/// (`"2008-01-01T03:25:45"`). `datatype` is an XSD local name, or `USD`, a
+/// datatype outside XSD. The ingest product is cached per datatype, as in
+/// [`cached_literal_store`].
+pub fn cached_numeric_store(datatype: &str) -> VortexRdfStore {
+    static CACHE: OnceLock<Mutex<HashMap<String, BuiltArray>>> = OnceLock::new();
+    let datatype = datatype.to_owned();
+    let built = memoized(&CACHE, datatype.clone(), || {
+        let quads = (0..NUMERIC_VALUES).map(move |i| {
+            let value = (i * 7_919) % 100_000;
+            let lexical = match datatype.as_str() {
+                "decimal" | "USD" => format!("{}.{:02}", value / 100, value % 100),
+                "double" => format!("{:.4E}", value as f64 / 100.0),
+                "dateTime" => format!(
+                    "2008-01-{:02}T{:02}:{:02}:{:02}",
+                    1 + value / 86_400,
+                    value / 3_600 % 24,
+                    value / 60 % 60,
+                    value % 60
+                ),
+                _ => value.to_string(),
+            };
+            let iri = match datatype.as_str() {
+                "USD" => "http://example.org/vocabulary/USD".to_owned(),
+                local => format!("http://www.w3.org/2001/XMLSchema#{local}"),
+            };
+            let object = Literal::new_typed_literal(lexical, NamedNode::new_unchecked(iri));
+            Ok(RawQuad::from_quad(&Quad::new(
+                NamedNode::new_unchecked(format!("http://example.org/s{i}")),
+                NamedNode::new_unchecked("http://example.org/value"),
+                object,
+                GraphName::DefaultGraph,
+            )))
+        });
+        ingest(stream::iter(quads), LayoutStrategy::Dictionary, Vec::new())
+    });
+    VortexRdfStore::from_built(built).expect("failed to build numeric store")
+}
