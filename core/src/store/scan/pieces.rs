@@ -17,10 +17,6 @@ pub(crate) const FIRST_PIECE_ROWS: usize = ZONE_ROWS;
 /// How many times the rows of the piece before each later piece holds.
 const PIECE_GROWTH: u64 = 4;
 
-/// The rows of a walk's first two pieces: the first piece's, and
-/// [`PIECE_GROWTH`] times as many.
-pub(crate) const FIRST_TWO_PIECES_ROWS: usize = FIRST_PIECE_ROWS * (1 + PIECE_GROWTH as usize);
-
 /// `ranges` (ascending, disjoint) cut into pieces, the first of `first`
 /// rows and each later one [`PIECE_GROWTH`] times the one before, the growth
 /// carried from range to range and no piece crossing a range's end: so the

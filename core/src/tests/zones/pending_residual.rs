@@ -611,13 +611,12 @@ async fn reaching_every_row_takes_a_pending_compare_whole() {
     }
 }
 
-/// A window over every row of a base no larger than a walk's first two
-/// parts (four zones here) compares the whole base once, with zones on and
-/// off, though its first zone would fill it, and keeps the matches, so a
-/// later read compares nothing; its rows are the eager match's. A base one
-/// piece larger walks ([`a_window_compares_only_the_pieces_it_reaches`]).
+/// A window over a base of four zones walks it as it walks a larger one,
+/// with zones on and off: its first zone fills it, so it compares that zone
+/// alone, and a later read of every row compares the whole base once; the
+/// rows are the eager match's.
 #[tokio::test]
-async fn a_window_over_a_small_base_compares_it_whole() {
+async fn a_window_over_a_small_base_compares_only_its_first_zone() {
     let rows = 4 * ZONE_ROWS;
     let quads = graph_modular_quads(rows, 6, 3, 50, &[GraphName::DefaultGraph]);
     let store = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
@@ -632,11 +631,16 @@ async fn a_window_over_a_small_base_compares_it_whole() {
             eager[10..74],
             "zones {zones}"
         );
+        assert_eq!(
+            compared_rows(&rec),
+            [ZONE_ROWS as u64],
+            "zones {zones}: the window compares its first zone alone"
+        );
         assert_eq!(view.quads_vec().await.unwrap(), eager, "zones {zones}");
         assert_eq!(
             compared_rows(&rec),
-            [rows as u64],
-            "zones {zones}: one compare of the whole base, its matches kept"
+            [ZONE_ROWS as u64, rows as u64],
+            "zones {zones}: a read of every row compares the whole base"
         );
     }
 }

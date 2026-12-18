@@ -552,11 +552,11 @@ struct canonicalization — are exactly the per-call cost the gate avoids.
 
 **Left pending until a read needs it.** A compare over more rows than one
 8,192-row piece holds is left pending
-([`PendingResidual`](../core/src/store/view/pending.rs#L73)) as the view's
+([`PendingResidual`](../core/src/store/view/pending.rs#L71)) as the view's
 selection (`ViewSelection::Residual`), whatever the caller does next, as a
 file view's filter is pushed down and left pending; a selection no wider
 than one piece is compared at once and its matches kept as the view's ids
-([`residual_selection`](../core/src/store/view/pending.rs#L42)). A keep a
+([`residual_selection`](../core/src/store/view/pending.rs#L40)). A keep a
 binary search locates in the rows still to compare
 ([§15.1](#151-keep--a-code-set-or-range-per-column)) narrows them and leaves
 the compare pending over them, compared at once where they fit a piece; any
@@ -572,14 +572,7 @@ A count or a window compares only as far as it reaches. Once the matches are
 kept, counts and windows read them. Before, a window of one row or more whose
 offset and limit reach every selected row takes the compare whole, as a read
 does, and so does a count at such a cap without zone classes; with them it
-counts zone by zone, as a count without a limit does (below). A window of one
-row or more over every row of a base no larger than a walk's first two parts
-(40,960 rows, a zone's and four times as many) takes the compare whole too,
-whatever it reaches
-([`reads_whole`](../core/src/store/view/pending.rs#L132)): the whole base is
-compared on its encodings, a part of it only once its bit-packed chunks are
-decoded, so a walk of such a base costs about as much more when its matches
-never fill the window as it saves when its first part does. A window of no
+counts zone by zone, as a count without a limit does (below). A window of no
 rows reads nothing, wherever it starts. Short of every row, with zone classes,
 `size_capped` counts the zones in base order until the cap, each unread where
 it can be (below). `window` skips the zones whose matches all lie before its
@@ -1558,7 +1551,7 @@ stopped at the first split that fills `offset + limit` rows — so `LIMIT`
 over a filtered scan costs the matching prefix of the file, not all of it.
 A loop that stops at fewer matches than a zone has rows (8,192: an
 `exists`, a small `LIMIT`) evaluates the splits in pieces
-([`growing_pieces`](../core/src/store/scan/pieces.rs#L29)): the
+([`growing_pieces`](../core/src/store/scan/pieces.rs#L25)): the
 first zone, then pieces four times the one before inside a split, which
 reach whole splits within the first, so matches in the first rows end the
 loop there; a loop that runs to the end evaluates its first split in a few
