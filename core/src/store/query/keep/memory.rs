@@ -14,7 +14,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
-use super::cost::{KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
+use super::cost::{Declined, KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
 use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
 use crate::error::Result;
@@ -47,8 +47,16 @@ impl VortexRdfStore {
         // file view's pending filter waits on the rows a keep locates.
         if let ViewSelection::Residual(pending) = &self.quads.selection
             && let Some(rows) = pending.rows_to_compare()
-            && let Some(located) =
-                Self::keep_sorted_run(&struct_arr, base, probes, rows, column, keep).await?
+            && let Some(located) = Self::keep_sorted_run(
+                &struct_arr,
+                base,
+                probes,
+                rows,
+                column,
+                keep,
+                Declined::Compare,
+            )
+            .await?
         {
             observe!(SortedRunKeep);
             debug::step!(
@@ -69,30 +77,38 @@ impl VortexRdfStore {
         if selection.is_empty(base_len) {
             return Ok(self.empty_view());
         }
-        let narrowed =
-            match Self::keep_sorted_run(&struct_arr, base, probes, &selection, column, keep).await?
-            {
-                Some(narrowed) => {
-                    observe!(SortedRunKeep);
-                    debug::step!(
-                        t,
-                        "[keep] {:?} narrowed by binary search inside a sorted run",
-                        column
-                    );
-                    narrowed
-                }
-                None => {
-                    let narrowed =
-                        Self::keep_by_pass(&struct_arr, base, probes, &selection, column, keep)?;
-                    debug::step!(
-                        t,
-                        "[keep] {:?} narrowed by a pass over {} selected rows",
-                        column,
-                        selection.len(base_len)
-                    );
-                    narrowed
-                }
-            };
+        let narrowed = match Self::keep_sorted_run(
+            &struct_arr,
+            base,
+            probes,
+            &selection,
+            column,
+            keep,
+            Declined::Pass,
+        )
+        .await?
+        {
+            Some(narrowed) => {
+                observe!(SortedRunKeep);
+                debug::step!(
+                    t,
+                    "[keep] {:?} narrowed by binary search inside a sorted run",
+                    column
+                );
+                narrowed
+            }
+            None => {
+                let narrowed =
+                    Self::keep_by_pass(&struct_arr, base, probes, &selection, column, keep)?;
+                debug::step!(
+                    t,
+                    "[keep] {:?} narrowed by a pass over {} selected rows",
+                    column,
+                    selection.len(base_len)
+                );
+                narrowed
+            }
+        };
         if narrowed.is_empty(base_len) {
             return Ok(self.empty_view());
         }
@@ -105,9 +121,9 @@ impl VortexRdfStore {
     /// column of the `(s, p, o, g)` order is constant over the run, every row
     /// of the base counting as one run), or the whole base for a keep on `s`
     /// over an id list, as the file backend locates a subject keep. The runs
-    /// are intersected with the selection. `None` declines to the row pass:
-    /// any other selection, or a set whose searches cost more than the pass
-    /// ([`searches_cost_less`]).
+    /// are intersected with the selection. `None` declines to what
+    /// `declined` says: any other selection, or a set whose searches cost
+    /// more than that ([`searches_cost_less`]).
     async fn keep_sorted_run(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
@@ -115,13 +131,14 @@ impl VortexRdfStore {
         selection: &RowSelection,
         column: QuadColumn,
         keep: &Keep,
+        declined: Declined,
     ) -> Result<Option<RowSelection>> {
         let Some((window, selected)) =
             Self::sorted_run_window(struct_arr, base, probes, selection, column)
         else {
             return Ok(None);
         };
-        if !searches_cost_less(keep, &window, selected) {
+        if !searches_cost_less(keep, &window, base.len(), selected, declined) {
             return Ok(None);
         }
         let Some(probe) = probes.by_name(base, column.name()).flatten() else {
@@ -558,6 +575,7 @@ mod tests {
                 &all,
                 column,
                 keep,
+                Declined::Pass,
             ))
             .expect("an in-memory search does not fail")
         };
