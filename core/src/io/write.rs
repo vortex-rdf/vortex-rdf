@@ -37,6 +37,12 @@ use futures::Stream;
 /// `VORTEX_RDF_SPILL_DIR`, else the OS temp dir, in a hidden
 /// `.vortex-rdf.spill-<uuid>` directory removed when the write ends.
 ///
+/// The build's memory budget is `VORTEX_RDF_BUILD_MEMORY`, a byte count with
+/// an optional `K`, `M`, `G` or `T` (1 GiB unset). A value that is not one,
+/// or a budget below the build's minimum, is an
+/// [`InvalidInput`](VortexRdfError::InvalidInput) error before any input is
+/// read.
+///
 /// The quads must be canonical: build them with [`RawQuad::from_quad`], the
 /// parser ([`parse_quads_from_reader`]) or [`RawQuad::canonical`]. The
 /// builder interns and compares the spelling it is given, so a hand-built
@@ -57,8 +63,14 @@ where
 {
     let start = debug::timer();
 
-    let built =
-        build_chunk_stream(Box::new(quads), layout, indexes, BuildSizes::DEFAULT, None).await?;
+    let built = build_chunk_stream(
+        Box::new(quads),
+        layout,
+        indexes,
+        BuildSizes::from_env()?,
+        None,
+    )
+    .await?;
     built_stream_to_vortex_writer(built, writer).await?;
 
     log::debug!(
@@ -175,7 +187,7 @@ pub(crate) async fn write_sorted_store(
         quads,
         layout,
         indexes,
-        BuildSizes::DEFAULT,
+        BuildSizes::from_env()?,
         pending.spill_site(),
     )
     .await?;

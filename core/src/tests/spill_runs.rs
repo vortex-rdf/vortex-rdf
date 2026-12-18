@@ -77,7 +77,7 @@ async fn files_are_the_same_whatever_the_rank_width_and_fan_in() {
     let unspilled = BuildSizes {
         chunk_rows: 16,
         run_rows: 1_000_000,
-        fan_in: DEFAULT_FAN_IN,
+        ..BuildSizes::DEFAULT
     };
     for layout in LAYOUTS {
         for indexes in index_sets() {
@@ -87,6 +87,7 @@ async fn files_are_the_same_whatever_the_rank_width_and_fan_in() {
                     chunk_rows: 16,
                     run_rows: 5,
                     fan_in,
+                    ..BuildSizes::DEFAULT
                 };
                 for forced in [None, Some(RankWidth::Eight)] {
                     let _width = forced.map(ForcedRankWidth::set);
@@ -115,6 +116,7 @@ async fn a_build_reads_at_most_fan_in_runs_at_once() {
         chunk_rows: 16,
         run_rows: 5,
         fan_in: 2,
+        ..BuildSizes::DEFAULT
     };
     let rec = Recorder::start();
     sorted_stream::build_array(
@@ -143,6 +145,7 @@ async fn a_written_build_reads_at_most_fan_in_runs_at_once() {
         chunk_rows: 16,
         run_rows: 5,
         fan_in: 2,
+        ..BuildSizes::DEFAULT
     };
     let mut rec = Recorder::start();
     sorted_stream::build_array(
@@ -196,7 +199,7 @@ async fn a_family_whose_runs_are_gone_fails_its_write_with_an_io_error() {
     let sizes = BuildSizes {
         chunk_rows: 16,
         run_rows: 5,
-        fan_in: DEFAULT_FAN_IN,
+        ..BuildSizes::DEFAULT
     };
     let rec = Recorder::start();
     let built = sorted_stream::build_chunk_stream(

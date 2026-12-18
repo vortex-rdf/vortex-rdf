@@ -61,34 +61,51 @@ pub(crate) const DEFAULT_RUN_ROWS: usize = 1 << 20;
 pub(crate) const DEFAULT_FAN_IN: usize = 128;
 
 /// The out-of-core build's sizes: rows per emitted chunk (quad chunks and
-/// index-child chunks alike), entries per spill run, and the most runs one
-/// merge reads at once.
+/// index-child chunks alike), entries per spill run, the most runs one merge
+/// reads at once, and the memory budget the build splits
+/// ([`budget::MemoryPlan`]).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildSizes {
     pub(crate) chunk_rows: usize,
     pub(crate) run_rows: usize,
     pub(crate) fan_in: usize,
+    pub(crate) memory: u64,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl BuildSizes {
-    /// [`DEFAULT_CHUNK_ROWS`], [`DEFAULT_RUN_ROWS`] and
-    /// [`DEFAULT_FAN_IN`]: every build's.
+    /// [`DEFAULT_CHUNK_ROWS`], [`DEFAULT_RUN_ROWS`], [`DEFAULT_FAN_IN`] and
+    /// [`budget::DEFAULT_BUILD_MEMORY`]: every build's, but for the budget
+    /// [`from_env`](Self::from_env) reads.
     pub(crate) const DEFAULT: Self = Self {
         chunk_rows: DEFAULT_CHUNK_ROWS,
         run_rows: DEFAULT_RUN_ROWS,
         fan_in: DEFAULT_FAN_IN,
+        memory: budget::DEFAULT_BUILD_MEMORY,
     };
 
+    /// The default sizes under the budget [`budget::BUILD_MEMORY_VAR`]
+    /// names, read once here by every build's entry point; unset, the
+    /// default budget. A value that is not a budget is an `InvalidInput`
+    /// error naming the variable.
+    pub(crate) fn from_env() -> Result<Self> {
+        let var = std::env::var_os(budget::BUILD_MEMORY_VAR);
+        let value = var.as_deref().map(std::ffi::OsStr::to_string_lossy);
+        Ok(Self {
+            memory: budget::build_memory(value.as_deref())?,
+            ..Self::DEFAULT
+        })
+    }
+
     /// One size for chunks and runs, so a test of a few quads cuts several
-    /// runs and several chunks; the default fan-in.
+    /// runs and several chunks; the default fan-in and budget.
     #[cfg(test)]
     pub(crate) const fn uniform(rows: usize) -> Self {
         Self {
             chunk_rows: rows,
             run_rows: rows,
-            fan_in: DEFAULT_FAN_IN,
+            ..Self::DEFAULT
         }
     }
 }
@@ -187,6 +204,8 @@ impl BuiltDict {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod budget;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod interner;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

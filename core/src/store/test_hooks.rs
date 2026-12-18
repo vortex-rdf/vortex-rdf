@@ -8,9 +8,10 @@
 //! [`dict_reader`](VortexRdfStore::dict_reader).
 //!
 //! The values a test forces on production code (a code or row-id base, a
-//! term cap, a spilled rank's width, a split limit, an in-memory chunk size,
-//! a failing cut) are here too, each a guard of [`Override`]. Which points production code reached
-//! is recorded as events instead ([`crate::observe`]).
+//! term cap, a batch's term share, a spilled rank's width, a split limit, an
+//! in-memory chunk size, a failing cut) are here too, each a guard of
+//! [`Override`]. Which points production code reached is recorded as events
+//! instead ([`crate::observe`]).
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -146,6 +147,13 @@ override_hook! {
     /// terms writes the eight-byte records of a build past 2^32 terms. Not
     /// built for wasm32-unknown-unknown, which has no out-of-core build.
     RANK_WIDTH: RankWidth, forced_rank_width, ForcedRankWidth, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every out-of-core build on this thread gives a batch of
+    /// terms `bytes` in place of the term share its memory budget leaves
+    /// (`MemoryPlan::term_share`), so a handful of terms fills the batches a
+    /// build past its budget fills. Not built for wasm32-unknown-unknown,
+    /// which has no out-of-core build.
+    TERM_SHARE: u64, forced_term_share, ForcedTermShare, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
     /// While alive, every indexed build on this thread numbers its rows from
     /// `base` instead of 0 (row id = `base` + row) and every reader on this

@@ -411,7 +411,7 @@ mod tests {
             let sizes = BuildSizes {
                 chunk_rows: 2,
                 run_rows: 2,
-                fan_in: crate::store::builders::DEFAULT_FAN_IN,
+                ..BuildSizes::DEFAULT
             };
             let children = merge_feeding_indexes(
                 &QuadRuns::Memory(quads),

@@ -22,6 +22,7 @@
 //! term dictionary or, under the string layouts, the sorted terms the ranks
 //! are spelled back from.
 
+use super::budget::MemoryPlan;
 use super::interner::TermInterner;
 use super::runs::{QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
@@ -50,7 +51,10 @@ use vortex_array::dtype::DType;
 /// The out-of-core, globally sorted builder: an external merge sort, so a
 /// dataset larger than memory builds. Sorted runs of term ids are spilled to
 /// disk (`build_vortex_array` spills under `VORTEX_RDF_SPILL_DIR`, else the
-/// OS temp dir), then K-way merged into fixed-size chunks.
+/// OS temp dir), then K-way merged into fixed-size chunks. The build's memory
+/// budget is `VORTEX_RDF_BUILD_MEMORY` (1 GiB unset): a value that is not a
+/// byte count, or a budget below the build's minimum, is an `InvalidInput`
+/// error before any input is read.
 ///
 /// With any secondary index requested, a first merge assigns the row ids
 /// while each index family's `(ranks, row id)` entries are spilled as sorted
@@ -66,7 +70,7 @@ impl VortexArrayBuilder for SortedStreamBuilder {
         layout: LayoutStrategy,
         indexes: Indexes,
     ) -> Result<BuiltArray> {
-        build_array(quad_stream, layout, indexes, BuildSizes::DEFAULT).await
+        build_array(quad_stream, layout, indexes, BuildSizes::from_env()?).await
     }
 }
 
@@ -237,6 +241,15 @@ pub(crate) async fn build_chunk_stream(
     spill: Option<(&OsStr, &Path)>,
 ) -> Result<BuiltStream> {
     let start = debug::timer();
+    // A budget the build cannot run under is refused before anything is
+    // spilled.
+    let plan = MemoryPlan::new(layout, &indexes, sizes)?;
+    log::debug!(
+        "[SortedStreamBuilder] A budget of {} bytes: {} reserved, {} for terms",
+        sizes.memory,
+        plan.reserve(),
+        plan.term_share(0)
+    );
     let (output, base) = spill.unzip();
     let guard = Arc::new(TempRunsGuard::create(output, base)?);
 
