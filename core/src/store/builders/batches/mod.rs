@@ -173,8 +173,7 @@ impl Batches {
         }
         file.finish()?;
 
-        self.sample
-            .merge(TermSample::of(order.iter().map(|&id| terms.term(id))));
+        self.sample.absorb(order.iter().map(|&id| terms.term(id)));
         observe!(BatchClosed { terms: order.len() });
         self.closed.push(ClosedBatch {
             terms: order.len(),

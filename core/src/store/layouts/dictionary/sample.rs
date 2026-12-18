@@ -69,18 +69,21 @@ fn limits() -> (usize, usize) {
 type Key<T = Box<str>> = (u64, T);
 
 /// The least keys of `terms`' candidates, the terms no longer than the
-/// byte limit, ascending: one more than the term limit, so the key past the
-/// prefix is at hand whichever limit ends it. They are kept in a buffer cut
-/// back to them whenever it fills twice over, every key past the greatest
-/// kept passed over: in sequence, where a heap of them took a scattered
-/// sift a key.
-fn least<'a>(terms: impl IntoIterator<Item = &'a str>) -> Vec<Key<&'a str>> {
+/// byte limit, below `below` when given, ascending: one more than the term
+/// limit, so the key past the prefix is at hand whichever limit ends it.
+/// They are kept in a buffer cut back to them whenever it fills twice over,
+/// every key past the greatest kept passed over: in sequence, where a heap
+/// of them took a scattered sift a key.
+fn least<'a>(
+    terms: impl IntoIterator<Item = &'a str>,
+    below: Option<Key<&str>>,
+) -> Vec<Key<&'a str>> {
     let (max_terms, max_bytes) = limits();
     let keep = max_terms.saturating_add(1);
     let terms = terms.into_iter();
     let mut least = Vec::with_capacity(terms.size_hint().0.min(keep.saturating_mul(2)));
     // No key at or past it is among the least `keep`.
-    let mut bound = None;
+    let mut bound = below;
     for term in terms.filter(|t| t.len() <= max_bytes) {
         let key = (stable_hash(term.as_bytes()), term);
         if bound.is_some_and(|bound| key >= bound) {
@@ -128,17 +131,19 @@ fn take_prefix<T: AsRef<str>>(
 /// The training sample of a set of distinct terms: of the terms no longer
 /// than the byte limit, ordered by [`Key`], the longest prefix within both
 /// limits. The terms past the byte limit could never be sampled, so they are
-/// no candidates and end nothing. The sample of a set's batches, merged,
-/// is the sample of the set ([`merge`](Self::merge)): the out-of-core build
-/// holds its batches' samples to merge them. A build that trains while it
+/// no candidates and end nothing. A set's batches folded in one by one
+/// ([`absorb`](Self::absorb)) leave the sample of the set: the out-of-core
+/// build folds in each batch as it closes. A build that trains while it
 /// holds its terms draws their sample borrowed ([`TermCompressor::train`]),
 /// so wasm32, which builds in memory, has no use for one.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct TermSample {
     picked: BTreeSet<Key>,
+    /// The bytes of the terms picked.
+    bytes: usize,
     /// The candidate right past the prefix, when the limits left one out:
-    /// what keeps a merge from taking a term the whole set's sample would
-    /// not reach.
+    /// what keeps a later batch from adding a term the whole set's sample
+    /// would not reach.
     past: Option<Key>,
 }
 
@@ -148,56 +153,45 @@ impl TermSample {
     pub(crate) fn new() -> Self {
         Self {
             picked: BTreeSet::new(),
+            bytes: 0,
             past: None,
         }
     }
 
-    /// The sample of `terms`, which are distinct.
-    pub(crate) fn of<'a>(terms: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::prefix(
-            least(terms)
-                .into_iter()
-                .map(|(hash, term)| (hash, Box::from(term))),
-        )
-    }
-
-    /// The longest prefix of `ordered`, ascending keys, within the limits,
-    /// and the key right past it.
-    fn prefix(ordered: impl Iterator<Item = Key>) -> Self {
-        let (picked, past) = take_prefix(ordered);
-        Self {
-            picked: picked.into_iter().collect(),
-            past,
-        }
-    }
-
-    /// Fold in `other`, the sample of terms disjoint from or overlapping
-    /// this one's: the result is the sample of both sets together.
+    /// Fold in `terms`, distinct terms disjoint from or overlapping those
+    /// sampled so far: the sample becomes that of every term folded in.
     ///
-    /// Every term of the union's sample is in its own set's sample: fewer
-    /// terms and bytes come before it there. No key at or past either
-    /// sample's `past` is: that term is a candidate of the union, so the
-    /// union's prefix ends at it or before. Below the least `past`, the
-    /// union's candidates are all in the two samples, so the prefix of the
-    /// merged keys under the limits is the union's, and the first key it
-    /// leaves out, or the least `past`, is the union's `past`.
-    pub(crate) fn merge(&mut self, other: TermSample) {
-        let past = match (self.past.take(), other.past) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let mut keys = std::mem::take(&mut self.picked);
-        keys.extend(other.picked);
-        if let Some(past) = &past {
-            // Everything at `past` or above.
-            drop(keys.split_off(past));
+    /// No key at or past `past` can join: that term is a candidate of the
+    /// union, so the union's prefix ends at it or before. Below it, the
+    /// batch's least keys are drawn borrowed ([`least`]) and added in
+    /// ascending order, a term boxed as it joins; while the picked terms
+    /// break a limit, the greatest is dropped and becomes `past`, the first
+    /// key the union's prefix leaves out. So a batch costs its least keys,
+    /// borrowed, and at most one term past the limits beside the sample.
+    pub(crate) fn absorb<'a>(&mut self, terms: impl IntoIterator<Item = &'a str>) {
+        let (max_terms, max_bytes) = limits();
+        let below = self.past.as_ref().map(|(hash, term)| (*hash, &**term));
+        for (hash, term) in least(terms, below) {
+            if (self.past.as_ref()).is_some_and(|(at, past)| (hash, term) >= (*at, &**past)) {
+                break;
+            }
+            if self.picked.insert((hash, Box::from(term))) {
+                self.bytes += term.len();
+                while self.picked.len() > max_terms || self.bytes > max_bytes {
+                    let dropped = self.picked.pop_last().expect("a sample past a limit");
+                    self.bytes -= dropped.1.len();
+                    self.past = Some(dropped);
+                }
+            }
         }
-        let mut merged = Self::prefix(keys.into_iter());
-        merged.past = match (merged.past, past) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        *self = merged;
+    }
+
+    /// The sample of `terms`, which are distinct.
+    #[cfg(test)]
+    fn of<'a>(terms: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut sample = Self::new();
+        sample.absorb(terms);
+        sample
     }
 
     /// The sampled terms in byte order, the order they are trained in.
@@ -226,10 +220,10 @@ type CompressFn = dyn Fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<FSSTArray
 
 impl TermCompressor {
     /// A compressor trained on the sample of `terms`, which are distinct:
-    /// the one [`TermSample::of`]`(terms)` trains, drawn without copying a
-    /// term out, for a build that trains while it holds its terms.
+    /// the one a [`TermSample`] that absorbed them trains, drawn without
+    /// copying a term out, for a build that trains while it holds its terms.
     pub(crate) fn train<'a>(terms: impl IntoIterator<Item = &'a str>) -> Result<Self> {
-        let (picked, _) = take_prefix(least(terms).into_iter());
+        let (picked, _) = take_prefix(least(terms, None).into_iter());
         let mut picked: Vec<&str> = picked.into_iter().map(|(_, term)| term).collect();
         picked.sort_unstable();
         Self::train_in_order(picked)
@@ -300,6 +294,7 @@ mod tests {
     use crate::session::VORTEX_SESSION;
     use crate::store::array::serialized_bytes;
     use crate::store::test_hooks::SampleSize;
+    use crate::tests::heap::peak_growth;
 
     /// The values a word at a time gives, the last word zero-padded and the
     /// length folded in: a word and the same word with a zero byte after it
@@ -359,13 +354,13 @@ mod tests {
         ] {
             let _size = SampleSize::set(limits);
             let drawn = TermSample::of(terms.iter().map(String::as_str));
-            let every = TermSample::prefix(
-                sorted
-                    .iter()
-                    .map(|t| (stable_hash(t.as_bytes()), Box::from(*t))),
-            );
-            assert_eq!(drawn.picked, every.picked, "{limits:?}");
-            assert_eq!(drawn.past, every.past, "{limits:?}");
+            let (every, past) = take_prefix(sorted.iter().map(|t| (stable_hash(t.as_bytes()), *t)));
+            let picked: Vec<Key<&str>> = (drawn.picked.iter())
+                .map(|(hash, term)| (*hash, &**term))
+                .collect();
+            assert_eq!(picked, every, "{limits:?}");
+            let drawn_past = drawn.past.as_ref().map(|(hash, term)| (*hash, &**term));
+            assert_eq!(drawn_past, past, "{limits:?}");
         }
     }
 
@@ -409,16 +404,16 @@ mod tests {
         assert_eq!(sample.byte_ordered(), [a.as_str()]);
     }
 
-    /// `u` breaks the cap in its own batch, so the batch's sample leaves it
-    /// out, and the other batch's sample holds `v`: the merge must still
-    /// stop at `u`, as the sample of all three does.
+    /// `u` breaks the cap in its own batch, so the batch leaves it out of
+    /// the sample, and `v`, in a later batch, would fit: the sample must
+    /// still stop at `u`, as the sample of all three does.
     #[test]
-    fn a_term_past_the_byte_cap_in_its_own_batch_still_ends_a_merged_sample() {
+    fn a_term_past_the_byte_cap_in_its_own_batch_still_ends_a_folded_sample() {
         let (a, u, v) = short_long_short();
         let _size = SampleSize::set((100, a.len() + u.len() - 1));
-        let mut merged = TermSample::of([a.as_str(), u.as_str()]);
-        merged.merge(TermSample::of([v.as_str()]));
-        assert_eq!(merged.byte_ordered(), [a.as_str()]);
+        let mut folded = TermSample::of([a.as_str(), u.as_str()]);
+        folded.absorb([v.as_str()]);
+        assert_eq!(folded.byte_ordered(), [a.as_str()]);
     }
 
     /// A term longer than the byte cap could never be sampled, so it is no
@@ -464,8 +459,10 @@ mod tests {
         TermSample::of(terms.iter().map(String::as_str))
     }
 
+    /// Batches folded in, in any order, leave the sample of their union:
+    /// the same terms, and the same key past them.
     #[test]
-    fn merged_samples_are_the_sample_of_the_union() {
+    fn batches_folded_in_any_order_leave_the_sample_of_the_union() {
         let (terms, [b0, b1, b2]) = uneven_batches();
         for limits in [
             (5, usize::MAX),
@@ -478,16 +475,38 @@ mod tests {
         ] {
             let _size = SampleSize::set(limits);
             let whole = sample_of(&terms);
-            let mut forward = sample_of(&b0);
-            forward.merge(sample_of(&b1));
-            forward.merge(sample_of(&b2));
-            let mut backward = sample_of(&b1);
-            backward.merge(sample_of(&b0));
-            let mut last = sample_of(&b2);
-            last.merge(backward);
-            assert_eq!(forward.byte_ordered(), whole.byte_ordered(), "{limits:?}");
-            assert_eq!(last.byte_ordered(), whole.byte_ordered(), "{limits:?}");
+            for order in [[&b0, &b1, &b2], [&b1, &b0, &b2], [&b2, &b1, &b0]] {
+                let mut folded = TermSample::new();
+                for batch in order {
+                    folded.absorb(batch.iter().map(String::as_str));
+                }
+                assert_eq!(folded.byte_ordered(), whole.byte_ordered(), "{limits:?}");
+                assert_eq!(folded.past, whole.past, "{limits:?}");
+            }
         }
+    }
+
+    /// A batch folded into a full sample is drawn borrowed, below the
+    /// sample's own `past`: the heap grows by the batch's least keys and a
+    /// term, never by a second sample of boxed terms.
+    #[test]
+    fn absorbing_a_batch_holds_no_second_sample() {
+        let _size = SampleSize::set((1_000, usize::MAX));
+        let long = |batch: usize| -> Vec<String> {
+            (0..4_000)
+                .map(|i| format!("{batch}/{i}/{}", "x".repeat(2_000)))
+                .collect()
+        };
+        let (first, second) = (long(0), long(1));
+        let mut sample = TermSample::new();
+        sample.absorb(first.iter().map(String::as_str));
+        let held: usize = sample.byte_ordered().iter().map(|t| t.len()).sum();
+        assert!(held > 2_000_000, "{held}");
+        let ((), growth) = peak_growth(|| sample.absorb(second.iter().map(String::as_str)));
+        assert!(
+            growth < held / 10,
+            "grew {growth} B beside a {held}-byte sample"
+        );
     }
 
     #[test]
@@ -556,7 +575,7 @@ mod tests {
             .collect();
         let mut merged = TermSample::new();
         for part in terms.chunks(125) {
-            merged.merge(sample_of(part));
+            merged.absorb(part.iter().map(String::as_str));
         }
         let whole = sample_of(&terms);
         let probe = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array();
