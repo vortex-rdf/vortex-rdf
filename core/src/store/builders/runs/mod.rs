@@ -277,7 +277,9 @@ impl<R: RunRead> RunMerger<R> {
     }
 
     /// The next item in global order, a repeat of the last one skipped, or
-    /// `None` once every run is drained.
+    /// `None` once every run is drained. Inlined into each caller: called
+    /// once an item, it cost an indexed build about 0.5% more instructions.
+    #[inline(always)]
     pub(crate) fn next(&mut self) -> Result<Option<R::Item>> {
         loop {
             let item = if self.runs.len() == 1 {
@@ -300,6 +302,7 @@ impl<R: RunRead> RunMerger<R> {
     }
 
     /// Put run `run_idx`'s next item, if it has one, back on the heap.
+    #[inline]
     fn refill(&mut self, run_idx: usize) -> Result<()> {
         if let Some(item) = self.runs[run_idx].next()? {
             self.heap.push(Head { item, run_idx });

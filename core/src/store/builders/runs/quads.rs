@@ -354,6 +354,7 @@ fn rank_in(rank_of: &[u32], id: u32) -> Result<u32> {
 impl RunRead for QuadRunReader {
     type Item = [Rank; 4];
 
+    #[inline]
     fn next(&mut self) -> Result<Option<[Rank; 4]>> {
         match self {
             QuadRunReader::Memory { ranks, at } => {

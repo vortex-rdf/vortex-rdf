@@ -48,18 +48,22 @@ pub(crate) trait EntryRank: Copy + Ord + Default + Send + 'static {
 impl EntryRank for u32 {
     const WIDTH: RankWidth = RankWidth::Four;
 
+    #[inline]
     fn narrow(rank: Rank) -> Result<Self> {
         u32::try_from(rank).map_err(|_| past_four_bytes(rank))
     }
 
+    #[inline]
     fn widen(self) -> Rank {
         Rank::from(self)
     }
 
+    #[inline]
     fn write(self, out: &mut [u8]) {
         out[..4].copy_from_slice(&self.to_le_bytes());
     }
 
+    #[inline]
     fn read(bytes: &[u8]) -> Self {
         le_u32(bytes)
     }
@@ -68,18 +72,22 @@ impl EntryRank for u32 {
 impl EntryRank for u64 {
     const WIDTH: RankWidth = RankWidth::Eight;
 
+    #[inline]
     fn narrow(rank: Rank) -> Result<Self> {
         Ok(rank)
     }
 
+    #[inline]
     fn widen(self) -> Rank {
         self
     }
 
+    #[inline]
     fn write(self, out: &mut [u8]) {
         out[..8].copy_from_slice(&self.to_le_bytes());
     }
 
+    #[inline]
     fn read(bytes: &[u8]) -> Self {
         le_u64(bytes)
     }
@@ -188,6 +196,7 @@ impl<E: IndexEntry> EntrySpiller<E> {
         })
     }
 
+    #[inline]
     pub(crate) fn push(&mut self, entry: E) -> Result<()> {
         if self.buf.len() == self.capacity {
             self.flush_run()?;
@@ -368,6 +377,7 @@ enum EntrySource<E> {
 impl<E: IndexEntry> RunRead for EntryRunReader<E> {
     type Item = E;
 
+    #[inline]
     fn next(&mut self) -> Result<Option<E>> {
         match &mut self.0 {
             EntrySource::Memory(entries) => Ok(entries.next()),
