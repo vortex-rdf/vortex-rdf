@@ -211,6 +211,11 @@ impl ServedKeys {
         self.pinned[column.index()]
     }
 
+    /// Each column's pinned code, by its `(s, p, o, g)` position.
+    pub(crate) fn pins(&self) -> [Option<TermCode>; 4] {
+        self.pinned
+    }
+
     /// The sort keys after the leading ones the view's terms pin, in key
     /// order: the view's rows lie in the run of the pinned keys, which the
     /// copy sorts by these. A pinned key after an unpinned one (a bound

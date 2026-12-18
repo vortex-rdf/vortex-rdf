@@ -175,10 +175,11 @@ pub(crate) enum Event {
     /// answered by searching the view's run for the kept codes: this many
     /// rows kept.
     ServedKeepSearched(usize),
-    /// A served view's subject keep located in the subject-sorted base and
-    /// kept as a view on it, in base order: this many base rows of the kept
-    /// subjects and the view's predicate located, in every graph.
-    ServedKeepLocated(usize),
+    /// A subject keep located in the subject-sorted base and kept as a view
+    /// on it, in base order (of a served view's whole run, or of a run whose
+    /// ids are unread): this many base rows of the kept subjects and the
+    /// view's predicate located, in every graph.
+    SubjectsLocated(usize),
     /// A served view's keep that tested every row the view covers, this
     /// many.
     ServedKeepPass(usize),

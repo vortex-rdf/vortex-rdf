@@ -5,7 +5,7 @@
 //! filtered") and stay served, so the narrowed view reads off the index too.
 //! A subject set kept of a view's whole run whose sort keys put the subject
 //! behind the object is located in the base instead, as a view on the base
-//! in base order (`served/keep.rs`).
+//! in base order (`served/keep.rs`, through `query/keep/subjects.rs`).
 //! Each is written once over [`Served`], the view's plan beside its base: the
 //! one place a narrowing reads through a backend (the view's rows, the
 //! index's columns at them) and builds the narrowed view.
@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
-use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
 use crate::error::Result;
@@ -153,79 +152,6 @@ impl<'a> Served<'a> {
                     chunks,
                     file: &base.file,
                 }),
-        }
-    }
-
-    /// Whether the base's rows are sorted by subject, then by predicate,
-    /// object and graph: what lets a subject keep locate them.
-    fn base_sorted_by_subject(&self) -> bool {
-        match &self.backend {
-            Backend::Memory { memory, .. } => crate::store::array::subject_sorted(&memory.base),
-            #[cfg(feature = "file-io")]
-            Backend::File { base, .. } => base.file.quads_sorted(),
-        }
-    }
-
-    /// The base's `column`, searched through its cached probes: the base
-    /// array's in memory, the quad table's chunk probes on file. `None` for a
-    /// column without probes.
-    fn base_column(&self, column: QuadColumn) -> Option<SortedColumn<'a>> {
-        match &self.backend {
-            Backend::Memory { memory, .. } => memory
-                .probes
-                .by_name(&memory.base, column.name())
-                .flatten()
-                .map(|probe| SortedColumn::Memory(probe.probe())),
-            #[cfg(feature = "file-io")]
-            Backend::File { base, .. } => {
-                base.file
-                    .column_chunks(column.name())
-                    .map(|chunks| SortedColumn::File {
-                        chunks,
-                        file: &base.file,
-                    })
-            }
-        }
-    }
-
-    /// The base's `columns` at the base rows `rows`, one code buffer per
-    /// column in that order, read through their cached probes: point by
-    /// point on file ([`file_point_codes`]). `None` for a column without
-    /// probes.
-    ///
-    /// [`file_point_codes`]: crate::store::scan::file_reads::file_point_codes
-    async fn base_codes_at(
-        &self,
-        columns: &[QuadColumn],
-        rows: &[u64],
-    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
-        match &self.backend {
-            Backend::Memory { memory, .. } => {
-                let indices: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
-                Ok(columns
-                    .iter()
-                    .map(|column| {
-                        let probe = memory
-                            .probes
-                            .by_name(&memory.base, column.name())
-                            .flatten()?;
-                        let mut codes = vec![0; rows.len()];
-                        probe.probe().read_at(&indices, &mut codes);
-                        Some(Buffer::from(codes))
-                    })
-                    .collect())
-            }
-            #[cfg(feature = "file-io")]
-            Backend::File { base, .. } => {
-                let names: Vec<&str> = columns.iter().map(|column| column.name()).collect();
-                crate::store::scan::file_reads::file_point_codes(
-                    &base.file,
-                    &names,
-                    None,
-                    rows.to_vec(),
-                )
-                .await
-            }
         }
     }
 

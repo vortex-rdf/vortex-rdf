@@ -633,7 +633,7 @@ async fn declined_subject_sets_read_in_base_order() {
             "{residency}: declined"
         );
         let located = rec.picked(|e| match e {
-            Event::ServedKeepLocated(rows) => Some(*rows),
+            Event::SubjectsLocated(rows) => Some(*rows),
             _ => None,
         });
         assert_eq!(located, vec![4], "{residency}: located");

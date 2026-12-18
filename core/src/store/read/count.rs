@@ -6,6 +6,7 @@
 use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_filter;
+use crate::store::view::selection::ViewSelection;
 use crate::store::{QuadsSource, VortexRdfStore};
 
 impl VortexRdfStore {
@@ -90,7 +91,8 @@ impl QuadsSource {
     /// the bound `view_statistics` reports and a window tests, the selected
     /// rows wherever those are known. An in-memory compare not yet run
     /// counts as a pending filter does: the rows it compares, never running
-    /// it.
+    /// it; a run checked against its graph and not yet counted, as an
+    /// unread run does: its width, never checking it.
     pub(crate) fn base_rows(&self) -> BaseRows {
         let base_len = self.base_len();
         if let Some(rows) = self.selection.rows_to_compare() {
@@ -101,9 +103,13 @@ impl QuadsSource {
             };
         }
         let known = self.selection.len_if_known(base_len);
+        let width = match &self.selection {
+            ViewSelection::Pending { ids, .. } => ids.width_if_known(),
+            ViewSelection::Exact(_) | ViewSelection::Residual(_) => known,
+        };
         BaseRows {
             rows: self.evaluated_len().or(known),
-            selected: known.unwrap_or(base_len),
+            selected: width.unwrap_or(base_len),
         }
     }
 }

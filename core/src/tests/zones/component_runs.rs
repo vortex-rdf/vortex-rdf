@@ -279,13 +279,15 @@ async fn checked_run_lengths_read_nothing_until_counted() {
     );
 }
 
-/// A view bound to a graph that a checked run answers reports its rows
-/// exactly in its statistics, as every in-memory view does (interfaces.md
-/// §3): only a count or a window leaves the run pending, uncounted, and a
-/// view built for its rows holds the run's matches, by copy served with
-/// their ids pending; by copy and by reference.
+/// A view bound to a graph that a checked run answers: a count's or a
+/// window's match leaves the run pending, uncounted. A view built for its
+/// rows by copy holds the run's matches, served with their ids pending, and
+/// reports its rows exactly, as an in-memory view with no check or compare
+/// still to run does (interfaces.md §3); by reference it leaves the run to
+/// its first read or count, its rows bounded by the run's width until then
+/// and exact once counted.
 #[tokio::test]
-async fn graph_bound_views_report_exact_statistics() {
+async fn graph_bound_views_report_their_rows() {
     use crate::store::IdsNeed;
 
     let _zones = ForcedZones::set(true);
@@ -313,19 +315,37 @@ async fn graph_bound_views_report_exact_statistics() {
             Some(None),
             "{tag}: a count's match, a checked run left pending"
         );
+        // The run the check tests: the predicate's rows in every graph.
+        let width = store
+            .match_pattern(None, Some(&ty), None, None)
+            .await
+            .unwrap()
+            .size()
+            .await
+            .unwrap();
         let view = store
             .match_pattern(None, Some(&ty), None, Some(&g1))
             .await
             .unwrap();
+        let before = view.view_statistics().rows;
         let size = view.size().await.unwrap();
-        // By copy the run's matches are served, their ids pending; by
-        // reference they are the view's ids.
-        let served = (index == IndexConfig::Copy).then_some(Some(size));
-        assert_eq!(view.debug_pending_len(), served, "{tag}: the run's matches");
+        assert!(size < width, "{tag}: the check keeps a part of the run");
+        // By copy the run's matches are found for its plan to serve; by
+        // reference they wait for the first read or count.
+        let found = match index {
+            IndexConfig::Copy => RowCountHint::exact(size),
+            _ => RowCountHint::at_most(width),
+        };
+        assert_eq!(before, found, "{tag}: the rows before a count");
+        assert_eq!(
+            view.debug_pending_len(),
+            Some(Some(size)),
+            "{tag}: the run's matches, their ids pending"
+        );
         assert_eq!(
             view.view_statistics().rows,
-            RowCountHint::exact(view.size().await.unwrap()),
-            "{tag}"
+            RowCountHint::exact(size),
+            "{tag}: once counted"
         );
     }
 }
