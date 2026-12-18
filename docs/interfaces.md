@@ -326,10 +326,14 @@ columns' whole bounds first, then classes the zones it touches once:
 it skips the zones that cannot hold its codes, takes the zones that hold
 only them, and compares the rest; a count takes a mixed zone from its
 recorded graphs or the column's encoding, and a window skips the zones
-before it by their counts.
+before it by their counts. A `keep`, on either backend, asks its column's
+whole bounds before anything else, which answer the empty view where they
+hold none of its codes and the view as it is where they hold only them; its
+pass over more rows than a zone's then skips the zones holding none of its
+codes and takes, untested, those holding only them.
 `VORTEX_RDF_ZONES=0` (read once)
-checks every row instead, and leaves the general match's zone pruning to the
-bounds, without the recorded graphs.
+checks every row instead, and leaves the general match's zone pruning, and a
+keep's, to the bounds, without the recorded graphs.
 With `VORTEX_RDF_COUNTERS=1` the engine counters count a located run's
 decisions, not the general match's or the residual compare's: the slots the
 whole-column bounds settle (`zone_column`: a file's footer, an in-memory
