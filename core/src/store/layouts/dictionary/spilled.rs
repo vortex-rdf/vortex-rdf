@@ -45,10 +45,6 @@ struct SpilledDtypes {
 
 /// Windows appended to one file, each in Vortex's own array serialization,
 /// so it decodes back to the same array.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a build of several batches spills its dictionary")
-)]
 pub(crate) struct SpillWindows {
     path: PathBuf,
     /// The directory the file is in, for error messages.
@@ -63,10 +59,6 @@ pub(crate) struct SpillWindows {
 
 impl SpillWindows {
     /// Windows spilled to a new file at `path`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a build of several batches spills its dictionary")
-    )]
     pub(crate) fn create(path: &Path) -> Result<Self> {
         let dir = path.parent().unwrap_or(path).to_path_buf();
         let file = File::create(path).map_err(|e| spill_io_error(&dir, "file creation", e))?;
@@ -134,10 +126,6 @@ impl SpilledDictionary {
     /// The dictionary of the windows `spill` holds, `built` describing them,
     /// its file kept as long as `keep` is. At least one window: a build of
     /// several batches has terms.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a build of several batches spills its dictionary")
-    )]
     pub(crate) fn from_spill(
         spill: SpillWindows,
         built: Windows,

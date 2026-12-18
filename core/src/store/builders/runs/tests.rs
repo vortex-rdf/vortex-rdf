@@ -52,7 +52,7 @@ fn spilled(dir: &Path, quads: &[RawQuad], capacity: usize) -> (SpilledQuads, Fro
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(dir, capacity);
     for quad in quads {
-        let ids = terms.intern_quad(quad.clone()).unwrap();
+        let ids = terms.intern_quad(quad.clone());
         spiller.push(ids, &terms).unwrap();
     }
     let spilled = spiller.finish(&terms).unwrap();
@@ -433,7 +433,7 @@ fn a_cut_off_header_or_record_is_a_deserialization_error() {
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(guard.path(), 3);
     for quad in distinct_quads() {
-        let ids = terms.intern_quad(quad).unwrap();
+        let ids = terms.intern_quad(quad);
         spiller.push(ids, &terms).unwrap();
     }
     cut(guard.path(), "quads_run_0.bin", 10);
@@ -552,7 +552,7 @@ fn a_cut_off_run_fails_its_pre_merge() {
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(guard.path(), 1);
     for quad in distinct_quads() {
-        let ids = terms.intern_quad(quad).unwrap();
+        let ids = terms.intern_quad(quad);
         spiller.push(ids, &terms).unwrap();
     }
     cut(guard.path(), "quads_run_0.bin", 10);

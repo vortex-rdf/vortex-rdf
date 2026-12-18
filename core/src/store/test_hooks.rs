@@ -8,8 +8,8 @@
 //! [`dict_reader`](VortexRdfStore::dict_reader).
 //!
 //! The values a test forces on production code (a code or row-id base, a
-//! term cap, a batch's term share, a spilled rank's width, a split limit, an
-//! in-memory chunk size, a failing cut) are here too, each a guard of
+//! batch's term share, a spilled rank's width, a split limit, an in-memory
+//! chunk size, a failing cut) are here too, each a guard of
 //! [`Override`]. Which points production code reached is recorded as events
 //! instead ([`crate::observe`]).
 
@@ -127,13 +127,6 @@ override_hook! {
     /// is never written: a file built under a guard must be reopened under
     /// the same one, as a file of 2^32 more terms would be.
     CODE_BASE: TermCode, code_base, CodeBase;
-
-    /// While alive, every out-of-core build on this thread refuses its term
-    /// past `cap` instead of past `i32::MAX`, so a few terms reach the
-    /// refusal a dictionary of two billion terms would. Read by the build's
-    /// term interner at every new term. Not built for wasm32-unknown-unknown,
-    /// which has no out-of-core build.
-    TERM_CAP: usize, term_cap, TermCap, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
     /// While alive, this thread's FSST training samples hold at most
     /// `(terms, bytes)` in place of `SAMPLE_TERMS` and `SAMPLE_BYTES`

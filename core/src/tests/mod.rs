@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 mod adoption;
 mod atomic_write;
+mod batches;
 mod builders;
 mod chained;
 mod chunk_reads;

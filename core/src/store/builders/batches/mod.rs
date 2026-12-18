@@ -4,20 +4,36 @@
 //! (its distinct terms in byte order, `terms_{b}.bin`; each id's rank among
 //! them, `rank_of_{b}.bin`; the runs of its quads' ids) and the interner
 //! starts over. A build that never closes a batch takes the single-batch
-//! path; one that closes several merges their term files into global ranks.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a build closes its batches at the term share")
-)]
+//! path; one that closes any freezes them together ([`Batches::freeze`]):
+//! their term files merge into global ranks
+//! ([`merge_terms`](term_merge::merge_terms)) as the dictionary's windows
+//! are built and spilled, then each batch's runs are rewritten in those
+//! ranks ([`rewrite_batch`](rewrite::rewrite_batch)).
 
+use std::any::Any;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use super::BuildSizes;
 use super::interner::TermInterner;
-use super::runs::{QuadSpiller, RecordWriter};
+use super::runs::{
+    QuadRunFile, QuadRuns, QuadSpiller, RankTable, RankWidth, RecordWriter, SpilledQuads,
+};
+use super::spill::TempRunsGuard;
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
+use crate::store::layouts::LayoutStrategy;
 use crate::store::layouts::dictionary::sample::TermSample;
+use crate::store::layouts::dictionary::spilled::{SpillWindows, SpilledDictionary};
+use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
+use crate::store::layouts::dictionary::windows::WindowBuilder;
+
+mod rewrite;
+mod term_merge;
+
+use rewrite::rewrite_batch;
+use term_merge::merge_terms;
 
 /// The most terms a batch holds before it closes: a quad brings at most four
 /// new terms, so a batch closed after the quad that passes this limit
@@ -45,6 +61,21 @@ pub(crate) fn term_record_len(len: usize) -> Result<u32> {
 pub(crate) struct ClosedBatch {
     pub(crate) terms: usize,
     pub(crate) runs: Range<usize>,
+}
+
+/// A build of several batches, frozen: its terms, its quads as runs of
+/// global ranks, and the width those ranks spill at.
+pub(crate) struct FrozenBatches {
+    pub(crate) terms: BatchTerms,
+    pub(crate) runs: QuadRuns,
+    pub(crate) width: RankWidth,
+}
+
+/// The terms of a build of several batches, every batch's in one byte
+/// order, the rank of each its place in that order.
+pub(crate) enum BatchTerms {
+    /// The Dictionary layout's term dictionary, its windows spilled.
+    Dictionary(Arc<SpilledDictionary>),
 }
 
 /// The batches a build has closed, their files under `dir`, and the FSST
@@ -113,6 +144,74 @@ impl Batches {
         terms.clear();
         Ok(())
     }
+
+    /// Freeze a build that closed a batch: the open batch, if `terms` holds
+    /// any, closed too; then every batch's terms merged into one byte order
+    /// and built into the dictionary, its windows spilled beside the runs
+    /// and kept as long as `guard`; then each batch's runs rewritten as
+    /// global ranks at the width the distinct terms take, and pre-merged
+    /// down to `sizes.fan_in` runs. The string layouts are an
+    /// `InvalidOperation`: their terms have no dictionary to rank into yet.
+    pub(crate) fn freeze(
+        mut self,
+        mut terms: TermInterner,
+        mut spiller: QuadSpiller,
+        layout: LayoutStrategy,
+        sizes: BuildSizes,
+        guard: &Arc<TempRunsGuard>,
+    ) -> Result<FrozenBatches> {
+        if layout != LayoutStrategy::Dictionary {
+            return Err(VortexRdfError::InvalidOperation(format!(
+                "a {layout:?} build past its term share is not supported"
+            )));
+        }
+        if terms.len() > 0 {
+            self.close(&mut terms, &mut spiller)?;
+        }
+        drop(terms);
+        let id_runs = spiller.into_runs();
+        let Batches {
+            dir,
+            closed,
+            sample,
+        } = self;
+
+        let compressor = sample.train()?;
+        drop(sample);
+        let spill = SpillWindows::create(&dir.join("dict_windows.bin"))?;
+        let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, spill);
+        let ranks = merge_terms(&dir, &closed, sizes.fan_in, &mut windows)?;
+        let (spill, built) = windows.finish()?;
+        let keep: Arc<dyn Any + Send + Sync> = guard.clone();
+        let dict = SpilledDictionary::from_spill(spill, built, keep)?;
+
+        // Every run that stores ranks from here on stores them at this width.
+        let width = RankWidth::for_terms(ranks.len);
+        let mut next = 0;
+        let mut runs = Vec::with_capacity(id_runs.len());
+        for (b, batch) in closed.iter().enumerate() {
+            let rewritten = rewrite_batch(
+                &dir,
+                b,
+                &id_runs[batch.runs.clone()],
+                &ranks,
+                width,
+                &mut next,
+            )?;
+            runs.extend(rewritten.into_iter().map(QuadRunFile::Ranks));
+        }
+        ranks.delete()?;
+        let runs = SpilledQuads::Spilled { dir, runs }.ranked(
+            RankTable::default(),
+            width,
+            sizes.fan_in,
+        )?;
+        Ok(FrozenBatches {
+            terms: BatchTerms::Dictionary(Arc::new(dict)),
+            runs,
+            width,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -169,7 +268,7 @@ mod tests {
     /// Intern and push `quads` into the open batch.
     fn ingest(quads: &[RawQuad], terms: &mut TermInterner, spiller: &mut QuadSpiller) {
         for quad in quads {
-            let ids = terms.intern_quad(quad.clone()).unwrap();
+            let ids = terms.intern_quad(quad.clone());
             spiller.push(ids, terms).unwrap();
         }
     }
@@ -243,7 +342,7 @@ mod tests {
         ingest(&first, &mut terms, &mut spiller);
         batches.close(&mut terms, &mut spiller).unwrap();
         ingest(&[quad("<y>", "<q>", "<w>", "")], &mut terms, &mut spiller);
-        assert_eq!(terms.intern("<y>".into()).unwrap(), 0, "ids start again");
+        assert_eq!(terms.intern("<y>".into()), 0, "ids start again");
         batches.close(&mut terms, &mut spiller).unwrap();
 
         let owned: Vec<_> = batches

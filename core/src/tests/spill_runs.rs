@@ -13,7 +13,7 @@ use crate::store::test_hooks::ForcedRankWidth;
 /// run of five or in the next. Subjects `s00`…`s59`, four predicates,
 /// objects that are IRIs, plain, `xsd:integer` and language-tagged literals,
 /// in the default graph and two named ones.
-fn spill_quads() -> Vec<Quad> {
+pub(super) fn spill_quads() -> Vec<Quad> {
     let quad = |i: usize| {
         let object = match i % 4 {
             0 => Term::NamedNode(iri(&format!("o{}", i % 5))),
@@ -49,15 +49,25 @@ async fn store_bytes(
     indexes: Indexes,
     sizes: BuildSizes,
 ) -> Vec<u8> {
-    let built = sorted_stream::build_chunk_stream(
-        Box::new(quad_stream(quads)),
-        layout,
-        indexes,
-        sizes,
-        None,
-    )
-    .await
-    .unwrap();
+    store_bytes_from(Box::new(quad_stream(quads)), layout, indexes, sizes).await
+}
+
+/// The bytes of the store the out-of-core builder writes from the quads
+/// `quads` yields, as they arrive, with `sizes`.
+pub(super) async fn store_bytes_from(
+    quads: Box<
+        dyn futures::Stream<Item = crate::error::Result<crate::store::RawQuad>>
+            + Unpin
+            + Send
+            + 'static,
+    >,
+    layout: LayoutStrategy,
+    indexes: Indexes,
+    sizes: BuildSizes,
+) -> Vec<u8> {
+    let built = sorted_stream::build_chunk_stream(quads, layout, indexes, sizes, None)
+        .await
+        .unwrap();
     let mut bytes = Vec::new();
     crate::io::write::built_stream_to_vortex_writer(built, &mut bytes)
         .await
@@ -173,7 +183,7 @@ async fn a_written_build_reads_at_most_fan_in_runs_at_once() {
 /// What `events` show of a build's run files: the most open at once, how
 /// many were still open at the end, and how many runs each merge opened,
 /// in order.
-fn run_files_seen(events: &[Event]) -> (usize, usize, Vec<usize>) {
+pub(super) fn run_files_seen(events: &[Event]) -> (usize, usize, Vec<usize>) {
     let (mut open, mut most) = (0usize, 0usize);
     let mut merges = Vec::new();
     for event in events {

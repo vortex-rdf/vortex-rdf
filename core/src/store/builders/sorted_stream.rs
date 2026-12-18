@@ -20,11 +20,16 @@
 //! The distinct terms are what this builder holds for the dataset, under
 //! every layout: the interner during ingest, then the Dictionary layout's
 //! term dictionary or, under the string layouts, the sorted terms the ranks
-//! are spelled back from.
+//! are spelled back from. The interner holds them within the term share of
+//! the build's memory budget: past it, the terms close in batches
+//! ([`batches`](super::batches)) and the build freezes them together, its
+//! dictionary's windows spilled, so no cap binds a build's distinct terms
+//! short of its disk.
 
+use super::batches::{BatchTerms, Batches, FrozenBatches, batch_full};
 use super::budget::MemoryPlan;
 use super::interner::TermInterner;
-use super::runs::{QuadSpiller, Rank, RankWidth};
+use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
 use super::stream_indexes::merge_feeding_indexes;
 use super::{
@@ -150,6 +155,14 @@ impl Encoding {
         }
     }
 
+    /// The build's distinct terms.
+    fn terms(&self) -> usize {
+        match self {
+            Encoding::Strings { terms, .. } => terms.len(),
+            Encoding::Codes { dict } => dict.len(),
+        }
+    }
+
     /// `ranks`, a non-empty window of the global merge, as one chunk with
     /// `s` stamped sorted.
     fn chunk(&self, ranks: &[[Rank; 4]]) -> Result<ArrayRef> {
@@ -255,33 +268,38 @@ pub(crate) async fn build_chunk_stream(
 
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(guard.path(), sizes.run_rows);
-    let mut ingested = 0usize;
+    let mut batches = Batches::new(guard.path());
+    let mut ingested = 0u64;
     while let Some(res) = quads_in.next().await {
-        let ids = terms.intern_quad(res?)?;
+        let ids = terms.intern_quad(res?);
         spiller.push(ids, &terms)?;
         ingested += 1;
+        if batch_full(terms.cost(), plan.term_share(ingested), terms.len()) {
+            batches.close(&mut terms, &mut spiller)?;
+        }
     }
-    let spilled = spiller.finish(&terms)?;
     log::debug!(
-        "[SortedStreamBuilder] Ingested {} quads ({} distinct terms) into {} runs in {:?}",
+        "[SortedStreamBuilder] Ingested {} quads in {:?}",
         ingested,
-        terms.len(),
-        spilled.run_count(),
         debug::elapsed(start)
     );
 
     let freeze = debug::timer();
-    let frozen = terms.finish();
-    let ranked_terms = frozen.rank_of.len();
-    // Every run that stores ranks from here on stores them at this width.
-    let width = RankWidth::for_terms(ranked_terms);
-    let encoding = Encoding::new(layout, frozen.sorted)?;
-    // A build that spilled nothing sorts its one run here, by rank; one that
-    // spilled more runs than a merge opens pre-merges the oldest here.
-    let runs = spilled.ranked(Arc::new(frozen.rank_of), width, sizes.fan_in)?;
+    let (encoding, runs, width) = if batches.is_empty() {
+        freeze_one_batch(terms, spiller, layout, sizes)?
+    } else {
+        let FrozenBatches { terms, runs, width } =
+            batches.freeze(terms, spiller, layout, sizes, &guard)?;
+        let encoding = match terms {
+            BatchTerms::Dictionary(dict) => Encoding::Codes {
+                dict: BuiltDict::Spilled(dict),
+            },
+        };
+        (encoding, runs, width)
+    };
     log::debug!(
         "[SortedStreamBuilder] Ranked {} terms in {:?}",
-        ranked_terms,
+        encoding.terms(),
         debug::elapsed(freeze)
     );
 
@@ -330,6 +348,31 @@ pub(crate) async fn build_chunk_stream(
         quads_sorted: true,
         dict,
     })
+}
+
+/// Freeze a build whose terms all fit one batch, as `terms` holds them:
+/// ranked in byte order, the encoding built from them, and the runs `spiller`
+/// wrote read back as ranks at the width they take. A build that spilled
+/// nothing sorts its one run here, by rank; one that spilled more runs than a
+/// merge opens pre-merges the oldest here.
+fn freeze_one_batch(
+    terms: TermInterner,
+    spiller: QuadSpiller,
+    layout: LayoutStrategy,
+    sizes: BuildSizes,
+) -> Result<(Encoding, QuadRuns, RankWidth)> {
+    let spilled = spiller.finish(&terms)?;
+    log::debug!(
+        "[SortedStreamBuilder] {} distinct terms in one batch, {} runs",
+        terms.len(),
+        spilled.run_count()
+    );
+    let frozen = terms.finish();
+    // Every run that stores ranks from here on stores them at this width.
+    let width = RankWidth::for_terms(frozen.rank_of.len() as u64);
+    let encoding = Encoding::new(layout, frozen.sorted)?;
+    let runs = spilled.ranked(Arc::new(frozen.rank_of), width, sizes.fan_in)?;
+    Ok((encoding, runs, width))
 }
 
 /// The eager-first-chunk-then-unfold emission: `next` yields the next chunk

@@ -33,7 +33,7 @@ fn write_u32s(values: &[u32; 4], out: &mut [u8]) {
 }
 
 /// The four little-endian `u32`s at the start of `bytes`.
-fn read_u32s(bytes: &[u8]) -> [u32; 4] {
+pub(crate) fn read_u32s(bytes: &[u8]) -> [u32; 4] {
     [
         le_u32(&bytes[0..]),
         le_u32(&bytes[4..]),
@@ -51,10 +51,6 @@ pub(crate) struct QuadSpiller {
     buf: Vec<[u32; 4]>,
     run_paths: Vec<PathBuf>,
     /// The first run of the open batch of terms.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a build's batches close their runs")
-    )]
     batch_start: usize,
     /// Scratch for sorting a buffer, two `u32`s per interned term: the rank
     /// of each term the buffer holds among the buffer's terms, and the sort
@@ -166,10 +162,6 @@ impl QuadSpiller {
     /// Close the batch of terms the buffered ids came from: the buffer, if
     /// it holds a quad, spills as a run though not full, so no run mixes two
     /// batches' ids. The runs written since the last close, by index.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a build's batches close their runs")
-    )]
     pub(crate) fn close_batch(&mut self, terms: &TermInterner) -> Result<Range<usize>> {
         if !self.buf.is_empty() {
             self.flush_run(terms)?;
@@ -191,8 +183,16 @@ impl QuadSpiller {
         }
         Ok(SpilledQuads::Spilled {
             dir: self.dir,
-            paths: self.run_paths,
+            runs: self.run_paths.into_iter().map(QuadRunFile::Ids).collect(),
         })
+    }
+
+    /// The runs of a build whose batches have all closed
+    /// ([`close_batch`](Self::close_batch)), oldest first: runs of each
+    /// batch's own ids, the buffer empty.
+    pub(crate) fn into_runs(self) -> Vec<PathBuf> {
+        debug_assert!(self.buf.is_empty(), "every batch closed");
+        self.run_paths
     }
 }
 
@@ -200,8 +200,12 @@ impl QuadSpiller {
 pub(crate) enum SpilledQuads {
     /// Nothing spilled: the spiller's buffer of ids, unsorted.
     Memory(Vec<[u32; 4]>),
-    /// The sorted runs a [`QuadSpiller`] wrote under `dir`, oldest first.
-    Spilled { dir: PathBuf, paths: Vec<PathBuf> },
+    /// Sorted runs under `dir`, oldest first: the id runs a [`QuadSpiller`]
+    /// wrote, or a build of several batches' runs, rewritten as ranks.
+    Spilled {
+        dir: PathBuf,
+        runs: Vec<QuadRunFile>,
+    },
 }
 
 impl SpilledQuads {
@@ -209,16 +213,17 @@ impl SpilledQuads {
     pub(crate) fn run_count(&self) -> usize {
         match self {
             SpilledQuads::Memory(_) => 1,
-            SpilledQuads::Spilled { paths, .. } => paths.len(),
+            SpilledQuads::Spilled { runs, .. } => runs.len(),
         }
     }
 
     /// The runs under the ranks `rank_of` gives the build's terms: an
     /// in-memory run's ids replaced by their ranks, then sorted and each quad
     /// kept once, integers alone compared, the terms' order being the ranks';
-    /// spilled runs' ids mapped as they are read back. Past `fan_in` spilled
-    /// runs, the oldest are pre-merged first ([`pre_merge`]), into runs of
-    /// ranks at `width` (`quads_merged_N.bin`), until `fan_in` remain.
+    /// spilled id runs' ids mapped as they are read back, and runs of ranks
+    /// read at `width`. Past `fan_in` spilled runs, the oldest are pre-merged
+    /// first ([`pre_merge`]), into runs of ranks at `width`
+    /// (`quads_merged_N.bin`), until `fan_in` remain.
     pub(crate) fn ranked(
         self,
         rank_of: RankTable,
@@ -234,8 +239,7 @@ impl SpilledQuads {
                 quads.dedup();
                 QuadRuns::Memory(Arc::from(quads))
             }
-            SpilledQuads::Spilled { dir, paths } => {
-                let mut runs: Vec<QuadRunFile> = paths.into_iter().map(QuadRunFile::Ids).collect();
+            SpilledQuads::Spilled { dir, mut runs } => {
                 let mut passes = 0;
                 pre_merge(&mut runs, fan_in, |inputs| {
                     let out = dir.join(format!("quads_merged_{passes}.bin"));
@@ -261,8 +265,9 @@ impl SpilledQuads {
 }
 
 /// One quad run on disk: as a [`QuadSpiller`] wrote it, term ids that its
-/// reader maps to their ranks; or as a pre-merge pass wrote it, ranks at the
-/// build's width.
+/// reader maps to their ranks; or ranks at the build's width, as a
+/// pre-merge pass wrote it or as a build of several batches rewrote a
+/// batch's run.
 pub(crate) enum QuadRunFile {
     Ids(PathBuf),
     Ranks(PathBuf),
@@ -297,8 +302,7 @@ pub(crate) enum QuadRuns {
     /// A build that spilled nothing: its one run, held as ranks already.
     Memory(Arc<[[u32; 4]]>),
     /// At most the fan-in's runs on disk ([`SpilledQuads::ranked`]): id
-    /// runs, read back through `rank_of`, and pre-merged runs of ranks at
-    /// `width`.
+    /// runs, read back through `rank_of`, and runs of ranks at `width`.
     Spilled {
         runs: Vec<QuadRunFile>,
         rank_of: RankTable,
@@ -357,7 +361,7 @@ pub(crate) enum QuadRunReader {
         reader: RecordReader,
         rank_of: RankTable,
     },
-    /// A pre-merged run, its ranks at `width`.
+    /// A run of ranks at `width`: pre-merged, or a batch's run rewritten.
     Ranks {
         reader: RecordReader,
         width: RankWidth,

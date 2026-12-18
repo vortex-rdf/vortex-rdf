@@ -1,0 +1,377 @@
+//! A build whose terms pass its term share closes them in batches and
+//! merges the batches back (#224): however its terms split, it writes the
+//! store a build of one batch writes, holds each term once, and leaves no
+//! file behind.
+
+use super::spill_runs::{run_files_seen, spill_quads, store_bytes_from};
+use super::*;
+use crate::store::RawQuad;
+use crate::store::builders::interner::TermInterner;
+use crate::store::builders::runs::RankWidth;
+use crate::store::builders::{BuildSizes, DEFAULT_FAN_IN, sorted_stream};
+use crate::store::test_hooks::{ForcedRankWidth, ForcedTermShare};
+
+const LAYOUT: LayoutStrategy = LayoutStrategy::Dictionary;
+
+/// The quad of four spellings, as a build reads it.
+fn raw(s: &str, p: &str, o: &str, g: &str) -> RawQuad {
+    RawQuad {
+        s: s.into(),
+        p: p.into(),
+        o: o.into(),
+        g: g.into(),
+    }
+}
+
+/// [`spill_quads`] with a quad every 25 whose object a split into batches
+/// could misplace: `"e"`, `"é"` and `"e\u{301}"` (a prefix, a two-byte
+/// character, a combining mark after the prefix), then `<http://x/a>`
+/// beside the unclosed `<http://x/a`, its prefix and the spelling that
+/// leaves the dictionary's IRIs unbracketed. Each lands in a batch of its
+/// own under a share of a few quads, and their predicate in every one.
+fn batch_quads() -> Vec<RawQuad> {
+    let mut quads: Vec<RawQuad> = spill_quads().iter().map(RawQuad::from_quad).collect();
+    let objects = [
+        "\"e\"",
+        "\"é\"",
+        "\"e\u{301}\"",
+        "<http://x/a>",
+        "<http://x/a",
+    ];
+    for (k, object) in objects.into_iter().enumerate() {
+        let quad = raw(&format!("<http://x/s{k}>"), "<http://x/p>", object, "");
+        quads.insert(k * 25, quad);
+    }
+    quads
+}
+
+/// `quads` as the stream a build reads.
+fn raw_stream(
+    quads: Vec<RawQuad>,
+) -> Box<dyn futures::Stream<Item = crate::error::Result<RawQuad>> + Unpin + Send + 'static> {
+    Box::new(stream::iter(quads.into_iter().map(Ok)))
+}
+
+/// `quads` as a stream that yields to the runtime before each quad, so
+/// two builds joined read their inputs in turn.
+fn interleaved(
+    quads: Vec<RawQuad>,
+) -> Box<dyn futures::Stream<Item = crate::error::Result<RawQuad>> + Unpin + Send + 'static> {
+    Box::new(Box::pin(stream::iter(quads).then(|quad| async move {
+        tokio::task::yield_now().await;
+        Ok(quad)
+    })))
+}
+
+/// Runs of five quads, so a batch spills several and a fan-in of two
+/// pre-merges them; chunks of 16 rows.
+fn sizes(fan_in: usize) -> BuildSizes {
+    BuildSizes {
+        chunk_rows: 16,
+        run_rows: 5,
+        fan_in,
+        ..BuildSizes::DEFAULT
+    }
+}
+
+/// What a batch costs once it holds the terms of `quads`, interned into a
+/// fresh interner.
+fn cost_of(quads: &[RawQuad]) -> u64 {
+    let mut terms = TermInterner::new();
+    for quad in quads {
+        terms.intern_quad(quad.clone());
+    }
+    terms.cost()
+}
+
+/// The terms of each batch `rec` saw close, in order.
+fn closed(rec: &Recorder) -> Vec<usize> {
+    rec.picked(|e| match e {
+        Event::BatchClosed { terms } => Some(*terms),
+        _ => None,
+    })
+}
+
+/// Every quad of the store `built` makes, in order, its codes decoded
+/// through its own dictionary.
+async fn built_rows(built: BuiltArray) -> Vec<Row> {
+    let store = VortexRdfStore::from_built(built).unwrap();
+    let dict = store
+        .dict_reader()
+        .expect("a Dictionary store has a dictionary");
+    let all = store.match_pattern(None, None, None, None).await.unwrap();
+    decoded_rows(&all.code_columns_gathered().await.unwrap(), &dict).await
+}
+
+/// However a build's terms split into batches, it writes the store one
+/// batch writes: under every index set, whether its ranks spill in four
+/// bytes or in eight, and whether its merges open every run or two at a
+/// time. Its built array holds the one batch's quads.
+#[tokio::test]
+async fn dictionary_files_are_the_same_in_one_batch_or_many() {
+    let share = cost_of(&batch_quads()[..4]);
+    for indexes in index_sets() {
+        let one = raw_stream(batch_quads());
+        let want = store_bytes_from(one, LAYOUT, indexes.clone(), sizes(DEFAULT_FAN_IN)).await;
+        for fan_in in [DEFAULT_FAN_IN, 2] {
+            for forced in [None, Some(RankWidth::Eight)] {
+                let _width = forced.map(ForcedRankWidth::set);
+                let _share = ForcedTermShare::set(share);
+                let rec = Recorder::start();
+                let many = raw_stream(batch_quads());
+                let got = store_bytes_from(many, LAYOUT, indexes.clone(), sizes(fan_in)).await;
+                let batches = closed(&rec).len();
+                let case = format!("{indexes:?}: fan-in {fan_in}, forced width {forced:?}");
+                assert!(batches >= 10, "{case}: {batches} batches");
+                assert!(got == want, "{case}");
+            }
+        }
+    }
+
+    let build = |quads| {
+        sorted_stream::build_array(
+            raw_stream(quads),
+            LAYOUT,
+            ALL_INDEX_TYPES.to_vec(),
+            sizes(2),
+        )
+    };
+    let one = build(batch_quads()).await.unwrap();
+    let _share = ForcedTermShare::set(share);
+    let many = build(batch_quads()).await.unwrap();
+    assert_eq!(built_rows(many).await, built_rows(one).await);
+}
+
+/// A batch closes after the quad that brings its cost to the share, and
+/// not before: under what the first three quads' terms cost, the first
+/// batch holds exactly those terms.
+#[tokio::test]
+async fn a_batch_closes_exactly_at_its_share() {
+    let quads = batch_quads();
+    let mut terms = TermInterner::new();
+    for quad in &quads[..3] {
+        terms.intern_quad(quad.clone());
+    }
+    let _share = ForcedTermShare::set(terms.cost());
+    let rec = Recorder::start();
+    store_bytes_from(raw_stream(quads), LAYOUT, vec![], sizes(DEFAULT_FAN_IN)).await;
+    assert_eq!(closed(&rec).first(), Some(&terms.len()));
+}
+
+/// A term every batch holds is one term of the dictionary: one predicate
+/// and the default graph in every quad, across five batches or more, rank
+/// once each.
+#[tokio::test]
+async fn a_term_in_every_batch_gets_one_rank() {
+    let quads: Vec<RawQuad> = (0..40)
+        .map(|i| {
+            raw(
+                &format!("<http://x/s{i:02}>"),
+                "<http://x/p>",
+                &format!("\"{i}\""),
+                "",
+            )
+        })
+        .collect();
+    // 40 subjects, 40 objects, the predicate and the default graph.
+    let distinct = 40 + 40 + 2;
+    let _share = ForcedTermShare::set(cost_of(&quads[..5]));
+    let rec = Recorder::start();
+    let built =
+        sorted_stream::build_array(raw_stream(quads), LAYOUT, vec![], sizes(DEFAULT_FAN_IN))
+            .await
+            .unwrap();
+    let batches = closed(&rec).len();
+    assert!(batches >= 5, "{batches} batches");
+    assert_eq!(built.dict.unwrap().len(), distinct);
+    assert_eq!(built.array.len(), 40);
+}
+
+/// A quad a later batch repeats is written once: the merge drops the
+/// repeat, though the two batches numbered its terms apart.
+#[tokio::test]
+async fn a_quad_repeated_across_batches_is_written_once() {
+    let mut quads: Vec<RawQuad> = (0..30)
+        .map(|i| {
+            raw(
+                &format!("<http://x/s{i:02}>"),
+                "<http://x/p>",
+                &format!("\"{i}\""),
+                "",
+            )
+        })
+        .collect();
+    quads.push(quads[0].clone());
+    let _share = ForcedTermShare::set(cost_of(&quads[..3]));
+    let rec = Recorder::start();
+    let built =
+        sorted_stream::build_array(raw_stream(quads), LAYOUT, vec![], sizes(DEFAULT_FAN_IN))
+            .await
+            .unwrap();
+    let batches = closed(&rec).len();
+    assert!(batches >= 5, "{batches} batches");
+    assert_eq!(built.array.len(), 30);
+}
+
+/// An input that ends as a batch closes leaves nothing more to close: six
+/// quads of four new terms each, all of one length, under the cost of two,
+/// close three batches of eight terms and no empty one.
+#[tokio::test]
+async fn an_input_ending_at_a_batch_boundary_closes_no_empty_batch() {
+    let quads: Vec<RawQuad> = (0..6)
+        .map(|i| {
+            raw(
+                &format!("<http://x/s{i}>"),
+                &format!("<http://x/p{i}>"),
+                &format!("<http://x/o{i}>"),
+                &format!("<http://x/g{i}>"),
+            )
+        })
+        .collect();
+    let _share = ForcedTermShare::set(cost_of(&quads[..2]));
+    let rec = Recorder::start();
+    store_bytes_from(raw_stream(quads), LAYOUT, vec![], sizes(DEFAULT_FAN_IN)).await;
+    assert_eq!(closed(&rec), [8, 8, 8]);
+}
+
+/// A build of one quad, or of none, writes the same store under any share:
+/// a share no quad fits closes the one quad's batch, a share every quad
+/// fits closes none, and an empty input closes nothing.
+#[tokio::test]
+async fn a_single_quad_and_an_empty_input_build_under_any_share() {
+    let one = vec![raw("<http://x/s>", "<http://x/p>", "\"o\"", "")];
+    for input in [one, vec![]] {
+        for indexes in index_sets() {
+            let unforced = raw_stream(input.clone());
+            let want = store_bytes_from(unforced, LAYOUT, indexes.clone(), sizes(2)).await;
+            for share in [0, 1, u64::MAX] {
+                let _share = ForcedTermShare::set(share);
+                let rec = Recorder::start();
+                let forced = raw_stream(input.clone());
+                let got = store_bytes_from(forced, LAYOUT, indexes.clone(), sizes(2)).await;
+                let want_closed = if share == u64::MAX { 0 } else { input.len() };
+                let case = format!("{} quads, {indexes:?}, share {share}", input.len());
+                assert_eq!(closed(&rec).len(), want_closed, "{case}");
+                assert!(got == want, "{case}");
+            }
+        }
+    }
+}
+
+/// A term larger than the whole share is no refusal: the quad that brings
+/// it closes its batch, the next quad opens another, and the store is the
+/// one batch's.
+#[tokio::test]
+async fn a_term_larger_than_the_share_closes_its_batch_alone() {
+    let big = format!("\"{}\"", "x".repeat(1 << 20));
+    let quads = vec![
+        raw("<http://x/a>", "<http://x/p>", "\"small\"", ""),
+        raw("<http://x/b>", "<http://x/p>", &big, ""),
+        raw("<http://x/c>", "<http://x/p>", "\"small\"", ""),
+    ];
+    let unforced = raw_stream(quads.clone());
+    let want = store_bytes_from(unforced, LAYOUT, vec![], sizes(DEFAULT_FAN_IN)).await;
+    let _share = ForcedTermShare::set(4_096);
+    let rec = Recorder::start();
+    let got = store_bytes_from(raw_stream(quads), LAYOUT, vec![], sizes(DEFAULT_FAN_IN)).await;
+    // The first batch closes with `big` and the five terms before it; the
+    // last holds `<http://x/c>`, the predicate, `"small"` and the graph.
+    assert_eq!(closed(&rec), [6, 4]);
+    assert!(got == want);
+}
+
+/// Two batched builds running at once, their quads arriving in turn, each
+/// write what a lone build writes, in run directories of their own.
+#[tokio::test]
+async fn two_builds_at_once_write_what_one_writes() {
+    let indexes = ALL_INDEX_TYPES.to_vec();
+    let lone = raw_stream(batch_quads());
+    let want = store_bytes_from(lone, LAYOUT, indexes.clone(), sizes(2)).await;
+    let _share = ForcedTermShare::set(cost_of(&batch_quads()[..4]));
+    let rec = Recorder::start();
+    let (a, b) = futures::join!(
+        store_bytes_from(
+            interleaved(batch_quads()),
+            LAYOUT,
+            indexes.clone(),
+            sizes(2)
+        ),
+        store_bytes_from(
+            interleaved(batch_quads()),
+            LAYOUT,
+            indexes.clone(),
+            sizes(2)
+        ),
+    );
+    let batches = closed(&rec).len();
+    assert!(batches >= 20, "{batches} batches");
+    assert!(a == want, "the first build");
+    assert!(b == want, "the second build");
+    let dirs = rec.picked(|e| match e {
+        Event::Spilled(dir) => Some(dir.clone()),
+        _ => None,
+    });
+    assert_eq!(dirs.len(), 2);
+    assert_ne!(dirs[0], dirs[1]);
+}
+
+/// A batched build never reads more runs at once than its fan-in, its term
+/// merge included: under a fan-in of two, ten batches or more merge their
+/// term files two at a time beside the quad runs' merges, and every run
+/// opened is closed by the end. `build_array` polls every merge on this
+/// thread, so the recorder sees them all.
+#[tokio::test]
+async fn the_term_merge_opens_at_most_fan_in_runs() {
+    let _share = ForcedTermShare::set(cost_of(&batch_quads()[..4]));
+    let rec = Recorder::start();
+    sorted_stream::build_array(raw_stream(batch_quads()), LAYOUT, vec![], sizes(2))
+        .await
+        .unwrap();
+    let batches = closed(&rec).len();
+    assert!(batches >= 10, "{batches} batches");
+    let (most, open, merges) = run_files_seen(&rec.events());
+    assert!(most <= 2, "{most} runs open at once");
+    assert_eq!(open, 0, "runs left open");
+    assert!(merges.iter().all(|&runs| runs <= 2), "{merges:?}");
+}
+
+/// A batched build deletes each batch's files once it has read them: what
+/// it hands the writer is the dictionary's windows and the runs the writer
+/// reads, and once the store is written its run directory is gone.
+#[tokio::test]
+async fn a_batched_build_leaves_no_spill_files() {
+    let _share = ForcedTermShare::set(cost_of(&batch_quads()[..4]));
+    let rec = Recorder::start();
+    let built = sorted_stream::build_chunk_stream(
+        raw_stream(batch_quads()),
+        LAYOUT,
+        ALL_INDEX_TYPES.to_vec(),
+        sizes(2),
+        None,
+    )
+    .await
+    .unwrap();
+    let batches = closed(&rec).len();
+    assert!(batches >= 10, "{batches} batches");
+    let dir = last_spill_dir(&rec);
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        left.iter().any(|name| name == "dict_windows.bin"),
+        "{left:?}"
+    );
+    let read = ["terms_", "rank_of_", "granks", "quads_run_"];
+    assert!(
+        !left
+            .iter()
+            .any(|name| read.iter().any(|prefix| name.starts_with(prefix))),
+        "{left:?}"
+    );
+    let mut bytes = Vec::new();
+    crate::io::write::built_stream_to_vortex_writer(built, &mut bytes)
+        .await
+        .unwrap();
+    assert!(!dir.exists(), "{} is left", dir.display());
+}

@@ -16,6 +16,19 @@
 //! | `idx_posg_run_N.bin`, `idx_ospg_run_N.bin` | the run's first row id, `u64` | four ranks in key order, W bytes each, row offset `u32`: 20 bytes (W = 4) or 36 (W = 8) |
 //! | `idx_…_merged_N.bin` | none | the family's ranks as in its runs, then the row id, `u64`: 16 or 24 bytes (W = 4), 24 or 40 (W = 8) |
 //!
+//! A build whose terms close in batches ([`batches`](super::batches))
+//! spills each batch's terms and rank table beside its id runs, then, once
+//! frozen, merges the term files and rewrites the id runs as ranks:
+//!
+//! | File | Record |
+//! |---|---|
+//! | `terms_N.bin` | a batch's distinct terms in byte order: length `u32`, then its bytes |
+//! | `rank_of_N.bin` | per id of the batch, its term's rank within the batch: `u32` |
+//! | `terms_merged_N.bin` | a pre-merge of term files: length `u32`, bytes, batch `u32`, rank within the batch `u32` |
+//! | `granks.bin` | per batch, per rank within it, the term's global rank: `u64` |
+//! | `quads_ranked_N.bin` | a batch's run rewritten: four global ranks, W bytes each |
+//! | `dict_windows.bin` | the dictionary's FSST windows, each in Vortex's array serialization |
+//!
 //! A merge reads at most the build's fan-in of runs at once
 //! ([`DEFAULT_FAN_IN`](super::DEFAULT_FAN_IN)). A build that spills more
 //! pre-merges its oldest runs ([`pre_merge`]) until that many remain, quad
@@ -58,7 +71,9 @@ mod quads;
 pub(crate) use entries::{
     CopyEntry, EntryRank, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, RefEntry,
 };
-pub(crate) use quads::{QuadRuns, QuadSpiller};
+pub(crate) use quads::{
+    QUAD_RECORD_BYTES, QuadRunFile, QuadRuns, QuadSpiller, RankTable, SpilledQuads, read_u32s,
+};
 
 /// A term's rank: its position among the build's distinct terms in byte
 /// order. Every rank read back after the freeze is one, whatever the width
@@ -82,12 +97,12 @@ impl RankWidth {
     /// while its last rank fits a `u32` (at most 2^32 terms), eight past
     /// that. A `ForcedRankWidth` on this thread decides instead, so a test
     /// of a handful of terms writes the records a build past 2^32 writes.
-    pub(crate) fn for_terms(terms: usize) -> Self {
+    pub(crate) fn for_terms(terms: u64) -> Self {
         #[cfg(test)]
         if let Some(width) = crate::store::test_hooks::forced_rank_width() {
             return width;
         }
-        if terms as u64 > 1 << 32 {
+        if terms > 1 << 32 {
             RankWidth::Eight
         } else {
             RankWidth::Four
@@ -102,8 +117,8 @@ impl RankWidth {
         }
     }
 
-    /// Bytes of a quad's four ranks: a pre-merged quad run's record.
-    const fn quad_bytes(self) -> usize {
+    /// Bytes of a quad's four ranks: a ranked quad run's record.
+    pub(crate) const fn quad_bytes(self) -> usize {
         4 * self.bytes()
     }
 
@@ -357,7 +372,7 @@ impl<T: Ord> PartialOrd for Head<T> {
 /// enough to leave `fan_in` (a build of `fan_in + 1` runs merges two). A
 /// merge yields its items sorted with repeats dropped, so which runs a pass
 /// takes changes nothing a later merge yields.
-fn pre_merge<T>(
+pub(crate) fn pre_merge<T>(
     runs: &mut Vec<T>,
     fan_in: usize,
     mut merge: impl FnMut(Vec<T>) -> Result<T>,
@@ -406,7 +421,7 @@ fn merge_pass<R: RunRead>(
 }
 
 /// `ranks` at `width`, one after another, into `out`.
-fn write_ranks(ranks: &[Rank], width: RankWidth, out: &mut [u8]) -> Result<()> {
+pub(crate) fn write_ranks(ranks: &[Rank], width: RankWidth, out: &mut [u8]) -> Result<()> {
     for (&rank, slot) in ranks.iter().zip(out.chunks_exact_mut(width.bytes())) {
         width.write(rank, slot)?;
     }

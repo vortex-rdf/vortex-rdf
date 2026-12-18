@@ -120,11 +120,10 @@ impl TermSample {
     /// union's prefix ends at it or before. Below the least `past`, the
     /// union's candidates are all in the two samples, so the prefix of the
     /// merged keys under the limits is the union's, and the first key it
-    /// leaves out, or the least `past`, is the union's `past`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the build's batches fold their samples")
-    )]
+    /// leaves out, or the least `past`, is the union's `past`. The
+    /// out-of-core build folds its batches' samples, so wasm32 has no use
+    /// for it.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn merge(&mut self, other: TermSample) {
         let past = match (self.past.take(), other.past) {
             (Some(a), Some(b)) => Some(a.min(b)),

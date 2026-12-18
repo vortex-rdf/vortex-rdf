@@ -159,7 +159,6 @@ pub(crate) struct BuiltStream {
 pub(crate) enum BuiltDict {
     Resident(Arc<TermDictionary>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[expect(dead_code, reason = "a build of several batches spills its dictionary")]
     Spilled(Arc<dictionary::spilled::SpilledDictionary>),
 }
 
