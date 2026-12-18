@@ -4,7 +4,9 @@
 //! order. Every record is little-endian, one width per kind of run, so a
 //! run's size is its record count times that width (plus the header). A
 //! rank takes the build's [`RankWidth`], W bytes: four while every rank
-//! fits a `u32`, eight past that:
+//! fits a `u32`, eight past that. An index entry holds its ranks at that
+//! width in memory too ([`EntryRank`]), so a family's buffer of a build of
+//! up to 2^32 terms costs what four-byte ranks always did:
 //!
 //! | Run | Header | Record |
 //! |---|---|---|
@@ -54,13 +56,15 @@ mod entries;
 mod quads;
 
 pub(crate) use entries::{
-    CopyEntry, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, RefEntry,
+    CopyEntry, EntryRank, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, RefEntry,
 };
 pub(crate) use quads::{QuadRuns, QuadSpiller};
 
 /// A term's rank: its position among the build's distinct terms in byte
 /// order. Every rank read back after the freeze is one, whatever the width
-/// its run stores it in, so a build is not bound to 2^32 terms.
+/// its run stores it in, so a build is not bound to 2^32 terms; an index
+/// entry alone holds its ranks at the build's width ([`EntryRank`]) and
+/// widens them as they are spelled.
 pub(crate) type Rank = u64;
 
 /// The bytes a spill record gives each rank. Chosen once, at the freeze
@@ -109,11 +113,7 @@ impl RankWidth {
     fn write(self, rank: Rank, out: &mut [u8]) -> Result<()> {
         match self {
             RankWidth::Four => {
-                let narrow = u32::try_from(rank).map_err(|_| {
-                    VortexRdfError::Serialization(format!(
-                        "term rank {rank} does not fit a four-byte spill record"
-                    ))
-                })?;
+                let narrow = u32::try_from(rank).map_err(|_| past_four_bytes(rank))?;
                 out[..4].copy_from_slice(&narrow.to_le_bytes());
             }
             RankWidth::Eight => out[..8].copy_from_slice(&rank.to_le_bytes()),
@@ -128,6 +128,14 @@ impl RankWidth {
             RankWidth::Eight => le_u64(bytes),
         }
     }
+}
+
+/// The error of `rank` held at width four, past `u32::MAX`: only a build
+/// that picked the wrong width meets it.
+fn past_four_bytes(rank: Rank) -> VortexRdfError {
+    VortexRdfError::Serialization(format!(
+        "term rank {rank} does not fit a four-byte spill record"
+    ))
 }
 
 /// The little-endian `u32` at the start of `bytes`.

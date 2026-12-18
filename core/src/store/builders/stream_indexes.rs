@@ -4,12 +4,13 @@
 //! chunks, each rank spelled as the layout's term (a dictionary code, or the
 //! term's string) only as a child chunk is built. A family's merger opens at
 //! its child's first pull, so its runs are read only while that child is
-//! written.
+//! written. The entries hold their ranks at the build's width
+//! ([`EntryRank`]): `u32`s while every rank fits one.
 
 use super::BuildSizes;
 use super::runs::{
-    CopyEntry, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, QuadRuns, Rank, RankWidth,
-    RefEntry, RunMerger,
+    CopyEntry, EntryRank, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, QuadRuns, Rank,
+    RankWidth, RefEntry, RunMerger,
 };
 use super::spill::TempRunsGuard;
 use crate::error::Result;
@@ -37,54 +38,55 @@ type Pair<T> = (T, T);
 type EntryMerger<E> = RunMerger<EntryRunReader<E>>;
 
 /// The spillers of a build's requested index families, fed one quad of ranks
-/// at a time as the merge assigns row ids.
-struct IndexSpillers {
+/// at a time as the merge assigns row ids, their entries' ranks held as `R`.
+struct IndexSpillers<R: EntryRank> {
     /// `SecondaryByReference`: (objects, predicates).
-    refs: Option<Pair<EntrySpiller<RefEntry>>>,
+    refs: Option<Pair<EntrySpiller<RefEntry<R>>>>,
     /// `SecondaryByCopy`: (POSG keys, OSPG keys).
-    copies: Option<Pair<EntrySpiller<CopyEntry>>>,
+    copies: Option<Pair<EntrySpiller<CopyEntry<R>>>>,
 }
 
 /// The runs [`IndexSpillers`] finish into, each family's to stream its
 /// entries in global sort order once merged.
-struct IndexRuns {
-    refs: Option<Pair<EntryRuns<RefEntry>>>,
-    copies: Option<Pair<EntryRuns<CopyEntry>>>,
+struct IndexRuns<R: EntryRank> {
+    refs: Option<Pair<EntryRuns<RefEntry<R>>>>,
+    copies: Option<Pair<EntryRuns<CopyEntry<R>>>>,
 }
 
-/// Both spillers of a family named `names`, runs of `capacity` entries,
-/// ranks at `width`.
+/// Both spillers of a family named `names`, runs of `capacity` entries.
 fn spiller_pair<E: IndexEntry>(
     dir: &Path,
     names: Pair<&'static str>,
     capacity: usize,
-    width: RankWidth,
 ) -> Result<Pair<EntrySpiller<E>>> {
     Ok((
-        EntrySpiller::new(dir, names.0, capacity, width)?,
-        EntrySpiller::new(dir, names.1, capacity, width)?,
+        EntrySpiller::new(dir, names.0, capacity)?,
+        EntrySpiller::new(dir, names.1, capacity)?,
     ))
 }
 
-impl IndexSpillers {
+impl<R: EntryRank> IndexSpillers<R> {
     /// Spillers for the families `indexes` need, their runs under `dir` in
-    /// windows of `capacity` entries, ranks at `width`.
-    fn new(indexes: &[IndexType], dir: &Path, capacity: usize, width: RankWidth) -> Result<Self> {
+    /// windows of `capacity` entries.
+    fn new(indexes: &[IndexType], dir: &Path, capacity: usize) -> Result<Self> {
         Ok(Self {
             refs: indexes
                 .contains(&IndexType::SecondaryByReference)
-                .then(|| spiller_pair(dir, ("idx_o", "idx_p"), capacity, width))
+                .then(|| spiller_pair(dir, ("idx_o", "idx_p"), capacity))
                 .transpose()?,
             copies: indexes
                 .contains(&IndexType::SecondaryByCopy)
-                .then(|| spiller_pair(dir, ("idx_posg", "idx_ospg"), capacity, width))
+                .then(|| spiller_pair(dir, ("idx_posg", "idx_ospg"), capacity))
                 .transpose()?,
         })
     }
 
     /// Push the quad of ranks `[s, p, o, g]` at row `rid`: the ranks each
-    /// requested family keys on, in its key order.
+    /// requested family keys on, in its key order, held as `R` (a rank past
+    /// it refused).
     fn push(&mut self, ranks: [Rank; 4], rid: RowId) -> Result<()> {
+        let [s, p, o, g] = ranks;
+        let ranks = [R::narrow(s)?, R::narrow(p)?, R::narrow(o)?, R::narrow(g)?];
         if let Some((o, p)) = self.refs.as_mut() {
             o.push((ranks[2], rid, ranks[3]))?;
             p.push((ranks[1], rid, ranks[3]))?;
@@ -97,7 +99,7 @@ impl IndexSpillers {
     }
 
     /// Every family's runs, those past `fan_in` pre-merged.
-    fn finish(self, fan_in: usize) -> Result<IndexRuns> {
+    fn finish(self, fan_in: usize) -> Result<IndexRuns<R>> {
         Ok(IndexRuns {
             refs: self
                 .refs
@@ -157,8 +159,9 @@ impl<E: IndexEntry> LazyMerger<E> {
 /// spelled as `V` by `decode` (a dictionary code, or the term's string). The
 /// merge yields each distinct quad once, so its row ids number the
 /// deduplicated rows. `sizes` gives the run capacity, the fan-in and the
-/// child chunk size, `width` the bytes the entry runs give each rank; `runs`
-/// stays readable for the quad chunks' own merge.
+/// child chunk size, `width` the bytes the entries hold each rank in (in
+/// memory as in their runs); `runs` stays readable for the quad chunks' own
+/// merge.
 pub(super) fn merge_feeding_indexes<V>(
     runs: &QuadRuns,
     guard: &Arc<TempRunsGuard>,
@@ -170,8 +173,25 @@ pub(super) fn merge_feeding_indexes<V>(
 where
     V: TermColumn + Send + 'static,
 {
+    match width {
+        RankWidth::Four => merge_feeding::<u32, V>(runs, guard, sizes, indexes, decode),
+        RankWidth::Eight => merge_feeding::<u64, V>(runs, guard, sizes, indexes, decode),
+    }
+}
+
+/// [`merge_feeding_indexes`] with the entries' ranks held as `R`.
+fn merge_feeding<R: EntryRank, V>(
+    runs: &QuadRuns,
+    guard: &Arc<TempRunsGuard>,
+    sizes: BuildSizes,
+    indexes: &[IndexType],
+    decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
+) -> Result<Vec<ChildStream>>
+where
+    V: TermColumn + Send + 'static,
+{
     let mut merger = runs.merger()?;
-    let mut spillers = IndexSpillers::new(indexes, guard.path(), sizes.run_rows, width)?;
+    let mut spillers = IndexSpillers::<R>::new(indexes, guard.path(), sizes.run_rows)?;
     // Rows are numbered as the merge emits them, so the count is unknown up
     // front: each id is a checked increment, refusing the store at the first
     // row past the last row id rather than wrapping.
@@ -194,12 +214,15 @@ where
 }
 
 /// A copy key's four ranks spelled as `V`.
-fn decode_key<V>(decode: &impl Fn(Rank) -> Result<V>, key: &[Rank; 4]) -> Result<[V; 4]> {
+fn decode_key<R: EntryRank, V>(
+    decode: &impl Fn(Rank) -> Result<V>,
+    key: &[R; 4],
+) -> Result<[V; 4]> {
     Ok([
-        decode(key[0])?,
-        decode(key[1])?,
-        decode(key[2])?,
-        decode(key[3])?,
+        decode(key[0].widen())?,
+        decode(key[1].widen())?,
+        decode(key[2].widen())?,
+        decode(key[3].widen())?,
     ])
 }
 
@@ -209,8 +232,8 @@ fn decode_key<V>(decode: &impl Fn(Rank) -> Result<V>, key: &[Rank; 4]) -> Result
 /// spells each window's ranks as `V`. Each child's empty chunk, built by the
 /// same chunk builder over no entries, gives the child its dtype. Every pull
 /// holds the run guard, so the run files outlive their readers.
-fn merger_components<V>(
-    runs: IndexRuns,
+fn merger_components<R: EntryRank, V>(
+    runs: IndexRuns<R>,
     chunk_size: usize,
     guard: &Arc<TempRunsGuard>,
     decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
@@ -248,8 +271,12 @@ where
                     let rows = entries
                         .iter()
                         .map(|&(rank, rid, graph)| {
-                            let graph = if graphs { decode(graph)? } else { V::default() };
-                            Ok((decode(rank)?, rid, graph))
+                            let graph = if graphs {
+                                decode(graph.widen())?
+                            } else {
+                                V::default()
+                            };
+                            Ok((decode(rank.widen())?, rid, graph))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     ref_child_chunk(&rows, graphs)
@@ -355,6 +382,51 @@ impl NativeComponentSource for PullComponentSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::VortexRdfError;
+
+    /// The spillers of a width-four build hold four-byte ranks: a quad with
+    /// a rank past `u32::MAX` is refused as it is pushed, never truncated.
+    #[test]
+    fn width_four_spillers_refuse_a_rank_past_u32() {
+        let guard = TempRunsGuard::create(None, None).unwrap();
+        let indexes = [IndexType::SecondaryByReference, IndexType::SecondaryByCopy];
+        let mut spillers = IndexSpillers::<u32>::new(&indexes, guard.path(), 4).unwrap();
+        spillers.push([0, 1, 2, 3], 0).unwrap();
+        let pushed = spillers.push([0, 0, 1 << 32, 0], 1);
+        assert!(
+            matches!(pushed, Err(VortexRdfError::Serialization(_))),
+            "{pushed:?}"
+        );
+    }
+
+    /// A family's entry runs take the build's width: a reference record (a
+    /// value rank, a graph rank and a row offset) is 12 bytes in a
+    /// width-four build and 20 in a width-eight one, beside each run's
+    /// 8-byte header.
+    #[test]
+    fn entry_runs_take_the_build_width() {
+        for (width, record) in [(RankWidth::Four, 12), (RankWidth::Eight, 20)] {
+            let guard = Arc::new(TempRunsGuard::create(None, None).unwrap());
+            let quads: Arc<[[u32; 4]]> = (0..4u32).map(|i| [i; 4]).collect();
+            let sizes = BuildSizes {
+                chunk_rows: 2,
+                run_rows: 2,
+                fan_in: crate::store::builders::DEFAULT_FAN_IN,
+            };
+            let children = merge_feeding_indexes(
+                &QuadRuns::Memory(quads),
+                &guard,
+                sizes,
+                width,
+                &[IndexType::SecondaryByReference],
+                |rank| Ok(rank.to_string()),
+            )
+            .unwrap();
+            assert_eq!(children.len(), 2);
+            let run = std::fs::metadata(guard.path().join("idx_o_run_0.bin")).unwrap();
+            assert_eq!(run.len(), 8 + 2 * record, "{width:?}");
+        }
+    }
 
     /// A pull-backed source hands out its stream once; a second open is an
     /// error.

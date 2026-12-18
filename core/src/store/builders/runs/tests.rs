@@ -252,35 +252,40 @@ fn quad_run_id_past_the_table_is_a_deserialization_error() {
     );
 }
 
+/// `rank` held as an entry of rank type `R` holds it.
+fn held<R: EntryRank>(rank: Rank) -> R {
+    R::narrow(rank).unwrap()
+}
+
 /// Ten reference entries at rows `base`…: values cycling through ten
 /// ranks from `rank`, graphs through three.
-fn ref_entries(base: RowId, rank: Rank) -> Vec<RefEntry> {
+fn ref_entries<R: EntryRank>(base: RowId, rank: Rank) -> Vec<RefEntry<R>> {
     (0..10u64)
-        .map(|i| (rank + (i * 7) % 10, base + i, rank + i % 3))
+        .map(|i| (held(rank + (i * 7) % 10), base + i, held(rank + i % 3)))
         .collect()
 }
 
 /// Ten copy entries at rows `base`…, their keys' ranks counted from `rank`.
-fn copy_entries(base: RowId, rank: Rank) -> Vec<CopyEntry> {
+fn copy_entries<R: EntryRank>(base: RowId, rank: Rank) -> Vec<CopyEntry<R>> {
     (0..10u64)
         .map(|i| {
             let key = [rank + (i * 3) % 10, rank + i % 2, rank + (i * 7) % 10, rank];
-            (key, base + i)
+            (key.map(held), base + i)
         })
         .collect()
 }
 
-/// `entries` spilled under `name` in runs of `capacity` at `width`, runs
-/// past `fan_in` pre-merged, and merged back.
+/// `entries` spilled under `name` in runs of `capacity` (their ranks at
+/// the width their rank type holds), runs past `fan_in` pre-merged, and
+/// merged back.
 fn round_trip<E: IndexEntry>(
     dir: &Path,
     name: &'static str,
     entries: &[E],
     capacity: usize,
-    width: RankWidth,
     fan_in: usize,
 ) -> Vec<E> {
-    let mut spiller = EntrySpiller::<E>::new(dir, name, capacity, width).unwrap();
+    let mut spiller = EntrySpiller::<E>::new(dir, name, capacity).unwrap();
     for entry in entries {
         spiller.push(*entry).unwrap();
     }
@@ -311,26 +316,12 @@ fn run_lens(dir: &Path, name: &str, runs: usize) -> Vec<u64> {
 fn entry_runs_round_trip_row_ids_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
     let base = u64::from(u32::MAX) + 10;
-    let refs = ref_entries(base, 0);
-    let merged = round_trip(
-        guard.path(),
-        "idx_o",
-        &refs,
-        3,
-        RankWidth::Four,
-        DEFAULT_FAN_IN,
-    );
+    let refs = ref_entries::<u32>(base, 0);
+    let merged = round_trip(guard.path(), "idx_o", &refs, 3, DEFAULT_FAN_IN);
     assert_eq!(merged, sorted(&refs));
     assert_eq!(run_lens(guard.path(), "idx_o", 4), [44, 44, 44, 20]);
-    let copies = copy_entries(base, 0);
-    let merged = round_trip(
-        guard.path(),
-        "idx_posg",
-        &copies,
-        3,
-        RankWidth::Four,
-        DEFAULT_FAN_IN,
-    );
+    let copies = copy_entries::<u32>(base, 0);
+    let merged = round_trip(guard.path(), "idx_posg", &copies, 3, DEFAULT_FAN_IN);
     assert_eq!(merged, sorted(&copies));
     assert_eq!(run_lens(guard.path(), "idx_posg", 4), [68, 68, 68, 28]);
 }
@@ -342,43 +333,63 @@ fn entry_runs_round_trip_row_ids_past_u32() {
 fn entry_runs_at_width_eight_round_trip_ranks_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
     let base = u64::from(u32::MAX) + 10;
-    let refs = ref_entries(base, 1 << 33);
-    let merged = round_trip(
-        guard.path(),
-        "idx_o",
-        &refs,
-        3,
-        RankWidth::Eight,
-        DEFAULT_FAN_IN,
-    );
+    let refs = ref_entries::<u64>(base, 1 << 33);
+    let merged = round_trip(guard.path(), "idx_o", &refs, 3, DEFAULT_FAN_IN);
     assert_eq!(merged, sorted(&refs));
     assert_eq!(run_lens(guard.path(), "idx_o", 4), [68, 68, 68, 28]);
-    let copies = copy_entries(base, 1 << 33);
-    let merged = round_trip(
-        guard.path(),
-        "idx_posg",
-        &copies,
-        3,
-        RankWidth::Eight,
-        DEFAULT_FAN_IN,
-    );
+    let copies = copy_entries::<u64>(base, 1 << 33);
+    let merged = round_trip(guard.path(), "idx_posg", &copies, 3, DEFAULT_FAN_IN);
     assert_eq!(merged, sorted(&copies));
     assert_eq!(run_lens(guard.path(), "idx_posg", 4), [116, 116, 116, 44]);
 }
 
-/// Four bytes cannot hold a rank past `u32::MAX`: the run that would hold
-/// one fails with a `Serialization` error instead of truncating it.
+/// Four bytes cannot hold a rank past `u32::MAX`: an index entry of a
+/// width-four build refuses to hold one, and a width-four rank-quad record
+/// to store one, each with a `Serialization` error instead of truncating it.
 #[test]
 fn a_rank_past_u32_at_width_four_is_refused() {
-    let guard = TempRunsGuard::create(None, None).unwrap();
-    let mut spiller =
-        EntrySpiller::<RefEntry>::new(guard.path(), "idx_o", 1, RankWidth::Four).unwrap();
-    spiller.push((1 << 32, 0, 0)).unwrap();
-    // The second push spills the first entry's run.
-    let spilled = spiller.push((0, 1, 0));
+    let narrowed = <u32 as EntryRank>::narrow(1 << 32);
     assert!(
-        matches!(spilled, Err(VortexRdfError::Serialization(_))),
-        "{spilled:?}"
+        matches!(narrowed, Err(VortexRdfError::Serialization(_))),
+        "{narrowed:?}"
+    );
+    assert_eq!(held::<u32>(u64::from(u32::MAX)), u32::MAX);
+    let mut record = [0u8; 16];
+    let written = write_ranks(&[0, 0, 1 << 32, 0], RankWidth::Four, &mut record);
+    assert!(
+        matches!(written, Err(VortexRdfError::Serialization(_))),
+        "{written:?}"
+    );
+}
+
+/// An index entry holds its ranks at the build's width, in memory as in its
+/// run's records: at width four a family's buffer costs what it did before
+/// ranks widened, 16 bytes a reference entry and 24 a copy entry, keys of 8
+/// and 16 bytes; at width eight, 24 and 40, keys of 16 and 32.
+#[test]
+fn entries_hold_their_ranks_at_the_build_width() {
+    use std::mem::size_of;
+    assert_eq!(
+        (size_of::<RefEntry<u32>>(), size_of::<CopyEntry<u32>>()),
+        (16, 24)
+    );
+    assert_eq!(
+        (size_of::<RefEntry<u64>>(), size_of::<CopyEntry<u64>>()),
+        (24, 40)
+    );
+    assert_eq!(
+        (
+            <RefEntry<u32> as IndexEntry>::KEY_BYTES,
+            <CopyEntry<u32> as IndexEntry>::KEY_BYTES
+        ),
+        (8, 16)
+    );
+    assert_eq!(
+        (
+            <RefEntry<u64> as IndexEntry>::KEY_BYTES,
+            <CopyEntry<u64> as IndexEntry>::KEY_BYTES
+        ),
+        (16, 32)
     );
 }
 
@@ -401,11 +412,10 @@ fn rank_widths_follow_the_term_count() {
 #[test]
 fn a_cut_off_header_or_record_is_a_deserialization_error() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let entries: Vec<RefEntry> = (0..10u64).map(|i| (i % 4, i, 0)).collect();
+    let entries: Vec<RefEntry<u32>> = (0..10u32).map(|i| (i % 4, u64::from(i), 0)).collect();
     // Runs 0..2 are written by the pushes; the last at `finish`.
     for (name, keep) in [("idx_h", 4u64), ("idx_r", 8 + 3)] {
-        let mut spiller =
-            EntrySpiller::<RefEntry>::new(guard.path(), name, 3, RankWidth::Four).unwrap();
+        let mut spiller = EntrySpiller::<RefEntry<u32>>::new(guard.path(), name, 3).unwrap();
         for entry in &entries {
             spiller.push(*entry).unwrap();
         }
@@ -515,9 +525,9 @@ fn rank_quad_runs_at_width_eight_round_trip() {
 #[test]
 fn entry_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let refs = ref_entries(u64::from(u32::MAX) + 10, 0);
+    let refs = ref_entries::<u32>(u64::from(u32::MAX) + 10, 0);
     let rec = Recorder::start();
-    let merged = round_trip(guard.path(), "idx_o", &refs, 1, RankWidth::Four, 2);
+    let merged = round_trip(guard.path(), "idx_o", &refs, 1, 2);
     assert_eq!(merged, sorted(&refs));
     assert_eq!(file_names(guard.path()).len(), 2);
     let opened = merges_opened(&rec);
@@ -529,8 +539,8 @@ fn entry_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
 #[test]
 fn merged_entry_runs_hold_row_ids_past_a_u32_span() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let refs: Vec<RefEntry> = vec![(0, 7, 0), (1, 7 + (1 << 32) + 3, 0), (2, 9, 1)];
-    let merged = round_trip(guard.path(), "idx_o", &refs, 1, RankWidth::Four, 2);
+    let refs: Vec<RefEntry<u32>> = vec![(0, 7, 0), (1, 7 + (1 << 32) + 3, 0), (2, 9, 1)];
+    let merged = round_trip(guard.path(), "idx_o", &refs, 1, 2);
     assert_eq!(merged, sorted(&refs));
 }
 
@@ -559,12 +569,7 @@ fn a_cut_off_run_fails_its_pre_merge() {
 #[test]
 fn an_entry_spiller_refuses_a_capacity_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let made = EntrySpiller::<RefEntry>::new(
-        guard.path(),
-        "idx_o",
-        u32::MAX as usize + 1,
-        RankWidth::Four,
-    );
+    let made = EntrySpiller::<RefEntry<u32>>::new(guard.path(), "idx_o", u32::MAX as usize + 1);
     assert!(
         matches!(made, Err(VortexRdfError::InvalidInput(_))),
         "a run of more entries than a u32 offset reaches is refused"

@@ -254,8 +254,11 @@ sort compares integers where a spilled run's compares terms. Under the Dictionar
 term dictionary (a rank's code is its position), each term moved into the
 column and freed as it is copied. From here on a rank is a `u64` in memory,
 and the freeze fixes how many bytes every spill record that stores one gives
-it ([`RankWidth`](../core/src/store/builders/runs/mod.rs#L71)): four while
-every rank fits a `u32` (at most 2^32 terms), eight past that.
+it ([`RankWidth`](../core/src/store/builders/runs/mod.rs#L75)): four while
+every rank fits a `u32` (at most 2^32 terms), eight past that. The index
+families' entries hold their ranks at that width in memory too
+([`EntryRank`](../core/src/store/builders/runs/entries.rs#L30)), so their
+buffers cost what four-byte ranks always did.
 
 **Phase 2 — merge.** A binary heap holds the head of every run, its ids read
 as ranks (a lone run is read straight through); popping it yields the globally
@@ -271,7 +274,7 @@ it.
 [`DEFAULT_FAN_IN`](../core/src/store/builders/mod.rs#L61) (128) runs at once,
 so a build holds at most 128 runs open for reading, whatever its size, well
 under the common open-file limits. A build that spilled more pre-merges first
-([`pre_merge`](../core/src/store/builders/runs/mod.rs#L349)): each pass merges
+([`pre_merge`](../core/src/store/builders/runs/mod.rs#L357)): each pass merges
 the oldest runs into one, 128 or just enough to leave 128, and deletes them.
 The quad runs pass right after the freeze
 ([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L198)), into
@@ -291,11 +294,11 @@ struct, their ranks spelled as dictionary codes
 under the string layouts, as their terms again
 ([`build_struct_array`](../core/src/store/builders/mod.rs#L184)). With indexes a
 first merge runs to completion
-([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L162)):
+([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L165)):
 row ids are only known as the merge assigns them, and an index child is a
 *globally* sorted table over those ids, so it needs a second external sort.
 Each merged quad's ranks are pushed into one spiller per requested family
-([`EntrySpiller`](../core/src/store/builders/runs/entries.rs#L93)), each spilling its
+([`EntrySpiller`](../core/src/store/builders/runs/entries.rs#L162)), each spilling its
 own sorted runs:
 
 | Family | Spilled entry | Run files |
@@ -360,7 +363,7 @@ merge opens up to 128 runs at once and suggests raising the open-file limit
 | Build | Peak memory |
 |---|---|
 | no indexes | the distinct terms (the interner during ingest, then the term dictionary, or the sorted terms under the string layouts) + a run buffer of up to 1,048,576 quads (16 MB) + heap heads + one chunk |
-| with indexes | as above, plus each family spiller's buffer of up to 1,048,576 entries, its ranks held as `u64`s (24 MB a reference spiller, 40 MB a copy spiller); the components are written after the quad table, one at a time ([`write_stream`](../core/src/io/container/write.rs#L93)), so none waits in the writer |
+| with indexes | as above, plus each family spiller's buffer of up to 1,048,576 entries, its ranks held at the build's width (16 MB a reference spiller and 24 MB a copy spiller at four bytes a rank, 24 and 40 MB at eight); the components are written after the quad table, one at a time ([`write_stream`](../core/src/io/container/write.rs#L93)), so none waits in the writer |
 
 ---
 
