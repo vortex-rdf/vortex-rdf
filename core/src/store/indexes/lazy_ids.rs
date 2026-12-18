@@ -128,6 +128,13 @@ impl ComponentRun {
     pub(crate) fn run_order(&self) -> Result<Buffer<RowId>> {
         get_or_try_init(&self.run_order, || run_order_row_ids(self.rids.clone()))
     }
+
+    /// The run's ids in the component's order, once a read has decoded them
+    /// ([`run_order`](Self::run_order)): what a part of the run is cut from
+    /// rather than read again.
+    pub(crate) fn decoded(&self) -> Option<&Buffer<RowId>> {
+        self.run_order.get()
+    }
 }
 
 /// An in-memory component's matched run that keeps only the rows of its bound

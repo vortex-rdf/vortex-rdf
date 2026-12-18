@@ -294,8 +294,8 @@ impl<'a> Served<'a> {
 
     /// The view narrowed to `rows` (some of its rows), served: its plan over
     /// the span they cover, its ids theirs in the index's order (a range's
-    /// its plan's: a slice of the run's in memory, read on first need from
-    /// those rows of the child's rid column on file).
+    /// its plan's, read off those rows of the rid column alone: in memory
+    /// at once, on file on first need).
     // Inlined, so a narrowing of a view known to be in memory (its windows)
     // builds the view in place, the file arm left out.
     #[inline(always)]
@@ -360,9 +360,9 @@ impl VortexRdfStore {
 
     /// The window of a served view (`served`, its rows `span`), itself
     /// served: rows `offset..offset + limit` of the span in its index's
-    /// order, a part of its range (whose ids a slice of the run's in memory,
-    /// read on first need from those rows of the child's rid column on file)
-    /// or a slice of its kept rows, their ids kept unsorted
+    /// order, a part of its range (whose ids are read off those rows of the
+    /// rid column alone: in memory at once, on file on first need) or a
+    /// slice of its kept rows, their ids kept unsorted
     /// ([`LazyRowIds::from_unsorted_ids`]). A window that holds no row
     /// selects none, with no plan.
     // Inlined into both shells, so the in-memory one builds its view in

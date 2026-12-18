@@ -20,7 +20,8 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
 use crate::store::array::{batch_ranges, into_struct_array};
-use crate::store::indexes::{CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
+use crate::store::indexes::components::probed_row_ids;
+use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
@@ -54,7 +55,8 @@ pub(crate) struct InMemoryServePlan {
     /// the view's rows ([`is_narrowed`](Self::is_narrowed)).
     narrowed: bool,
     /// The run's row ids, shared with the view's lazy ids, so they decode
-    /// once for the plan's reads and the ids alike.
+    /// once for the plan's reads of the whole run and the ids alike; a part
+    /// of the run reads its own rows' ids instead ([`rids_at`](Self::rids_at)).
     ids: Arc<ComponentRun>,
     /// The component's shared probe cache, so kept rows and a small run
     /// read point by point at their global positions instead of a take or a
@@ -133,7 +135,7 @@ impl InMemoryServePlan {
     /// This plan over the rows of its run that its match keeps, where a
     /// graph check narrowed the match to them (`check`): those of the run's
     /// rows that hold the graph, found now, beside their row ids in the
-    /// component's order (a range's a slice of the run's). All of the match's
+    /// component's order (a range's [`range_rids`](Self::range_rids)). All of the match's
     /// rows, so not a narrowing of them. `None` when no row holds the graph.
     pub(crate) fn located(self, check: &CheckedRun) -> Result<Option<(Self, LazyRowIds)>> {
         let rows = check.served_span()?;
@@ -156,17 +158,14 @@ impl InMemoryServePlan {
     }
 
     /// The component rows `runs` (ascending runs of the run) listed, each
-    /// beside its base row id sliced off the run's ids, in the component's
-    /// order: a narrowing's rows where they are listed
-    /// ([`ServedSpan::in_runs`]).
+    /// beside its base row id ([`rids_at`](Self::rids_at): read at those
+    /// rows alone), in the component's order: a narrowing's rows where they
+    /// are listed ([`ServedSpan::in_runs`]).
     pub(crate) fn runs_rows(&self, runs: &[Range<u64>]) -> Result<ServedRows> {
-        let run_ids = self.ids.run_order()?;
-        let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
-        let rows = runs.iter().flat_map(|run| {
-            let rids = &run_ids[self.slots(run)];
-            run.clone().zip(rids.iter().copied())
-        });
-        Ok(ServedRows::collect(rows, len, Some))
+        Ok(ServedRows {
+            positions: runs.iter().flat_map(Range::clone).collect(),
+            rids: self.rids_at(runs)?,
+        })
     }
 
     /// The view's rows `admit` keeps, in the component's order: each row's
@@ -183,8 +182,8 @@ impl InMemoryServePlan {
                 })
             }
             ServedSpan::Range(range) => {
-                let run = self.ids.run_order()?;
-                let rows = range.clone().zip(run[self.slots(range)].iter().copied());
+                let rids = self.range_rids(range.clone())?;
+                let rows = range.clone().zip(rids.iter().copied());
                 let len = (range.end - range.start) as usize;
                 ServedRows::collect(rows, len, |(position, rid)| {
                     admit(position, rid).then_some((position, rid))
@@ -251,20 +250,45 @@ impl InMemoryServePlan {
     }
 
     /// The base row ids of the component rows `range` (a part of the run), in
-    /// its order: a slice of the run's ids, shared. What a window or
-    /// partition of a range holds.
+    /// its order ([`rids_at`](Self::rids_at)). What a window or partition of
+    /// a range holds.
     #[inline]
     pub(crate) fn range_rids(&self, range: Range<u64>) -> Result<Buffer<RowId>> {
-        Ok(self.ids.run_order()?.slice(self.slots(&range)))
+        self.rids_at(std::slice::from_ref(&range))
     }
 
     /// The base row ids of the view's rows in the component's order: what a
-    /// read gathers off the base in the index's order. A range's are a slice
-    /// of the run's own ids, shared.
+    /// read gathers off the base in the index's order. Kept rows carry
+    /// theirs; a range's are [`range_rids`](Self::range_rids).
     pub(crate) fn span_rids(&self) -> Result<Buffer<RowId>> {
-        Ok(match &self.span {
-            ServedSpan::Kept(kept) => kept.rids.clone(),
-            ServedSpan::Range(range) => self.ids.run_order()?.slice(self.slots(range)),
+        match &self.span {
+            ServedSpan::Kept(kept) => Ok(kept.rids.clone()),
+            ServedSpan::Range(range) => self.range_rids(range.clone()),
+        }
+    }
+
+    /// The base row ids of the component rows `runs` (ascending runs of the
+    /// run), in its order. Cut from the run's ids where a read has decoded
+    /// them, or where `runs` is the whole run, which decodes them once for
+    /// the plan's reads and the view's lazy ids alike; else read off the
+    /// component's rid column at those rows alone, through its probe
+    /// ([`probed_row_ids`]), as a file plan reads its child's: a part of a
+    /// run never decodes the whole.
+    fn rids_at(&self, runs: &[Range<u64>]) -> Result<Buffer<RowId>> {
+        let whole = matches!(runs, [run] if *run == self.run);
+        if !whole
+            && self.ids.decoded().is_none()
+            && let Some(probe) = self.component_probe(COL_RID)
+        {
+            return probed_row_ids(probe, runs);
+        }
+        let ids = self.ids.run_order()?;
+        Ok(match runs {
+            [run] => ids.slice(self.slots(run)),
+            _ => runs
+                .iter()
+                .flat_map(|run| ids[self.slots(run)].iter().copied())
+                .collect(),
         })
     }
 

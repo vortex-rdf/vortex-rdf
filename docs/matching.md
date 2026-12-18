@@ -1484,8 +1484,11 @@ keep, partition or chained match of one, but a set of subjects located in
 the base, [§15.1](#151-keep--a-code-set-or-range-per-column)) is served too:
 rows `offset..offset + limit` of the view in its index's order, read off the
 index as the view's are, its ids pending and never sorted. In memory it
-narrows the plan's range of the component (or slices its kept rows); on file
-it narrows the located run of the index child. A file run whose width is
+narrows the plan's range of the component (or slices its kept rows), the
+range's ids read off those rows of the component's rid column through its
+probe, the run's other rows never decoded; on file it narrows the located
+run of the index child, the range's ids read off those rows on first need.
+A file run whose width is
 unknown until it is read (an index child the resolver could not locate:
 under the Default and TypedObject layouts, a Dictionary leaf without a chunk
 probe, or a run a residual graph term filters) is read once by row index

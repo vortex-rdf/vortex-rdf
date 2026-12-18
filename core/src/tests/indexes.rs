@@ -830,9 +830,9 @@ async fn test_code_columns_serves_from_the_answering_index() {
 /// holds the same rows as the slice of the whole run read in base order, and
 /// the pending view it is taken beside keeps its ids undecoded. A copy
 /// index's window stays served, its slice of the index's order: one that
-/// cuts the run decodes the run's ids once, in the index's order, and one
-/// that holds no row, or cannot cut one (the served match as it is),
-/// decodes nothing.
+/// cuts the run reads its own rows' ids through the rid column's probe,
+/// decoding none of the run's, and one that holds no row, or cannot cut one
+/// (the served match as it is), reads nothing.
 #[tokio::test]
 async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
     use crate::store::{IdsNeed, Probe};
@@ -855,7 +855,7 @@ async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
         (5, usize::MAX),
     ];
 
-    for (index, decoded_whole) in [
+    for (index, copy) in [
         (IndexType::SecondaryByReference, false),
         (IndexType::SecondaryByCopy, true),
     ] {
@@ -885,22 +885,29 @@ async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
 
         for (offset, limit) in windows {
             let (from, to) = span(offset, limit);
-            let served = decoded_whole && from < to;
+            let served = copy && from < to;
             let cuts = !(offset == 0 && limit >= width);
-            let expected = if !decoded_whole {
+            let rows = if !copy || (served && cuts) {
                 to - from
-            } else if served && cuts {
-                width
             } else {
                 0
             };
+            let (decodes, reads) = if copy { (0, rows) } else { (rows, 0) };
             let rec = Recorder::start();
             let window = store
                 .run_probe(&probe.clone().window(offset, Some(limit)))
                 .await
                 .unwrap();
-            let decoded = rids_decoded(&rec);
-            assert_eq!(decoded, expected, "{index:?} ({offset}, {limit}) decodes");
+            assert_eq!(
+                rids_decoded(&rec),
+                decodes,
+                "{index:?} ({offset}, {limit}) decodes"
+            );
+            assert_eq!(
+                rids_read(&rec),
+                reads,
+                "{index:?} ({offset}, {limit}) reads"
+            );
             assert_eq!(
                 served_component(&window).is_some(),
                 served,
@@ -908,7 +915,7 @@ async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
             );
 
             let beside = pending.window(offset, limit).await.unwrap();
-            if !decoded_whole {
+            if !copy {
                 assert_eq!(
                     pending.debug_row_ids_materialized(),
                     Some(false),
