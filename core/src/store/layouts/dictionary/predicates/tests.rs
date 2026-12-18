@@ -655,103 +655,233 @@ fn lexical_forms_are_read_unescaped() {
     );
 }
 
+/// The XSD integer types, each with its own bounds.
+const INTEGER_TYPES: [&str; 13] = [
+    "integer",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "nonNegativeInteger",
+    "positiveInteger",
+    "long",
+    "int",
+    "short",
+    "byte",
+    "unsignedLong",
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+];
+
+/// The fast path reads `"LEX"^^<xsd:T>` for every numeric `T` without the
+/// literal parser, against any constant, wherever `LEX` is in `T`'s grammar
+/// (a float's special values included). It leaves the rest to the general
+/// path: a lexical form outside the grammar, which an escape may decode into
+/// one, another datatype, and a literal without one.
 #[test]
-fn canonical_integers_take_the_fast_path() {
-    let five = Number::parse("5").expect("integer constant");
+fn numeric_spellings_take_the_fast_path() {
     let eighteen = "9".repeat(18);
-    for spelling in [
-        typed("5", INT),
-        typed("-0", INT),
+    let taken = [
         typed("+007", INT),
         typed(&eighteen, INT),
-        typed(&format!("-{eighteen}"), INT),
-    ] {
-        assert!(
-            five.compare_integer_spelling(NumOp::Lt, &spelling)
-                .is_some(),
-            "{spelling}"
-        );
-    }
-    for spelling in [
-        typed(&"1".repeat(19), INT),
-        typed("5", &format!("{XSD}int")),
-        typed("5.0", DEC),
+        // Past `i128`, and past an integer type's bounds: undecided.
+        typed(&"1".repeat(40), INT),
+        typed("256", &format!("{XSD}unsignedByte")),
+        typed("0", &format!("{XSD}positiveInteger")),
+        // The longest numeric local name.
+        typed("5", &format!("{XSD}nonNegativeInteger")),
+        typed("5.25", DEC),
+        typed("-.5", DEC),
+        typed("+5.", DEC),
+        typed(&format!("0.{eighteen}"), DEC),
+        typed("5", DBL),
+        typed("-1.5E-3", DBL),
+        typed("INF", DBL),
+        typed("NaN", FLT),
+    ];
+    let declined = [
+        typed("5.0", INT),
+        typed(".", DEC),
+        typed("1e2", DEC),
         typed("\\u0035", INT),
         typed(" 5", INT),
         typed("", INT),
         typed("-", INT),
+        typed("5", "http://example.org/ns#int"),
+        typed("5", "http://www.w3.org/2001/XMLSchema#\\u0069nteger"),
+        typed("5", "http://www.w3.org/2001/XMLSchema#x#integer"),
+        typed("5", &format!("{XSD}string")),
+        typed("5", &format!("http://example.org/{}", "é".repeat(10))),
         "\"5\"".to_owned(),
         "\"5\"@en".to_owned(),
-    ] {
-        assert_eq!(
-            five.compare_integer_spelling(NumOp::Lt, &spelling),
-            None,
-            "{spelling}"
-        );
-    }
-    // Only an integer constant within 64 bits.
-    for constant in ["1.5", "1e2", "1180591620717411303424"] {
+        "\">".to_owned(),
+    ];
+    for constant in ["5", "5.5", "5e0"] {
         let number = Number::parse(constant).expect("numeric constant");
-        assert_eq!(
-            number.compare_integer_spelling(NumOp::Lt, &typed("5", INT)),
-            None,
-            "{constant}"
-        );
+        for spelling in &taken {
+            let verdict = number.compare_spelling(NumOp::Lt, spelling);
+            assert!(verdict.is_some(), "{spelling} {constant}");
+        }
+        for spelling in &declined {
+            let verdict = number.compare_spelling(NumOp::Lt, spelling);
+            assert_eq!(verdict, None, "{spelling} {constant}");
+        }
     }
 }
 
+/// Spellings of every numeric datatype, of others and of none, against
+/// integer, decimal and double constants under every operator: the fast path
+/// answers exactly the numeric spellings whose lexical form is in their
+/// datatype's grammar, and as the general path does.
 #[test]
 fn the_fast_path_agrees_with_the_general_one() {
-    // The first 14 are spellings the fast path reads.
+    /// The narrowest XSD grammar a lexical form is in: the integer grammar
+    /// is within the decimal one, which is within the float one.
+    #[derive(Clone, Copy, PartialEq, PartialOrd)]
+    enum Grammar {
+        Integer,
+        Decimal,
+        Float,
+        Outside,
+    }
+    use Grammar::{Decimal, Float, Integer, Outside};
     let lexicals = [
-        "0",
-        "+0",
-        "-0",
-        "5",
-        "+5",
-        "-3",
-        "007",
-        "-007",
-        "4",
-        "6",
-        "-4",
-        "-2",
-        "999999999999999999",
-        "-999999999999999999",
-        "1000000000000000000",
-        "-1000000000000000000",
-        "9223372036854775807",
-        "-9223372036854775808",
-        "9223372036854775808",
-        "",
-        "-",
-        "+",
-        "+-5",
-        "5.0",
-        " 5",
-        "5 ",
-        "\\u0035",
-        "0x5",
+        ("0", Integer),
+        ("+0", Integer),
+        ("-0", Integer),
+        ("5", Integer),
+        ("+5", Integer),
+        ("-3", Integer),
+        ("007", Integer),
+        ("-007", Integer),
+        ("4", Integer),
+        ("6", Integer),
+        ("-4", Integer),
+        ("-2", Integer),
+        ("1", Integer),
+        ("-1", Integer),
+        ("500", Integer),
+        ("501", Integer),
+        ("127", Integer),
+        ("128", Integer),
+        ("-128", Integer),
+        ("-129", Integer),
+        ("255", Integer),
+        ("256", Integer),
+        ("32767", Integer),
+        ("32768", Integer),
+        ("-32769", Integer),
+        ("65535", Integer),
+        ("65536", Integer),
+        ("2147483647", Integer),
+        ("2147483648", Integer),
+        ("-2147483649", Integer),
+        ("4294967295", Integer),
+        ("4294967296", Integer),
+        ("9007199254740993", Integer),
+        ("999999999999999999", Integer),
+        ("-999999999999999999", Integer),
+        ("1000000000000000000", Integer),
+        ("-1000000000000000000", Integer),
+        ("9223372036854775807", Integer),
+        ("-9223372036854775808", Integer),
+        ("9223372036854775808", Integer),
+        ("18446744073709551615", Integer),
+        ("18446744073709551616", Integer),
+        ("1180591620717411303424", Integer),
+        ("5.0", Decimal),
+        ("5.", Decimal),
+        (".5", Decimal),
+        ("-.5", Decimal),
+        ("+.5", Decimal),
+        ("-0.0", Decimal),
+        ("1.5", Decimal),
+        ("1.50", Decimal),
+        ("-0.25", Decimal),
+        ("500.5", Decimal),
+        ("500.50", Decimal),
+        ("500.49", Decimal),
+        ("-500.5", Decimal),
+        (".000000000000000001", Decimal),
+        ("-.000000000000000001", Decimal),
+        ("99999999.9999999999", Decimal),
+        ("0.000000000000000001", Decimal),
+        ("0.0000000000000000001", Decimal),
+        ("999999999999999999.0", Decimal),
+        ("99999999999999999999.5", Decimal),
+        ("999999999999999999999.5", Decimal),
+        ("1e2", Float),
+        ("5.0E0", Float),
+        ("-1.5E-3", Float),
+        ("1.5e+10", Float),
+        ("5.005E2", Float),
+        ("1E400", Float),
+        ("INF", Float),
+        ("-INF", Float),
+        ("inf", Float),
+        ("NaN", Float),
+        ("", Outside),
+        ("-", Outside),
+        ("+", Outside),
+        (".", Outside),
+        ("+-5", Outside),
+        ("5.5.5", Outside),
+        (" 5", Outside),
+        ("5 ", Outside),
+        ("1e", Outside),
+        (".e1", Outside),
+        ("\\u0035", Outside),
+        ("\u{ff15}", Outside),
+        ("0x5", Outside),
+        ("5\\\"^^<http://www.w3.org/2001/XMLSchema#integer>", Outside),
     ];
-    let mut spellings: Vec<String> = lexicals.iter().map(|lex| typed(lex, INT)).collect();
-    spellings.extend([
-        typed("5", &format!("{XSD}int")),
-        typed("5", DEC),
-        typed("5", DBL),
-        "\"5\"".to_owned(),
-    ]);
-    // The first 7 are integers within 64 bits, which the fast path takes.
+    let xsd_string = format!("{XSD}string");
+    let mut spellings: Vec<(String, bool)> = Vec::new();
+    for (lexical, grammar) in lexicals {
+        for local in INTEGER_TYPES {
+            spellings.push((typed(lexical, &format!("{XSD}{local}")), grammar <= Integer));
+        }
+        spellings.push((typed(lexical, DEC), grammar <= Decimal));
+        for datatype in [DBL, FLT] {
+            spellings.push((typed(lexical, datatype), grammar <= Float));
+        }
+        for datatype in [
+            xsd_string.as_str(),
+            "http://example.org/ns#integer",
+            "http://www.w3.org/2001/XMLSchema#\\u0069nteger",
+        ] {
+            spellings.push((typed(lexical, datatype), false));
+        }
+        spellings.push((format!("\"{lexical}\""), false));
+        spellings.push((format!("\"{lexical}\"@en"), false));
+    }
+    // Integer and decimal constants within and past the range Oxigraph
+    // holds as the spec does, and floats.
     let constants = [
         "0",
         "5",
         "-3",
+        "255",
+        "-129",
+        "2147483648",
         "9223372036854775807",
         "-9223372036854775808",
         "1000000000000000000",
         "999999999999999999",
         "1.5",
+        "-0.25",
+        "500.5",
+        "0.000000000000000001",
+        "99999999999999999999.5",
+        "\"127\"^^<http://www.w3.org/2001/XMLSchema#byte>",
+        "\"5.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
         "1e2",
+        "1.5E0",
+        "\"5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+        "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+        "9223372036854775808",
         "1180591620717411303424",
+        "0.0000000000000000001",
+        "999999999999999999999.5",
     ];
     let ops = [
         NumOp::Lt,
@@ -761,24 +891,20 @@ fn the_fast_path_agrees_with_the_general_one() {
         NumOp::Eq,
         NumOp::Ne,
     ];
-    let mut answered = 0;
     for constant in constants {
         let number = Number::parse(constant).expect("numeric constant");
         for op in ops {
-            for spelling in &spellings {
-                let general = on_literal(Kind::Literal, spelling, |lit| number.compare(op, lit));
-                if let Some(fast) = number.compare_integer_spelling(op, spelling) {
-                    answered += 1;
+            for (spelling, read) in &spellings {
+                let fast = number.compare_spelling(op, spelling);
+                assert_eq!(fast.is_some(), *read, "taken: {spelling} {op:?} {constant}");
+                if let Some(fast) = fast {
+                    let general =
+                        on_literal(Kind::Literal, spelling, |lit| number.compare(op, lit));
                     assert_eq!(fast, general, "{spelling} {op:?} {constant}");
                 }
             }
         }
     }
-    assert_eq!(
-        answered,
-        14 * 7 * ops.len(),
-        "the spellings and constants it takes"
-    );
 }
 
 #[test]
