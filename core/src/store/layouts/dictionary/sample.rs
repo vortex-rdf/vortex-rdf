@@ -26,6 +26,12 @@ pub(crate) const SAMPLE_TERMS: usize = 65_536;
 /// Term bytes a sample holds at most.
 pub(crate) const SAMPLE_BYTES: usize = 16 << 20;
 
+/// What drawing a sample holds at most beside the terms it borrows: its
+/// least keys, one more than [`SAMPLE_TERMS`], in a buffer cut back
+/// whenever it fills twice over ([`least`]).
+pub(crate) const DRAWN_KEYS_BYTES: usize =
+    2 * (SAMPLE_TERMS + 1) * std::mem::size_of::<Key<&'static str>>();
+
 /// A 64-bit hash of `bytes` that never changes across builds, platforms or
 /// versions: the bytes taken eight at a time as little-endian words, the
 /// last zero-padded, each xored in and multiplied by an odd constant, then

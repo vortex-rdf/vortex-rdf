@@ -29,9 +29,13 @@ use crate::store::layouts::dictionary::windows::{WindowBuilder, WindowSink};
 /// Bytes of a global rank in `granks.bin`.
 const GRANK_BYTES: u64 = size_of::<u64>() as u64;
 
-/// What the ranks waiting to be written to `granks.bin` take at most, over
-/// every batch: each batch's buffer holds this much shared out, within
-/// [`MIN_GRANKS`] and [`MAX_GRANKS`] ranks.
+/// What the ranks waiting to be written to `granks.bin` take over every
+/// batch, shared out: each batch's buffer holds its part within
+/// [`MIN_GRANKS`] and [`MAX_GRANKS`] ranks, so past 2,048 batches each holds
+/// its 512-byte least and they grow by that a batch, beside the 32 bytes of
+/// counts the writer keeps a batch. The merge runs at the freeze, out of
+/// the term share the batches' interner leaves: its least, 64 MiB, holds
+/// the buffers of over 120,000 batches.
 const GRANKS_BUFFER_BYTES: usize = 1 << 20;
 
 /// The fewest ranks a batch's buffer holds before it is written.

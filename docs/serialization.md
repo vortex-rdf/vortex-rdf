@@ -476,10 +476,10 @@ parts are each estimated at their fullest:
 
 | Part | Bytes |
 |---|---|
-| the quad spiller's buffer | 1,048,576 quads × 16 bytes: 16 MiB |
+| the quad spiller's buffer | 1,048,576 quads × 16 bytes, and 2 bytes a quad for the ids its sort ranks: 18 MiB |
 | each requested index family's two spillers | 1,048,576 entries each at eight-byte ranks: 48 MiB for the reference index, 80 MiB for the copy index |
 | the merges' read buffers | 128 runs × 8 KiB, twice: 2 MiB |
-| the FSST training sample | 16 MiB of terms and 64 bytes a term beside them: 20 MiB |
+| the FSST training sample | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
 | the terms being written | one dictionary window, 16 MiB (Dictionary), or the block store's cache, 8 MiB (string layouts) |
 | the root chunks the writer holds | 4 chunks of 100,000 rows, 8 bytes a cell (Dictionary) or 96 (string layouts): 12 MiB, 146 MiB (Default), 256 MiB (TypedObject) |
 | the writer's share | an eighth of the budget |
@@ -499,9 +499,9 @@ its reserve, the writer's share growing with the budget:
 
 | Build | none | `SecondaryByReference` | `SecondaryByCopy` | both |
 |---|---|---|---|---|
-| `Dictionary` | 149 MiB | 204 MiB | 241 MiB | 296 MiB |
-| `Default` | 294 MiB | 348 MiB | 385 MiB | 440 MiB |
-| `TypedObject` | 419 MiB | 474 MiB | 511 MiB | 565 MiB |
+| `Dictionary` | 155 MiB | 210 MiB | 246 MiB | 301 MiB |
+| `Default` | 299 MiB | 354 MiB | 391 MiB | 446 MiB |
+| `TypedObject` | 425 MiB | 480 MiB | 516 MiB | 571 MiB |
 
 A build whose terms fit the term share closes no batch: it spills its quads
 alone, as above. A build of more terms closes batches and pays for them on

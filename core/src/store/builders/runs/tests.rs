@@ -12,6 +12,7 @@ use crate::store::builders::interner::{FrozenTerms, TermInterner};
 use crate::store::builders::spill::TempRunsGuard;
 use crate::store::schema::RowId;
 use crate::store::test_hooks::ForcedRankWidth;
+use crate::tests::heap::peak_growth;
 
 /// Twelve distinct quads: every subject differs, objects include a
 /// non-ASCII literal, graphs alternate with the default graph.
@@ -57,6 +58,37 @@ fn spilled(dir: &Path, quads: &[RawQuad], capacity: usize) -> (SpilledQuads, Fro
     }
     let spilled = spiller.finish(&terms).unwrap();
     (spilled, terms.finish())
+}
+
+/// A run's sort collects the ids it ranks only while they number at most
+/// half its quads, and sorts by comparing terms past that: a run of all
+/// distinct terms holds two bytes a quad of scratch, not four ids a quad.
+#[test]
+fn a_run_sort_collects_at_most_half_a_run_of_ids() {
+    let n = 16_384;
+    let dir = tempfile::tempdir().unwrap();
+    let mut terms = TermInterner::new();
+    let quads: Vec<[u32; 4]> = (0..n)
+        .map(|i| {
+            terms.intern_quad(RawQuad {
+                s: format!("<http://x/s{i}>"),
+                p: format!("<http://x/p{i}>"),
+                o: format!("\"o{i}\""),
+                g: format!("<http://x/g{i}>"),
+            })
+        })
+        .collect();
+    let mut spiller = QuadSpiller::new(dir.path(), n);
+    // The first run's sort sizes the per-term scratch the interner counts;
+    // the second run's is measured.
+    for &ids in quads.iter().chain(&quads) {
+        spiller.push(ids, &terms).unwrap();
+    }
+    let ((), growth) = peak_growth(|| spiller.push(quads[0], &terms).unwrap());
+    assert!(
+        growth <= 2 * n + (16 << 10),
+        "sorting a run of {n} quads grew {growth} B"
+    );
 }
 
 /// [`spilled`], ranked by the build's own table at the default width and

@@ -105,15 +105,22 @@ impl QuadSpiller {
         let sort = self.sorts;
         self.seen.resize(terms.len(), 0);
         self.ranks.resize(terms.len(), 0);
-        let mut distinct: Vec<u32> = Vec::new();
+        // Ranks pay off for at most half the quads' worth of distinct ids:
+        // the collection stops at one more, and the run is compared term by
+        // term instead.
+        let most = self.buf.len() / 2;
+        let mut distinct: Vec<u32> = Vec::with_capacity(most + 1);
         for &id in self.buf.iter().flatten() {
             let slot = &mut self.seen[id as usize];
             if *slot != sort {
                 *slot = sort;
                 distinct.push(id);
+                if distinct.len() > most {
+                    break;
+                }
             }
         }
-        if distinct.len().saturating_mul(2) > self.buf.len() {
+        if distinct.len() > most {
             self.buf.sort_unstable_by(|a, b| {
                 a.iter()
                     .zip(b)
