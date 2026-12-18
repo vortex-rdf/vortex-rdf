@@ -1447,7 +1447,7 @@ row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, in memory and on file (a search over
 views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
 212,342 rows, its graph reads over graph-bound views of 20,096 and 200,096)
-([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L51)).
+([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L50)).
 
 | Keep on | How |
 |---|---|
