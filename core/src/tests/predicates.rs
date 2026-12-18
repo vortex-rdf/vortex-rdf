@@ -1248,10 +1248,32 @@ async fn filter_codes_matches_eval() {
             ..TextOptions::default()
         },
     ));
-    for (kind, arg, options) in &cases {
-        let predicate = TermPredicate::parse_with(kind, arg, options).unwrap();
+    let mut predicates: Vec<TermPredicate> = cases
+        .iter()
+        .map(|(kind, arg, options)| TermPredicate::parse_with(kind, arg, options).unwrap())
+        .collect();
+    // Conjunctions of neighbouring cases, and of a `STR()` prefix, whose
+    // code range decides no conjunction, with a numeric and a string test.
+    let pairs: Vec<TermPredicate> = predicates
+        .windows(2)
+        .map(|pair| TermPredicate::All(pair.to_vec()))
+        .collect();
+    predicates.extend(pairs);
+    let prefix =
+        TermPredicate::parse_with("str_prefix", "http://example.org/s0", &opts(None, true))
+            .unwrap();
+    let contains_b = TermPredicate::parse_with("contains", "\"b\"", &opts(None, true)).unwrap();
+    for other in [
+        TermPredicate::parse("num_ne", "5").unwrap(),
+        TermPredicate::parse("num_lt", "5").unwrap(),
+        contains_b,
+    ] {
+        predicates.push(TermPredicate::All(vec![prefix.clone(), other]));
+    }
+    predicates.push(TermPredicate::All(Vec::new()));
+    for predicate in &predicates {
         for codes in [&all, &odd, &vec![]] {
-            let (passed, undecided) = dict.filter_codes(&predicate, codes).unwrap();
+            let (passed, undecided) = dict.filter_codes(predicate, codes).unwrap();
             let (mut want_passed, mut want_undecided) = (Vec::new(), Vec::new());
             for &code in codes.iter() {
                 match predicate.eval(&terms[code as usize]) {
@@ -1260,15 +1282,11 @@ async fn filter_codes_matches_eval() {
                     Verdict::False => {}
                 }
             }
-            assert_eq!(
-                passed.as_slice(),
-                &want_passed[..],
-                "{kind} {arg:?} {options:?}: passed"
-            );
+            assert_eq!(passed.as_slice(), &want_passed[..], "{predicate}: passed");
             assert_eq!(
                 undecided.as_slice(),
                 &want_undecided[..],
-                "{kind} {arg:?} {options:?}: undecided"
+                "{predicate}: undecided"
             );
         }
     }

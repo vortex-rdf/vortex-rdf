@@ -3,12 +3,14 @@
 //! still holds it, and no per-occurrence term string is built. A match's
 //! code rows are spelled the same way ([`crate::decode`]).
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::PyString;
 use vortex_rdf_core::VortexRdfError as CoreError;
-use vortex_rdf_core::{CaseMap, DictReader, TermCode, TermPredicate, TextOptions, distinct_codes};
+use vortex_rdf_core::{
+    CaseMap, DictReader, TermCode, TermPredicate as CorePredicate, TextOptions, distinct_codes,
+};
 
 use crate::decode::PackedTerms;
 use crate::kernels::U64Column;
@@ -194,33 +196,50 @@ impl TermDict {
         case: Option<&str>,
         as_str: bool,
     ) -> PyResult<(U64Column, U64Column)> {
-        let case = match case {
-            None => None,
-            Some("lower") => Some(CaseMap::Lower),
-            Some("upper") => Some(CaseMap::Upper),
-            Some(other) => {
-                return Err(PyValueError::new_err(format!(
-                    "case must be None, \"lower\" or \"upper\", got {other:?}"
-                )));
-            }
-        };
-        let options = TextOptions {
-            flags: flags.to_owned(),
-            case,
-            as_str,
-        };
-        let predicate = TermPredicate::parse_with(kind, arg, &options).map_err(py_err)?;
-        // Like a keep's code set: whatever is no u64 code list is a bad value.
-        let codes = extract_u64s(codes).map_err(|e| {
-            PyValueError::new_err(format!(
-                "codes is a U64Column, a u64 buffer or a sequence of non-negative ints below \
-                 2**64: {e}"
-            ))
-        })?;
-        let (passed, undecided) = detached(py, || {
-            self.reader.filter_codes(&predicate, codes.as_slice())
-        })?;
-        Ok((U64Column::from(passed), U64Column::from(undecided)))
+        let predicate = parse_predicate(kind, arg, flags, case, as_str)?;
+        self.filter(py, &predicate, codes)
+    }
+
+    /// The conjunction of `predicates` over the candidate `codes`, as
+    /// `filter_codes` answers one predicate: a candidate every predicate
+    /// passes passes, one a predicate fails fails, the rest are undecided.
+    /// One GIL-released call reads each candidate the kinds leave open once
+    /// for all the predicates, so a range such as `num_gt 5` and `num_lt 10`
+    /// costs one read of its candidates, where a `filter_codes` call per
+    /// bound reads them twice. `predicates` is an iterable of
+    /// `TermPredicate`, not empty (else `ValueError`); a str, or anything
+    /// in it that is no `TermPredicate`, is a `TypeError`.
+    fn filter_codes_all(
+        &self,
+        py: Python<'_>,
+        predicates: &Bound<'_, PyAny>,
+        codes: &Bound<'_, PyAny>,
+    ) -> PyResult<(U64Column, U64Column)> {
+        // A str iterates as strs: refused whole, by name.
+        if predicates.is_instance_of::<PyString>() {
+            return Err(PyTypeError::new_err(
+                "predicates is an iterable of TermPredicate, not a str",
+            ));
+        }
+        let members = predicates
+            .try_iter()?
+            .map(|item| {
+                let item = item?;
+                match item.cast::<TermPredicate>() {
+                    Ok(member) => Ok(member.get().predicate.clone()),
+                    Err(_) => Err(PyTypeError::new_err(format!(
+                        "predicates holds TermPredicate objects only, not {}",
+                        item.get_type().name()?
+                    ))),
+                }
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        if members.is_empty() {
+            return Err(PyValueError::new_err(
+                "filter_codes_all needs at least one predicate",
+            ));
+        }
+        self.filter(py, &CorePredicate::All(members), codes)
     }
 
     /// The half-open code range `(lo, hi)` of the terms whose N-Triples
@@ -283,4 +302,95 @@ impl TermDict {
             }
         )
     }
+}
+
+impl TermDict {
+    /// `predicate` over the candidate `codes`, GIL-released: the answer of
+    /// `filter_codes` and `filter_codes_all`.
+    fn filter(
+        &self,
+        py: Python<'_>,
+        predicate: &CorePredicate,
+        codes: &Bound<'_, PyAny>,
+    ) -> PyResult<(U64Column, U64Column)> {
+        // Like a keep's code set: whatever is no u64 code list is a bad value.
+        let codes = extract_u64s(codes).map_err(|e| {
+            PyValueError::new_err(format!(
+                "codes is a U64Column, a u64 buffer or a sequence of non-negative ints below \
+                 2**64: {e}"
+            ))
+        })?;
+        let (passed, undecided) =
+            detached(py, || self.reader.filter_codes(predicate, codes.as_slice()))?;
+        Ok((U64Column::from(passed), U64Column::from(undecided)))
+    }
+}
+
+/// A term predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
+/// `arg` and options, checked when it is built. Immutable; it keeps its
+/// arguments as given, readable, so a recorded call can be built again.
+#[pyclass(frozen, module = "vortex_rdf._native")]
+pub struct TermPredicate {
+    #[pyo3(get)]
+    kind: String,
+    #[pyo3(get)]
+    arg: String,
+    #[pyo3(get)]
+    flags: String,
+    #[pyo3(get)]
+    case: Option<String>,
+    #[pyo3(get)]
+    as_str: bool,
+    predicate: CorePredicate,
+}
+
+#[pymethods]
+impl TermPredicate {
+    /// `kind` of `arg` under the string kinds' options, as `filter_codes`
+    /// reads them: what `filter_codes` refuses raises its `ValueError`.
+    #[new]
+    #[pyo3(signature = (kind, arg, *, flags = "", case = None, as_str = false))]
+    fn new(kind: &str, arg: &str, flags: &str, case: Option<&str>, as_str: bool) -> PyResult<Self> {
+        let predicate = parse_predicate(kind, arg, flags, case, as_str)?;
+        Ok(Self {
+            kind: kind.to_owned(),
+            arg: arg.to_owned(),
+            flags: flags.to_owned(),
+            case: case.map(str::to_owned),
+            as_str,
+            predicate,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("TermPredicate({})", self.predicate)
+    }
+}
+
+/// `kind` of `arg` under `filter_codes`' options (`case` is `None`,
+/// `"lower"` or `"upper"`): an unknown kind or an invalid argument or option
+/// is a `ValueError`.
+fn parse_predicate(
+    kind: &str,
+    arg: &str,
+    flags: &str,
+    case: Option<&str>,
+    as_str: bool,
+) -> PyResult<CorePredicate> {
+    let case = match case {
+        None => None,
+        Some("lower") => Some(CaseMap::Lower),
+        Some("upper") => Some(CaseMap::Upper),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "case must be None, \"lower\" or \"upper\", got {other:?}"
+            )));
+        }
+    };
+    let options = TextOptions {
+        flags: flags.to_owned(),
+        case,
+        as_str,
+    };
+    CorePredicate::parse_with(kind, arg, &options).map_err(py_err)
 }
