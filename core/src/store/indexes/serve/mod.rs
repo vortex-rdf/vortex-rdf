@@ -44,7 +44,7 @@ use crate::store::SortOrder;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
-use crate::store::view::selection::point_sized;
+use crate::store::view::selection::{point_sized, window_rows};
 
 #[cfg(feature = "file-io")]
 mod file;
@@ -449,6 +449,15 @@ impl ServedSpan {
             SpanRows::Listed(kept) => ServedSpan::Kept(Arc::new(kept.within_runs(runs))),
             SpanRows::Runs(span) => ServedSpan::of_runs(runs_within(span, runs)),
         }
+    }
+
+    /// Rows `offset..offset + limit` of the span, in its order, sharing its
+    /// buffers ([`slice`](Self::slice)): what a window of the view cuts.
+    /// `None` when the window holds no row.
+    #[inline]
+    pub(crate) fn window(&self, offset: usize, limit: usize) -> Option<Self> {
+        let rows = window_rows(offset, limit, self.len() as u64)?;
+        Some(self.slice(rows.start as usize..rows.end as usize))
     }
 
     /// Rows `piece` (not empty) of the span, in its order, sharing its

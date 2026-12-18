@@ -43,10 +43,15 @@ impl VortexRdfStore {
     ///
     /// A window of a view a by-copy index serves is served too: rows
     /// `offset..offset + limit` of the view in its index's order, read off
-    /// the index as the view's are. A served file run whose width is unknown
-    /// (a string layout's, or one a residual term filters) is read once by
-    /// row index first, kept on the view for every narrowing of it, and
-    /// windowed whether or not the limit cuts. Any other window is a position
+    /// the index as the view's are, found only as far as the window reaches
+    /// where the run's rows are not known yet: an in-memory run whose graph
+    /// check is pending checks only the zones up to the window's last row,
+    /// and a window of the first rows of a file run whose width is unknown (a
+    /// string layout's, or one a residual term filters) reads the run by row
+    /// index in growing pieces, stopping at the piece that holds its last
+    /// row. Any other window of such a file run reads it once by row index
+    /// first, kept on the view for every narrowing of it. Either is windowed
+    /// whether or not the limit cuts. Any other window is a position
     /// range over base order, with no serve plan. Either order is the same on
     /// every call, so paging by repeated windows reads each row once. A
     /// pending file filter is resolved only as far as the window reaches (its

@@ -2,8 +2,6 @@
 //! sorted base, secondary-index routing, and the residual column filter,
 //! each narrowing the selection in base row ids.
 
-use std::sync::Arc;
-
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -40,9 +38,10 @@ impl VortexRdfStore {
     /// is left pending until a read needs it ([`residual_selection`]).
     ///
     /// The mask scan's positions stay aligned with `selection.apply`, which
-    /// `refine` maps back through. A served run its graph check narrowed has
-    /// the rows its plan serves found here
-    /// ([`InMemoryServePlan::located`](crate::store::indexes::InMemoryServePlan::located)).
+    /// `refine` maps back through. A served run its graph check narrowed
+    /// keeps the check pending: its plan finds the rows it serves on its
+    /// first read, or a window's rows alone
+    /// ([`InMemoryServePlan::window_span`](crate::store::indexes::InMemoryServePlan::window_span)).
     pub(super) fn match_base_in_memory(
         &self,
         memory: &MemoryBase,
@@ -134,20 +133,14 @@ impl VortexRdfStore {
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
         // A run its graph check narrowed keeps only some of the rows its plan
         // covers: the plan serves a view read row by row, the run its sole
-        // restriction, once those rows are found; else the run's ids answer.
-        if let Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(checked))) = &resolved {
-            let checked = Arc::clone(checked);
-            serve = match serve.take() {
-                Some(plan) if sole && need == IdsNeed::Rows => {
-                    let Some((plan, ids)) = plan.located(&checked)? else {
-                        debug::step!(t, "[match_pattern] In-memory checked run held no row");
-                        return Ok(self.empty_view());
-                    };
-                    resolved = Some(ResolvedRowIds::Lazy(ids));
-                    Some(plan)
-                }
-                _ => None,
-            };
+        // restriction, the check left pending for its first read or window
+        // to run as far as it reaches; else the run's ids answer.
+        if matches!(
+            &resolved,
+            Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(_)))
+        ) && !(sole && need == IdsNeed::Rows)
+        {
+            serve = None;
         }
         let selection = match resolved {
             Some(row_ids) => {

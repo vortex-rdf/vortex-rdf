@@ -279,13 +279,11 @@ async fn checked_run_lengths_read_nothing_until_counted() {
     );
 }
 
-/// A view bound to a graph that a checked run answers: a count's or a
-/// window's match leaves the run pending, uncounted. A view built for its
-/// rows by copy holds the run's matches, served with their ids pending, and
-/// reports its rows exactly, as an in-memory view with no check or compare
-/// still to run does (interfaces.md §3); by reference it leaves the run to
-/// its first read or count, its rows bounded by the run's width until then
-/// and exact once counted.
+/// A view bound to a graph that a checked run answers leaves the run's check
+/// pending, by copy and by reference, whatever its match is for: its rows
+/// are bounded by the run's width until its first read or count, as a view
+/// with a compare still to run is (interfaces.md §3), and exact once
+/// counted.
 #[tokio::test]
 async fn graph_bound_views_report_their_rows() {
     use crate::store::IdsNeed;
@@ -330,13 +328,11 @@ async fn graph_bound_views_report_their_rows() {
         let before = view.view_statistics().rows;
         let size = view.size().await.unwrap();
         assert!(size < width, "{tag}: the check keeps a part of the run");
-        // By copy the run's matches are found for its plan to serve; by
-        // reference they wait for the first read or count.
-        let found = match index {
-            IndexConfig::Copy => RowCountHint::exact(size),
-            _ => RowCountHint::at_most(width),
-        };
-        assert_eq!(before, found, "{tag}: the rows before a count");
+        assert_eq!(
+            before,
+            RowCountHint::at_most(width),
+            "{tag}: the rows before a count"
+        );
         assert_eq!(
             view.debug_pending_len(),
             Some(Some(size)),
