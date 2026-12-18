@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::{DType, FieldName, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::{Buffer, BufferMut};
@@ -36,7 +36,7 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{into_struct_array, make_string_array, named_struct};
 use crate::store::probes::StructProbes;
-use crate::store::schema::{ROW_ID_PTYPE, RowId, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, ROW_ID_PTYPE, RowId, TermCode};
 use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS};
 
 use super::{ALL_INDEX_TYPES, IndexType, Indexes};
@@ -102,6 +102,7 @@ pub(crate) fn adopt_component(
         rows: Arc::new(ComponentRows {
             cell: OnceLock::new(),
             pending: Some(reader),
+            quads: OnceLock::new(),
         }),
         probes: StructProbes::new(),
         graph_zones: None,
@@ -147,12 +148,14 @@ pub(crate) struct IndexComponent {
 }
 
 /// An [`IndexComponent`]'s rows: `cell` holds them as one struct in child
-/// schema once canonical (from construction, for a builder's emission), and
+/// schema once canonical (from construction, for a builder's emission),
 /// `pending` is the reader a deferred adoption scans to fill it (`None` for
-/// rows built in memory).
+/// rows built in memory), and `quads` a copy component's quad columns once
+/// projected off them ([`IndexComponent::quads`]).
 struct ComponentRows {
     cell: OnceLock<StructArray>,
     pending: Option<vortex_layout::LayoutReaderRef>,
+    quads: OnceLock<ArrayRef>,
 }
 
 impl IndexComponent {
@@ -164,6 +167,7 @@ impl IndexComponent {
             rows: Arc::new(ComponentRows {
                 cell: OnceLock::from(array),
                 pending: None,
+                quads: OnceLock::new(),
             }),
             probes: StructProbes::new(),
             graph_zones: None,
@@ -184,6 +188,22 @@ impl IndexComponent {
         };
         let executed = into_struct_array(crate::io::read::scan_all_reader_sync(reader.clone())?)?;
         Ok(self.rows.cell.get_or_init(|| executed))
+    }
+
+    /// A copy component's quad columns, `(s, p, o, g)` under the primary
+    /// names ([`PRIMARY_COLUMNS`]), projected off its rows (no copy) on first
+    /// use and shared by every clone, as its probes are: what an in-memory
+    /// serve plan slices or takes, leaving the row id out. Materializes a
+    /// deferred component, like [`rows`](Self::rows); two consumers racing on
+    /// first touch may both project, and both read the stored struct.
+    pub(crate) fn quads(&self) -> Result<ArrayRef> {
+        if let Some(quads) = self.rows.quads.get() {
+            return Ok(quads.clone());
+        }
+        let names: Vec<FieldName> = PRIMARY_COLUMNS.into_iter().map(FieldName::from).collect();
+        let quads = self.rows()?.project(&names)?.into_array();
+        observe!(ServedQuadsProjected);
+        Ok(self.rows.quads.get_or_init(|| quads).clone())
     }
 
     /// This component as a [`ChildStream`] over its rows: how a store's
@@ -245,6 +265,7 @@ impl IndexComponent {
             rows: Arc::new(ComponentRows {
                 cell: OnceLock::from(array),
                 pending: None,
+                quads: OnceLock::new(),
             }),
             probes: StructProbes::new(),
             ..self

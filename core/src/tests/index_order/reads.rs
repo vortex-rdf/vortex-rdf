@@ -654,6 +654,120 @@ async fn point_sized_served_runs_read_only_their_unpinned_codes() {
     }
 }
 
+/// An in-memory copy component projects its quad columns once, on the first
+/// match it serves, and every later match's plan shares them: a served match
+/// pays no projection of its own, whether or not it reads a chunk.
+#[tokio::test]
+async fn a_component_projects_its_quads_once() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let rec = Recorder::start();
+    for object in ["object 3", "object 4", "object 5"] {
+        let o = plain_literal(object);
+        let view = matched_view(&store, None, Some(&iri("p2")), Some(&o), None).await;
+        assert_eq!(served_component(&view), Some("index:posg"), "{object}");
+    }
+    assert_eq!(rec.count(&Event::ServedQuadsProjected), 1);
+}
+
+/// A served read takes the quad's four columns off the copy, not the row id,
+/// wherever it reads the copy's rows as chunks: on file, a Dictionary run
+/// wider than the point-read cap by one scan, and a Default-layout run (a
+/// string key is never located) by its filtered scan, or, narrowed, at its
+/// positions (`rows_at`), a window's range and a chained match's kept rows
+/// alike; in memory, the component sliced to a run or a window, or taken at
+/// a chained match's kept rows. Every read reads the quads of the store
+/// built without the index; the window and the chain cut them in the
+/// index's order. (A narrowed Dictionary view reads its rows point by point
+/// as codes, taking no chunk.)
+#[tokio::test]
+async fn a_served_read_takes_no_row_id() {
+    let (p2, default) = (iri("p2"), GraphName::DefaultGraph);
+    for (layout, rows) in [
+        (LayoutStrategy::Dictionary, 20_000),
+        (LayoutStrategy::Default, 5_000),
+    ] {
+        let quads = graphed_quads(rows);
+        let unindexed = built_store(quads.clone(), layout, vec![]).await;
+        let mut want: Vec<[String; 4]> = matched_view(&unindexed, None, Some(&p2), None, None)
+            .await
+            .quads_vec()
+            .await
+            .unwrap()
+            .iter()
+            .map(spellings)
+            .collect();
+        want.sort();
+        let (_dir, path) = write_store_file(quads, layout, vec![IndexType::SecondaryByCopy]).await;
+        for in_memory in [false, true] {
+            let store = if in_memory {
+                VortexRdfStore::from_file_in_memory(&path).await
+            } else {
+                VortexRdfStore::from_file(&path).await
+            }
+            .unwrap();
+            let tag = format!("{layout:?}, in memory: {in_memory}");
+            let view = matched_view(&store, None, Some(&p2), None, None).await;
+            let full = served_quads(&view, &tag).await;
+            let mut sorted = full.clone();
+            sorted.sort();
+            assert_eq!(sorted, want, "{tag}: the unindexed store's quads");
+            if layout == LayoutStrategy::Dictionary {
+                assert!(!point_sized(full.len() as u64), "{tag}: a wide run");
+                continue;
+            }
+            let rec = Recorder::start();
+            let window = view.window(10, 500).await.unwrap();
+            let rows = served_quads(&window, &format!("{tag}, a window")).await;
+            assert_eq!(rows, full[10..510], "{tag}: a window");
+            let chained = window
+                .match_pattern(None, None, None, Some(&default))
+                .await
+                .unwrap();
+            let kept = served_quads(&chained, &format!("{tag}, a chained graph")).await;
+            let want_kept: Vec<[String; 4]> = rows
+                .iter()
+                .filter(|quad| quad[3].is_empty())
+                .cloned()
+                .collect();
+            assert!(
+                !want_kept.is_empty() && want_kept.len() < rows.len(),
+                "{tag}: the chain keeps scattered rows"
+            );
+            assert_eq!(kept, want_kept, "{tag}: a chained graph");
+            if !in_memory {
+                assert!(
+                    rec.count_where(|e| matches!(e, Event::ServedPositionsScanned(_))) >= 2,
+                    "{tag}: the narrowed reads take their positions (`rows_at`)"
+                );
+            }
+        }
+    }
+}
+
+/// `view`'s quads, spelled, in its order, read while recording that every
+/// chunk the read took off its copy holds the quad's four columns, and that
+/// it took one.
+async fn served_quads(view: &VortexRdfStore, tag: &str) -> Vec<[String; 4]> {
+    assert_eq!(served_component(view), Some("index:posg"), "{tag}: served");
+    let rec = Recorder::start();
+    let quads = view
+        .quads_vec()
+        .await
+        .unwrap()
+        .iter()
+        .map(spellings)
+        .collect();
+    let read = rec.picked(|e| match e {
+        Event::ServedColumnsRead(columns) => Some(columns.clone()),
+        _ => None,
+    });
+    assert!(!read.is_empty(), "{tag}: a chunk read off the copy");
+    for columns in read {
+        assert_eq!(columns, ["s", "p", "o", "g"], "{tag}");
+    }
+    quads
+}
+
 /// A view's code-chunk stream at `batch_rows`, drained, and whether it was read off its serving index's run.
 async fn drain_served(view: &VortexRdfStore, batch_rows: usize) -> (Vec<[TermCode; 4]>, bool) {
     let rec = Recorder::start();

@@ -422,7 +422,9 @@ which order its rows are in. Inside a lead-column run the next key is itself
 sorted — that is what a `(p, o)` prefix search relies on — and the copies hold
 whole quads, so a match they resolve can be *served* from the copy's own
 contiguous run instead of gathering the quad table at scattered row ids
-([matching.md §8.4](matching.md#84-serve-plans-side-by-side)). The
+([matching.md §8.4](matching.md#84-serve-plans-side-by-side)). A served read
+takes the copy's `s`, `p`, `o` and `g` only; its `rid` is read where a view
+needs base row ids, such as a keep that lists its rows or a chained match. The
 `{val, rid}` children hold no quads to serve from; their answer is always the
 row ids.
 

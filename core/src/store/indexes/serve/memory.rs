@@ -20,7 +20,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
 use crate::store::array::{batch_ranges, into_struct_array};
-use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, LazyRowIds};
+use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
@@ -40,6 +40,11 @@ pub(crate) struct InMemoryServePlan {
     component: &'static str,
     /// The index component's rows, in child schema.
     array: ArrayRef,
+    /// The component's quad columns, `(s, p, o, g)` under the primary names
+    /// ([`PRIMARY_COLUMNS`]), projected once per component and shared
+    /// ([`IndexComponent::quads`]): what a slice or take of the view's rows
+    /// reads ([`chunk`](Self::chunk)), leaving the row id out.
+    quads: ArrayRef,
     /// The rows of the component the match resolved: the run.
     run: Range<u64>,
     /// The rows of the run the view covers: the run, or what a narrowing
@@ -60,32 +65,32 @@ pub(crate) struct InMemoryServePlan {
 }
 
 impl InMemoryServePlan {
-    /// A plan serving the contiguous `range` of the rows `array` of the
-    /// in-memory index component named `component`, decoded through
-    /// `decode`; `ids` is the run's row ids, which the view's lazy ids share,
-    /// and `terms` the term equalities its rows hold ([`ServedKeys::new`]).
+    /// A plan serving the contiguous `range` of the rows of the in-memory
+    /// copy `component`, decoded through `decode`, sharing the component's
+    /// rows, quad columns and probes; `ids` is the run's row ids, which the
+    /// view's lazy ids share, and `terms` the term equalities its rows hold
+    /// ([`ServedKeys::new`]).
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
-        component: &'static str,
-        array: ArrayRef,
+        component: &IndexComponent,
         range: Range<usize>,
         ids: Arc<ComponentRun>,
-        probes: Arc<StructProbes>,
         terms: &[(&str, Scalar)],
-    ) -> Self {
+    ) -> Result<Self> {
         let run = range.start as u64..range.end as u64;
         let keys = ServedKeys::new(decode.keys, terms);
-        Self {
+        Ok(Self {
             decode,
-            component,
-            array,
+            component: component.identity.name,
+            array: component.rows()?.clone().into_array(),
+            quads: component.quads()?,
             span: ServedSpan::Range(run.clone()),
             run,
             narrowed: false,
             ids,
-            probes,
+            probes: component.probes_arc(),
             keys,
-        }
+        })
     }
 
     /// The view's sort keys: what its terms pin, and what its rows are
@@ -323,18 +328,18 @@ impl InMemoryServePlan {
         Some(columns)
     }
 
-    /// The component's rows `read` takes, in child schema: a slice of a
-    /// range, or one take at listed rows' positions (where no probe reads
-    /// them point by point).
+    /// The component's quad columns ([`quads`](Self::quads)) at the rows
+    /// `read` takes, not the row id: a slice of a range, or one take at
+    /// listed rows' positions (where no probe reads them point by point).
     fn chunk(&self, read: &RowsRead) -> Result<ArrayRef> {
         Ok(match read {
             RowsRead::Listed(positions) => {
                 let indices =
                     PrimitiveArray::new(positions.clone(), Validity::NonNullable).into_array();
-                self.array.take(indices)?
+                self.quads.take(indices)?
             }
             RowsRead::PointRange(range) | RowsRead::VortexRange(range) => {
-                self.array.slice(range.start as usize..range.end as usize)?
+                self.quads.slice(range.start as usize..range.end as usize)?
             }
         })
     }
@@ -456,9 +461,9 @@ impl InMemoryServePlan {
         }
     }
 
-    /// A window of rows taken off the component by Vortex
-    /// ([`chunk`](Self::chunk)), in child schema: a slice of the run, or,
-    /// where no probe reads them point by point, one take at their
+    /// A window of the component's rows taken by Vortex
+    /// ([`chunk`](Self::chunk)), its quad columns only: a slice of the run,
+    /// or, where no probe reads them point by point, one take at their
     /// positions.
     fn window_chunk(&self, read: &RowsRead) -> Result<ArrayRef> {
         let chunk = self.chunk(read)?;

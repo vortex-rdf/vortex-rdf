@@ -63,8 +63,9 @@ pub(crate) enum CopyFamily {
 
 /// The columns of a copy family's persisted child: the primaries under the
 /// schema's names plus the primary row id. Both families use the same names
-/// (the child's identity says which sort order the rows are in), and a file
-/// serve plan projects exactly these.
+/// (the child's identity says which sort order the rows are in). A serve
+/// read takes the four quad columns only; the row id is read where a view
+/// needs its base row ids.
 pub(super) const CHILD_COLUMNS: [&str; 5] = [COL_S, COL_P, COL_O, COL_G, COL_RID];
 
 /// This index's persisted-child identity table, one differently sorted quad

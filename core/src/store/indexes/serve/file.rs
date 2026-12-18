@@ -21,14 +21,13 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
-use crate::store::indexes::copy::CHILD_COLUMNS;
 use crate::store::indexes::{COL_RID, LazyRowIds, base_row, get_or_try_init};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::{component_point_rows, component_point_values};
 use crate::store::scan::file_scans::read_all_rows;
-use crate::store::schema::{QuadColumn, RowId, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
 
 /// An index's serving plan for a file-backed view: the matched rows are those
 /// where every `(column, value)` term equality holds, a contiguous run of
@@ -274,14 +273,15 @@ impl FileServePlan {
         .await
     }
 
-    /// The child's rows at `positions` (strictly ascending, not empty), every
-    /// child column, in that order ([`columns_at`](Self::columns_at)).
+    /// The child's rows at `positions` (strictly ascending, not empty), in
+    /// that order: the quad's columns under the primary names
+    /// ([`PRIMARY_COLUMNS`]), not the row id ([`columns_at`](Self::columns_at)).
     pub(crate) async fn rows_at(
         &self,
         file: &NativeStoreFile,
         positions: &Buffer<u64>,
     ) -> Result<ArrayRef> {
-        self.columns_at(file, &CHILD_COLUMNS, positions).await
+        self.columns_at(file, &PRIMARY_COLUMNS, positions).await
     }
 
     /// The child's `columns` at the rows `read` takes (not none), in the
@@ -442,12 +442,14 @@ impl FileServePlan {
         })
     }
 
-    /// The plan's projection, the copy family's child schema (the quad
-    /// columns and the row id), bound through the
-    /// handle's memo on first use and shared across clones thereafter.
+    /// The plan's projection, the quad's columns under the primary names
+    /// ([`PRIMARY_COLUMNS`]), not the row id: a view's quads need none, and
+    /// its ids are read where it needs them (a keep, a partition, a chained
+    /// match). Bound through the handle's memo on first use and shared
+    /// across clones thereafter.
     fn projection(&self) -> Result<BoundExpression> {
         get_or_try_init(&self.cells.projection, || {
-            self.child.bind(&select(CHILD_COLUMNS, root()))
+            self.child.bind(&select(PRIMARY_COLUMNS, root()))
         })
     }
 

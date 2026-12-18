@@ -37,6 +37,7 @@ use vortex_buffer::Buffer;
 
 use super::LazyRowIds;
 use crate::error::{Result, VortexRdfError};
+use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
 use crate::store::array::unsigned_value;
@@ -55,7 +56,9 @@ pub(crate) use memory::InMemoryServePlan;
 /// The decode both serve plans share. A serving child holds the whole quad
 /// under the primary column names ([`PRIMARY_COLUMNS`]) beside the primary
 /// row id ([`COL_RID`](super::COL_RID)), which names the base row each of
-/// its rows mirrors.
+/// its rows mirrors. A serve read takes the four quad columns only: the row
+/// id is read where a view needs its base row ids (a keep or partition that
+/// lists its rows, a chained match).
 #[derive(Clone)]
 pub(crate) struct ServeDecode {
     /// The layout the projected source columns decode through (an index that
@@ -142,11 +145,18 @@ impl ServeDecode {
         Ok([column(s)?, column(p)?, column(o)?, column(g)?])
     }
 
-    /// A chunk's rows as a primary-named `(s, p, o, g)` struct: the chunk's
-    /// quad columns without the row id.
+    /// A chunk's rows as a primary-named `(s, p, o, g)` struct: the four quad
+    /// columns a serve read takes.
     pub(crate) fn chunk_rows(&self, chunk: &ArrayRef) -> Result<ArrayRef> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let struct_arr = chunk.clone().execute::<StructArray>(&mut ctx)?;
+        observe!(ServedColumnsRead(
+            struct_arr
+                .names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect()
+        ));
         let col = |name: &'static str| {
             struct_arr
                 .unmasked_field_by_name(name)

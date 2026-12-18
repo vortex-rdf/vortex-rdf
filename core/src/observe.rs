@@ -105,6 +105,13 @@ pub(crate) enum Event {
     /// buffers: the index child's columns read (those its terms do not
     /// pin).
     ServedCodesRead(Vec<&'static str>),
+    /// The columns of a chunk a served read hands its decode, by the chunk's
+    /// own field names: what the read took off the copy (a file plan's scan
+    /// or its rows at positions, an in-memory plan's slice or take).
+    ServedColumnsRead(Vec<String>),
+    /// A copy component's quad columns projected off its rows: the struct
+    /// an in-memory serve plan slices or takes.
+    ServedQuadsProjected,
     /// A served file view's child rows at its positions read by a scan
     /// (where no probe reads the child's columns), bounded to these child
     /// rows: the splits Vortex plans for it lie inside them.
