@@ -28,33 +28,36 @@ fn resolve_spill_parent(env_override: Option<std::ffi::OsString>, base: Option<&
 
 /// A spill run's I/O failure: `what` failed in `dir` (shown as `.`, the
 /// working directory, when empty). The error keeps the I/O error's kind, and
-/// its message names the directory and the [`SPILL_DIR_ENV`] way out: a
-/// directory with more room when the volume or a quota is full, a writable
-/// one otherwise.
+/// its message names the directory and the way out: the open-file limit when
+/// the process is out of file descriptors (a pass creates its output while
+/// its inputs are open), else a [`SPILL_DIR_ENV`] directory with more room
+/// when the volume or a quota is full, a writable one otherwise.
 pub(crate) fn spill_io_error(dir: &Path, what: &str, e: std::io::Error) -> VortexRdfError {
     let dir = shown_dir(dir).display();
-    let hint = match e.kind() {
-        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "a directory with more room",
-        _ => "a writable directory",
+    let hint = if out_of_descriptors(&e) {
+        descriptor_hint()
+    } else {
+        let room = match e.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "a directory with more room",
+            _ => "a writable directory",
+        };
+        format!("set {SPILL_DIR_ENV} to {room}")
     };
     VortexRdfError::Io(std::io::Error::new(
         e.kind(),
-        format!("spill run {what} failed in {dir}: {e}; set {SPILL_DIR_ENV} to {hint}"),
+        format!("spill run {what} failed in {dir}: {e}; {hint}"),
     ))
 }
 
 /// A spill run that cannot be opened for its merge: the error keeps the I/O
 /// error's kind and names the directory the run is in (shown as `.` when
-/// empty). A merge opens up to [`DEFAULT_FAN_IN`] runs at once, so when the
-/// process is out of file descriptors the message says to raise the
-/// open-file limit; `VORTEX_RDF_SPILL_DIR` would not help there, and is not
-/// suggested.
+/// empty). When the process is out of file descriptors the message says to
+/// raise the open-file limit ([`descriptor_hint`]); `VORTEX_RDF_SPILL_DIR`
+/// would not help there, and is not suggested.
 pub(crate) fn spill_open_error(dir: &Path, e: std::io::Error) -> VortexRdfError {
     let dir = shown_dir(dir).display();
     let hint = if out_of_descriptors(&e) {
-        format!(
-            "; a merge opens up to {DEFAULT_FAN_IN} spill runs at once: raise the open-file limit (ulimit -n)"
-        )
+        format!("; {}", descriptor_hint())
     } else {
         String::new()
     };
@@ -71,6 +74,14 @@ fn shown_dir(dir: &Path) -> &Path {
     } else {
         dir
     }
+}
+
+/// The way out of an open-file limit: a merge opens up to
+/// [`DEFAULT_FAN_IN`] runs at once.
+fn descriptor_hint() -> String {
+    format!(
+        "a merge opens up to {DEFAULT_FAN_IN} spill runs at once: raise the open-file limit (ulimit -n)"
+    )
 }
 
 /// Whether `e` is the process's or the system's open-file limit (`EMFILE`,
@@ -256,6 +267,34 @@ mod tests {
             "{error}"
         );
         assert!(!error.to_string().contains("ulimit"), "{error}");
+    }
+
+    /// A spill file that cannot be created or written because the process
+    /// is out of file descriptors (a pass's output, made while its inputs are
+    /// open) says to raise the open-file limit, not to move the spill
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn spill_io_error_suggests_the_open_file_limit_when_out_of_descriptors() {
+        for errno in [24, 23] {
+            let error = spill_io_error(
+                Path::new("/spill/runs"),
+                "file creation",
+                std::io::Error::from_raw_os_error(errno),
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("spill run file creation failed in /spill/runs: "),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(
+                    "; a merge opens up to 128 spill runs at once: raise the open-file limit (ulimit -n)"
+                ),
+                "{message}"
+            );
+            assert!(!message.contains(SPILL_DIR_ENV), "{message}");
+        }
     }
 
     #[test]
