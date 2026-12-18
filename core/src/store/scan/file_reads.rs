@@ -251,7 +251,7 @@ async fn eqs_at_points(
 /// mask and decode per split; the caller bounds how many. `None` declines
 /// (ids denser than one per [`POINT_READ_ROWS`] rows of their splits, a
 /// filter point reads cannot test, or a column without chunk probes), and
-/// the caller makes the pass. Tombstones are not applied, as by the pass.
+/// the caller makes the pass.
 pub(crate) async fn kept_point_ids(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
@@ -476,8 +476,8 @@ pub(crate) fn masked_split_tasks(
 /// The reads of the rows `filter` keeps in `selection`, the filter's masks
 /// first, one future per split the selection touches, in file order: each
 /// evaluates the filter over its split
-/// ([`split_filter_tasks`](file_filter::split_filter_tasks), tombstoned rows
-/// cleared), then reads `columns` at the rows its mask keeps, as
+/// ([`split_filter_tasks`](file_filter::split_filter_tasks)), then reads
+/// `columns` at the rows its mask keeps, as
 /// [`MaskedRead`] chooses for that split alone, filling the columns the
 /// filter's equalities pin rather than reading them, and hands them on as
 /// `R` ([`KeptRead`]); a split the filter keeps nothing of reads nothing.
@@ -487,30 +487,27 @@ pub(crate) fn masks_first_split_reads<R: KeptRead>(
     file: &Arc<NativeStoreFile>,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     columns: &[&'static str],
 ) -> Result<Vec<SplitRead<R>>> {
     let columns: Arc<[&'static str]> = Arc::from(columns);
     let pinned = filter.eqs().cloned().unwrap_or_default();
-    Ok(
-        file_filter::split_filter_tasks(file, filter, selection, deleted)?
-            .into_iter()
-            .map(|evaluate| {
-                let (file, columns) = (Arc::clone(file), Arc::clone(&columns));
-                let pinned = pinned.clone();
-                async move {
-                    let (mask, range) = evaluate.await?;
-                    if mask.all_false() {
-                        return Ok(None);
-                    }
-                    let masks = Arc::new(SplitMasks::of_split(mask, range));
-                    R::read(MaskedRows::of(&file, &columns, masks, &pinned)?).await
+    Ok(file_filter::split_filter_tasks(file, filter, selection)?
+        .into_iter()
+        .map(|evaluate| {
+            let (file, columns) = (Arc::clone(file), Arc::clone(&columns));
+            let pinned = pinned.clone();
+            async move {
+                let (mask, range) = evaluate.await?;
+                if mask.all_false() {
+                    return Ok(None);
                 }
-                .map(|rows| rows.map_err(VortexError::from))
-                .boxed()
-            })
-            .collect(),
-    )
+                let masks = Arc::new(SplitMasks::of_split(mask, range));
+                R::read(MaskedRows::of(&file, &columns, masks, &pinned)?).await
+            }
+            .map(|rows| rows.map_err(VortexError::from))
+            .boxed()
+        })
+        .collect())
 }
 
 /// A read of `columns` at the rows a filter's split masks keep, as

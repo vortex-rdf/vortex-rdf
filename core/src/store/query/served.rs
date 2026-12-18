@@ -84,25 +84,22 @@ impl<'a> Served<'a> {
         Some((Served { quads, backend }, base, plan))
     }
 
-    /// An in-memory served view beside its live rows, known at once: what
-    /// its windows and partitions cut, with nothing awaited.
+    /// An in-memory served view beside its rows, known at once: what its
+    /// windows and partitions cut, with nothing awaited.
     #[inline]
-    fn in_memory_live(quads: &'a QuadsSource) -> Result<Option<(Self, LiveRows)>> {
-        let Some((served, plan)) = Self::in_memory(quads) else {
-            return Ok(None);
-        };
-        let live = plan.live(served.deleted())?;
-        Ok(Some((served, live)))
+    fn in_memory_live(quads: &'a QuadsSource) -> Option<(Self, LiveRows)> {
+        let (served, plan) = Self::in_memory(quads)?;
+        let live = plan.live();
+        Some((served, live))
     }
 
-    /// A file served view beside its live rows: its run located, and a
-    /// tombstoned range's rid column read.
+    /// A file served view beside its rows, its run located.
     #[cfg(feature = "file-io")]
     async fn file_live(quads: &'a QuadsSource) -> Result<Option<(Self, LiveRows)>> {
-        let Some((served, base, plan)) = Self::file(quads) else {
+        let Some((served, _, plan)) = Self::file(quads) else {
             return Ok(None);
         };
-        let live = plan.live(&base.file, served.deleted()).await?;
+        let live = plan.live().await?;
         Ok(Some((served, live)))
     }
 
@@ -117,10 +114,6 @@ impl<'a> Served<'a> {
         }
     }
 
-    fn deleted(&self) -> Option<&'a Mask> {
-        self.quads.deleted.as_ref()
-    }
-
     /// The view's sort keys: what its terms pin, and what its rows are
     /// sorted by ([`ServedKeys`]).
     fn keys(&self) -> ServedKeys {
@@ -131,46 +124,41 @@ impl<'a> Served<'a> {
         }
     }
 
-    /// The rows of the index the view covers, tombstoned ones in a range
-    /// included: on file, an unlocated run located first, read once by row
-    /// index ([`located_span`](FileServePlan::located_span)).
+    /// The rows of the index the view covers: on file, an unlocated run
+    /// located first, read once by row index
+    /// ([`located_span`](FileServePlan::located_span)).
     async fn span(&self) -> Result<ServedSpan> {
         Ok(match &self.backend {
             Backend::Memory { plan, .. } => plan.span().clone(),
             #[cfg(feature = "file-io")]
-            Backend::File { plan, .. } => plan.located_span(self.deleted()).await?,
+            Backend::File { plan, .. } => plan.located_span().await?,
         })
     }
 
-    /// The view's live rows inside `runs` (ascending runs of the index inside
+    /// The view's rows inside `runs` (ascending runs of the index inside
     /// `span`, the rows the view covers), in the index's order: as `span`
     /// keeps them where no row id need be read
     /// ([`in_runs`](ServedSpan::in_runs)), else the runs' rows listed beside
     /// the base row ids the plans read there (their `runs_rows`).
     async fn rows_in_runs(&self, span: &ServedSpan, runs: &[Range<u64>]) -> Result<LiveRows> {
-        let deleted = self.deleted();
-        if let Some(rows) = span.in_runs(runs, deleted) {
+        if let Some(rows) = span.in_runs(runs) {
             return Ok(rows);
         }
         Ok(LiveRows::Kept(match &self.backend {
-            Backend::Memory { plan, .. } => plan.runs_rows(deleted, runs)?,
+            Backend::Memory { plan, .. } => plan.runs_rows(runs)?,
             #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => plan.runs_rows(&base.file, deleted, runs).await?,
+            Backend::File { base, plan } => plan.runs_rows(&base.file, runs).await?,
         }))
     }
 
-    /// The live rows of the index rows `range`, each beside its base row id,
-    /// in the index's order: the rid column read there, the tombstoned rows
-    /// left out (the plans' `range_rows`). `None` for an in-memory rid column
-    /// without a probe.
+    /// The index rows `range`, each beside its base row id, in the index's
+    /// order: the rid column read there (the plans' `range_rows`). `None` for
+    /// an in-memory rid column without a probe.
     async fn range_rows(&self, range: Range<u64>) -> Result<Option<ServedRows>> {
         match &self.backend {
-            Backend::Memory { plan, .. } => Ok(plan.range_rows(self.deleted(), range)),
+            Backend::Memory { plan, .. } => Ok(plan.range_rows(range)),
             #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => plan
-                .range_rows(&base.file, range, self.deleted())
-                .await
-                .map(Some),
+            Backend::File { base, plan } => plan.range_rows(&base.file, range).await.map(Some),
         }
     }
 
@@ -267,7 +255,7 @@ impl<'a> Served<'a> {
         }
     }
 
-    /// The view's live rows where `holds` holds of the index's `columns`
+    /// The view's rows where `holds` holds of the index's `columns`
     /// there, in the index's order: the columns read once over the rows the
     /// view covers (the plans' `rows_where`). What a chained pattern keeps.
     async fn rows_where(
@@ -276,16 +264,13 @@ impl<'a> Served<'a> {
         holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
     ) -> Result<ServedRows> {
         match &self.backend {
-            Backend::Memory { plan, .. } => plan.rows_where(self.deleted(), columns, holds),
+            Backend::Memory { plan, .. } => plan.rows_where(columns, holds),
             #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => {
-                plan.rows_where(&base.file, self.deleted(), columns, holds)
-                    .await
-            }
+            Backend::File { base, plan } => plan.rows_where(&base.file, columns, holds).await,
         }
     }
 
-    /// The view's live rows whose `column` code `admits`, in the index's
+    /// The view's rows whose `column` code `admits`, in the index's
     /// order: what a keep keeps. In memory each row's code is read where it
     /// lies (the base's code cache at its row id, else the component's probe
     /// at its position); on file the column is read over the range, or at
@@ -295,34 +280,31 @@ impl<'a> Served<'a> {
         column: QuadColumn,
         admits: impl Fn(TermCode) -> bool,
     ) -> Result<Option<ServedRows>> {
-        let deleted = self.deleted();
         match &self.backend {
             Backend::Memory { memory, plan } => {
                 if let Some(codes) = memory.base_code_primitive(column) {
                     let codes = codes.as_slice::<TermCode>();
-                    return Ok(Some(
-                        plan.kept_rows(deleted, |_, rid| admits(codes[rid as usize]))?,
-                    ));
+                    return Ok(Some(plan.kept_rows(|_, rid| admits(codes[rid as usize]))?));
                 }
                 let Some(codes) = plan.component_probe(column.name()) else {
                     return Ok(None);
                 };
-                Ok(Some(plan.kept_rows(deleted, |position, _| {
+                Ok(Some(plan.kept_rows(|position, _| {
                     admits(codes.value_at(position as usize))
                 })?))
             }
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => plan
-                .kept_rows(&base.file, deleted, column.name(), admits)
+                .kept_rows(&base.file, column.name(), admits)
                 .await
                 .map(Some),
         }
     }
 
-    /// The view narrowed to `rows` (some of its live rows), served: its plan
-    /// over the span they cover, its ids theirs in the index's order (a
-    /// range's its plan's: a slice of the run's in memory, read on first need
-    /// from those rows of the child's rid column on file), each live.
+    /// The view narrowed to `rows` (some of its rows), served: its plan over
+    /// the span they cover, its ids theirs in the index's order (a range's
+    /// its plan's: a slice of the run's in memory, read on first need from
+    /// those rows of the child's rid column on file).
     // Inlined, so a narrowing of a view known to be in memory (its windows)
     // builds the view in place, the file arm left out.
     #[inline(always)]
@@ -363,7 +345,7 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<Self>> {
-        let Some((served, live)) = Served::in_memory_live(&self.quads)? else {
+        let Some((served, live)) = Served::in_memory_live(&self.quads) else {
             return Ok(None);
         };
         self.served_window_of(&served, &live, offset, limit)
@@ -391,8 +373,8 @@ impl VortexRdfStore {
     /// order, a part of its range (whose ids a slice of the run's in memory,
     /// read on first need from those rows of the child's rid column on file)
     /// or a slice of its kept rows, their ids kept unsorted
-    /// ([`LazyRowIds::from_unsorted_ids`]); under tombstones the window counts
-    /// live rows. A window that holds no row selects none, with no plan.
+    /// ([`LazyRowIds::from_unsorted_ids`]). A window that holds no row
+    /// selects none, with no plan.
     // Inlined into both shells, so the in-memory one builds its view in
     // place: the hottest narrowing, on views of a few rows.
     #[inline(always)]
@@ -420,7 +402,7 @@ impl VortexRdfStore {
         &self,
         n: usize,
     ) -> Result<Option<Vec<Self>>> {
-        let Some((served, live)) = Served::in_memory_live(&self.quads)? else {
+        let Some((served, live)) = Served::in_memory_live(&self.quads) else {
             return Ok(None);
         };
         self.served_partitions_of(&served, &live, n)

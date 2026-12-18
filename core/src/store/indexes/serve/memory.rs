@@ -12,7 +12,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{Buffer, BufferMut};
+use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
 use super::{LiveRows, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan};
@@ -108,13 +108,13 @@ impl InMemoryServePlan {
         self.decode.order
     }
 
-    /// The decode the plan's reads take, tombstones included.
+    /// The decode the plan's reads take.
     pub(crate) fn decoder(&self) -> &ServeDecode {
         &self.decode
     }
 
     /// How many rows of the component the view covers: the run's, or what a
-    /// narrowing left of it, tombstoned rows in a range included.
+    /// narrowing left of it.
     pub(crate) fn span_len(&self) -> usize {
         self.span.len()
     }
@@ -127,22 +127,16 @@ impl InMemoryServePlan {
 
     /// This plan over the rows of its run that its match keeps, where a
     /// graph check narrowed the match to them (`check`): those of the run's
-    /// rows that hold the graph the `deleted` tombstones leave live (a served
-    /// view's kept rows are live), found now, beside their row ids in the
+    /// rows that hold the graph, found now, beside their row ids in the
     /// component's order (a range's a slice of the run's). All of the match's
-    /// rows, so not a narrowing of them. `None` when no live row holds the
-    /// graph.
-    pub(crate) fn located(
-        self,
-        check: &CheckedRun,
-        deleted: Option<&Mask>,
-    ) -> Result<Option<(Self, LazyRowIds)>> {
-        let live = check.live_rows(deleted)?;
-        if live.len() == 0 {
+    /// rows, so not a narrowing of them. `None` when no row holds the graph.
+    pub(crate) fn located(self, check: &CheckedRun) -> Result<Option<(Self, LazyRowIds)>> {
+        let rows = check.live_rows()?;
+        if rows.len() == 0 {
             return Ok(None);
         }
         let (span, ids) =
-            live.into_span(|range| Ok(LazyRowIds::from_unsorted_ids(self.range_rids(range)?)))?;
+            rows.into_span(|range| Ok(LazyRowIds::from_unsorted_ids(self.range_rids(range)?)))?;
         Ok(Some((Self { span, ..self }, ids)))
     }
 
@@ -157,50 +151,39 @@ impl InMemoryServePlan {
     }
 
     /// The component rows `runs` (ascending runs of the run) listed, each
-    /// beside its base row id sliced off the run's ids, less the `deleted`
-    /// tombstones, in the component's order: a narrowing's rows where they
-    /// are listed ([`ServedSpan::in_runs`]).
-    pub(crate) fn runs_rows(
-        &self,
-        deleted: Option<&Mask>,
-        runs: &[Range<u64>],
-    ) -> Result<ServedRows> {
+    /// beside its base row id sliced off the run's ids, in the component's
+    /// order: a narrowing's rows where they are listed
+    /// ([`ServedSpan::in_runs`]).
+    pub(crate) fn runs_rows(&self, runs: &[Range<u64>]) -> Result<ServedRows> {
         let run_ids = self.ids.run_order()?;
         let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
         let rows = runs.iter().flat_map(|run| {
             let rids = &run_ids[self.slots(run)];
             run.clone().zip(rids.iter().copied())
         });
-        Ok(ServedRows::live(rows, len, deleted))
+        Ok(ServedRows::collect(rows, len, Some))
     }
 
     /// The component rows `range` with their base row ids (the rid column
-    /// read there through its cached probe), less the `deleted` tombstones,
-    /// in the component's order. `None` when no probe resolves the rid
-    /// column.
-    pub(crate) fn range_rows(
-        &self,
-        deleted: Option<&Mask>,
-        range: Range<u64>,
-    ) -> Option<ServedRows> {
+    /// read there through its cached probe), in the component's order.
+    /// `None` when no probe resolves the rid column.
+    pub(crate) fn range_rows(&self, range: Range<u64>) -> Option<ServedRows> {
         let rid = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
         let len = (range.end - range.start) as usize;
         let mut rids = vec![0; len];
         rid.read_into(range.start as usize, &mut rids);
         let rows = range.zip(rids.into_iter().map(crate::store::indexes::base_row));
-        Some(ServedRows::live(rows, len, deleted))
+        Some(ServedRows::collect(rows, len, Some))
     }
 
-    /// The view's live rows `admit` keeps, in the component's order: each
-    /// row's position in the component and base row id offered to `admit`,
-    /// the `deleted` tombstones skipped. What a keep of the view keeps.
+    /// The view's rows `admit` keeps, in the component's order: each row's
+    /// position in the component and base row id offered to `admit`. What a
+    /// keep of the view keeps.
     pub(crate) fn kept_rows(
         &self,
-        deleted: Option<&Mask>,
         mut admit: impl FnMut(u64, RowId) -> bool,
     ) -> Result<ServedRows> {
         Ok(match &self.span {
-            // Kept rows are live: only `admit` tests them.
             ServedSpan::Kept(kept) => {
                 ServedRows::collect(kept.positions_and_rids(), kept.len(), |(position, rid)| {
                     admit(position, rid).then_some((position, rid))
@@ -210,28 +193,21 @@ impl InMemoryServePlan {
                 let run = self.ids.run_order()?;
                 let rows = range.clone().zip(run[self.slots(range)].iter().copied());
                 let len = (range.end - range.start) as usize;
-                match deleted {
-                    None => ServedRows::collect(rows, len, |(position, rid)| {
-                        admit(position, rid).then_some((position, rid))
-                    }),
-                    Some(deleted) => ServedRows::collect(rows, len, |(position, rid)| {
-                        (!deleted.value(rid as usize) && admit(position, rid))
-                            .then_some((position, rid))
-                    }),
-                }
+                ServedRows::collect(rows, len, |(position, rid)| {
+                    admit(position, rid).then_some((position, rid))
+                })
             }
         })
     }
 
-    /// The view's live rows where `holds` holds, in the component's order:
-    /// what a pattern chained on the view keeps. `holds` tests the
-    /// component's `columns` over every row the view covers (a slice of a
-    /// range, its tombstoned rows among them, or one take at the kept rows'
-    /// positions), the other columns never read; the rows are then kept in
-    /// one pass, as [`kept_rows`](Self::kept_rows) keeps them.
+    /// The view's rows where `holds` holds, in the component's order: what a
+    /// pattern chained on the view keeps. `holds` tests the component's
+    /// `columns` over every row the view covers (a slice of a range, or one
+    /// take at the kept rows' positions), the other columns never read; the
+    /// rows are then kept in one pass, as [`kept_rows`](Self::kept_rows)
+    /// keeps them.
     pub(crate) fn rows_where(
         &self,
-        deleted: Option<&Mask>,
         columns: &[&'static str],
         holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
     ) -> Result<ServedRows> {
@@ -270,9 +246,7 @@ impl InMemoryServePlan {
             ),
             ServedSpan::Range(range) => {
                 let start = range.start;
-                self.kept_rows(deleted, |position, _| {
-                    holding.value((position - start) as usize)
-                })?
+                self.kept_rows(|position, _| holding.value((position - start) as usize))?
             }
         })
     }
@@ -291,27 +265,14 @@ impl InMemoryServePlan {
         Ok(self.ids.run_order()?.slice(self.slots(&range)))
     }
 
-    /// The base row ids of the view's rows in the component's order, less
-    /// the `deleted` tombstones: what a read gathers off the base in the
-    /// index's order. A slice of the run's own ids, shared, when nothing is
-    /// tombstoned.
-    pub(crate) fn live_rids(&self, deleted: Option<&Mask>) -> Result<Buffer<RowId>> {
-        let range = match &self.span {
-            ServedSpan::Kept(kept) => return Ok(kept.rids.clone()),
-            ServedSpan::Range(range) => range,
-        };
-        let rids = self.ids.run_order()?.slice(self.slots(range));
-        let Some(deleted) = deleted else {
-            return Ok(rids);
-        };
-        // Reserved whole: a filter offers no length to reserve by.
-        let mut live = BufferMut::with_capacity(rids.len());
-        live.extend(
-            rids.iter()
-                .copied()
-                .filter(|&rid| !deleted.value(rid as usize)),
-        );
-        Ok(live.freeze())
+    /// The base row ids of the view's rows in the component's order: what a
+    /// read gathers off the base in the index's order. A range's are a slice
+    /// of the run's own ids, shared.
+    pub(crate) fn live_rids(&self) -> Result<Buffer<RowId>> {
+        Ok(match &self.span {
+            ServedSpan::Kept(kept) => kept.rids.clone(),
+            ServedSpan::Range(range) => self.ids.run_order()?.slice(self.slots(range)),
+        })
     }
 
     /// Where the component rows `range` sit in the run: the slots of the
@@ -320,39 +281,10 @@ impl InMemoryServePlan {
         (range.start - self.run.start) as usize..(range.end - self.run.start) as usize
     }
 
-    /// The rows of the component rows `range`, a part of the view's run that
-    /// a point read takes ([`RowsRead::PointRange`]): the range when nothing
-    /// is tombstoned, else the positions of its live rows (tombstones are
-    /// defined over primary row ids, and the rid column says which primary
-    /// row each served row mirrors; only a tombstoned view pays for the
-    /// liveness pass). `None` declines: a rid column no probe resolves, or a
-    /// row id no `usize` holds.
-    fn range_point_rows(&self, range: &Range<u64>, deleted: Option<&Mask>) -> Option<PointRows> {
-        let range = range.start as usize..range.end as usize;
-        let Some(deleted) = deleted else {
-            return Some(PointRows::Range(range));
-        };
-        let rid = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
-        let mut rids = vec![0; range.len()];
-        rid.read_into(range.start, &mut rids);
-        // A row id no `usize` holds declines to the slice path, whose
-        // decode reports it.
-        let mut live = Vec::with_capacity(range.len());
-        for (pos, rid) in range.zip(rids) {
-            let row =
-                crate::store::indexes::row_index(crate::store::indexes::base_row(rid)).ok()?;
-            if !deleted.value(row) {
-                live.push(pos);
-            }
-        }
-        Some(PointRows::At(live))
-    }
-
     /// The four `(s, p, o, g)` columns of the component's rows `read` takes,
     /// read point by point at their global positions through the
     /// component's cached probes, with no slice or take: listed rows at their
-    /// positions, and a range whole, or at its live rows' positions under
-    /// `deleted` tombstones ([`range_point_rows`](Self::range_point_rows)).
+    /// positions, and a range whole.
     /// Each column as the `u64`s its probe reads, which are the child's codes
     /// (a code column is `u64`, and a probe reads every width as one), a
     /// range in one pass and positions a chunk of the column at a time. The
@@ -361,14 +293,12 @@ impl InMemoryServePlan {
     /// point read declines (a column no probe resolves, such as a string
     /// copy's); the caller takes the rows off the component
     /// ([`chunk`](Self::chunk)).
-    fn point_columns(
-        &self,
-        read: &RowsRead,
-        deleted: Option<&Mask>,
-    ) -> Option<[Buffer<TermCode>; 4]> {
+    fn point_columns(&self, read: &RowsRead) -> Option<[Buffer<TermCode>; 4]> {
         let rows = match read {
             RowsRead::Listed(positions) => PointRows::at(positions),
-            RowsRead::PointRange(range) => self.range_point_rows(range, deleted)?,
+            RowsRead::PointRange(range) => {
+                PointRows::Range(range.start as usize..range.end as usize)
+            }
             RowsRead::VortexRange(_) => return None,
         };
         let column = |name: &str| -> Option<Buffer<TermCode>> {
@@ -393,25 +323,19 @@ impl InMemoryServePlan {
         Some(columns)
     }
 
-    /// The component's rows `read` takes, in child schema, beside the
-    /// tombstones its decode still drops: a slice of a range, under
-    /// `deleted`, or one take at listed rows' positions, which are live
-    /// (where no probe reads them point by point).
-    fn chunk<'a>(
-        &self,
-        read: &RowsRead,
-        deleted: Option<&'a Mask>,
-    ) -> Result<(ArrayRef, Option<&'a Mask>)> {
+    /// The component's rows `read` takes, in child schema: a slice of a
+    /// range, or one take at listed rows' positions (where no probe reads
+    /// them point by point).
+    fn chunk(&self, read: &RowsRead) -> Result<ArrayRef> {
         Ok(match read {
             RowsRead::Listed(positions) => {
                 let indices =
                     PrimitiveArray::new(positions.clone(), Validity::NonNullable).into_array();
-                (self.array.take(indices)?, None)
+                self.array.take(indices)?
             }
-            RowsRead::PointRange(range) | RowsRead::VortexRange(range) => (
-                self.array.slice(range.start as usize..range.end as usize)?,
-                deleted,
-            ),
+            RowsRead::PointRange(range) | RowsRead::VortexRange(range) => {
+                self.array.slice(range.start as usize..range.end as usize)?
+            }
         })
     }
 
@@ -426,13 +350,12 @@ impl InMemoryServePlan {
     ///
     /// Under a Dictionary decode layout only ([`ServeDecode::decodes_codes`]):
     /// the string layouts' copies hold terms, not codes.
-    pub(crate) fn code_columns(&self, deleted: Option<&Mask>) -> Result<[Buffer<TermCode>; 4]> {
+    pub(crate) fn code_columns(&self) -> Result<[Buffer<TermCode>; 4]> {
         let read = self.span.read(0..self.span_len());
-        if let Some(columns) = self.point_columns(&read, deleted) {
+        if let Some(columns) = self.point_columns(&read) {
             return Ok(columns);
         }
-        let (rows, deleted) = self.chunk(&read, deleted)?;
-        self.decode.chunk_code_columns(&rows, deleted)
+        self.decode.chunk_code_columns(&self.chunk(&read)?)
     }
 
     /// The matched rows decoded from the index component's own rows as the
@@ -441,13 +364,13 @@ impl InMemoryServePlan {
     /// and a small run, decoded from their code buffers
     /// ([`decode_points`](Self::decode_points)), else the component sliced to
     /// the run.
-    pub(crate) fn decode<T: ChunkDecode>(&self, deleted: Option<&Mask>) -> Vec<Result<T>> {
+    pub(crate) fn decode<T: ChunkDecode>(&self) -> Vec<Result<T>> {
         let read = self.span.read(0..self.span_len());
-        if let Some(columns) = self.point_columns(&read, deleted) {
+        if let Some(columns) = self.point_columns(&read) {
             observe!(ServePointRead);
             return self.decode_points(columns);
         }
-        self.decode_chunk(&read, deleted)
+        self.decode_chunk(&read)
     }
 
     /// The matched rows decoded a chunk at a time, in the component's order,
@@ -455,23 +378,21 @@ impl InMemoryServePlan {
     /// at most `chunk_rows` covered rows as one chunk, read as
     /// [`decode`](Self::decode) reads it; a wider one a window of
     /// `chunk_rows` covered rows a chunk, each read as the view's rows are
-    /// ([`ServedSpan::read`]), the `deleted` tombstones among them dropped
-    /// as it decodes.
+    /// ([`ServedSpan::read`]).
     pub(crate) fn decode_windows<'a, T: ChunkDecode>(
         &'a self,
-        deleted: Option<&'a Mask>,
         chunk_rows: usize,
     ) -> impl Iterator<Item = Vec<Result<T>>> + Send + 'a {
         let fits = self.span_len() <= chunk_rows;
         batch_ranges(self.span_len(), chunk_rows).map(move |window| {
             observe!(InMemoryChunk(window.len()));
             if fits {
-                return self.decode(deleted);
+                return self.decode();
             }
             let read = self.span.read(window);
-            match self.point_columns(&read, deleted) {
+            match self.point_columns(&read) {
                 Some(columns) => self.decode_points(columns),
-                None => self.decode_chunk(&read, deleted),
+                None => self.decode_chunk(&read),
             }
         })
     }
@@ -484,49 +405,40 @@ impl InMemoryServePlan {
         self.decode.decode_codes(&columns)
     }
 
-    /// The component's rows `read` takes ([`chunk`](Self::chunk)), decoded,
-    /// the `deleted` tombstones among a range's dropped.
-    fn decode_chunk<T: ChunkDecode>(
-        &self,
-        read: &RowsRead,
-        deleted: Option<&Mask>,
-    ) -> Vec<Result<T>> {
-        match self.chunk(read, deleted) {
-            Ok((rows, deleted)) => self.decode.decode_columns(&rows, deleted),
+    /// The component's rows `read` takes ([`chunk`](Self::chunk)), decoded.
+    fn decode_chunk<T: ChunkDecode>(&self, read: &RowsRead) -> Vec<Result<T>> {
+        match self.chunk(read) {
+            Ok(rows) => self.decode.decode_columns(&rows),
             Err(e) => vec![Err(e)],
         }
     }
 
-    /// The view's live rows in the component's order ([`LiveRows`]): a range
-    /// with nothing tombstoned as it is, else the live rows listed, each
-    /// beside its base row id. What a narrowing of the view cuts, and a
-    /// stream of it reads a window at a time
-    /// ([`window_rows`](Self::window_rows)).
+    /// The view's rows in the component's order ([`LiveRows`]): a range as
+    /// it is, kept rows listed, each beside its base row id. What a
+    /// narrowing of the view cuts, and a stream of it reads a window at a
+    /// time ([`window_rows`](Self::window_rows)).
     #[inline]
-    pub(crate) fn live(&self, deleted: Option<&Mask>) -> Result<LiveRows> {
-        Ok(match (&self.span, deleted) {
-            (ServedSpan::Kept(kept), _) => LiveRows::Kept((**kept).clone()),
-            (ServedSpan::Range(range), None) => LiveRows::Range(range.clone()),
-            (ServedSpan::Range(_), Some(_)) => {
-                LiveRows::Spanned(self.kept_rows(deleted, |_, _| true)?)
-            }
-        })
+    pub(crate) fn live(&self) -> LiveRows {
+        match &self.span {
+            ServedSpan::Kept(kept) => LiveRows::Kept((**kept).clone()),
+            ServedSpan::Range(range) => LiveRows::Range(range.clone()),
+        }
     }
 
-    /// The view's live rows `window` (positions in `rows`, as
+    /// The view's rows `window` (positions in `rows`, as
     /// [`live`](Self::live) lists them) off the component's own columns, as a
     /// primary-named `(s, p, o, g)` struct, read as [`RowsRead`] decides:
-    /// point by point, as a file view reads them (kept rows, a tombstoned
-    /// run's live ones and a small run), or a slice of a wider run
+    /// point by point, as a file view reads them (kept rows and a small
+    /// run), or a slice of a wider run
     /// ([`window_chunk`](Self::window_chunk)). What a served stream reads a
     /// chunk at a time when the base's columns are encoded, where a gather
     /// at the view's ids, in the index's order, would decode them out of
     /// order.
     pub(crate) fn window_rows(&self, rows: &LiveRows, window: Range<usize>) -> Result<ArrayRef> {
         let read = rows.read(window);
-        match self.point_columns(&read, None) {
+        match self.point_columns(&read) {
             Some(columns) => primary_struct(columns),
-            None => self.decode.chunk_rows(&self.window_chunk(&read)?, None),
+            None => self.decode.chunk_rows(&self.window_chunk(&read)?),
         }
     }
 
@@ -538,20 +450,18 @@ impl InMemoryServePlan {
         window: Range<usize>,
     ) -> Result<[Buffer<TermCode>; 4]> {
         let read = rows.read(window);
-        match self.point_columns(&read, None) {
+        match self.point_columns(&read) {
             Some(columns) => Ok(columns),
-            None => self
-                .decode
-                .chunk_code_columns(&self.window_chunk(&read)?, None),
+            None => self.decode.chunk_code_columns(&self.window_chunk(&read)?),
         }
     }
 
-    /// A window of live rows taken off the component by Vortex
+    /// A window of rows taken off the component by Vortex
     /// ([`chunk`](Self::chunk)), in child schema: a slice of the run, or,
     /// where no probe reads them point by point, one take at their
     /// positions.
     fn window_chunk(&self, read: &RowsRead) -> Result<ArrayRef> {
-        let (chunk, _) = self.chunk(read, None)?;
+        let chunk = self.chunk(read)?;
         observe!(ServedComponentChunk(chunk.len()));
         Ok(chunk)
     }
@@ -560,14 +470,14 @@ impl InMemoryServePlan {
 /// The rows a point read of a view takes
 /// ([`InMemoryServePlan::point_columns`]).
 enum PointRows {
-    /// A range, every row of it live.
+    /// A range.
     Range(Range<usize>),
-    /// Live rows' positions.
+    /// Rows' positions.
     At(Vec<usize>),
 }
 
 impl PointRows {
-    /// The live rows at the component positions `positions`.
+    /// The rows at the component positions `positions`.
     fn at(positions: &[u64]) -> Self {
         PointRows::At(
             positions

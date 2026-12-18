@@ -93,15 +93,12 @@ pub struct LocatedCodes {
 impl VortexRdfStore {
     /// Whether a located run can answer any probe of this view: locating is
     /// on ([`locate_enabled`]), every row is in the term dictionary
-    /// ([`is_code_view`](Self::is_code_view)), no row is deleted, and the
-    /// view selects every row (a narrowed or pending selection is the
+    /// ([`is_code_view`](Self::is_code_view)), and the view selects every
+    /// row (a narrowed or pending selection is the
     /// general match's to read). Whether one answers a given pattern is then
     /// [`located_run`](Self::located_run)'s to say.
     pub(in crate::store::query) fn can_locate(&self) -> bool {
-        locate_enabled()
-            && self.is_code_view()
-            && self.quads.deleted.is_none()
-            && self.quads.selection.is_all()
+        locate_enabled() && self.is_code_view() && self.quads.selection.is_all()
     }
 
     /// The located run of `probe`'s pattern: a probe binding codes alone
@@ -194,7 +191,7 @@ impl VortexRdfStore {
     /// [`run_probe`] instead, as a [`Probe`] of codes does.
     ///
     /// A run answers on a whole Dictionary-layout store, file-backed or in
-    /// memory (no tombstones or narrowing), the same run on either, so
+    /// memory (no narrowing), the same run on either, so
     /// a store answers alike however it was opened, in any build. The bound
     /// slots are searched as a prefix of a sorted table's key order: the
     /// quad table's `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s

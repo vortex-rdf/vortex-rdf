@@ -39,11 +39,9 @@ impl VortexRdfStore {
     /// (`need`), and a residual compare over more rows than one piece holds
     /// is left pending until a read needs it ([`residual_selection`]).
     ///
-    /// Tombstones are not consulted: every read applies them, so a match may
-    /// name deleted rows the result never shows, and the mask scan's
-    /// positions stay aligned with `selection.apply`, which `refine` maps
-    /// back through. A served run its graph check narrowed is the exception:
-    /// its plan serves only live rows, found here
+    /// The mask scan's positions stay aligned with `selection.apply`, which
+    /// `refine` maps back through. A served run its graph check narrowed has
+    /// the rows its plan serves found here
     /// ([`InMemoryServePlan::located`](crate::store::indexes::InMemoryServePlan::located)).
     pub(super) fn match_base_in_memory(
         &self,
@@ -141,8 +139,7 @@ impl VortexRdfStore {
             let checked = Arc::clone(checked);
             serve = match serve.take() {
                 Some(plan) if sole && need == IdsNeed::Rows => {
-                    let Some((plan, ids)) = plan.located(&checked, self.quads.deleted.as_ref())?
-                    else {
+                    let Some((plan, ids)) = plan.located(&checked)? else {
                         debug::step!(t, "[match_pattern] In-memory checked run held no live row");
                         return Ok(self.empty_view());
                     };

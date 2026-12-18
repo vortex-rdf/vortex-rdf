@@ -9,8 +9,8 @@ use crate::store::scan::file_filter;
 use crate::store::{QuadsSource, VortexRdfStore};
 
 impl VortexRdfStore {
-    /// The number of quads this view holds, tombstoned rows excluded: the
-    /// live rows the selection and a pending file filter cover. The masks a
+    /// The number of quads this view holds: the rows the selection and a
+    /// pending file filter cover. The masks a
     /// window kept of its filter answer when the view holds them; with no
     /// filter pending, the selection's count without I/O
     /// ([`live_count`](QuadsSource::live_count)) does: a pending residual's
@@ -31,15 +31,9 @@ impl VortexRdfStore {
         let selection = self.quads.materialized_selection().await?;
         #[cfg(feature = "file-io")]
         if let Some((file, filter)) = self.quads.pending_filter() {
-            return file_filter::count_matching_rows(
-                file,
-                filter,
-                &selection,
-                self.quads.deleted.as_ref(),
-            )
-            .await;
+            return file_filter::count_matching_rows(file, filter, &selection).await;
         }
-        Ok(selection.live_len(self.quads.deleted.as_ref(), self.quads.base_len()))
+        Ok(selection.len(self.quads.base_len()))
     }
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
@@ -61,10 +55,7 @@ impl VortexRdfStore {
             return Ok(live.min(limit));
         }
         if !self.quads.has_filter()
-            && let Some(counted) = self
-                .quads
-                .selection
-                .count_capped(limit, self.quads.deleted.as_ref())?
+            && let Some(counted) = self.quads.selection.count_capped(limit)?
         {
             return Ok(counted);
         }
@@ -73,14 +64,7 @@ impl VortexRdfStore {
             // The selection resolves first (a served view's ids come from its
             // index child); the filter then counts within it.
             let selection = self.quads.materialized_selection().await?;
-            return file_filter::count_matching_rows_capped(
-                file,
-                filter,
-                &selection,
-                self.quads.deleted.as_ref(),
-                limit,
-            )
-            .await;
+            return file_filter::count_matching_rows_capped(file, filter, &selection, limit).await;
         }
         Ok(self.size().await?.min(limit))
     }
@@ -93,44 +77,34 @@ impl VortexRdfStore {
 }
 
 impl QuadsSource {
-    /// The live base rows the selection covers, counted without I/O
+    /// The base rows the selection covers, counted without I/O
     /// ([`ViewSelection::count`]), on either backend. A pending filter is not
     /// applied, so with one the count is a bound on the view's rows.
     ///
     /// [`ViewSelection::count`]: crate::store::view::selection::ViewSelection::count
     pub(crate) fn live_count(&self) -> Result<Option<usize>> {
-        self.selection.count(self.deleted.as_ref(), self.base_len())
+        self.selection.count(self.base_len())
     }
 
     /// The base's rows as far as they are known without I/O ([`BaseRows`]):
-    /// the bound `view_statistics` reports and a window tests. Under
-    /// tombstones the live rows are counted only when `count_live` asks for
-    /// them, given the selected rows ([`live_count`](Self::live_count) walks
-    /// the tombstones, and decodes an in-memory pending run's ids);
-    /// without tombstones they are the selected rows wherever those are
-    /// known. An in-memory compare not yet run counts as a pending filter
-    /// does: the rows it compares, never running it.
-    pub(crate) fn base_rows(&self, count_live: impl FnOnce(usize) -> bool) -> Result<BaseRows> {
+    /// the bound `view_statistics` reports and a window tests, the selected
+    /// rows wherever those are known. An in-memory compare not yet run
+    /// counts as a pending filter does: the rows it compares, never running
+    /// it.
+    pub(crate) fn base_rows(&self) -> BaseRows {
         let base_len = self.base_len();
         if let Some(rows) = self.selection.rows_to_compare() {
             let selected = rows.len(base_len);
-            let live = match &self.deleted {
-                None => Some(selected),
-                Some(deleted) => {
-                    count_live(selected).then(|| rows.live_len(Some(deleted), base_len))
-                }
+            return BaseRows {
+                live: Some(selected),
+                selected,
             };
-            return Ok(BaseRows { live, selected });
         }
         let known = self.selection.len_if_known(base_len);
-        let selected = known.unwrap_or(base_len);
-        let live = match self.evaluated_len() {
-            Some(live) => Some(live),
-            None if self.deleted.is_none() => known,
-            None if count_live(selected) => self.live_count()?,
-            None => None,
-        };
-        Ok(BaseRows { live, selected })
+        BaseRows {
+            live: self.evaluated_len().or(known),
+            selected: known.unwrap_or(base_len),
+        }
     }
 }
 
@@ -138,19 +112,17 @@ impl QuadsSource {
 /// ([`QuadsSource::base_rows`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BaseRows {
-    /// The live base rows: the matches a window's kept masks hold, or the
-    /// selection's rows less its tombstones. `None` when they take I/O or
-    /// were not counted. A pending filter or compare is not applied: with
-    /// one they bound the view's base rows.
+    /// The base rows: the matches a window's kept masks hold, or the
+    /// selection's rows. `None` when they take I/O. A pending filter or
+    /// compare is not applied: with one they bound the view's base rows.
     pub(crate) live: Option<usize>,
-    /// The selection's rows before tombstones: a pending run's width, a
-    /// pending compare's rows to compare, or every base row while that is
-    /// unknown.
+    /// The selection's rows: a pending run's width, a pending compare's rows
+    /// to compare, or every base row while that is unknown.
     pub(crate) selected: usize,
 }
 
 impl BaseRows {
-    /// The most rows the base holds: its live rows where counted, else the
+    /// The most rows the base holds: its rows where known, else the
     /// selected rows.
     pub(crate) fn upper_bound(&self) -> usize {
         self.live.unwrap_or(self.selected)

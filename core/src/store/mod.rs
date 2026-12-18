@@ -66,7 +66,7 @@ use layouts::ResolvedLayout;
 #[derive(Clone)]
 pub struct VortexRdfStore {
     /// The base (an in-memory array or a lazily scanned file) with the row
-    /// selection and tombstones that define the base rows this view sees.
+    /// selection that defines the base rows this view sees.
     quads: QuadsSource,
     /// The layout resolved against the base; a Dictionary layout carries its
     /// `DictAccess`, shared by every derived view.

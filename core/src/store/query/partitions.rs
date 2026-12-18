@@ -19,7 +19,7 @@ impl VortexRdfStore {
     /// partition keeps the view's
     /// [`sort_order`](crate::store::ViewStatistics::sort_order). Any other
     /// view is cut in base row order: each keeps the view's pushed-down
-    /// filter and tombstones and applies them to its own rows, its pieces
+    /// filter and applies it to its own rows, its pieces
     /// about equal before filtering, not after, and over a sorted base every
     /// partition keeps the `Spog` sort order. For `n` = 1 the one partition
     /// is the view itself, its serve plan and pending selection included; a

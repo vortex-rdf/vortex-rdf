@@ -21,7 +21,6 @@ use std::sync::Arc;
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::{Buffer, BufferMut};
-use vortex_mask::Mask;
 
 use super::components::{IndexComponent, run_order_row_ids};
 use super::serve::{LiveRows, ServedRows};
@@ -91,7 +90,6 @@ impl GraphCheck {
             selection: &self.selection,
             eqs: &self.eqs,
             classes: &self.classes,
-            deleted: None,
             t: None,
         }
     }
@@ -117,24 +115,22 @@ impl GraphCheck {
         self.ids_at(rids, &matched)
     }
 
-    /// The run's rows that hold the graph, less the `deleted` tombstones, in
-    /// run order, as a served view lists them ([`LiveRows`]), `rids` being
-    /// the run's slice of the rid column: one range of the component, its
-    /// ids unread, when they are contiguous and nothing is tombstoned; else
-    /// each live one's position in the component beside its row id. Found
-    /// as [`ids`](Self::ids) finds them.
-    pub(crate) fn live_rows(&self, rids: &ArrayRef, deleted: Option<&Mask>) -> Result<LiveRows> {
+    /// The run's rows that hold the graph, in run order, as a served view
+    /// lists them ([`LiveRows`]), `rids` being the run's slice of the rid
+    /// column: one range of the component, its ids unread, when they are
+    /// contiguous; else each one's position in the component beside its row
+    /// id. Found as [`ids`](Self::ids) finds them.
+    pub(crate) fn live_rows(&self, rids: &ArrayRef) -> Result<LiveRows> {
         let matched = self.compare().rows()?;
         let positions: Buffer<u64> = match matched.as_rows(self.table.len()) {
-            SelectedRows::Run(run) if deleted.is_none() => {
+            SelectedRows::Run(run) => {
                 return Ok(LiveRows::Range(run.start as u64..run.end as u64));
             }
-            SelectedRows::Run(run) => (run.start as u64..run.end as u64).collect(),
             SelectedRows::Ids(positions) => positions.clone(),
         };
         let ids = self.ids_at(rids, &matched)?;
         let rows = positions.iter().copied().zip(ids.iter().copied());
-        Ok(LiveRows::Kept(ServedRows::live(rows, ids.len(), deleted)))
+        Ok(LiveRows::Kept(ServedRows::collect(rows, ids.len(), Some)))
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,

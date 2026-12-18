@@ -17,7 +17,6 @@
 use std::sync::{Arc, OnceLock};
 
 use vortex_array::scalar::Scalar;
-use vortex_mask::Mask;
 use web_time::Instant;
 
 use crate::debug;
@@ -51,7 +50,6 @@ pub(crate) fn residual_selection(
         selection: &rows,
         eqs: &eqs,
         classes: &classes,
-        deleted: None,
         t,
     }
     .rows()?;
@@ -98,14 +96,13 @@ impl PendingResidual {
         self.memory.base.len()
     }
 
-    /// The walk of the compare, `deleted` tombstoned.
-    fn compare<'a>(&'a self, deleted: Option<&'a Mask>) -> ResidualCompare<'a> {
+    /// The walk of the compare.
+    fn compare(&self) -> ResidualCompare<'_> {
         ResidualCompare {
             table: ResidualTable::base(&self.memory),
             selection: &self.rows,
             eqs: &self.eqs,
             classes: &self.classes,
-            deleted,
             t: None,
         }
     }
@@ -130,22 +127,22 @@ impl PendingResidual {
     /// Every match: the whole selection compared at once on first need,
     /// the compare's own selection kept.
     pub(crate) fn materialized(&self) -> Result<RowSelection> {
-        get_or_try_init(&self.matches, || self.compare(None).rows())
+        get_or_try_init(&self.matches, || self.compare().rows())
     }
 
-    /// How many live rows match (`deleted` tombstoned): by zones, with no
-    /// match materialized unless the count compares the whole selection to
-    /// find them, when it keeps them ([`ResidualCompare::full_count`]); in
-    /// pieces, every match compared once and kept.
-    pub(crate) fn count(&self, deleted: Option<&Mask>) -> Result<usize> {
+    /// How many rows match: by zones, with no match materialized unless the
+    /// count compares the whole selection to find them, when it keeps them
+    /// ([`ResidualCompare::full_count`]); in pieces, every match compared
+    /// once and kept.
+    pub(crate) fn count(&self) -> Result<usize> {
         if self.matches.get().is_none() && matches!(self.classes, Classes::Zoned(_)) {
-            let (count, matches) = self.compare(deleted).full_count()?;
+            let (count, matches) = self.compare().full_count()?;
             if let Some(matches) = matches {
                 self.matches.get_or_init(|| matches);
             }
             return Ok(count);
         }
-        Ok(self.every_match()?.live_len(deleted, self.base_len()))
+        Ok(self.every_match()?.len(self.base_len()))
     }
 
     /// The rows the compare still has to compare: `None` once every match
@@ -180,36 +177,31 @@ impl PendingResidual {
             .map(|matches| matches.len(self.base_len()))
     }
 
-    /// `min(live matches, limit)`, `deleted` tombstoned: walked part by part
-    /// only until `limit` live rows are counted, or the whole
-    /// [`count`](Self::count) where `limit` reaches every selected row.
-    pub(crate) fn count_capped(&self, limit: usize, deleted: Option<&Mask>) -> Result<usize> {
+    /// `min(matches, limit)`: walked part by part only until `limit` rows
+    /// are counted, or the whole [`count`](Self::count) where `limit`
+    /// reaches every selected row.
+    pub(crate) fn count_capped(&self, limit: usize) -> Result<usize> {
         if self.matches.get().is_none() && !self.reaches_every_row(limit) {
-            return Ok(self.compare(deleted).count(Some(limit))?.min(limit));
+            return Ok(self.compare().count(Some(limit))?.min(limit));
         }
-        Ok(self.count(deleted)?.min(limit))
+        Ok(self.count()?.min(limit))
     }
 
-    /// The live rows `offset..offset + limit` of the matches (`deleted`
-    /// tombstoned), in base row order: walked part by part only until the
-    /// window's last row, or taken from every match where the window reaches
+    /// The rows `offset..offset + limit` of the matches, in base row order:
+    /// walked part by part only until the window's last row, or taken from
+    /// every match where the window reaches
     /// every selected row or the matches are kept. A window of no rows walks
     /// wherever it starts, so it reads nothing: its offset alone may reach
     /// every selected row, but it takes no row there.
-    pub(crate) fn window(
-        &self,
-        offset: usize,
-        limit: usize,
-        deleted: Option<&Mask>,
-    ) -> Result<RowSelection> {
+    pub(crate) fn window(&self, offset: usize, limit: usize) -> Result<RowSelection> {
         if self.matches.get().is_none()
             && (limit == 0 || !self.reaches_every_row(offset.saturating_add(limit)))
         {
-            let ids = self.compare(deleted).window(offset, limit)?;
+            let ids = self.compare().window(offset, limit)?;
             return Ok(RowSelection::from_ids(ids));
         }
         let matches = self.every_match()?;
-        Ok(matches.window(offset, limit, deleted, self.base_len()))
+        Ok(matches.window(offset, limit, self.base_len()))
     }
 
     /// Test-only hook: whether every match has been computed, so a test can

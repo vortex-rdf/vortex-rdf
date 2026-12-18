@@ -206,8 +206,7 @@ impl VortexRdfStore {
         );
         // The more-restricted file view, whose rows the next scan reads. It
         // shares the file, and so the index children further chained matches
-        // use; the tombstones carry over unchanged, and the reads apply them
-        // (see `restrict_scan`).
+        // use.
         Ok(self.derived(
             self.quads
                 .file_with(base, FileFilter::pending(filter), selection, serve),

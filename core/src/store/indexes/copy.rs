@@ -12,8 +12,8 @@
 //!   binary search of the child's `o` column.
 //!
 //! Like [`reference`], resolutions answer in *base row ids* (each child's
-//! `rid` column), so they compose with row selections, tombstones and
-//! chained matches unchanged. The full copies add locality: the rows matching
+//! `rid` column), so they compose with row selections and chained matches
+//! unchanged. The full copies add locality: the rows matching
 //! a bound predicate or object are a *contiguous* run of the copy columns,
 //! which the serve plan this index hands back (`InMemoryServePlan`,
 //! `FileServePlan`) reads `quads()` from, instead of scattering row-id reads

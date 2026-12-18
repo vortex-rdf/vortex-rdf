@@ -102,22 +102,21 @@ pub(crate) enum Event {
     /// or a run within the point-read cap.
     ServePointRead,
     /// A served file view's codes read point by point straight into code
-    /// buffers: the index child's columns read (those its terms do not pin,
-    /// the row id only under tombstones).
+    /// buffers: the index child's columns read (those its terms do not
+    /// pin).
     ServedCodesRead(Vec<&'static str>),
     /// A served file view's child rows at its positions read by a scan
     /// (where no probe reads the child's columns), bounded to these child
     /// rows: the splits Vortex plans for it lie inside them.
     ServedPositionsScanned(Range<u64>),
     /// A served in-memory view's chunk read off its index component by
-    /// Vortex (a slice of its run, or a take at its live rows where a column
-    /// has no probe), the base's code columns being encoded (a store read off
+    /// Vortex (a slice of its run, or a take at its rows where a column has
+    /// no probe), the base's code columns being encoded (a store read off
     /// a file), this many rows.
     ServedComponentChunk(usize),
     /// A served in-memory view's rows read point by point through its index
     /// component's probes, as a file view's are: rows at positions (kept
-    /// rows, or a tombstoned run's live ones), or a run a point read takes,
-    /// this many rows.
+    /// rows), or a run a point read takes, this many rows.
     ServedComponentPoints(usize),
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
@@ -157,8 +156,6 @@ pub(crate) enum Event {
     /// A served view's keep that tested every row the view covers, this
     /// many.
     ServedKeepPass(usize),
-    /// A live count made under tombstones.
-    LiveCount,
 
     // ── Reading ──────────────────────────────────────────────────────────
     /// A chunk stream built.
@@ -169,8 +166,7 @@ pub(crate) enum Event {
     StreamDecode(usize),
     /// A chunk of an in-memory view's decoded stream (`quads`,
     /// `shared_quad_chunks`, the export) read and decoded as it was pulled,
-    /// of this many rows: base rows (a served view's covered rows,
-    /// tombstoned ones among them).
+    /// of this many rows: base rows (a served view's covered rows).
     InMemoryChunk(usize),
     /// A chunk of a Dictionary view's quads decoded from its codes read
     /// straight into code buffers, as the bindings' code reads read them

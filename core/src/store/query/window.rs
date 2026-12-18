@@ -127,38 +127,29 @@ impl VortexRdfStore {
     /// [`view_statistics`](Self::view_statistics), the base's rows from
     /// [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows): the
     /// selected rows (a pending run's width, or every base row while that is
-    /// unknown), tested first, which decodes nothing, then, only under
-    /// tombstones and when those do not fit, their live rows where known
-    /// without I/O, which in memory decodes a pending run's ids. A view whose
-    /// window kept its filter's masks knows its live rows exactly from them. A view pending without
-    /// a serve plan always may cut: its window takes its rows into exact
+    /// unknown), which decodes nothing. A view whose window kept its
+    /// filter's masks knows its rows exactly from them. A view pending
+    /// without a serve plan always may cut: its window takes its rows into
+    /// exact
     /// ids, the rows and order of the plain match, and where
     /// [`QuadsSource::located_window`](crate::store::QuadsSource::located_window)
     /// answers (an in-memory residual compare left pending, compared only as
-    /// far as the window reaches; with no tombstones, an in-memory run whose
-    /// rids ascend or a file run with no filter) it reads them without the
+    /// far as the window reaches; an in-memory run whose rids ascend or a
+    /// file run with no filter) it reads them without the
     /// selection's other ids. So does a
     /// file view whose reads take its pending filter by the masks first
     /// ([`reads_masks_first`](Self::reads_masks_first)), whatever its bound:
     /// its window evaluates the filter, which its reads would evaluate
     /// anyway, so its one-shot reads take the rows from that evaluation, its
     /// streams read the matches' ids, and its statistics are exact. That test
-    /// runs after the bound's, which costs less, but under tombstones before
-    /// it, as the bound may count live rows such a window never takes.
+    /// runs after the bound's, which costs less.
     fn window_may_cut(&self, offset: usize, limit: usize) -> Result<bool> {
         if offset != 0 || self.quads.is_pending_without_plan() {
             return Ok(true);
         }
+        let cut = self.quads.base_rows().upper_bound() > limit;
         #[cfg(feature = "file-io")]
-        let tombstoned = self.quads.deleted.is_some();
-        #[cfg(feature = "file-io")]
-        if tombstoned && self.reads_masks_first()? {
-            return Ok(true);
-        }
-        let base = self.quads.base_rows(|selected| selected > limit)?;
-        let cut = base.upper_bound() > limit;
-        #[cfg(feature = "file-io")]
-        if !cut && !tombstoned {
+        if !cut {
             return self.reads_masks_first();
         }
         Ok(cut)
@@ -212,12 +203,12 @@ impl VortexRdfStore {
             base.serve.is_none(),
             "a served view's window is cut in its index's order first"
         );
-        let (file, deleted) = (&base.file, self.quads.deleted.as_ref());
+        let file = &base.file;
         let masks = match &base.filter {
             FileFilter::Kept { masks, .. } => Arc::clone(masks),
-            FileFilter::Pending(filter) => Arc::new(
-                file_filter::split_masks_until(file, filter, selection, deleted, limit).await?,
-            ),
+            FileFilter::Pending(filter) => {
+                Arc::new(file_filter::split_masks_until(file, filter, selection, limit).await?)
+            }
             FileFilter::None | FileFilter::Resolved(_) => return Ok(None),
         };
         let found = masks.kept();
@@ -238,7 +229,7 @@ impl VortexRdfStore {
     }
 
     /// The base's window over its exact `selection`: a position range over
-    /// the selection, stepping over tombstones; or, under a file filter, the
+    /// the selection; or, under a file filter, the
     /// window of the first matches: a pending filter's evaluated only as far
     /// as the window reaches, a window's kept masks' read off their bits.
     async fn base_window(
@@ -248,7 +239,6 @@ impl VortexRdfStore {
         limit: usize,
     ) -> Result<RowSelection> {
         let base_len = self.quads.base_len();
-        let deleted = self.quads.deleted.as_ref();
         #[cfg(feature = "file-io")]
         if let Some(base) = self.quads.file() {
             // Only the matches the window can reach are read.
@@ -256,15 +246,14 @@ impl VortexRdfStore {
             let found = match &base.filter {
                 FileFilter::Kept { masks, .. } => Some(Buffer::from(masks.first_ids(want))),
                 FileFilter::Pending(filter) => Some(
-                    file_filter::first_matching_rows(&base.file, filter, selection, deleted, want)
-                        .await?,
+                    file_filter::first_matching_rows(&base.file, filter, selection, want).await?,
                 ),
                 FileFilter::None | FileFilter::Resolved(_) => None,
             };
             if let Some(found) = found {
-                return Ok(RowSelection::Ids(found).window(offset, limit, None, base_len));
+                return Ok(RowSelection::Ids(found).window(offset, limit, base_len));
             }
         }
-        Ok(selection.window(offset, limit, deleted, base_len))
+        Ok(selection.window(offset, limit, base_len))
     }
 }

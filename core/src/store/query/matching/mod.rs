@@ -60,7 +60,7 @@ impl VortexRdfStore {
     /// this view's own (a prefix binary search over the sorted base, an
     /// index's row ids, on file also a pushed-down filter or a pruned row
     /// range, then a column-wise scan of whatever remains). The view shares
-    /// the base, so matches chain; every read of it excludes tombstoned rows.
+    /// the base, so matches chain.
     pub async fn match_pattern(
         &self,
         subject: Option<&NamedOrBlankNode>,
@@ -204,8 +204,8 @@ impl VortexRdfStore {
 
     // ── pattern matching helpers ─────────────────────────────────────────────
 
-    /// Whether the store holds a quad equal to `quad`, tombstoned rows counting
-    /// as absent: one fully-bound `match_pattern`, through whatever fast path
+    /// Whether the store holds a quad equal to `quad`: one fully-bound
+    /// `match_pattern`, through whatever fast path
     /// applies, read only as far as its first row ([`exists`](Self::exists)).
     pub async fn contains(&self, quad: &Quad) -> Result<bool> {
         let matched = self

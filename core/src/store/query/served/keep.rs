@@ -28,7 +28,7 @@ use super::Served;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedRows, ServedSpan, is_live};
+use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedRows, ServedSpan};
 use crate::store::query::keep::Keep;
 use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 use crate::store::schema::{QuadColumn, RowId, TermCode};
@@ -146,12 +146,7 @@ impl Served<'_> {
         if !cheaper_than_pass(located, LOCATED_CODE_ROWS, rows) {
             return Ok(None);
         }
-        let deleted = self.deleted();
-        let base_rows: Vec<u64> = runs
-            .iter()
-            .flat_map(Range::clone)
-            .filter(|&row| is_live(deleted, row))
-            .collect();
+        let base_rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
         let free = keys.free();
         let Some(values) = self.base_codes_at(free, &base_rows).await? else {
             return Ok(None);
@@ -217,8 +212,8 @@ impl Served<'_> {
     /// the index's probes, the runs of the leading codes it shares with the
     /// quad before it searched once; a quad the window does not hold has
     /// none. One row mirrors the quad's own base row; more (a quad the base
-    /// holds more than once) are read with their row ids, the tombstoned ones
-    /// left out ([`range_rows`](Self::range_rows)). `None` declines: a free
+    /// holds more than once) are read with their row ids
+    /// ([`range_rows`](Self::range_rows)). `None` declines: a free
     /// key's column without probes.
     async fn rows_of(
         &self,

@@ -12,9 +12,8 @@
 //! child, its located run by row range, else under a pushed-down
 //! term-equality filter. Each backend's base (`MemoryBase`, `FileBase`)
 //! carries only its own plan type, and both plans decode through
-//! [`ServeDecode`], so tombstone handling is shared, and read as
-//! [`RowsRead`] decides, so the choice between point reads and one Vortex
-//! read is too.
+//! [`ServeDecode`] and read as [`RowsRead`] decides, so the choice between
+//! point reads and one Vortex read is shared.
 //!
 //! A plan reproduces exactly the view's rows: the run the resolution's row
 //! ids name, or the part of it a window, keep, partition or chained match
@@ -35,9 +34,8 @@ use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 
-use super::{COL_RID, LazyRowIds};
+use super::LazyRowIds;
 use crate::error::{Result, VortexRdfError};
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
@@ -56,8 +54,8 @@ pub(crate) use memory::InMemoryServePlan;
 
 /// The decode both serve plans share. A serving child holds the whole quad
 /// under the primary column names ([`PRIMARY_COLUMNS`]) beside the primary
-/// row id ([`COL_RID`]), through which the rows tombstoned since
-/// construction are dropped.
+/// row id ([`COL_RID`](super::COL_RID)), which names the base row each of
+/// its rows mirrors.
 #[derive(Clone)]
 pub(crate) struct ServeDecode {
     /// The layout the projected source columns decode through (an index that
@@ -85,14 +83,9 @@ impl ServeDecode {
     }
 
     /// Decode the `(s, p, o, g)` rows out of a chunk of the plan's projected
-    /// index columns, dropping rows tombstoned in `deleted` via the row-id
-    /// column.
-    pub(crate) fn decode_columns<T: ChunkDecode>(
-        &self,
-        chunk: &ArrayRef,
-        deleted: Option<&Mask>,
-    ) -> Vec<Result<T>> {
-        match self.chunk_rows(chunk, deleted) {
+    /// index columns.
+    pub(crate) fn decode_columns<T: ChunkDecode>(&self, chunk: &ArrayRef) -> Vec<Result<T>> {
+        match self.chunk_rows(chunk) {
             Ok(rows) => T::decode(&self.decode_layout, &rows),
             Err(e) => vec![Err(e)],
         }
@@ -105,16 +98,15 @@ impl ServeDecode {
     pub(crate) async fn decode_columns_async<T: ChunkDecode>(
         &self,
         chunk: &ArrayRef,
-        deleted: Option<&Mask>,
     ) -> Vec<Result<T>> {
-        match self.chunk_rows(chunk, deleted) {
+        match self.chunk_rows(chunk) {
             Ok(rows) => T::decode_async(&self.decode_layout, &rows).await,
             Err(e) => vec![Err(e)],
         }
     }
 
-    /// The rows of the `(s, p, o, g)` code buffers read off the plan's run
-    /// (its live rows), decoded through the Dictionary decode layout
+    /// The rows of the `(s, p, o, g)` code buffers read off the plan's run,
+    /// decoded through the Dictionary decode layout
     /// ([`decodes_codes`](Self::decodes_codes)) with no row struct built
     /// around them.
     pub(crate) fn decode_codes<T: ChunkDecode>(
@@ -134,18 +126,12 @@ impl ServeDecode {
         T::decode_codes_async(&self.decode_layout, codes).await
     }
 
-    /// A chunk's live rows as four code columns, `(s, p, o, g)`: the
-    /// code-payload counterpart of [`decode_columns`](Self::decode_columns)
-    /// for a Dictionary decode layout, whose columns hold codes.
-    pub(crate) fn chunk_code_columns(
-        &self,
-        chunk: &ArrayRef,
-        deleted: Option<&Mask>,
-    ) -> Result<[Buffer<TermCode>; 4]> {
+    /// A chunk's rows as four code columns, `(s, p, o, g)`: the code-payload
+    /// counterpart of [`decode_columns`](Self::decode_columns) for a
+    /// Dictionary decode layout, whose columns hold codes.
+    pub(crate) fn chunk_code_columns(&self, chunk: &ArrayRef) -> Result<[Buffer<TermCode>; 4]> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let rows = self
-            .chunk_rows(chunk, deleted)?
-            .execute::<StructArray>(&mut ctx)?;
+        let rows = self.chunk_rows(chunk)?.execute::<StructArray>(&mut ctx)?;
         let [s, p, o, g] = PRIMARY_COLUMNS;
         let mut column = |name: &str| -> Result<Buffer<TermCode>> {
             Ok(
@@ -156,10 +142,9 @@ impl ServeDecode {
         Ok([column(s)?, column(p)?, column(o)?, column(g)?])
     }
 
-    /// A chunk's live rows as a primary-named `(s, p, o, g)` struct: the
-    /// chunk's quad columns without the row id, then any row whose primary
-    /// row id is tombstoned dropped.
-    pub(crate) fn chunk_rows(&self, chunk: &ArrayRef, deleted: Option<&Mask>) -> Result<ArrayRef> {
+    /// A chunk's rows as a primary-named `(s, p, o, g)` struct: the chunk's
+    /// quad columns without the row id.
+    pub(crate) fn chunk_rows(&self, chunk: &ArrayRef) -> Result<ArrayRef> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let struct_arr = chunk.clone().execute::<StructArray>(&mut ctx)?;
         let col = |name: &'static str| {
@@ -179,33 +164,16 @@ impl ServeDecode {
         .into_array();
         // A small run is point-read (`gather_by_point_reads` gates on
         // `SCATTERED_POINT_READ_MAX_ROWS`); a wider one decodes as sliced.
-        let rows = match crate::store::scan::gather::gather_by_point_reads(
-            &rows,
-            &crate::store::view::selection::RowSelection::Range(0..len as u64),
-            None,
-            None,
-        )? {
-            Some(canonical) => canonical,
-            None => rows,
-        };
-
-        let Some(deleted) = deleted else {
-            return Ok(rows);
-        };
-        // Tombstones are defined over primary row ids; the rid column says which
-        // primary row each served row mirrors.
-        let rid_col = col(COL_RID)?.execute::<PrimitiveArray>(&mut ctx)?;
-        let mut positions = Vec::with_capacity(len);
-        for (position, &rid) in rid_col.as_slice::<RowId>().iter().enumerate() {
-            if !deleted.value(super::row_index(super::base_row(rid))?) {
-                positions.push(position);
-            }
-        }
-        let live = Mask::from_indices(len, positions);
-        if live.all_true() {
-            return Ok(rows);
-        }
-        rows.filter(live).map_err(VortexRdfError::Vortex)
+        Ok(
+            match crate::store::scan::gather::gather_by_point_reads(
+                &rows,
+                &crate::store::view::selection::RowSelection::Range(0..len as u64),
+                None,
+            )? {
+                Some(canonical) => canonical,
+                None => rows,
+            },
+        )
     }
 }
 
@@ -283,9 +251,9 @@ pub(crate) enum KeyRole {
 
 /// Rows of a plan's run in the index's order: each one's position in the
 /// serving component (in memory) or index child (on file) beside the base
-/// row id it mirrors. As a narrowing keeps them (a keep's result, and the
-/// windows and partitions cut from it, and an unlocated file run's scattered
-/// rows as its first narrowing locates them) every row is live.
+/// row id it mirrors: a keep's result, the windows and partitions cut from
+/// it, and an unlocated file run's scattered rows as its first narrowing
+/// locates them.
 #[derive(Clone)]
 pub(crate) struct ServedRows {
     pub(crate) positions: Buffer<u64>,
@@ -309,8 +277,8 @@ impl ServedRows {
     /// The rows `keep` keeps of `rows` (at most `capacity` offered), in
     /// order: `keep` takes each row offered, with whatever its caller zipped
     /// beside it, and returns the position and base row id of a row it keeps.
-    /// Every narrowing that filters rows (a keep, a chained match, the
-    /// tombstones of a range) builds its rows here, in one loop that inlines
+    /// Every narrowing that filters rows (a keep, a chained match) builds its
+    /// rows here, in one loop that inlines
     /// `keep`. Each kept row is pushed once to buffers reserved for every row
     /// offered: two allocations, which a doubling buffer would spend on its
     /// growth. Keeping fewer than a quarter of them gives the rest back (two
@@ -337,22 +305,6 @@ impl ServedRows {
             positions: Buffer::from(positions),
             rids: Buffer::from(rids),
         }
-    }
-
-    /// The live ones of `rows` (at most `capacity` offered, each a position
-    /// beside the base row id it mirrors), in order: those the `deleted`
-    /// tombstones leave ([`is_live`]), kept as [`collect`](Self::collect)
-    /// keeps them. How a listing of an index's rows drops its tombstoned
-    /// ones.
-    #[inline]
-    pub(crate) fn live(
-        rows: impl IntoIterator<Item = (u64, RowId)>,
-        capacity: usize,
-        deleted: Option<&Mask>,
-    ) -> Self {
-        Self::collect(rows, capacity, |(position, rid)| {
-            is_live(deleted, rid).then_some((position, rid))
-        })
     }
 
     /// Rows `range` of these, sharing their buffers.
@@ -411,17 +363,16 @@ impl ServedRows {
 #[derive(Clone)]
 pub(crate) enum ServedSpan {
     /// Rows `range` of the index: a match's run, or the part of it a window
-    /// or partition cut. Rows tombstoned since the index was built are among
-    /// them, dropped as they are read, through their row ids.
+    /// or partition cut.
     Range(Range<u64>),
     /// The rows a keep or a chained match kept, a window or partition of
     /// them, or an unlocated run's rows where they are not contiguous in the
-    /// index: each one live.
+    /// index.
     Kept(Arc<ServedRows>),
 }
 
 impl ServedSpan {
-    /// How many rows the span covers, tombstoned ones in a range included.
+    /// How many rows the span covers.
     pub(crate) fn len(&self) -> usize {
         match self {
             ServedSpan::Range(range) => (range.end - range.start) as usize,
@@ -452,22 +403,21 @@ impl ServedSpan {
         }
     }
 
-    /// The span's live rows inside `runs` (ascending runs of the index
-    /// inside the span) where no row id need be read: kept rows' own, none
-    /// as an empty range, and a range's one run as that range while nothing
-    /// is tombstoned and a read takes it point by point
-    /// ([`RowsRead::range`]). `None` for rows to list, each beside its base
-    /// row id, the tombstoned ones left out: a tombstoned range's, several
-    /// runs', or one run's past the point-read cap, which listed are read
-    /// point by point whatever their count: on file that measured faster
-    /// than the scan of the chunks the run crosses, and in memory, where the
-    /// run would be sliced, they read as a file view's do.
-    pub(crate) fn in_runs(&self, runs: &[Range<u64>], deleted: Option<&Mask>) -> Option<LiveRows> {
+    /// The span's rows inside `runs` (ascending runs of the index inside
+    /// the span) where no row id need be read: kept rows' own, none as an
+    /// empty range, and a range's one run as that range while a read takes
+    /// it point by point ([`RowsRead::range`]). `None` for rows to list, each
+    /// beside its base row id: several runs', or one run's past the
+    /// point-read cap, which listed are read point by point whatever their
+    /// count: on file that measured faster than the scan of the chunks the
+    /// run crosses, and in memory, where the run would be sliced, they read
+    /// as a file view's do.
+    pub(crate) fn in_runs(&self, runs: &[Range<u64>]) -> Option<LiveRows> {
         match self {
             ServedSpan::Kept(kept) => Some(LiveRows::Kept(kept.within_runs(runs))),
-            ServedSpan::Range(range) => match (runs, deleted) {
-                ([], _) => Some(LiveRows::Range(range.start..range.start)),
-                ([run], None) => match RowsRead::range(run.clone()) {
+            ServedSpan::Range(range) => match runs {
+                [] => Some(LiveRows::Range(range.start..range.start)),
+                [run] => match RowsRead::range(run.clone()) {
                     RowsRead::PointRange(run) => Some(LiveRows::Range(run)),
                     _ => None,
                 },
@@ -481,18 +431,17 @@ impl ServedSpan {
 /// between point reads through the index's probes and one Vortex read, for
 /// the view's span ([`ServedSpan::read`]), its live rows
 /// ([`LiveRows::read`]), or a range of its index ([`RowsRead::range`]).
-/// Listed rows (kept rows, or a tombstoned range's live ones) are read point
-/// by point whatever their count, and so is a range within the point-read
+/// Listed rows (kept rows) are read point by point whatever their count, and so is a range within the point-read
 /// cap ([`point_sized`]); a wider range is read by one Vortex read, a slice
 /// of the component in memory and a scan of the child's range on file. A
 /// window of a range is read as the whole range is, so every window of a
 /// stream of it reads alike.
 pub(crate) enum RowsRead {
-    /// Listed rows, each live, at these positions of the index (ascending).
+    /// Listed rows at these positions of the index (ascending).
     Listed(Buffer<u64>),
-    /// Rows of a range a point read takes, tombstoned ones among them.
+    /// Rows of a range a point read takes.
     PointRange(Range<u64>),
-    /// Rows of a range a Vortex read takes, tombstoned ones among them.
+    /// Rows of a range a Vortex read takes.
     VortexRange(Range<u64>),
 }
 
@@ -515,22 +464,14 @@ impl RowsRead {
     }
 }
 
-/// Whether the base row `rid` survives the `deleted` tombstones.
-#[inline]
-pub(crate) fn is_live(deleted: Option<&Mask>, rid: RowId) -> bool {
-    deleted.is_none_or(|d| !d.value(rid as usize))
-}
-
-/// A served view's live rows in its index's order, as its plan lists them
+/// A served view's rows in its index's order, as its plan lists them
 /// ([`InMemoryServePlan::live`], `FileServePlan::live`): what a narrowing of
 /// the view cuts, and what an in-memory stream of it reads a window at a
 /// time.
 pub(crate) enum LiveRows {
-    /// A range with nothing tombstoned: every row of it live, unlisted.
+    /// A range, its rows unlisted.
     Range(Range<u64>),
-    /// A range's live rows under tombstones, listed.
-    Spanned(ServedRows),
-    /// Kept rows, each live.
+    /// Kept rows, listed.
     Kept(ServedRows),
 }
 
@@ -540,7 +481,7 @@ impl LiveRows {
     pub(crate) fn len(&self) -> usize {
         match self {
             LiveRows::Range(range) => (range.end - range.start) as usize,
-            LiveRows::Spanned(rows) | LiveRows::Kept(rows) => rows.len(),
+            LiveRows::Kept(rows) => rows.len(),
         }
     }
 
@@ -553,7 +494,6 @@ impl LiveRows {
             LiveRows::Range(range) => {
                 LiveRows::Range(range.start + piece.start as u64..range.start + piece.end as u64)
             }
-            LiveRows::Spanned(rows) => LiveRows::Spanned(rows.slice(piece)),
             LiveRows::Kept(rows) => LiveRows::Kept(rows.slice(piece)),
         }
     }
@@ -564,17 +504,13 @@ impl LiveRows {
     pub(crate) fn read(&self, window: Range<usize>) -> RowsRead {
         match self {
             LiveRows::Range(range) => RowsRead::window(range, window),
-            LiveRows::Spanned(rows) | LiveRows::Kept(rows) => {
-                RowsRead::Listed(rows.positions.slice(window))
-            }
+            LiveRows::Kept(rows) => RowsRead::Listed(rows.positions.slice(window)),
         }
     }
 
     /// The span a plan narrowed to these rows (not none) covers, beside their
-    /// ids in the index's order, each live: a range's ids are what
-    /// `range_ids` gives (its plan's); a tombstoned range's listed rows span
-    /// from the first to the last, the tombstoned rows inside dropped at read
-    /// through their row ids; kept rows are the span.
+    /// ids in the index's order: a range's ids are what `range_ids` gives
+    /// (its plan's); kept rows are the span.
     #[inline(always)]
     pub(crate) fn into_span(
         self,
@@ -584,11 +520,6 @@ impl LiveRows {
             LiveRows::Range(range) => {
                 let ids = range_ids(range.clone())?;
                 (ServedSpan::Range(range), ids)
-            }
-            LiveRows::Spanned(rows) => {
-                let (first, last) = (rows.positions[0], rows.positions[rows.len() - 1]);
-                let span = ServedSpan::Range(first..last + 1);
-                (span, LazyRowIds::from_unsorted_ids(rows.rids))
             }
             LiveRows::Kept(rows) => {
                 let ids = LazyRowIds::from_unsorted_ids(rows.rids.clone());

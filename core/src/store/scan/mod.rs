@@ -3,7 +3,7 @@
 //! residual-equality paths (slice compares over canonical code columns,
 //! encoded-search point reads otherwise, view compares for strings),
 //! `residual` the residual compare that tries them before its mask scan, and
-//! `gather` the tombstone-aware gather of a selection's rows. On file,
+//! `gather` the gather of a selection's rows. On file,
 //! `file_exprs` builds the pushed-down filters, `file_scans` drives row scans
 //! and maps a [`RowSelection`] onto vortex's scan knobs, `file_filter`
 //! evaluates a filter split by split and computes statistics-only pruning
