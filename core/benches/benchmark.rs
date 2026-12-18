@@ -681,8 +681,9 @@ fn dict_decode_matched(bencher: divan::Bencher, residency: &DictResidency) {
 // file (both dictionary residencies where the dictionary is what answers):
 // a `keep` applied inside a predicate-bound file view, a `LIMIT` window and
 // an `ASK` over the same filtered view, a subject's probe kept to two of its
-// objects, a term predicate partitioning the dictionary, and a batch of
-// subject probes.
+// objects, a predicate-bound probe kept by a pass under `LIMIT 10` and a
+// count capped at ten, a term predicate partitioning the dictionary, and a
+// batch of subject probes.
 // ══════════════════════════════════════════════════════════════════════════
 
 /// A predicate-bound file view narrowed by a `keep` on its subject column:
@@ -918,6 +919,59 @@ fn probe_keep_window(bencher: divan::Bencher, residency: &DictResidency) {
             let columns = store.probe_codes(&probe).await.expect("probe_codes");
             black_box(columns[0].len())
         })
+    });
+}
+
+/// The store of `residency` beside the predicate-bound probe the probe
+/// benches run ([`predicate_probe`]), kept to the objects of 64 of its rows
+/// spread evenly over them and cut to ten rows: `LIMIT 10` under a `VALUES`
+/// block on the object, which no index answers on this file, so the keep is
+/// one pass over the pattern's rows, which stops at the tenth kept row about
+/// a sixth of the way in. An object is in about one of a predicate's rows
+/// here, so the objects of fewer rows would keep fewer than ten, and the
+/// pass would reach every row.
+fn predicate_kept_probe(residency: DictResidency) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::Keep;
+    let (store, probe) = predicate_probe(residency, None);
+    let probe = rt().block_on(async {
+        let rows = store.probe_codes(&probe).await.expect("the pattern's rows");
+        let objects = &rows[2];
+        let step = (objects.len() / 64).max(1);
+        let codes: Vec<_> = objects.iter().step_by(step).take(64).copied().collect();
+        let probe = probe.keep(QuadColumn::O, Keep::set(codes));
+        let kept = store.count_probe(&probe).await.expect("the kept rows");
+        assert!(
+            kept > 10,
+            "the keep holds more rows than the window: {kept}"
+        );
+        probe
+    });
+    (store, probe.window(0, Some(10)))
+}
+
+/// `LIMIT 10` of a predicate-bound probe kept by a pass
+/// ([`predicate_kept_probe`]), through `probe_codes`: the pass stops at the
+/// tenth kept row, a piece or a zone of the pattern's rows in, where it once
+/// tested every row the pattern matches.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_kept_pass_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = predicate_kept_probe(*residency);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// A count capped at ten of a predicate-bound probe kept by a pass
+/// ([`predicate_kept_probe`]), through `count_probe`: the pass stops once
+/// ten rows are kept.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_kept_pass_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = predicate_kept_probe(*residency);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
     });
 }
 
