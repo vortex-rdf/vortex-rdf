@@ -17,9 +17,9 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L85), [`code_chunks`](../core/src/store/read/chunks.rs#L123) |
 | Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L149), [`index_components`](../core/src/store/read/metadata.rs#L218), [`partitions`](../core/src/store/query/partitions.rs#L27) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) (from [`dict_reader`](../core/src/store/mod.rs#L149)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L149)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L141), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L276) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L141), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L275) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
 
 ---
@@ -349,9 +349,7 @@ locate in memory as native ones do.
 
 A `VortexRdfStore` value is a snapshot: views share an immutable base, and
 every read of a view sees the same rows. A store never changes once built or
-opened: there is no way to add or delete a quad in place. An engine that
-needs row-level changes keeps them in a table format above the files, such
-as Apache Iceberg, and builds or opens a store for each file it writes.
+opened.
 
 - `generation()` identifies the data behind a view. Views derived by
   `match_pattern`, `keep`, `window` and `partitions` keep it; a build and an
@@ -382,7 +380,7 @@ count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) decodes.
 That is the file's base alone: a view's narrowing lives in the store, and
 its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion

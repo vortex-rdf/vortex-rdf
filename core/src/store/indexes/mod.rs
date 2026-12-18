@@ -477,7 +477,7 @@ pub(crate) enum IndexResolution<Plan> {
 /// located run of known width on a view built for a count or a window
 /// (`IdsNeed::CountOrWindow`), whose width answers the count, and computes
 /// them at once otherwise. Pending ids are computed when a consumer needs the
-/// selection (a count the width cannot answer, a chained match, a delete, a
+/// selection (a count the width cannot answer, a chained match, a
 /// base-order gather), and may materialize to an *empty* set, which the
 /// view's pending selection handles like any other narrow selection.
 pub(crate) enum ResolvedRowIds {

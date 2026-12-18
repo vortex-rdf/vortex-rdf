@@ -44,11 +44,11 @@ impl ScanDriver {
         }
     }
 
-    /// The driver for a filter evaluated over every one of `splits` splits
-    /// (a count, a delete's rows, a `keep`'s pass): spawned from two splits
-    /// up, where a runtime runs, since each split's evaluation decodes and
-    /// compares its rows, work that keeps a worker busy for longer than
-    /// waking it takes; inline for one split, or with no runtime.
+    /// The driver for a filter evaluated over every one of `splits` splits (a
+    /// count, a `keep`'s pass): spawned from two splits up, where a runtime
+    /// runs, since each split's evaluation decodes and compares its rows,
+    /// work that keeps a worker busy for longer than waking it takes; inline
+    /// for one split, or with no runtime.
     pub(crate) fn for_filter_evaluation(splits: usize) -> Self {
         if splits < 2 || tokio::runtime::Handle::try_current().is_err() {
             ScanDriver::Inline

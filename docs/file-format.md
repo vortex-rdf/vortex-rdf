@@ -151,7 +151,7 @@ Two kinds of child:
 
 ### 3.1 The inventory
 
-The root's metadata is a JSON document ([`WireMetadata`](../core/src/io/container/wire.rs#L194))
+The root's metadata is a JSON document ([`WireMetadata`](../core/src/io/container/wire.rs#L193))
 carried inside the Layout flatbuffer, so it is read with the footer:
 
 ```json
@@ -177,9 +177,9 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 |---|---|
 | `version` | the metadata grammar; readers reject any value but `1` |
 | `quads_sorted` | the writer's provenance that the quad rows are in **global `(s, p, o, g)` order** — the only thing a reader may restore the subject `IsSorted` stamp from, since Vortex statistics do not record sortedness |
-| `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs#L125)) |
+| `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs#L124)) |
 | `name` | the child's identity; non-empty, unique, never `quad-source` |
-| `role` | `dictionary`, `index` or `other`; `change-set`, reserved up to 0.16 and never written, is gone, since row-level changes belong to the table format above the file ([§9](#9-the-in-memory-twin)) |
+| `role` | `dictionary`, `index` or `other`; `change-set`, reserved up to 0.16 and never written, is gone |
 | `implementation` | the slug a reader interprets the columns through — the key of the registry behind [`known_component`](../core/src/store/indexes/components.rs#L66) |
 | `version` | the implementation's version, positive; a dictionary or index child above the version a reader reads (`DICT_VERSION`, `INDEX_VERSION`) fails the open ([§3](#3-the-store-root-vortex-rdfstorev2)) |
 | `required` | a reader that cannot interpret a required component **must fail the open**; an unknown optional component is skipped |
@@ -650,12 +650,6 @@ file handle, a pushed-down filter and an optional serve plan, beside the
 source's selection. Its index data stays in the index children
 and is reached by chunk probes and pushed-down scans; a `FileBase`
 structurally cannot carry in-memory components.
-
-**What is not in the file.** Row-level changes. A store never changes once
-built or opened, so its file holds every row it has, and no part of the
-format records an added or deleted row. Adding or deleting rows belongs to a
-table format above the files, such as Apache Iceberg, which writes new files
-([serialization.md §11](serialization.md#11-writing-a-store-back-serialization-and-export)).
 
 ---
 

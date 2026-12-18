@@ -16,8 +16,7 @@ use super::QUAD_SOURCE_NAME;
 const STORE_METADATA_VERSION: u32 = 1;
 
 /// Persisted role of an auxiliary child. `Other` keeps the vocabulary open
-/// without a wire break. A file is immutable, so no role carries deltas:
-/// row-level changes belong to the table format above the file.
+/// without a wire break.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum StoreComponentRole {

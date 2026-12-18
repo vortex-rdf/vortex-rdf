@@ -523,15 +523,14 @@ fn catalogue_quads(products: usize) -> Vec<Quad> {
 }
 
 /// Over a BSBM-shaped catalogue ([`catalogue_quads`]) built in memory, read
-/// into memory and on file, before and after deleting a kept product's
-/// feature, a keep of each served view the explore queries match keeps the
-/// rows brute force keeps, in the view's order, through one access path: a
-/// subject keep of `?s feature ?o` and `?s type ?o` (several rows a subject)
-/// is located while the set is small, a subject keep of `?s feature
-/// "feature 03"` and `?s ?p "feature 03"` and an object keep of `?s feature
-/// ?o` searched, an object keep of a view binding the object answered by its
-/// code, and each is tested row by row once its lookups would not cost less:
-/// past 16 codes plus one per 512 rows searched, or 4 codes, or located
+/// into memory and on file, a keep of each served view the explore queries
+/// match keeps the rows brute force keeps, in the view's order, through one
+/// access path: a subject keep of `?s feature ?o` and `?s type ?o` (several
+/// rows a subject) is located while the set is small, a subject keep of `?s
+/// feature "feature 03"` and `?s ?p "feature 03"` and an object keep of `?s
+/// feature ?o` searched, an object keep of a view binding the object answered
+/// by its code, and each is tested row by row once its lookups would not cost
+/// less: past 16 codes plus one per 512 rows searched, or 4 codes, or located
 /// rows, plus one per 2,048 located.
 #[tokio::test]
 async fn keeps_of_a_catalogue_follow_brute_force() {

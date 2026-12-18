@@ -554,7 +554,7 @@ store's *compressed-resident* form (through
   match fast paths probe the compressed source while the code-column payload
   path decodes the canonical primitive once into the wrapper's cache;
 - the encoded-search probes over every column are resolved up front
-  ([`StructProbes::warm`](../core/src/store/probes.rs#L36)), so no query pays the
+  ([`StructProbes::warm`](../core/src/store/probes.rs#L35)), so no query pays the
   encoding-tree walk;
 - the smallest and largest code of each 8,192-row zone of every code column
   is taken in the pass that picks the column's encoding, which reads every
@@ -594,9 +594,7 @@ tree keeps its own until it is retired.
 
 A store never changes once built or opened, so writing it back never rebuilds
 anything: its rows, components and dictionary are already the three parts of
-[§1](#1-what-a-build-produces). Row-level changes (appends, deletes, a
-compaction that folds them in) belong to a table format above the files, such
-as Apache Iceberg, which writes new files through the builders of §5–§6.
+[§1](#1-what-a-build-produces).
 
 ### 11.1 Serializing a store (`to_bytes`, `to_serializable_parts`)
 

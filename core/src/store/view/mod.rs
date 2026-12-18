@@ -147,8 +147,8 @@ pub(crate) enum FileFilter {
     /// found to cut no row, beside its masks, one per evaluated split in file
     /// order: the view's reads take their rows from the masks, and its
     /// counts their bits, so no read evaluates the filter again. The filter
-    /// stays for what narrows the view (a chained match, a keep, a delete),
-    /// which evaluates it with the narrowing. Kept only for a filter of code
+    /// stays for what narrows the view (a chained match, a keep), which
+    /// evaluates it with the narrowing. Kept only for a filter of code
     /// equalities over columns with chunk probes, the one the reads by id
     /// check, and only while the masks are smaller than the ids of the rows
     /// they keep; they are read off their bits, so nothing caches beside

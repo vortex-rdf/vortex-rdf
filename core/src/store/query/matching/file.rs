@@ -96,12 +96,12 @@ impl VortexRdfStore {
                 // With the plan kept, the resolution is the view's sole id
                 // restriction, so its deferred ids are the selection, pending
                 // until a consumer needs them (a count, a chained match, a
-                // delete, a base-order gather) while reads stream through the
-                // plan. So are a located run's ids when the caller only
-                // counts or windows the view, nothing else restricts it and
-                // nothing residual is left: its width is the count, and a
-                // window reads only its own rows. Any other lazy resolution
-                // is read now and folds as an eager one's ids do.
+                // base-order gather) while reads stream through the plan. So
+                // are a located run's ids when the caller only counts or
+                // windows the view, nothing else restricts it and nothing
+                // residual is left: its width is the count, and a window
+                // reads only its own rows. Any other lazy resolution is read
+                // now and folds as an eager one's ids do.
                 let defer = serve.is_some()
                     || (need.counts_or_windows()
                         && keep_serve
