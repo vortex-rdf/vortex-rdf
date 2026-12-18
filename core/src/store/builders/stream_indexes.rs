@@ -1,10 +1,10 @@
 //! The index side of the out-of-core build: each requested family's
 //! `(term ranks, row id)` entries spilled as the quad merge assigns row ids,
 //! then streamed off their own merger as native components after the quad
-//! chunks, each rank spelled as the layout's term (a dictionary code, or the
-//! term's string) only as a child chunk is built. A family's merger opens at
-//! its child's first pull, so its runs are read only while that child is
-//! written. The entries hold their ranks at the build's width
+//! chunks, a child chunk's ranks spelled as the layout's terms (dictionary
+//! codes, or the terms' strings) all at once as it is built. A family's
+//! merger opens at its child's first pull, so its runs are read only while
+//! that child is written. The entries hold their ranks at the build's width
 //! ([`EntryRank`]): `u32`s while every rank fits one.
 
 use super::BuildSizes;
@@ -153,12 +153,12 @@ impl<E: IndexEntry> LazyMerger<E> {
 }
 
 /// The indexed pipeline's first pass and its index children: run a merge of
-/// `runs` to the end while the spillers
-/// of the families `indexes` requests take each quad's ranks, then stream
-/// each family's child off its merger ([`merger_components`]), every rank
-/// spelled as `V` by `decode` (a dictionary code, or the term's string). The
-/// merge yields each distinct quad once, so its row ids number the
-/// deduplicated rows. `sizes` gives the run capacity, the fan-in and the
+/// `runs` to the end while the spillers of the families `indexes` requests
+/// take each quad's ranks, then stream each family's child off its merger
+/// ([`merger_components`]), each chunk's ranks spelled as `V` by one call of
+/// `spell`, one `V` a rank in order (a dictionary code, or the term's
+/// string). The merge yields each distinct quad once, so its row ids number
+/// the deduplicated rows. `sizes` gives the run capacity, the fan-in and the
 /// child chunk size, `width` the bytes the entries hold each rank in (in
 /// memory as in their runs); `runs` stays readable for the quad chunks' own
 /// merge.
@@ -168,14 +168,14 @@ pub(super) fn merge_feeding_indexes<V>(
     sizes: BuildSizes,
     width: RankWidth,
     indexes: &[IndexType],
-    decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
+    spell: impl Fn(&[Rank]) -> Result<Vec<V>> + Clone + Send + 'static,
 ) -> Result<Vec<ChildStream>>
 where
     V: TermColumn + Send + 'static,
 {
     match width {
-        RankWidth::Four => merge_feeding::<u32, V>(runs, guard, sizes, indexes, decode),
-        RankWidth::Eight => merge_feeding::<u64, V>(runs, guard, sizes, indexes, decode),
+        RankWidth::Four => merge_feeding::<u32, V>(runs, guard, sizes, indexes, spell),
+        RankWidth::Eight => merge_feeding::<u64, V>(runs, guard, sizes, indexes, spell),
     }
 }
 
@@ -185,7 +185,7 @@ fn merge_feeding<R: EntryRank, V>(
     guard: &Arc<TempRunsGuard>,
     sizes: BuildSizes,
     indexes: &[IndexType],
-    decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
+    spell: impl Fn(&[Rank]) -> Result<Vec<V>> + Clone + Send + 'static,
 ) -> Result<Vec<ChildStream>>
 where
     V: TermColumn + Send + 'static,
@@ -209,34 +209,22 @@ where
         spillers.finish(sizes.fan_in)?,
         sizes.chunk_rows,
         guard,
-        decode,
+        spell,
     )
-}
-
-/// A copy key's four ranks spelled as `V`.
-fn decode_key<R: EntryRank, V>(
-    decode: &impl Fn(Rank) -> Result<V>,
-    key: &[R; 4],
-) -> Result<[V; 4]> {
-    Ok([
-        decode(key[0].widen())?,
-        decode(key[1].widen())?,
-        decode(key[2].widen())?,
-        decode(key[3].widen())?,
-    ])
 }
 
 /// Each family's child as a [`ChildStream`] whose source streams its chunks
 /// off its runs' merger ([`LazyMerger`]) in windows of `chunk_size` entries,
-/// never materialized and not in lockstep with the quad stream; `decode`
-/// spells each window's ranks as `V`. Each child's empty chunk, built by the
-/// same chunk builder over no entries, gives the child its dtype. Every pull
-/// holds the run guard, so the run files outlive their readers.
+/// never materialized and not in lockstep with the quad stream; `spell`
+/// spells each window's ranks as `V` at once. Each child's empty chunk,
+/// built by the same chunk builder over no entries, gives the child its
+/// dtype. Every pull holds the run guard, so the run files outlive their
+/// readers.
 fn merger_components<R: EntryRank, V>(
     runs: IndexRuns<R>,
     chunk_size: usize,
     guard: &Arc<TempRunsGuard>,
-    decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
+    spell: impl Fn(&[Rank]) -> Result<Vec<V>> + Clone + Send + 'static,
 ) -> Result<Vec<ChildStream>>
 where
     V: TermColumn + Send + 'static,
@@ -246,13 +234,24 @@ where
         for (family, runs) in [(CopyFamily::Posg, posg), (CopyFamily::Ospg, ospg)] {
             let empty = copy_child_chunk::<V>(family, &[])?;
             let mut merger = LazyMerger::new(runs);
-            let decode = decode.clone();
+            let spell = spell.clone();
             let pull = pull_fn(guard, move |n| {
                 chunk_of(merger.next_batch(n)?, |entries| {
-                    let keys = entries
+                    let ranks: Vec<Rank> = entries
                         .iter()
-                        .map(|(key, rid)| Ok((CopyKey(decode_key(&decode, key)?), *rid)))
-                        .collect::<Result<Vec<_>>>()?;
+                        .flat_map(|(key, _)| key.map(R::widen))
+                        .collect();
+                    let mut terms = spell(&ranks)?;
+                    let keys: Vec<_> = entries
+                        .iter()
+                        .zip(terms.chunks_exact_mut(4))
+                        .map(|(&(_, rid), key)| {
+                            (
+                                CopyKey(std::array::from_fn(|i| std::mem::take(&mut key[i]))),
+                                rid,
+                            )
+                        })
+                        .collect();
                     copy_child_chunk(family, &keys)
                 })
             });
@@ -265,20 +264,27 @@ where
         for (family, runs) in [(RefFamily::Object, o), (RefFamily::Predicate, p)] {
             let empty = ref_child_chunk::<V>(&[], graphs)?;
             let mut merger = LazyMerger::new(runs);
-            let decode = decode.clone();
+            let spell = spell.clone();
             let pull = pull_fn(guard, move |n| {
                 chunk_of(merger.next_batch(n)?, |entries| {
-                    let rows = entries
-                        .iter()
-                        .map(|&(rank, rid, graph)| {
-                            let graph = if graphs {
-                                decode(graph.widen())?
-                            } else {
-                                V::default()
-                            };
-                            Ok((decode(rank.widen())?, rid, graph))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    // The entries' key ranks, then their graphs' if the child
+                    // records them.
+                    let mut ranks: Vec<Rank> = entries.iter().map(|e| e.0.widen()).collect();
+                    if graphs {
+                        ranks.extend(entries.iter().map(|e| e.2.widen()));
+                    }
+                    let mut keys = spell(&ranks)?;
+                    let graph_terms = if graphs {
+                        keys.split_off(entries.len())
+                    } else {
+                        vec![V::default(); entries.len()]
+                    };
+                    let rows: Vec<_> = keys
+                        .into_iter()
+                        .zip(entries)
+                        .zip(graph_terms)
+                        .map(|((key, &(_, rid, _)), graph)| (key, rid, graph))
+                        .collect();
                     ref_child_chunk(&rows, graphs)
                 })
             });
@@ -419,7 +425,7 @@ mod tests {
                 sizes,
                 width,
                 &[IndexType::SecondaryByReference],
-                |rank| Ok(rank.to_string()),
+                |ranks| Ok(ranks.iter().map(Rank::to_string).collect()),
             )
             .unwrap();
             assert_eq!(children.len(), 2);

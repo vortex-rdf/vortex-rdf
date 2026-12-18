@@ -9,13 +9,10 @@
 //!
 //! [`TermDictionary`]: super::TermDictionary
 
-use vortex_array::arrays::VarBinViewArray;
-use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_fsst::FSSTArray;
 
 use super::sample::TermCompressor;
 use crate::error::Result;
-use crate::session::VORTEX_SESSION;
 
 /// Where a [`WindowBuilder`] puts each window it compressed, in order.
 pub(crate) trait WindowSink {
@@ -98,16 +95,7 @@ impl<S: WindowSink> WindowBuilder<S> {
 
     /// The filling window, compressed and handed to the sink.
     fn compress_window(&mut self) -> Result<()> {
-        let mut start = 0;
-        let text = &self.text;
-        let terms = VarBinViewArray::from_iter_str(self.ends.iter().map(|&end| {
-            let term = &text[start..end];
-            start = end;
-            term
-        }))
-        .into_array();
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let window = self.compressor.compress(&terms, &mut ctx)?;
+        let window = self.compressor.compress_joined(&self.text, &self.ends)?;
         self.lens.push(self.ends.len());
         self.text.clear();
         self.ends.clear();

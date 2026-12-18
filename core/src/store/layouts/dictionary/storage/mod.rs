@@ -469,42 +469,74 @@ pub(super) struct FsstTerms {
     samples: OnceLock<SearchSamples>,
 }
 
+/// `array`'s code offsets as `u32`s, so a term's codes are a slice index:
+/// 32-bit offsets (`u32` or `i32`) are viewed in place, any other width is
+/// converted into a copy, and one a `u32` cannot hold (past 4 GiB of codes,
+/// or negative) is a `Deserialization` error naming it. 32-bit ones are
+/// viewed as written: store files are trusted, and a negative `i32` offset,
+/// which no writer produces, panics its term's read at the slice's bounds
+/// check.
+pub(crate) fn fsst_code_offsets(array: &FSSTArray) -> Result<Buffer<u32>> {
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let offsets = array
+        .codes_offsets()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let refused = |offset: &dyn std::fmt::Display| {
+        VortexRdfError::Deserialization(format!(
+            "an FSST term chunk's code offset {offset} does not fit a u32"
+        ))
+    };
+    // A foreign writer may store the offsets in any integer width. The macro
+    // covers every width, so the conversion cannot fail in its narrower arms
+    // and is the identity in its `u32` arm (never reached).
+    #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
+    let offsets: Buffer<u32> = match offsets.ptype() {
+        PType::U32 => offsets.to_buffer::<u32>(),
+        PType::I32 => offsets.reinterpret_cast(PType::U32).to_buffer::<u32>(),
+        ptype => match_each_integer_ptype!(ptype, |O| {
+            offsets
+                .as_slice::<O>()
+                .iter()
+                .map(|&o| u32::try_from(o).map_err(|_| refused(&o)))
+                .collect::<Result<_>>()?
+        }),
+    };
+    Ok(offsets)
+}
+
+/// The room a scratch needs to decode a term of `codes` FSST codes: each
+/// expanded at [`FSST_SYMBOL_LEN`] bytes, plus [`FSST_DECODE_HEADROOM`].
+fn decoded_room(codes: usize) -> usize {
+    codes * FSST_SYMBOL_LEN + FSST_DECODE_HEADROOM
+}
+
+/// `codes`, one term's FSST codes under `table`'s symbol table, decoded into
+/// `scratch`, whose bytes it returns. The scratch is first grown to the
+/// codes' [`decoded_room`], and to at least [`SCRATCH_SEED_BYTES`].
+pub(crate) fn fsst_decode_into<'a>(
+    table: &FSSTArray,
+    codes: &[u8],
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    scratch.clear();
+    scratch.reserve(decoded_room(codes.len()).max(SCRATCH_SEED_BYTES));
+    let n = table
+        .decompressor()
+        .decompress_into(codes, scratch.spare_capacity_mut());
+    // SAFETY: `decompress_into` initialized the first `n` bytes.
+    unsafe {
+        scratch.set_len(n);
+    }
+    &scratch[..n]
+}
+
 impl FsstTerms {
-    /// The chunk `array`, its code offsets unpacked. Offsets of another width
-    /// are converted, and one a `u32` cannot hold (past 4 GiB of codes, or
-    /// negative) is a `Deserialization` error naming it. 32-bit ones are
-    /// viewed as written: store files are trusted, and a negative `i32`
-    /// offset, which no writer produces, panics its term's read at the
-    /// slice's bounds check.
+    /// The chunk `array`, its code offsets unpacked ([`fsst_code_offsets`]).
     fn new(array: FSSTArray) -> Result<Self> {
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let offsets = array
-            .codes_offsets()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)?;
-        let refused = |offset: &dyn std::fmt::Display| {
-            VortexRdfError::Deserialization(format!(
-                "an FSST term chunk's code offset {offset} does not fit a u32"
-            ))
-        };
-        // A foreign writer may store the offsets in any integer width. The
-        // macro covers every width, so the conversion cannot fail in its
-        // narrower arms and is the identity in its `u32` arm (never reached).
-        #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
-        let offsets: Buffer<u32> = match offsets.ptype() {
-            PType::U32 => offsets.to_buffer::<u32>(),
-            PType::I32 => offsets.reinterpret_cast(PType::U32).to_buffer::<u32>(),
-            ptype => match_each_integer_ptype!(ptype, |O| {
-                offsets
-                    .as_slice::<O>()
-                    .iter()
-                    .map(|&o| u32::try_from(o).map_err(|_| refused(&o)))
-                    .collect::<Result<_>>()?
-            }),
-        };
         Ok(Self {
+            offsets: fsst_code_offsets(&array)?,
             array,
-            offsets,
             samples: OnceLock::new(),
         })
     }
@@ -520,32 +552,19 @@ impl FsstTerms {
             .then(|| self.samples.get_or_init(|| SearchSamples::new(self.len())))
     }
 
-    /// Term `i` decoded into `scratch`, whose bytes it returns. The scratch is
-    /// first grown to the term's codes expanded at [`FSST_SYMBOL_LEN`] bytes
-    /// each plus [`FSST_DECODE_HEADROOM`], and to at least
-    /// [`SCRATCH_SEED_BYTES`].
+    /// Term `i` decoded into `scratch`, whose bytes it returns
+    /// ([`fsst_decode_into`]).
     fn decode_into<'a>(&self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(TermDecompressed);
         let (start, end) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
         let codes = &self.array.codes_bytes()[start..end];
-        scratch.clear();
-        let needed = codes.len() * FSST_SYMBOL_LEN + FSST_DECODE_HEADROOM;
         observe!(
-            when scratch.capacity() < needed,
+            when scratch.capacity() < decoded_room(codes.len()),
             ScratchGrown {
                 fresh: scratch.capacity() == 0
             }
         );
-        scratch.reserve(needed.max(SCRATCH_SEED_BYTES));
-        let n = self
-            .array
-            .decompressor()
-            .decompress_into(codes, scratch.spare_capacity_mut());
-        // SAFETY: `decompress_into` initialized the first `n` bytes.
-        unsafe {
-            scratch.set_len(n);
-        }
-        &scratch[..n]
+        fsst_decode_into(&self.array, codes, scratch)
     }
 }
 

@@ -178,6 +178,20 @@ impl TermCompressor {
     pub(crate) fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<FSSTArray> {
         Ok((self.compress)(array, ctx)?)
     }
+
+    /// The terms `text` holds end to end, each ending where `ends` says,
+    /// FSST-compressed into one array: a dictionary window, or a block of a
+    /// build's block store.
+    pub(crate) fn compress_joined(&self, text: &str, ends: &[usize]) -> Result<FSSTArray> {
+        let mut start = 0;
+        let terms = VarBinViewArray::from_iter_str(ends.iter().map(|&end| {
+            let term = &text[start..end];
+            start = end;
+            term
+        }))
+        .into_array();
+        self.compress(&terms, &mut VORTEX_SESSION.create_execution_ctx())
+    }
 }
 
 #[cfg(test)]

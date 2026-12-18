@@ -28,6 +28,8 @@
 //! | `granks.bin` | per batch, per rank within it, the term's global rank: `u64` |
 //! | `quads_ranked_N.bin` | a batch's run rewritten: four global ranks, W bytes each |
 //! | `dict_windows.bin` | the dictionary's FSST windows, each in Vortex's array serialization |
+//! | `term_blocks.bin` | a string layout's terms, 64 to an FSST block: terms `u32`, offsets `u32` each, codes |
+//! | `term_blocks_index.bin` | where each term block starts, then where the last ends: `u64` |
 //!
 //! A merge reads at most the build's fan-in of runs at once
 //! ([`DEFAULT_FAN_IN`](super::DEFAULT_FAN_IN)). A build that spills more

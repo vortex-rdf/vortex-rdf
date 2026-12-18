@@ -23,10 +23,11 @@
 //! are spelled back from. The interner holds them within the term share of
 //! the build's memory budget: past it, the terms close in batches
 //! ([`batches`](super::batches)) and the build freezes them together, its
-//! dictionary's windows spilled, so no cap binds a build's distinct terms
-//! short of its disk.
+//! dictionary's windows spilled or its terms in a block store the ranks are
+//! spelled back from, so no cap binds a build's distinct terms short of its
+//! disk.
 
-use super::batches::{BatchTerms, Batches, FrozenBatches, batch_full};
+use super::batches::{BatchTerms, Batches, BlockStore, FrozenBatches, batch_full};
 use super::budget::MemoryPlan;
 use super::interner::TermInterner;
 use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
@@ -48,7 +49,7 @@ use crate::debug;
 use futures::{Stream, StreamExt, stream};
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
@@ -128,8 +129,69 @@ enum Encoding {
     },
     Strings {
         layout: LayoutStrategy,
-        terms: Arc<[Box<str>]>,
+        terms: TermSource,
     },
+}
+
+/// Where a string-layout build spells its ranks back: the sorted terms of
+/// one batch, in memory, or the block store of several.
+#[derive(Clone)]
+enum TermSource {
+    Resident(Arc<[Box<str>]>),
+    Blocks(Arc<Mutex<BlockStore>>),
+}
+
+impl TermSource {
+    /// The terms there are.
+    fn len(&self) -> u64 {
+        match self {
+            TermSource::Resident(terms) => terms.len() as u64,
+            TermSource::Blocks(store) => lock(store).len(),
+        }
+    }
+
+    /// The terms of `ranks`, in their order.
+    fn terms(&self, ranks: &[Rank]) -> Result<Vec<String>> {
+        match self {
+            TermSource::Resident(terms) => ranks.iter().map(|&r| term_of_rank(terms, r)).collect(),
+            TermSource::Blocks(store) => lock(store).terms(ranks),
+        }
+    }
+
+    /// The quads of `ranks`, their terms spelled: resident terms one rank
+    /// at a time, the block store's all of a chunk's ranks at once, so it
+    /// reads each block they fall in once.
+    fn quads(&self, ranks: &[[Rank; 4]]) -> Result<Vec<RawQuad>> {
+        match self {
+            TermSource::Resident(terms) => ranks
+                .iter()
+                .map(|&[s, p, o, g]| {
+                    Ok(RawQuad {
+                        s: term_of_rank(terms, s)?,
+                        p: term_of_rank(terms, p)?,
+                        o: term_of_rank(terms, o)?,
+                        g: term_of_rank(terms, g)?,
+                    })
+                })
+                .collect(),
+            TermSource::Blocks(store) => {
+                let mut terms = lock(store).terms(ranks.as_flattened())?.into_iter();
+                let mut quads = Vec::with_capacity(ranks.len());
+                while let (Some(s), Some(p), Some(o), Some(g)) =
+                    (terms.next(), terms.next(), terms.next(), terms.next())
+                {
+                    quads.push(RawQuad { s, p, o, g });
+                }
+                Ok(quads)
+            }
+        }
+    }
+}
+
+/// The block store, locked. A spelling that panicked left no half-made
+/// state: every block read seeks first, and the cache holds whole blocks.
+fn lock(store: &Mutex<BlockStore>) -> std::sync::MutexGuard<'_, BlockStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Encoding {
@@ -143,9 +205,22 @@ impl Encoding {
             },
             layout => Encoding::Strings {
                 layout,
-                terms: Arc::from(sorted),
+                terms: TermSource::Resident(Arc::from(sorted)),
             },
         })
+    }
+
+    /// `layout`'s encoding of the terms of a build of several batches.
+    fn of_batches(layout: LayoutStrategy, terms: BatchTerms) -> Self {
+        match terms {
+            BatchTerms::Dictionary(dict) => Encoding::Codes {
+                dict: BuiltDict::Spilled(dict),
+            },
+            BatchTerms::Blocks(store) => Encoding::Strings {
+                layout,
+                terms: TermSource::Blocks(Arc::new(Mutex::new(store))),
+            },
+        }
     }
 
     fn strategy(&self) -> LayoutStrategy {
@@ -156,10 +231,10 @@ impl Encoding {
     }
 
     /// The build's distinct terms.
-    fn terms(&self) -> usize {
+    fn terms(&self) -> u64 {
         match self {
             Encoding::Strings { terms, .. } => terms.len(),
-            Encoding::Codes { dict } => dict.len(),
+            Encoding::Codes { dict } => dict.len() as u64,
         }
     }
 
@@ -181,18 +256,7 @@ impl Encoding {
                 dictionary::build_code_chunk(&codes, 0..n, true)
             }
             Encoding::Strings { layout, terms } => {
-                let quads = ranks
-                    .iter()
-                    .map(|&[s, p, o, g]| {
-                        Ok(RawQuad {
-                            s: term_of_rank(terms, s)?,
-                            p: term_of_rank(terms, p)?,
-                            o: term_of_rank(terms, o)?,
-                            g: term_of_rank(terms, g)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                build_struct_array(&quads, *layout, true)
+                build_struct_array(&terms.quads(ranks)?, *layout, true)
             }
         }
     }
@@ -290,12 +354,7 @@ pub(crate) async fn build_chunk_stream(
     } else {
         let FrozenBatches { terms, runs, width } =
             batches.freeze(terms, spiller, layout, sizes, &guard)?;
-        let encoding = match terms {
-            BatchTerms::Dictionary(dict) => Encoding::Codes {
-                dict: BuiltDict::Spilled(dict),
-            },
-        };
-        (encoding, runs, width)
+        (Encoding::of_batches(layout, terms), runs, width)
     };
     log::debug!(
         "[SortedStreamBuilder] Ranked {} terms in {:?}",
@@ -313,14 +372,17 @@ pub(crate) async fn build_chunk_stream(
         match &encoding {
             Encoding::Codes { dict } => {
                 let dict = dict.clone();
-                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |rank| {
-                    code_of_rank(&dict, rank)
+                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |ranks| {
+                    ranks
+                        .iter()
+                        .map(|&rank| code_of_rank(&dict, rank))
+                        .collect()
                 })?
             }
             Encoding::Strings { terms, .. } => {
-                let terms = Arc::clone(terms);
-                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |rank| {
-                    term_of_rank(&terms, rank)
+                let terms = terms.clone();
+                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |ranks| {
+                    terms.terms(ranks)
                 })?
             }
         }

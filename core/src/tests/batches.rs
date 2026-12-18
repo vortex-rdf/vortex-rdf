@@ -142,6 +142,60 @@ async fn dictionary_files_are_the_same_in_one_batch_or_many() {
     assert_eq!(built_rows(many).await, built_rows(one).await);
 }
 
+/// Every quad of the string-layout store `built` makes, in order, as its
+/// row chunks decode.
+async fn built_quads(built: BuiltArray) -> Vec<crate::store::SharedQuad> {
+    decoded_chunks(&VortexRdfStore::from_built(built).unwrap(), 16).await
+}
+
+/// A string-layout build whose terms span batches spells them back from
+/// its block store and writes the store one batch writes: under both
+/// string layouts and every index set, whether its ranks spill in four
+/// bytes or in eight, and whether its merges open every run or two at a
+/// time. Its built array holds the one batch's quads.
+#[tokio::test]
+async fn string_layout_files_are_the_same_in_one_batch_or_many() {
+    let share = cost_of(&batch_quads()[..4]);
+    for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
+        for indexes in index_sets() {
+            let one = raw_stream(batch_quads());
+            let want = store_bytes_from(one, layout, indexes.clone(), sizes(DEFAULT_FAN_IN)).await;
+            for fan_in in [DEFAULT_FAN_IN, 2] {
+                for forced in [None, Some(RankWidth::Eight)] {
+                    let _width = forced.map(ForcedRankWidth::set);
+                    let _share = ForcedTermShare::set(share);
+                    let rec = Recorder::start();
+                    let many = raw_stream(batch_quads());
+                    let got = store_bytes_from(many, layout, indexes.clone(), sizes(fan_in)).await;
+                    let batches = closed(&rec).len();
+                    let case = format!(
+                        "{layout:?}, {indexes:?}: fan-in {fan_in}, forced width {forced:?}"
+                    );
+                    assert!(batches >= 10, "{case}: {batches} batches");
+                    assert!(got == want, "{case}");
+                }
+            }
+        }
+
+        let build = |quads| {
+            sorted_stream::build_array(
+                raw_stream(quads),
+                layout,
+                ALL_INDEX_TYPES.to_vec(),
+                sizes(2),
+            )
+        };
+        let one = build(batch_quads()).await.unwrap();
+        let _share = ForcedTermShare::set(share);
+        let many = build(batch_quads()).await.unwrap();
+        assert_eq!(
+            built_quads(many).await,
+            built_quads(one).await,
+            "{layout:?}"
+        );
+    }
+}
+
 /// A batch closes after the quad that brings its cost to the share, and
 /// not before: under what the first three quads' terms cost, the first
 /// batch holds exactly those terms.
@@ -336,42 +390,51 @@ async fn the_term_merge_opens_at_most_fan_in_runs() {
 }
 
 /// A batched build deletes each batch's files once it has read them: what
-/// it hands the writer is the dictionary's windows and the runs the writer
-/// reads, and once the store is written its run directory is gone.
+/// it hands the writer is the terms where its layout reads them (the
+/// dictionary's windows, or the string layouts' block store) and the runs
+/// the writer reads, and once the store is written its run directory is
+/// gone.
 #[tokio::test]
 async fn a_batched_build_leaves_no_spill_files() {
     let _share = ForcedTermShare::set(cost_of(&batch_quads()[..4]));
-    let rec = Recorder::start();
-    let built = sorted_stream::build_chunk_stream(
-        raw_stream(batch_quads()),
-        LAYOUT,
-        ALL_INDEX_TYPES.to_vec(),
-        sizes(2),
-        None,
-    )
-    .await
-    .unwrap();
-    let batches = closed(&rec).len();
-    assert!(batches >= 10, "{batches} batches");
-    let dir = last_spill_dir(&rec);
-    let left: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        left.iter().any(|name| name == "dict_windows.bin"),
-        "{left:?}"
-    );
-    let read = ["terms_", "rank_of_", "granks", "quads_run_"];
-    assert!(
-        !left
-            .iter()
-            .any(|name| read.iter().any(|prefix| name.starts_with(prefix))),
-        "{left:?}"
-    );
-    let mut bytes = Vec::new();
-    crate::io::write::built_stream_to_vortex_writer(built, &mut bytes)
+    let blocks = &["term_blocks.bin", "term_blocks_index.bin"][..];
+    for (layout, kept) in [
+        (LayoutStrategy::Dictionary, &["dict_windows.bin"][..]),
+        (LayoutStrategy::Default, blocks),
+        (LayoutStrategy::TypedObject, blocks),
+    ] {
+        let rec = Recorder::start();
+        let built = sorted_stream::build_chunk_stream(
+            raw_stream(batch_quads()),
+            layout,
+            ALL_INDEX_TYPES.to_vec(),
+            sizes(2),
+            None,
+        )
         .await
         .unwrap();
-    assert!(!dir.exists(), "{} is left", dir.display());
+        let batches = closed(&rec).len();
+        assert!(batches >= 10, "{layout:?}: {batches} batches");
+        let dir = last_spill_dir(&rec);
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            kept.iter().all(|file| left.iter().any(|name| name == file)),
+            "{layout:?}: {left:?}"
+        );
+        let read = ["terms_", "rank_of_", "granks", "quads_run_"];
+        assert!(
+            !left
+                .iter()
+                .any(|name| read.iter().any(|prefix| name.starts_with(prefix))),
+            "{layout:?}: {left:?}"
+        );
+        let mut bytes = Vec::new();
+        crate::io::write::built_stream_to_vortex_writer(built, &mut bytes)
+            .await
+            .unwrap();
+        assert!(!dir.exists(), "{layout:?}: {} is left", dir.display());
+    }
 }

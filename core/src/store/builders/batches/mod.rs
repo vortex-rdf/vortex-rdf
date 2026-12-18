@@ -6,9 +6,11 @@
 //! starts over. A build that never closes a batch takes the single-batch
 //! path; one that closes any freezes them together ([`Batches::freeze`]):
 //! their term files merge into global ranks
-//! ([`merge_terms`](term_merge::merge_terms)) as the dictionary's windows
-//! are built and spilled, then each batch's runs are rewritten in those
-//! ranks ([`rewrite_batch`](rewrite::rewrite_batch)).
+//! ([`merge_terms`](term_merge::merge_terms)) as the terms are written
+//! where the layout reads them, the Dictionary layout's dictionary windows
+//! spilled or the string layouts' [block store](blocks), then each batch's
+//! runs are rewritten in those ranks
+//! ([`rewrite_batch`](rewrite::rewrite_batch)).
 
 use std::any::Any;
 use std::ops::Range;
@@ -24,16 +26,19 @@ use super::spill::TempRunsGuard;
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::store::layouts::LayoutStrategy;
-use crate::store::layouts::dictionary::sample::TermSample;
+use crate::store::layouts::dictionary::sample::{TermCompressor, TermSample};
 use crate::store::layouts::dictionary::spilled::{SpillWindows, SpilledDictionary};
 use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
 use crate::store::layouts::dictionary::windows::WindowBuilder;
 
+mod blocks;
 mod rewrite;
 mod term_merge;
 
+pub(crate) use blocks::BlockStore;
+use blocks::BlockStoreWriter;
 use rewrite::rewrite_batch;
-use term_merge::merge_terms;
+use term_merge::{GlobalRanks, merge_terms};
 
 /// The most terms a batch holds before it closes: a quad brings at most four
 /// new terms, so a batch closed after the quad that passes this limit
@@ -76,6 +81,40 @@ pub(crate) struct FrozenBatches {
 pub(crate) enum BatchTerms {
     /// The Dictionary layout's term dictionary, its windows spilled.
     Dictionary(Arc<SpilledDictionary>),
+    /// The string layouts' terms, in the block store their ranks are
+    /// spelled back from.
+    Blocks(BlockStore),
+}
+
+impl BatchTerms {
+    /// The terms of the `closed` batches under `dir`, merged into one byte
+    /// order `fan_in` runs at a time and compressed with `compressor` where
+    /// `layout` reads them, kept as long as `keep` is; beside them, each
+    /// batch's terms' global ranks.
+    fn merge(
+        layout: LayoutStrategy,
+        dir: &Path,
+        closed: &[ClosedBatch],
+        fan_in: usize,
+        compressor: TermCompressor,
+        keep: Arc<dyn Any + Send + Sync>,
+    ) -> Result<(Self, GlobalRanks)> {
+        match layout {
+            LayoutStrategy::Dictionary => {
+                let spill = SpillWindows::create(&dir.join("dict_windows.bin"))?;
+                let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, spill);
+                let ranks = merge_terms(dir, closed, fan_in, &mut windows)?;
+                let (spill, built) = windows.finish()?;
+                let dict = SpilledDictionary::from_spill(spill, built, keep)?;
+                Ok((BatchTerms::Dictionary(Arc::new(dict)), ranks))
+            }
+            LayoutStrategy::Default | LayoutStrategy::TypedObject => {
+                let mut blocks = BlockStoreWriter::create(dir, compressor)?;
+                let ranks = merge_terms(dir, closed, fan_in, &mut blocks)?;
+                Ok((BatchTerms::Blocks(blocks.finish(keep)?), ranks))
+            }
+        }
+    }
 }
 
 /// The batches a build has closed, their files under `dir`, and the FSST
@@ -147,11 +186,10 @@ impl Batches {
 
     /// Freeze a build that closed a batch: the open batch, if `terms` holds
     /// any, closed too; then every batch's terms merged into one byte order
-    /// and built into the dictionary, its windows spilled beside the runs
-    /// and kept as long as `guard`; then each batch's runs rewritten as
-    /// global ranks at the width the distinct terms take, and pre-merged
-    /// down to `sizes.fan_in` runs. The string layouts are an
-    /// `InvalidOperation`: their terms have no dictionary to rank into yet.
+    /// and written where `layout` reads them ([`BatchTerms::merge`]), beside
+    /// the runs and kept as long as `guard`; then each batch's runs
+    /// rewritten as global ranks at the width the distinct terms take, and
+    /// pre-merged down to `sizes.fan_in` runs.
     pub(crate) fn freeze(
         mut self,
         mut terms: TermInterner,
@@ -160,11 +198,6 @@ impl Batches {
         sizes: BuildSizes,
         guard: &Arc<TempRunsGuard>,
     ) -> Result<FrozenBatches> {
-        if layout != LayoutStrategy::Dictionary {
-            return Err(VortexRdfError::InvalidOperation(format!(
-                "a {layout:?} build past its term share is not supported"
-            )));
-        }
         if terms.len() > 0 {
             self.close(&mut terms, &mut spiller)?;
         }
@@ -178,12 +211,9 @@ impl Batches {
 
         let compressor = sample.train()?;
         drop(sample);
-        let spill = SpillWindows::create(&dir.join("dict_windows.bin"))?;
-        let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, spill);
-        let ranks = merge_terms(&dir, &closed, sizes.fan_in, &mut windows)?;
-        let (spill, built) = windows.finish()?;
         let keep: Arc<dyn Any + Send + Sync> = guard.clone();
-        let dict = SpilledDictionary::from_spill(spill, built, keep)?;
+        let (batch_terms, ranks) =
+            BatchTerms::merge(layout, &dir, &closed, sizes.fan_in, compressor, keep)?;
 
         // Every run that stores ranks from here on stores them at this width.
         let width = RankWidth::for_terms(ranks.len);
@@ -207,7 +237,7 @@ impl Batches {
             sizes.fan_in,
         )?;
         Ok(FrozenBatches {
-            terms: BatchTerms::Dictionary(Arc::new(dict)),
+            terms: batch_terms,
             runs,
             width,
         })
