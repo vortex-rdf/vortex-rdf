@@ -521,6 +521,21 @@ async fn unzoned_dict_child_point_reads_file_backed() {
 /// `<` term that does not close (a lone `<`, an IRI cut short, text past
 /// the `>`) clears it, the terms around the IRIs never do, and a dictionary
 /// with no IRI has it.
+/// A dictionary past 2^32 terms (#224) finds each index's window by the
+/// same arithmetic: by a shift for uniform power-of-two windows, by a search
+/// of the starts for uneven ones.
+#[test]
+fn chunk_starts_find_indices_past_u32_max() {
+    let uniform = ChunkStarts::new(vec![65_536; 70_000]);
+    assert_eq!(uniform.len(), 65_536 * 70_000);
+    assert_eq!(uniform.chunk_of((1 << 32) + 5), (65_536, 5));
+    assert_eq!(uniform.span(65_536), (1 << 32)..(1 << 32) + 65_536);
+    let uneven = ChunkStarts::new([3, 1 << 32, 2]);
+    assert_eq!(uneven.chunk_of((1 << 32) + 3), (2, 0));
+    assert_eq!(uneven.chunk_of((1 << 32) + 2), (1, (1 << 32) - 1));
+    assert_eq!(uneven.chunk_of(2), (0, 2));
+}
+
 #[test]
 fn a_build_records_whether_its_iris_are_bracketed() {
     let build = |extra: &[&str]| {

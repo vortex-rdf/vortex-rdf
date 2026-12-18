@@ -132,7 +132,59 @@ pub(crate) struct BuiltStream {
     pub(crate) quads_sorted: bool,
     /// The Dictionary layout's terms: the `dictionary` child, or the
     /// dictionary of the [`BuiltArray`] the stream is materialized into.
-    pub(crate) dict: Option<Arc<TermDictionary>>,
+    pub(crate) dict: Option<BuiltDict>,
+}
+
+/// The Dictionary layout's term dictionary as a build hands it on: in
+/// memory, or, from a build of several batches (#224), spilled window by
+/// window, which the writer streams back and an in-memory store reads in.
+#[derive(Clone)]
+pub(crate) enum BuiltDict {
+    Resident(Arc<TermDictionary>),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[expect(dead_code, reason = "a build of several batches spills its dictionary")]
+    Spilled(Arc<dictionary::spilled::SpilledDictionary>),
+}
+
+impl BuiltDict {
+    /// Its terms.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            BuiltDict::Resident(dict) => dict.len(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.len(),
+        }
+    }
+
+    /// The code of the term at `rank`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn code_at(&self, rank: usize) -> crate::store::schema::TermCode {
+        match self {
+            BuiltDict::Resident(dict) => dict.code_at(rank),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.code_at(rank),
+        }
+    }
+
+    /// The root's `dictionary` component.
+    pub(crate) fn to_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
+        match self {
+            BuiltDict::Resident(dict) => dict.to_write(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.to_write(),
+        }
+    }
+
+    /// The dictionary in memory: a spilled one read back.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn into_resident(self) -> Result<Arc<TermDictionary>> {
+        match self {
+            BuiltDict::Resident(dict) => Ok(dict),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.to_resident().map(Arc::new),
+        }
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

@@ -27,7 +27,8 @@ use super::runs::{QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
 use super::stream_indexes::merge_feeding_indexes;
 use super::{
-    BuildSizes, BuiltArray, BuiltStream, ChunkStream, VortexArrayBuilder, build_struct_array,
+    BuildSizes, BuiltArray, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
+    build_struct_array,
 };
 use crate::error::{Result, VortexRdfError};
 use crate::store::RawQuad;
@@ -44,7 +45,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
-use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 
 /// The out-of-core, globally sorted builder: an external merge sort, so a
@@ -106,7 +106,7 @@ pub(crate) async fn build_array(
     Ok(BuiltArray {
         array,
         components,
-        dict,
+        dict: dict.map(BuiltDict::into_resident).transpose()?,
     })
 }
 
@@ -115,7 +115,7 @@ pub(crate) async fn build_array(
 /// with each rank spelled back.
 enum Encoding {
     Codes {
-        dict: Arc<TermDictionary>,
+        dict: BuiltDict,
     },
     Strings {
         layout: LayoutStrategy,
@@ -130,9 +130,7 @@ impl Encoding {
     fn new(layout: LayoutStrategy, sorted: Vec<Box<str>>) -> Result<Self> {
         Ok(match layout {
             LayoutStrategy::Dictionary => Encoding::Codes {
-                dict: Arc::new(TermDictionary::from_sorted_column(
-                    VarBinViewArray::from_iter_str(sorted),
-                )?),
+                dict: BuiltDict::Resident(Arc::new(TermDictionary::from_sorted_terms(sorted)?)),
             },
             layout => Encoding::Strings {
                 layout,
@@ -183,10 +181,10 @@ impl Encoding {
     }
 
     /// The dictionary that rides beside the chunks for the serializer.
-    fn dict(&self) -> Option<Arc<TermDictionary>> {
+    fn dict(&self) -> Option<BuiltDict> {
         match self {
             Encoding::Strings { .. } => None,
-            Encoding::Codes { dict } => Some(Arc::clone(dict)),
+            Encoding::Codes { dict } => Some(dict.clone()),
         }
     }
 }
@@ -208,7 +206,7 @@ fn rank_position(rank: Rank, terms: usize) -> Result<usize> {
 }
 
 /// The dictionary code of the term of `rank`.
-fn code_of_rank(dict: &TermDictionary, rank: Rank) -> Result<TermCode> {
+fn code_of_rank(dict: &BuiltDict, rank: Rank) -> Result<TermCode> {
     Ok(dict.code_at(rank_position(rank, dict.len())?))
 }
 
@@ -283,7 +281,7 @@ pub(crate) async fn build_chunk_stream(
     } else {
         match &encoding {
             Encoding::Codes { dict } => {
-                let dict = Arc::clone(dict);
+                let dict = dict.clone();
                 merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |rank| {
                     code_of_rank(&dict, rank)
                 })?

@@ -50,7 +50,7 @@ impl BuiltArray {
             chunks: futures::stream::once(async move { Ok(array) }).boxed(),
             components,
             quads_sorted,
-            dict,
+            dict: dict.map(crate::store::builders::BuiltDict::Resident),
         })
     }
 }
