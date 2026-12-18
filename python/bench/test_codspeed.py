@@ -15,8 +15,7 @@ also keeps them honest.
 
 Where the two suites cannot correspond:
 
-* `mutate::*` has no Python counterpart — the bindings expose no add/delete.
-* `readback::toRdf_*` has none — there is no export API.
+* `readback::toRdf_*` has no Python counterpart — there is no export API.
 * `readpath::match_stream` has no exact counterpart: the bindings stream a
   match as quads (`iter_quads`), as string columns in chunks
   (`test_readpath_column_chunks`) or as code chunks (`test_pushdown_chunks`).
@@ -589,6 +588,72 @@ def test_pushdown_filter_codes_range(benchmark, numeric_store_path, residency, w
         list(memoryview(c).cast("Q")) for c in (passed, undecided)
     ]
     benchmark(calls if way == "calls" else one_call)
+
+
+# How each numeric datatype of `typed_numeric_store_paths` spells a value `v`:
+# the integer types as `v`, the decimal and double as `v / 100`, with two
+# decimals ("123.45") and in scientific notation ("1.2345E+02").
+NUMERIC_SPELLINGS = {
+    "integer": str,
+    "int": str,
+    "decimal": lambda v: f"{v // 100}.{v % 100:02d}",
+    "double": lambda v: f"{v / 100:.4E}",
+}
+
+
+@pytest.fixture(scope="session")
+def typed_numeric_store_paths(tmp_path_factory) -> dict[str, str]:
+    """For each datatype of `NUMERIC_SPELLINGS`, a Dictionary store of 4,096
+    distinct values of it, objects of one predicate: `(i * 7919) % 100000`
+    for subject `i`, distinct as 7,919 is prime to 100,000."""
+    root = tmp_path_factory.mktemp("codspeed-typed-numeric")
+    paths = {}
+    for datatype, spell in NUMERIC_SPELLINGS.items():
+        source = root / f"{datatype}.nt"
+        typed = f"<http://www.w3.org/2001/XMLSchema#{datatype}>"
+        source.write_text(
+            "".join(
+                f"<http://ex.org/s{i:08d}> <http://ex.org/value> "
+                f'"{spell(i * 7919 % 100000)}"^^{typed} .\n'
+                for i in range(4096)
+            ),
+            encoding="utf-8",
+        )
+        out = root / f"{datatype}.vortex"
+        serialize_rdf(str(source), str(out), layout="dictionary")
+        paths[datatype] = str(out)
+    return paths
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    ("datatype", "constant"),
+    [
+        ("integer", "500"),
+        ("int", "500"),
+        ("decimal", "500"),
+        ("double", "500"),
+        ("integer", "500.5"),
+    ],
+    ids=["integer", "int", "decimal", "double", "integer-vs-decimal"],
+)
+def test_pushdown_filter_codes_numeric(
+    benchmark, typed_numeric_store_paths, datatype, constant
+):
+    """`?x < c` over the 4,096 literals of a store of one numeric datatype,
+    each read once: `xsd:integer`, `xsd:int`, `xsd:decimal` and `xsd:double`
+    spellings against the integer `500`, and `xsd:integer` spellings against
+    the decimal `500.5`. BSBM's numbers are all `xsd:integer`, compared with
+    integers (`test_pushdown_filter_codes_range`)."""
+    from vortex_rdf import U64Column
+
+    term_dict = VortexRdfStore(typed_numeric_store_paths[datatype]).term_dict()
+    lo, hi = term_dict.prefix_range('"')
+    codes = U64Column(range(lo, hi))
+    passed, undecided = term_dict.filter_codes("num_lt", constant, codes)
+    assert len(codes) == 4096 and 0 < len(passed) < len(codes)
+    assert len(undecided) == 0
+    benchmark(lambda: term_dict.filter_codes("num_lt", constant, codes))
 
 
 @pytest.mark.benchmark

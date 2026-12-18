@@ -16,12 +16,12 @@ public final class Fixture {
 	public static final Map<String, Long> MATCHES = Map.of("S", 11L, "P", 16L, "O", 2L, "SP", 1L, "PO", 1L, "SPO",
 			1L, "G", 47L, "SPOG", 1L, "full", 512L);
 
-	private static final String[] FILES = { "quads.nq", "triples.nt", "probes.tsv", "fresh.nt", "prefix.nq" };
+	private static final String[] FILES = { "quads.nq", "triples.nt", "probes.tsv" };
 
 	private Fixture() {
 	}
 
-	/** Copy the fixture into {@code dir}, with an empty {@code empty.nt} beside it. */
+	/** Copy the fixture into {@code dir}. */
 	public static WorkerFiles extract(Path dir) throws IOException {
 		Files.createDirectories(dir);
 		for (String name : FILES) {
@@ -32,8 +32,6 @@ public final class Fixture {
 				Files.copy(in, dir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
 			}
 		}
-		Files.writeString(dir.resolve("empty.nt"), "");
-		return new WorkerFiles(dir.resolve("quads.nq"), dir.resolve("triples.nt"), dir.resolve("probes.tsv"),
-				dir.resolve("fresh.nt"), dir.resolve("prefix.nq"), dir.resolve("empty.nt"));
+		return new WorkerFiles(dir.resolve("quads.nq"), dir.resolve("triples.nt"), dir.resolve("probes.tsv"));
 	}
 }

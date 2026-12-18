@@ -74,7 +74,7 @@ fn check_batch_rows(batch_rows: usize) -> PyResult<()> {
 ///
 /// The Python bindings are read-only: stores are built with `serialize_rdf`
 /// (file to file), then opened and queried. There is no in-memory build, RDF
-/// export, membership test or mutation.
+/// export or membership test.
 #[pyclass(frozen, module = "vortex_rdf._native")]
 pub struct VortexRdfStore {
     /// Handed to each read by pointer: a read's future owns what it reads

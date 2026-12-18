@@ -3,18 +3,17 @@
 //! residual-equality paths (slice compares over canonical code columns,
 //! encoded-search point reads otherwise, view compares for strings),
 //! `residual` the residual compare that tries them before its mask scan, and
-//! `gather` the tombstone-aware gather of a selection's rows. On file,
-//! `file_exprs` builds the pushed-down filters, `file_scans` drives row scans
-//! and maps a [`RowSelection`] onto vortex's scan knobs, `file_filter`
-//! evaluates a filter split by split and computes statistics-only pruning
-//! envelopes, `subject_runs` locates runs of the sorted subject column,
-//! `read_plan` chooses how an exact selection's rows are read, and
-//! `file_reads` reads them by id through the file's cached chunk probes,
-//! and `column_reads` one chunked column's codes at positions. A
-//! fold that may stop at its first matches, on either side, cuts its rows
-//! into the growing pieces of `pieces`. The
-//! point-read paths on both sides decline above a selection width to the
-//! vectorized pipeline. The row-set algebra itself is in
+//! `gather` the gather of a selection's rows. On file, `file_exprs` builds
+//! the pushed-down filters, `file_scans` drives row scans and maps a
+//! [`RowSelection`] onto vortex's scan knobs, `file_filter` evaluates a
+//! filter split by split and computes statistics-only pruning envelopes,
+//! `subject_runs` locates runs of the sorted subject column, `read_plan`
+//! chooses how an exact selection's rows are read, and `file_reads` reads
+//! them by id through the file's cached chunk probes, and `column_reads` one
+//! chunked column's codes at positions. A fold that may stop at its first
+//! matches, on either side, cuts its rows into the growing pieces of
+//! `pieces`. The point-read paths on both sides decline above a selection
+//! width to the vectorized pipeline. The row-set algebra itself is in
 //! [`selection`](super::view::selection).
 //!
 //! [`RowSelection`]: super::view::selection::RowSelection

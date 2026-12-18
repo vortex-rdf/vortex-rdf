@@ -8,7 +8,6 @@
 use std::ops::Range;
 
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 
 use crate::error::Result;
 use crate::observe::observe;
@@ -36,9 +35,9 @@ const POINT_IDS_PER_SPLIT: u64 = 16;
 
 /// How the rows of an exact file selection are read, cheapest first.
 pub(crate) enum ExactRead {
-    /// Point by point through the chunk probes, at these live rows.
+    /// Point by point through the chunk probes, at these rows.
     Points(Vec<RowId>),
-    /// Taken at these live ids.
+    /// Taken at these ids.
     Take(Buffer<RowId>),
     /// By the pending filter's masks first, then the rows they keep
     /// ([`MaskedRead`]): a filter of code equalities over columns that all
@@ -65,28 +64,22 @@ pub(crate) fn point_readable(
 }
 
 impl ExactRead {
-    /// The read of `columns` at `selection`, exact, with `filter` pending and
-    /// `deleted` tombstoned, as [`ReadKind::of`] chooses it, with the live
-    /// rows a read by id needs. An id list taken with nothing tombstoned is
-    /// taken at its own buffer.
+    /// The read of `columns` at `selection`, exact, with `filter` pending,
+    /// as [`ReadKind::of`] chooses it, with the rows a read by id needs. An
+    /// id list taken is taken at its own buffer.
     pub(crate) fn of(
         file: &NativeStoreFile,
         columns: &[&str],
         filter: Option<&PushedFilter>,
         selection: &RowSelection,
-        deleted: Option<&Mask>,
     ) -> Result<Self> {
         observe!(ExactRead);
-        let live = || {
-            selection.filter_rows(file.row_count() as usize, move |id| {
-                deleted.is_none_or(|d| !d.value(id))
-            })
-        };
+        let rows = || selection.filter_rows(file.row_count() as usize, |_| true);
         Ok(match ReadKind::of(file, columns, filter, selection)? {
-            ReadKind::Points => ExactRead::Points(live()),
-            ReadKind::Take => ExactRead::Take(match (selection, deleted) {
-                (RowSelection::Ids(ids), None) => ids.clone(),
-                _ => Buffer::from(live()),
+            ReadKind::Points => ExactRead::Points(rows()),
+            ReadKind::Take => ExactRead::Take(match selection {
+                RowSelection::Ids(ids) => ids.clone(),
+                _ => Buffer::from(rows()),
             }),
             ReadKind::Masks => ExactRead::Masks,
             ReadKind::Scan => ExactRead::Scan,
@@ -95,9 +88,9 @@ impl ExactRead {
 
     /// Whether [`of`](Self::of) reads `columns` at `selection` with `filter`
     /// pending by the filter's masks first: the same choice, made without
-    /// building an id list (tombstones never change it). A selection with no
-    /// filter, or one of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows, never
-    /// does: it reads by id or by the scan.
+    /// building an id list. A selection with no filter, or one of at most
+    /// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, never does: it reads by id or
+    /// by the scan.
     pub(crate) fn reads_masks(
         file: &NativeStoreFile,
         columns: &[&str],

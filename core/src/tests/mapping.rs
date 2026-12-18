@@ -144,8 +144,9 @@ async fn test_from_file_in_memory_never_maps_the_file() {
     );
 }
 
-/// Compaction replaces a store file by renaming over it: the open, mapped
-/// store keeps reading its own (old) file, a fresh open sees the new one.
+/// Every writer of this crate replaces a store file by renaming over it: the
+/// open, mapped store keeps reading its own (old) file, a fresh open sees the
+/// new one.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_mapped_store_survives_rename_over_its_path() {

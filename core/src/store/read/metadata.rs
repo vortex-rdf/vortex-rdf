@@ -3,8 +3,6 @@
 //! that bound them, the store's index children, and the identity of the data
 //! behind it.
 
-use vortex_mask::Mask;
-
 use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
@@ -28,8 +26,7 @@ pub enum SortOrder {
 
 /// How many rows a view holds: exactly, or at most while a pushed-down file
 /// filter has rows still to test, or while a file view's index run has row
-/// ids unread that its width cannot count (the run is not located, or
-/// tombstones are to be counted out).
+/// ids unread that its width cannot count (the run is not located).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowCountHint {
     /// The row count, when it is known without reading.
@@ -86,10 +83,13 @@ pub struct ViewStatistics {
     /// [`row_chunks`](VortexRdfStore::row_chunks),
     /// [`code_chunks`](VortexRdfStore::code_chunks), the exports). `Posg` for
     /// a view the `index:posg` copy serves with the object unbound (`?p??`,
-    /// and on file `?p?g`) and for its windows, keeps, partitions and chained
-    /// matches; `Spog` for any other view over a globally sorted base (every
-    /// base this crate writes), a served one's index order being base order
-    /// within its bound terms.
+    /// and `?p?g` on file or with its graph checked inside an in-memory run)
+    /// and for its windows, keeps, partitions and chained matches, but a
+    /// subject set kept of its whole run, which is located in the base
+    /// ([`keep`](VortexRdfStore::keep)); `Spog` for any other view over a
+    /// globally sorted base (every base this crate writes), that keep among
+    /// them, a served one's index order being base order within its bound
+    /// terms.
     pub sort_order: Option<SortOrder>,
     /// Per column (`s`, `p`, `o`, `g`), the inclusive code range the view's
     /// base rows are known to lie in (a pushed-down equality's code, a
@@ -101,7 +101,9 @@ pub struct ViewStatistics {
     /// The index child that answered the match and serves every read of the
     /// view, in its own order (see [`sort_order`](Self::sort_order)), if
     /// any. A window, keep, partition or chained match of a served view is
-    /// served by the same child.
+    /// served by the same child, but a subject set kept of the view's whole
+    /// run and located in the base, which reads off the base
+    /// ([`keep`](VortexRdfStore::keep)).
     pub served_component: Option<&'static str>,
     /// Whether a pushed-down file filter is still to be evaluated, or an
     /// in-memory compare still to run: then the row count is a bound, and
@@ -110,8 +112,6 @@ pub struct ViewStatistics {
     /// finding it cuts none, is not pending: its matches are counted exactly
     /// and read without running it again.
     pub pending_filter: bool,
-    /// Rows tombstoned in the base (never counted).
-    pub tombstones: usize,
     /// Whether the base is read from a file.
     pub file_backed: bool,
     /// The [`generation`](VortexRdfStore::generation) of the data.
@@ -150,24 +150,19 @@ impl VortexRdfStore {
     /// What this view promises about its rows before they are read (see
     /// [`ViewStatistics`]), without I/O: a count that would need a scan is a
     /// bound, a code range that would need a read is `None`, and an in-memory
-    /// compare left pending is not run, its rows bounding the count. It is
-    /// not a pure read in one case: to count an in-memory pending run's live
-    /// rows under tombstones, it decodes the run's row ids, cached in the
-    /// run's shared `LazyRowIds` for the view and every clone of it; that
-    /// decode is the one way it fails.
-    pub fn view_statistics(&self) -> Result<ViewStatistics> {
+    /// compare left pending is not run, its rows bounding the count.
+    pub fn view_statistics(&self) -> ViewStatistics {
         // A filter whose masks a window kept is evaluated: the masks count
-        // the base's live rows, an explicit set of them.
+        // the base's rows, an explicit set of them.
         let evaluated = self.quads.evaluated_len();
         // An in-memory compare not yet run stands as a pending filter does.
         let filtered = (self.quads.has_filter() && evaluated.is_none())
             || self.quads.selection.rows_to_compare().is_some();
         let selection = &self.quads.selection;
-        // The base's live rows when known without I/O; else at most the
-        // selection's rows before tombstones (a pending run's width), or the
-        // base's.
-        let base = self.quads.base_rows(|_| true)?;
-        Ok(ViewStatistics {
+        // The base's rows when known without I/O; else at most the
+        // selection's rows (a pending run's width), or the base's.
+        let base = self.quads.base_rows();
+        ViewStatistics {
             rows: row_count_hint(base, filtered),
             sort_order: self.quads.read_order(),
             code_bounds: self.code_bounds(),
@@ -177,10 +172,9 @@ impl VortexRdfStore {
             },
             served_component: self.quads.served_component(),
             pending_filter: filtered,
-            tombstones: self.quads.deleted.as_ref().map_or(0, Mask::true_count),
             file_backed: self.quads.is_file_backed(),
             generation: self.generation,
-        })
+        }
     }
 
     /// The [`code_bounds`](ViewStatistics::code_bounds) of this view: only a
@@ -193,11 +187,10 @@ impl VortexRdfStore {
         match &self.quads.backend {
             Backend::InMemory(MemoryBase { base, probes, .. }) => {
                 let base_len = base.len();
-                // A contiguous, tombstone-free run of a sorted base: codes are
-                // sorted ranks, so the subject column's first and last codes
-                // bound the view's.
+                // A contiguous run of a sorted base: codes are sorted ranks,
+                // so the subject column's first and last codes bound the
+                // view's.
                 if self.quads.subject_sorted()
-                    && self.quads.deleted.is_none()
                     && let ViewSelection::Exact(sel) = &self.quads.selection
                     && let SelectedRows::Run(run) = sel.as_rows(base_len)
                     && !run.is_empty()
@@ -252,12 +245,11 @@ impl VortexRdfStore {
 }
 
 /// The count of a view whose base holds `base` rows, with a filter still to
-/// test them when `filtered`: exact when the live rows are counted and no
-/// filter is pending, else at most their
-/// [`upper_bound`](BaseRows::upper_bound).
+/// test them when `filtered`: exact when the rows are known and no filter is
+/// pending, else at most their [`upper_bound`](BaseRows::upper_bound).
 fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
-    match (base.live, filtered) {
-        (Some(live), false) => RowCountHint::exact(live),
+    match (base.rows, filtered) {
+        (Some(rows), false) => RowCountHint::exact(rows),
         _ => RowCountHint::at_most(base.upper_bound()),
     }
 }

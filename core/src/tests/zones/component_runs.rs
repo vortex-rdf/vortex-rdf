@@ -323,7 +323,7 @@ async fn graph_bound_views_report_exact_statistics() {
         let served = (index == IndexConfig::Copy).then_some(Some(size));
         assert_eq!(view.debug_pending_len(), served, "{tag}: the run's matches");
         assert_eq!(
-            view.view_statistics().unwrap().rows,
+            view.view_statistics().rows,
             RowCountHint::exact(view.size().await.unwrap()),
             "{tag}"
         );

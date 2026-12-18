@@ -379,7 +379,7 @@ impl TermPredicate {
                     };
                 }
                 number
-                    .compare_integer_spelling(*op, spelling)
+                    .compare_spelling(*op, spelling)
                     .unwrap_or_else(|| on_literal(kind, spelling, |lit| number.compare(*op, lit)))
             }
             TermPredicate::Text(text) => text.eval(spelling, kind, scratch),

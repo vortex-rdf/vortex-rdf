@@ -1,7 +1,6 @@
 package org.vortexrdf.bench;
 
 import java.nio.file.Path;
-import java.util.List;
 
 /**
  * One library under test, driven through the API a Java program would call.
@@ -25,11 +24,6 @@ public interface Adapter<H, Q> {
 		return true;
 	}
 
-	/** Why the library cannot add or delete, shown as the cells' tooltip; null when it can. */
-	default String mutationUnsupported() {
-		return null;
-	}
-
 	/** Whether the build leaves an artifact at its location that a fresh process can reopen, and that is sized. */
 	boolean persistent();
 
@@ -51,16 +45,6 @@ public interface Adapter<H, Q> {
 	long count(H store, Q query) throws Exception;
 
 	long countOnly(H store, Q query) throws Exception;
-
-	/** Add each quad, converting its spellings as it goes, and commit. */
-	default void add(H store, List<Quad> quads) throws Exception {
-		throw new UnsupportedOperationException(mutationUnsupported());
-	}
-
-	/** Delete each quad, converting its spellings as it goes, and commit. */
-	default void delete(H store, List<Quad> quads) throws Exception {
-		throw new UnsupportedOperationException(mutationUnsupported());
-	}
 
 	/** Close the store and release whatever the library holds for it, so the next open is a real one. */
 	void dispose(H store) throws Exception;

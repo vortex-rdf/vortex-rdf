@@ -52,8 +52,6 @@ use vortex_buffer::Buffer;
 use vortex_error::VortexError;
 #[cfg(feature = "file-io")]
 use vortex_layout::scan::scan_builder::ScanBuilder;
-#[cfg(feature = "file-io")]
-use vortex_mask::Mask;
 
 /// A file view's rows as decoded chunks.
 #[cfg(feature = "file-io")]
@@ -176,11 +174,10 @@ impl VortexRdfStore {
     /// memory and an in-memory store's dictionary is resident. A served
     /// view's chunks are windows of its plan's run
     /// ([`decode_windows`](crate::store::indexes::InMemoryServePlan::decode_windows)),
-    /// any other view's are its base rows as
-    /// [`row_chunks`](Self::row_chunks) cuts them (a contiguous selection
-    /// without tombstones sliced, any other gathered a window of live ids a
-    /// pull), a Dictionary view's few rows read point by point straight into
-    /// their code buffers and decoded from them
+    /// any other view's are its base rows as [`row_chunks`](Self::row_chunks)
+    /// cuts them (a contiguous selection sliced, an id list gathered a window
+    /// of ids a pull), a Dictionary view's few rows read point by point
+    /// straight into their code buffers and decoded from them
     /// ([`in_memory_point_codes`](Self::in_memory_point_codes)).
     async fn in_memory_chunks<'a, T: ChunkDecode>(
         &'a self,
@@ -189,13 +186,9 @@ impl VortexRdfStore {
     ) -> Result<BoxStream<'a, Vec<Result<T>>>> {
         Ok(match &memory.serve {
             // A served view decodes the matched quads from the index
-            // component's run a window at a time; tombstones apply through
-            // the run's rid column, and the selection may stay pending (the
-            // plan never needs it).
-            Some(plan) => {
-                stream::iter(plan.decode_windows::<T>(self.quads.deleted.as_ref(), chunk_rows))
-                    .boxed()
-            }
+            // component's run a window at a time; the selection may stay
+            // pending (the plan never needs it).
+            Some(plan) => stream::iter(plan.decode_windows::<T>(chunk_rows)).boxed(),
             None => {
                 let layout = &self.layout;
                 match self.in_memory_point_codes(memory, &PRIMARY_COLUMNS)? {
@@ -229,8 +222,8 @@ impl VortexRdfStore {
     }
 
     /// An in-memory view's rows as one decoded chunk, `memory` its base,
-    /// tombstones applied, without suspending: the rows are in memory and an
-    /// in-memory store's dictionary is resident.
+    /// without suspending: the rows are in memory and an in-memory store's
+    /// dictionary is resident.
     ///
     /// A served view reads its plan's run, a slice or
     /// point reads of the component's run. Every other read is the base's rows
@@ -242,10 +235,9 @@ impl VortexRdfStore {
         Ok(match &memory.serve {
             // A served view decodes the matched quads from the index
             // component's contiguous run instead of gathering the primary
-            // columns at scattered row ids; tombstones apply through the
-            // run's rid column, and the selection may stay pending (the plan
-            // never needs it).
-            Some(plan) => plan.decode::<T>(self.quads.deleted.as_ref()),
+            // columns at scattered row ids; the selection may stay pending
+            // (the plan never needs it).
+            Some(plan) => plan.decode::<T>(),
             // A few rows of a Dictionary view decode from their code buffers,
             // read point by point as the bindings' code read reads them.
             None => match self.in_memory_point_codes(memory, &PRIMARY_COLUMNS)? {
@@ -255,8 +247,7 @@ impl VortexRdfStore {
         })
     }
 
-    /// A file view's rows as decoded chunks, tombstones applied on every
-    /// path.
+    /// A file view's rows as decoded chunks.
     ///
     /// A served view reads its plan's run: point reads for a point-sized
     /// located run (a Dictionary copy's straight into code buffers, decoded
@@ -279,17 +270,13 @@ impl VortexRdfStore {
         let FileBase {
             file, serve: plan, ..
         } = base;
-        let deleted = &self.quads.deleted;
         // A served view streams from the answering index's own columns,
         // where the matching rows are one contiguous run of zones the scan
         // prunes to, rather than scattering row-id reads across the file.
         // The plan's filter selects exactly the rows this view's selection
-        // names (see `FileServePlan`); tombstones apply through its rid
-        // column.
+        // names (see `FileServePlan`).
         if let Some(plan) = plan {
-            let (read, deleted) = plan.read(deleted.as_ref())?;
-            let deleted = deleted.cloned();
-            return match read {
+            return match plan.read()? {
                 // Rows taken point by point (kept rows, or a small located
                 // run), as one chunk.
                 PlanRead::Points(positions) => {
@@ -298,17 +285,13 @@ impl VortexRdfStore {
                     // buffers, read as the bindings' code read reads them; a
                     // string copy's from its rows.
                     let chunk = if decoder.decodes_codes() {
-                        match plan.codes_at(file, &positions, deleted.as_ref()).await {
+                        match plan.codes_at(file, &positions).await {
                             Ok(codes) => decoder.decode_codes_async::<T>(&codes).await,
                             Err(e) => vec![Err(e)],
                         }
                     } else {
                         match plan.rows_at(file, &positions).await {
-                            Ok(rows) => {
-                                decoder
-                                    .decode_columns_async::<T>(&rows, deleted.as_ref())
-                                    .await
-                            }
+                            Ok(rows) => decoder.decode_columns_async::<T>(&rows).await,
                             Err(e) => vec![Err(e)],
                         }
                     };
@@ -318,7 +301,6 @@ impl VortexRdfStore {
                 PlanRead::Scan(scan) => {
                     let decoder = ServedDecoder {
                         decode: plan.decoder().clone(),
-                        deleted,
                     };
                     self.scan_chunks(scan, decoder)
                 }
@@ -615,8 +597,8 @@ trait ChunkDecoder<T>: Clone + Send + Sync + 'static {
     /// `chunk`'s rows, resolving a file-backed dictionary's codes with a read
     /// of its child.
     fn decode_async(&self, chunk: ArrayRef) -> BoxFuture<'static, Vec<Result<T>>>;
-    /// The rows of the four code buffers `codes` (live rows, read point by
-    /// point), resolving a file-backed dictionary's codes as
+    /// The rows of the four code buffers `codes` (rows read point by point),
+    /// resolving a file-backed dictionary's codes as
     /// [`decode_async`](Self::decode_async) does.
     fn decode_codes_async(
         &self,
@@ -645,31 +627,22 @@ impl<T: ChunkDecode> ChunkDecoder<T> for ResolvedLayout {
     }
 }
 
-/// Chunks of a serving index child's projected columns, the view's
-/// tombstones applied through the child's rid column.
+/// Chunks of a serving index child's projected columns.
 #[cfg(feature = "file-io")]
 #[derive(Clone)]
 struct ServedDecoder {
     decode: ServeDecode,
-    deleted: Option<Mask>,
 }
 
 #[cfg(feature = "file-io")]
 impl<T: ChunkDecode> ChunkDecoder<T> for ServedDecoder {
     fn decode(&self, chunk: &ArrayRef) -> Vec<Result<T>> {
-        self.decode
-            .decode_columns::<T>(chunk, self.deleted.as_ref())
+        self.decode.decode_columns::<T>(chunk)
     }
 
     fn decode_async(&self, chunk: ArrayRef) -> BoxFuture<'static, Vec<Result<T>>> {
-        let served = self.clone();
-        async move {
-            served
-                .decode
-                .decode_columns_async::<T>(&chunk, served.deleted.as_ref())
-                .await
-        }
-        .boxed()
+        let decode = self.decode.clone();
+        async move { decode.decode_columns_async::<T>(&chunk).await }.boxed()
     }
 
     fn decode_codes_async(

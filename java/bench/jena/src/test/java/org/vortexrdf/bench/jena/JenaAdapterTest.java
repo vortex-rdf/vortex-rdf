@@ -36,9 +36,10 @@ class JenaAdapterTest extends AdapterContract {
 		Path location = Files.createDirectories(tmp.resolve("tdb2"));
 		tdb2.dispose(tdb2.build(f.quads(), location));
 
-		// A 16-row database takes the 512-row one's place on disk.
+		// A database of the fixture's first 16 rows takes the 512-row one's place on disk.
+		Path head = Files.write(tmp.resolve("head.nq"), Files.readAllLines(f.quads()).subList(0, 16));
 		Path other = Files.createDirectories(tmp.resolve("other"));
-		tdb2.dispose(tdb2.build(f.fresh(), other));
+		tdb2.dispose(tdb2.build(head, other));
 		deleteTree(location);
 		Files.move(other, location);
 

@@ -8,9 +8,7 @@ from __future__ import annotations
 from datasets import (
     DatasetOpts,
     Moduli,
-    dataset_prefix,
     dataset_probes,
-    fresh_quads,
     moduli,
     object_term,
     quad_at,
@@ -71,10 +69,3 @@ def test_drop_graph_projection_keeps_row_identity():
     assert quad_at(12345, m, LITERAL_FRAC)[:3] == quad_at(12345, single, LITERAL_FRAC)[:3]
     assert quad_at(12345, m, LITERAL_FRAC)[3] == f"<{BASE}/graph/2026/named/000006>"
     assert quad_at(12345, single, LITERAL_FRAC)[3] is None
-
-
-def test_fresh_quads_are_disjoint_from_the_dataset():
-    fresh = set(fresh_quads(64))
-    prefix = {q[:3] for q in dataset_prefix(32768, 64, DatasetOpts(graphs=8))}
-    assert fresh.isdisjoint(prefix)
-    assert all(s.startswith(f"<{BASE}/fresh/") for s, _, _ in fresh)

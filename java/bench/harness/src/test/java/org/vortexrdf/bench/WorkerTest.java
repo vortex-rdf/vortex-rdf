@@ -61,10 +61,10 @@ class WorkerTest {
 		assertEquals(want, keys(result));
 		assertEquals(List.of(), result.get("failures"));
 		assertEquals(tmp.resolve("work").resolve("store").toString(), result.get("artifact"));
-		assertEquals(false, result.get("skippedRole"));
 		assertEquals(true, result.get("supportsQuads"));
 		assertNotNull(result.get("jdk"));
-		assertFalse(result.containsKey("retained"));
+		assertEquals(List.of("slug", "label", "role", "rows", "counts", "iters", "artifact", "failures",
+				"supportsQuads", "jdk"), List.copyOf(result.keySet()));
 	}
 
 	@Test
@@ -122,9 +122,8 @@ class WorkerTest {
 	/** The worker's arguments for {@code role} on the test classpath's {@code list_stdout}, in {@code tmp/work}. */
 	private String[] cli(String role, Path out) {
 		return new String[] { "--slug", "list_stdout", "--role", role, "--quads", files.quads().toString(),
-				"--triples", files.triples().toString(), "--probes", files.probes().toString(), "--fresh",
-				files.fresh().toString(), "--prefix", files.prefix().toString(), "--empty", files.empty().toString(),
-				"--workdir", tmp.resolve("work").toString(), "--out", out.toString() };
+				"--triples", files.triples().toString(), "--probes", files.probes().toString(), "--workdir",
+				tmp.resolve("work").toString(), "--out", out.toString() };
 	}
 
 	@Test
@@ -182,16 +181,6 @@ class WorkerTest {
 		assertEquals("worker", last.get("phase"));
 		assertEquals(List.of(), last.get("keys"));
 		assertTrue(((String) last.get("error")).contains("unexpected"));
-	}
-
-	@Test
-	void anUnexpectedErrorInAMutationKeepsTheAddRow() {
-		ListAdapter a = ListAdapter.persistent("mut").throwing("delete", () -> new AssertionError("unexpected"));
-
-		Map<String, Object> result = Worker.mutate(a, files, tmp.resolve("work"), QUICK);
-
-		assertTrue(keys(result).contains("add::mut"));
-		assertEquals("worker", failures(result).get(failures(result).size() - 1).get("phase"));
 	}
 
 	/**
@@ -322,26 +311,6 @@ class WorkerTest {
 
 		assertTrue(Files.readString(out).startsWith(
 				"{\"slug\":\"list_stdout\",\"label\":\"List list_stdout\",\"role\":\"memory\",\"obtained\":\"loaded\""));
-	}
-
-	@Test
-	void unsupportedMutationSkipsTheRole() {
-		Map<String, Object> result = Worker.mutate(ListAdapter.immutable("ro"), files, tmp.resolve("work"), QUICK);
-
-		assertEquals(true, result.get("skippedRole"));
-		assertEquals(Set.of("add::ro", "delete::ro"), keys(result));
-		assertTrue(rows(result).stream().allMatch(r -> Boolean.TRUE.equals(r.get("unsupported"))));
-		assertEquals("a test store that cannot change", rows(result).get(0).get("reason"));
-	}
-
-	@Test
-	void mutationRowsAreMeasured() {
-		Map<String, Object> result = Worker.mutate(ListAdapter.persistent("rw"), files, tmp.resolve("work"), QUICK);
-
-		assertEquals(false, result.get("skippedRole"));
-		assertEquals(Set.of("add::rw", "delete::rw"), keys(result));
-		assertTrue(rows(result).stream().allMatch(r -> r.get("median_ns") != null));
-		assertEquals(List.of(), result.get("failures"));
 	}
 
 	@Test

@@ -25,9 +25,9 @@ import java.util.stream.Stream;
  * timings.
  *
  * <p>The result goes to the {@code --out} file as one JSON object, never to stdout, which the libraries' own
- * logging may write to. In the query and mutate roles, a phase that throws becomes a failure naming the cells it
- * leaves empty, and the worker carries on with the next phase. The memory role has no partial result: an error ends
- * the JVM, non-zero, with the error on stderr.
+ * logging may write to. In the query role, a phase that throws becomes a failure naming the cells it leaves empty, and
+ * the worker carries on with the next phase. The memory role has no partial result: an error ends the JVM, non-zero,
+ * with the error on stderr.
  */
 public final class Worker {
 	static final String OPEN_UNSUPPORTED = "no artifact to reopen: a fresh process re-parses the source, which is the Build column";
@@ -56,17 +56,6 @@ public final class Worker {
 		}
 	}
 
-	public static Map<String, Object> mutate(Adapter<?, ?> a, WorkerFiles f, Path workdir, Knobs k) {
-		List<Map<String, Object>> rows = new ArrayList<>();
-		List<Map<String, Object>> failures = new ArrayList<>();
-		try {
-			return runMutate(a, f, workdir, k, rows, failures);
-		} catch (Throwable t) {
-			failures.add(failure("worker", List.of(), t));
-			return result(a, "mutate", rows, Map.of(), failures, false, k, null);
-		}
-	}
-
 	/**
 	 * The memory role: what one store holds, measured in a JVM of its own. It opens the store the query role built and
 	 * disposes it before any read, then opens it again, reads every pattern once and disposes it, and reports the
@@ -88,10 +77,7 @@ public final class Worker {
 		return out;
 	}
 
-	/**
-	 * {@code --slug S --role query|mutate|memory|baseline --quads --triples --probes --fresh --prefix --empty
-	 * --workdir --out}.
-	 */
+	/** {@code --slug S --role query|memory|baseline --quads --triples --probes --workdir --out}. */
 	public static void main(String[] args) throws Exception {
 		Map<String, String> opt = new HashMap<>();
 		for (int i = 0; i + 1 < args.length; i += 2) {
@@ -106,13 +92,11 @@ public final class Worker {
 			result = baseline();
 		} else {
 			Adapter<?, ?> adapter = find(required(opt, "slug"));
-			WorkerFiles files = new WorkerFiles(path(opt, "quads"), path(opt, "triples"), path(opt, "probes"),
-					path(opt, "fresh"), path(opt, "prefix"), path(opt, "empty"));
+			WorkerFiles files = new WorkerFiles(path(opt, "quads"), path(opt, "triples"), path(opt, "probes"));
 			Path workdir = Files.createDirectories(path(opt, "workdir"));
 			Knobs knobs = Knobs.fromEnv();
 			result = switch (role) {
 			case "query" -> query(adapter, files, workdir, knobs);
-			case "mutate" -> mutate(adapter, files, workdir, knobs);
 			case "memory" -> memory(adapter, files, workdir);
 			default -> throw new IllegalArgumentException("unknown role " + role);
 			};
@@ -220,9 +204,27 @@ public final class Worker {
 			return queryResult(artifact());
 		}
 
-		/** The role's result; {@code artifact} is the store it built, or null. */
+		/** The role's result; {@code artifact} is the store it built, for the driver to size, or null. */
 		private Map<String, Object> queryResult(String artifact) {
-			return result(a, "query", rows, counts, failures, false, k, artifact);
+			Map<String, Object> out = new LinkedHashMap<>();
+			out.put("slug", a.slug());
+			out.put("label", a.label());
+			out.put("role", "query");
+			out.put("rows", rows);
+			out.put("counts", counts);
+			// Reported here because they are env-tunable: the figure that is certainly right is the one the
+			// process that did the timing used.
+			Map<String, Object> iters = new LinkedHashMap<>();
+			iters.put("query", k.queryIters());
+			iters.put("queryWarmup", k.queryWarmup());
+			iters.put("heavy", k.heavyIters());
+			iters.put("fullScan", k.fullScanIters());
+			out.put("iters", iters);
+			out.put("artifact", artifact);
+			out.put("failures", failures);
+			out.put("supportsQuads", a.supportsQuads());
+			out.put("jdk", jdk());
+			return out;
 		}
 
 		/**
@@ -499,76 +501,6 @@ public final class Worker {
 	static List<Pattern> patterns(Adapter<?, ?> a, List<Pattern> probes) {
 		return probes.stream().filter(p -> p.kind() == Pattern.Kind.TRIPLES
 				|| (p.kind() == Pattern.Kind.QUADS && a.supportsQuads())).toList();
-	}
-
-	private static <H, Q> Map<String, Object> runMutate(Adapter<H, Q> a, WorkerFiles f, Path workdir, Knobs k,
-			List<Map<String, Object>> rows, List<Map<String, Object>> failures) {
-		String slug = a.slug();
-		String reason = a.mutationUnsupported();
-		if (reason != null) {
-			rows.add(Measure.unsupported("add::" + slug, reason));
-			rows.add(Measure.unsupported("delete::" + slug, reason));
-			return result(a, "mutate", rows, Map.of(), failures, true, k, null);
-		}
-		Path src = a.supportsQuads() ? f.quads() : f.triples();
-		Path location = workdir.resolve("mutate");
-		Measure m = new Measure(k);
-		try {
-			List<Quad> fresh = Inputs.rows(f.fresh());
-			// Add into an empty store, so the measurement is the insert path and not a lookup against however many
-			// rows the dataset holds.
-			m.<H>time("add::" + slug, null, k.heavyIters(), 0, () -> {
-				clear(location);
-				return a.build(f.empty(), location);
-			}, h -> {
-				a.add(h, fresh);
-				return null;
-			}, (h, out) -> a.dispose(h), rows);
-		} catch (Exception | OutOfMemoryError e) {
-			failures.add(failure("add", List.of("add::" + slug), e));
-		}
-		try {
-			List<Quad> prefix = Inputs.rows(f.prefix());
-			// Delete from a store that holds the batch.
-			m.<H>time("delete::" + slug, null, k.heavyIters(), 0, () -> {
-				clear(location);
-				return a.build(src, location);
-			}, h -> {
-				a.delete(h, prefix);
-				return null;
-			}, (h, out) -> a.dispose(h), rows);
-		} catch (Exception | OutOfMemoryError e) {
-			failures.add(failure("delete", List.of("delete::" + slug), e));
-		}
-		return result(a, "mutate", rows, Map.of(), failures, false, k, null);
-	}
-
-	/** The worker's result; {@code artifact} is the store a query role built, for the driver to size, or null. */
-	private static Map<String, Object> result(Adapter<?, ?> a, String role, List<Map<String, Object>> rows,
-			Map<String, Object> counts, List<Map<String, Object>> failures, boolean skippedRole, Knobs k,
-			String artifact) {
-		Map<String, Object> out = new LinkedHashMap<>();
-		out.put("slug", a.slug());
-		out.put("label", a.label());
-		out.put("role", role);
-		out.put("rows", rows);
-		out.put("counts", counts);
-		if (role.equals("query")) {
-			// Reported here because they are env-tunable: the figure that is certainly right is the one the
-			// process that did the timing used.
-			Map<String, Object> iters = new LinkedHashMap<>();
-			iters.put("query", k.queryIters());
-			iters.put("queryWarmup", k.queryWarmup());
-			iters.put("heavy", k.heavyIters());
-			iters.put("fullScan", k.fullScanIters());
-			out.put("iters", iters);
-		}
-		out.put("artifact", artifact);
-		out.put("failures", failures);
-		out.put("skippedRole", skippedRole);
-		out.put("supportsQuads", a.supportsQuads());
-		out.put("jdk", jdk());
-		return out;
 	}
 
 	/**

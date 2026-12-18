@@ -45,21 +45,9 @@ fn split_bounds(selection: &RowSelection, row_count: u64) -> (Selection, Range<u
 }
 
 /// The starting mask for one file split: the rows `selection` covers within
-/// `range`, minus any that `deleted` has tombstoned, split-relative (one bit
-/// per row of `range`).
-fn split_start_mask(
-    mask_selection: &Selection,
-    deleted: Option<&Mask>,
-    range: &Range<u64>,
-) -> Mask {
-    let mask = mask_selection.row_mask(range).mask().clone();
-    match deleted {
-        None => mask,
-        Some(deleted) => {
-            let live = !&deleted.slice(range.start as usize..range.end as usize);
-            mask.bitand(&live)
-        }
-    }
+/// `range`, split-relative (one bit per row of `range`).
+fn split_start_mask(mask_selection: &Selection, range: &Range<u64>) -> Mask {
+    mask_selection.row_mask(range).mask().clone()
 }
 
 /// `filter`'s top-level ANDed conditions (the struct layout prunes one
@@ -367,7 +355,6 @@ fn filter_split_tasks(
     filter: &PushedFilter,
     mask_selection: &Selection,
     ranges: Vec<Range<u64>>,
-    deleted: Option<&Mask>,
 ) -> Result<Vec<SplitTask>> {
     // The cached layout reader tree, shared by every split task, so the
     // zone-map stats are looked up once.
@@ -383,7 +370,7 @@ fn filter_split_tasks(
             let reader = Arc::clone(&reader);
             let order = Arc::clone(&order);
             let every_row = Arc::clone(&every_row);
-            let start_mask = split_start_mask(mask_selection, deleted, &range);
+            let start_mask = split_start_mask(mask_selection, &range);
             async move {
                 observe!(SplitEvaluated);
                 let mask = evaluate_filter_split(
@@ -406,16 +393,14 @@ fn filter_split_tasks(
 pub(crate) type SplitTask = BoxFuture<'static, Result<(Mask, Range<u64>)>>;
 
 /// The filter tasks of every split `selection` touches, in file order
-/// ([`filter_split_tasks`]), tombstoned rows cleared from their masks. Each
-/// evaluates only when polled.
+/// ([`filter_split_tasks`]). Each evaluates only when polled.
 pub(crate) fn split_filter_tasks(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
 ) -> Result<Vec<SplitTask>> {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
-    filter_split_tasks(file, filter, &mask_selection, ranges, deleted)
+    filter_split_tasks(file, filter, &mask_selection, ranges)
 }
 
 /// The natural file splits `selection` touches, each clamped to its bounds,
@@ -460,7 +445,6 @@ pub(crate) type ChunkTest =
 /// runs on the values, never as an expression bound into the file's readers.
 /// The splits are spawned onto the runtime's workers from two up, as
 /// [`map_filter_splits`] spawns its own, and answer in file order.
-/// Tombstones are not applied: the reads apply them.
 pub(crate) async fn kept_file_rows(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
@@ -470,11 +454,11 @@ pub(crate) async fn kept_file_rows(
 ) -> Result<Vec<RowId>> {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
     let tasks = match filter {
-        Some(filter) => filter_split_tasks(file, filter, &mask_selection, ranges, None)?,
+        Some(filter) => filter_split_tasks(file, filter, &mask_selection, ranges)?,
         None => ranges
             .into_iter()
             .map(|range| {
-                let mask = split_start_mask(&mask_selection, None, &range);
+                let mask = split_start_mask(&mask_selection, &range);
                 future::ready(Ok((mask, range))).boxed()
             })
             .collect(),
@@ -529,7 +513,6 @@ async fn map_filter_splits<T, F>(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     map: F,
 ) -> Result<Vec<T>>
 where
@@ -537,7 +520,7 @@ where
 {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
     let splits = ranges.len();
-    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges, deleted)?;
+    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges)?;
     let concurrency = split_window();
     let mut results = match ScanDriver::for_filter_evaluation(splits) {
         ScanDriver::Inline => stream::iter(tasks)
@@ -571,7 +554,6 @@ async fn fold_filter_splits_ordered<F>(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     want: usize,
     mut step: F,
 ) -> Result<()>
@@ -586,7 +568,7 @@ where
         ranges.into_iter().enumerate().collect()
     };
     let (split_of, ranges): (Vec<usize>, Vec<Range<u64>>) = pieces.into_iter().unzip();
-    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges, deleted)?;
+    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges)?;
     let lookahead = available_parallelism().max(2);
     let mut results = match ScanDriver::for_row_scan(splits) {
         ScanDriver::Inline => stream::iter(tasks).buffered(lookahead).left_stream(),
@@ -605,10 +587,10 @@ where
 }
 
 /// A pending filter's evaluation over a selection: each evaluated split's
-/// surviving mask (one bit per row of its range, tombstoned rows cleared)
-/// beside the split's range, clamped to the selection, in file order. Of an
-/// evaluation that stopped early, the last split may hold only its first
-/// rows (see [`split_masks_until`]).
+/// surviving mask (one bit per row of its range) beside the split's range,
+/// clamped to the selection, in file order. Of an evaluation that stopped
+/// early, the last split may hold only its first rows (see
+/// [`split_masks_until`]).
 pub(crate) struct SplitMasks(Vec<(Mask, Range<u64>)>);
 
 impl SplitMasks {
@@ -662,9 +644,8 @@ pub(crate) async fn split_masks(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
 ) -> Result<SplitMasks> {
-    split_masks_until(file, filter, selection, deleted, usize::MAX).await
+    split_masks_until(file, filter, selection, usize::MAX).await
 }
 
 /// [`split_masks`] in file order up to the first split that brings the
@@ -676,7 +657,6 @@ pub(crate) async fn split_masks_until(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     want: usize,
 ) -> Result<SplitMasks> {
     let mut masks: Vec<(Mask, Range<u64>)> = Vec::new();
@@ -685,27 +665,20 @@ pub(crate) async fn split_masks_until(
     }
     let mut found = 0usize;
     let mut last_split = None;
-    fold_filter_splits_ordered(
-        file,
-        filter,
-        selection,
-        deleted,
-        want,
-        |mask, range, split| {
-            found = found.saturating_add(mask.true_count());
-            match masks.last_mut() {
-                // The next piece of the split the last mask holds.
-                Some((last, last_range)) if last_split == Some(split) => {
-                    let before = std::mem::replace(last, Mask::new_false(0));
-                    *last = [before, mask].into_iter().collect();
-                    last_range.end = range.end;
-                }
-                _ => masks.push((mask, range.clone())),
+    fold_filter_splits_ordered(file, filter, selection, want, |mask, range, split| {
+        found = found.saturating_add(mask.true_count());
+        match masks.last_mut() {
+            // The next piece of the split the last mask holds.
+            Some((last, last_range)) if last_split == Some(split) => {
+                let before = std::mem::replace(last, Mask::new_false(0));
+                *last = [before, mask].into_iter().collect();
+                last_range.end = range.end;
             }
-            last_split = Some(split);
-            found < want
-        },
-    )
+            _ => masks.push((mask, range.clone())),
+        }
+        last_split = Some(split);
+        found < want
+    })
     .await?;
     Ok(SplitMasks(masks))
 }
@@ -724,21 +697,19 @@ pub(crate) fn push_kept_ids(ids: &mut Vec<RowId>, mask: &Mask, range: &Range<u64
 }
 
 /// The first `want` file rows matching `filter` inside the selection, in file
-/// order (the rows a window `offset + limit` deep needs), tombstoned rows
-/// excluded; the splits are evaluated in order up to the first that
-/// completes the count.
+/// order (the rows a window `offset + limit` deep needs); the splits are
+/// evaluated in order up to the first that completes the count.
 pub(crate) async fn first_matching_rows(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     want: usize,
 ) -> Result<Buffer<RowId>> {
     let mut ids: Vec<RowId> = Vec::new();
     if want == 0 {
         return Ok(Buffer::from(ids));
     }
-    fold_filter_splits_ordered(file, filter, selection, deleted, want, |mask, range, _| {
+    fold_filter_splits_ordered(file, filter, selection, want, |mask, range, _| {
         push_kept_ids(&mut ids, &mask, range);
         ids.len() < want
     })
@@ -753,14 +724,13 @@ pub(crate) async fn count_matching_rows_capped(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     cap: usize,
 ) -> Result<usize> {
     let mut count = 0usize;
     if cap == 0 {
         return Ok(0);
     }
-    fold_filter_splits_ordered(file, filter, selection, deleted, cap, |mask, _, _| {
+    fold_filter_splits_ordered(file, filter, selection, cap, |mask, _, _| {
         count += mask.true_count();
         count < cap
     })
@@ -768,19 +738,15 @@ pub(crate) async fn count_matching_rows_capped(
     Ok(count.min(cap))
 }
 
-/// The rows matching `filter` inside the selection, tombstones excluded,
-/// counted from the layout reader's pruning and filter evaluations: only the
-/// filter's columns are read, and no column is projected.
+/// The rows matching `filter` inside the selection, counted from the layout
+/// reader's pruning and filter evaluations: only the filter's columns are
+/// read, and no column is projected.
 pub(crate) async fn count_matching_rows(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
 ) -> Result<usize> {
-    let counts = map_filter_splits(file, filter, selection, deleted, |mask, _| {
-        mask.true_count()
-    })
-    .await?;
+    let counts = map_filter_splits(file, filter, selection, |mask, _| mask.true_count()).await?;
     Ok(counts.into_iter().sum())
 }
 

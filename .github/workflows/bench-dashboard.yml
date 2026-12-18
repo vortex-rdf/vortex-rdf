@@ -24,13 +24,11 @@ concurrency:
 # What every suite reads. BENCH_SIZE puts all four tabs on the same data: the
 # internals suites' own default is the much smaller CodSpeed size, where
 # instrumented runs measure instructions and a bigger dataset only multiplies
-# valgrind cost. MUT_BATCH is the comparative suites' add/delete batch;
-# refresh.sh keeps it from the internals suite, which uses its own.
-# BENCH_MEMORY_RUNS is how many memory runs each comparative suite makes per
-# adapter; the Store memory panels take their medians and ranges over them.
+# valgrind cost. BENCH_MEMORY_RUNS is how many memory runs each comparative
+# suite makes per adapter; the Store memory panels take their medians and
+# ranges over them.
 env:
   BENCH_SIZE: 1048576
-  MUT_BATCH: 10000
   BENCH_MEMORY_RUNS: 3
 
 # The suites measure at once, each on a runner of its own: run one after

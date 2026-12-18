@@ -552,14 +552,19 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
 /// view (`cheaper_than_pass`), which costs more than the run's test. Over
 /// `sub`'s 9,999 rows in `index:posg`, sorted by parent, it searches 35
 /// parents spread over the run but passes over 36 (512 rows of the pass a
-/// code, against the view's rows and 8,192 more), and locates 8 subjects but
-/// passes over 9 (2,048 a subject); the run declines the first of each
-/// and tests the second.
+/// code, against the view's rows and 8,192 more), and locates 71 subjects
+/// but passes over 72 (256 a subject); the run declines the first of each
+/// and tests the second. A lookup is forced to cost one row of the run's
+/// test (`SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS`), so that rule alone
+/// decides.
 #[tokio::test]
 async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
+    use crate::store::test_hooks::ForcedLookupTestRows;
+
     if !locate_enabled() {
         return;
     }
+    let _lookup = ForcedLookupTestRows::set(1);
     let quads = tree_quads(10_000);
     let indexes = vec![IndexType::SecondaryByCopy];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
@@ -578,13 +583,61 @@ async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
         for (column, codes, located) in [
             (QuadColumn::O, parents(35), false),
             (QuadColumn::O, parents(36), true),
-            (QuadColumn::S, nodes[1..9].to_vec(), false),
-            (QuadColumn::S, nodes[1..10].to_vec(), true),
+            (QuadColumn::S, nodes[1..72].to_vec(), false),
+            (QuadColumn::S, nodes[1..73].to_vec(), true),
         ] {
             let what = format!("{residency}: {} codes on {column:?}", codes.len());
             let kept = probe.clone().keep(column, Keep::set(codes));
             assert_located_or_declined(store, &kept, located, &what).await;
         }
+    }
+}
+
+/// A subject set a probe's copy run declines for the general match is
+/// located there in the subject-sorted base, and read in base order, the
+/// same on every call. Over `p2`'s 2,857 rows of `modular_quads(20_000, 7,
+/// 11)` in `index:posg`, sorted by object, 4 subjects cost 256 rows of the
+/// run's test (64 a subject): the run declines them, the general match
+/// locates their 4 rows, whose objects run against their subjects' order,
+/// and reads them in base order.
+#[tokio::test]
+async fn declined_subject_sets_read_in_base_order() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = modular_quads(20_000, 7, 11);
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let p2 = code_of(store, "<http://example.org/p2>").await;
+        let mut subjects = Vec::new();
+        for row in [2, 9, 16, 23] {
+            subjects.push(code_of(store, &format!("<http://example.org/s{row:02}>")).await);
+        }
+        let keep = Keep::set(subjects);
+        let probe = Probe::from(CodePattern::new(None, Some(p2), None, None))
+            .keep(QuadColumn::S, keep.clone());
+        let keeps = [(QuadColumn::P, Keep::set([p2])), (QuadColumn::S, keep)];
+        let want = admitted(&row_list(store).await, &keeps);
+        assert_eq!(want.len(), 4, "{residency}: one row a subject");
+        assert_ne!(want, posg(want.clone()), "{residency}: the orders differ");
+        let rec = Recorder::start();
+        assert_eq!(
+            probe_rows(store, &probe).await,
+            want,
+            "{residency}: base order"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepDeclined),
+            1,
+            "{residency}: declined"
+        );
+        let located = rec.picked(|e| match e {
+            Event::ServedKeepLocated(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(located, vec![4], "{residency}: located");
+        assert_eq!(probe_rows(store, &probe).await, want, "{residency}: again");
     }
 }
 

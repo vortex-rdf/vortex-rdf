@@ -45,7 +45,6 @@ from suite import (  # noqa: E402
     log,
     measured_now,
     meminfo_mb,
-    mut_batch,
     prepare_dataset,
     run_roles,
     suite_output,
@@ -61,7 +60,6 @@ DATA_DIR = BENCH_DIR / ".data"
 #: builds from it, and the ones that do not read its triples projection.
 N_TRIPLES = bench_rows()
 GRAPHS = bench_graphs()
-MUT_BATCH = mut_batch()
 PYTHON_VERSION = os.environ.get("BENCH_PYTHON", "3.13")
 
 #: Package set per virtualenv. Vortex needs none -- it rides on PYTHONPATH.
@@ -148,7 +146,7 @@ def run_worker(slug: str, role: str, triples: Path, quads: Path) -> dict | None:
         "--triples", str(triples), "--quads", str(quads),
         "--workdir", str(workdir),
         "--n", str(N_TRIPLES),
-        "--graphs", str(GRAPHS), "--mut-batch", str(MUT_BATCH),
+        "--graphs", str(GRAPHS),
     ]
     log(f"\n[{slug}] {role}")
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=REPO_ROOT)
@@ -215,12 +213,11 @@ def main() -> int:
     qm = dataset.moduli
     provenance = (
         f"Measured {measured_now()} · Python {py_ver} · {cpu_model()}, {os.cpu_count()} threads · "
-        f"{N_TRIPLES:,} quads over {qm.n_graph} named graphs ({qm.terms:,} terms), "
-        f"MUT_BATCH={MUT_BATCH:,} · "
+        f"{N_TRIPLES:,} quads over {qm.n_graph} named graphs ({qm.terms:,} terms) · "
         f"wall-clock (perf_counter_ns) · {lib_str} · one adapter per process and per virtualenv, isolated"
     )
 
-    out = suite_output(run, provenance, dataset, MUT_BATCH, mem, warnings)
+    out = suite_output(run, provenance, dataset, mem, warnings)
     write_output(REPO_ROOT / "target" / "bench" / "python.json", out)
     return 0
 

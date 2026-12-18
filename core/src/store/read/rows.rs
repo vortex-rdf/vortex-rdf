@@ -17,7 +17,7 @@ use crate::store::read::served::{MemoryRead, ReadShape};
 use crate::store::resident::CodeAccess;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_scans;
-use crate::store::scan::gather::{self, gather_live};
+use crate::store::scan::gather::{self, gather_selection};
 #[cfg(feature = "file-io")]
 use crate::store::scan::read_plan::ExactRead;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
@@ -158,7 +158,7 @@ impl VortexRdfStore {
             }
             // The answering index's columns hold this view's codes: no row ids
             // computed, no scattered gather over the primaries.
-            Some(MemoryRead::Component { plan, deleted }) => plan.code_columns(deleted).map(Some),
+            Some(MemoryRead::Component { plan }) => plan.code_columns().map(Some),
         }
     }
 
@@ -173,34 +173,14 @@ impl VortexRdfStore {
         // A gather by row id needs the exact selection: a deferred run's
         // decode and sort run here.
         let selection = self.quads.selection.materialized()?;
-        // Without tombstones a contiguous selection shares the base's buffers
-        // (a `Buffer` slice is a refcount bump) and an id list is a
-        // branch-free gather; only tombstoned views test liveness per row.
-        let rows = selection.as_rows(self.quads.base_len());
-        let Some(deleted) = &self.quads.deleted else {
-            return Ok(Some(match rows {
-                SelectedRows::Run(run) => {
-                    prims.map(|prim| prim.into_buffer::<TermCode>().slice(run.clone()))
-                }
-                SelectedRows::Ids(ids) => gather_codes(&prims, ids),
-            }));
-        };
-        let live = |i: usize| !deleted.value(i);
-        let column = |prim: &PrimitiveArray| -> Buffer<TermCode> {
-            let slice = prim.as_slice::<TermCode>();
-            match &rows {
-                SelectedRows::Run(run) => {
-                    Buffer::from_iter(run.clone().filter(|&i| live(i)).map(|i| slice[i]))
-                }
-                SelectedRows::Ids(ids) => Buffer::from_iter(
-                    ids.iter()
-                        .map(|&i| i as usize)
-                        .filter(|&i| live(i))
-                        .map(|i| slice[i]),
-                ),
+        // A contiguous selection shares the base's buffers (a `Buffer` slice
+        // is a refcount bump) and an id list is a branch-free gather.
+        Ok(Some(match selection.as_rows(self.quads.base_len()) {
+            SelectedRows::Run(run) => {
+                prims.map(|prim| prim.into_buffer::<TermCode>().slice(run.clone()))
             }
-        };
-        Ok(Some(prims.each_ref().map(column)))
+            SelectedRows::Ids(ids) => gather_codes(&prims, ids),
+        }))
     }
 
     /// The base's `s`, `p`, `o` and `g` code columns as canonical
@@ -254,7 +234,7 @@ impl VortexRdfStore {
             ..
         }) = self.quads.file()
         {
-            return plan.code_columns(file, self.quads.deleted.as_ref()).await;
+            return plan.code_columns(file).await;
         }
         // On file the read is a one-shot read's plan (`collected_plan`): a
         // filter's kept rows read straight into the code buffers, point by
@@ -299,7 +279,7 @@ impl VortexRdfStore {
     /// and kept; deferred ids without a plan sit only on a view built to be
     /// counted or windowed, which is never read
     /// ([`unserved_rows`](crate::store::view::selection::ViewSelection::unserved_rows)).
-    /// In memory the live selected rows are gathered, every primary column
+    /// In memory the selected rows are gathered, every primary column
     /// ([`in_memory_base_rows`](Self::in_memory_base_rows)). On file it is a
     /// one-shot read's plan ([`collected_plan`](Self::collected_plan)): a
     /// filter's kept rows, a window's masks or a pending filter's evaluated
@@ -319,24 +299,19 @@ impl VortexRdfStore {
         }
     }
 
-    /// An in-memory view's live base rows in base row order, every primary
+    /// An in-memory view's base rows in base row order, every primary
     /// column, `memory` its base: its exact selection (see
-    /// [`base_read`](Self::base_read)) gathered with the tombstones dropped,
-    /// point by point through the base's probes when the selection is small.
+    /// [`base_read`](Self::base_read)) gathered, point by point through the
+    /// base's probes when the selection is small.
     pub(in crate::store) fn in_memory_base_rows(&self, memory: &MemoryBase) -> Result<ArrayRef> {
         let selection = match &memory.serve {
             Some(_) => Cow::Owned(self.quads.selection.materialized()?),
             None => self.quads.selection.unserved_rows()?,
         };
-        gather_live(
-            &memory.base,
-            &selection,
-            self.quads.deleted.as_ref(),
-            Some(&memory.probes),
-        )
+        gather_selection(&memory.base, &selection, Some(&memory.probes))
     }
 
-    /// An unserved in-memory Dictionary view's live base rows, `memory` its
+    /// An unserved in-memory Dictionary view's base rows, `memory` its
     /// base, as the code buffers of `columns` (primary column names), in that
     /// order, read point by point through the base's probes when they are
     /// few ([`gather::point_codes`]), as
@@ -357,7 +332,6 @@ impl VortexRdfStore {
             &memory.base,
             columns,
             &selection,
-            self.quads.deleted.as_ref(),
             Some(&memory.probes),
         ))
     }

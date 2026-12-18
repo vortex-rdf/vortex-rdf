@@ -18,7 +18,7 @@
 //! one streams each family off its own spill-run merger. Both sort globally,
 //! as every index child must be: a reader binary-searches them without
 //! checking. The rows' own subject sortedness travels as the `s` column's
-//! `IsSorted` stamp and is re-read rather than assumed: an append loses it.
+//! `IsSorted` stamp and is re-read rather than assumed.
 //!
 //! Quads are unique and terms canonical in what a build emits. The input
 //! arrives as canonical [`RawQuad`]s, one spelling per RDF term, so interning

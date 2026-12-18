@@ -276,7 +276,7 @@ async fn test_builders_agree_on_an_empty_dataset() {
             for (builder, built) in builds {
                 let store = VortexRdfStore::from_built(built).unwrap();
                 assert_eq!(
-                    store.view_statistics().unwrap().sort_order,
+                    store.view_statistics().sort_order,
                     Some(crate::store::SortOrder::Spog),
                     "{who}: {builder}"
                 );

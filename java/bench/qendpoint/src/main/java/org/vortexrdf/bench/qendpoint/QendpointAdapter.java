@@ -43,11 +43,6 @@ public final class QendpointAdapter implements Adapter<HDT, String[]> {
 	}
 
 	@Override
-	public String mutationUnsupported() {
-		return "an HDT file is immutable; qEndpoint's updates live in its store layer, which is not under test";
-	}
-
-	@Override
 	public boolean persistent() {
 		return true;
 	}

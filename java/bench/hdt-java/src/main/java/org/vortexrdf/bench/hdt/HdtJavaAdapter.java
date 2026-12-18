@@ -46,11 +46,6 @@ public final class HdtJavaAdapter implements Adapter<HDT, String[]> {
 	}
 
 	@Override
-	public String mutationUnsupported() {
-		return "an HDT file is immutable";
-	}
-
-	@Override
 	public boolean persistent() {
 		return true;
 	}
