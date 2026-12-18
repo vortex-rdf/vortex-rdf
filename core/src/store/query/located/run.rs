@@ -604,12 +604,13 @@ impl LocatedRun {
     /// left to test, goes zone by zone ([`zoned_window`](Self::zoned_window)),
     /// skipping the zones before the window by their counts, from their
     /// classes and recorded values, unread; any other checked or kept run is
-    /// read a block at a time, [`FIRST_GAP_BLOCK`] rows first and each next
-    /// block twice as many, up to [`GAP_BLOCK`], its checks still decided
-    /// zone by zone where the statistics class them: a window near the run's
-    /// start reads little of it, and one whose test has cost more than its
-    /// set's listing reads the rest of the run listed
-    /// ([`relisted`](Self::relisted)).
+    /// read a block at a time, from its first block
+    /// ([`first_block`](Self::first_block)) each next one four times as many
+    /// rows up to [`FIRST_GAP_BLOCK`], then twice as many up to [`GAP_BLOCK`]
+    /// ([`next_block`]), its checks still decided zone by zone where the
+    /// statistics class them: a window near the run's start reads little of
+    /// it, and one whose test has cost more than its set's listing reads the
+    /// rest of the run listed ([`relisted`](Self::relisted)).
     pub(super) async fn window_of_matches(
         &mut self,
         offset: usize,
@@ -633,7 +634,12 @@ impl LocatedRun {
             return Ok((len, rows));
         }
         let mut cursor = WindowCursor::new(offset, limit);
-        let (mut at, mut block) = (0, FIRST_GAP_BLOCK);
+        // A walk that reads every row reaches every match.
+        let reach = match (whole, limit) {
+            (false, Some(limit)) => offset.saturating_add(limit),
+            _ => usize::MAX,
+        };
+        let (mut at, mut block) = (0, self.first_block(reach));
         while at < self.len() {
             if !whole && cursor.is_full() {
                 break;
@@ -646,10 +652,33 @@ impl LocatedRun {
             let kept = self.block(at..next).await?.into_ids();
             cursor.take(&kept);
             at = next;
-            block = (block * 2).min(GAP_BLOCK);
+            block = next_block(block);
         }
         let (window, total) = cursor.finish(at >= self.len());
         Ok((total.at_least() as u64, Rows::Ids(window)))
+    }
+
+    /// Rows of the first block a walk of the run's matches reads
+    /// ([`window_of_matches`](Self::window_of_matches)) for a window
+    /// reaching `reach` of them (`usize::MAX`: every one, as a read of every
+    /// row does): where the run checks a slot by row id, each row a read of
+    /// the quad table at its id, the rows the window reaches rounded up to a
+    /// power of two, between [`FIRST_PIECE`] and [`FIRST_GAP_BLOCK`], so a
+    /// window the run's first rows fill reads few of them; where its checks
+    /// are positional, each block read as one span of a column,
+    /// [`FIRST_GAP_BLOCK`] whatever the window.
+    pub(super) fn first_block(&self, reach: usize) -> u64 {
+        let by_id = self
+            .checks
+            .iter()
+            .any(|check| matches!(check.kind, CheckKind::ById { .. }));
+        match by_id {
+            true => (reach as u64)
+                .min(FIRST_GAP_BLOCK)
+                .next_power_of_two()
+                .max(FIRST_PIECE),
+            false => FIRST_GAP_BLOCK,
+        }
     }
 
     /// The window `offset..offset + limit` (`None`: to the last) of the
@@ -716,11 +745,27 @@ fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
     ids.slice(at.start as usize..at.end as usize)
 }
 
-/// Rows of a checked run a window reads in its first block.
-pub(in crate::store::query) const FIRST_GAP_BLOCK: u64 = 1 << 12;
+/// Rows of a checked run a window reads in its first block: at most, for a
+/// window with a limit over a run checked by row id
+/// ([`first_block`](LocatedRun::first_block)).
+const FIRST_GAP_BLOCK: u64 = 1 << 12;
+
+/// Rows a window with a limit over a run checked by row id reads in its
+/// first block at least ([`first_block`](LocatedRun::first_block)).
+const FIRST_PIECE: u64 = 1 << 6;
 
 /// Rows of a checked run a window reads per block at most.
 pub(super) const GAP_BLOCK: u64 = 1 << 16;
+
+/// Rows of the block a window reads after one of `block` rows: four times
+/// as many up to [`FIRST_GAP_BLOCK`], then twice as many up to
+/// [`GAP_BLOCK`].
+fn next_block(block: u64) -> u64 {
+    match block < FIRST_GAP_BLOCK {
+        true => (block * 4).min(FIRST_GAP_BLOCK),
+        false => (block * 2).min(GAP_BLOCK),
+    }
+}
 
 /// A window of a located run's matches, as a read meets them in order:
 /// `skip` of them passed over, then at most `take` kept (`None`: every one

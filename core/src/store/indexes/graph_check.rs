@@ -12,9 +12,10 @@
 //! graph column's encoding (`count_eq`), else by comparing its graphs; its
 //! matching rows are found on the encoding (`eq_offsets`). A window of a run
 //! whose ids ascend, or of a served run, read in the component's order,
-//! skips the zones before it by their counts and reads only the zones it
-//! spans. The matches' positions map to row ids through the run's slice of
-//! the `rid` column, each zone holding matches decoded once.
+//! skips the zones before it by their counts, then reads the zones from the
+//! one holding its first match in runs that grow in the rows they read,
+//! until it fills. The matches' positions map to row ids through the run's
+//! slice of the `rid` column, each zone holding matches decoded once.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -156,9 +157,9 @@ impl GraphCheck {
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,
-    /// `rids` being the run's slice of the rid column. The zones are counted
-    /// in run order only until the window fills, those before it skipped by
-    /// their counts, and only the zones it spans read; a window of no rows
+    /// `rids` being the run's slice of the rid column: the zones before the
+    /// window skipped by their counts, the rest read in growing runs only
+    /// until it fills ([`ResidualCompare::window`]); a window of no rows
     /// reads nothing.
     pub(crate) fn window(
         &self,

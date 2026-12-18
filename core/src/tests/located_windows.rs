@@ -355,3 +355,176 @@ async fn an_unchecked_run_streams_a_window_from_its_first_block() {
         }
     }
 }
+
+/// The rows of each predicate's run [`checked_by_id_quads`] builds.
+const WALKED_ROWS: usize = 6_000;
+
+/// Whether row `j` of predicate `k`'s run in [`checked_by_id_quads`] holds
+/// the checked object: every second row from the run's first (`k` 0), from
+/// row 300, past a 64-row first piece (1), from row 4,500, past a 4,096-row
+/// first block (2), six rows 997 apart (3), or none (4).
+fn holds_checked(k: usize, j: usize) -> bool {
+    match k {
+        0 => j.is_multiple_of(2),
+        1 => j >= 300 && j.is_multiple_of(2),
+        2 => j >= 4_500 && j.is_multiple_of(2),
+        3 => j % 997 == 500,
+        _ => false,
+    }
+}
+
+/// Five predicates' runs of [`WALKED_ROWS`] rows, `s{k}_{j} p{k}` for `k`
+/// below 5, each row's object `"o"` where [`holds_checked`] says and `"x"`
+/// elsewhere, and 1,000 rows `f{i} q "o"`: under the reference index, `? p{k}
+/// "o" ?` walks `p{k}`'s run, shorter than `"o"`'s (7,606 rows), in subject
+/// order, and checks each row's object by row id.
+fn checked_by_id_quads() -> Vec<Quad> {
+    let mut quads = Vec::new();
+    for k in 0..5 {
+        for j in 0..WALKED_ROWS {
+            let object = if holds_checked(k, j) { "o" } else { "x" };
+            quads.push(make_quad(
+                &format!("http://example.org/s{k}_{j:05}"),
+                &format!("http://example.org/p{k}"),
+                object,
+                GraphName::DefaultGraph,
+            ));
+        }
+    }
+    for i in 0..1_000 {
+        quads.push(make_quad(
+            &format!("http://example.org/f{i:04}"),
+            "http://example.org/q",
+            "o",
+            GraphName::DefaultGraph,
+        ));
+    }
+    quads
+}
+
+/// The codes of `p{k}` and `"o"` of [`checked_by_id_quads`] on `store`:
+/// `? p{k} "o" ?` is the pattern of predicate `k`'s run.
+async fn checked_by_id_codes(store: &VortexRdfStore, k: usize) -> (TermCode, TermCode) {
+    let dict = store.dict_reader().unwrap();
+    let predicate = format!("<http://example.org/p{k}>");
+    let p = dict.encode(&predicate).await.unwrap().unwrap();
+    let o = dict.encode("\"o\"").await.unwrap().unwrap();
+    (p, o)
+}
+
+/// A window with a limit over a run whose rows are checked by row id, each
+/// a read of the quad table at its id, starts its walk with the rows it
+/// reaches rounded up to a power of two, 64 at least, and reads four times
+/// as many each next block up to 4,096, then twice as many: a window its
+/// first rows fill reads few of them, one the run never fills reads it all
+/// in a few more blocks. A read of every match (a count with no limit)
+/// reads 4,096 rows first, as does a window reaching that far. Built in
+/// memory, read into memory and on file.
+#[tokio::test]
+async fn a_limited_window_of_a_run_checked_by_id_starts_small() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = checked_by_id_quads();
+    let reference = IndexConfig::Reference.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    for (residency, store) in &stores {
+        // Run 0 holds its matches on every second row from its first, run 2
+        // from row 4,500 on, run 4 none.
+        for (k, offset, limit, count, blocks) in [
+            (0, 0, Some(1), true, vec![64]),
+            (0, 0, Some(10), false, vec![64]),
+            (0, 100, Some(10), false, vec![128, 512]),
+            (0, 0, Some(5_000), true, vec![4_096, 1_904]),
+            (0, 0, None, true, vec![4_096, 1_904]),
+            (2, 0, Some(1), false, vec![64, 256, 1_024, 4_096]),
+            (4, 0, Some(1), true, vec![64, 256, 1_024, 4_096, 560]),
+        ] {
+            let (p, o) = checked_by_id_codes(store, k).await;
+            let pattern = CodePattern::new(None, Some(p), Some(o), None);
+            let what = format!("{residency}: run {k}, window {offset}, {limit:?}, count {count}");
+            let window = Probe::from(pattern).window(offset, limit);
+            let rec = Recorder::start();
+            let rows = match count {
+                true => store.count_probe(&window).await.unwrap(),
+                false => code_rows::<4>(&store.probe_codes(&window).await.unwrap()).len(),
+            };
+            let read = rec.picked(|event| match event {
+                Event::LocatedBlock(block) => Some(*block),
+                _ => None,
+            });
+            let checked = rec.rows(|event| match event {
+                Event::CheckTaken { slot: 2, rows } => Some(*rows),
+                _ => None,
+            });
+            assert_eq!(rec.count(&Event::ProbeLocated), 1, "{what}: located");
+            drop(rec);
+            let matches = (0..WALKED_ROWS).filter(|&j| holds_checked(k, j)).count();
+            let want = window_range(matches, offset, limit).len();
+            assert_eq!(rows, want, "{what}: the window's rows");
+            assert_eq!(read, blocks, "{what}: the blocks read");
+            assert!(
+                checked <= blocks.iter().sum::<u64>(),
+                "{what}: {checked} rows checked, past the blocks read"
+            );
+        }
+    }
+}
+
+/// The windows and capped counts of the runs [`checked_by_id_quads`]
+/// builds, whose matches sit in a 64-row first piece, past it, past a
+/// 4,096-row first block, sparsely or nowhere, cut the run's whole answer:
+/// offsets and limits on both sides of a piece's and a block's edge, with
+/// and without a keep of every third subject of the run, tested on its rows
+/// as its blocks are read. A window's walk reads blocks of other sizes,
+/// never other rows. Built in memory, read into memory and on file.
+#[tokio::test]
+async fn limited_windows_of_a_run_checked_by_id_cut_its_whole_answer() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = checked_by_id_quads();
+    let reference = IndexConfig::Reference.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    for (residency, store) in &stores {
+        for k in 0..5 {
+            let (p, o) = checked_by_id_codes(store, k).await;
+            let pattern = CodePattern::new(None, Some(p), Some(o), None);
+            let run = CodePattern::new(None, Some(p), None, None);
+            let subjects = store.probe_codes(&Probe::from(run)).await.unwrap();
+            let every_third = Keep::set(subjects[0].iter().step_by(3).copied());
+            for keep in [None, Some(every_third)] {
+                let tag = format!("{residency}: run {k}, keep {}", keep.is_some());
+                let mut probe = Probe::from(pattern);
+                if let Some(keep) = keep {
+                    probe = probe.keep(QuadColumn::S, keep);
+                }
+                let whole = store.probe_codes(&probe).await.unwrap();
+                let rows: Vec<Vec<TermCode>> = code_rows::<4>(&whole)
+                    .iter()
+                    .map(|row| row.to_vec())
+                    .collect();
+                for offset in [0, 1, 63, 64, 300, 4_095, 4_096, 6_000] {
+                    for limit in [Some(1), Some(10), Some(65), Some(1_000), Some(5_000), None] {
+                        let what = format!("{tag}: window {offset}, {limit:?}");
+                        let cut = &rows[window_range(rows.len(), offset, limit)];
+                        let window = probe.clone().window(offset, limit);
+                        let rec = Recorder::start();
+                        assert_eq!(
+                            store.count_probe(&window).await.unwrap(),
+                            cut.len(),
+                            "{what}: count_probe"
+                        );
+                        let read = store.probe_codes(&window).await.unwrap();
+                        let read: Vec<Vec<TermCode>> = code_rows::<4>(&read)
+                            .iter()
+                            .map(|row| row.to_vec())
+                            .collect();
+                        assert_eq!(read, cut, "{what}: probe_codes");
+                        assert_eq!(rec.count(&Event::ProbeLocated), 2, "{what}: located");
+                    }
+                }
+            }
+        }
+    }
+}

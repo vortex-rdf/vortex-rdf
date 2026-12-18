@@ -9,6 +9,15 @@ use super::*;
 use crate::store::test_hooks::ForcedZones;
 use crate::store::{Keep, QuadColumn};
 
+/// The rows of each compare on a component's graph column a recorder saw,
+/// in order.
+fn component_checks(rec: &Recorder) -> Vec<u64> {
+    rec.picked(|e| match e {
+        Event::ComponentChecked(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
 /// The probes an index run answers, by graph: `(? type ? g)`,
 /// `(? type Taxon g)` and `(? ? Taxon g)`, for the default graph and graphs
 /// 1 to 3 (a graph the store lacks matches nothing); and one-row runs,
@@ -384,12 +393,13 @@ async fn capped_counts_never_exceed_their_limit() {
 }
 
 /// By reference, the first page of `(? type ? g1)` on `Graphs::Alternating`
-/// and its ASK (a count capped at one), through the general match, count
-/// the run's zones only until the page fills or the cap is met: the run's
-/// part of its first zone, a quarter of whose rows are graph 1's, fills
-/// both, so no other zone is counted. Both answer as with zones off.
+/// and its ASK (a count capped at one), through the general match, read the
+/// run's zones only until the page fills or the cap is met: the run's part
+/// of its first zone, a quarter of whose rows are graph 1's, fills both, so
+/// the page compares that part alone, counting nothing, and the ASK counts
+/// it alone. Both answer as with zones off.
 #[tokio::test]
-async fn component_first_pages_count_their_first_zone_alone() {
+async fn component_first_pages_read_their_first_zone_alone() {
     let store = built_store(
         zone_quads(Graphs::Alternating),
         LayoutStrategy::Dictionary,
@@ -410,10 +420,11 @@ async fn component_first_pages_count_their_first_zone_alone() {
     let read = || async { quads_of(&store.run_probe(&page).await.unwrap()).await };
     let (rows, rec) = zones_agree("the page", read).await;
     assert_eq!(rows.len(), 64);
+    assert_eq!(counted(&rec), 0, "the page: no zone counted");
     assert_eq!(
-        counted(&rec),
-        first,
-        "the page: the first zone's part counted alone"
+        component_checks(&rec),
+        [first],
+        "the page: the first zone's part compared alone"
     );
     drop(rec);
     let count = || async { store.matched_count(&ask).await.unwrap() };
@@ -428,12 +439,13 @@ async fn component_first_pages_count_their_first_zone_alone() {
 
 /// By reference, `(? type ? g1)` on [`Graphs::UnrecordedGap`]: one zone of
 /// the run records nothing (seventeen graphs) and its bounds hold graph 1's
-/// code, but none of its rows does. Once counted empty, that zone is
-/// neither read nor decoded: a window spanning it reads no graph inside the
-/// component, and the run's rows decode the ids of the zones holding the
-/// graph alone. Both answer as with zones off.
+/// code, but none of its rows does. That zone alone is compared, on the
+/// component's graph column, the zones around it taken uncompared: a window
+/// spanning it reads no other graph inside the component, and the run's
+/// rows decode the ids of the zones holding the graph alone. Both answer as
+/// with zones off.
 #[tokio::test]
-async fn component_runs_skip_zones_counted_empty() {
+async fn component_runs_compare_their_unrecorded_zone_alone() {
     let store = built_store(
         zone_quads(Graphs::UnrecordedGap),
         LayoutStrategy::Dictionary,
@@ -447,10 +459,10 @@ async fn component_runs_skip_zones_counted_empty() {
     let (rows, rec) = zones_agree("the window", read).await;
     assert_eq!(rows.len(), UNRECORDED_GAP.start + 64);
     assert_eq!(
-        rec.count_where(|e| matches!(e, Event::ComponentChecked(_))),
-        0,
-        "no graph read inside the component: the zones before and after the gap are \
-         graph 1's alone, the gap's counted empty"
+        component_checks(&rec),
+        [UNRECORDED_GAP.len() as u64],
+        "the gap's graph alone read inside the component: the zones before and after \
+         it are graph 1's alone"
     );
     drop(rec);
     let read = || async { quads_of(&store.run_probe(&probe).await.unwrap()).await };

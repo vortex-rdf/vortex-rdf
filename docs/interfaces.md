@@ -244,11 +244,15 @@ each row's graph (`g`, in files written from this version on): as the run's
 only check, it is decided a zone at a time from those rows' zone maps and
 recorded graphs, as below, at any length. Otherwise, and in files written
 before, the run is checked row by row, for runs of at most 8,388,608 rows
-(`GAP_ROWS`). With a free predicate, a bound subject's run of a
-subject-sorted quad table (below) is read instead unless a shorter
-reference run answers in its place, so `s?o` reads the subject's few rows
-rather than a common object's many, and a rare object's few rather than a
-hub subject's many.
+(`GAP_ROWS`). A window with a limit reads a run checked row by row, or at
+its other bound slot, a block at a time: first the rows it reaches rounded
+up to a power of two, 64 at least, then four times as many each block up to
+4,096 rows, and twice as many after, so a count capped at one row reads 64
+rows of a run whose first rows match. With a free predicate, a bound
+subject's run of a subject-sorted quad table (below) is read instead unless
+a shorter reference run answers in its place, so `s?o` reads the subject's
+few rows rather than a common object's many, and a rare object's few rather
+than a hub subject's many.
 A probe that binds terms, alone or beside codes, takes the same run,
 after one dictionary search per term, on a store whose rows are all in its
 term dictionary; a term the dictionary lacks matches nothing. A probe's
@@ -326,11 +330,12 @@ columns' whole bounds first, then classes the zones it touches once:
 it skips the zones that cannot hold its codes, takes the zones that hold
 only them, and compares the rest; a count takes a mixed zone from its
 recorded graphs or the column's encoding, and a window skips the zones
-before it by their counts. A `keep`, on either backend, asks its column's
-whole bounds before anything else, which answer the empty view where they
-hold none of its codes and the view as it is where they hold only them; its
-pass over more rows than a zone's then skips the zones holding none of its
-codes and takes, untested, those holding only them.
+before it by their counts, then reads the rest in growing runs of zones.
+A `keep`, on either backend, asks its column's whole bounds before anything
+else, which answer the empty view where they hold none of its codes and the
+view as it is where they hold only them; its pass over more rows than a
+zone's then skips the zones holding none of its codes and takes, untested,
+those holding only them.
 `VORTEX_RDF_ZONES=0` (read once)
 checks every row instead, and leaves the general match's zone pruning, and a
 keep's, to the bounds, without the recorded graphs.
