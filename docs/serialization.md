@@ -36,8 +36,8 @@ flowchart LR
 | Term dictionary | a `TermDictionary` inside the resolved layout | the required `dictionary` child |
 
 A builder hands these back in one of two shapes
-([`BuiltArray`](../core/src/store/builders/mod.rs#L95) and the crate-private
-[`BuiltStream`](../core/src/store/builders/mod.rs#L109)):
+([`BuiltArray`](../core/src/store/builders/mod.rs#L108) and the crate-private
+[`BuiltStream`](../core/src/store/builders/mod.rs#L122)):
 
 - **`BuiltArray`** — everything materialized: the quad array, the components,
   the dictionary. What `VortexRdfStore::from_built` adopts.
@@ -174,7 +174,7 @@ flowchart TD
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L171); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L184); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
@@ -215,10 +215,11 @@ flowchart TD
         I2 -- "no" --> I0
     end
     P1 --> F["freeze: rank the terms in byte order (id → rank);<br/>Dictionary layout: the ranked terms become the TermDictionary"]
-    F --> Q{"indexes requested?"}
+    F --> PM["more than 128 runs: pre-merge the oldest<br/>into runs of ranks until 128 remain"]
+    PM --> Q{"indexes requested?"}
     Q -- "no" --> E1["lazy emission: a K-way merge of the runs, ids read as ranks;<br/>each poll pulls ≤ 100,000 quads and builds one chunk"]
-    Q -- "yes" --> E2["merge_feeding_indexes: a first merge to the end,<br/>assign row ids, spill (ranks, row offset) runs per family"]
-    E2 --> E3["primary chunks off a second merge of the same runs<br/>while each family's merger streams its child"]
+    Q -- "yes" --> E2["merge_feeding_indexes: a first merge to the end,<br/>assign row ids, spill (ranks, row offset) runs per family;<br/>past 128 runs, pre-merge a family's oldest"]
+    E2 --> E3["primary chunks off a second merge of the same runs,<br/>then each family's merger streams its child"]
 ```
 
 **Phase 1 — runs.** Every term is interned as it arrives, under every layout
@@ -228,7 +229,7 @@ kept as its four ids. The buffer holds up to
 [`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L53) (1,048,576) quads,
 16 bytes each; a buffer that would overflow is sorted in its terms' order,
 deduplicated and spilled as one run
-([`QuadSpiller`](../core/src/store/builders/runs/mod.rs#L340)). Where its terms
+([`QuadSpiller`](../core/src/store/builders/runs/mod.rs#L424)). Where its terms
 repeat (at most one distinct term for two quads), the buffer's distinct terms
 are compared once, to rank them among themselves, and the quads sort in place
 as tuples of those ranks; otherwise they are compared term by term, a role's
@@ -248,12 +249,12 @@ byte order, and maps each id to its term's rank. A rank keeps its term's order
 sorted by its terms is sorted by rank tuple once its ids are read as ranks: no
 spilled run is sorted again. The in-memory run of a build that spilled nothing
 is sorted here, its ids replaced by their ranks
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L486)), so its
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L575)), so its
 sort compares integers where a spilled run's compares terms. Under the Dictionary layout the ranked terms become the
 term dictionary (a rank's code is its position), each term moved into the
 column and freed as it is copied. From here on a rank is a `u64` in memory,
 and the freeze fixes how many bytes every spill record that stores one gives
-it ([`RankWidth`](../core/src/store/builders/runs/mod.rs#L58)): four while
+it ([`RankWidth`](../core/src/store/builders/runs/mod.rs#L71)): four while
 every rank fits a `u32` (at most 2^32 terms), eight past that.
 
 **Phase 2 — merge.** A binary heap holds the head of every run, its ids read
@@ -266,19 +267,35 @@ assigned after this, so the index families' records, spilled and merged the
 same way, are unique because their row ids are: none equals the one before
 it.
 
+**Fan-in.** A merge reads at most
+[`DEFAULT_FAN_IN`](../core/src/store/builders/mod.rs#L61) (128) runs at once,
+so a build holds at most 128 runs open for reading, whatever its size, well
+under the common open-file limits. A build that spilled more pre-merges first
+([`pre_merge`](../core/src/store/builders/runs/mod.rs#L373)): each pass merges
+the oldest runs into one, 128 or just enough to leave 128, and deletes them.
+The quad runs pass right after the freeze
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L575)), into
+runs of ranks at the build's width, so the merges then read id runs and rank
+runs side by side; each index family's runs pass once the first merge has
+ended, into runs that hold each row id whole, as a merged run may span more
+rows than a `u32` offset reaches. A merge yields its quads or entries sorted
+and each once, so the passes change nothing the build writes. A build of up
+to 128 runs (about 134 million quads at the default run size) pays nothing;
+one of 128² runs (about 17 billion quads) passes over its quads once more.
+
 **Phase 3 — emission.** Without indexes the merge is lazy
 ([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L233)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
 under the string layouts, as their terms again
-([`build_struct_array`](../core/src/store/builders/mod.rs#L171)). With indexes a
+([`build_struct_array`](../core/src/store/builders/mod.rs#L184)). With indexes a
 first merge runs to completion
-([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L119)):
+([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L162)):
 row ids are only known as the merge assigns them, and an index child is a
 *globally* sorted table over those ids, so it needs a second external sort.
 Each merged quad's ranks are pushed into one spiller per requested family
-([`EntrySpiller`](../core/src/store/builders/runs/mod.rs#L688)), each spilling its
+([`EntrySpiller`](../core/src/store/builders/runs/mod.rs#L850)), each spilling its
 own sorted runs:
 
 | Family | Spilled entry | Run files |
@@ -286,11 +303,13 @@ own sorted runs:
 | `index:ref-o` / `index:ref-p` | `(value rank, row id, graph rank)` | `idx_o_run_N.bin`, `idx_p_run_N.bin` |
 | `index:posg` / `index:ospg` | `(four ranks in the family's key order, row id)` | `idx_posg_run_N.bin`, `idx_ospg_run_N.bin` |
 
-The primary chunks then come off a second merge of the same quad runs, while
+The primary chunks then come off a second merge of the same quad runs, and
 each family's merger streams its child's chunks in global order through a
 pull-based component source, the ranks spelled as the layout's terms as each
 chunk is built — no index is ever materialized whole, and the quads are never
-written a second time.
+written a second time. A family's merger opens at its child's first pull, and
+the writer writes the children one at a time after the quad table, so no two
+merges read at once.
 
 **Spill files** are fixed-width little-endian records
 ([`runs`](../core/src/store/builders/runs/mod.rs)) in a per-build run
@@ -299,15 +318,20 @@ directory, removed when the stream is dropped:
 | Run | Header | Record |
 |---|---|---|
 | `quads_run_N.bin` | none | four `u32` term ids: 16 bytes |
+| `quads_merged_N.bin` (a pre-merge's) | none | four ranks: 16 bytes, or 32 with eight-byte ranks |
 | `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | value rank, graph rank (the row's graph, for the Dictionary children's `g`), row offset `u32`: 12 bytes, or 20 with eight-byte ranks |
 | `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks, row offset `u32`: 20 bytes, or 36 with eight-byte ranks |
+| `idx_…_merged_N.bin` (a pre-merge's) | none | the family's ranks, row id `u64`: 16 or 24 bytes, or 24 or 40 with eight-byte ranks |
 
 A run holds at most `DEFAULT_RUN_ROWS` entries numbered consecutively (one per
 quad, in row order), so a row offset from the run's first row id fits a `u32`.
 The spill peaks at the end of the first merge, when the quad runs and every
 index run exist at once: 16 bytes a quad, plus 24 for the reference index and
-40 for the copy index (40 and 72 with eight-byte ranks; plus 8 bytes a run). A record cut off partway, or an id
-or rank past its table, is a `Deserialization` error.
+40 for the copy index (40 and 72 with eight-byte ranks; plus 8 bytes a run).
+A build of more than 128 runs adds to that: a pre-merge pass keeps its new run
+beside its inputs until it ends, up to 128 runs' worth, and an entry in a
+pre-merged run takes 4 bytes more, its row id whole. A record cut off partway,
+or an id or rank past its table, is a `Deserialization` error.
 
 A build that writes a file names the directory after
 that file (where the links at its path end), `.<file name>.spill-<uuid>`
@@ -317,7 +341,7 @@ to; a build with no output path (an in-memory store, or
 [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L48) into a caller's
 writer), or one whose file name would make the directory's name longer than
 255 bytes, uses `.vortex-rdf.spill-<uuid>`. The parent directory is resolved in
-this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L100)):
+this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L104)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
 [`quads_stream_to_vortex_file`](../core/src/io/write.rs#L136) and so the CLI
@@ -327,7 +351,11 @@ store), then the OS temp dir (a build with no output
 path, or one writing into a character device or a pipe). A spill write that
 fails reports the directory it failed in and suggests setting
 `VORTEX_RDF_SPILL_DIR` to a directory with more room (the volume or a quota is
-full) or to a writable directory (any other failure).
+full) or to a writable directory (any other failure). A run a merge cannot
+open for want of file descriptors
+([`spill_open_error`](../core/src/store/builders/spill.rs#L52)) says that a
+merge opens up to 128 runs at once and suggests raising the open-file limit
+(`ulimit -n`).
 
 | Build | Peak memory |
 |---|---|
@@ -407,7 +435,7 @@ Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L197)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L210)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L144),
 or the code tuple under Dictionary), then gather the columns through that

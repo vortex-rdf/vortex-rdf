@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::*;
 use crate::error::VortexRdfError;
+use crate::observe::{Event, Recorder};
 use crate::store::RawQuad;
+use crate::store::builders::DEFAULT_FAN_IN;
 use crate::store::builders::interner::{FrozenTerms, TermInterner};
 use crate::store::builders::spill::TempRunsGuard;
 use crate::store::test_hooks::ForcedRankWidth;
@@ -55,10 +57,25 @@ fn spilled(dir: &Path, quads: &[RawQuad], capacity: usize) -> (SpilledQuads, Fro
     (spilled, terms.finish())
 }
 
-/// [`spilled`], ranked by the build's own table.
+/// [`spilled`], ranked by the build's own table at the default width and
+/// fan-in.
 fn spill(dir: &Path, quads: &[RawQuad], capacity: usize) -> (QuadRuns, FrozenTerms) {
+    spill_ranked(dir, quads, capacity, RankWidth::Four, DEFAULT_FAN_IN)
+}
+
+/// [`spilled`], ranked by the build's own table, runs past `fan_in`
+/// pre-merged at `width`.
+fn spill_ranked(
+    dir: &Path,
+    quads: &[RawQuad],
+    capacity: usize,
+    width: RankWidth,
+    fan_in: usize,
+) -> (QuadRuns, FrozenTerms) {
     let (spilled, frozen) = spilled(dir, quads, capacity);
-    let runs = spilled.ranked(Arc::new(frozen.rank_of.clone())).unwrap();
+    let runs = spilled
+        .ranked(Arc::new(frozen.rank_of.clone()), width, fan_in)
+        .unwrap();
     (runs, frozen)
 }
 
@@ -88,6 +105,34 @@ fn sorted_distinct(quads: Vec<RawQuad>) -> Vec<Row> {
 
 fn file_len(dir: &Path, name: &str) -> u64 {
     std::fs::metadata(dir.join(name)).unwrap().len()
+}
+
+/// The names of the files in `dir`, sorted.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Cut the run `name` in `dir` to its first `keep` bytes.
+fn cut(dir: &Path, name: &str, keep: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(name))
+        .unwrap()
+        .set_len(keep)
+        .unwrap();
+}
+
+/// The runs each merge `rec` saw opened, in order.
+fn merges_opened(rec: &Recorder) -> Vec<usize> {
+    rec.picked(|event| match event {
+        Event::MergeOpened(runs) => Some(*runs),
+        _ => None,
+    })
 }
 
 #[test]
@@ -196,7 +241,7 @@ fn quad_run_id_past_the_table_is_a_deserialization_error() {
     let (spilled, frozen) = spilled(guard.path(), &distinct_quads(), 3);
     let short = Arc::new(frozen.rank_of[..2].to_vec());
     let read = spilled
-        .ranked(short)
+        .ranked(short, RankWidth::Four, DEFAULT_FAN_IN)
         .and_then(|runs| runs.merger())
         .and_then(|mut merger| merger.next_batch(usize::MAX));
     assert!(
@@ -223,21 +268,24 @@ fn copy_entries(base: RowId, rank: Rank) -> Vec<CopyEntry> {
         .collect()
 }
 
-/// `entries` spilled under `name` in runs of `capacity` at `width`, and
-/// merged back.
+/// `entries` spilled under `name` in runs of `capacity` at `width`, runs
+/// past `fan_in` pre-merged, and merged back.
 fn round_trip<E: IndexEntry>(
     dir: &Path,
     name: &'static str,
     entries: &[E],
     capacity: usize,
     width: RankWidth,
+    fan_in: usize,
 ) -> Vec<E> {
     let mut spiller = EntrySpiller::<E>::new(dir, name, capacity, width).unwrap();
     for entry in entries {
         spiller.push(*entry).unwrap();
     }
     spiller
-        .into_merger()
+        .finish(fan_in)
+        .unwrap()
+        .merger()
         .unwrap()
         .next_batch(usize::MAX)
         .unwrap()
@@ -262,11 +310,25 @@ fn entry_runs_round_trip_row_ids_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
     let base = u64::from(u32::MAX) + 10;
     let refs = ref_entries(base, 0);
-    let merged = round_trip(guard.path(), "idx_o", &refs, 3, RankWidth::Four);
+    let merged = round_trip(
+        guard.path(),
+        "idx_o",
+        &refs,
+        3,
+        RankWidth::Four,
+        DEFAULT_FAN_IN,
+    );
     assert_eq!(merged, sorted(&refs));
     assert_eq!(run_lens(guard.path(), "idx_o", 4), [44, 44, 44, 20]);
     let copies = copy_entries(base, 0);
-    let merged = round_trip(guard.path(), "idx_posg", &copies, 3, RankWidth::Four);
+    let merged = round_trip(
+        guard.path(),
+        "idx_posg",
+        &copies,
+        3,
+        RankWidth::Four,
+        DEFAULT_FAN_IN,
+    );
     assert_eq!(merged, sorted(&copies));
     assert_eq!(run_lens(guard.path(), "idx_posg", 4), [68, 68, 68, 28]);
 }
@@ -279,11 +341,25 @@ fn entry_runs_at_width_eight_round_trip_ranks_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
     let base = u64::from(u32::MAX) + 10;
     let refs = ref_entries(base, 1 << 33);
-    let merged = round_trip(guard.path(), "idx_o", &refs, 3, RankWidth::Eight);
+    let merged = round_trip(
+        guard.path(),
+        "idx_o",
+        &refs,
+        3,
+        RankWidth::Eight,
+        DEFAULT_FAN_IN,
+    );
     assert_eq!(merged, sorted(&refs));
     assert_eq!(run_lens(guard.path(), "idx_o", 4), [68, 68, 68, 28]);
     let copies = copy_entries(base, 1 << 33);
-    let merged = round_trip(guard.path(), "idx_posg", &copies, 3, RankWidth::Eight);
+    let merged = round_trip(
+        guard.path(),
+        "idx_posg",
+        &copies,
+        3,
+        RankWidth::Eight,
+        DEFAULT_FAN_IN,
+    );
     assert_eq!(merged, sorted(&copies));
     assert_eq!(run_lens(guard.path(), "idx_posg", 4), [116, 116, 116, 44]);
 }
@@ -324,20 +400,17 @@ fn rank_widths_follow_the_term_count() {
 fn a_cut_off_header_or_record_is_a_deserialization_error() {
     let guard = TempRunsGuard::create(None, None).unwrap();
     let entries: Vec<RefEntry> = (0..10u64).map(|i| (i % 4, i, 0)).collect();
-    // Runs 0..2 are written by the pushes; the last at `into_merger`.
+    // Runs 0..2 are written by the pushes; the last at `finish`.
     for (name, keep) in [("idx_h", 4u64), ("idx_r", 8 + 3)] {
         let mut spiller =
             EntrySpiller::<RefEntry>::new(guard.path(), name, 3, RankWidth::Four).unwrap();
         for entry in &entries {
             spiller.push(*entry).unwrap();
         }
-        let run = std::fs::OpenOptions::new()
-            .write(true)
-            .open(guard.path().join(format!("{name}_run_1.bin")))
-            .unwrap();
-        run.set_len(keep).unwrap();
+        cut(guard.path(), &format!("{name}_run_1.bin"), keep);
         let read = spiller
-            .into_merger()
+            .finish(DEFAULT_FAN_IN)
+            .and_then(EntryRuns::merger)
             .and_then(|mut merger| merger.next_batch(usize::MAX));
         assert!(
             matches!(read, Err(VortexRdfError::Deserialization(_))),
@@ -351,20 +424,133 @@ fn a_cut_off_header_or_record_is_a_deserialization_error() {
         let ids = terms.intern_quad(quad).unwrap();
         spiller.push(ids, &terms).unwrap();
     }
-    let run = std::fs::OpenOptions::new()
-        .write(true)
-        .open(guard.path().join("quads_run_0.bin"))
-        .unwrap();
-    run.set_len(10).unwrap();
+    cut(guard.path(), "quads_run_0.bin", 10);
     let spilled = spiller.finish(&terms).unwrap();
     let rank_of = Arc::new(terms.finish().rank_of);
     let read = spilled
-        .ranked(rank_of)
+        .ranked(rank_of, RankWidth::Four, DEFAULT_FAN_IN)
         .and_then(|runs| runs.merger())
         .and_then(|mut merger| merger.next_batch(usize::MAX));
     assert!(
         matches!(read, Err(VortexRdfError::Deserialization(_))),
         "quads: {read:?}"
+    );
+}
+
+/// Twenty runs of one quad, past a fan-in of three, are pre-merged until
+/// three remain: no merge opens more than three runs, every pass's inputs
+/// are gone from the spill directory, and the merge of what remains yields
+/// each quad once, in order.
+#[test]
+fn quad_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let rec = Recorder::start();
+    let (runs, frozen) = spill_ranked(guard.path(), &pushes(), 1, RankWidth::Four, 3);
+    assert!(runs.run_count() <= 3, "{} runs", runs.run_count());
+    assert_eq!(file_names(guard.path()).len(), runs.run_count());
+    let merged = runs.merger().unwrap().next_batch(usize::MAX).unwrap();
+    assert_eq!(decode(&frozen, &merged), sorted_distinct(distinct_quads()));
+    let opened = merges_opened(&rec);
+    assert!(opened.iter().all(|&runs| runs <= 3), "{opened:?}");
+}
+
+/// A pass merges only the runs past the fan-in, oldest first: four runs at
+/// a fan-in of three merge their two oldest into one and keep the other
+/// two as they were spilled, and a merge of the three reads both kinds.
+#[test]
+fn a_pre_merge_merges_only_the_runs_past_the_fan_in() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let quads = &distinct_quads()[..10];
+    let (spilled, frozen) = spilled(guard.path(), quads, 3);
+    assert_eq!(spilled.run_count(), 4);
+    let rec = Recorder::start();
+    let runs = spilled
+        .ranked(Arc::new(frozen.rank_of.clone()), RankWidth::Four, 3)
+        .unwrap();
+    assert_eq!(merges_opened(&rec), [2]);
+    assert_eq!(runs.run_count(), 3);
+    assert_eq!(
+        file_names(guard.path()),
+        ["quads_merged_0.bin", "quads_run_2.bin", "quads_run_3.bin"]
+    );
+    let merged = runs.merger().unwrap().next_batch(usize::MAX).unwrap();
+    assert_eq!(decode(&frozen, &merged), sorted_distinct(quads.to_vec()));
+}
+
+/// A pre-merged quad run holds its quads as ranks at the build's width:
+/// at width eight each run is twice as long as at width four (32 bytes a
+/// quad against 16), and merges back the same quads.
+#[test]
+fn rank_quad_runs_at_width_eight_round_trip() {
+    let merged_lens = |width: RankWidth| {
+        let guard = TempRunsGuard::create(None, None).unwrap();
+        let (runs, frozen) = spill_ranked(guard.path(), &pushes(), 1, width, 2);
+        let merged = runs.merger().unwrap().next_batch(usize::MAX).unwrap();
+        assert_eq!(
+            decode(&frozen, &merged),
+            sorted_distinct(distinct_quads()),
+            "{width:?}"
+        );
+        let names = file_names(guard.path());
+        assert!(
+            names.iter().all(|name| name.starts_with("quads_merged_")),
+            "{width:?}: {names:?}"
+        );
+        names
+            .iter()
+            .map(|name| file_len(guard.path(), name))
+            .collect::<Vec<_>>()
+    };
+    let narrow = merged_lens(RankWidth::Four);
+    assert!(narrow.iter().all(|len| len % 16 == 0), "{narrow:?}");
+    let doubled: Vec<u64> = narrow.iter().map(|len| len * 2).collect();
+    assert_eq!(merged_lens(RankWidth::Eight), doubled);
+}
+
+/// Ten reference runs of one entry, past a fan-in of two, are pre-merged
+/// until two remain, no merge opening more than two runs, and merge back
+/// every entry in order.
+#[test]
+fn entry_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let refs = ref_entries(u64::from(u32::MAX) + 10, 0);
+    let rec = Recorder::start();
+    let merged = round_trip(guard.path(), "idx_o", &refs, 1, RankWidth::Four, 2);
+    assert_eq!(merged, sorted(&refs));
+    assert_eq!(file_names(guard.path()).len(), 2);
+    let opened = merges_opened(&rec);
+    assert!(opened.iter().all(|&runs| runs <= 2), "{opened:?}");
+}
+
+/// A pre-merged entry run holds whole row ids, not offsets from its first:
+/// the pass that merges rows 7 and 2^32 + 10 into one run keeps both.
+#[test]
+fn merged_entry_runs_hold_row_ids_past_a_u32_span() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let refs: Vec<RefEntry> = vec![(0, 7, 0), (1, 7 + (1 << 32) + 3, 0), (2, 9, 1)];
+    let merged = round_trip(guard.path(), "idx_o", &refs, 1, RankWidth::Four, 2);
+    assert_eq!(merged, sorted(&refs));
+}
+
+/// A run cut off partway through a record fails the pre-merge that reads
+/// it with the `Deserialization` error the merges give.
+#[test]
+fn a_cut_off_run_fails_its_pre_merge() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let mut terms = TermInterner::new();
+    let mut spiller = QuadSpiller::new(guard.path(), 1);
+    for quad in distinct_quads() {
+        let ids = terms.intern_quad(quad).unwrap();
+        spiller.push(ids, &terms).unwrap();
+    }
+    cut(guard.path(), "quads_run_0.bin", 10);
+    let spilled = spiller.finish(&terms).unwrap();
+    let ranked = spilled
+        .ranked(Arc::new(terms.finish().rank_of), RankWidth::Four, 2)
+        .map(|runs| runs.run_count());
+    assert!(
+        matches!(ranked, Err(VortexRdfError::Deserialization(_))),
+        "{ranked:?}"
     );
 }
 

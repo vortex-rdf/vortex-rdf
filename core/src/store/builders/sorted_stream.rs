@@ -264,8 +264,9 @@ pub(crate) async fn build_chunk_stream(
     // Every run that stores ranks from here on stores them at this width.
     let width = RankWidth::for_terms(ranked_terms);
     let encoding = Encoding::new(layout, frozen.sorted)?;
-    // A build that spilled nothing sorts its one run here, by rank.
-    let runs = spilled.ranked(Arc::new(frozen.rank_of))?;
+    // A build that spilled nothing sorts its one run here, by rank; one that
+    // spilled more runs than a merge opens pre-merges the oldest here.
+    let runs = spilled.ranked(Arc::new(frozen.rank_of), width, sizes.fan_in)?;
     log::debug!(
         "[SortedStreamBuilder] Ranked {} terms in {:?}",
         ranked_terms,

@@ -1,10 +1,11 @@
 //! The out-of-core build's spill runs leave no trace in the store it writes:
-//! its bytes do not depend on the width its ranks spill at, nor on whether
-//! it spilled at all (#224).
+//! its bytes do not depend on the width its ranks spill at, on how many runs
+//! a merge opens, nor on whether it spilled at all; and no merge opens more
+//! runs than its fan-in (#224).
 
 use super::*;
 use crate::store::builders::runs::RankWidth;
-use crate::store::builders::{BuildSizes, sorted_stream};
+use crate::store::builders::{BuildSizes, DEFAULT_FAN_IN, sorted_stream};
 use crate::store::test_hooks::ForcedRankWidth;
 
 /// 60 distinct quads, each pushed twice: quad `i` comes again right after
@@ -22,7 +23,7 @@ fn spill_quads() -> Vec<Quad> {
                 oxrdf::vocab::xsd::INTEGER,
             )),
             _ => {
-                let lang = if i % 2 == 0 { "en" } else { "fr" };
+                let lang = if i.is_multiple_of(2) { "en" } else { "fr" };
                 Term::Literal(
                     Literal::new_language_tagged_literal(format!("word {}", i % 3), lang).unwrap(),
                 )
@@ -64,30 +65,81 @@ async fn store_bytes(
     bytes
 }
 
-/// Ranks spilled in eight bytes write the same store as ranks spilled in
-/// four, and a build that spills (24 runs of five quads) writes the same
-/// store as one that never does, under every layout and index set.
+/// A build that spills (24 runs of five quads, 12 of each index family)
+/// writes the same store as one that never does, whether its ranks spill
+/// in four bytes or in eight, and whether its merges open all of its runs
+/// or two at a time (the runs past two pre-merged), under every layout and
+/// index set.
 #[tokio::test]
-async fn files_are_the_same_whatever_the_rank_width() {
-    let spilled = BuildSizes {
-        chunk_rows: 16,
-        run_rows: 5,
-    };
+async fn files_are_the_same_whatever_the_rank_width_and_fan_in() {
     let unspilled = BuildSizes {
         chunk_rows: 16,
         run_rows: 1_000_000,
+        fan_in: DEFAULT_FAN_IN,
     };
     for layout in LAYOUTS {
         for indexes in index_sets() {
-            let label = format!("{layout:?} {indexes:?}");
             let want = store_bytes(spill_quads(), layout, indexes.clone(), unspilled).await;
-            let narrow = store_bytes(spill_quads(), layout, indexes.clone(), spilled).await;
-            let wide = {
-                let _wide = ForcedRankWidth::set(RankWidth::Eight);
-                store_bytes(spill_quads(), layout, indexes.clone(), spilled).await
-            };
-            assert!(narrow == want, "{label}: spilled at width four");
-            assert!(wide == want, "{label}: spilled at width eight");
+            for fan_in in [DEFAULT_FAN_IN, 2] {
+                let spilled = BuildSizes {
+                    chunk_rows: 16,
+                    run_rows: 5,
+                    fan_in,
+                };
+                for forced in [None, Some(RankWidth::Eight)] {
+                    let _width = forced.map(ForcedRankWidth::set);
+                    let got = store_bytes(spill_quads(), layout, indexes.clone(), spilled).await;
+                    assert!(
+                        got == want,
+                        "{layout:?} {indexes:?}: fan-in {fan_in}, forced width {forced:?}"
+                    );
+                }
+            }
         }
     }
+}
+
+/// A build never reads more runs at once than its fan-in, whatever it
+/// merges: the quad runs' pre-merges and the first pass over them, each
+/// index family's pre-merges, the quad chunks' merge and each child's own.
+/// Under a fan-in of two, with both index types over the Dictionary layout
+/// (24 quad runs, 12 of each family), every merge opens two runs at most,
+/// never two merges at once, and every run opened is closed by the end.
+/// `build_array` polls every merge on this thread, so the recorder sees
+/// them all.
+#[tokio::test]
+async fn a_build_reads_at_most_fan_in_runs_at_once() {
+    let sizes = BuildSizes {
+        chunk_rows: 16,
+        run_rows: 5,
+        fan_in: 2,
+    };
+    let rec = Recorder::start();
+    sorted_stream::build_array(
+        Box::new(quad_stream(spill_quads())),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+        sizes,
+    )
+    .await
+    .unwrap();
+    let (mut open, mut most) = (0usize, 0usize);
+    for event in rec.events() {
+        match event {
+            Event::RunFileOpened => {
+                open += 1;
+                most = most.max(open);
+            }
+            Event::RunFileClosed => open -= 1,
+            _ => {}
+        }
+    }
+    assert!(most <= 2, "{most} runs open at once");
+    assert_eq!(open, 0, "runs left open");
+    let merges = rec.picked(|event| match event {
+        Event::MergeOpened(runs) => Some(*runs),
+        _ => None,
+    });
+    assert!(merges.contains(&2), "{merges:?}");
+    assert!(merges.iter().all(|&runs| runs <= 2), "{merges:?}");
 }

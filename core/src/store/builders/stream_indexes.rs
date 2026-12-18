@@ -2,12 +2,14 @@
 //! `(term ranks, row id)` entries spilled as the quad merge assigns row ids,
 //! then streamed off their own merger as native components beside the quad
 //! chunks, each rank spelled as the layout's term (a dictionary code, or the
-//! term's string) only as a child chunk is built.
+//! term's string) only as a child chunk is built. A family's merger opens at
+//! its child's first pull, so its runs are read only while that child is
+//! written.
 
 use super::BuildSizes;
 use super::runs::{
-    CopyEntry, EntryRunReader, EntrySpiller, IndexEntry, QuadRuns, Rank, RankWidth, RefEntry,
-    RunMerger,
+    CopyEntry, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, QuadRuns, Rank, RankWidth,
+    RefEntry, RunMerger,
 };
 use super::spill::TempRunsGuard;
 use crate::error::Result;
@@ -43,11 +45,11 @@ struct IndexSpillers {
     copies: Option<Pair<EntrySpiller<CopyEntry>>>,
 }
 
-/// The mergers [`IndexSpillers`] finish into, each streaming its family's
-/// entries in global sort order.
-struct IndexMergers {
-    refs: Option<Pair<EntryMerger<RefEntry>>>,
-    copies: Option<Pair<EntryMerger<CopyEntry>>>,
+/// The runs [`IndexSpillers`] finish into, each family's to stream its
+/// entries in global sort order once merged.
+struct IndexRuns {
+    refs: Option<Pair<EntryRuns<RefEntry>>>,
+    copies: Option<Pair<EntryRuns<CopyEntry>>>,
 }
 
 /// Both spillers of a family named `names`, runs of `capacity` entries,
@@ -94,17 +96,58 @@ impl IndexSpillers {
         Ok(())
     }
 
-    fn into_mergers(self) -> Result<IndexMergers> {
-        Ok(IndexMergers {
-            refs: self.refs.map(finish_pair).transpose()?,
-            copies: self.copies.map(finish_pair).transpose()?,
+    /// Every family's runs, those past `fan_in` pre-merged.
+    fn finish(self, fan_in: usize) -> Result<IndexRuns> {
+        Ok(IndexRuns {
+            refs: self
+                .refs
+                .map(|pair| finish_pair(pair, fan_in))
+                .transpose()?,
+            copies: self
+                .copies
+                .map(|pair| finish_pair(pair, fan_in))
+                .transpose()?,
         })
     }
 }
 
-/// Both spillers of a family finished into their mergers.
-fn finish_pair<E: IndexEntry>(pair: Pair<EntrySpiller<E>>) -> Result<Pair<EntryMerger<E>>> {
-    Ok((pair.0.into_merger()?, pair.1.into_merger()?))
+/// Both spillers of a family finished into their runs.
+fn finish_pair<E: IndexEntry>(
+    pair: Pair<EntrySpiller<E>>,
+    fan_in: usize,
+) -> Result<Pair<EntryRuns<E>>> {
+    Ok((pair.0.finish(fan_in)?, pair.1.finish(fan_in)?))
+}
+
+/// A family's entry runs, merged from its child's first pull on: the store
+/// writer writes the components one at a time after the quad table, so a
+/// family's runs are read only while its own child is written, never beside
+/// another merge.
+struct LazyMerger<E: IndexEntry> {
+    /// The runs, until the first pull opens their merge.
+    runs: Option<EntryRuns<E>>,
+    merger: Option<EntryMerger<E>>,
+}
+
+impl<E: IndexEntry> LazyMerger<E> {
+    fn new(runs: EntryRuns<E>) -> Self {
+        Self {
+            runs: Some(runs),
+            merger: None,
+        }
+    }
+
+    /// Up to `n` more entries in global order (fewer at the end), the merge
+    /// opened at the first call.
+    fn next_batch(&mut self, n: usize) -> Result<Vec<E>> {
+        if let Some(runs) = self.runs.take() {
+            self.merger = Some(runs.merger()?);
+        }
+        match self.merger.as_mut() {
+            Some(merger) => merger.next_batch(n),
+            None => Ok(Vec::new()),
+        }
+    }
 }
 
 /// The indexed pipeline's first pass and its index children: run a merge of
@@ -113,9 +156,9 @@ fn finish_pair<E: IndexEntry>(pair: Pair<EntrySpiller<E>>) -> Result<Pair<EntryM
 /// each family's child off its merger ([`merger_components`]), every rank
 /// spelled as `V` by `decode` (a dictionary code, or the term's string). The
 /// merge yields each distinct quad once, so its row ids number the
-/// deduplicated rows. `sizes` gives the run capacity and the child chunk
-/// size, `width` the bytes the entry runs give each rank; `runs` stays
-/// readable for the quad chunks' own merge.
+/// deduplicated rows. `sizes` gives the run capacity, the fan-in and the
+/// child chunk size, `width` the bytes the entry runs give each rank; `runs`
+/// stays readable for the quad chunks' own merge.
 pub(super) fn merge_feeding_indexes<V>(
     runs: &QuadRuns,
     guard: &Arc<TempRunsGuard>,
@@ -136,11 +179,18 @@ where
     while let Some(ranks) = merger.next()? {
         spillers.push(ranks, next_row_id(&mut rows)?)?;
     }
+    // Closed before the entry runs pre-merge: no two merges read at once.
+    drop(merger);
     log::debug!(
         "[SortedStreamBuilder] Merged {} quads; index entry runs written",
         rows
     );
-    merger_components(spillers.into_mergers()?, sizes.chunk_rows, guard, decode)
+    merger_components(
+        spillers.finish(sizes.fan_in)?,
+        sizes.chunk_rows,
+        guard,
+        decode,
+    )
 }
 
 /// A copy key's four ranks spelled as `V`.
@@ -154,13 +204,13 @@ fn decode_key<V>(decode: &impl Fn(Rank) -> Result<V>, key: &[Rank; 4]) -> Result
 }
 
 /// Each family's child as a [`ChildStream`] whose source streams its chunks
-/// off its merger in windows of `chunk_size` entries,
+/// off its runs' merger ([`LazyMerger`]) in windows of `chunk_size` entries,
 /// never materialized and not in lockstep with the quad stream; `decode`
 /// spells each window's ranks as `V`. Each child's empty chunk, built by the
 /// same chunk builder over no entries, gives the child its dtype. Every pull
 /// holds the run guard, so the run files outlive their readers.
 fn merger_components<V>(
-    mergers: IndexMergers,
+    runs: IndexRuns,
     chunk_size: usize,
     guard: &Arc<TempRunsGuard>,
     decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
@@ -169,9 +219,10 @@ where
     V: TermColumn + Send + 'static,
 {
     let mut families: Vec<(&'static ComponentIdentity, ArrayRef, PullFn)> = Vec::new();
-    if let Some((posg, ospg)) = mergers.copies {
-        for (family, mut merger) in [(CopyFamily::Posg, posg), (CopyFamily::Ospg, ospg)] {
+    if let Some((posg, ospg)) = runs.copies {
+        for (family, runs) in [(CopyFamily::Posg, posg), (CopyFamily::Ospg, ospg)] {
             let empty = copy_child_chunk::<V>(family, &[])?;
+            let mut merger = LazyMerger::new(runs);
             let decode = decode.clone();
             let pull = pull_fn(guard, move |n| {
                 chunk_of(merger.next_batch(n)?, |entries| {
@@ -185,11 +236,12 @@ where
             families.push((family.identity(), empty, pull));
         }
     }
-    if let Some((o, p)) = mergers.refs {
+    if let Some((o, p)) = runs.refs {
         // Read here, on the building thread: the chunks are pulled later.
         let graphs = V::RECORDS_GRAPH && crate::store::indexes::reference::records_graphs();
-        for (family, mut merger) in [(RefFamily::Object, o), (RefFamily::Predicate, p)] {
+        for (family, runs) in [(RefFamily::Object, o), (RefFamily::Predicate, p)] {
             let empty = ref_child_chunk::<V>(&[], graphs)?;
+            let mut merger = LazyMerger::new(runs);
             let decode = decode.clone();
             let pull = pull_fn(guard, move |n| {
                 chunk_of(merger.next_batch(n)?, |entries| {

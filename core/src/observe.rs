@@ -36,6 +36,13 @@ pub(crate) enum Event {
     FileMapped,
     /// A split future spawned onto the runtime (`io::read::spawned_splits`).
     SplitSpawned,
+    /// A spill run file opened for reading (`builders::runs`).
+    RunFileOpened,
+    /// A spill run file read closed.
+    RunFileClosed,
+    /// A merge of this many spill runs opened: a pre-merge pass, or a merge
+    /// a build reads (`builders::runs`).
+    MergeOpened(usize),
 
     // ── Building ─────────────────────────────────────────────────────────
     /// A slice cut off an array by `rechunk`.

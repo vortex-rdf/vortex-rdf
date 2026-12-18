@@ -9,8 +9,18 @@
 //! | Run | Header | Record |
 //! |---|---|---|
 //! | `quads_run_N.bin` | none | `[u32; 4]` ids: 16 bytes |
-//! | `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | value rank and graph rank, W bytes each, row offset `u32`: 12 bytes (W = 4) or 20 (W = 8) |
-//! | `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks in key order, W bytes each, row offset `u32`: 20 bytes (W = 4) or 36 (W = 8) |
+//! | `quads_merged_N.bin` | none | four ranks, W bytes each: 16 bytes (W = 4) or 32 (W = 8) |
+//! | `idx_o_run_N.bin`, `idx_p_run_N.bin` | the run's first row id, `u64` | value rank and graph rank, W bytes each, row offset `u32`: 12 bytes (W = 4) or 20 (W = 8) |
+//! | `idx_posg_run_N.bin`, `idx_ospg_run_N.bin` | the run's first row id, `u64` | four ranks in key order, W bytes each, row offset `u32`: 20 bytes (W = 4) or 36 (W = 8) |
+//! | `idx_…_merged_N.bin` | none | the family's ranks as in its runs, then the row id, `u64`: 16 or 24 bytes (W = 4), 24 or 40 (W = 8) |
+//!
+//! A merge reads at most the build's fan-in of runs at once
+//! ([`DEFAULT_FAN_IN`](super::DEFAULT_FAN_IN)). A build that spills more
+//! pre-merges its oldest runs ([`pre_merge`]) until that many remain, quad
+//! runs into `quads_merged_N.bin` and a family's runs into
+//! `idx_…_merged_N.bin`, deleting each pass's inputs once it ends; a merged
+//! entry run holds whole row ids, as it may span more rows than a `u32`
+//! offset reaches.
 //!
 //! A build that spills nothing keeps its one run in memory, unsorted, and
 //! sorts it once the build's terms are ranked, as rank tuples: integers
@@ -35,6 +45,7 @@ use std::sync::Arc;
 use super::interner::TermInterner;
 use super::spill::{spill_io_error, spill_open_error};
 use crate::error::{Result, VortexRdfError};
+use crate::observe::observe;
 use crate::store::schema::RowId;
 
 /// Bytes of a quad record: four `u32` term ids.
@@ -44,6 +55,8 @@ pub(crate) const RUN_HEADER_BYTES: usize = 8;
 
 /// Bytes of a row offset inside an index record.
 const ROW_OFFSET_BYTES: usize = 4;
+/// Bytes of a whole row id inside a pre-merged index record.
+const ROW_ID_BYTES: usize = 8;
 
 /// A term's rank: its position among the build's distinct terms in byte
 /// order. Every rank read back after the freeze is one, whatever the width
@@ -83,6 +96,11 @@ impl RankWidth {
             RankWidth::Four => 4,
             RankWidth::Eight => 8,
         }
+    }
+
+    /// Bytes of a quad's four ranks: a pre-merged quad run's record.
+    const fn quad_bytes(self) -> usize {
+        4 * self.bytes()
     }
 
     /// `rank`, little-endian, into the first [`bytes`](Self::bytes) of
@@ -194,6 +212,7 @@ impl RecordReader {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let file =
             File::open(path).map_err(|e| spill_open_error(path.parent().unwrap_or(path), e))?;
+        observe!(RunFileOpened);
         Ok(Self {
             reader: BufReader::new(file),
         })
@@ -223,6 +242,15 @@ impl RecordReader {
     }
 }
 
+/// A run file read is closed with its reader: what a test counts against
+/// the runs opened, to tell how many are open at once.
+#[cfg(test)]
+impl Drop for RecordReader {
+    fn drop(&mut self) {
+        observe!(RunFileClosed);
+    }
+}
+
 /// One sorted run of a merge, read in order.
 pub(crate) trait RunRead {
     type Item: Ord + Copy;
@@ -248,6 +276,7 @@ impl<R: RunRead> RunMerger<R> {
     /// Merge `runs`, each already sorted. A lone run reads straight
     /// through; several fill the heap with their heads.
     pub(crate) fn new(mut runs: Vec<R>) -> Result<Self> {
+        observe!(MergeOpened(runs.len()));
         let mut heap = BinaryHeap::new();
         if runs.len() > 1 {
             for (run_idx, run) in runs.iter_mut().enumerate() {
@@ -332,6 +361,61 @@ impl<T: Ord> PartialOrd for Head<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Merges the oldest of `runs` (first in the list) while more than `fan_in`
+/// remain, a fan-in below two counting as two, so a merge of what is left
+/// opens at most `fan_in`. Each pass hands `merge` the `k` oldest runs and
+/// puts the run it returns last: `k` is `fan_in`, or on the last pass just
+/// enough to leave `fan_in` (a build of `fan_in + 1` runs merges two). A
+/// merge yields its items sorted with repeats dropped, so which runs a pass
+/// takes changes nothing a later merge yields.
+fn pre_merge<T>(
+    runs: &mut Vec<T>,
+    fan_in: usize,
+    mut merge: impl FnMut(Vec<T>) -> Result<T>,
+) -> Result<()> {
+    let fan_in = fan_in.max(2);
+    while runs.len() > fan_in {
+        let k = fan_in.min(runs.len() - fan_in + 1);
+        let merged = merge(runs.drain(..k).collect())?;
+        runs.push(merged);
+    }
+    Ok(())
+}
+
+/// One pre-merge pass: the runs at `inputs`, read through `readers`, merged
+/// into a new run at `out`, `record_bytes` an item as `encode` spells it.
+/// The inputs are deleted once their merge is closed, so a pass holds its
+/// new run beside its inputs only until it ends.
+fn merge_pass<R: RunRead>(
+    readers: Vec<R>,
+    inputs: &[&Path],
+    out: &Path,
+    record_bytes: usize,
+    encode: impl Fn(&R::Item, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let mut merger = RunMerger::new(readers)?;
+    let mut writer = RecordWriter::create(out)?;
+    let mut record = vec![0u8; record_bytes];
+    let mut items = 0u64;
+    while let Some(item) = merger.next()? {
+        encode(&item, &mut record)?;
+        writer.write(&record)?;
+        items += 1;
+    }
+    writer.finish()?;
+    drop(merger);
+    let dir = out.parent().unwrap_or(out);
+    for input in inputs {
+        std::fs::remove_file(input).map_err(|e| spill_io_error(dir, "removal", e))?;
+    }
+    log::debug!(
+        "[RunMerger] Pre-merged {} runs into {} ({items} records)",
+        inputs.len(),
+        out.display()
+    );
+    Ok(())
 }
 
 /// External sort of a build's quads as term ids: buffers up to `capacity`
@@ -458,7 +542,10 @@ impl QuadSpiller {
         if !self.buf.is_empty() {
             self.flush_run(terms)?;
         }
-        Ok(SpilledQuads::Spilled(self.run_paths))
+        Ok(SpilledQuads::Spilled {
+            dir: self.dir,
+            paths: self.run_paths,
+        })
     }
 }
 
@@ -466,8 +553,8 @@ impl QuadSpiller {
 pub(crate) enum SpilledQuads {
     /// Nothing spilled: the spiller's buffer of ids, unsorted.
     Memory(Vec<[u32; 4]>),
-    /// The sorted runs a [`QuadSpiller`] wrote.
-    Spilled(Vec<PathBuf>),
+    /// The sorted runs a [`QuadSpiller`] wrote under `dir`, oldest first.
+    Spilled { dir: PathBuf, paths: Vec<PathBuf> },
 }
 
 impl SpilledQuads {
@@ -475,15 +562,22 @@ impl SpilledQuads {
     pub(crate) fn run_count(&self) -> usize {
         match self {
             SpilledQuads::Memory(_) => 1,
-            SpilledQuads::Spilled(paths) => paths.len(),
+            SpilledQuads::Spilled { paths, .. } => paths.len(),
         }
     }
 
     /// The runs under the ranks `rank_of` gives the build's terms: an
     /// in-memory run's ids replaced by their ranks, then sorted and each quad
     /// kept once, integers alone compared, the terms' order being the ranks';
-    /// spilled runs' ids mapped as they are read back.
-    pub(crate) fn ranked(self, rank_of: RankTable) -> Result<QuadRuns> {
+    /// spilled runs' ids mapped as they are read back. Past `fan_in` spilled
+    /// runs, the oldest are pre-merged first ([`pre_merge`]), into runs of
+    /// ranks at `width` (`quads_merged_N.bin`), until `fan_in` remain.
+    pub(crate) fn ranked(
+        self,
+        rank_of: RankTable,
+        width: RankWidth,
+        fan_in: usize,
+    ) -> Result<QuadRuns> {
         Ok(match self {
             SpilledQuads::Memory(mut quads) => {
                 for id in quads.iter_mut().flatten() {
@@ -493,7 +587,59 @@ impl SpilledQuads {
                 quads.dedup();
                 QuadRuns::Memory(Arc::from(quads))
             }
-            SpilledQuads::Spilled(paths) => QuadRuns::Spilled { paths, rank_of },
+            SpilledQuads::Spilled { dir, paths } => {
+                let mut runs: Vec<QuadRunFile> = paths.into_iter().map(QuadRunFile::Ids).collect();
+                let mut passes = 0;
+                pre_merge(&mut runs, fan_in, |inputs| {
+                    let out = dir.join(format!("quads_merged_{passes}.bin"));
+                    passes += 1;
+                    let readers = inputs
+                        .iter()
+                        .map(|run| run.open(&rank_of, width))
+                        .collect::<Result<_>>()?;
+                    let paths: Vec<&Path> = inputs.iter().map(QuadRunFile::path).collect();
+                    merge_pass(readers, &paths, &out, width.quad_bytes(), |quad, record| {
+                        write_ranks(quad, width, record)
+                    })?;
+                    Ok(QuadRunFile::Ranks(out))
+                })?;
+                QuadRuns::Spilled {
+                    runs,
+                    rank_of,
+                    width,
+                }
+            }
+        })
+    }
+}
+
+/// One quad run on disk: as a [`QuadSpiller`] wrote it, term ids that its
+/// reader maps to their ranks; or as a pre-merge pass wrote it, ranks at the
+/// build's width.
+pub(crate) enum QuadRunFile {
+    Ids(PathBuf),
+    Ranks(PathBuf),
+}
+
+impl QuadRunFile {
+    fn path(&self) -> &Path {
+        match self {
+            QuadRunFile::Ids(path) | QuadRunFile::Ranks(path) => path,
+        }
+    }
+
+    /// The run read back as ranks: its ids through `rank_of`, or its ranks
+    /// at `width`.
+    fn open(&self, rank_of: &RankTable, width: RankWidth) -> Result<QuadRunReader> {
+        Ok(match self {
+            QuadRunFile::Ids(path) => QuadRunReader::Ids {
+                reader: RecordReader::open(path)?,
+                rank_of: Arc::clone(rank_of),
+            },
+            QuadRunFile::Ranks(path) => QuadRunReader::Ranks {
+                reader: RecordReader::open(path)?,
+                width,
+            },
         })
     }
 }
@@ -503,11 +649,13 @@ impl SpilledQuads {
 pub(crate) enum QuadRuns {
     /// A build that spilled nothing: its one run, held as ranks already.
     Memory(Arc<[[u32; 4]]>),
-    /// The runs a [`QuadSpiller`] wrote, read back as the ranks `rank_of`
-    /// maps their ids to.
+    /// At most the fan-in's runs on disk ([`SpilledQuads::ranked`]): id
+    /// runs, read back through `rank_of`, and pre-merged runs of ranks at
+    /// `width`.
     Spilled {
-        paths: Vec<PathBuf>,
+        runs: Vec<QuadRunFile>,
         rank_of: RankTable,
+        width: RankWidth,
     },
 }
 
@@ -526,7 +674,7 @@ impl QuadRuns {
     pub(crate) fn run_count(&self) -> usize {
         match self {
             QuadRuns::Memory(_) => 1,
-            QuadRuns::Spilled { paths, .. } => paths.len(),
+            QuadRuns::Spilled { runs, .. } => runs.len(),
         }
     }
 
@@ -538,14 +686,13 @@ impl QuadRuns {
                 ranks: Arc::clone(ranks),
                 at: 0,
             }],
-            QuadRuns::Spilled { paths, rank_of } => paths
+            QuadRuns::Spilled {
+                runs,
+                rank_of,
+                width,
+            } => runs
                 .iter()
-                .map(|path| {
-                    Ok(QuadRunReader::File {
-                        reader: RecordReader::open(path)?,
-                        rank_of: Arc::clone(rank_of),
-                    })
-                })
+                .map(|run| run.open(rank_of, *width))
                 .collect::<Result<_>>()?,
         };
         RunMerger::new(runs)
@@ -557,10 +704,16 @@ pub(crate) enum QuadRunReader {
     /// The in-memory run, held as ranks already (a single run's ranks fit a
     /// `u32`), read from `at` on.
     Memory { ranks: Arc<[[u32; 4]]>, at: usize },
-    /// A spilled run, its ids mapped to their ranks as they are read.
-    File {
+    /// A run a [`QuadSpiller`] wrote, its ids mapped to their ranks as they
+    /// are read.
+    Ids {
         reader: RecordReader,
         rank_of: RankTable,
+    },
+    /// A pre-merged run, its ranks at `width`.
+    Ranks {
+        reader: RecordReader,
+        width: RankWidth,
     },
 }
 
@@ -587,7 +740,7 @@ impl RunRead for QuadRunReader {
                 *at += 1;
                 Ok(Some(quad.map(Rank::from)))
             }
-            QuadRunReader::File { reader, rank_of } => {
+            QuadRunReader::Ids { reader, rank_of } => {
                 let mut record = [0u8; QUAD_RECORD_BYTES];
                 if !reader.read(&mut record, "quad")? {
                     return Ok(None);
@@ -599,6 +752,14 @@ impl RunRead for QuadRunReader {
                     rank_in(rank_of, ids[2])?.into(),
                     rank_in(rank_of, ids[3])?.into(),
                 ]))
+            }
+            QuadRunReader::Ranks { reader, width } => {
+                let mut record = [0u8; RankWidth::Eight.quad_bytes()];
+                let record = &mut record[..width.quad_bytes()];
+                if !reader.read(record, "quad")? {
+                    return Ok(None);
+                }
+                Ok(Some(read_ranks(record, *width)))
             }
         }
     }
@@ -684,7 +845,8 @@ impl IndexEntry for CopyEntry {
 
 /// External sort of one index family's entries: buffers up to `capacity`
 /// entries and spills each full buffer sorted as `{name}_run_N.bin`, every
-/// entry kept (their row ids differ), its ranks at the build's width.
+/// entry kept (their row ids differ), its ranks at the build's width; runs
+/// past the fan-in are pre-merged at [`finish`](Self::finish).
 pub(crate) struct EntrySpiller<E: IndexEntry> {
     dir: PathBuf,
     name: &'static str,
@@ -764,25 +926,125 @@ impl<E: IndexEntry> EntrySpiller<E> {
         Ok(())
     }
 
-    /// Spill the last buffer and merge every run; when nothing spilled, the
-    /// sorted buffer is the single in-memory run.
-    pub(crate) fn into_merger(mut self) -> Result<RunMerger<EntryRunReader<E>>> {
+    /// The family's entries: when nothing spilled, the buffer sorted, the
+    /// single in-memory run; else every run, the last buffer spilled too,
+    /// those past `fan_in` pre-merged ([`pre_merge`]) into runs of whole row
+    /// ids (`{name}_merged_N.bin`) until `fan_in` remain.
+    pub(crate) fn finish(mut self, fan_in: usize) -> Result<EntryRuns<E>> {
         if self.run_paths.is_empty() {
             self.buf.sort_unstable();
-            let run = EntryRunReader(EntrySource::Memory(
-                std::mem::take(&mut self.buf).into_iter(),
-            ));
-            return RunMerger::new(vec![run]);
+            return Ok(EntryRuns::Memory(self.buf));
         }
         if !self.buf.is_empty() {
             self.flush_run()?;
         }
-        let runs = self
-            .run_paths
-            .iter()
-            .map(|path| EntryRunReader::open(path, self.width))
-            .collect::<Result<_>>()?;
-        RunMerger::new(runs)
+        let Self {
+            dir,
+            name,
+            width,
+            run_paths,
+            ..
+        } = self;
+        let mut files: Vec<EntryRunFile> =
+            run_paths.into_iter().map(EntryRunFile::Offsets).collect();
+        let key_bytes = E::key_bytes(width);
+        let mut passes = 0;
+        pre_merge(&mut files, fan_in, |inputs| {
+            let out = dir.join(format!("{name}_merged_{passes}.bin"));
+            passes += 1;
+            let readers = inputs
+                .iter()
+                .map(|file| file.open::<E>(width))
+                .collect::<Result<_>>()?;
+            let paths: Vec<&Path> = inputs.iter().map(EntryRunFile::path).collect();
+            merge_pass(
+                readers,
+                &paths,
+                &out,
+                key_bytes + ROW_ID_BYTES,
+                |entry, record| {
+                    entry.write_key(width, &mut record[..key_bytes])?;
+                    record[key_bytes..].copy_from_slice(&entry.row_id().to_le_bytes());
+                    Ok(())
+                },
+            )?;
+            Ok(EntryRunFile::RowIds(out))
+        })?;
+        Ok(EntryRuns::Spilled { files, width })
+    }
+}
+
+/// One index family's entries once spilled ([`EntrySpiller::finish`]),
+/// before their merge is opened.
+pub(crate) enum EntryRuns<E> {
+    /// Nothing spilled: the entries, sorted.
+    Memory(Vec<E>),
+    /// At most the fan-in's runs on disk, ranks at `width`.
+    Spilled {
+        files: Vec<EntryRunFile>,
+        width: RankWidth,
+    },
+}
+
+impl<E: IndexEntry> EntryRuns<E> {
+    /// A merge of the runs, every entry in global order; it opens the run
+    /// files.
+    pub(crate) fn merger(self) -> Result<RunMerger<EntryRunReader<E>>> {
+        match self {
+            EntryRuns::Memory(entries) => RunMerger::new(vec![EntryRunReader(
+                EntrySource::Memory(entries.into_iter()),
+            )]),
+            EntryRuns::Spilled { files, width } => RunMerger::new(
+                files
+                    .iter()
+                    .map(|file| file.open(width))
+                    .collect::<Result<_>>()?,
+            ),
+        }
+    }
+}
+
+/// One index run on disk: as an [`EntrySpiller`] wrote it, a header of its
+/// first row id and each record's row id an offset from it; or as a
+/// pre-merge pass wrote it, no header and each record's row id whole.
+pub(crate) enum EntryRunFile {
+    Offsets(PathBuf),
+    RowIds(PathBuf),
+}
+
+impl EntryRunFile {
+    fn path(&self) -> &Path {
+        match self {
+            EntryRunFile::Offsets(path) | EntryRunFile::RowIds(path) => path,
+        }
+    }
+
+    /// The run read back, ranks at `width`: an offsets run's header read
+    /// first.
+    fn open<E: IndexEntry>(&self, width: RankWidth) -> Result<EntryRunReader<E>> {
+        let key_bytes = E::key_bytes(width);
+        Ok(EntryRunReader(match self {
+            EntryRunFile::Offsets(path) => {
+                let mut reader = RecordReader::open(path)?;
+                let mut header = [0u8; RUN_HEADER_BYTES];
+                if !reader.read(&mut header, "header")? {
+                    return Err(VortexRdfError::Deserialization(
+                        "Unexpected EOF while reading spill record header".to_owned(),
+                    ));
+                }
+                EntrySource::Offsets {
+                    reader,
+                    first: RowId::from_le_bytes(header),
+                    width,
+                    record: vec![0u8; key_bytes + ROW_OFFSET_BYTES],
+                }
+            }
+            EntryRunFile::RowIds(path) => EntrySource::RowIds {
+                reader: RecordReader::open(path)?,
+                width,
+                record: vec![0u8; key_bytes + ROW_ID_BYTES],
+            },
+        }))
     }
 }
 
@@ -791,32 +1053,20 @@ pub(crate) struct EntryRunReader<E>(EntrySource<E>);
 
 enum EntrySource<E> {
     Memory(std::vec::IntoIter<E>),
-    File {
+    /// A run an [`EntrySpiller`] wrote.
+    Offsets {
         reader: RecordReader,
         /// The run's first row id, which its records' offsets count from.
         first: RowId,
         width: RankWidth,
         record: Vec<u8>,
     },
-}
-
-impl<E: IndexEntry> EntryRunReader<E> {
-    /// The run at `path`, ranks at `width`, its header read.
-    fn open(path: &Path, width: RankWidth) -> Result<Self> {
-        let mut reader = RecordReader::open(path)?;
-        let mut header = [0u8; RUN_HEADER_BYTES];
-        if !reader.read(&mut header, "header")? {
-            return Err(VortexRdfError::Deserialization(
-                "Unexpected EOF while reading spill record header".to_owned(),
-            ));
-        }
-        Ok(Self(EntrySource::File {
-            reader,
-            first: RowId::from_le_bytes(header),
-            width,
-            record: vec![0u8; E::key_bytes(width) + ROW_OFFSET_BYTES],
-        }))
-    }
+    /// A pre-merged run.
+    RowIds {
+        reader: RecordReader,
+        width: RankWidth,
+        record: Vec<u8>,
+    },
 }
 
 impl<E: IndexEntry> RunRead for EntryRunReader<E> {
@@ -825,7 +1075,7 @@ impl<E: IndexEntry> RunRead for EntryRunReader<E> {
     fn next(&mut self) -> Result<Option<E>> {
         match &mut self.0 {
             EntrySource::Memory(entries) => Ok(entries.next()),
-            EntrySource::File {
+            EntrySource::Offsets {
                 reader,
                 first,
                 width,
@@ -841,6 +1091,18 @@ impl<E: IndexEntry> RunRead for EntryRunReader<E> {
                         "spill record's row offset {offset} past row id {first} overflows"
                     ))
                 })?;
+                Ok(Some(E::from_parts(&record[..key_bytes], *width, row_id)))
+            }
+            EntrySource::RowIds {
+                reader,
+                width,
+                record,
+            } => {
+                if !reader.read(record, "entry")? {
+                    return Ok(None);
+                }
+                let key_bytes = E::key_bytes(*width);
+                let row_id = le_u64(&record[key_bytes..]);
                 Ok(Some(E::from_parts(&record[..key_bytes], *width, row_id)))
             }
         }

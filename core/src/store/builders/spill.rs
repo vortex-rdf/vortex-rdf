@@ -7,6 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use super::DEFAULT_FAN_IN;
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 
@@ -44,15 +45,18 @@ pub(crate) fn spill_io_error(dir: &Path, what: &str, e: std::io::Error) -> Vorte
 
 /// A spill run that cannot be opened for its merge: the error keeps the I/O
 /// error's kind and names the directory the run is in (shown as `.` when
-/// empty). A merge opens every run at once, so when the process is out of
-/// file descriptors the message says to raise the open-file limit;
-/// `VORTEX_RDF_SPILL_DIR` would not help there, and is not suggested.
+/// empty). A merge opens up to [`DEFAULT_FAN_IN`] runs at once, so when the
+/// process is out of file descriptors the message says to raise the
+/// open-file limit; `VORTEX_RDF_SPILL_DIR` would not help there, and is not
+/// suggested.
 pub(crate) fn spill_open_error(dir: &Path, e: std::io::Error) -> VortexRdfError {
     let dir = shown_dir(dir).display();
     let hint = if out_of_descriptors(&e) {
-        "; a build opens every spill run at once: raise the open-file limit (ulimit -n)"
+        format!(
+            "; a merge opens up to {DEFAULT_FAN_IN} spill runs at once: raise the open-file limit (ulimit -n)"
+        )
     } else {
-        ""
+        String::new()
     };
     VortexRdfError::Io(std::io::Error::new(
         e.kind(),
@@ -223,7 +227,7 @@ mod tests {
     }
 
     /// A run that cannot be opened because the process is out of file
-    /// descriptors (a merge opens every run at once) says to raise the
+    /// descriptors (a merge opens up to 128 runs at once) says to raise the
     /// open-file limit; any other open failure names the directory only.
     #[cfg(unix)]
     #[test]
@@ -241,7 +245,7 @@ mod tests {
             );
             assert!(
                 message.ends_with(
-                    "; a build opens every spill run at once: raise the open-file limit (ulimit -n)"
+                    "; a merge opens up to 128 spill runs at once: raise the open-file limit (ulimit -n)"
                 ),
                 "{message}"
             );
