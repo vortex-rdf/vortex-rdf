@@ -454,3 +454,62 @@ async fn a_served_views_keep_is_resolved_when_called() {
         "rows"
     );
 }
+
+/// A small subject set beside an object keep on a by-reference index's
+/// whole run (`?p2??`, whose ids the match leaves unread) is located in the
+/// base when called, in either order: kept after the objects, which wait
+/// over the run's every row, its view on the base carries them; kept first,
+/// it leaves the run's ids unread. The view reads the rows the keeps admit,
+/// in base order. In memory and on file.
+#[tokio::test]
+async fn a_subject_set_beside_a_waiting_keep_is_located_in_the_base() {
+    let built = built_store(
+        modular_quads(20_000, 7, 11),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByReference],
+    )
+    .await;
+    let (_dir, path) = stock_file(LayoutStrategy::Dictionary, IndexConfig::Reference).await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let p2 = iri("p2");
+    for (residency, store) in [("built in memory", built), ("on file", file)] {
+        let in_base =
+            base_ordered_codes(&matched_view(&store, None, Some(&p2), None, None).await).await;
+        // Rows 0, 50 and 500 of `p2` (quads 2, 352 and 3,502), whose objects
+        // are "object 2", "object 0" and "object 4": the objects keep rows 0
+        // and 500, and about two in eleven of the run's rows.
+        let subjects = (
+            QuadColumn::S,
+            Keep::set([in_base[0][0], in_base[50][0], in_base[500][0]]),
+        );
+        let objects = (QuadColumn::O, Keep::set([in_base[0][2], in_base[500][2]]));
+        for (order, keeps) in [
+            ("subjects first", vec![subjects.clone(), objects.clone()]),
+            ("objects first", vec![objects.clone(), subjects.clone()]),
+        ] {
+            let tag = format!("{residency}, {order}");
+            let view = matched_view(&store, None, Some(&p2), None, None).await;
+            assert!(view.debug_pending_without_plan(), "{tag}: ids pending");
+            let rec = Recorder::start();
+            let kept = view.keep_many(&keeps).await.unwrap();
+            if order == "objects first" {
+                assert_eq!(rec.count(&Event::KeepPending), 1, "{tag}: the objects wait");
+            }
+            assert_eq!(
+                rec.count_where(|event| matches!(event, Event::SubjectsLocated(_))),
+                1,
+                "{tag}: the subjects located in the base"
+            );
+            if order == "subjects first" {
+                assert_eq!(
+                    view.debug_row_ids_materialized(),
+                    Some(false),
+                    "{tag}: the run's ids unread"
+                );
+            }
+            let want = admitted(&in_base, &keeps);
+            assert_eq!(want, [in_base[0], in_base[500]], "{tag}");
+            assert_eq!(row_list(&kept).await, want, "{tag}: the rows");
+        }
+    }
+}
