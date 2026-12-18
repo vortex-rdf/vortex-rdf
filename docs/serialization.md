@@ -579,14 +579,14 @@ term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
 FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/mod.rs#L397)):
 one symbol table is trained on a sample of the terms
-([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L235);
+([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L237);
 a build of several batches folds each batch's terms into one
-[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L148) as the
+[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L150) as the
 batch closes), and the
 terms are compressed in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
 (65,536) terms, each window a self-contained FSST array. The sample is the
-distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L44),
+distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L46),
 up to 65,536 terms and 16 MiB of them: a set the build's batches draw
 identically however they split the terms, so the dictionary's bytes do not
 depend on its budget. A dictionary within both limits is its own sample,

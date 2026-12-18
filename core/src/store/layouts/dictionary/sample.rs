@@ -29,7 +29,9 @@ pub(crate) const SAMPLE_BYTES: usize = 16 << 20;
 
 /// What drawing a sample holds at most beside the terms it borrows: its
 /// least keys, one more than [`SAMPLE_TERMS`], in a buffer cut back
-/// whenever it fills twice over ([`least`]).
+/// whenever it fills twice over ([`least`]). The build's budget counts it,
+/// and wasm32 has no budget.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DRAWN_KEYS_BYTES: usize =
     2 * (SAMPLE_TERMS + 1) * std::mem::size_of::<Key<&'static str>>();
 
