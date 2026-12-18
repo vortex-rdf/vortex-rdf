@@ -14,13 +14,14 @@ use vortex_functions::expr::select;
 use vortex_layout::layouts::row_idx::row_idx;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
-use vortex_mask::Mask;
+use vortex_mask::{AllOr, Mask};
 
 use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
+use crate::store::array::bool_array_to_mask;
 use crate::store::indexes::{COL_RID, LazyRowIds, base_row, get_or_try_init};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::read::chunks::extract_codes;
@@ -28,6 +29,7 @@ use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::{component_point_rows, component_point_values};
 use crate::store::scan::file_scans::read_all_rows;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
+use crate::store::scan::residual::mask_for;
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
 
 /// An index's serving plan for a file-backed view: the matched rows are those
@@ -68,11 +70,11 @@ pub(crate) struct FileServePlan {
     /// filtered. `None` when unlocated, or when a constraint the location did
     /// not cover would make the range over-approximate.
     run: Option<Range<u64>>,
-    /// The child rows an unlocated run lies in, when the resolution located
-    /// the keys' run but a residual term filters it: the scans that find the
-    /// run's rows under the plan's filter read only these. `None` when the
-    /// location declined, or when `run` is known.
-    bound: Option<Range<u64>>,
+    /// The keys' run an unlocated run lies in, when the resolution located
+    /// it but a residual term filters it ([`RunBound`]): what finds the
+    /// run's rows reads only these. `None` when the location declined, or
+    /// when `run` is known.
+    bound: Option<RunBound>,
     /// The rows of the run a narrowing (a window, keep, partition or chained
     /// match) left the view; `None` for the match's own plan.
     narrowed: Option<ServedSpan>,
@@ -111,6 +113,19 @@ struct PlanCells {
     located: OnceLock<ServedSpan>,
 }
 
+/// The child rows an unlocated run lies in: the run of the plan's keys,
+/// located by them, when a residual term (never a searched key) filters it.
+/// Every row of it holds the keys, so a row of it is in the run when it
+/// holds the residual terms.
+#[derive(Clone)]
+struct RunBound {
+    /// The keys' run of child rows.
+    rows: Range<u64>,
+    /// How many of the plan's constraints lead as its keys: those after are
+    /// its residual terms.
+    keys: usize,
+}
+
 /// The fewest rows a located run's scan split carries: below this the
 /// per-split overhead (a spawned task, its segment requests, one decode
 /// call) outweighs what spreading the decode buys.
@@ -144,45 +159,67 @@ fn run_span(positions: &[u64], rids: &[u64]) -> ServedSpan {
 }
 
 impl FileServePlan {
-    /// A plan serving a file's index columns, decoded through `decode`, by a
-    /// pushed-down scan filtered to the rows where every `constraints`
-    /// equality holds (over `bound`, the child rows that hold them, when
-    /// known), or, over a located `row_range`, by point reads (a small run)
+    /// A plan serving a file's index columns, decoded through `decode`, the
+    /// rows where every `constraints` equality holds: its `searched` leading
+    /// keys, whose run of child rows the resolution `located` unless it
+    /// declined, then its residual terms. A located run no residual term
+    /// filters is exactly the plan's rows, read by point reads (a small run)
     /// or a range-restricted scan split across the workers (a wide one; see
-    /// [`Self::read`]).
+    /// [`Self::read`]); any other run is unlocated, read by a pushed-down
+    /// scan filtered to the equalities, over the keys' run when located
+    /// ([`RunBound`]).
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
         child: ChildReader,
         constraints: Vec<(&'static str, Scalar)>,
-        row_range: Option<Range<u64>>,
-        bound: Option<Range<u64>>,
+        searched: usize,
+        located: Option<Range<u64>>,
     ) -> Self {
         let keys = ServedKeys::new(decode.keys, &constraints);
+        let (run, bound) = match located {
+            Some(rows) if searched < constraints.len() => (
+                None,
+                Some(RunBound {
+                    rows,
+                    keys: searched,
+                }),
+            ),
+            run => (run, None),
+        };
         Self {
             decode,
             child,
             constraints: constraints.into(),
             keys,
             cells: Arc::default(),
-            run: row_range,
+            run,
             bound,
             narrowed: None,
         }
     }
 
-    /// The child rows an unlocated run lies in: its [`bound`](Self::bound),
+    /// The child rows an unlocated run lies in: its [`bound`](Self::bound)'s,
     /// else the whole child.
     fn run_bound(&self) -> Range<u64> {
-        self.bound
-            .clone()
-            .unwrap_or_else(|| 0..self.child.reader.row_count())
+        match &self.bound {
+            Some(bound) => bound.rows.clone(),
+            None => 0..self.child.reader.row_count(),
+        }
     }
 
-    /// The rows of an unlocated run among the child rows `rows`, in the
-    /// child's order, which is the index's: one scan of those rows under the
-    /// plan's filter, projecting each row's child position (vortex's
-    /// `#row_idx`) beside its rid column's value.
+    /// The rows of an unlocated run among the child rows `rows` (of its
+    /// bound), in the child's order, which is the index's: each row's child
+    /// position beside its rid. Within a [`RunBound`], whose rows hold the
+    /// keys, those rows' residual columns and rids are read by row range and
+    /// the residual terms compared in them ([`mask_for`]), no filter pushed
+    /// down: a filter's zone maps cost more to consult than a piece of the
+    /// run costs to read. Without one, one scan of those rows under the
+    /// plan's filter, its zones pruned by every term, projecting each row's
+    /// child position (vortex's `#row_idx`) beside its rid.
     async fn run_rows_in(&self, rows: Range<u64>) -> Result<(Buffer<u64>, Buffer<u64>)> {
+        if self.bound.is_some() {
+            return self.residual_rows_in(self.tested(), rows).await;
+        }
         let filter = self.filter()?;
         let projection = self.child.bind(&pack(
             [("position", row_idx()), ("rid", col(COL_RID))],
@@ -198,6 +235,31 @@ impl FileServePlan {
         let mut columns = extract_codes(rows, &["position", "rid"])?;
         let rids = columns.remove(1);
         Ok((columns.remove(0), rids))
+    }
+
+    /// The child rows among `rows` holding every `residual` equality, each
+    /// beside its rid: the residual columns and the rid column read over
+    /// `rows` by row range, the equalities compared in them ([`mask_for`]),
+    /// and the rids of the rows holding them taken off the read.
+    async fn residual_rows_in(
+        &self,
+        residual: &[(&'static str, Scalar)],
+        rows: Range<u64>,
+    ) -> Result<(Buffer<u64>, Buffer<u64>)> {
+        let columns: Vec<&'static str> = residual
+            .iter()
+            .map(|&(column, _)| column)
+            .chain([COL_RID])
+            .collect();
+        let read = read_all_rows(self.child.scan(&columns)?.with_row_range(rows.clone())).await?;
+        let holds = bool_array_to_mask(mask_for(&read, residual)?)?;
+        let positions = match holds.indices() {
+            AllOr::All => rows.collect(),
+            AllOr::None => Buffer::empty(),
+            AllOr::Some(at) => at.iter().map(|&at| rows.start + at as u64).collect(),
+        };
+        let rids = extract_codes(read.filter(holds)?, &[COL_RID])?.remove(0);
+        Ok((positions, rids))
     }
 
     /// The first `limit` rows of an unlocated run: its rows read as
@@ -480,14 +542,23 @@ impl FileServePlan {
         })
     }
 
-    /// The plan's filter, the conjunction of its term equalities, bound as
+    /// The term equalities a row of the run's bound must hold to be in the
+    /// run: within a [`RunBound`], whose rows hold the keys, its residual
+    /// terms; else every one.
+    fn tested(&self) -> &[(&'static str, Scalar)] {
+        let keys = self.bound.as_ref().map_or(0, |bound| bound.keys);
+        &self.constraints[keys..]
+    }
+
+    /// The plan's filter, the conjunction of the equalities its run's rows
+    /// are tested on ([`tested`](Self::tested)), bound as
     /// [`projection`](Self::projection) is. A serve plan always carries at
-    /// least one constraint (the resolved lead component), so the
-    /// conjunction is never empty.
+    /// least one constraint (the resolved lead component), and a bound at
+    /// least one residual term, so the conjunction is never empty.
     fn filter(&self) -> Result<BoundExpression> {
         get_or_try_init(&self.cells.filter, || {
-            let filter = eq_conjunction(self.constraints.iter().cloned())
-                .expect("a serve plan constrains at least one column");
+            let filter = eq_conjunction(self.tested().iter().cloned())
+                .expect("a serve plan tests at least one column");
             self.child.bind(&filter)
         })
     }
@@ -553,7 +624,8 @@ impl FileServePlan {
 
     /// [`Self::child_scan`] with the plan's projection and pushed-down
     /// filter (bound on first use) applied over the run's bound
-    /// ([`run_bound`](Self::run_bound)): an unlocated run's scan.
+    /// ([`run_bound`](Self::run_bound)): an unlocated run's scan, which
+    /// within a [`RunBound`] filters on its residual terms alone.
     fn filtered_scan(&self) -> Result<ScanBuilder<ArrayRef>> {
         Ok(self
             .child_scan()
