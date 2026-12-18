@@ -148,6 +148,28 @@ impl VortexRdfStore {
         Box::pin(reached.window(offset, limit)).await.map(Some)
     }
 
+    /// [`size_capped`](Self::size_capped) of this view when keeps wait on
+    /// it, `None` when none does. A cap of every row (`usize::MAX`), or one
+    /// on a view whose keeps a read has run, is the capped count of their
+    /// run, run over every row and cached for the view and its clones. Any
+    /// other is the count of the kept view's first `limit` rows
+    /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass stops
+    /// once it has kept `limit`.
+    pub(in crate::store) async fn pending_count_capped(
+        &self,
+        limit: usize,
+    ) -> Result<Option<usize>> {
+        if !self.has_pending_keeps() {
+            return Ok(None);
+        }
+        if limit == usize::MAX || self.resolved_if_run().is_some() {
+            let run = self.resolved().await?;
+            return Box::pin(run.size_capped(limit)).await.map(Some);
+        }
+        let reached = self.pending_reaching(limit).await?;
+        Box::pin(reached.size()).await.map(Some)
+    }
+
     /// This view's waiting keeps run over its every row, in order: the view
     /// they leave, in base order, with no keep waiting.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {

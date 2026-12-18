@@ -714,3 +714,94 @@ async fn a_kept_views_window_that_cannot_cut_leaves_its_keep_waiting() {
         assert_eq!(row_list(&windowed).await, whole, "{residency}: the rows");
     }
 }
+
+/// A capped count of a kept view is its row count or its cap, whichever is
+/// less, and the view exists when it holds a row: in every residency, on
+/// both base views, for every keep case, and for caps of no row, one row,
+/// ten, every kept row and one more.
+#[tokio::test]
+async fn capped_counts_of_a_kept_view_are_its_count_or_its_cap() {
+    let (_dir, stores) = kept_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        for (base_name, base) in base_views(store).await {
+            for (case, keeps) in view_keep_cases(&all) {
+                let what = format!("{residency}, {base_name}, {case}");
+                let n = row_list(&fresh_kept(&base, &keeps).await).await.len();
+                for cap in [0, 1, 10, n, n + 1] {
+                    let kept = fresh_kept(&base, &keeps).await;
+                    let counted = kept.size_capped(cap).await.unwrap();
+                    assert_eq!(counted, n.min(cap), "{what}: cap {cap}");
+                }
+                let kept = fresh_kept(&base, &keeps).await;
+                assert_eq!(kept.exists().await.unwrap(), n > 0, "{what}: exists");
+            }
+        }
+    }
+}
+
+/// A capped count of a view whose keep waits runs the keep's pass only up
+/// to its cap: of `p0`'s rows kept to `"o7"`, a count of ten reads the first
+/// zone on file and compares the first piece in memory (zones off), and
+/// whether a row exists reads no further than the first zone. Once a read
+/// has run the keep over every row, a capped count reads nothing more.
+#[tokio::test]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "the consumed pieces are a list of ranges, and one case holds just one"
+)]
+async fn a_kept_views_capped_count_reads_only_up_to_its_cap() {
+    use crate::store::test_hooks::ForcedZones;
+
+    let (_dir, stores) = kept_stores().await;
+    let zone = ZONE_ROWS;
+    let p0 = iri("p0");
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let sparse = [(QuadColumn::O, Keep::set([all[7][2]]))];
+        let base = || matched_view(store, None, Some(&p0), None, None);
+        if *residency == "on file" {
+            let unkept = base().await;
+            let mut rec = Recorder::start();
+            let kept = fresh_kept(&unkept, &sparse).await;
+            assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{residency}: ten");
+            assert_eq!(
+                consumed_ranges(&mut rec),
+                [0..zone as u64],
+                "{residency}: ten"
+            );
+            let unkept = base().await;
+            rec.take();
+            let kept = fresh_kept(&unkept, &sparse).await;
+            assert!(kept.exists().await.unwrap(), "{residency}: exists");
+            let ranges = consumed_ranges(&mut rec);
+            assert!(
+                !ranges.is_empty() && ranges.iter().all(|range| range.end <= zone as u64),
+                "{residency}: exists read {ranges:?}"
+            );
+        } else {
+            let _zones = ForcedZones::set(false);
+            let unkept = base().await;
+            let mut rec = Recorder::start();
+            let kept = fresh_kept(&unkept, &sparse).await;
+            assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{residency}: ten");
+            let (pieces, parts) = pieces_and_parts(&mut rec);
+            assert_eq!((pieces, parts.len()), (vec![zone], 1), "{residency}: ten");
+        }
+        let kept = fresh_kept(&base().await, &sparse).await;
+        let n = kept.size().await.unwrap();
+        let rec = Recorder::start();
+        let counted = kept.size_capped(10).await.unwrap();
+        assert_eq!(counted, n.min(10), "{residency}: after a run");
+        let read = rec.count_where(|e| {
+            matches!(
+                e,
+                Event::SplitConsumed(_)
+                    | Event::ResidualPiece(_)
+                    | Event::KeepPassPart(_)
+                    | Event::PendingKeepsRun(_)
+            )
+        });
+        assert_eq!(read, 0, "{residency}: after a run, nothing read");
+    }
+}

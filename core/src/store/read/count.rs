@@ -55,8 +55,8 @@ impl VortexRdfStore {
         if limit == 0 {
             return Ok(0);
         }
-        if self.has_pending_keeps() {
-            return Box::pin(self.resolved().await?.size_capped(limit)).await;
+        if let Some(counted) = self.pending_count_capped(limit).await? {
+            return Ok(counted);
         }
         if let Some(rows) = self.quads.evaluated_len() {
             return Ok(rows.min(limit));
