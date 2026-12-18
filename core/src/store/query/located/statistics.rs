@@ -227,11 +227,7 @@ pub(super) async fn run_zones(
         let Some(zones) = source.zones(table, check.slot).await? else {
             return Ok(None);
         };
-        checks.push(ZoneCheck {
-            bit: check.slot as u32,
-            code: check.code,
-            zones,
-        });
+        checks.push(ZoneCheck::eq(check.slot as u32, check.code, zones));
     }
     Ok(ZoneSet::new(checks, 0))
 }

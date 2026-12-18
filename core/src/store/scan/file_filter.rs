@@ -197,11 +197,7 @@ impl EveryRow {
                     let Some(zones) = self.maps.get(StoreTable::Quads, slot).await? else {
                         return Ok(None);
                     };
-                    checks.push(ZoneCheck {
-                        bit: bit as u32,
-                        code,
-                        zones,
-                    });
+                    checks.push(ZoneCheck::eq(bit as u32, code, zones));
                 }
                 Result::Ok(ZoneSet::new(checks, 0))
             })

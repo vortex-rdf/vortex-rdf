@@ -224,7 +224,7 @@ in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
 ([`column_bounds`](../core/src/store/view/mod.rs#L67): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L317)), every row of the
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L327)), every row of the
 base is in that graph, whatever rows the view selects.
 Kept, the graph would be a term an index's run does not answer: in memory it
 is checked inside a serving index's run or compared by stage 3, which costs
@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L228) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L912) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L913) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -433,7 +433,7 @@ finding every match first. A view read row by row (`match_pattern`:
 serve plan over the run with its check still pending, shared with the view's
 pending ids, so the match tests no row. A count adds the zones' counts; a
 window, in the component's order, checks only the zones up to its last row
-([`window_span`](../core/src/store/indexes/graph_check.rs#L132)); the first
+([`window_span`](../core/src/store/indexes/graph_check.rs#L125)); the first
 partition, keep or read of every row finds the run's matching rows once, for
 the plan and the ids alike: their positions in the component beside their row
 ids (one range of the component when they are contiguous), read in the
@@ -476,16 +476,16 @@ already resolved, so that arm exists for totality.
 First, over a selection wider than a zone, the **whole bounds** of the
 base's code columns settle what they can: each column's zone map (below)
 keeps its exact smallest and largest code
-([`column_bounds`](../core/src/zone_stats/zone_map.rs#L172)). A code outside
+([`column_bounds`](../core/src/zone_stats/zone_map.rs#L173)). A code outside
 its column's bounds leaves the selection no row; bounds that are both the
 code drop the equality from the compare; with no equality left the
 selection is the answer, compared nowhere
-([`ask_statistics`](../core/src/store/scan/residual.rs#L86)). The rule for
+([`ask_statistics`](../core/src/store/scan/residual.rs#L87)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L317)): it refutes where
-Vortex's own falsifier of `x = c` does and proves what Vortex has no
-satisfier for. It reads the bounds directly: building and evaluating
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L327)): it refutes where
+Vortex's own falsifier of `x = c` does and proves where its satisfier does
+(on a column without nulls). It reads the bounds directly: building and evaluating
 Vortex's proofs costs tens of µs per residual, more than many whole
 compares. (A graph equality on a one-graph store never gets here: the
 prelude drops it.) The view
@@ -501,15 +501,15 @@ that compresses a build's codes or read from the zone tables of the file a
 store is loaded from (`from_file_in_memory`, `from_bytes`), so no query pays
 for them. A base without them (the string layouts) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
-equalities left ([`Classes`](../core/src/store/scan/residual.rs#L153),
-[`ColumnZones::eq_holds`](../core/src/zone_stats/zone_map.rs#L194)): "none"
+equalities left ([`Classes`](../core/src/store/scan/residual.rs#L154),
+[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L195)): "none"
 where a code lies outside a zone's bounds or the zone's recorded graphs lack
 it, "all" where every bound column's zone bounds are its code, mixed
 otherwise (a test pins the classes to Vortex's falsifier on each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L510)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L511)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -521,7 +521,7 @@ residual over every row decodes them once for all its runs. A residual left
 pending (below) keeps its classes, and counts and windows by them.
 
 With zones off (`VORTEX_RDF_ZONES=0`) only the bounds are read
-([`unasked_classes`](../core/src/store/scan/residual.rs#L119)): past a zone's
+([`unasked_classes`](../core/src/store/scan/residual.rs#L120)): past a zone's
 rows, the zones whose bounds leave a code out are skipped and the rest
 compared, adjacent ones as one run, no zone taken whole and none counted
 from a record or an encoding. A code most zones may hold (a predicate or
@@ -587,11 +587,11 @@ rows reads nothing, wherever it starts. Short of every row, with zone classes,
 counts each zone unread where it can be (below), skips the zones before the
 window and those counted empty, then reads the matches from the zone holding
 its first to its last
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L451)).
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L452)).
 Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the rows they
-need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L166)). The
+need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L167)). The
 bindings' ASK (`count_probe` at a limit of one, where no located run answers
 it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
 pattern every zone holds compares the first piece, not the store; the first
@@ -599,7 +599,7 @@ piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L371)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L372)): a
 "none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
 with one column left to compare counts from the zone's recorded graphs when
 the selection holds the whole zone, else on the column's encoding over
@@ -728,7 +728,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:44-50`](../core/src/store/query/matching/file.rs#L44-L50 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L221), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:51-64`](../core/src/store/query/matching/file.rs#L51-L64 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L523) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-90`](../core/src/store/query/matching/file.rs#L22-L90 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L228) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L805) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L228) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L801) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:170-185`](../core/src/store/query/matching/file.rs#L170-L185 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
@@ -777,7 +777,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When no index resolved anything and no subject range was found,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L805) runs one
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L801) runs one
 `pruning_evaluation` per filter conjunct over the whole file — statistics only,
 no row data — stopping at the first conjunct that leaves no row (the conjuncts
 after it are never bound), and collapses the surviving mask to its enclosing
@@ -806,7 +806,7 @@ every code without evaluating it: a zone whose bounds in each equality's
 column are both `c` cannot hold a differing row, the rule Vortex's pruning
 of `col != c` applies. Each split takes them off the quad table's zone maps
 for its own zones
-([`every_row_zones`](../core/src/store/scan/file_filter.rs#L242)): the maps
+([`every_row_zones`](../core/src/store/scan/file_filter.rs#L238)): the maps
 the file reads once per table and column
 ([`ZoneMaps`](../core/src/zone_stats/file_maps.rs#L40)), shared with the
 located runs, and the equalities' zone checks over them, built once per

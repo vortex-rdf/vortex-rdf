@@ -609,7 +609,7 @@ store's *compressed-resident* form (through
   so a run bound to a graph checks it inside the component
   ([matching.md §6.2](matching.md#62-secondary-index-routing));
 - each zone map keeps its column's smallest and largest code, its zones'
-  folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L172)), the
+  folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L173)), the
   whole-column level a residual asks first.
 
 The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L96)

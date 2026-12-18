@@ -48,7 +48,7 @@ use crate::store::scan::typed_eq::typed_residual_ids_reading;
 use crate::store::schema::{RowId, primary_slot};
 use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::zone_stats::quad_zones::QuadZones;
-use crate::zone_stats::zone_map::{ZONE_ROWS, eq_on_bounds};
+use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
 
 /// Whether a residual over a selection of `rows` rows asks the statistics
@@ -75,14 +75,15 @@ pub(crate) enum Asked {
 
 /// The statistics a residual over `selection` (of `memory`'s base) asks
 /// once, each equality of `eqs` by the bounds' rule of `x = code`
-/// ([`eq_on_bounds`]): first against its column's whole bounds, which its
-/// zone map keeps ([`ColumnZones::column_bounds`]), then the equalities left
-/// against their columns' zones and `g`'s recorded graphs
+/// ([`ZoneCodes::on_bounds`]): first against its column's whole bounds,
+/// which its zone map keeps ([`ColumnZones::column_bounds`]), then the
+/// equalities left against their columns' zones and `g`'s recorded graphs
 /// ([`Classes::Zoned`]); where those decline, the pieces of a residual whose
 /// statistics are not asked ([`unasked_classes`]). A column without a zone
 /// map has neither level.
 ///
 /// [`ColumnZones::column_bounds`]: crate::zone_stats::zone_map::ColumnZones::column_bounds
+/// [`ZoneCodes::on_bounds`]: crate::zone_stats::codes::ZoneCodes::on_bounds
 pub(crate) fn ask_statistics(
     memory: &MemoryBase,
     selection: &RowSelection,
@@ -95,7 +96,7 @@ pub(crate) fn ask_statistics(
             let settled = check
                 .zones
                 .column_bounds()
-                .and_then(|(min, max)| eq_on_bounds(min, max, check.code));
+                .and_then(|(min, max)| check.codes.on_bounds(min, max));
             match settled {
                 Some(false) => return Ok(Asked::Nothing),
                 Some(true) => continue,
@@ -133,11 +134,11 @@ pub(crate) fn unasked_classes(memory: &MemoryBase, eqs: &[(&'static str, Scalar)
 /// a column without one, a value that is no code, or a bit past a
 /// [`ZoneClass`]'s 32.
 fn zone_check(zones: &QuadZones, bit: usize, field: &str, value: &Scalar) -> Option<ZoneCheck> {
-    Some(ZoneCheck {
-        bit: u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?,
-        code: unsigned_value(value)?,
-        zones: Arc::clone(zones.get(primary_slot(field)?)?),
-    })
+    Some(ZoneCheck::eq(
+        u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?,
+        unsigned_value(value)?,
+        Arc::clone(zones.get(primary_slot(field)?)?),
+    ))
 }
 
 /// The bits of the `eqs` equalities no check of `checks` speaks for.

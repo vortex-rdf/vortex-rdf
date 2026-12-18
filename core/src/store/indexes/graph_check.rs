@@ -61,15 +61,8 @@ impl GraphCheck {
         code: u64,
         zones: Arc<ColumnZones>,
     ) -> Result<Self> {
-        let set = ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 0,
-                code,
-                zones,
-            }],
-            0,
-        )
-        .expect("one check is of one geometry");
+        let set = ZoneSet::new(vec![ZoneCheck::eq(0, code, zones)], 0)
+            .expect("one check is of one geometry");
         Ok(Self {
             selection: RowSelection::Range(rows.start as u64..rows.end as u64),
             rows,
