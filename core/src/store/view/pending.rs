@@ -3,14 +3,16 @@
 //! index answered, over more rows than one piece holds, compared only when a
 //! read needs them ([`residual_selection`], [`ResidualCompare`]). A read of
 //! rows compares the whole selection once and keeps the matches; a count or
-//! a window compares only as far as it reaches. Where the base keeps zone
-//! maps, a count or a window goes zone by zone, from the zones' counts where
-//! they settle them; with zones off, or without zone maps, the selection is
-//! compared in pieces, a zone's rows first and four times as many each
-//! after. The bindings' ASK (`count_probe` at a limit of one) and `LIMIT`
-//! (`run_probe` with a limit) over a pattern no index serves stop at the
-//! first zone or piece that holds their rows, instead of comparing every row
-//! the pattern's other roles leave.
+//! a window compares only as far as it reaches, as does a probe's keep pass
+//! under a window or a capped count, which tests each part as it is compared
+//! ([`walk`](PendingResidual::walk)). Where the base keeps zone maps, a count
+//! or a window goes zone by zone, from the zones' counts where they settle
+//! them; with zones off, or without zone maps, the selection is compared in
+//! pieces, a zone's rows first and four times as many each after. The
+//! bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe`
+//! with a limit) over a pattern no index serves stop at the first zone or
+//! piece that holds their rows, instead of comparing every row the pattern's
+//! other roles leave.
 //!
 //! [`ViewSelection::Residual`]: super::selection::ViewSelection::Residual
 
@@ -202,6 +204,24 @@ impl PendingResidual {
         }
         let matches = self.every_match()?;
         Ok(matches.window(offset, limit, self.base_len()))
+    }
+
+    /// The matches part by part, in base row order, each handed to `take`
+    /// until it answers `false`, for a read of `want` rows: walked as a
+    /// window of them walks the compare ([`ResidualCompare::walk`]), or
+    /// handed whole as one part where they are known or `want` reaches
+    /// every selected row ([`every_match`](Self::every_match)), kept for
+    /// every clone of the view.
+    pub(crate) fn walk(
+        &self,
+        want: usize,
+        mut take: impl FnMut(RowSelection) -> Result<bool>,
+    ) -> Result<()> {
+        if self.matches.get().is_some() || self.reaches_every_row(want) {
+            take(self.every_match()?)?;
+            return Ok(());
+        }
+        self.compare().walk(want, take)
     }
 
     /// Test-only hook: whether every match has been computed, so a test can
