@@ -537,6 +537,60 @@ def test_pushdown_filter_codes(benchmark, store_paths, kind):
     benchmark(lambda: term_dict.filter_codes(kind, arg, codes, **options))
 
 
+@pytest.fixture(scope="session")
+def numeric_store_path(tmp_path_factory) -> str:
+    """A Dictionary store of DIM**3 distinct `xsd:integer` values, one a
+    subject: the numeric property a range FILTER reads, as BSBM's
+    `productPropertyNumeric`."""
+    root = tmp_path_factory.mktemp("codspeed-numeric")
+    source = root / "numeric.nt"
+    integer = "<http://www.w3.org/2001/XMLSchema#integer>"
+    source.write_text(
+        "".join(
+            f'<http://ex.org/s{i:08d}> <http://ex.org/value> "{3 * i}"^^{integer} .\n'
+            for i in range(DIM**3)
+        ),
+        encoding="utf-8",
+    )
+    out = root / "numeric.vortex"
+    serialize_rdf(str(source), str(out), layout="dictionary")
+    return str(out)
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("way", ["calls", "all"])
+@pytest.mark.parametrize("residency", ["file", "in-memory"])
+def test_pushdown_filter_codes_range(benchmark, numeric_store_path, residency, way):
+    """A numeric range, `?x > lo && ?x < hi`, over 4,096 candidate integer
+    literals spread across the dictionary — a BSBM Q5 FILTER: by two
+    `filter_codes` calls, the second over the first's survivors, as an
+    engine evaluating one conjunct at a time asks, or by one
+    `filter_codes_all` call, which reads each candidate once for both
+    bounds. Both answer alike."""
+    from vortex_rdf import TermPredicate, U64Column
+
+    store = VortexRdfStore(numeric_store_path, in_memory=residency == "in-memory")
+    term_dict = store.term_dict()
+    lo, hi = term_dict.prefix_range('"')
+    codes = U64Column(range(lo, hi, max(1, (hi - lo) // 4096)))
+    bounds = [("num_gt", "30000"), ("num_lt", "70000")]
+    predicates = [TermPredicate(kind, arg) for kind, arg in bounds]
+
+    def calls():
+        passed, _ = term_dict.filter_codes(*bounds[0], codes)
+        return term_dict.filter_codes(*bounds[1], passed)
+
+    def one_call():
+        return term_dict.filter_codes_all(predicates, codes)
+
+    passed, undecided = calls()
+    assert 0 < len(passed) < len(codes) and len(undecided) == 0
+    assert [list(memoryview(c).cast("Q")) for c in one_call()] == [
+        list(memoryview(c).cast("Q")) for c in (passed, undecided)
+    ]
+    benchmark(calls if way == "calls" else one_call)
+
+
 @pytest.mark.benchmark
 @pytest.mark.parametrize(
     "op",

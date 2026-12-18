@@ -226,8 +226,9 @@ impl DictSnapshot {
     /// inside the dictionary (else an `InvalidInput` error): `(passed,
     /// undecided)`, both ascending subsets of `codes`. An undecided candidate
     /// is for a full SPARQL engine to decide; one in neither fails the
-    /// predicate. Only the candidates their kind does not decide are read.
-    /// Nothing is memoized.
+    /// predicate. Only the candidates their kind does not decide are read,
+    /// each once: a conjunction ([`TermPredicate::All`]) evaluates all its
+    /// members on that one read. Nothing is memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
