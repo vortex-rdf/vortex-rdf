@@ -655,7 +655,7 @@ async fn test_window_that_cannot_cut_is_the_plain_view() {
             assert!(n > 0, "{label}: the fixture matches");
             let rows = row_list(&plain).await;
             assert_eq!(rows.len(), n, "{label}");
-            let stats = plain.view_statistics().unwrap();
+            let stats = plain.view_statistics();
             // Each shape is what it is named for: the copy index serves the
             // index-eligible ones, and on file the graph's filter is left
             // pending beside the located run. A mapped file reads a pending
@@ -689,7 +689,7 @@ async fn test_window_that_cannot_cut_is_the_plain_view() {
                     !windowed.debug_pending_without_plan(),
                     "{label} limit {limit}: readable"
                 );
-                let got = windowed.view_statistics().unwrap();
+                let got = windowed.view_statistics();
                 assert_eq!(
                     got.served_component, stats.served_component,
                     "{label} limit {limit}: the plan"
@@ -735,8 +735,7 @@ async fn test_window_that_cuts_slices_the_match_order() {
             }
             let component = served_component(&plain);
             served += usize::from(component.is_some());
-            file_served +=
-                usize::from(component.is_some() && plain.view_statistics().unwrap().file_backed);
+            file_served += usize::from(component.is_some() && plain.view_statistics().file_backed);
             // The match's rows, in the order it reads them.
             let rows = if component.is_some() {
                 row_list(&plain).await
@@ -806,7 +805,7 @@ async fn test_window_that_the_run_width_cannot_clear_evaluates_the_filter() {
         let plain = store.run_probe(&probe).await.unwrap();
         let rows = row_list(&plain).await;
         assert_eq!(rows.len(), 2);
-        let stats = plain.view_statistics().unwrap();
+        let stats = plain.view_statistics();
         let on_file = stats.file_backed;
         if on_file {
             assert!(stats.pending_filter);
@@ -826,7 +825,7 @@ async fn test_window_that_the_run_width_cannot_clear_evaluates_the_filter() {
                 .await
                 .unwrap();
             assert_eq!(row_list(&windowed).await, rows, "limit {limit}");
-            let got = windowed.view_statistics().unwrap();
+            let got = windowed.view_statistics();
             if on_file && short_of_width {
                 assert!(!got.pending_filter, "limit {limit}: the filter evaluated");
                 assert_eq!(got.rows, RowCountHint::exact(2), "limit {limit}");
@@ -860,7 +859,7 @@ async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
         {
             let label = format!("{tag} {shape}");
             let plain = store.run_probe(&probe).await.unwrap();
-            let stats = plain.view_statistics().unwrap();
+            let stats = plain.view_statistics();
             let rows = row_list(&plain).await;
             let bound = stats.rows.upper_bound;
             let masks_first = plain.debug_reads_masks_first();
@@ -879,7 +878,7 @@ async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
                     !windowed.debug_pending_without_plan(),
                     "{label} limit {limit}: readable"
                 );
-                let got = windowed.view_statistics().unwrap();
+                let got = windowed.view_statistics();
                 if masks_first {
                     assert_eq!(
                         rec.count(&Event::Window),

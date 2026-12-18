@@ -30,8 +30,8 @@ pub enum VortexRdfError {
     #[error("Deserialization error: {0}")]
     Deserialization(String),
 
-    /// The operation is not valid on this store as it stands: a mutation on a
-    /// view derived from `match_pattern`, which does not own its rows.
+    /// The operation is not valid on this store as it stands: a code read or
+    /// a `keep` on a store whose layout has no term dictionary.
     #[error("Invalid operation: {0}")]
     InvalidOperation(String),
 

@@ -1,6 +1,6 @@
 //! A view's data: [`QuadsSource`] (the base, in memory or in a file as its
-//! [`Backend`], with the [`ViewSelection`] and tombstones that pick the rows
-//! a view exposes) and `selection` (the selection types). A derived view is
+//! [`Backend`], with the [`ViewSelection`] that picks the rows a view
+//! exposes) and `selection` (the selection types). A derived view is
 //! built from its parent's source through the constructors here
 //! ([`QuadsSource::in_memory_with`], [`QuadsSource::with_selection`], …),
 //! never field by field.
@@ -11,7 +11,6 @@ pub(crate) mod selection;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
-use vortex_mask::Mask;
 
 use crate::error::Result;
 use crate::store::SortOrder;
@@ -33,19 +32,15 @@ use crate::store::scan::file_exprs::{CodeEqs, PushedFilter};
 use crate::store::scan::file_filter::SplitMasks;
 
 /// A view's base rows: the base the store was constructed from, never
-/// rewritten, and the selection and tombstones that narrow it. Base row ids
-/// stay valid for as long as the view lives, so the index components' `rid`
-/// columns address them across matches.
+/// rewritten, and the selection that narrows it. Base row ids stay valid for
+/// as long as the view lives, so the index components' `rid` columns address
+/// them across matches.
 #[derive(Clone)]
 pub(crate) struct QuadsSource {
     /// The base rows this view covers. It may be pending: on a served match
     /// (the backend's `serve`), or on a view built only to be counted or
     /// windowed (see [`ViewSelection`]).
     pub(crate) selection: ViewSelection,
-    /// The tombstones: one bit per base row, set for deleted rows; `None`
-    /// on every store now, as nothing deletes. Every read applies them
-    /// ([`RowSelection::live_mask`]); those reads go with the tombstones.
-    pub(crate) deleted: Option<Mask>,
     /// Where the base rows live, with what the backend keeps beside them.
     pub(crate) backend: Backend,
 }
@@ -80,13 +75,12 @@ impl Backend {
 /// beside it, and the serve plan of a served view.
 #[derive(Clone)]
 pub(crate) struct MemoryBase {
-    /// The whole base array; selections, tombstones and index row ids
-    /// address its rows.
+    /// The whole base array; selections and index row ids address its
+    /// rows.
     pub(crate) base: ArrayRef,
     /// The index components over `base`, in a native file's index child
     /// schema; empty without indexes. Shared across views (`Arc`): their
-    /// `rid` columns address base rows, which views and tombstones never
-    /// renumber.
+    /// `rid` columns address base rows, which views never renumber.
     pub(crate) components: Arc<[IndexComponent]>,
     /// The encoded-search probes over `base`'s columns ([`StructProbes`]),
     /// resolved lazily and shared by every view of this base; a new base
@@ -156,8 +150,8 @@ pub(crate) enum FileFilter {
     /// found to cut no row, beside its masks, one per evaluated split in file
     /// order: the view's reads take their rows from the masks, and its
     /// counts their bits, so no read evaluates the filter again. The filter
-    /// stays for what narrows the view (a chained match, a keep, a delete),
-    /// which evaluates it with the narrowing. Kept only for a filter of code
+    /// stays for what narrows the view (a chained match, a keep), which
+    /// evaluates it with the narrowing. Kept only for a filter of code
     /// equalities over columns with chunk probes, the one the reads by id
     /// check, and only while the masks are smaller than the ids of the rows
     /// they keep; they are read off their bits, so nothing caches beside
@@ -235,12 +229,11 @@ impl FileFilter {
 }
 
 impl QuadsSource {
-    /// Every row of `backend`, nothing deleted: a store's own source after a
-    /// construction or an open.
+    /// Every row of `backend`: a store's own source after a construction or
+    /// an open.
     pub(crate) fn new(backend: Backend) -> Self {
         QuadsSource {
             selection: ViewSelection::all(),
-            deleted: None,
             backend,
         }
     }
@@ -321,7 +314,7 @@ impl QuadsSource {
         }
     }
 
-    /// The live base rows a window's kept filter masks hold
+    /// The base rows a window's kept filter masks hold
     /// ([`FileFilter::Kept`]), counted off the masks; `None` without them,
     /// and in memory.
     pub(crate) fn evaluated_len(&self) -> Option<usize> {
@@ -420,14 +413,12 @@ impl QuadsSource {
         if self.has_filter() {
             return Ok(None);
         }
-        self.selection
-            .window(offset, limit, self.deleted.as_ref())
-            .await
+        self.selection.window(offset, limit).await
     }
 
     /// This source under `selection`, its reads served by `serve`, over
-    /// `memory` (its own in-memory base): the same base, components, probes
-    /// and tombstones.
+    /// `memory` (its own in-memory base): the same base, components and
+    /// probes.
     #[inline]
     pub(crate) fn in_memory_with(
         &self,
@@ -437,7 +428,6 @@ impl QuadsSource {
     ) -> Self {
         QuadsSource {
             selection,
-            deleted: self.deleted.clone(),
             backend: Backend::InMemory(MemoryBase {
                 base: memory.base.clone(),
                 components: Arc::clone(&memory.components),
@@ -451,8 +441,7 @@ impl QuadsSource {
     }
 
     /// This source under `filter` and `selection`, its reads served by
-    /// `serve`, over `base` (its own file base): the same file handle and
-    /// tombstones.
+    /// `serve`, over `base` (its own file base): the same file handle.
     #[inline]
     #[cfg(feature = "file-io")]
     pub(crate) fn file_with(
@@ -464,7 +453,6 @@ impl QuadsSource {
     ) -> Self {
         QuadsSource {
             selection,
-            deleted: self.deleted.clone(),
             backend: Backend::File(FileBase {
                 file: Arc::clone(&base.file),
                 filter,
@@ -488,8 +476,7 @@ impl QuadsSource {
     }
 
     /// This source over every base row, with no filter and no serve plan:
-    /// the same base (or file), components and tombstones, as an owner holds
-    /// them.
+    /// the same base (or file) and components, as an owner holds them.
     pub(crate) fn unrestricted(&self) -> Self {
         match &self.backend {
             Backend::InMemory(memory) => self.in_memory_with(memory, ViewSelection::all(), None),

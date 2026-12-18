@@ -147,7 +147,7 @@ async fn narrowed_residual_file_views_count_without_sorting() {
         assert!(served_component(&narrowed).is_some(), "{tag}: served");
         let want = row_list(&narrowed).await.len();
         assert!(want > 0, "{tag}: rows to count");
-        let stats = narrowed.view_statistics().unwrap();
+        let stats = narrowed.view_statistics();
         assert!(!stats.pending_filter, "{tag}: no filter pending");
         assert_eq!(stats.rows.exact, Some(want), "{tag}: an exact count");
         let rec = Recorder::start();

@@ -141,10 +141,9 @@ impl DictAccess {
 /// quad columns.
 ///
 /// **Term codes are only meaningful against the dictionary they were produced
-/// with.** Mutating a store re-encodes it against a fresh dictionary, so a
-/// consumer holding codes decodes them through the snapshot taken when it
-/// received them, not through the store as it stands later, where they can
-/// silently resolve to other terms.
+/// with.** Every build encodes its own dictionary, so a code decodes through
+/// the dictionary of the store it came from, or a snapshot of it, never
+/// through another store's, where it can silently resolve to another term.
 #[derive(Clone)]
 pub struct DictSnapshot(pub(crate) Arc<TermDictionary>);
 

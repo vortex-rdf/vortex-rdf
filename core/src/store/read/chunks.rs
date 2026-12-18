@@ -3,28 +3,28 @@
 //! ([`row_chunks`](VortexRdfStore::row_chunks)) or [`TermCode`] columns
 //! ([`code_chunks`](VortexRdfStore::code_chunks)).
 //!
-//! Chunks hold at most `batch_rows` rows with the view's narrowing and
-//! tombstones applied, in the view's order: a served view's (a by-copy
-//! index's match, or a window, keep, partition or chained match of one, but
-//! a set of subjects kept of its whole run and located in the base) in its
-//! index's order, as [`quads`](VortexRdfStore::quads) reads it, its row ids
-//! never sorted; any other view's in base row order. A served in-memory
-//! view's chunks are gathered off the base at the run's row ids, one window
-//! of them per chunk, or, over a Dictionary base whose columns stay encoded
-//! (a store read off a file or adopted from bytes, which every take decodes
-//! again), read off the index component, a window of the run's live rows per
-//! chunk; a served file view's are the index child's own chunks (its
-//! located range, its kept rows, or its filtered scan), except TypedObject's
-//! rows, taken from the base a window of ids at a time. Nothing is read until
-//! the first poll. In memory an unserved contiguous selection without
-//! tombstones is sliced from the base, and any other is cut into windows of
-//! live ids, each gathered when its chunk is pulled. On file a selection
-//! `ExactRead` takes by id is taken one window of ids per pull; a pending
-//! filter it leaves to the masks is evaluated a split at a time as the
-//! stream reaches the split, only the requested columns read at the rows the
-//! split's mask keeps; any other read goes through the one base-row seam
-//! (`base_read`): the few rows `ExactRead` reads point by point, read at
-//! once, or the scan's chunks, streamed through the row-scan driver.
+//! Chunks hold at most `batch_rows` rows with the view's narrowing applied,
+//! in the view's order: a served view's (a by-copy index's match, or a
+//! window, keep, partition or chained match of one, but a set of subjects
+//! kept of its whole run and located in the base) in its index's order, as
+//! [`quads`](VortexRdfStore::quads) reads it, its row ids never sorted; any
+//! other view's in base row order. A served in-memory view's chunks are
+//! gathered off the base at the run's row ids, one window of them per chunk,
+//! or, over a Dictionary base whose columns stay encoded (a store read off a
+//! file or adopted from bytes, which every take decodes again), read off the
+//! index component, a window of the run's rows per chunk; a served file
+//! view's are the index child's own chunks (its located range, its kept rows,
+//! or its filtered scan), except TypedObject's rows, taken from the base a
+//! window of ids at a time. Nothing is read until the first poll. In memory
+//! an unserved contiguous selection is sliced from the base, and an id list
+//! is cut into windows of ids, each gathered when its chunk is pulled. On
+//! file a selection `ExactRead` takes by id is taken one window of ids per
+//! pull; a pending filter it leaves to the masks is evaluated a split at a
+//! time as the stream reaches the split, only the requested columns read at
+//! the rows the split's mask keeps; any other read goes through the one
+//! base-row seam (`base_read`): the few rows `ExactRead` reads point by
+//! point, read at once, or the scan's chunks, streamed through the row-scan
+//! driver.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,7 +35,6 @@ use futures::stream::{self, BoxStream, StreamExt};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::{ArrayRef, VortexSessionExecute as _};
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 
 use super::rows::{gather_codes, gather_column};
 use super::{deferred, ending_at_error};
@@ -58,7 +57,7 @@ use crate::store::scan::{
     read_plan::ExactRead,
 };
 use crate::store::schema::{QuadColumn, RowId, TermCode};
-use crate::store::view::selection::{RowSelection, SelectedRows, point_sized};
+use crate::store::view::selection::{SelectedRows, point_sized};
 use crate::store::{MemoryBase, SharedQuad, VortexRdfStore};
 
 /// A view's rows as struct chunks in the layout's primary dtype, each of at
@@ -80,9 +79,8 @@ impl VortexRdfStore {
     /// order, any other in base row order: see the [module docs](self)),
     /// each of at most `batch_rows` rows (a
     /// file view read split by split, scanned or by its filter's masks, has
-    /// its chunks follow the splits, cut to the cap).
-    /// Tombstoned rows are skipped. Nothing is read until the first poll, and
-    /// a read error is the stream's last item.
+    /// its chunks follow the splits, cut to the cap). Nothing is read until
+    /// the first poll, and a read error is the stream's last item.
     ///
     /// Errors: `batch_rows == 0` (invalid input).
     pub fn row_chunks(&self, batch_rows: usize) -> Result<RowChunkStream> {
@@ -104,25 +102,24 @@ impl VortexRdfStore {
     /// stream's last item.
     ///
     /// In memory, over code columns the shared cache hands out as primitives,
-    /// a contiguous selection without tombstones is sliced zero-copy, and any
-    /// other has only `columns` gathered, one window of live ids per chunk (a
-    /// served view's ids in its index's order);
-    /// columns the cache cannot hand out (chunked or wire-encoded) are read
-    /// point by point straight into code buffers where the rows are few (the
-    /// view's, or a window's), and as row chunks, their codes read chunk by
-    /// chunk, where they are many. On file a served view's
-    /// codes are its index child's chunks, cut to the cap; any other
+    /// a contiguous selection is sliced zero-copy, and any other has only
+    /// `columns` gathered, one window of ids per chunk (a served view's ids
+    /// in its index's order); columns the cache cannot hand out (chunked or
+    /// wire-encoded) are read point by point straight into code buffers where
+    /// the rows are few (the view's, or a window's), and as row chunks, their
+    /// codes read chunk by chunk, where they are many. On file a served
+    /// view's codes are its index child's chunks, cut to the cap; any other
     /// selection taken by id is taken one chunk's ids per pull, and a pending
-    /// filter the reads
-    /// by id leave to the scan is read by its masks first, a split at a time
-    /// as the stream reaches it; rows read point by point (a point-sized
-    /// read by id, a split's few kept rows) land straight in code buffers,
-    /// as the one-shot read reads them. The masked reads and the scan read
-    /// only `columns` at the rows they keep (a pending filter's columns are
-    /// read to evaluate it), as does a read by id with no filter pending; one
-    /// under a pending filter reads every primary column. Errors:
-    /// `batch_rows == 0` or no columns (invalid input), or a view whose rows
-    /// are not code-addressable (an invalid operation: a string layout).
+    /// filter the reads by id leave to the scan is read by its masks first, a
+    /// split at a time as the stream reaches it; rows read point by point (a
+    /// point-sized read by id, a split's few kept rows) land straight in code
+    /// buffers, as the one-shot read reads them. The masked reads and the
+    /// scan read only `columns` at the rows they keep (a pending filter's
+    /// columns are read to evaluate it), as does a read by id with no filter
+    /// pending; one under a pending filter reads every primary column.
+    /// Errors: `batch_rows == 0` or no columns (invalid input), or a view
+    /// whose rows are not code-addressable (an invalid operation: a string
+    /// layout).
     pub fn code_chunks(
         &self,
         columns: &[QuadColumn],
@@ -185,7 +182,7 @@ impl VortexRdfStore {
             return served.code_chunks(self, columns, batch_rows);
         }
         // In memory over the base's own code columns: a contiguous run is
-        // sliced and a window of live ids gathered, one chunk per pull. Only
+        // sliced and a window of ids gathered, one chunk per pull. Only
         // the columns asked for are decoded into their shared caches.
         if let Some((all, asked)) = self.base_code_sources(columns) {
             return Ok(match self.memory_rows(batch_rows)? {
@@ -210,7 +207,7 @@ impl VortexRdfStore {
             if let Some(codes) = self.in_memory_point_codes(memory, &names)? {
                 return Ok(stream::iter(code_batches(codes, batch_rows)).boxed());
             }
-            // More, a window of live ids per chunk, each small window read
+            // More, a window of ids per chunk, each small window read
             // so too.
             if let MemoryRows::Windows(windows) = self.memory_rows(batch_rows)? {
                 return gathered_base_code_chunks(memory, names, windows);
@@ -299,7 +296,7 @@ impl VortexRdfStore {
 
     /// The base rows this view covers, in chunks of at most `batch_rows`
     /// rows of at least the `columns` (primary column names). In memory a
-    /// window of live ids ([`MemoryRows::Windows`]) is gathered per pull; a
+    /// window of ids ([`MemoryRows::Windows`]) is gathered per pull; a
     /// file view's read is chosen once
     /// ([`file_base_chunks`](Self::file_base_chunks)); any other read is
     /// [`base_read`](Self::base_read)'s, cut to the cap.
@@ -321,25 +318,19 @@ impl VortexRdfStore {
     }
 
     /// How this in-memory view's base rows are cut into chunks of at most
-    /// `batch_rows` rows: a contiguous selection without tombstones is a
-    /// [`MemoryRows::Run`], and any other is cut into windows of live ids. A
-    /// pending selection (an unserved index run's ids) materializes here; a
-    /// served view's streams read in its index's order instead
+    /// `batch_rows` rows: a contiguous selection is a [`MemoryRows::Run`],
+    /// and an id list is cut into windows of ids. A pending selection (an
+    /// unserved index run's ids) materializes here; a served view's streams
+    /// read in its index's order instead
     /// ([`served_read`](Self::served_read)).
     fn memory_rows(&self, batch_rows: usize) -> Result<MemoryRows> {
-        let base_len = self.quads.base_len();
         let selection = self.quads.selection.materialized()?;
-        if self.quads.deleted.is_none()
-            && let SelectedRows::Run(run) = selection.as_rows(base_len)
-        {
-            return Ok(MemoryRows::Run(run));
-        }
-        Ok(MemoryRows::Windows(live_id_windows(
-            &selection,
-            self.quads.deleted.clone(),
-            base_len,
-            batch_rows,
-        )))
+        Ok(match selection.as_rows(self.quads.base_len()) {
+            SelectedRows::Run(run) => MemoryRows::Run(run),
+            SelectedRows::Ids(ids) => {
+                MemoryRows::Windows(Box::new(id_windows(ids.clone(), batch_rows)))
+            }
+        })
     }
 
     /// A file view's base chunks, read as a stream's plan has it
@@ -367,10 +358,10 @@ impl VortexRdfStore {
 
 /// An in-memory view's base rows as the chunk sources cut them.
 enum MemoryRows {
-    /// A contiguous run of base rows, none tombstoned: each chunk is a slice
-    /// of the base, nothing gathered.
+    /// A contiguous run of base rows: each chunk is a slice of the base,
+    /// nothing gathered.
     Run(Range<usize>),
-    /// The view's live row ids in windows of at most the batch size, in base
+    /// The view's row ids in windows of at most the batch size, in base
     /// row order, each built when the iterator reaches it: each chunk is one
     /// window, gathered.
     Windows(IdWindows),
@@ -381,7 +372,7 @@ type IdWindows = Box<dyn Iterator<Item = Buffer<RowId>> + Send>;
 
 /// The base chunks of `read` over `scope` (a stream's exact read), each of
 /// at most `batch_rows` rows: a selection taken by id cut into windows of at
-/// most `batch_rows` live ids, each taken ([`take_file_rows`]) when its chunk
+/// most `batch_rows` ids, each taken ([`take_file_rows`]) when its chunk
 /// is pulled; a point or scan read
 /// [`FileReadScope::rows`](crate::store::read::file_plan::FileReadScope::rows)'s,
 /// cut to the cap.
@@ -449,11 +440,10 @@ pub(super) fn gathered_code_chunks(
 }
 
 /// Code chunks of `names` (primary column names) off `memory`'s encoded
-/// base, one per window of base row ids (each id once and live, in any
-/// order), each read when its chunk is pulled: point by point straight into
-/// code buffers when the window is small ([`gather::point_codes_at`]), with
-/// no row struct built, else gathered as rows ([`gather_rows_at`]) and
-/// their codes read.
+/// base, one per window of base row ids (each id once, in any order), each
+/// read when its chunk is pulled: point by point straight into code buffers
+/// when the window is small ([`gather::point_codes_at`]), with no row struct
+/// built, else gathered as rows ([`gather_rows_at`]) and their codes read.
 fn gathered_base_code_chunks(
     memory: &MemoryBase,
     names: Vec<&'static str>,
@@ -480,12 +470,11 @@ fn gathered_base_code_chunks(
     .boxed())
 }
 
-/// Row chunks of `columns` (primary column names), one per window of base
-/// row ids (each id once and live, in any order), each gathered off
-/// `memory`'s base when its chunk is pulled: only the columns asked for,
-/// point by point off the base itself, through the probes it resolved once,
-/// when the window is small ([`gather::point_rows_at`]), else by one take
-/// ([`gather_rows_at`]).
+/// Row chunks of `columns` (primary column names), one per window of base row
+/// ids (each id once, in any order), each gathered off `memory`'s base when
+/// its chunk is pulled: only the columns asked for, point by point off the
+/// base itself, through the probes it resolved once, when the window is small
+/// ([`gather::point_rows_at`]), else by one take ([`gather_rows_at`]).
 pub(super) fn gathered_row_chunks(
     memory: &MemoryBase,
     columns: &[&'static str],
@@ -557,44 +546,6 @@ fn code_batches(
     let rows = codes.first().map_or(0, Buffer::len);
     batch_ranges(rows, batch_rows)
         .map(move |range| Ok(codes.iter().map(|c| c.slice(range.clone())).collect()))
-}
-
-/// The live ids of `selection` over a base of `base_len` rows, the `deleted`
-/// tombstones skipped, in windows of at most `batch_rows`: an id list without
-/// tombstones sliced, any other selection walked and filtered one window at a
-/// time, so no id list is built beyond the selection's own.
-fn live_id_windows(
-    selection: &RowSelection,
-    deleted: Option<Mask>,
-    base_len: usize,
-    batch_rows: usize,
-) -> IdWindows {
-    match (selection.as_rows(base_len), deleted) {
-        (SelectedRows::Ids(ids), None) => Box::new(id_windows(ids.clone(), batch_rows)),
-        (SelectedRows::Run(run), deleted) => {
-            filtered_windows(run.start as RowId..run.end as RowId, deleted, batch_rows)
-        }
-        (SelectedRows::Ids(ids), deleted) => {
-            let ids = ids.clone();
-            filtered_windows((0..ids.len()).map(move |k| ids[k]), deleted, batch_rows)
-        }
-    }
-}
-
-/// The ids of `candidates` the `deleted` tombstones leave live, in windows
-/// of at most `batch_rows`, each collected when the iterator reaches it.
-fn filtered_windows(
-    candidates: impl Iterator<Item = RowId> + Send + 'static,
-    deleted: Option<Mask>,
-    batch_rows: usize,
-) -> IdWindows {
-    let mut live =
-        candidates.filter(move |&id| deleted.as_ref().is_none_or(|d| !d.value(id as usize)));
-    Box::new(std::iter::from_fn(move || {
-        let mut window = Vec::with_capacity(live.size_hint().1.unwrap_or(0).min(batch_rows));
-        window.extend(live.by_ref().take(batch_rows));
-        (!window.is_empty()).then(|| Buffer::from(window))
-    }))
 }
 
 /// `base`, a struct of primary columns, cut to `columns` (each once, in the

@@ -289,12 +289,12 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
     );
 
     // ── the code bounds of the view statistics ──────────────────────────
-    let whole = store.view_statistics().unwrap();
+    let whole = store.view_statistics();
     if whole.file_backed {
         // On file, a pushed-down equality bounds its column by its code:
         // the graph match, which no index answers.
         let g1_code = code(store, &terms, "<http://example.org/g1>").await;
-        let stats = by_graph.view_statistics().unwrap();
+        let stats = by_graph.view_statistics();
         assert!(stats.pending_filter, "{label}: the graph is filtered");
         assert_eq!(
             stats.code_bounds[QuadColumn::G.index()],
@@ -312,7 +312,7 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
         );
         let run = matched_view(store, Some(&alice), None, None, None).await;
         assert_eq!(
-            run.view_statistics().unwrap().code_bounds[QuadColumn::S.index()],
+            run.view_statistics().code_bounds[QuadColumn::S.index()],
             Some((alice_code, alice_code)),
             "{label}: a subject run's bound"
         );

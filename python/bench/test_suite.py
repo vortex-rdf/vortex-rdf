@@ -65,18 +65,18 @@ def test_prepare_dataset_reuses_files_by_key(tmp_path, default_knobs):
     assert (again.quads.stat().st_mtime_ns, again.triples.stat().st_mtime_ns) == stamps
 
 
-def test_run_roles_runs_queries_then_mutations():
+def test_run_roles_runs_every_adapters_query_role():
+    # b's worker fails; the run goes on to c.
     results = {
         ("a", "query"): {
             "rows": [{"id": "a1"}], "label": "A", "counts": {"S": 1}, "iters": {"query": 10},
             "peak_rss_mb": 50, "artifact_bytes": 123, "failures": [{"slug": "a", "error": "x"}],
         },
-        ("b", "query"): {
-            "rows": [{"id": "b1"}], "label": "B", "counts": {"S": 1}, "iters": {"query": 99},
+        ("b", "query"): None,
+        ("c", "query"): {
+            "rows": [{"id": "c1"}], "label": "C", "counts": {"S": 1}, "iters": {"query": 99},
             "peak_rss_mb": None, "artifact_bytes": None,
         },
-        ("a", "mutate"): None,
-        ("b", "mutate"): {"rows": [{"id": "b2"}], "label": "B", "peak_rss_mb": 70},
     }
     calls = []
 
@@ -84,18 +84,15 @@ def test_run_roles_runs_queries_then_mutations():
         calls.append((slug, role))
         return results[(slug, role)]
 
-    run = run_roles(["a", "b"], worker)
+    run = run_roles(["a", "b", "c"], worker)
 
-    assert calls == [("a", "query"), ("b", "query"), ("a", "mutate"), ("b", "mutate")]
-    assert [r["id"] for r in run.rows] == ["a1", "b1", "b2"]
-    assert run.memory == [
-        {"slug": "a", "label": "A", "role": "query", "peakRssMb": 50},
-        {"slug": "b", "label": "B", "role": "mutate", "peakRssMb": 70},
-    ]
-    assert run.sizes == [{"slug": "a", "label": "A", "bytes": 123}, {"slug": "b", "label": "B", "bytes": None}]
+    assert calls == [("a", "query"), ("b", "query"), ("c", "query")]
+    assert [r["id"] for r in run.rows] == ["a1", "c1"]
+    assert run.memory == [{"slug": "a", "label": "A", "role": "query", "peakRssMb": 50}]
+    assert run.sizes == [{"slug": "a", "label": "A", "bytes": 123}, {"slug": "c", "label": "C", "bytes": None}]
     assert run.iters == {"query": 10}
-    assert run.counts_by_slug == {"a": {"S": 1}, "b": {"S": 1}}
-    assert run.labels == {"a": "A", "b": "B"}
+    assert run.counts_by_slug == {"a": {"S": 1}, "c": {"S": 1}}
+    assert run.labels == {"a": "A", "c": "C"}
     assert run.failures == [{"slug": "a", "error": "x"}]
 
 
@@ -106,7 +103,7 @@ def test_suite_output_keeps_the_python_json_keys(tmp_path, default_knobs):
         iters={"query": 10, "heavy": 3, "fullScan": 3}, failures=[],
     )
 
-    out = suite_output(run, "prov", ds, 16, {"MemTotal": 100, "MemAvailable": 50}, ["w"])
+    out = suite_output(run, "prov", ds, {"MemTotal": 100, "MemAvailable": 50}, ["w"])
 
     assert set(out) == {"provenance", "host", "results", "memory", "sizes", "config"}
     assert out["provenance"] == "prov"
@@ -116,7 +113,6 @@ def test_suite_output_keeps_the_python_json_keys(tmp_path, default_knobs):
         "triplesCount": 64,
         "cardinality": {"n_subj": 6, "n_pred": 35, "n_obj": 37, "n_graph": 11, "terms": 89},
         "matchedRows": {"S": 3, "full": 64},
-        "mutBatch": 16,
         "queryIterations": 10,
         "heavyIterations": 3,
         "fullScanIterations": 3,
@@ -125,7 +121,7 @@ def test_suite_output_keeps_the_python_json_keys(tmp_path, default_knobs):
         "availableMemoryMb": 50,
     }
 
-    java = suite_output(run, "prov", ds, 16, {}, [], extra_config={"jdk": "x"}, failures=[])
+    java = suite_output(run, "prov", ds, {}, [], extra_config={"jdk": "x"}, failures=[])
     assert java["failures"] == []
     assert java["config"]["jdk"] == "x"
 
@@ -135,11 +131,10 @@ def memory_run(label, counts, store, anon, file, obtained):
             "storeBytes": store, "peakAnonBytes": anon, "peakFileBytes": file}
 
 
-def test_run_roles_runs_memory_after_queries_and_mutations():
+def test_run_roles_runs_memory_after_the_queries():
     results = {
         ("a", "query"): {"rows": [], "label": "A", "counts": {"S": 1}, "peak_rss_mb": 50},
         ("b", "query"): {"rows": [], "label": "B", "counts": {"S": 1}, "peak_rss_mb": 60},
-        ("a", "mutate"): None, ("b", "mutate"): None,
         ("a", "memory"): memory_run("A", {"S": 1}, 17_196_646, 42_152_755, 0, "loaded"),
         ("b", "memory"): memory_run("B", {"S": 1}, 104_858, -4096, None, "mapped"),
     }
@@ -150,7 +145,7 @@ def test_run_roles_runs_memory_after_queries_and_mutations():
         return results[(slug, role)]
 
     run = run_roles(["a", "b"], worker, memory_runs=2)
-    assert calls == [("a", "query"), ("b", "query"), ("a", "mutate"), ("b", "mutate"),
+    assert calls == [("a", "query"), ("b", "query"),
                      ("a", "memory"), ("a", "memory"), ("b", "memory"), ("b", "memory")]
     # After the query entries; MiB to one decimal; a negative difference reads 0; None stays null.
     assert run.memory[2:] == [
@@ -168,8 +163,7 @@ def test_memory_runs_end_at_an_adapters_first_failure():
         return {"rows": [], "label": label, "counts": {"S": 1}, "peak_rss_mb": None}
 
     results = {("a", "query"): None, ("b", "query"): query("B"), ("c", "query"): query("C"),
-               ("d", "query"): query("D"), **{(s, "mutate"): None for s in "abcd"},
-               ("b", "memory"): None,
+               ("d", "query"): query("D"), ("b", "memory"): None,
                ("c", "memory"): memory_run("C", {"S": 2}, 0, 0, 0, "built"),
                ("d", "memory"): memory_run("D", {"S": 1}, 0, 0, 0, "built")}
     calls = []

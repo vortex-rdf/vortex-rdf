@@ -10,8 +10,8 @@ import { writeFileSync } from 'node:fs';
 import type { Quad } from '@rdfjs/types';
 
 import {
-    ADAPTERS, MUT_ADAPTERS, N_TRIPLES, GRAPHS, MUT_BATCH,
-    genDataset, flattenTerms, genFresh, genDatasetPrefix, datasetProbes, moduli,
+    ADAPTERS, N_TRIPLES, GRAPHS,
+    genDataset, flattenTerms, datasetProbes, moduli,
     FULL_SCAN_PATTERN, QUERY_OPTS, COLD_QUERY_OPTS, HEAVY_OPTS, FULL_SCAN_OPTS,
     reclaim, collect, timeoutRow, unsupportedRow, peakRssMb, heapUsedBytes, holdJsHeap, settle,
     type Row, type Pat, type StoreAdapter, type WorkerOutput,
@@ -22,8 +22,8 @@ import {
 } from './util.js';
 
 const [, , slug, role, outFile] = process.argv;
-if (!slug || !role || !outFile) {
-    console.error('usage: compare.worker.ts <slug> <query|querycold|fullscan|mutate|memory> <out-file>');
+if (!slug || !['query', 'querycold', 'fullscan', 'memory'].includes(role) || !outFile) {
+    console.error('usage: compare.worker.ts <slug> <query|querycold|fullscan|memory> <out-file>');
     process.exit(1);
 }
 
@@ -63,8 +63,8 @@ const matched: Record<string, number> = {};
 /** The time limit for query cells, the same for every library: a match or
  *  count cell, warm or cold, the full scan included, whose one probing run
  *  takes longer than this is not measured, and reads "timeout", with that
- *  run's time as its tooltip. `0` disables the limit. Builds, opens and
- *  mutations are always measured.
+ *  run's time as its tooltip. `0` disables the limit. Builds and opens are
+ *  always measured.
  *
  *  Every query cell runs once before it is measured (see `measure`), so the
  *  limit costs a timed-out cell one run, never its repetitions: a 34 s cell at
@@ -324,25 +324,6 @@ async function runFullScan(a: StoreAdapter): Promise<Row[]> {
     return rows;
 }
 
-async function runMutate(a: StoreAdapter): Promise<Row[]> {
-    const rows: Row[] = [];
-    const fresh = genFresh(MUT_BATCH);
-    const delSlice = genDatasetPrefix(N_TRIPLES, MUT_BATCH);
-
-    console.log(`\n[${a.label}] add (${MUT_BATCH})…`);
-    const dispose = (h: unknown) => reclaim(a, h);
-    await bench('add', rows, HEAVY_OPTS, (b) => {
-        b.add(`add::${a.slug}`, ...making(() => a.newEmpty(), dispose, (h) => a.addAll(h, fresh)));
-    });
-
-    console.log(`[${a.label}] delete (${MUT_BATCH})…`);
-    await bench('delete', rows, HEAVY_OPTS, (b) => {
-        b.add(`delete::${a.slug}`, ...onFresh(() => a.build(delSlice), (h) => a.deleteAll(h, delSlice), dispose));
-    });
-
-    return rows;
-}
-
 /** A collected read's result, kept reachable at module scope until the run
  *  has read the live bytes it holds. */
 let held: unknown = null;
@@ -441,10 +422,9 @@ async function runMemory(a: StoreAdapter): Promise<JsMemoryRun> {
 }
 
 async function main(): Promise<void> {
-    const list = role === 'mutate' ? MUT_ADAPTERS : ADAPTERS;
-    const a = list.find((x) => x.slug === slug);
+    const a = ADAPTERS.find((x) => x.slug === slug);
     if (!a) {
-        console.error(`unknown adapter slug '${slug}' for role '${role}'`);
+        console.error(`unknown adapter slug '${slug}'`);
         process.exit(1);
     }
     // Untimed, before any phase: no timed build pays the module's compile.
@@ -456,8 +436,7 @@ async function main(): Promise<void> {
     const rows = role === 'memory' ? []
         : role === 'query' ? await runQuery(a)
             : role === 'querycold' ? await runQueryCold(a)
-                : role === 'fullscan' ? await runFullScan(a)
-                    : await runMutate(a);
+                : await runFullScan(a);
     const out: WorkerOutput = {
         rows,
         peakRssMb: peakRssMb(),

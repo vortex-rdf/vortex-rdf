@@ -166,8 +166,7 @@ export type Probe =
  * The read family — `match`, `getQuads`, `countQuads`, `countQuadsMany`,
  * `matchCodes`, `matchCodeChunks`, `matchCodesMany`, `size` and `has` — is
  * synchronous: no read path performs I/O, so there is nothing to await. The
- * builders and serializers return promises. A store never changes once
- * built: there is no way to add or delete a quad in place.
+ * builders and serializers return promises. A store never changes once built.
  *
  * A pattern position (`PatternTerm`) is a wildcard when it is
  * `null`/`undefined` or an RDF/JS `Variable` term; a number is the code of the

@@ -12,14 +12,13 @@ use vortex_array::ArrayRef;
 #[cfg(feature = "file-io")]
 use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 
 use super::components::{self, run_order_row_ids, sorted_row_ids};
 use super::get_or_try_init;
 use super::graph_check::GraphCheck;
 #[cfg(feature = "file-io")]
 use super::rid_reads::{read_located_rids, scan_index_row_ids};
-use super::serve::LiveRows;
+use super::serve::ServedSpan;
 use crate::error::Result;
 use crate::observe::observe;
 #[cfg(feature = "file-io")]
@@ -48,9 +47,8 @@ pub(crate) enum LazyRowIds {
     /// graph's rows, checked inside the component ([`CheckedRun`]), its
     /// count and ids found on demand and shared with every clone.
     Checked(Arc<CheckedRun>),
-    /// A narrowed served view's ids, in any order (its index's), which leave
-    /// out every tombstoned row (a narrowing lists only live rows), so they
-    /// count as they are; sorted into base order only on first need, into
+    /// A narrowed served view's ids, in any order (its index's), which count
+    /// as they are; sorted into base order only on first need, into
     /// `sorted`: a cache each clone made before that copies rather than
     /// shares, as base-order consumers of a narrowed view are rare, so a
     /// narrowing allocates none.
@@ -132,12 +130,12 @@ impl ComponentRun {
     }
 }
 
-/// An in-memory component's matched run that keeps only the rows of its
-/// bound graph, checked inside the component ([`GraphCheck`]): the run's
-/// slice of the component's rid column, and, each found once and kept, the
-/// matches' count and their ids in the component's order and in base order.
-/// A serve plan of the run, which covers all of it, serves only once its
-/// match has found the rows the check keeps ([`live_rows`](Self::live_rows)).
+/// An in-memory component's matched run that keeps only the rows of its bound
+/// graph, checked inside the component ([`GraphCheck`]): the run's slice of
+/// the component's rid column, and, each found once and kept, the matches'
+/// count and their ids in the component's order and in base order. A serve
+/// plan of the run, which covers all of it, serves only once its match has
+/// found the rows the check keeps ([`served_span`](Self::served_span)).
 pub(crate) struct CheckedRun {
     /// The run's slice of the component's rid column.
     rids: ArrayRef,
@@ -198,12 +196,11 @@ impl CheckedRun {
         get_or_try_init(&self.run_order, || self.check.ids(&self.rids))
     }
 
-    /// The matches less the `deleted` tombstones, in the component's order,
-    /// as a served view lists its rows ([`GraphCheck::live_rows`]): what a
-    /// serve plan of the run serves
-    /// ([`InMemoryServePlan::located`](super::InMemoryServePlan::located)).
-    pub(crate) fn live_rows(&self, deleted: Option<&Mask>) -> Result<LiveRows> {
-        self.check.live_rows(&self.rids, deleted)
+    /// The matches, in the component's order, as the span a served view
+    /// covers ([`GraphCheck::served_span`]): what a serve plan of the run
+    /// serves ([`located`](super::InMemoryServePlan::located)).
+    pub(crate) fn served_span(&self) -> Result<ServedSpan> {
+        self.check.served_span(&self.rids)
     }
 
     /// The matches `offset..offset + limit` of a run whose rids ascend, in
@@ -240,7 +237,7 @@ impl LazyRowIds {
         }
     }
 
-    /// Lazy ids of a narrowed served view: its live rows' `ids` in any order,
+    /// Lazy ids of a narrowed served view: its rows' `ids` in any order,
     /// sorted into base order on first need.
     pub(crate) fn from_unsorted_ids(ids: Buffer<RowId>) -> Self {
         LazyRowIds::Unsorted {
@@ -358,10 +355,10 @@ impl LazyRowIds {
     }
 
     /// A narrowed served view's ids as they were handed over, in the index's
-    /// order, every one live (a window's, keep's, partition's or chained
-    /// match's): what a read in the index's order gathers at, with no run
-    /// decoded. `None` for any other source.
-    pub(crate) fn live_index_order(&self) -> Option<&Buffer<RowId>> {
+    /// order (a window's, keep's, partition's or chained match's): what a
+    /// read in the index's order gathers at, with no run decoded. `None` for
+    /// any other source.
+    pub(crate) fn index_order_ids(&self) -> Option<&Buffer<RowId>> {
         match self {
             LazyRowIds::Unsorted { ids, .. } => Some(ids),
             _ => None,
@@ -390,39 +387,6 @@ impl LazyRowIds {
             #[cfg(feature = "file-io")]
             LazyRowIds::LocatedRun { range, .. } => Some((range.end - range.start) as usize),
         }
-    }
-
-    /// How many of the ids are live under the tombstones `deleted`, counted
-    /// without I/O and never sorted: a narrowed view's are all live, so as
-    /// many as they are; an in-memory run's are read against the mask in
-    /// base order when that is kept, else in its component's order, decoded
-    /// once and kept ([`ComponentRun::run_order`]); a file child's once read.
-    /// `None` for a file child's ids not read yet.
-    pub(crate) fn live_len_without_io(&self, deleted: &Mask) -> Result<Option<usize>> {
-        let ids = match self {
-            LazyRowIds::Unsorted { ids, .. } => return Ok(Some(ids.len())),
-            LazyRowIds::Component(run) => match run.sorted.get() {
-                Some(sorted) => sorted.clone(),
-                None => run.run_order()?,
-            },
-            LazyRowIds::Checked(run) => match run.sorted.get() {
-                Some(sorted) => sorted.clone(),
-                None => run.run_order()?,
-            },
-            #[cfg(feature = "file-io")]
-            LazyRowIds::IndexChild { sorted, .. } | LazyRowIds::LocatedRun { sorted, .. } => {
-                match sorted.get() {
-                    Some(sorted) => sorted.clone(),
-                    None => return Ok(None),
-                }
-            }
-        };
-        observe!(LiveCount);
-        Ok(Some(
-            ids.iter()
-                .filter(|&&id| !deleted.value(id as usize))
-                .count(),
-        ))
     }
 
     /// The ids, computed and cached on the first call; the awaiting form,

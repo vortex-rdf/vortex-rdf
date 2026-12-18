@@ -143,7 +143,7 @@ def object_term(i: int, literal_frac: float) -> str:
 
 def quad_at(i: int, m: Moduli, literal_frac: float) -> tuple[str, str, str, Optional[str]]:
     """Quad `i` of the dataset, as N-Triples-ready term strings. Pure in `i`, so
-    probes and prefixes derive without materializing the dataset."""
+    any one row derives without materializing the dataset."""
     return (
         subject_term(i % m.n_subj),
         predicate_term(i % m.n_pred),
@@ -180,27 +180,6 @@ def write_dataset(
             f.write(f"{s} {p} {ob} .\n" if g is None or drop_graph else f"{s} {p} {ob} {g} .\n")
     os.replace(tmp, path)  # never leave a half-written dataset that looks complete
     return path
-
-
-def fresh_quads(n: int) -> list[tuple[str, str, str]]:
-    """A batch of quads in a namespace disjoint from `write_dataset`'s, so the
-    add phase inserts rows the store cannot already hold."""
-    return [
-        (
-            f"<{BASE}/fresh/2026/subject/{i:09d}>",
-            f"<{BASE}/fresh/2026/property/0000>",
-            f"<{BASE}/fresh/2026/object/{i:09d}>",
-        )
-        for i in range(n)
-    ]
-
-
-def dataset_prefix(n: int, take: int, opts: Optional[DatasetOpts] = None) -> list[tuple[str, str, str, Optional[str]]]:
-    """The first `take` quads `write_dataset(n)` would produce. The delete phase
-    needs a batch-sized slice of quads that actually exist in the store."""
-    o = opts or dataset_opts()
-    m = moduli(n, o)
-    return [quad_at(i, m, o.literal_frac) for i in range(min(take, n))]
 
 
 # ─── Query patterns ─────────────────────────────────────────────────────────

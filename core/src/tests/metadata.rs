@@ -158,9 +158,9 @@ async fn assert_rows_bound(view: &VortexRdfStore, stats: &crate::store::ViewStat
 }
 
 /// In memory every count is exact and every view keeps its store's order and
-/// generation, its `tombstones` zero; a run of the sorted base is bounded by
-/// its subject codes, a served match names the index child serving it, and a
-/// string layout has no codes.
+/// generation; a run of the sorted base is bounded by its subject codes, a
+/// served match names the index child serving it, and a string layout has no
+/// codes.
 #[tokio::test]
 async fn test_view_statistics_in_memory() {
     let quads = fixture_quads();
@@ -171,20 +171,19 @@ async fn test_view_statistics_in_memory() {
     )
     .await;
     for (name, view) in views_of(&store).await {
-        let stats = view.view_statistics().unwrap();
+        let stats = view.view_statistics();
         assert_eq!(
             stats.rows,
             RowCountHint::exact(view.size().await.unwrap()),
             "{name}"
         );
         assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{name}");
-        assert_eq!(stats.tombstones, 0, "{name}");
         assert!(!stats.pending_filter && !stats.file_backed, "{name}");
         assert_eq!(stats.generation, store.generation(), "{name}");
     }
 
     let views: BTreeMap<&str, VortexRdfStore> = views_of(&store).await.into_iter().collect();
-    let stats_of = |name: &str| views[name].view_statistics().unwrap();
+    let stats_of = |name: &str| views[name].view_statistics();
     let whole = stats_of("whole");
     assert_eq!(whole.selection, SelectionKind::All);
     assert_eq!(whole.served_component, None);
@@ -219,7 +218,7 @@ async fn test_view_statistics_in_memory() {
     // A string layout's sorted base keeps its order and has no codes, and so
     // does a match on it.
     let strings = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
-    let stats = strings.view_statistics().unwrap();
+    let stats = strings.view_statistics();
     assert_eq!(stats.rows, RowCountHint::exact(quads.len()));
     assert_eq!(stats.sort_order, Some(SortOrder::Spog), "a sorted base");
     assert_eq!(
@@ -228,8 +227,7 @@ async fn test_view_statistics_in_memory() {
     );
     let subject_stats = matched_view(&strings, Some(&subject_node(17, 4)), None, None, None)
         .await
-        .view_statistics()
-        .unwrap();
+        .view_statistics();
     assert_eq!(
         subject_stats.sort_order,
         Some(SortOrder::Spog),
@@ -240,9 +238,9 @@ async fn test_view_statistics_in_memory() {
 /// On file a count is exact unless a pushed-down filter has rows still to
 /// test, when the selection's rows bound it; a pushed-down equality bounds
 /// its column by its code, and a served match names the index child serving
-/// it. Every open of a file describes its views as the file's own, their
-/// `tombstones` zero. Read under a point-read cap of 256 rows, past which the
-/// fixture's 600-row predicate runs are wide: their ids stay pending.
+/// it. Every open of a file describes its views as the file's own. Read under
+/// a point-read cap of 256 rows, past which the fixture's 600-row predicate
+/// runs are wide: their ids stay pending.
 #[tokio::test]
 async fn test_view_statistics_file_backed() {
     let _cap = crate::store::test_hooks::ForcedPointCap::set(256);
@@ -252,7 +250,7 @@ async fn test_view_statistics_file_backed() {
         let (tag, store, mapped) = (fixture.tag(), &fixture.store, fixture.mapped());
         for (name, view) in views_of(store).await {
             let tag = format!("{tag} {name}");
-            let stats = view.view_statistics().unwrap();
+            let stats = view.view_statistics();
             assert_rows_bound(&view, &stats, &tag).await;
             if !stats.pending_filter && stats.selection != SelectionKind::PendingIndexRun {
                 assert!(
@@ -262,7 +260,6 @@ async fn test_view_statistics_file_backed() {
             }
             assert_eq!(stats.file_backed, mapped, "{tag}");
             assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{tag}");
-            assert_eq!(stats.tombstones, 0, "{tag}");
             assert_eq!(stats.generation, store.generation(), "{tag}");
         }
     }
@@ -277,7 +274,7 @@ async fn test_view_statistics_file_backed() {
     };
     let p1 = iri("p1");
     let store = mapped_file(IndexConfig::NoIndex);
-    let whole = store.view_statistics().unwrap();
+    let whole = store.view_statistics();
     assert_eq!(whole.rows, RowCountHint::exact(quads.len()));
     assert!(whole.file_backed && !whole.pending_filter);
     assert_eq!(
@@ -288,7 +285,7 @@ async fn test_view_statistics_file_backed() {
     // Unindexed, a predicate match pushes a filter down: the rows it still
     // has to test bound the count, and its code bounds the column.
     let by_p = matched_view(&store, None, Some(&p1), None, None).await;
-    let stats = by_p.view_statistics().unwrap();
+    let stats = by_p.view_statistics();
     let p_code = store
         .dict_reader()
         .unwrap()
@@ -306,7 +303,7 @@ async fn test_view_statistics_file_backed() {
     // Indexed, the match is served and its count exact.
     let copy = mapped_file(IndexConfig::Copy);
     let by_p = matched_view(&copy, None, Some(&p1), None, None).await;
-    let stats = by_p.view_statistics().unwrap();
+    let stats = by_p.view_statistics();
     assert_eq!(stats.selection, SelectionKind::PendingIndexRun);
     assert_eq!(stats.served_component, Some("index:posg"));
     assert_eq!(stats.rows, RowCountHint::exact(by_p.size().await.unwrap()));
@@ -315,7 +312,7 @@ async fn test_view_statistics_file_backed() {
     // bound the count.
     let g1 = iri_graph("g1");
     let by_pg = matched_view(&copy, None, Some(&p1), None, Some(&g1)).await;
-    let stats = by_pg.view_statistics().unwrap();
+    let stats = by_pg.view_statistics();
     assert_eq!(stats.served_component, Some("index:posg"));
     assert!(stats.pending_filter);
     assert_eq!(stats.rows, RowCountHint::at_most(600));
@@ -419,7 +416,7 @@ async fn test_index_components_classify_children_by_slug() {
                 expected_strings(&quads, |i| i % 7 == 3),
             ),
         ] {
-            let stats = view.view_statistics().unwrap();
+            let stats = view.view_statistics();
             assert_eq!(stats.served_component, served, "{open} {pattern}");
             assert_eq!(view_strings(&view).await, rows, "{open} {pattern}");
         }
@@ -510,7 +507,7 @@ async fn test_partitions_in_memory() {
     assert_eq!(sizes.iter().sum::<usize>(), quads.len());
     let orders: Vec<Option<SortOrder>> = parts
         .iter()
-        .map(|p| p.view_statistics().unwrap().sort_order)
+        .map(|p| p.view_statistics().sort_order)
         .collect();
     assert_eq!(orders, [Some(SortOrder::Spog); 4]);
     let expected: Vec<String> = strings

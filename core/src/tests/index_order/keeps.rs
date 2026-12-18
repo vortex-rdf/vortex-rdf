@@ -257,7 +257,7 @@ async fn assert_located(
     assert_eq!(paths, want, "{tag}: the access path");
     assert_eq!(window_rows(kept).await, expected, "{tag}: the rows");
     if !expected.is_empty() {
-        let stats = kept.view_statistics().unwrap();
+        let stats = kept.view_statistics();
         assert_eq!(stats.served_component, None, "{tag}: unserved");
         assert_eq!(
             stats.sort_order,
@@ -413,8 +413,8 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
         assert_located(&kept, paths, KeepPaths::located(0), &[], &tag).await;
         assert_eq!(kept.size().await.unwrap(), 0, "{tag}: size");
         assert_eq!(
-            kept.view_statistics().unwrap(),
-            p.empty_view().view_statistics().unwrap(),
+            kept.view_statistics(),
+            p.empty_view().view_statistics(),
             "{tag}: the empty view"
         );
         // More codes than cost less to locate than testing the view's
@@ -739,14 +739,13 @@ fn catalogue_quads(products: usize) -> Vec<Quad> {
 /// Over a BSBM-shaped catalogue ([`catalogue_quads`]) built in memory, read
 /// into memory and on file, a keep of each served view the explore queries
 /// match keeps the rows brute force keeps, in the view's order, through one
-/// access path: a
-/// subject keep of `?s feature ?o` and `?s type ?o` (several rows a subject)
-/// is located while the set is small, its rows read in base order off the
-/// base, a subject keep of `?s feature "feature 03"` and `?s ?p "feature
-/// 03"` and an object keep of `?s feature ?o` searched, an object keep of a
-/// view binding the object answered by its code, and each is tested row by
-/// row once its lookups would not cost less: past 16 codes plus one per 512
-/// rows searched, or 32 codes plus one per 256 rows located.
+/// access path: a subject keep of `?s feature ?o` and `?s type ?o` (several
+/// rows a subject) is located while the set is small, its rows read in base
+/// order off the base, a subject keep of `?s feature "feature 03"` and `?s ?p
+/// "feature 03"` and an object keep of `?s feature ?o` searched, an object
+/// keep of a view binding the object answered by its code, and each is tested
+/// row by row once its lookups would not cost less: past 16 codes plus one
+/// per 512 rows searched, or 32 codes plus one per 256 rows located.
 #[tokio::test]
 async fn keeps_of_a_catalogue_follow_brute_force() {
     let quads = catalogue_quads(3_000);

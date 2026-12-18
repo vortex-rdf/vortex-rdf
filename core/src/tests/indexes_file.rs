@@ -644,7 +644,7 @@ async fn test_reference_index_file_checks_sparse_residual_by_point_reads() {
         assert!(!want.is_empty(), "{rows}");
 
         let matched = matched_view(&file, None, Some(&p1), Some(&o2), None).await;
-        let stats = matched.view_statistics().unwrap();
+        let stats = matched.view_statistics();
         assert_eq!(
             (stats.file_backed, stats.pending_filter),
             (true, !sparse),

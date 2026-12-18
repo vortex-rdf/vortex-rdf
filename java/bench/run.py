@@ -12,12 +12,12 @@ does all three.
 
 The dataset generator and the orchestration are python/bench's (`datasets.py`
 and `suite.py`), so the Java tab measures the Python tab's data by the same
-rules. This file writes the files a Java worker reads besides the dataset (the
-query probes and the two mutation batches), runs one JVM per adapter and role
-on that library's own classpath, and reads each query and mutate worker's peak
-memory as the kernel reports it when the worker exits. The memory role runs
-`BENCH_MEMORY_RUNS` more JVMs per adapter, each reporting its own figures: the
-Store figure, what disposing the store releases, and the peaks of its reads.
+rules. This file writes the one file a Java worker reads besides the dataset
+(the query probes), runs one JVM per adapter and role on that library's own
+classpath, and reads each query worker's peak memory as the kernel reports it
+when the worker exits. The memory role runs `BENCH_MEMORY_RUNS` more JVMs per
+adapter, each reporting its own figures: the Store figure, what disposing the
+store releases, and the peaks of its reads.
 """
 
 from __future__ import annotations
@@ -30,13 +30,13 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python" / "bench"))
 
-from datasets import DatasetOpts, dataset_prefix, dataset_probes, fresh_quads, write_dataset  # noqa: E402
+from datasets import DatasetOpts, dataset_probes, write_dataset  # noqa: E402
 from suite import (  # noqa: E402
     Dataset,
     bench_graphs,
@@ -47,7 +47,6 @@ from suite import (  # noqa: E402
     log,
     measured_now,
     meminfo_mb,
-    mut_batch,
     prepare_dataset,
     run_roles,
     suite_output,
@@ -89,7 +88,6 @@ CRASHES: list[dict] = []
 #: environment's, so regenerating it always gives the same bytes.
 FIXTURE_ROWS = 512
 FIXTURE_GRAPHS = 8
-FIXTURE_BATCH = 16
 
 
 # ─── Worker inputs ──────────────────────────────────────────────────────────
@@ -100,9 +98,6 @@ class WorkerInputs:
     """The files a worker reads besides the dataset itself."""
 
     probes: Path
-    fresh: Path
-    prefix: Path
-    empty: Path
 
 
 @dataclass(frozen=True)
@@ -125,29 +120,9 @@ def write_probes(path: Path, n: int, opts: DatasetOpts) -> Path:
     return path
 
 
-def write_rows(path: Path, rows: Iterable[tuple]) -> Path:
-    """Rows as N-Triples or N-Quads lines. A row without a graph term, or with
-    None in its place, is a triple in the default graph."""
-    with open(path, "w", encoding="utf-8") as f:
-        for row in rows:
-            s, p, o, *rest = row
-            g = rest[0] if rest else None
-            f.write(f"{s} {p} {o} .\n" if g is None else f"{s} {p} {o} {g} .\n")
-    return path
-
-
-def write_worker_inputs(data_dir: Path, dataset: Dataset, mut_batch: int) -> WorkerInputs:
-    """Write the probes and mutation batches for `dataset` into `data_dir`:
-    the add batch is rows the store cannot hold yet, the delete batch the
-    dataset's first `mut_batch` rows."""
-    probes = write_probes(data_dir / f"probes_{dataset.key}.tsv", dataset.n, dataset.opts)
-    fresh = write_rows(data_dir / f"fresh_{mut_batch}.nt", fresh_quads(mut_batch))
-    prefix = write_rows(
-        data_dir / f"prefix_{dataset.key}_{mut_batch}.nq", dataset_prefix(dataset.n, mut_batch, dataset.opts)
-    )
-    empty = data_dir / "empty.nt"
-    empty.write_text("", encoding="utf-8")
-    return WorkerInputs(probes, fresh, prefix, empty)
+def write_worker_inputs(data_dir: Path, dataset: Dataset) -> WorkerInputs:
+    """Write the probes for `dataset` into `data_dir`, keyed by the dataset."""
+    return WorkerInputs(write_probes(data_dir / f"probes_{dataset.key}.tsv", dataset.n, dataset.opts))
 
 
 def write_fixture(dest: Path) -> None:
@@ -157,8 +132,6 @@ def write_fixture(dest: Path) -> None:
     write_dataset(str(dest / "quads.nq"), FIXTURE_ROWS, opts)
     write_dataset(str(dest / "triples.nt"), FIXTURE_ROWS, opts, drop_graph=True)
     write_probes(dest / "probes.tsv", FIXTURE_ROWS, opts)
-    write_rows(dest / "fresh.nt", fresh_quads(FIXTURE_BATCH))
-    write_rows(dest / "prefix.nq", dataset_prefix(FIXTURE_ROWS, FIXTURE_BATCH, opts))
 
 
 # ─── Workers ────────────────────────────────────────────────────────────────
@@ -201,8 +174,7 @@ def worker_command(slug: str, role: str, out: Path, files: Optional[RunFiles]) -
         java_executable(), *jvm_flags(), "-cp", classpath(MODULE_FOR[slug]), WORKER,
         "--slug", slug, "--role", role,
         "--quads", str(files.quads), "--triples", str(files.triples),
-        "--probes", str(files.inputs.probes), "--fresh", str(files.inputs.fresh),
-        "--prefix", str(files.inputs.prefix), "--empty", str(files.inputs.empty),
+        "--probes", str(files.inputs.probes),
         "--workdir", str(DATA_DIR / "work" / slug),
         "--out", str(out),
     ]
@@ -247,9 +219,7 @@ def run_java_worker(slug: str, role: str, files: Optional[RunFiles] = None) -> O
     # failures (any error ends it, non-zero).
     if role == "memory":
         return res
-    # A role the library cannot perform did nothing but start a JVM; its peak
-    # would be a bare-JVM figure posing as a measurement.
-    res["peak_rss_mb"] = None if res.get("skippedRole") else peak_mb
+    res["peak_rss_mb"] = peak_mb
     res["artifact_bytes"] = allocated_bytes(Path(res["artifact"])) if res.get("artifact") else None
     res["failures"] = [{**f, "slug": slug, "label": res["label"], "role": role} for f in res.get("failures", [])]
     return res
@@ -316,8 +286,7 @@ def main(argv: list[str]) -> int:
     # run had, not whatever the last library left behind.
     mem = meminfo_mb()
     dataset = prepare_dataset(DATA_DIR, bench_rows(), bench_graphs())
-    batch = mut_batch()
-    files = RunFiles(dataset.quads, dataset.triples, write_worker_inputs(DATA_DIR, dataset, batch))
+    files = RunFiles(dataset.quads, dataset.triples, write_worker_inputs(DATA_DIR, dataset))
 
     jdk, baseline_mb = baseline()
     major = int(re.match(r"\d+", jdk).group())
@@ -348,12 +317,12 @@ def main(argv: list[str]) -> int:
     qm = dataset.moduli
     provenance = (
         f"Measured {measured_now()} · Java {jdk} · {cpu_model()}, {os.cpu_count()} threads · "
-        f"{dataset.n:,} quads over {qm.n_graph} named graphs ({qm.terms:,} terms{projection}), "
-        f"MUT_BATCH={batch:,} · wall-clock (System.nanoTime) · {', '.join(library_versions())} · "
+        f"{dataset.n:,} quads over {qm.n_graph} named graphs ({qm.terms:,} terms{projection}) · "
+        f"wall-clock (System.nanoTime) · {', '.join(library_versions())} · "
         f"JVM {heap_flags} · one adapter per JVM and per classpath, isolated"
     )
     out = suite_output(
-        run, provenance, dataset, batch, mem, warnings,
+        run, provenance, dataset, mem, warnings,
         extra_config={"jdk": jdk, "jvmFlags": flags, "jvmBaselineRssMb": baseline_mb},
         failures=run.failures + CRASHES,
     )

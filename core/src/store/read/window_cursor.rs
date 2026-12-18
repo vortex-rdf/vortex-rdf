@@ -1,22 +1,22 @@
 //! A window's walk over matches found part by part ([`WindowCursor`]), and
-//! the live total it hands back ([`Live`]).
+//! the total it hands back ([`Total`]).
 
-/// The live matches a window's walk counted: every one when the walk reached
-/// the last ([`Exact`](Live::Exact)), else at least so many
-/// ([`AtLeast`](Live::AtLeast)): a window that filled before the matches
+/// The matches a window's walk counted: every one when the walk reached the
+/// last ([`Exact`](Total::Exact)), else at least so many
+/// ([`AtLeast`](Total::AtLeast)): a window that filled before the matches
 /// ended counted no further, so its total is at least `offset + limit` when
 /// its limit is not zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Live {
+pub(crate) enum Total {
     Exact(usize),
     AtLeast(usize),
 }
 
-impl Live {
+impl Total {
     /// The matches the total counts at least: all of them when exact.
     pub(crate) fn at_least(self) -> usize {
         match self {
-            Live::Exact(n) | Live::AtLeast(n) => n,
+            Total::Exact(n) | Total::AtLeast(n) => n,
         }
     }
 
@@ -24,8 +24,8 @@ impl Live {
     #[cfg(test)]
     pub(crate) fn exact(self) -> Option<usize> {
         match self {
-            Live::Exact(n) => Some(n),
-            Live::AtLeast(_) => None,
+            Total::Exact(n) => Some(n),
+            Total::AtLeast(_) => None,
         }
     }
 }
@@ -90,12 +90,12 @@ impl<T: Copy> WindowCursor<T> {
 
     /// The window's rows, beside the total: exact when the walk `ended` at
     /// the last match, else at least what it counted.
-    pub(crate) fn finish(self, ended: bool) -> (Vec<T>, Live) {
-        let live = match ended {
-            true => Live::Exact(self.seen),
-            false => Live::AtLeast(self.seen),
+    pub(crate) fn finish(self, ended: bool) -> (Vec<T>, Total) {
+        let total = match ended {
+            true => Total::Exact(self.seen),
+            false => Total::AtLeast(self.seen),
         };
-        (self.rows, live)
+        (self.rows, total)
     }
 }
 
@@ -120,11 +120,11 @@ mod tests {
             assert!(cursor.is_full());
             cursor.finish(ended)
         };
-        assert_eq!(walk(true), (vec![11, 20], Live::Exact(8)));
-        assert_eq!(walk(false), (vec![11, 20], Live::AtLeast(8)));
-        assert_eq!(Live::Exact(8).at_least(), 8);
-        assert_eq!(Live::AtLeast(8).exact(), None);
-        assert_eq!(Live::Exact(8).exact(), Some(8));
+        assert_eq!(walk(true), (vec![11, 20], Total::Exact(8)));
+        assert_eq!(walk(false), (vec![11, 20], Total::AtLeast(8)));
+        assert_eq!(Total::Exact(8).at_least(), 8);
+        assert_eq!(Total::AtLeast(8).exact(), None);
+        assert_eq!(Total::Exact(8).exact(), Some(8));
     }
 
     /// A window of no rows is full from the start: a walk reads nothing and
@@ -133,7 +133,7 @@ mod tests {
     fn cursor_limit_zero_reads_nothing() {
         let cursor = WindowCursor::<u64>::new(5, Some(0));
         assert!(cursor.is_full());
-        assert_eq!(cursor.finish(false), (vec![], Live::AtLeast(0)));
+        assert_eq!(cursor.finish(false), (vec![], Total::AtLeast(0)));
     }
 
     /// A window with no limit takes every match from its offset on, and is
@@ -148,6 +148,6 @@ mod tests {
             "a window with no limit reads every part past its offset"
         );
         cursor.take(&[4, 5]);
-        assert_eq!(cursor.finish(true), (vec![2, 3, 4, 5], Live::Exact(5)));
+        assert_eq!(cursor.finish(true), (vec![2, 3, 4, 5], Total::Exact(5)));
     }
 }

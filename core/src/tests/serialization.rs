@@ -59,7 +59,7 @@ async fn test_unstamped_store_to_bytes_records_unsorted() {
     );
 
     let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-    assert_eq!(reread.view_statistics().unwrap().sort_order, None);
+    assert_eq!(reread.view_statistics().sort_order, None);
     assert_eq!(reread.size().await.unwrap(), 12);
     let s07 = subject_node(7, 2);
     assert_eq!(
@@ -205,7 +205,7 @@ async fn index_children_are_read_sorted_whatever_their_descriptor_says() {
             ),
         ] {
             let view = matched_view(&store, None, Some(&p1), None, None).await;
-            let stats = view.view_statistics().unwrap();
+            let stats = view.view_statistics();
             assert_eq!(
                 stats.served_component,
                 Some("index:posg"),
@@ -344,7 +344,7 @@ async fn test_from_parts_adopts_searchable_children() {
         "from_parts must leave every sorted column probe-bindable"
     );
     assert_eq!(
-        store.view_statistics().unwrap().sort_order,
+        store.view_statistics().sort_order,
         Some(SortOrder::Spog),
         "the sorted build's subject stamp must survive the re-encoding"
     );
@@ -373,10 +373,7 @@ async fn test_from_parts_adopts_searchable_children() {
         VortexRdfStore::from_parts(pco_coded_build("s").await, Default::default()).unwrap();
     assert!(decoded.debug_base_probe_resolvable());
     assert_eq!(decoded.debug_base_child_int_canonical("s"), Some(true));
-    assert_eq!(
-        decoded.view_statistics().unwrap().sort_order,
-        Some(SortOrder::Spog)
-    );
+    assert_eq!(decoded.view_statistics().sort_order, Some(SortOrder::Spog));
     let reference = built_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
     for i in [0, 17, 2_999] {
         let subject = subject_node(i, 4);
@@ -407,7 +404,6 @@ async fn test_from_parts_adopts_searchable_children() {
         )
         .unwrap()
         .view_statistics()
-        .unwrap()
         .sort_order,
         None,
         "rows with no sorted provenance must stay unstamped through adoption"

@@ -497,7 +497,7 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
     let (_dir, stores) = residual_stores().await;
     let p0 = iri("p0");
     let stats = |view: &VortexRdfStore| {
-        let stats = view.view_statistics().unwrap();
+        let stats = view.view_statistics();
         (stats.rows, stats.selection, stats.pending_filter)
     };
     for (label, store) in &stores {

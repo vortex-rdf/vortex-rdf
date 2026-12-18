@@ -30,6 +30,7 @@
 //! keep's, in `query/keep/cost.rs`.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_buffer::Buffer;
 
@@ -37,7 +38,7 @@ use super::Served;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedSpan, is_live};
+use crate::store::indexes::{KeyRole, ServedKeys, ServedSpan};
 use crate::store::query::keep::Keep;
 use crate::store::query::keep::cost::{
     CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass,
@@ -107,17 +108,18 @@ impl VortexRdfStore {
             return Ok(None);
         };
         observe!(ServedKeepPass(span.len()));
-        self.served_kept(&served, LiveRows::Kept(kept)).map(Some)
+        self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
+            .map(Some)
     }
 }
 
 impl Served<'_> {
-    /// The view's live rows whose `column` code the keep admits, `column`
+    /// The view's rows whose `column` code the keep admits, `column`
     /// being the one its run is sorted by ([`KeyRole::Sorted`]): the runs of
     /// the rows the view covers (`span`) that hold the kept codes, found by
     /// binary search through the index's probes
     /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
-    /// then the view's live rows inside them ([`Served::rows_in_runs`]).
+    /// then the view's rows inside them ([`Served::rows_in_runs`]).
     /// `None` declines to the pass: a set whose searches would not cost less
     /// than testing the view's rows ([`cheaper_than_pass`]), or a column
     /// without probes.
@@ -126,7 +128,7 @@ impl Served<'_> {
         column: QuadColumn,
         keep: &Keep,
         span: &ServedSpan,
-    ) -> Result<Option<LiveRows>> {
+    ) -> Result<Option<ServedSpan>> {
         if let Keep::Set(codes) = keep
             && !cheaper_than_pass(codes.len(), SEARCHED_CODE_ROWS, span.len())
         {
@@ -141,17 +143,17 @@ impl Served<'_> {
         self.rows_in_runs(span, &runs).await.map(Some)
     }
 
-    /// The view's live base rows whose subject is one of `codes` (ascending
-    /// and unique), ascending, located in the base, which is sorted by
-    /// subject: the base rows of each subject the view's pinned prefix
-    /// leaves ([`subject_runs`](Self::subject_runs)), the live ones holding
-    /// the codes the view pins past that prefix (a bound graph), read off
-    /// the base at them. Every row returned holds the view's pinned codes;
-    /// the index is not read. `None` declines to the pass: a base not sorted
-    /// by subject, a column without probes, or, where the view pins a column
-    /// past the prefix, runs whose rows would cost more to read than testing
-    /// the view's `span_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold
-    /// the subjects' rows in every graph, not the view's alone.
+    /// The view's base rows whose subject is one of `codes` (ascending and
+    /// unique), ascending, located in the base, which is sorted by subject:
+    /// the base rows of each subject the view's pinned prefix leaves
+    /// ([`subject_runs`](Self::subject_runs)), those holding the codes the
+    /// view pins past that prefix (a bound graph), read off the base at
+    /// them. Every row returned holds the view's pinned codes; the index is
+    /// not read. `None` declines to the pass: a base not sorted by subject, a
+    /// column without probes, or, where the view pins a column past the
+    /// prefix, runs whose rows would cost more to read than testing the
+    /// view's `span_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold the
+    /// subjects' rows in every graph, not the view's alone.
     async fn located_subjects(
         &self,
         keys: ServedKeys,
@@ -161,7 +163,7 @@ impl Served<'_> {
         let Some(runs) = self.subject_runs(keys, codes).await? else {
             return Ok(None);
         };
-        // The base rows the subjects' runs hold, tombstoned or not.
+        // The base rows the subjects' runs hold.
         let located: usize = runs.iter().map(|run| (run.end - run.start) as usize).sum();
         let (columns, pinned): (Vec<QuadColumn>, Vec<TermCode>) =
             [QuadColumn::P, QuadColumn::O, QuadColumn::G]
@@ -174,12 +176,7 @@ impl Served<'_> {
         if !columns.is_empty() && !cheaper_than_pass(located, CHECKED_ROW_ROWS, span_rows) {
             return Ok(None);
         }
-        let deleted = self.deleted();
-        let mut rows: Vec<u64> = runs
-            .iter()
-            .flat_map(Range::clone)
-            .filter(|&row| is_live(deleted, row))
-            .collect();
+        let mut rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
         if !columns.is_empty() && !rows.is_empty() {
             let Some(values) = self.base_codes_at(&columns, &rows).await? else {
                 return Ok(None);

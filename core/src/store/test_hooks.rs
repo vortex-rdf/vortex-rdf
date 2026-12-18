@@ -138,11 +138,11 @@ override_hook! {
     /// handful of quads then carry row ids a 32-bit width cannot hold,
     /// through every path that stores or reads one: the in-memory index
     /// builds, the out-of-core merge's spilled records, the written `rid`
-    /// columns, located runs, served reads under tombstones and the
-    /// rebuilds. A base close to `RowId::MAX` instead makes the refusal of
-    /// an id past the last one reachable with a handful of quads. The base
-    /// is never written: a store built under a guard must be read under the
-    /// same one, as a store of 2^32 more rows would be.
+    /// columns, located runs and the rebuilds. A base close to `RowId::MAX`
+    /// instead makes the refusal of an id past the last one reachable with a
+    /// handful of quads. The base is never written: a store built under a
+    /// guard must be read under the same one, as a store of 2^32 more rows
+    /// would be.
     ROW_ID_BASE: RowId, row_id_base, RowIdBase;
 
     /// While alive, this thread's row scans run inline up to `limit` splits
@@ -488,7 +488,7 @@ impl VortexRdfStore {
         }
     }
 
-    /// The live base rows the filter masks a window kept on this view hold
+    /// The base rows the filter masks a window kept on this view hold
     /// (see `FileFilter::Kept`); `None` on a view without them.
     pub(crate) fn debug_evaluated_len(&self) -> Option<usize> {
         self.quads.evaluated_len()

@@ -23,7 +23,7 @@ async fn assert_masks_first_reads(file: &VortexRdfStore, memory: &VortexRdfStore
         let label = format!("{tag} {shape}");
         let view = file.run_probe(&probe).await.unwrap();
         assert!(
-            view.view_statistics().unwrap().pending_filter,
+            view.view_statistics().pending_filter,
             "{label}: a pending filter"
         );
         let mut rec = Recorder::start();
@@ -127,7 +127,7 @@ async fn test_masks_first_reads_a_selection_clamped_inside_splits() {
         let probe = Probe::new(None, None, Some(plain_literal(object)), None);
         let view = file.run_probe(&probe).await.unwrap();
         assert!(
-            view.view_statistics().unwrap().pending_filter,
+            view.view_statistics().pending_filter,
             "{label}: a pending filter"
         );
         let range = view.debug_selection_range().expect("a zone-map envelope");
@@ -173,7 +173,7 @@ async fn test_masks_first_reads_a_selection_clamped_inside_splits() {
             .await
             .unwrap();
         assert!(
-            view.view_statistics().unwrap().pending_filter,
+            view.view_statistics().pending_filter,
             "{label}: the filter still pending"
         );
         assert_eq!(
@@ -304,7 +304,7 @@ async fn test_plain_and_unbound_limit_reads_return_the_same_rows() {
             let label = format!("{open} {shape}");
             let plain = store.run_probe(&probe).await.unwrap();
             let n = plain.size().await.unwrap();
-            let bound = plain.view_statistics().unwrap().rows.upper_bound;
+            let bound = plain.view_statistics().rows.upper_bound;
             assert_eq!(row_list(&plain).await, want, "{label}: plain");
             let mut limits = vec![bound, bound + 1, usize::MAX];
             if open == "mapped" {
@@ -338,7 +338,7 @@ async fn test_window_that_cuts_a_filter_keeps_base_order() {
                 .run_probe(&probe.clone().window(0, Some(limit)))
                 .await
                 .unwrap();
-            let stats = windowed.view_statistics().unwrap();
+            let stats = windowed.view_statistics();
             assert!(!stats.pending_filter, "{label}: the filter evaluated");
             assert_eq!(stats.selection, SelectionKind::Ids, "{label}: exact ids");
             assert_eq!(stats.rows, RowCountHint::exact(limit), "{label}");
