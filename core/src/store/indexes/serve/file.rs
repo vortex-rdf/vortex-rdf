@@ -336,11 +336,7 @@ impl FileServePlan {
 
     /// The child rows `range` with their base row ids (the range's rid
     /// column read), in the child's order.
-    pub(crate) async fn range_rows(
-        &self,
-        file: &NativeStoreFile,
-        range: Range<u64>,
-    ) -> Result<ServedRows> {
+    async fn range_rows(&self, file: &NativeStoreFile, range: Range<u64>) -> Result<ServedRows> {
         let rids = self
             .range_columns(file, range.clone(), &[COL_RID])
             .await?

@@ -21,18 +21,33 @@ const PASS_FIXED_ROWS: usize = 8192;
 /// copy's probes.
 pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
 
-/// What one subject, and one of its located rows, costs located in the base
-/// and found in the copy, in rows of the pass: binary searches of the base
-/// for the subject and each pinned column, a point read of each free key,
-/// and a binary search of the run for each.
-pub(crate) const LOCATED_CODE_ROWS: usize = 2048;
+/// What one subject costs located in the base, in rows of the pass: binary
+/// searches of the subject-sorted base for it and each column the view pins
+/// next in base order, its rows then read off the base as a view in base
+/// order (a column pinned past those read at the rows, weighed apart:
+/// [`CHECKED_ROW_ROWS`]). On BSBM-10K's `index:posg` runs of `rdfs:label`
+/// (21,153 rows, one a subject) and `bsbm:productFeature` (212,342, about 21
+/// a subject), a subject cost 27 to 33 rows of the pass in memory and 49 to
+/// 122 on file, the most on the label run.
+pub(crate) const LOCATED_CODE_ROWS: usize = 256;
+
+/// What one row of a located subject's run costs checked, in rows of the
+/// pass: the codes the view pins past the base's prefix (a bound graph)
+/// read off the base at the row. The runs hold the subjects' rows in every
+/// graph, kept or not, so their reads are weighed against the pass apart
+/// from the subjects' searches. On predicates of 20,096 and 200,096 rows in
+/// the default graph, whose kept subjects held 17 to 32,784 rows of them in
+/// another graph too, a row read cost 1.1 to 1.6 rows of the pass on file
+/// and 0.3 to 0.6 in memory.
+pub(crate) const CHECKED_ROW_ROWS: usize = 3;
 
 /// Whether `lookups` lookups costing `cost` rows of the pass each cost less
 /// than a pass over the view's `rows` rows, its fixed cost included. The
 /// costs are about twice what a lookup was measured to cost against the
-/// pass, over views of 1,000 to 32,000 rows in memory and on file, so a
-/// lookup taken beats the pass by a margin: a search allows 16 codes plus
-/// one per 512 rows, a location 4 plus one per 2,048.
+/// pass, in memory and on file (a search over views of 1,000 to 32,000
+/// rows, a location over runs of 21,153 and 212,342), so a lookup taken
+/// beats the pass by a margin: a search allows 16 codes plus one per 512
+/// rows, a location 32 subjects plus one per 256.
 pub(crate) fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
 }
@@ -109,12 +124,15 @@ pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
 
 /// What the general match's location of a subject costs, in rows of a
 /// located run's test of it: its rows found in the subject-sorted base and
-/// mapped onto the copy index the run reads (`served/keep.rs`), against the
-/// run reading its subjects at each row. On BSBM's `index:posg` predicate
-/// runs, the test of one subject broke even with its location near 2,000
-/// rows on file and 1,300 in memory; at 1,024 rows a subject, no measured
-/// subject set the run tests costs more than the general match.
-pub(crate) const LOCATED_TEST_ROWS: u64 = 1_024;
+/// read off it in base order (`served/keep.rs`), against the run reading
+/// its subjects at each row. On BSBM-10K's `index:posg` runs of
+/// `rdfs:label` (21,153 rows, one a subject) and `bsbm:productFeature`
+/// (212,342, about 21 a subject), in memory
+/// and on file, counted or read, the run's test of a subject set cost 0.3
+/// to 0.9 times the location at 41 and 52 rows a subject, and 1.02 to 2.2
+/// times at 165 and 207; at 64 rows a subject, no measured set the run
+/// tests costs more than the general match.
+pub(crate) const LOCATED_TEST_ROWS: u64 = 64;
 
 /// Whether `lookups` of the general match, at `per_lookup` rows of a
 /// located run's test each ([`SEARCHED_TEST_ROWS`], [`LOCATED_TEST_ROWS`],
@@ -245,7 +263,7 @@ mod tests {
     use super::*;
 
     /// A search takes up to 16 codes plus one per 512 rows of the view, a
-    /// location up to 4 plus one per 2,048.
+    /// location up to 32 subjects plus one per 256.
     #[test]
     fn lookups_are_bounded_by_the_pass() {
         assert!(cheaper_than_pass(16, SEARCHED_CODE_ROWS, 0));
@@ -253,22 +271,33 @@ mod tests {
         assert!(cheaper_than_pass(17, SEARCHED_CODE_ROWS, 512));
         assert!(cheaper_than_pass(2_064, SEARCHED_CODE_ROWS, 1 << 20));
         assert!(!cheaper_than_pass(2_065, SEARCHED_CODE_ROWS, 1 << 20));
-        assert!(cheaper_than_pass(4, LOCATED_CODE_ROWS, 0));
-        assert!(!cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_047));
-        assert!(cheaper_than_pass(5, LOCATED_CODE_ROWS, 2_048));
+        assert!(cheaper_than_pass(32, LOCATED_CODE_ROWS, 0));
+        assert!(!cheaper_than_pass(33, LOCATED_CODE_ROWS, 255));
+        assert!(cheaper_than_pass(33, LOCATED_CODE_ROWS, 256));
         assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
     }
 
+    /// A graph-bound location reads its subjects' rows in every graph up to
+    /// 2,730 plus one per 3 rows of the view.
+    #[test]
+    fn checked_rows_are_bounded_by_the_pass() {
+        assert!(cheaper_than_pass(2_730, CHECKED_ROW_ROWS, 0));
+        assert!(!cheaper_than_pass(2_731, CHECKED_ROW_ROWS, 0));
+        assert!(cheaper_than_pass(2_731, CHECKED_ROW_ROWS, 3));
+        assert!(cheaper_than_pass(9_429, CHECKED_ROW_ROWS, 20_096));
+        assert!(!cheaper_than_pass(9_430, CHECKED_ROW_ROWS, 20_096));
+    }
+
     /// A located run declines a keep the general match looks up while the
-    /// run holds more rows per lookup than one costs: 64 a search, 1,024 a
+    /// run holds more rows per lookup than one costs: 64 a search, 64 a
     /// subject located.
     #[test]
     fn lookups_beat_a_located_test_past_their_rows() {
         assert!(!lookups_cost_less(1, SEARCHED_TEST_ROWS, 64));
         assert!(lookups_cost_less(1, SEARCHED_TEST_ROWS, 65));
         assert!(!lookups_cost_less(2, SEARCHED_TEST_ROWS, 128));
-        assert!(!lookups_cost_less(16, LOCATED_TEST_ROWS, 16_384));
-        assert!(lookups_cost_less(16, LOCATED_TEST_ROWS, 16_385));
+        assert!(!lookups_cost_less(16, LOCATED_TEST_ROWS, 1_024));
+        assert!(lookups_cost_less(16, LOCATED_TEST_ROWS, 1_025));
         assert!(!lookups_cost_less(usize::MAX, LOCATED_TEST_ROWS, u64::MAX));
     }
 

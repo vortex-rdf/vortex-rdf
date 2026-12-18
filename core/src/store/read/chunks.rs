@@ -5,7 +5,8 @@
 //!
 //! Chunks hold at most `batch_rows` rows with the view's narrowing applied,
 //! in the view's order: a served view's (a by-copy index's match, or a
-//! window, keep, partition or chained match of one) in its index's order, as
+//! window, keep, partition or chained match of one, but a set of subjects
+//! kept of its whole run and located in the base) in its index's order, as
 //! [`quads`](VortexRdfStore::quads) reads it, its row ids never sorted; any
 //! other view's in base row order. A served in-memory view's chunks are
 //! gathered off the base at the run's row ids, one window of them per chunk,

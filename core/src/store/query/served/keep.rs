@@ -1,7 +1,8 @@
-//! A served view's [`keep`](VortexRdfStore::keep), served too: the rows it
-//! keeps, in the index's order, found by the cheapest access path the view's
-//! sort keys and the keep's column leave ([`ServedKeys`]), so the rows
-//! tested are those that can pass rather than every row the view covers.
+//! A served view's [`keep`](VortexRdfStore::keep): the rows it keeps, found
+//! by the cheapest access path the view's sort keys and the keep's column
+//! leave ([`ServedKeys`]), so the rows tested are those that can pass rather
+//! than every row the view covers. The kept view stays served, in the
+//! index's order, but for a subject set located in the base (3).
 //!
 //! 1. A column the view's terms pin holds one code over the view: the keep
 //!    keeps the view as it is, or nothing.
@@ -9,10 +10,18 @@
 //!    pinned ones: the object of `?p??`, the subject of `?po?` and `??o?`)
 //!    is searched: each kept code's rows are a run of the view's run, found
 //!    by binary search ([`Served::searched`]).
-//! 3. A subject, which `index:posg` sorts behind the object, is located in
-//!    the base, which is sorted by subject: each kept subject's rows found by
-//!    binary search and narrowed to the view's pinned codes, then mapped onto
-//!    the index by binary search ([`Served::located_subjects`]).
+//! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
+//!    `?p?g`, whose graph is pinned past the object), is located in the base,
+//!    which is sorted by subject, for a set kept of the view's whole run:
+//!    each kept subject's rows found by binary search and narrowed to the
+//!    view's pinned prefix the same way ([`Served::located_subjects`]). A
+//!    column pinned past that prefix is read at those rows, which hold the
+//!    subjects' rows in every graph, so a graph-bound view is located only
+//!    while those reads cost less than the pass. The kept view is a view on
+//!    the base, read in base order, since finding those rows in the index
+//!    would cost a search a row. A narrowed view (a window, partition, keep
+//!    or chained match) passes (4), since the rows it covers are a part of
+//!    the run the base does not know.
 //! 4. Any other keep, and a set too large for its lookups to cost less than
 //!    the pass ([`cheaper_than_pass`]), tests every row the view covers
 //!    ([`Served::admitted`]).
@@ -29,20 +38,25 @@ use super::Served;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::{KeyRole, ServedKeys, ServedRows, ServedSpan};
+use crate::store::indexes::{KeyRole, ServedKeys, ServedSpan};
 use crate::store::query::keep::Keep;
-use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
-use crate::store::schema::{QuadColumn, RowId, TermCode};
+use crate::store::query::keep::cost::{
+    CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass,
+};
+use crate::store::schema::{QuadColumn, TermCode};
+use crate::store::view::selection::{RowSelection, ViewSelection};
 
 impl VortexRdfStore {
-    /// [`keep`](Self::keep) of a served view, served too: its rows whose
-    /// `column` code the keep admits, in its index's order, kept on the plan
-    /// with their row ids unsorted, by the first access path that answers
-    /// (see the module docs): the pinned code, a search of the view's run, a
-    /// location of the kept subjects in the base, else a pass testing every
-    /// row the view covers. None kept is the empty view. `None` for a view
-    /// no plan serves, or an in-memory one whose column neither the base's
-    /// code cache nor the component's probes read.
+    /// [`keep`](Self::keep) of a served view: its rows whose `column` code
+    /// the keep admits, by the first access path that answers (see the
+    /// module docs): the pinned code, a search of the view's run, a location
+    /// of the kept subjects in the base, else a pass testing every row the
+    /// view covers. Each keeps the view served, its rows in the index's
+    /// order on the plan, row ids unsorted, but the location, which keeps
+    /// them as a view on the base, in base order. None kept is the empty
+    /// view. `None` for a view no plan serves, or an in-memory one whose
+    /// column neither the base's code cache nor the component's probes
+    /// read.
     pub(in crate::store::query) async fn served_keep(
         &self,
         column: QuadColumn,
@@ -74,11 +88,20 @@ impl VortexRdfStore {
                 return self.served_kept(&served, kept).map(Some);
             }
         } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
-            && let Some(kept) = served
-                .located_subjects(keys, codes.as_slice(), &span)
+            && !served.is_narrowed()
+            && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, span.len())
+            && let Some(rows) = served
+                .located_subjects(keys, codes.as_slice(), span.len())
                 .await?
         {
-            return self.served_kept(&served, kept).map(Some);
+            if rows.is_empty() {
+                return Ok(Some(self.empty_view()));
+            }
+            // Every located row passes the view's terms, so a file's filter
+            // is resolved, its pinned codes kept for the reads by id.
+            let selection = ViewSelection::Exact(RowSelection::from_ids(Buffer::from(rows)));
+            let quads = self.quads.with_selection(selection).with_filter_resolved();
+            return Ok(Some(self.derived(quads)));
         }
         let test = keep.test(span.len());
         let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
@@ -120,45 +143,53 @@ impl Served<'_> {
         self.rows_in_runs(span, &runs).await.map(Some)
     }
 
-    /// The view's rows whose subject is one of `codes`, located in the
-    /// base, which is sorted by subject: the base rows of each subject the
-    /// view's pinned codes leave ([`subject_runs`](Self::subject_runs)), each
-    /// row's codes of the view's free keys read off the base (a row
-    /// whose code differs from one the view pins is left out), and the rows
-    /// holding those quads found in the index by binary search inside the
-    /// rows the view covers, `span` ([`rows_of`](Self::rows_of)), the ones it
-    /// does not hold left out. Only those searches touch the index. `None`
-    /// declines to the pass: more codes, or located rows, than cost less to
-    /// look up than testing the view's rows ([`cheaper_than_pass`]), a base
-    /// not sorted by subject, or a column without probes.
+    /// The view's base rows whose subject is one of `codes` (ascending and
+    /// unique), ascending, located in the base, which is sorted by subject:
+    /// the base rows of each subject the view's pinned prefix leaves
+    /// ([`subject_runs`](Self::subject_runs)), those holding the codes the
+    /// view pins past that prefix (a bound graph), read off the base at
+    /// them. Every row returned holds the view's pinned codes; the index is
+    /// not read. `None` declines to the pass: a base not sorted by subject, a
+    /// column without probes, or, where the view pins a column past the
+    /// prefix, runs whose rows would cost more to read than testing the
+    /// view's `span_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold the
+    /// subjects' rows in every graph, not the view's alone.
     async fn located_subjects(
         &self,
         keys: ServedKeys,
         codes: &[TermCode],
-        span: &ServedSpan,
-    ) -> Result<Option<ServedSpan>> {
-        let rows = span.len();
-        if !cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, rows) {
-            return Ok(None);
-        }
+        span_rows: usize,
+    ) -> Result<Option<Vec<u64>>> {
         let Some(runs) = self.subject_runs(keys, codes).await? else {
             return Ok(None);
         };
+        // The base rows the subjects' runs hold.
         let located: usize = runs.iter().map(|run| (run.end - run.start) as usize).sum();
-        if !cheaper_than_pass(located, LOCATED_CODE_ROWS, rows) {
+        let (columns, pinned): (Vec<QuadColumn>, Vec<TermCode>) =
+            [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+                .into_iter()
+                .skip_while(|&column| keys.pinned(column).is_some())
+                .filter_map(|column| keys.pinned(column).map(|code| (column, code)))
+                .unzip();
+        // A column pinned past the prefix is read at every row the runs
+        // hold, whether the view holds it or not.
+        if !columns.is_empty() && !cheaper_than_pass(located, CHECKED_ROW_ROWS, span_rows) {
             return Ok(None);
         }
-        let base_rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
-        let free = keys.free();
-        let Some(values) = self.base_codes_at(free, &base_rows).await? else {
-            return Ok(None);
-        };
-        let quads = keyed_quads(keys, &values, &base_rows);
-        let Some(found) = self.rows_of(span.extent(), free, &quads).await? else {
-            return Ok(None);
-        };
+        let mut rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
+        if !columns.is_empty() && !rows.is_empty() {
+            let Some(values) = self.base_codes_at(&columns, &rows).await? else {
+                return Ok(None);
+            };
+            rows = rows
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| pinned.iter().zip(&values).all(|(&code, at)| at[i] == code))
+                .map(|(_, &row)| row)
+                .collect();
+        }
         observe!(ServedKeepLocated(located));
-        Ok(Some(ServedSpan::Kept(Arc::new(within_span(span, found)))))
+        Ok(Some(rows))
     }
 
     /// The base rows of each subject of `codes` (ascending and unique) in a
@@ -206,125 +237,5 @@ impl Served<'_> {
             }
         }
         Ok(Some(runs))
-    }
-
-    /// The index rows inside `window` (rows of the view's run) holding
-    /// `quads`, in the index's order. A quad's rows are the run of its first
-    /// free code in the window, narrowed by each later one in turn through
-    /// the index's probes, the runs of the leading codes it shares with the
-    /// quad before it searched once; a quad the window does not hold has
-    /// none. One row mirrors the quad's own base row; more (a quad the base
-    /// holds more than once) are read with their row ids
-    /// ([`range_rows`](Self::range_rows)). `None` declines: a free
-    /// key's column without probes.
-    async fn rows_of(
-        &self,
-        window: Range<u64>,
-        free: &[QuadColumn],
-        quads: &[KeyedQuad],
-    ) -> Result<Option<ServedRows>> {
-        let Some(columns) = free
-            .iter()
-            .map(|&column| self.index_column(column))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        let mut runs = vec![window.start..window.start; free.len()];
-        let mut previous: Option<&KeyedQuad> = None;
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
-        for quad in quads {
-            let shared = previous.map_or(0, |previous| previous.shared_keys(quad, free.len()));
-            if shared == free.len() {
-                continue;
-            }
-            previous = Some(quad);
-            for k in shared..free.len() {
-                let within = if k == 0 {
-                    window.clone()
-                } else {
-                    runs[k - 1].clone()
-                };
-                let Some(rows) = columns[k].bounds_in(within, quad.codes[k]).await? else {
-                    return Ok(None);
-                };
-                runs[k] = rows;
-            }
-            let rows = runs[free.len() - 1].clone();
-            match rows.end - rows.start {
-                0 => {}
-                1 => {
-                    positions.push(rows.start);
-                    rids.push(quad.rid);
-                }
-                // The quad's copies, every one kept.
-                _ => {
-                    let Some(copies) = self.range_rows(rows).await? else {
-                        return Ok(None);
-                    };
-                    positions.extend(copies.positions.iter().copied());
-                    rids.extend(copies.rids.iter().copied());
-                }
-            }
-        }
-        Ok(Some(ServedRows {
-            positions: Buffer::from(positions),
-            rids: Buffer::from(rids),
-        }))
-    }
-}
-
-/// A quad a subject keep located in the base, as the index is searched for
-/// it ([`Served::rows_of`]): its codes of the view's free keys
-/// ([`ServedKeys::free`]), in key order (the slots past them zero), beside
-/// the base row id it was found at. Quads order by those codes first, so
-/// sorted ones that share leading codes follow each other.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct KeyedQuad {
-    codes: [TermCode; 4],
-    rid: RowId,
-}
-
-impl KeyedQuad {
-    /// How many of the first `free` codes this quad shares with `other`.
-    fn shared_keys(&self, other: &KeyedQuad, free: usize) -> usize {
-        (0..free)
-            .take_while(|&k| self.codes[k] == other.codes[k])
-            .count()
-    }
-}
-
-/// The base rows `rows` as the quads the index is searched for
-/// ([`KeyedQuad`]), `values` holding each free key's column at the rows,
-/// sorted. A row whose code differs from one the view pins (a bound graph,
-/// which no copy sorts ahead of the subject) is left out.
-fn keyed_quads(keys: ServedKeys, values: &[Buffer<TermCode>], rows: &[u64]) -> Vec<KeyedQuad> {
-    let free = keys.free();
-    let mut quads: Vec<KeyedQuad> = rows
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| {
-            free.iter()
-                .zip(values)
-                .all(|(&column, codes)| keys.pinned(column).is_none_or(|code| codes[i] == code))
-        })
-        .map(|(i, &rid)| {
-            let mut codes = [0; 4];
-            for (k, column) in values.iter().enumerate() {
-                codes[k] = column[i];
-            }
-            KeyedQuad { codes, rid }
-        })
-        .collect();
-    quads.sort_unstable();
-    quads
-}
-
-/// Those of `found` (rows of the index inside `span`'s extent, ascending)
-/// that `span` covers: all of a range's, the kept rows' among them.
-fn within_span(span: &ServedSpan, found: ServedRows) -> ServedRows {
-    match span {
-        ServedSpan::Range(_) => found,
-        ServedSpan::Kept(kept) => found.among(kept),
     }
 }

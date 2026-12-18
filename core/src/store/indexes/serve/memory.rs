@@ -20,7 +20,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
 use crate::store::array::{batch_ranges, into_struct_array};
-use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
+use crate::store::indexes::{CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
@@ -167,18 +167,6 @@ impl InMemoryServePlan {
             run.clone().zip(rids.iter().copied())
         });
         Ok(ServedRows::collect(rows, len, Some))
-    }
-
-    /// The component rows `range` with their base row ids (the rid column
-    /// read there through its cached probe), in the component's order.
-    /// `None` when no probe resolves the rid column.
-    pub(crate) fn range_rows(&self, range: Range<u64>) -> Option<ServedRows> {
-        let rid = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
-        let len = (range.end - range.start) as usize;
-        let mut rids = vec![0; len];
-        rid.read_into(range.start as usize, &mut rids);
-        let rows = range.zip(rids.into_iter().map(crate::store::indexes::base_row));
-        Some(ServedRows::collect(rows, len, Some))
     }
 
     /// The view's rows `admit` keeps, in the component's order: each row's
