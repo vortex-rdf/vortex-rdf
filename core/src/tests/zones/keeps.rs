@@ -59,11 +59,6 @@ async fn zoned_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore
     (dir, stores)
 }
 
-/// Whether `residency` (a name of [`zoned_stores`]) keeps its rows in memory.
-fn in_memory(residency: &str) -> bool {
-    residency != "on file"
-}
-
 /// The code of object `"o{k:02}"` in `store`.
 async fn object(store: &VortexRdfStore, k: usize) -> TermCode {
     code_of(store, &format!("\"o{k:02}\"")).await
@@ -148,14 +143,15 @@ async fn zoned_keeps_answer_as_rows_do() {
     }
 }
 
-/// In memory, a keep over every row skips the zones whose bounds hold none
-/// of its codes, takes the zone holding only its codes whole, and tests the
-/// zone holding some: with zones off, it tests that zone too, as bounds
-/// prove no zone whole.
+/// A keep over every row skips the zones whose bounds hold none of its
+/// codes, takes the zone holding only its codes whole, and tests the zone
+/// holding some, in memory and on file, where it reads no row of a zone it
+/// skips or takes: with zones off, it tests that zone too, as bounds prove
+/// no zone whole.
 #[tokio::test]
 async fn a_keep_skips_zones_it_rules_out_and_takes_zones_it_holds() {
     let (_dir, stores) = zoned_stores().await;
-    for (residency, store) in stores.iter().filter(|(name, _)| in_memory(name)) {
+    for (residency, store) in &stores {
         let all = row_list(store).await;
         let keeps = [(QuadColumn::O, objects(store, &[2, 3, 5]).await)];
         let off = {
@@ -176,14 +172,36 @@ async fn a_keep_skips_zones_it_rules_out_and_takes_zones_it_holds() {
     }
 }
 
-/// In memory, a keep after a keep classes the zones its id list reaches:
-/// the predicate's keep leaves every other row, in no zone settled; the
-/// object range then skips the zones its codes miss, between the ids, and
-/// takes the zone it fills, testing no row.
+/// A keep over a file whose columns have no zone maps (flat leaves of a
+/// thousand rows), on file and read into memory, classes no zone and tests
+/// every row: the keep that skips and takes zones of the zoned file.
+#[tokio::test]
+async fn a_file_without_zone_maps_tests_every_row() {
+    let (_dir, path) = write_chunked_store_file(&zoned_quads(), 1_000).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let keeps = [(QuadColumn::O, objects(store, &[2, 3, 5]).await)];
+        let (rows, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(rows, admitted(&all, &keeps), "{residency}: rows");
+        assert!(keep_zones(&rec).is_empty(), "{residency}: no zone classed");
+    }
+}
+
+/// A keep after a keep classes the zones its id list reaches: the
+/// predicate's keep leaves every other row, in no zone settled; the object
+/// range then skips the zones its codes miss, between the ids, and takes
+/// the zone it fills, testing no row.
 #[tokio::test]
 async fn a_keep_after_a_keep_skips_and_takes_zones() {
     let (_dir, stores) = zoned_stores().await;
-    for (residency, store) in stores.iter().filter(|(name, _)| in_memory(name)) {
+    for (residency, store) in &stores {
         let all = row_list(store).await;
         let keeps = [
             (QuadColumn::P, Keep::set([all[0][1]])),
@@ -203,21 +221,27 @@ async fn a_keep_after_a_keep_skips_and_takes_zones() {
     }
 }
 
-/// In memory, a keep over no more than a zone's rows classes no zone: the
-/// subject range searched to rows `100..5_100`, then an object kept by a
-/// plain pass.
+/// A keep over no more than a zone's rows classes no zone, and reads no
+/// zone map: the subject range kept to rows `100..5_100`, then an object
+/// kept by a plain pass.
 #[tokio::test]
 async fn a_keep_over_a_zone_or_less_classes_no_zone() {
     let (_dir, stores) = zoned_stores().await;
-    for (residency, store) in stores.iter().filter(|(name, _)| in_memory(name)) {
+    for (residency, store) in &stores {
         let all = row_list(store).await;
-        let keeps = [
-            (QuadColumn::S, Keep::range(all[100][0]..all[5_100][0])),
-            (QuadColumn::O, objects(store, &[0]).await),
-        ];
-        let (rows, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
-        assert_eq!(rows, all[100..OBJECT_ROWS], "{residency}: rows");
+        let subjects = Keep::range(all[100][0]..all[5_100][0]);
+        let subjects = store.keep(QuadColumn::S, &subjects).await.unwrap();
+        let object = objects(store, &[0]).await;
+        let kept =
+            || async { row_list(&subjects.keep(QuadColumn::O, &object).await.unwrap()).await };
+        // The first keep on the object column: a zone map read once is kept.
+        let rec = Recorder::start();
+        let rows = kept().await;
+        let reads = rec.count(&Event::ZoneMapRead);
+        assert_eq!(reads, 0, "{residency}: no zone map read");
         assert!(keep_zones(&rec).is_empty(), "{residency}: no zone classed");
+        assert_eq!(rows, all[100..OBJECT_ROWS], "{residency}: rows");
+        zones_agree(residency, kept).await;
     }
 }
 
