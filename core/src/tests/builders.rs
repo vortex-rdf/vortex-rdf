@@ -125,8 +125,8 @@ async fn test_sorted_streaming_spilled_indexes_match_in_memory() {
 
     for layout in [LayoutStrategy::Default, LayoutStrategy::Dictionary] {
         // The quad chunk stream is primary-only (index families stream as
-        // native components beside it); chunk sizes still follow the merge
-        // windows.
+        // native components of their own); chunk sizes still follow the
+        // merge windows.
         let built = sorted_stream::build_chunk_stream(
             Box::new(quad_stream(quads.clone())),
             layout,
@@ -594,7 +594,7 @@ async fn test_peak_spill_is_term_ids_and_compact_entries() {
                 })
                 .collect();
             assert!(
-                !files.iter().any(|(name, _)| name == "merged.bin"),
+                !files.iter().any(|(name, _)| name.contains("_merged_")),
                 "{who}: {files:?}"
             );
             let families = |index| if indexes.contains(&index) { 2 } else { 0 };
