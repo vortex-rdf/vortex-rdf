@@ -650,7 +650,7 @@ async fn test_dictionary_empty_store_roundtrip() {
             .await
             .unwrap();
         assert!(passed.is_empty() && undecided.is_empty(), "{tag}");
-        let stats = store.view_statistics().unwrap();
+        let stats = store.view_statistics();
         assert_eq!(stats.rows, RowCountHint::exact(0), "{tag}");
         assert_eq!(stats.code_bounds, [None; 4], "{tag}");
         assert_eq!(

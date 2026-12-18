@@ -165,9 +165,9 @@ scan.
 
 ## 3. What a view promises before it is read
 
-`view_statistics()` answers without I/O; a count that would need a scan is
-a bound, a code range that would need a read is `None`. It returns a
-`Result`; no view currently makes it fail.
+`view_statistics()` answers without I/O and cannot fail; a count that
+would need a scan is a bound, a code range that would need a read is
+`None`.
 
 | Field | Meaning |
 |---|---|

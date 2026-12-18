@@ -146,7 +146,7 @@ impl VortexRdfStore {
     /// [`ViewStatistics`]), without I/O: a count that would need a scan is a
     /// bound, a code range that would need a read is `None`, and an in-memory
     /// compare left pending is not run, its rows bounding the count.
-    pub fn view_statistics(&self) -> Result<ViewStatistics> {
+    pub fn view_statistics(&self) -> ViewStatistics {
         // A filter whose masks a window kept is evaluated: the masks count
         // the base's rows, an explicit set of them.
         let evaluated = self.quads.evaluated_len();
@@ -157,7 +157,7 @@ impl VortexRdfStore {
         // The base's rows when known without I/O; else at most the
         // selection's rows (a pending run's width), or the base's.
         let base = self.quads.base_rows();
-        Ok(ViewStatistics {
+        ViewStatistics {
             rows: row_count_hint(base, filtered),
             sort_order: self.quads.read_order(),
             code_bounds: self.code_bounds(),
@@ -169,7 +169,7 @@ impl VortexRdfStore {
             pending_filter: filtered,
             file_backed: self.quads.is_file_backed(),
             generation: self.generation,
-        })
+        }
     }
 
     /// The [`code_bounds`](ViewStatistics::code_bounds) of this view: only a

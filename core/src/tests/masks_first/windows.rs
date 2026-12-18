@@ -19,14 +19,14 @@ async fn test_window_that_finds_it_cuts_nothing_keeps_the_view() {
         let plain = store.run_probe(&probe).await.unwrap();
         let rows = row_list(&plain).await;
         let n = rows.len();
-        let bound = plain.view_statistics().unwrap().rows.upper_bound;
+        let bound = plain.view_statistics().rows.upper_bound;
         assert!(n + 1 < bound, "{shape}: {n} rows under a bound of {bound}");
         let windowed = store
             .run_probe(&probe.clone().window(0, Some(n + 1)))
             .await
             .unwrap();
         let rec = Recorder::start();
-        let stats = windowed.view_statistics().unwrap();
+        let stats = windowed.view_statistics();
         assert!(!stats.pending_filter, "{shape}: no filter pending");
         assert_eq!(stats.rows, RowCountHint::exact(n), "{shape}: exact rows");
         assert_eq!(windowed.size().await.unwrap(), n, "{shape}: size");
@@ -52,7 +52,7 @@ async fn test_window_that_finds_it_cuts_nothing_keeps_the_view() {
         let plain = store.run_probe(&probe).await.unwrap();
         let quads = plain.quads_vec().await.unwrap();
         let n = quads.len();
-        let stats = plain.view_statistics().unwrap();
+        let stats = plain.view_statistics();
         assert!(stats.pending_filter, "{label}: a pending filter");
         let bound = stats.rows.upper_bound;
         assert!(n + 1 < bound, "{label}: {n} rows under a bound of {bound}");
@@ -61,7 +61,7 @@ async fn test_window_that_finds_it_cuts_nothing_keeps_the_view() {
             .await
             .unwrap();
         assert_eq!(windowed.debug_evaluated_len(), None, "{label}: no masks");
-        let stats = windowed.view_statistics().unwrap();
+        let stats = windowed.view_statistics();
         assert!(!stats.pending_filter, "{label}: the filter evaluated");
         assert_eq!(stats.rows, RowCountHint::exact(n), "{label}: exact rows");
         assert_eq!(
@@ -91,7 +91,7 @@ async fn test_window_over_a_column_without_chunk_probes_keeps_ids() {
     for MasksProbe { shape, probe, .. } in dense {
         let plain = store.run_probe(&probe).await.unwrap();
         assert!(
-            plain.view_statistics().unwrap().pending_filter,
+            plain.view_statistics().pending_filter,
             "{shape}: a pending filter"
         );
         assert!(!plain.debug_reads_masks_first(), "{shape}: no masks first");
@@ -103,7 +103,7 @@ async fn test_window_over_a_column_without_chunk_probes_keeps_ids() {
             .await
             .unwrap();
         assert_eq!(windowed.debug_evaluated_len(), None, "{shape}: no masks");
-        let stats = windowed.view_statistics().unwrap();
+        let stats = windowed.view_statistics();
         assert!(!stats.pending_filter, "{shape}: the filter evaluated");
         assert_eq!(stats.selection, SelectionKind::Ids, "{shape}: the ids");
         assert_eq!(stats.rows, RowCountHint::exact(n), "{shape}: exact rows");
@@ -141,7 +141,7 @@ async fn test_window_keeps_masks_only_when_smaller_than_ids() {
             dense.then_some(n),
             "{shape}: masks kept only where smaller than the ids"
         );
-        let stats = windowed.view_statistics().unwrap();
+        let stats = windowed.view_statistics();
         assert!(!stats.pending_filter, "{shape}: no filter pending");
         assert_eq!(stats.rows, RowCountHint::exact(n), "{shape}: exact rows");
         assert_eq!(row_list(&windowed).await, want, "{shape}: the plain rows");
@@ -459,7 +459,7 @@ async fn test_fitting_window_over_a_masks_first_view_reads_ids() {
     for MasksProbe { shape, probe, .. } in shapes {
         let plain = store.run_probe(&probe).await.unwrap();
         assert!(plain.debug_reads_masks_first(), "{shape}: masks first");
-        let stats = plain.view_statistics().unwrap();
+        let stats = plain.view_statistics();
         assert!(stats.pending_filter, "{shape}: the plain view's filter");
         let codes = row_list(&plain).await;
         let quads = plain.quads_vec().await.unwrap();
@@ -475,7 +475,7 @@ async fn test_fitting_window_over_a_masks_first_view_reads_ids() {
                 .run_probe(&probe.clone().window(0, Some(limit)))
                 .await
                 .unwrap();
-            let got = windowed.view_statistics().unwrap();
+            let got = windowed.view_statistics();
             assert!(!got.pending_filter, "{label}: evaluated");
             assert_eq!(got.rows, RowCountHint::exact(n), "{label}: exact rows");
             let mut rec = Recorder::start();

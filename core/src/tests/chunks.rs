@@ -17,7 +17,7 @@ use crate::store::{QuadColumn, TermCode};
 /// the view, count its rows exactly or bound them. Returns whether the count
 /// is exact.
 async fn assert_chunks_match(view: &VortexRdfStore, tag: &str) -> bool {
-    let hint = view.view_statistics().unwrap().rows;
+    let hint = view.view_statistics().rows;
     let expected = read_order_codes(view).await;
     let n = expected.len();
     let uncut: Vec<usize> = collect_row_chunks(view, n.max(1))
@@ -763,7 +763,7 @@ async fn test_chunk_stream_over_filtered_file_stays_lazy() {
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
-    assert!(view.view_statistics().unwrap().pending_filter);
+    assert!(view.view_statistics().pending_filter);
     let n = view.size().await.unwrap();
     let window = crate::store::scan::file_scans::split_window();
     let _limit = ForcedLimit::set(0);
@@ -832,7 +832,7 @@ async fn test_chunk_stream_stopped_early_evaluates_only_the_splits_it_reached() 
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
-    assert!(view.view_statistics().unwrap().pending_filter);
+    assert!(view.view_statistics().pending_filter);
     let reach = available_parallelism().min(MANY_SPLITS);
     // Inline whatever the split count, so the window a first pull fills is
     // the host's parallelism.

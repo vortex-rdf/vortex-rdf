@@ -520,7 +520,7 @@ async fn sort_order_reports_the_reads_order() {
     let (_memory_dir, memory) = memory_store(LayoutStrategy::Dictionary).await;
     let (_file_dir, file) = file_store().await;
     let (p2, o3) = (iri("p2"), plain_literal("object 3"));
-    let order = |view: &VortexRdfStore| view.view_statistics().unwrap().sort_order;
+    let order = |view: &VortexRdfStore| view.view_statistics().sort_order;
     for (tag, store) in [("memory", memory), ("file", file)] {
         let p = matched_view(&store, None, Some(&p2), None, None).await;
         assert_eq!(served_component(&p), Some("index:posg"), "{tag}");

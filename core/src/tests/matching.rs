@@ -371,7 +371,7 @@ async fn test_prefix_probe_declines_an_unstamped_base() {
     let mut quads = prefix_quads();
     quads.reverse();
     let store = unstamped_store(&quads);
-    assert_eq!(store.view_statistics().unwrap().sort_order, None);
+    assert_eq!(store.view_statistics().sort_order, None);
 
     let by_s = matched_view(&store, Some(&s), None, None, None).await;
     assert_eq!(by_s.debug_selection_range(), None);
@@ -542,7 +542,7 @@ async fn test_file_prefix_probe_resolves_bound_prefixes_to_ranges() {
         let label = format!("{indexes:?}");
         let expect = |view: &VortexRdfStore, range: std::ops::Range<u64>| {
             assert_eq!(view.debug_selection_range(), Some(range), "{label}");
-            let stats = view.view_statistics().unwrap();
+            let stats = view.view_statistics();
             assert_eq!(
                 (stats.file_backed, stats.pending_filter),
                 (true, false),
@@ -573,7 +573,7 @@ async fn test_file_prefix_probe_resolves_bound_prefixes_to_ranges() {
         // over the subject's run.
         let by_so = matched_view(&store, Some(&s), None, Some(&o), None).await;
         assert_eq!(by_so.debug_selection_range(), Some(12..24), "{label}");
-        let stats = by_so.view_statistics().unwrap();
+        let stats = by_so.view_statistics();
         assert_eq!(
             (stats.file_backed, stats.pending_filter),
             (true, true),
