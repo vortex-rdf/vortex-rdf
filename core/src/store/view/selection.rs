@@ -65,12 +65,12 @@ impl ViewSelection {
     }
 
     /// The ids a narrowing of a served view (a window, keep, partition or
-    /// chained match) holds, live and in the index's order: what a read in
+    /// chained match) holds, in the index's order: what a read in
     /// the index's order gathers at, with no run decoded. `None` for any
     /// other selection.
     pub(crate) fn held_index_order(&self) -> Option<&Buffer<RowId>> {
         match self {
-            ViewSelection::Pending { ids, .. } => ids.live_index_order(),
+            ViewSelection::Pending { ids, .. } => ids.index_order_ids(),
             ViewSelection::Exact(_) | ViewSelection::Residual(_) => None,
         }
     }
@@ -386,7 +386,7 @@ impl RowSelection {
 
     /// The base row ids of a selection of at most `rows` rows out of
     /// `base_len`, ascending; `None` for a wider selection.
-    pub(crate) fn live_rows_up_to(&self, rows: u64, base_len: usize) -> Option<Vec<u64>> {
+    pub(crate) fn rows_up_to(&self, rows: u64, base_len: usize) -> Option<Vec<u64>> {
         self.holds_at_most(rows)
             .then(|| self.filter_rows(base_len, |_| true))
     }

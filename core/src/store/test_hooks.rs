@@ -488,7 +488,7 @@ impl VortexRdfStore {
         }
     }
 
-    /// The live base rows the filter masks a window kept on this view hold
+    /// The base rows the filter masks a window kept on this view hold
     /// (see `FileFilter::Kept`); `None` on a view without them.
     pub(crate) fn debug_evaluated_len(&self) -> Option<usize> {
         self.quads.evaluated_len()

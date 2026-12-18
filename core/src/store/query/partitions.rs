@@ -14,7 +14,7 @@ impl VortexRdfStore {
     /// of its rows, in the view's order, so reading the partitions in turn
     /// reads the view. A view a by-copy index serves (a match, or a window,
     /// keep or chained match of one) is cut in its index's order into served
-    /// windows of about equal live rows, as [`window`](Self::window) cuts
+    /// windows of about equally many rows, as [`window`](Self::window) cuts
     /// one (on file an unlocated run is read once by row index first): every
     /// partition keeps the view's
     /// [`sort_order`](crate::store::ViewStatistics::sort_order). Any other

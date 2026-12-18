@@ -311,7 +311,7 @@ impl QuadsSource {
         }
     }
 
-    /// The live base rows a window's kept filter masks hold
+    /// The base rows a window's kept filter masks hold
     /// ([`FileFilter::Kept`]), counted off the masks; `None` without them,
     /// and in memory.
     pub(crate) fn evaluated_len(&self) -> Option<usize> {

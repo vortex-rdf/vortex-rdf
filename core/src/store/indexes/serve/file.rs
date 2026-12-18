@@ -16,7 +16,7 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_mask::Mask;
 
-use super::{LiveRows, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan};
+use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -326,22 +326,11 @@ impl FileServePlan {
     /// The view's rows in the child's order, each with its base row id: the
     /// kept rows, or a range's (its rid column read), an unlocated run
     /// located first ([`located_span`](Self::located_span)).
-    pub(crate) async fn live_rows(&self, file: &NativeStoreFile) -> Result<ServedRows> {
+    pub(crate) async fn served_rows(&self, file: &NativeStoreFile) -> Result<ServedRows> {
         match self.located_span().await? {
             ServedSpan::Kept(kept) => Ok((*kept).clone()),
             ServedSpan::Range(range) => self.range_rows(file, range).await,
         }
-    }
-
-    /// The view's rows in the child's order ([`LiveRows`]): a range as it
-    /// is, kept rows listed, each beside its base row id, an unlocated run
-    /// located first ([`located_span`](Self::located_span)). What a
-    /// narrowing of the view cuts.
-    pub(crate) async fn live(&self) -> Result<LiveRows> {
-        Ok(match self.located_span().await? {
-            ServedSpan::Kept(kept) => LiveRows::Kept((*kept).clone()),
-            ServedSpan::Range(range) => LiveRows::Range(range),
-        })
     }
 
     /// The child rows `range` with their base row ids (the range's rid

@@ -15,7 +15,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
-use super::{LiveRows, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan};
+use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
@@ -136,12 +136,12 @@ impl InMemoryServePlan {
     /// component's order (a range's a slice of the run's). All of the match's
     /// rows, so not a narrowing of them. `None` when no row holds the graph.
     pub(crate) fn located(self, check: &CheckedRun) -> Result<Option<(Self, LazyRowIds)>> {
-        let rows = check.live_rows()?;
+        let rows = check.served_span()?;
         if rows.len() == 0 {
             return Ok(None);
         }
         let (span, ids) =
-            rows.into_span(|range| Ok(LazyRowIds::from_unsorted_ids(self.range_rids(range)?)))?;
+            rows.with_ids(|range| Ok(LazyRowIds::from_unsorted_ids(self.range_rids(range)?)))?;
         Ok(Some((Self { span, ..self }, ids)))
     }
 
@@ -273,7 +273,7 @@ impl InMemoryServePlan {
     /// The base row ids of the view's rows in the component's order: what a
     /// read gathers off the base in the index's order. A range's are a slice
     /// of the run's own ids, shared.
-    pub(crate) fn live_rids(&self) -> Result<Buffer<RowId>> {
+    pub(crate) fn span_rids(&self) -> Result<Buffer<RowId>> {
         Ok(match &self.span {
             ServedSpan::Kept(kept) => kept.rids.clone(),
             ServedSpan::Range(range) => self.ids.run_order()?.slice(self.slots(range)),
@@ -418,20 +418,8 @@ impl InMemoryServePlan {
         }
     }
 
-    /// The view's rows in the component's order ([`LiveRows`]): a range as
-    /// it is, kept rows listed, each beside its base row id. What a
-    /// narrowing of the view cuts, and a stream of it reads a window at a
-    /// time ([`window_rows`](Self::window_rows)).
-    #[inline]
-    pub(crate) fn live(&self) -> LiveRows {
-        match &self.span {
-            ServedSpan::Kept(kept) => LiveRows::Kept((**kept).clone()),
-            ServedSpan::Range(range) => LiveRows::Range(range.clone()),
-        }
-    }
-
-    /// The view's rows `window` (positions in `rows`, as
-    /// [`live`](Self::live) lists them) off the component's own columns, as a
+    /// The view's rows `window` (positions in `rows`, the view's
+    /// [`span`](Self::span)) off the component's own columns, as a
     /// primary-named `(s, p, o, g)` struct, read as [`RowsRead`] decides:
     /// point by point, as a file view reads them (kept rows and a small
     /// run), or a slice of a wider run
@@ -439,7 +427,7 @@ impl InMemoryServePlan {
     /// chunk at a time when the base's columns are encoded, where a gather
     /// at the view's ids, in the index's order, would decode them out of
     /// order.
-    pub(crate) fn window_rows(&self, rows: &LiveRows, window: Range<usize>) -> Result<ArrayRef> {
+    pub(crate) fn window_rows(&self, rows: &ServedSpan, window: Range<usize>) -> Result<ArrayRef> {
         let read = rows.read(window);
         match self.point_columns(&read) {
             Some(columns) => primary_struct(columns),
@@ -451,7 +439,7 @@ impl InMemoryServePlan {
     /// the Dictionary layout ([`ServeDecode::decodes_codes`]).
     pub(crate) fn window_code_columns(
         &self,
-        rows: &LiveRows,
+        rows: &ServedSpan,
         window: Range<usize>,
     ) -> Result<[Buffer<TermCode>; 4]> {
         let read = rows.read(window);

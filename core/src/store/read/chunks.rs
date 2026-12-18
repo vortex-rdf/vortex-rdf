@@ -182,7 +182,7 @@ impl VortexRdfStore {
             return served.code_chunks(self, columns, batch_rows);
         }
         // In memory over the base's own code columns: a contiguous run is
-        // sliced and a window of live ids gathered, one chunk per pull. Only
+        // sliced and a window of ids gathered, one chunk per pull. Only
         // the columns asked for are decoded into their shared caches.
         if let Some((all, asked)) = self.base_code_sources(columns) {
             return Ok(match self.memory_rows(batch_rows)? {
@@ -207,7 +207,7 @@ impl VortexRdfStore {
             if let Some(codes) = self.in_memory_point_codes(memory, &names)? {
                 return Ok(stream::iter(code_batches(codes, batch_rows)).boxed());
             }
-            // More, a window of live ids per chunk, each small window read
+            // More, a window of ids per chunk, each small window read
             // so too.
             if let MemoryRows::Windows(windows) = self.memory_rows(batch_rows)? {
                 return gathered_base_code_chunks(memory, names, windows);
@@ -296,7 +296,7 @@ impl VortexRdfStore {
 
     /// The base rows this view covers, in chunks of at most `batch_rows`
     /// rows of at least the `columns` (primary column names). In memory a
-    /// window of live ids ([`MemoryRows::Windows`]) is gathered per pull; a
+    /// window of ids ([`MemoryRows::Windows`]) is gathered per pull; a
     /// file view's read is chosen once
     /// ([`file_base_chunks`](Self::file_base_chunks)); any other read is
     /// [`base_read`](Self::base_read)'s, cut to the cap.
@@ -371,7 +371,7 @@ type IdWindows = Box<dyn Iterator<Item = Buffer<RowId>> + Send>;
 
 /// The base chunks of `read` over `scope` (a stream's exact read), each of
 /// at most `batch_rows` rows: a selection taken by id cut into windows of at
-/// most `batch_rows` live ids, each taken ([`take_file_rows`]) when its chunk
+/// most `batch_rows` ids, each taken ([`take_file_rows`]) when its chunk
 /// is pulled; a point or scan read
 /// [`FileReadScope::rows`](crate::store::read::file_plan::FileReadScope::rows)'s,
 /// cut to the cap.
@@ -439,11 +439,10 @@ pub(super) fn gathered_code_chunks(
 }
 
 /// Code chunks of `names` (primary column names) off `memory`'s encoded
-/// base, one per window of base row ids (each id once and live, in any
-/// order), each read when its chunk is pulled: point by point straight into
-/// code buffers when the window is small ([`gather::point_codes_at`]), with
-/// no row struct built, else gathered as rows ([`gather_rows_at`]) and
-/// their codes read.
+/// base, one per window of base row ids (each id once, in any order), each
+/// read when its chunk is pulled: point by point straight into code buffers
+/// when the window is small ([`gather::point_codes_at`]), with no row struct
+/// built, else gathered as rows ([`gather_rows_at`]) and their codes read.
 fn gathered_base_code_chunks(
     memory: &MemoryBase,
     names: Vec<&'static str>,
@@ -471,7 +470,7 @@ fn gathered_base_code_chunks(
 }
 
 /// Row chunks of `columns` (primary column names), one per window of base
-/// row ids (each id once and live, in any order), each gathered off
+/// row ids (each id once, in any order), each gathered off
 /// `memory`'s base when its chunk is pulled: only the columns asked for,
 /// point by point off the base itself, through the probes it resolved once,
 /// when the window is small ([`gather::point_rows_at`]), else by one take

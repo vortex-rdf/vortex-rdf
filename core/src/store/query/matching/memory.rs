@@ -140,7 +140,7 @@ impl VortexRdfStore {
             serve = match serve.take() {
                 Some(plan) if sole && need == IdsNeed::Rows => {
                     let Some((plan, ids)) = plan.located(&checked)? else {
-                        debug::step!(t, "[match_pattern] In-memory checked run held no live row");
+                        debug::step!(t, "[match_pattern] In-memory checked run held no row");
                         return Ok(self.empty_view());
                     };
                     resolved = Some(ResolvedRowIds::Lazy(ids));

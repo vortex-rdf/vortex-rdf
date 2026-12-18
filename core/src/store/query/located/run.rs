@@ -16,7 +16,7 @@ use std::ops::Range;
 use vortex_buffer::Buffer;
 
 use crate::counters::{self, note};
-use crate::store::read::live::WindowCursor;
+use crate::store::read::window_cursor::WindowCursor;
 use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 
 /// The run answering a pattern, as [`located_run`](VortexRdfStore::located_run)
@@ -465,8 +465,8 @@ impl LocatedRun {
             cursor.take(&kept);
             at += 1;
         }
-        let (window, live) = cursor.finish(at == parts.len());
-        let mut total = live.at_least() as u64;
+        let (window, counted) = cursor.finish(at == parts.len());
+        let mut total = counted.at_least() as u64;
         if whole {
             for part in &parts[at..] {
                 total += self.zone_count(zones, part).await?;
@@ -648,8 +648,8 @@ impl LocatedRun {
             at = next;
             block = (block * 2).min(GAP_BLOCK);
         }
-        let (window, live) = cursor.finish(at >= self.len());
-        Ok((live.at_least() as u64, Rows::Ids(window)))
+        let (window, total) = cursor.finish(at >= self.len());
+        Ok((total.at_least() as u64, Rows::Ids(window)))
     }
 
     /// The window `offset..offset + limit` (`None`: to the last) of the

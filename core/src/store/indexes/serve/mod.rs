@@ -422,28 +422,56 @@ impl ServedSpan {
     /// count: on file that measured faster than the scan of the chunks the
     /// run crosses, and in memory, where the run would be sliced, they read
     /// as a file view's do.
-    pub(crate) fn in_runs(&self, runs: &[Range<u64>]) -> Option<LiveRows> {
+    pub(crate) fn in_runs(&self, runs: &[Range<u64>]) -> Option<ServedSpan> {
         match self {
-            ServedSpan::Kept(kept) => Some(LiveRows::Kept(kept.within_runs(runs))),
+            ServedSpan::Kept(kept) => Some(ServedSpan::Kept(Arc::new(kept.within_runs(runs)))),
             ServedSpan::Range(range) => match runs {
-                [] => Some(LiveRows::Range(range.start..range.start)),
+                [] => Some(ServedSpan::Range(range.start..range.start)),
                 [run] => match RowsRead::range(run.clone()) {
-                    RowsRead::PointRange(run) => Some(LiveRows::Range(run)),
+                    RowsRead::PointRange(run) => Some(ServedSpan::Range(run)),
                     _ => None,
                 },
                 _ => None,
             },
         }
     }
+
+    /// Rows `piece` (not empty) of the span, in its order, sharing its
+    /// buffers: what a window or partition of the view cuts.
+    #[inline]
+    pub(crate) fn slice(&self, piece: Range<usize>) -> Self {
+        debug_assert!(!piece.is_empty());
+        match self {
+            ServedSpan::Range(range) => {
+                ServedSpan::Range(range.start + piece.start as u64..range.start + piece.end as u64)
+            }
+            ServedSpan::Kept(rows) => ServedSpan::Kept(Arc::new(rows.slice(piece))),
+        }
+    }
+
+    /// The span (not empty) beside its rows' ids in the index's order, for
+    /// a plan narrowed to it: a range's ids are what `range_ids` gives (its
+    /// plan's); kept rows carry theirs.
+    #[inline(always)]
+    pub(crate) fn with_ids(
+        self,
+        range_ids: impl FnOnce(Range<u64>) -> Result<LazyRowIds>,
+    ) -> Result<(ServedSpan, LazyRowIds)> {
+        let ids = match &self {
+            ServedSpan::Range(range) => range_ids(range.clone())?,
+            ServedSpan::Kept(rows) => LazyRowIds::from_unsorted_ids(rows.rids.clone()),
+        };
+        Ok((self, ids))
+    }
 }
 
 /// How a read takes rows of a served view: the one decision both plans make
 /// between point reads through the index's probes and one Vortex read, for
-/// the view's span ([`ServedSpan::read`]), its live rows
-/// ([`LiveRows::read`]), or a range of its index ([`RowsRead::range`]).
-/// Listed rows (kept rows) are read point by point whatever their count, and so is a range within the point-read
-/// cap ([`point_sized`]); a wider range is read by one Vortex read, a slice
-/// of the component in memory and a scan of the child's range on file. A
+/// the view's span ([`ServedSpan::read`]) or a range of its index
+/// ([`RowsRead::range`]). Listed rows (kept rows) are read point by point
+/// whatever their count, and so is a range within the point-read cap
+/// ([`point_sized`]); a wider range is read by one Vortex read, a slice of
+/// the component in memory and a scan of the child's range on file. A
 /// window of a range is read as the whole range is, so every window of a
 /// stream of it reads alike.
 pub(crate) enum RowsRead {
@@ -471,71 +499,6 @@ impl RowsRead {
         } else {
             RowsRead::VortexRange(rows)
         }
-    }
-}
-
-/// A served view's rows in its index's order, as its plan lists them
-/// ([`InMemoryServePlan::live`], `FileServePlan::live`): what a narrowing of
-/// the view cuts, and what an in-memory stream of it reads a window at a
-/// time.
-pub(crate) enum LiveRows {
-    /// A range, its rows unlisted.
-    Range(Range<u64>),
-    /// Kept rows, listed.
-    Kept(ServedRows),
-}
-
-impl LiveRows {
-    /// How many rows.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            LiveRows::Range(range) => (range.end - range.start) as usize,
-            LiveRows::Kept(rows) => rows.len(),
-        }
-    }
-
-    /// Rows `piece` (not empty) of these, in their order, sharing their
-    /// buffers: what a window or partition of the view cuts.
-    #[inline]
-    pub(crate) fn slice(&self, piece: Range<usize>) -> Self {
-        debug_assert!(!piece.is_empty());
-        match self {
-            LiveRows::Range(range) => {
-                LiveRows::Range(range.start + piece.start as u64..range.start + piece.end as u64)
-            }
-            LiveRows::Kept(rows) => LiveRows::Kept(rows.slice(piece)),
-        }
-    }
-
-    /// How a read takes rows `window` of these (positions in them): listed
-    /// rows point by point, a range's as the whole range is read
-    /// ([`RowsRead`]).
-    pub(crate) fn read(&self, window: Range<usize>) -> RowsRead {
-        match self {
-            LiveRows::Range(range) => RowsRead::window(range, window),
-            LiveRows::Kept(rows) => RowsRead::Listed(rows.positions.slice(window)),
-        }
-    }
-
-    /// The span a plan narrowed to these rows (not none) covers, beside their
-    /// ids in the index's order: a range's ids are what `range_ids` gives
-    /// (its plan's); kept rows are the span.
-    #[inline(always)]
-    pub(crate) fn into_span(
-        self,
-        range_ids: impl FnOnce(Range<u64>) -> Result<LazyRowIds>,
-    ) -> Result<(ServedSpan, LazyRowIds)> {
-        Ok(match self {
-            LiveRows::Range(range) => {
-                let ids = range_ids(range.clone())?;
-                (ServedSpan::Range(range), ids)
-            }
-            LiveRows::Kept(rows) => {
-                let ids = LazyRowIds::from_unsorted_ids(rows.rids.clone());
-                (ServedSpan::Kept(Arc::new(rows)), ids)
-            }
-        })
     }
 }
 

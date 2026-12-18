@@ -598,8 +598,8 @@ trait ChunkDecoder<T>: Clone + Send + Sync + 'static {
     /// `chunk`'s rows, resolving a file-backed dictionary's codes with a read
     /// of its child.
     fn decode_async(&self, chunk: ArrayRef) -> BoxFuture<'static, Vec<Result<T>>>;
-    /// The rows of the four code buffers `codes` (live rows, read point by
-    /// point), resolving a file-backed dictionary's codes as
+    /// The rows of the four code buffers `codes` (rows read point by point),
+    /// resolving a file-backed dictionary's codes as
     /// [`decode_async`](Self::decode_async) does.
     fn decode_codes_async(
         &self,

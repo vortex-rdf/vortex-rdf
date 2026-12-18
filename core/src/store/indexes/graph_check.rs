@@ -23,7 +23,7 @@ use vortex_array::scalar::Scalar;
 use vortex_buffer::{Buffer, BufferMut};
 
 use super::components::{IndexComponent, run_order_row_ids};
-use super::serve::{LiveRows, ServedRows};
+use super::serve::{ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::store::probes::StructProbes;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
@@ -115,22 +115,26 @@ impl GraphCheck {
         self.ids_at(rids, &matched)
     }
 
-    /// The run's rows that hold the graph, in run order, as a served view
-    /// lists them ([`LiveRows`]), `rids` being the run's slice of the rid
-    /// column: one range of the component, its ids unread, when they are
-    /// contiguous; else each one's position in the component beside its row
-    /// id. Found as [`ids`](Self::ids) finds them.
-    pub(crate) fn live_rows(&self, rids: &ArrayRef) -> Result<LiveRows> {
+    /// The run's rows that hold the graph, in run order, as the span a
+    /// served view covers ([`ServedSpan`]), `rids` being the run's slice of
+    /// the rid column: one range of the component, its ids unread, when they
+    /// are contiguous; else each one's position in the component beside its
+    /// row id. Found as [`ids`](Self::ids) finds them.
+    pub(crate) fn served_span(&self, rids: &ArrayRef) -> Result<ServedSpan> {
         let matched = self.compare().rows()?;
         let positions: Buffer<u64> = match matched.as_rows(self.table.len()) {
             SelectedRows::Run(run) => {
-                return Ok(LiveRows::Range(run.start as u64..run.end as u64));
+                return Ok(ServedSpan::Range(run.start as u64..run.end as u64));
             }
             SelectedRows::Ids(positions) => positions.clone(),
         };
         let ids = self.ids_at(rids, &matched)?;
         let rows = positions.iter().copied().zip(ids.iter().copied());
-        Ok(LiveRows::Kept(ServedRows::collect(rows, ids.len(), Some)))
+        Ok(ServedSpan::Kept(Arc::new(ServedRows::collect(
+            rows,
+            ids.len(),
+            Some,
+        ))))
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,

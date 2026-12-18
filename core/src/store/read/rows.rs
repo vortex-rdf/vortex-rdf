@@ -17,7 +17,7 @@ use crate::store::read::served::{MemoryRead, ReadShape};
 use crate::store::resident::CodeAccess;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_scans;
-use crate::store::scan::gather::{self, gather_live};
+use crate::store::scan::gather::{self, gather_selection};
 #[cfg(feature = "file-io")]
 use crate::store::scan::read_plan::ExactRead;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
@@ -279,7 +279,7 @@ impl VortexRdfStore {
     /// and kept; deferred ids without a plan sit only on a view built to be
     /// counted or windowed, which is never read
     /// ([`unserved_rows`](crate::store::view::selection::ViewSelection::unserved_rows)).
-    /// In memory the live selected rows are gathered, every primary column
+    /// In memory the selected rows are gathered, every primary column
     /// ([`in_memory_base_rows`](Self::in_memory_base_rows)). On file it is a
     /// one-shot read's plan ([`collected_plan`](Self::collected_plan)): a
     /// filter's kept rows, a window's masks or a pending filter's evaluated
@@ -308,7 +308,7 @@ impl VortexRdfStore {
             Some(_) => Cow::Owned(self.quads.selection.materialized()?),
             None => self.quads.selection.unserved_rows()?,
         };
-        gather_live(&memory.base, &selection, Some(&memory.probes))
+        gather_selection(&memory.base, &selection, Some(&memory.probes))
     }
 
     /// An unserved in-memory Dictionary view's base rows, `memory` its

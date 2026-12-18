@@ -18,7 +18,7 @@ use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS,
 
 /// The rows of `base` that `selection` covers: the one place the in-memory
 /// reads turn a view into rows.
-pub(crate) fn gather_live(
+pub(crate) fn gather_selection(
     base: &ArrayRef,
     selection: &RowSelection,
     probes: Option<&StructProbes>,
@@ -64,11 +64,11 @@ pub(crate) fn gather_by_point_reads(
     selection: &RowSelection,
     probes: Option<&StructProbes>,
 ) -> Result<Option<ArrayRef>> {
-    let Some(live) = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, base.len()) else {
+    let Some(rows) = selection.rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, base.len()) else {
         return Ok(None);
     };
-    let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
-    point_rows(base, &live, probes)
+    let positions: Vec<usize> = rows.into_iter().map(|i| i as usize).collect();
+    point_rows(base, &positions, probes)
 }
 
 /// The code buffers of a Dictionary base's `columns`, in that order, at the
@@ -84,9 +84,9 @@ pub(crate) fn point_codes(
     selection: &RowSelection,
     probes: Option<&StructProbes>,
 ) -> Option<Vec<Buffer<TermCode>>> {
-    let live = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, base.len())?;
-    let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
-    point_codes_at(base, columns, &live, probes)
+    let rows = selection.rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, base.len())?;
+    let positions: Vec<usize> = rows.into_iter().map(|i| i as usize).collect();
+    point_codes_at(base, columns, &positions, probes)
 }
 
 /// The code buffers of a Dictionary base's `columns`, in that order, at

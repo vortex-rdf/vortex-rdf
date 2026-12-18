@@ -18,7 +18,7 @@ use super::get_or_try_init;
 use super::graph_check::GraphCheck;
 #[cfg(feature = "file-io")]
 use super::rid_reads::{read_located_rids, scan_index_row_ids};
-use super::serve::LiveRows;
+use super::serve::ServedSpan;
 use crate::error::Result;
 use crate::observe::observe;
 #[cfg(feature = "file-io")]
@@ -135,7 +135,7 @@ impl ComponentRun {
 /// slice of the component's rid column, and, each found once and kept, the
 /// matches' count and their ids in the component's order and in base order.
 /// A serve plan of the run, which covers all of it, serves only once its
-/// match has found the rows the check keeps ([`live_rows`](Self::live_rows)).
+/// match has found the rows the check keeps ([`served_span`](Self::served_span)).
 pub(crate) struct CheckedRun {
     /// The run's slice of the component's rid column.
     rids: ArrayRef,
@@ -196,11 +196,11 @@ impl CheckedRun {
         get_or_try_init(&self.run_order, || self.check.ids(&self.rids))
     }
 
-    /// The matches, in the component's order, as a served view lists its
-    /// rows ([`GraphCheck::live_rows`]): what a serve plan of the run serves
-    /// ([`InMemoryServePlan::located`](super::InMemoryServePlan::located)).
-    pub(crate) fn live_rows(&self) -> Result<LiveRows> {
-        self.check.live_rows(&self.rids)
+    /// The matches, in the component's order, as the span a served view
+    /// covers ([`GraphCheck::served_span`]): what a serve plan of the run
+    /// serves ([`InMemoryServePlan::located`](super::InMemoryServePlan::located)).
+    pub(crate) fn served_span(&self) -> Result<ServedSpan> {
+        self.check.served_span(&self.rids)
     }
 
     /// The matches `offset..offset + limit` of a run whose rids ascend, in
@@ -358,7 +358,7 @@ impl LazyRowIds {
     /// order (a window's, keep's, partition's or chained match's): what a
     /// read in the index's order gathers at, with no run decoded. `None` for
     /// any other source.
-    pub(crate) fn live_index_order(&self) -> Option<&Buffer<RowId>> {
+    pub(crate) fn index_order_ids(&self) -> Option<&Buffer<RowId>> {
         match self {
             LazyRowIds::Unsorted { ids, .. } => Some(ids),
             _ => None,

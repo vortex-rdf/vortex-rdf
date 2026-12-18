@@ -115,7 +115,7 @@ impl VortexRdfStore {
         }
         let ids = match held {
             Some(ids) => ids.clone(),
-            None => plan.live_rids()?,
+            None => plan.span_rids()?,
         };
         Ok(Some(MemoryRead::Gather { memory, ids }))
     }
@@ -146,7 +146,7 @@ impl ServedRead<'_> {
                 gathered_code_chunks(all, asked, columns, id_windows(ids, batch_rows))
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
-                let rows = plan.live();
+                let rows = plan.span().clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| {
@@ -199,7 +199,7 @@ impl ServedRead<'_> {
                 gathered_row_chunks(memory, columns, id_windows(ids, batch_rows))?
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
-                let rows = plan.live();
+                let rows = plan.span().clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| plan.window_rows(&rows, window))
@@ -236,7 +236,7 @@ impl ServedRead<'_> {
 
 /// A served TypedObject file view's base rows in its index's order, at least
 /// `columns`: each batch of `batch_rows` of the view's ids in the index's
-/// order ([`FileServePlan::live_rows`]) taken from the base
+/// order ([`FileServePlan::served_rows`]) taken from the base
 /// ([`file_rows_in_order`]), one batch a chunk.
 #[cfg(feature = "file-io")]
 async fn typed_rows(
@@ -245,7 +245,7 @@ async fn typed_rows(
     columns: &[&'static str],
     batch_rows: usize,
 ) -> Result<RowChunkStream> {
-    let ids = plan.live_rows(file).await?.rids;
+    let ids = plan.served_rows(file).await?.rids;
     let (file, columns): (_, Arc<[&'static str]>) = (Arc::clone(file), Arc::from(columns));
     Ok(stream::iter(id_windows(ids, batch_rows))
         .then(move |window| {

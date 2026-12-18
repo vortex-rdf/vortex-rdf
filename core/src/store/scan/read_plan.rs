@@ -35,9 +35,9 @@ const POINT_IDS_PER_SPLIT: u64 = 16;
 
 /// How the rows of an exact file selection are read, cheapest first.
 pub(crate) enum ExactRead {
-    /// Point by point through the chunk probes, at these live rows.
+    /// Point by point through the chunk probes, at these rows.
     Points(Vec<RowId>),
-    /// Taken at these live ids.
+    /// Taken at these ids.
     Take(Buffer<RowId>),
     /// By the pending filter's masks first, then the rows they keep
     /// ([`MaskedRead`]): a filter of code equalities over columns that all

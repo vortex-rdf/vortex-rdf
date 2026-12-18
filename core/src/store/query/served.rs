@@ -4,12 +4,13 @@
 //! index serves cut or filter its rows in the index's order ("index order,
 //! filtered") and stay served, so the narrowed view reads off the index too.
 //! Each is written once over [`Served`], the view's plan beside its base: the
-//! one place a narrowing reads through a backend (the view's live rows, the
+//! one place a narrowing reads through a backend (the view's rows, the
 //! index's columns at them) and builds the narrowed view.
 
 mod keep;
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
@@ -23,9 +24,7 @@ use crate::store::array::batch_ranges;
 use crate::store::array::bool_array_to_mask;
 #[cfg(feature = "file-io")]
 use crate::store::indexes::FileServePlan;
-use crate::store::indexes::{
-    InMemoryServePlan, LazyRowIds, LiveRows, ServedKeys, ServedRows, ServedSpan,
-};
+use crate::store::indexes::{InMemoryServePlan, LazyRowIds, ServedKeys, ServedRows, ServedSpan};
 use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::query::keep::SortedColumn;
 use crate::store::scan::residual::mask_for;
@@ -84,23 +83,23 @@ impl<'a> Served<'a> {
         Some((Served { quads, backend }, base, plan))
     }
 
-    /// An in-memory served view beside its rows, known at once: what its
+    /// An in-memory served view beside its span, known at once: what its
     /// windows and partitions cut, with nothing awaited.
     #[inline]
-    fn in_memory_live(quads: &'a QuadsSource) -> Option<(Self, LiveRows)> {
+    fn in_memory_span(quads: &'a QuadsSource) -> Option<(Self, ServedSpan)> {
         let (served, plan) = Self::in_memory(quads)?;
-        let live = plan.live();
-        Some((served, live))
+        let span = plan.span().clone();
+        Some((served, span))
     }
 
-    /// A file served view beside its rows, its run located.
+    /// A file served view beside its span, its run located.
     #[cfg(feature = "file-io")]
-    async fn file_live(quads: &'a QuadsSource) -> Result<Option<(Self, LiveRows)>> {
+    async fn file_span(quads: &'a QuadsSource) -> Result<Option<(Self, ServedSpan)>> {
         let Some((served, _, plan)) = Self::file(quads) else {
             return Ok(None);
         };
-        let live = plan.live().await?;
-        Ok(Some((served, live)))
+        let span = plan.located_span().await?;
+        Ok(Some((served, span)))
     }
 
     /// Whether a narrowing left the view part of its run (a window, keep,
@@ -140,15 +139,15 @@ impl<'a> Served<'a> {
     /// keeps them where no row id need be read
     /// ([`in_runs`](ServedSpan::in_runs)), else the runs' rows listed beside
     /// the base row ids the plans read there (their `runs_rows`).
-    async fn rows_in_runs(&self, span: &ServedSpan, runs: &[Range<u64>]) -> Result<LiveRows> {
+    async fn rows_in_runs(&self, span: &ServedSpan, runs: &[Range<u64>]) -> Result<ServedSpan> {
         if let Some(rows) = span.in_runs(runs) {
             return Ok(rows);
         }
-        Ok(LiveRows::Kept(match &self.backend {
+        Ok(ServedSpan::Kept(Arc::new(match &self.backend {
             Backend::Memory { plan, .. } => plan.runs_rows(runs)?,
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => plan.runs_rows(&base.file, runs).await?,
-        }))
+        })))
     }
 
     /// The index rows `range`, each beside its base row id, in the index's
@@ -308,12 +307,11 @@ impl<'a> Served<'a> {
     // Inlined, so a narrowing of a view known to be in memory (its windows)
     // builds the view in place, the file arm left out.
     #[inline(always)]
-    fn narrowed(&self, rows: LiveRows) -> Result<QuadsSource> {
+    fn narrowed(&self, rows: ServedSpan) -> Result<QuadsSource> {
         match &self.backend {
             Backend::Memory { memory, plan } => {
-                let (span, ids) = rows.into_span(|range| {
-                    Ok(LazyRowIds::from_unsorted_ids(plan.range_rids(range)?))
-                })?;
+                let (span, ids) = rows
+                    .with_ids(|range| Ok(LazyRowIds::from_unsorted_ids(plan.range_rids(range)?)))?;
                 let plan = Some(plan.with_span(span));
                 Ok(self
                     .quads
@@ -324,7 +322,7 @@ impl<'a> Served<'a> {
             // reads by id.
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => {
-                let (span, ids) = rows.into_span(|range| Ok(plan.range_ids(&base.file, range)))?;
+                let (span, ids) = rows.with_ids(|range| Ok(plan.range_ids(&base.file, range)))?;
                 let (filter, plan) = (base.filter.clone(), Some(plan.with_span(span)));
                 Ok(self
                     .quads
@@ -345,10 +343,10 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<Self>> {
-        let Some((served, live)) = Served::in_memory_live(&self.quads) else {
+        let Some((served, span)) = Served::in_memory_span(&self.quads) else {
             return Ok(None);
         };
-        self.served_window_of(&served, &live, offset, limit)
+        self.served_window_of(&served, &span, offset, limit)
             .map(Some)
     }
 
@@ -361,15 +359,15 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<Self>> {
-        let Some((served, live)) = Served::file_live(&self.quads).await? else {
+        let Some((served, span)) = Served::file_span(&self.quads).await? else {
             return Ok(None);
         };
-        self.served_window_of(&served, &live, offset, limit)
+        self.served_window_of(&served, &span, offset, limit)
             .map(Some)
     }
 
-    /// The window of a served view (`served`, its `live` rows), itself
-    /// served: rows `offset..offset + limit` of its live rows in its index's
+    /// The window of a served view (`served`, its rows `span`), itself
+    /// served: rows `offset..offset + limit` of the span in its index's
     /// order, a part of its range (whose ids a slice of the run's in memory,
     /// read on first need from those rows of the child's rid column on file)
     /// or a slice of its kept rows, their ids kept unsorted
@@ -381,12 +379,12 @@ impl VortexRdfStore {
     fn served_window_of(
         &self,
         served: &Served<'_>,
-        live: &LiveRows,
+        span: &ServedSpan,
         offset: usize,
         limit: usize,
     ) -> Result<Self> {
-        let quads = match window_rows(offset, limit, live.len() as u64) {
-            Some(rows) => served.narrowed(live.slice(rows.start as usize..rows.end as usize))?,
+        let quads = match window_rows(offset, limit, span.len() as u64) {
+            Some(rows) => served.narrowed(span.slice(rows.start as usize..rows.end as usize))?,
             None => self
                 .quads
                 .with_selection(ViewSelection::Exact(RowSelection::empty())),
@@ -397,51 +395,51 @@ impl VortexRdfStore {
     /// A view an in-memory plan serves cut into served windows, as
     /// [`served_partitions_of`](Self::served_partitions_of) cuts it; nothing
     /// is awaited. `None` for a view no in-memory plan serves, or with no
-    /// live row.
+    /// row.
     pub(in crate::store) fn served_partitions_in_memory(
         &self,
         n: usize,
     ) -> Result<Option<Vec<Self>>> {
-        let Some((served, live)) = Served::in_memory_live(&self.quads) else {
+        let Some((served, span)) = Served::in_memory_span(&self.quads) else {
             return Ok(None);
         };
-        self.served_partitions_of(&served, &live, n)
+        self.served_partitions_of(&served, &span, n)
     }
 
     /// A view a file plan serves cut into served windows, as
     /// [`served_partitions_of`](Self::served_partitions_of) cuts it, an
     /// unlocated run located first. `None` for a view no file plan serves,
-    /// or with no live row.
+    /// or with no row.
     #[cfg(feature = "file-io")]
     pub(in crate::store) async fn served_partitions_file(
         &self,
         n: usize,
     ) -> Result<Option<Vec<Self>>> {
-        let Some((served, live)) = Served::file_live(&self.quads).await? else {
+        let Some((served, span)) = Served::file_span(&self.quads).await? else {
             return Ok(None);
         };
-        self.served_partitions_of(&served, &live, n)
+        self.served_partitions_of(&served, &span, n)
     }
 
-    /// A served view (`served`, its `live` rows) cut into at most `n` served
-    /// windows of `ceil(rows / n)` of its live rows each, in its index's
-    /// order, as [`served_window_of`](Self::served_window_of) cuts one.
-    /// `None` for a view that holds no live row, which is cut as an unserved
-    /// view is: there are no live rows to cut in the index's order.
+    /// A served view (`served`, its rows `span`) cut into at most `n` served
+    /// windows of `ceil(rows / n)` of those rows each, in its index's order,
+    /// as [`served_window_of`](Self::served_window_of) cuts one. `None` for a
+    /// view that holds no row, which is cut as an unserved view is: there
+    /// are no rows to cut in the index's order.
     fn served_partitions_of(
         &self,
         served: &Served<'_>,
-        live: &LiveRows,
+        span: &ServedSpan,
         n: usize,
     ) -> Result<Option<Vec<Self>>> {
-        let rows = live.len();
+        let rows = span.len();
         if rows == 0 {
             return Ok(None);
         }
         let size = rows.div_ceil(n);
         let mut parts = Vec::with_capacity(rows.div_ceil(size));
         for piece in batch_ranges(rows, size) {
-            parts.push(self.derived(served.narrowed(live.slice(piece))?));
+            parts.push(self.derived(served.narrowed(span.slice(piece))?));
         }
         Ok(Some(parts))
     }
@@ -450,7 +448,7 @@ impl VortexRdfStore {
     /// served run (`served`): each bound role's probe value, as the copy's
     /// columns spell it (`codes`), compared with the copy's columns over the
     /// rows the view covers, read once ([`Served::rows_where`]: the
-    /// component's in memory, the child's on file), the matching live rows
+    /// component's in memory, the child's on file), the matching rows
     /// kept on the plan with their row ids unsorted. A term the layout proves
     /// absent, or no row matching, gives the empty view; a pattern binding
     /// nothing, the view as it is.
@@ -474,12 +472,12 @@ impl VortexRdfStore {
         let kept = served
             .rows_where(&names, |read| bool_array_to_mask(mask_for(read, &eqs)?))
             .await?;
-        self.served_kept(&served, LiveRows::Kept(kept))
+        self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
     }
 
-    /// The view `served` narrowed to the `kept` rows (some of its live rows:
-    /// a keep's or a chained match's); the empty view when none was kept.
-    fn served_kept(&self, served: &Served<'_>, kept: LiveRows) -> Result<Self> {
+    /// The view `served` narrowed to the `kept` rows (some of its rows: a
+    /// keep's or a chained match's); the empty view when none was kept.
+    fn served_kept(&self, served: &Served<'_>, kept: ServedSpan) -> Result<Self> {
         if kept.len() == 0 {
             return Ok(self.empty_view());
         }

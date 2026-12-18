@@ -244,8 +244,8 @@ impl VortexRdfStore {
 /// is pending, else at most their
 /// [`upper_bound`](BaseRows::upper_bound).
 fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
-    match (base.live, filtered) {
-        (Some(live), false) => RowCountHint::exact(live),
+    match (base.rows, filtered) {
+        (Some(rows), false) => RowCountHint::exact(rows),
         _ => RowCountHint::at_most(base.upper_bound()),
     }
 }

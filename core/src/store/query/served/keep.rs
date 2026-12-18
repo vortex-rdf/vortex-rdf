@@ -21,6 +21,7 @@
 //! keep's, in `query/keep/cost.rs`.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_buffer::Buffer;
 
@@ -28,7 +29,7 @@ use super::Served;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::{KeyRole, LiveRows, ServedKeys, ServedRows, ServedSpan};
+use crate::store::indexes::{KeyRole, ServedKeys, ServedRows, ServedSpan};
 use crate::store::query::keep::Keep;
 use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 use crate::store::schema::{QuadColumn, RowId, TermCode};
@@ -84,17 +85,18 @@ impl VortexRdfStore {
             return Ok(None);
         };
         observe!(ServedKeepPass(span.len()));
-        self.served_kept(&served, LiveRows::Kept(kept)).map(Some)
+        self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
+            .map(Some)
     }
 }
 
 impl Served<'_> {
-    /// The view's live rows whose `column` code the keep admits, `column`
+    /// The view's rows whose `column` code the keep admits, `column`
     /// being the one its run is sorted by ([`KeyRole::Sorted`]): the runs of
     /// the rows the view covers (`span`) that hold the kept codes, found by
     /// binary search through the index's probes
     /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
-    /// then the view's live rows inside them ([`Served::rows_in_runs`]).
+    /// then the view's rows inside them ([`Served::rows_in_runs`]).
     /// `None` declines to the pass: a set whose searches would not cost less
     /// than testing the view's rows ([`cheaper_than_pass`]), or a column
     /// without probes.
@@ -103,7 +105,7 @@ impl Served<'_> {
         column: QuadColumn,
         keep: &Keep,
         span: &ServedSpan,
-    ) -> Result<Option<LiveRows>> {
+    ) -> Result<Option<ServedSpan>> {
         if let Keep::Set(codes) = keep
             && !cheaper_than_pass(codes.len(), SEARCHED_CODE_ROWS, span.len())
         {
@@ -118,10 +120,10 @@ impl Served<'_> {
         self.rows_in_runs(span, &runs).await.map(Some)
     }
 
-    /// The view's live rows whose subject is one of `codes`, located in the
+    /// The view's rows whose subject is one of `codes`, located in the
     /// base, which is sorted by subject: the base rows of each subject the
     /// view's pinned codes leave ([`subject_runs`](Self::subject_runs)), each
-    /// live row's codes of the view's free keys read off the base (a row
+    /// row's codes of the view's free keys read off the base (a row
     /// whose code differs from one the view pins is left out), and the rows
     /// holding those quads found in the index by binary search inside the
     /// rows the view covers, `span` ([`rows_of`](Self::rows_of)), the ones it
@@ -134,7 +136,7 @@ impl Served<'_> {
         keys: ServedKeys,
         codes: &[TermCode],
         span: &ServedSpan,
-    ) -> Result<Option<LiveRows>> {
+    ) -> Result<Option<ServedSpan>> {
         let rows = span.len();
         if !cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, rows) {
             return Ok(None);
@@ -156,7 +158,7 @@ impl Served<'_> {
             return Ok(None);
         };
         observe!(ServedKeepLocated(located));
-        Ok(Some(LiveRows::Kept(within_span(span, found))))
+        Ok(Some(ServedSpan::Kept(Arc::new(within_span(span, found)))))
     }
 
     /// The base rows of each subject of `codes` (ascending and unique) in a
@@ -255,7 +257,7 @@ impl Served<'_> {
                     positions.push(rows.start);
                     rids.push(quad.rid);
                 }
-                // The quad's copies, each live one kept.
+                // The quad's copies, every one kept.
                 _ => {
                     let Some(copies) = self.range_rows(rows).await? else {
                         return Ok(None);

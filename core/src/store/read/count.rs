@@ -1,5 +1,5 @@
 //! Counting a view's rows: the exact size, the capped count behind
-//! `exists`, and the base count without I/O ([`QuadsSource::live_count`],
+//! `exists`, and the base count without I/O ([`QuadsSource::selection_count`],
 //! [`QuadsSource::base_rows`]) that the counts, the planner metadata and the
 //! window start from.
 
@@ -13,20 +13,20 @@ impl VortexRdfStore {
     /// pending file filter cover. The masks a
     /// window kept of its filter answer when the view holds them; with no
     /// filter pending, the selection's count without I/O
-    /// ([`live_count`](QuadsSource::live_count)) does: a pending residual's
+    /// ([`selection_count`](QuadsSource::selection_count)) does: a pending residual's
     /// or a checked run's by their zones, never materializing their ids.
     /// Otherwise the selection materializes (a file run's ids, read once and
     /// cached on the view) and a pending filter is counted from its masks
     /// alone: only the columns it references are read, and no row is
     /// projected or decoded to a quad.
     pub async fn size(&self) -> Result<usize> {
-        if let Some(live) = self.quads.evaluated_len() {
-            return Ok(live);
+        if let Some(rows) = self.quads.evaluated_len() {
+            return Ok(rows);
         }
         if !self.quads.has_filter()
-            && let Some(live) = self.quads.live_count()?
+            && let Some(count) = self.quads.selection_count()?
         {
-            return Ok(live);
+            return Ok(count);
         }
         let selection = self.quads.materialized_selection().await?;
         #[cfg(feature = "file-io")]
@@ -51,8 +51,8 @@ impl VortexRdfStore {
         if limit == 0 {
             return Ok(0);
         }
-        if let Some(live) = self.quads.evaluated_len() {
-            return Ok(live.min(limit));
+        if let Some(rows) = self.quads.evaluated_len() {
+            return Ok(rows.min(limit));
         }
         if !self.quads.has_filter()
             && let Some(counted) = self.quads.selection.count_capped(limit)?
@@ -82,7 +82,7 @@ impl QuadsSource {
     /// applied, so with one the count is a bound on the view's rows.
     ///
     /// [`ViewSelection::count`]: crate::store::view::selection::ViewSelection::count
-    pub(crate) fn live_count(&self) -> Result<Option<usize>> {
+    pub(crate) fn selection_count(&self) -> Result<Option<usize>> {
         self.selection.count(self.base_len())
     }
 
@@ -96,13 +96,13 @@ impl QuadsSource {
         if let Some(rows) = self.selection.rows_to_compare() {
             let selected = rows.len(base_len);
             return BaseRows {
-                live: Some(selected),
+                rows: Some(selected),
                 selected,
             };
         }
         let known = self.selection.len_if_known(base_len);
         BaseRows {
-            live: self.evaluated_len().or(known),
+            rows: self.evaluated_len().or(known),
             selected: known.unwrap_or(base_len),
         }
     }
@@ -115,7 +115,7 @@ pub(crate) struct BaseRows {
     /// The base rows: the matches a window's kept masks hold, or the
     /// selection's rows. `None` when they take I/O. A pending filter or
     /// compare is not applied: with one they bound the view's base rows.
-    pub(crate) live: Option<usize>,
+    pub(crate) rows: Option<usize>,
     /// The selection's rows: a pending run's width, a pending compare's rows
     /// to compare, or every base row while that is unknown.
     pub(crate) selected: usize,
@@ -125,6 +125,6 @@ impl BaseRows {
     /// The most rows the base holds: its rows where known, else the
     /// selected rows.
     pub(crate) fn upper_bound(&self) -> usize {
-        self.live.unwrap_or(self.selected)
+        self.rows.unwrap_or(self.selected)
     }
 }
