@@ -181,7 +181,6 @@ impl BuiltDict {
     pub(crate) fn len(&self) -> usize {
         match self {
             BuiltDict::Resident(dict) => dict.len(),
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             BuiltDict::Spilled(dict) => dict.len(),
         }
     }
@@ -191,7 +190,6 @@ impl BuiltDict {
     pub(crate) fn code_at(&self, rank: usize) -> crate::store::schema::TermCode {
         match self {
             BuiltDict::Resident(dict) => dict.code_at(rank),
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             BuiltDict::Spilled(dict) => dict.code_at(rank),
         }
     }
@@ -210,7 +208,6 @@ impl BuiltDict {
     pub(crate) fn into_resident(self) -> Result<Arc<TermDictionary>> {
         match self {
             BuiltDict::Resident(dict) => Ok(dict),
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             BuiltDict::Spilled(dict) => dict.to_resident().map(Arc::new),
         }
     }

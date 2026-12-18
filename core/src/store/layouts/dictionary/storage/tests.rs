@@ -517,10 +517,6 @@ async fn unzoned_dict_child_point_reads_file_backed() {
     }
 }
 
-/// A build records whether every IRI is spelled `<`, its text, `>`: any
-/// `<` term that does not close (a lone `<`, an IRI cut short, text past
-/// the `>`) clears it, the terms around the IRIs never do, and a dictionary
-/// with no IRI has it.
 /// A dictionary past 2^32 terms (#224) finds each index's window by the
 /// same arithmetic: by a shift for uniform power-of-two windows, by a search
 /// of the starts for uneven ones.
@@ -536,6 +532,10 @@ fn chunk_starts_find_indices_past_u32_max() {
     assert_eq!(uneven.chunk_of(2), (0, 2));
 }
 
+/// A build records whether every IRI is spelled `<`, its text, `>`: any
+/// `<` term that does not close (a lone `<`, an IRI cut short, text past
+/// the `>`) clears it, the terms around the IRIs never do, and a dictionary
+/// with no IRI has it.
 #[test]
 fn a_build_records_whether_its_iris_are_bracketed() {
     let build = |extra: &[&str]| {
