@@ -570,6 +570,34 @@ pub(crate) fn run_order_row_ids(row_id_column: ArrayRef) -> Result<Buffer<RowId>
     Ok(ids)
 }
 
+/// The rows `runs` (ascending, disjoint) of a row-id column read through
+/// its probe into the base rows their ids name ([`base_row`]), in the
+/// column's order: those rows alone, a run a read, where a decode takes the
+/// column whole ([`run_order_row_ids`]). Ids past what a `usize` holds are
+/// refused.
+///
+/// [`base_row`]: super::base_row
+pub(crate) fn probed_row_ids(
+    probe: &vortex_rdf_encoded_search::SortedProbe<'_>,
+    runs: &[Range<u64>],
+) -> Result<Buffer<RowId>> {
+    let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+    observe!(RidsRead(len));
+    let mut ids = BufferMut::<RowId>::zeroed(len);
+    let mut at = 0;
+    for run in runs {
+        let rows = (run.end - run.start) as usize;
+        probe.read_into(run.start as usize, &mut ids.as_mut_slice()[at..at + rows]);
+        at += rows;
+    }
+    #[cfg(test)]
+    for id in ids.as_mut_slice() {
+        *id = super::base_row(*id);
+    }
+    check_all_addressable(&ids)?;
+    Ok(ids.freeze())
+}
+
 /// `ids`, unique row ids in any order, sorted ascending into a buffer of
 /// their own ([`sort_unique_ids`]).
 pub(super) fn sorted_copy(ids: &[RowId]) -> Result<Buffer<RowId>> {
