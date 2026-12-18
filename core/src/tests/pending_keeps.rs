@@ -805,3 +805,83 @@ async fn a_kept_views_capped_count_reads_only_up_to_its_cap() {
         assert_eq!(read, 0, "{residency}: after a run, nothing read");
     }
 }
+
+/// The events of a keep's work: a pass's consumed splits, compared pieces
+/// and tested parts, and a whole run of the waiting keeps.
+fn keep_work(rec: &Recorder) -> usize {
+    rec.count_where(|e| {
+        matches!(
+            e,
+            Event::SplitConsumed(_)
+                | Event::ResidualPiece(_)
+                | Event::KeepPassPart(_)
+                | Event::PendingKeepsRun(_)
+        )
+    })
+}
+
+/// A capped count whose pass reaches past the kept view's last row has
+/// tested every row: its rows are the waiting keeps' run, kept for the view
+/// and its clones, so no later read runs the keeps again. So whether a keep
+/// admitting no row leaves one is asked once, however often it is asked.
+#[tokio::test]
+async fn a_capped_count_that_tests_every_row_runs_the_keeps_once() {
+    let (_dir, stores) = kept_stores().await;
+    let p0 = iri("p0");
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let base = || matched_view(store, None, Some(&p0), None, None);
+        let sparse = [(QuadColumn::O, Keep::set([all[7][2]]))];
+        let expected = admitted(&row_list(&base().await).await, &sparse);
+        let n = expected.len();
+        let kept = fresh_kept(&base().await, &sparse).await;
+        let counted = kept.size_capped(n + 1).await.unwrap();
+        assert_eq!(counted, n, "{residency}: a cap past the last row");
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), n, "{residency}: size");
+        assert!(kept.clone().exists().await.unwrap(), "{residency}: exists");
+        assert_eq!(row_list(&kept).await, expected, "{residency}: rows");
+        assert_eq!(keep_work(&rec), 0, "{residency}: the keep ran again");
+
+        let none = [(QuadColumn::O, Keep::set([TermCode::MAX - 1]))];
+        let kept = fresh_kept(&base().await, &none).await;
+        assert!(!kept.exists().await.unwrap(), "{residency}: no row");
+        let rec = Recorder::start();
+        assert!(!kept.exists().await.unwrap(), "{residency}: asked again");
+        assert!(
+            !kept.clone().exists().await.unwrap(),
+            "{residency}: a clone"
+        );
+        assert_eq!(kept.size().await.unwrap(), 0, "{residency}: no row");
+        assert_eq!(keep_work(&rec), 0, "{residency}: the keep ran again");
+    }
+}
+
+/// A window whose pass reaches past the kept view's last row has tested
+/// every row: its rows are the waiting keeps' run, kept for the view and its
+/// clones, so no later read or window runs the keeps again.
+#[tokio::test]
+async fn a_window_that_tests_every_row_runs_the_keeps_once() {
+    let (_dir, stores) = kept_stores().await;
+    let p0 = iri("p0");
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let base = || matched_view(store, None, Some(&p0), None, None);
+        let sparse = [(QuadColumn::O, Keep::set([all[7][2]]))];
+        let expected = admitted(&row_list(&base().await).await, &sparse);
+        let n = expected.len();
+        assert!(n > 10, "{residency}: the keep holds more than a page");
+        let kept = fresh_kept(&base().await, &sparse).await;
+        let window = kept.window(1, n).await.unwrap();
+        assert_eq!(
+            row_list(&window).await,
+            expected[1..],
+            "{residency}: window"
+        );
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), n, "{residency}: size");
+        let page = kept.clone().window(0, 10).await.unwrap();
+        assert_eq!(row_list(&page).await, expected[..10], "{residency}: a page");
+        assert_eq!(keep_work(&rec), 0, "{residency}: the keep ran again");
+    }
+}

@@ -103,7 +103,10 @@ impl VortexRdfStore {
     /// The first `reach` rows of the view this view's waiting keeps leave,
     /// and none past them: one pass over its rows before the keeps, in base
     /// order, that stops once `reach` are kept ([`passed`](Self::passed)).
-    /// The empty view for no row, which reads nothing.
+    /// A pass that keeps fewer tested every row, so its rows are the keeps'
+    /// run: it is cached for the view and its clones, as a read that runs
+    /// them whole caches theirs. The empty view for no row, which reads
+    /// nothing.
     pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
         let unkept = self.without_pending_keeps();
         let Some(pending) = &self.pending_keeps else {
@@ -117,7 +120,17 @@ impl VortexRdfStore {
             .iter()
             .map(|(column, keep)| (*column, keep))
             .collect();
-        unkept.passed(&passes, reach).await
+        let reached = unkept.passed(&passes, reach).await?;
+        // Fewer kept rows than the pass reached for: it tested every row.
+        // A cell already set, or a run in flight, keeps its own.
+        if reached
+            .quads
+            .selection_count()?
+            .is_some_and(|rows| rows < reach)
+        {
+            let _ = pending.whole.set(reached.clone());
+        }
+        Ok(reached)
     }
 
     /// [`window`](Self::window) of this view when keeps wait on it, `None`

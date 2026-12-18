@@ -28,7 +28,8 @@
 //! A window of the view runs the waiting keeps only as far as its last row,
 //! a capped count only until it reaches its cap, in one pass that stops
 //! there, as a probe's keeps are passed; any other read runs them over every
-//! row first, once for the view and its clones.
+//! row first, once for the view and its clones, as does a window's or
+//! count's pass that keeps fewer rows than it reaches for.
 
 pub(crate) mod cost;
 #[cfg(feature = "file-io")]
@@ -265,7 +266,8 @@ impl VortexRdfStore {
     /// count only until it reaches its cap, in one pass over the rows in base
     /// order that stops there; any other read, and a partition into more than
     /// one view, runs them over every row first, in the order given, once for
-    /// the view and its clones. Until then
+    /// the view and its clones, as does a window's or count's pass that keeps
+    /// fewer rows than it reaches for. Until then
     /// [`view_statistics`](Self::view_statistics) bounds the rows by those
     /// before the keeps, with `pending_filter` set. A served view's keep runs
     /// when called. The paths below are those a keep takes when it runs.

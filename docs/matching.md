@@ -1483,7 +1483,9 @@ answer without a pass (a binary search, a location, point reads) narrows
 the rows beneath it at once, so the kept rows, in base order, are those the
 keeps leave run when called. A window of the view, or a capped
 count, runs the waiting keeps only as far as it reaches, in one pass, as a
-probe's kept read does (below); a window that cannot cut a row
+probe's kept read does (below); a pass that keeps fewer rows than it
+reaches for has tested every row, and its rows are kept as the keeps' run,
+as below. A window that cannot cut a row
 ([§15.2](#152-window-size_capped-exists)) is the view as it is, its keeps
 still waiting. Any other read (a count, a chunk stream, an export, a
 partition into more than one view, a chained match) runs them over every
