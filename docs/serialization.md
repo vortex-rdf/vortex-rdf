@@ -322,7 +322,7 @@ symbol table is trained on a sample any split of the terms draws identically
 string-layout build spells every rank of every row back into its term as it
 writes: the quad table's columns and its index children's. One batch keeps
 its sorted terms in memory for that; a build of several writes them to a
-block store instead ([`BlockStore`](../core/src/store/builders/batches/blocks.rs#L150)):
+block store instead ([`BlockStore`](../core/src/store/builders/batches/blocks.rs#L146)):
 the terms in rank order, 64 to a block (rank *r* in block *r* / 64), each
 block an FSST array compressed with the symbol table trained on the terms'
 sample, so a term decodes without its neighbours, and an index of where each block starts. The
@@ -569,11 +569,13 @@ term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
 FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/mod.rs#L397)):
 one symbol table is trained on a sample of the terms
-([`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L58)), and the
+([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L231);
+a build of several batches merges theirs,
+[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L137)), and the
 terms are compressed in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
 (65,536) terms, each window a self-contained FSST array. The sample is the
-distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L29),
+distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L37),
 up to 65,536 terms and 16 MiB of them: a set the build's batches draw
 identically however they split the terms, so the dictionary's bytes do not
 depend on its budget. A dictionary within both limits is its own sample,
