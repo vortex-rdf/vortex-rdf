@@ -40,15 +40,19 @@ impl VortexRdfStore {
         Ok(selection.len(self.quads.base_len()))
     }
 
-    /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
-    /// window's kept masks answer first; a pending file filter evaluates its
-    /// splits in file order and stops at the first that reaches the cap; a
-    /// selection that counts only as far as its limit
-    /// ([`ViewSelection::count_capped`]: an in-memory residual compare not
-    /// yet run, which walks its zones, or without zone classes its pieces, in
-    /// base row order, or a checked run) stops at the first that does; any
-    /// other view is counted whole ([`size`](Self::size)). Available on every
-    /// layout.
+    /// `min(size, limit)`, stopping once `limit` rows are known to exist.
+    /// Keeps waiting on the view ([`keep`](Self::keep)) are tested first, in
+    /// one pass over its rows in base order that stops once `limit` are kept
+    /// (a cap of every row, `usize::MAX`, runs them over every row instead,
+    /// once for the view and its clones, and counts their run, as does any
+    /// count once a read has run them). Otherwise a window's kept masks
+    /// answer first; a pending file filter evaluates its splits in file
+    /// order and stops at the first that reaches the cap; a selection that
+    /// counts only as far as its limit ([`ViewSelection::count_capped`]: an
+    /// in-memory residual compare not yet run, which walks its zones, or
+    /// without zone classes its pieces, in base row order, or a checked run)
+    /// stops at the first that does; any other view is counted whole
+    /// ([`size`](Self::size)). Available on every layout.
     ///
     /// [`ViewSelection::count_capped`]: crate::store::view::selection::ViewSelection::count_capped
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
@@ -77,7 +81,8 @@ impl VortexRdfStore {
     }
 
     /// Whether the view holds any quad: [`size_capped`](Self::size_capped) at
-    /// one, so a filtered file view reads only up to its first match.
+    /// one, so a filtered file view reads only up to its first match, and
+    /// keeps waiting on the view are tested only until they keep a row.
     pub async fn exists(&self) -> Result<bool> {
         Ok(self.size_capped(1).await? > 0)
     }
