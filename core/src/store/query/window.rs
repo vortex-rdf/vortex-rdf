@@ -76,16 +76,17 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<Self>> {
-        if self.has_pending_keeps() {
-            let resolved = self.resolved().await?;
-            return Box::pin(resolved.window(offset, limit)).await.map(Some);
-        }
         let t = debug::timer();
         if !self.window_may_cut(offset, limit)? {
             debug::step!(t, "[window] limit {limit} cuts no row: the view as it is");
             return Ok(None);
         }
         observe!(Window);
+        // Keeps that wait on the view run only as far as the window reaches.
+        if let Some(windowed) = self.pending_window(offset, limit).await? {
+            debug::step!(t, "[window] offset {offset} limit {limit} of waiting keeps");
+            return Ok(Some(windowed));
+        }
         // A served view's window is served too, in its index's order.
         if let Some(windowed) = self.served_window_in_memory(offset, limit)? {
             debug::step!(t, "[window] offset {offset} limit {limit} of a served run");

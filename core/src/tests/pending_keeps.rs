@@ -7,8 +7,11 @@ use std::num::NonZeroUsize;
 
 use oxrdfio::RdfFormat;
 
-use super::kept_passes::{admitted, kept_quads, kept_stores};
+use super::kept_passes::{
+    ROWS, SPLIT_ROWS, admitted, consumed_ranges, kept_quads, kept_stores, pieces_and_parts,
+};
 use super::*;
+use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::{CodePattern, Keep, Probe, QuadColumn, QuadRows};
 
 /// The keep cases over rows `all`, in base order, each beside its name: a
@@ -511,5 +514,203 @@ async fn a_subject_set_beside_a_waiting_keep_is_located_in_the_base() {
             assert_eq!(want, [in_base[0], in_base[500]], "{tag}");
             assert_eq!(row_list(&kept).await, want, "{tag}: the rows");
         }
+    }
+}
+
+/// Every window of a kept view holds the whole kept view's rows from its
+/// offset, as many as its limit reaches, in their order, and counts them: in
+/// every residency, on both base views, for every keep case, and for windows
+/// of no row, within the kept rows, reaching their last row or past it, from
+/// past their last row, and whose reach overflows; a window of a window too.
+#[tokio::test]
+async fn windows_of_a_kept_view_are_slices_of_the_whole_kept_view() {
+    let (_dir, stores) = kept_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        for (base_name, base) in base_views(store).await {
+            for (case, keeps) in view_keep_cases(&all) {
+                let what = format!("{residency}, {base_name}, {case}");
+                let whole = row_list(&fresh_kept(&base, &keeps).await).await;
+                let n = whole.len();
+                for (offset, limit) in [
+                    (0, 0),
+                    (0, 1),
+                    (0, 10),
+                    (7, 10),
+                    (0, n),
+                    (0, n + 1),
+                    (n.saturating_sub(3), 10),
+                    (n + 5, 10),
+                    (1, usize::MAX),
+                    (usize::MAX, 1),
+                ] {
+                    let what = format!("{what}: offset {offset}, limit {limit}");
+                    let slice = &whole[offset.min(n)..offset.saturating_add(limit).min(n)];
+                    let kept = fresh_kept(&base, &keeps).await;
+                    let windowed = kept.window(offset, limit).await.unwrap();
+                    assert_eq!(row_list(&windowed).await, slice, "{what}: rows");
+                    let kept = fresh_kept(&base, &keeps).await;
+                    let windowed = kept.window(offset, limit).await.unwrap();
+                    assert_eq!(windowed.size().await.unwrap(), slice.len(), "{what}: size");
+                }
+                let kept = fresh_kept(&base, &keeps).await;
+                let twice = kept.window(2, 20).await.unwrap();
+                let twice = twice.window(3, 5).await.unwrap();
+                assert_eq!(
+                    row_list(&twice).await,
+                    &whole[5.min(n)..10.min(n)],
+                    "{what}: a window of a window"
+                );
+            }
+        }
+    }
+}
+
+/// On file a window of a view whose keep waits runs the keep's pass over
+/// the splits in file order, only up to its last row: of `p0`'s rows kept to
+/// `"o7"`, whose tenth is row 1,407, ten rows read the first zone, a window
+/// of one row more than they hold reads every piece, and one of no row reads
+/// none, whatever its offset. The keep itself reads nothing.
+#[tokio::test]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "the consumed pieces are a list of ranges, and some cases hold just one"
+)]
+async fn a_kept_views_window_on_file_reads_only_the_splits_up_to_its_last_row() {
+    let (_dir, stores) = kept_stores().await;
+    let (_, store) = stores.iter().find(|(name, _)| *name == "on file").unwrap();
+    let all = row_list(store).await;
+    let sparse = [(QuadColumn::O, Keep::set([all[7][2]]))];
+    let p0 = iri("p0");
+    let base = || matched_view(store, None, Some(&p0), None, None);
+    let whole = row_list(&fresh_kept(&base().await, &sparse).await).await;
+    let n = whole.len();
+    let (zone, split, rows) = (ZONE_ROWS as u64, SPLIT_ROWS as u64, ROWS as u64);
+    let unkept = base().await;
+    let mut rec = Recorder::start();
+    let kept = fresh_kept(&unkept, &sparse).await;
+    let ten = kept.window(0, 10).await.unwrap();
+    assert_eq!(row_list(&ten).await, &whole[..10], "ten rows");
+    assert_eq!(consumed_ranges(&mut rec), [0..zone], "ten rows");
+    let past = kept.window(0, n + 1).await.unwrap();
+    assert_eq!(row_list(&past).await, whole, "past the last row");
+    assert_eq!(
+        consumed_ranges(&mut rec),
+        [0..zone, zone..split, split..2 * split, 2 * split..rows],
+        "past the last row"
+    );
+    for offset in [0, 7] {
+        let what = format!("no row from row {offset}");
+        let none = kept.window(offset, 0).await.unwrap();
+        assert!(row_list(&none).await.is_empty(), "{what}");
+        assert_eq!(
+            consumed_ranges(&mut rec),
+            Vec::<std::ops::Range<u64>>::new(),
+            "{what}"
+        );
+    }
+}
+
+/// In memory a window of a view whose keep waits runs the keep's pass over
+/// the view's pending compare part by part, only up to its last row: of
+/// `p0`'s rows kept to `"o7"`, ten rows compare the first piece with zones
+/// off and the first zone with them on, a window of one row more than they
+/// hold compares every piece, and one of no row compares none, whatever its
+/// offset. Each read keeps a fresh match, its compare not yet run.
+#[tokio::test]
+async fn a_kept_views_window_in_memory_compares_only_the_parts_up_to_its_last_row() {
+    use crate::store::test_hooks::ForcedZones;
+
+    let (_dir, stores) = kept_stores().await;
+    let zone = ZONE_ROWS;
+    let p0 = iri("p0");
+    for residency in ["built in memory", "read into memory"] {
+        let (_, store) = stores.iter().find(|(name, _)| *name == residency).unwrap();
+        let all = row_list(store).await;
+        let sparse = [(QuadColumn::O, Keep::set([all[7][2]]))];
+        let base = || matched_view(store, None, Some(&p0), None, None);
+        let whole = row_list(&fresh_kept(&base().await, &sparse).await).await;
+        let n = whole.len();
+        {
+            let _zones = ForcedZones::set(false);
+            let what = format!("{residency}, zones off");
+            let unkept = base().await;
+            let mut rec = Recorder::start();
+            let ten = fresh_kept(&unkept, &sparse)
+                .await
+                .window(0, 10)
+                .await
+                .unwrap();
+            assert_eq!(row_list(&ten).await, &whole[..10], "{what}: ten rows");
+            let (pieces, parts) = pieces_and_parts(&mut rec);
+            assert_eq!((pieces, parts.len()), (vec![zone], 1), "{what}: ten rows");
+            for offset in [0, 7] {
+                let what = format!("{what}: no row from row {offset}");
+                let unkept = base().await;
+                rec.take();
+                let none = fresh_kept(&unkept, &sparse).await.window(offset, 0).await;
+                assert!(row_list(&none.unwrap()).await.is_empty(), "{what}");
+                assert_eq!(pieces_and_parts(&mut rec), (vec![], vec![]), "{what}");
+            }
+            let unkept = base().await;
+            rec.take();
+            let past = fresh_kept(&unkept, &sparse).await.window(0, n + 1).await;
+            assert_eq!(
+                row_list(&past.unwrap()).await,
+                whole,
+                "{what}: past the last"
+            );
+            let (pieces, parts) = pieces_and_parts(&mut rec);
+            assert_eq!(
+                (pieces, parts.len()),
+                (vec![zone, 4 * zone, ROWS - 5 * zone], 3),
+                "{what}: past the last"
+            );
+        }
+        {
+            let _zones = ForcedZones::set(true);
+            let what = format!("{residency}, zones on");
+            let unkept = base().await;
+            let rec = Recorder::start();
+            let ten = fresh_kept(&unkept, &sparse)
+                .await
+                .window(0, 10)
+                .await
+                .unwrap();
+            assert_eq!(row_list(&ten).await, &whole[..10], "{what}: ten rows");
+            let compared: u64 = rec.rows(|e| match e {
+                Event::ResidualCompared(rows) => Some(*rows),
+                _ => None,
+            });
+            assert_eq!(compared, zone as u64, "{what}: ten rows compared");
+        }
+    }
+}
+
+/// A window that cannot cut a row of a view whose keep waits (no offset, a
+/// limit past every row) is the view as it is: its keep still waits, run by
+/// nothing until a read, which reads the whole kept view. In every
+/// residency.
+#[tokio::test]
+async fn a_kept_views_window_that_cannot_cut_leaves_its_keep_waiting() {
+    let (_dir, stores) = kept_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let keeps = [dense_keep(&all)];
+        let whole = row_list(&fresh_kept(store, &keeps).await).await;
+        let kept = fresh_kept(store, &keeps).await;
+        let rec = Recorder::start();
+        let windowed = kept.window(0, usize::MAX).await.unwrap();
+        assert!(
+            windowed.view_statistics().pending_filter,
+            "{residency}: the keep waits"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::PendingKeepsRun(_))),
+            0,
+            "{residency}: not run"
+        );
+        assert_eq!(rec.count_where(reads_rows), 0, "{residency}: nothing read");
+        assert_eq!(row_list(&windowed).await, whole, "{residency}: the rows");
     }
 }

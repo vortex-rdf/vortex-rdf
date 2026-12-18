@@ -100,6 +100,54 @@ impl VortexRdfStore {
         self.pending_keeps.as_ref()?.whole.get()
     }
 
+    /// The first `reach` rows of the view this view's waiting keeps leave,
+    /// and none past them: one pass over its rows before the keeps, in base
+    /// order, that stops once `reach` are kept ([`passed`](Self::passed)).
+    /// The empty view for no row, which reads nothing.
+    pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
+        let unkept = self.without_pending_keeps();
+        let Some(pending) = &self.pending_keeps else {
+            return Ok(unkept);
+        };
+        if reach == 0 {
+            return Ok(unkept.empty_view());
+        }
+        let passes: Vec<(QuadColumn, &Keep)> = pending
+            .keeps
+            .iter()
+            .map(|(column, keep)| (*column, keep))
+            .collect();
+        unkept.passed(&passes, reach).await
+    }
+
+    /// [`window`](Self::window) of this view when keeps wait on it, `None`
+    /// when none does. A window of no row reads nothing. One that reaches
+    /// every row (its `offset + limit` saturating), or of a view whose keeps
+    /// a read has run, is the window of their run, run over every row and
+    /// cached for the view and its clones. Any other is the window of the
+    /// kept view's first `offset + limit` rows
+    /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass stops
+    /// at its last row.
+    pub(in crate::store) async fn pending_window(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Self>> {
+        if !self.has_pending_keeps() {
+            return Ok(None);
+        }
+        if limit == 0 {
+            return Ok(Some(self.empty_view()));
+        }
+        let reach = offset.saturating_add(limit);
+        if reach == usize::MAX || self.resolved_if_run().is_some() {
+            let run = self.resolved().await?;
+            return Box::pin(run.window(offset, limit)).await.map(Some);
+        }
+        let reached = self.pending_reaching(reach).await?;
+        Box::pin(reached.window(offset, limit)).await.map(Some)
+    }
+
     /// This view's waiting keeps run over its every row, in order: the view
     /// they leave, in base order, with no keep waiting.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
