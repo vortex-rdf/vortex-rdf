@@ -17,9 +17,9 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L87), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L158), [`index_components`](../core/src/store/read/metadata.rs#L230), [`partitions`](../core/src/store/query/partitions.rs#L27) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L149)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) (from [`dict_reader`](../core/src/store/mod.rs#L149)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L145), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L275) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L145), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L276) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
 
 ---
@@ -220,7 +220,10 @@ ascending subsets of the candidate codes: a candidate is decided only where
 the native rule is certain
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)),
 and one in neither set fails. An engine keeps `passed` (as a `keep`),
-evaluates `undecided` itself, and drops the rest.
+evaluates `undecided` itself, and drops the rest. A `FILTER` holding several
+conjuncts on one variable, such as the two bounds of a range, is one
+predicate (`TermPredicate::All`; Python's `filter_codes_all` over
+`TermPredicate`s), which reads each candidate once for all of them.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the codes a
@@ -383,7 +386,7 @@ count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) decodes.
 That is the file's base alone: a view's narrowing and tombstones live in
 the store, and its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion

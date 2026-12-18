@@ -656,6 +656,132 @@ fn lexical_forms_are_read_unescaped() {
 }
 
 #[test]
+fn canonical_integers_take_the_fast_path() {
+    let five = Number::parse("5").expect("integer constant");
+    let eighteen = "9".repeat(18);
+    for spelling in [
+        typed("5", INT),
+        typed("-0", INT),
+        typed("+007", INT),
+        typed(&eighteen, INT),
+        typed(&format!("-{eighteen}"), INT),
+    ] {
+        assert!(
+            five.compare_integer_spelling(NumOp::Lt, &spelling)
+                .is_some(),
+            "{spelling}"
+        );
+    }
+    for spelling in [
+        typed(&"1".repeat(19), INT),
+        typed("5", &format!("{XSD}int")),
+        typed("5.0", DEC),
+        typed("\\u0035", INT),
+        typed(" 5", INT),
+        typed("", INT),
+        typed("-", INT),
+        "\"5\"".to_owned(),
+        "\"5\"@en".to_owned(),
+    ] {
+        assert_eq!(
+            five.compare_integer_spelling(NumOp::Lt, &spelling),
+            None,
+            "{spelling}"
+        );
+    }
+    // Only an integer constant within 64 bits.
+    for constant in ["1.5", "1e2", "1180591620717411303424"] {
+        let number = Number::parse(constant).expect("numeric constant");
+        assert_eq!(
+            number.compare_integer_spelling(NumOp::Lt, &typed("5", INT)),
+            None,
+            "{constant}"
+        );
+    }
+}
+
+#[test]
+fn the_fast_path_agrees_with_the_general_one() {
+    // The first 14 are spellings the fast path reads.
+    let lexicals = [
+        "0",
+        "+0",
+        "-0",
+        "5",
+        "+5",
+        "-3",
+        "007",
+        "-007",
+        "4",
+        "6",
+        "-4",
+        "-2",
+        "999999999999999999",
+        "-999999999999999999",
+        "1000000000000000000",
+        "-1000000000000000000",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "",
+        "-",
+        "+",
+        "+-5",
+        "5.0",
+        " 5",
+        "5 ",
+        "\\u0035",
+        "0x5",
+    ];
+    let mut spellings: Vec<String> = lexicals.iter().map(|lex| typed(lex, INT)).collect();
+    spellings.extend([
+        typed("5", &format!("{XSD}int")),
+        typed("5", DEC),
+        typed("5", DBL),
+        "\"5\"".to_owned(),
+    ]);
+    // The first 7 are integers within 64 bits, which the fast path takes.
+    let constants = [
+        "0",
+        "5",
+        "-3",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "1000000000000000000",
+        "999999999999999999",
+        "1.5",
+        "1e2",
+        "1180591620717411303424",
+    ];
+    let ops = [
+        NumOp::Lt,
+        NumOp::Le,
+        NumOp::Gt,
+        NumOp::Ge,
+        NumOp::Eq,
+        NumOp::Ne,
+    ];
+    let mut answered = 0;
+    for constant in constants {
+        let number = Number::parse(constant).expect("numeric constant");
+        for op in ops {
+            for spelling in &spellings {
+                let general = on_literal(Kind::Literal, spelling, |lit| number.compare(op, lit));
+                if let Some(fast) = number.compare_integer_spelling(op, spelling) {
+                    answered += 1;
+                    assert_eq!(fast, general, "{spelling} {op:?} {constant}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        answered,
+        14 * 7 * ops.len(),
+        "the spellings and constants it takes"
+    );
+}
+
+#[test]
 fn kind_verdicts_agree_with_eval() {
     let kinds = KindRanges {
         start: 0,
@@ -871,6 +997,196 @@ fn as_str_kind_verdicts_agree_with_eval() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// The members the conjunction tests combine: numeric comparisons (one
+/// passing IRIs, the others failing them), a kind, a language tag, a
+/// datatype and a regex outside the decided subset.
+fn conjunction_members() -> Vec<TermPredicate> {
+    vec![
+        p("num_lt", "10"),
+        p("num_gt", "5"),
+        p("num_ne", "5"),
+        p("is_iri", ""),
+        p("lang", "en"),
+        p("datatype", INT),
+        p("regex", "(?=h)"),
+    ]
+}
+
+/// The three-valued conjunction of `verdicts`: false when one is, else
+/// undecided when one is, else true.
+fn conjunction(verdicts: impl IntoIterator<Item = Verdict>) -> Verdict {
+    verdicts
+        .into_iter()
+        .fold(Verdict::True, |acc, verdict| match (acc, verdict) {
+            (Verdict::False, _) | (_, Verdict::False) => Verdict::False,
+            (Verdict::Unknown, _) | (_, Verdict::Unknown) => Verdict::Unknown,
+            (Verdict::True, Verdict::True) => Verdict::True,
+        })
+}
+
+#[test]
+fn all_is_the_three_valued_conjunction() {
+    let members = conjunction_members();
+    let mut corpus: Vec<String> = ["3", "5", "7", "12", "99999999999999999999", "x"]
+        .iter()
+        .map(|lex| typed(lex, INT))
+        .collect();
+    corpus.extend([
+        typed("7.5", DEC),
+        "\"a\"".to_owned(),
+        "\"h\"@en".to_owned(),
+        "\"a\"@fr".to_owned(),
+        "<http://x>".to_owned(),
+        "_:b".to_owned(),
+        String::new(),
+    ]);
+    let mut seen = Vec::new();
+    for a in &members {
+        for b in &members {
+            let pair = TermPredicate::All(vec![a.clone(), b.clone()]);
+            for spelling in &corpus {
+                let got = pair.eval(spelling);
+                let want = conjunction([a.eval(spelling), b.eval(spelling)]);
+                assert_eq!(got, want, "{pair} on {spelling:?}");
+                if !seen.contains(&got) {
+                    seen.push(got);
+                }
+            }
+            for c in &members {
+                let flat = TermPredicate::All(vec![a.clone(), b.clone(), c.clone()]);
+                let nested = TermPredicate::All(vec![pair.clone(), c.clone()]);
+                for spelling in &corpus {
+                    let want = conjunction([a, b, c].map(|m| m.eval(spelling)));
+                    assert_eq!(flat.eval(spelling), want, "{flat} on {spelling:?}");
+                    assert_eq!(nested.eval(spelling), want, "{nested} on {spelling:?}");
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3, "the corpus reaches every verdict: {seen:?}");
+    // The empty conjunction holds on every term; no predicate speaks of the
+    // default graph's name.
+    let empty = TermPredicate::All(Vec::new());
+    for spelling in &corpus {
+        let want = if spelling.is_empty() {
+            Verdict::Unknown
+        } else {
+            Verdict::True
+        };
+        assert_eq!(empty.eval(spelling), want, "all() on {spelling:?}");
+    }
+}
+
+#[test]
+fn all_kind_verdicts_agree_with_eval() {
+    let kinds = KindRanges {
+        start: 0,
+        default_graph: Some(0),
+        literals: 1..3,
+        iris: 3..4,
+        blanks: 4..5,
+        len: 5,
+    };
+    let spellings = [
+        "",
+        "\"a\"",
+        "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "<http://x>",
+        "_:b",
+    ];
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    let prefix = TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap();
+    let mut members = conjunction_members();
+    members.extend([prefix.clone(), p("is_blank", "")]);
+    for a in &members {
+        for b in &members {
+            let pair = TermPredicate::All(vec![a.clone(), b.clone()]);
+            for (code, spelling) in spellings.iter().enumerate() {
+                if let Some(verdict) = pair.kind_verdict(kinds.kind_of_code(code as TermCode)) {
+                    assert_eq!(verdict, pair.eval(spelling), "{pair} on {spelling}");
+                }
+            }
+        }
+    }
+    // A member failing a kind fails the conjunction there; members all
+    // decided by the kind decide it; any member reading the spelling reads
+    // it. A `STR()` prefix's code range decides no conjunction.
+    let all = |members: &[&TermPredicate]| {
+        TermPredicate::All(members.iter().map(|&m| m.clone()).collect())
+    };
+    let (num_lt, num_ne, is_iri) = (p("num_lt", "5"), p("num_ne", "5"), p("is_iri", ""));
+    for (conjunction, kind, want) in [
+        (
+            all(&[&is_iri, &num_lt]),
+            Kind::Literal,
+            Some(Verdict::False),
+        ),
+        (all(&[&num_ne, &is_iri]), Kind::Iri, Some(Verdict::True)),
+        (all(&[&num_ne, &num_lt]), Kind::Iri, Some(Verdict::False)),
+        (all(&[&is_iri, &prefix]), Kind::Iri, None),
+        (
+            all(&[&p("is_blank", ""), &prefix]),
+            Kind::Blank,
+            Some(Verdict::Unknown),
+        ),
+        (all(&[&num_lt]), Kind::Literal, None),
+        (all(&[]), Kind::Literal, Some(Verdict::True)),
+        (all(&[]), Kind::Other, Some(Verdict::Unknown)),
+    ] {
+        assert_eq!(
+            conjunction.kind_verdict(kind),
+            want,
+            "{conjunction} on {kind:?}"
+        );
+    }
+    assert_eq!(all(&[&prefix]).iri_prefix(), None);
+}
+
+#[test]
+fn all_displays_its_members() {
+    let pair = TermPredicate::All(vec![p("num_lt", "10"), p("is_iri", "")]);
+    assert_eq!(
+        pair.to_string(),
+        format!("all(num_lt(\"10\"^^<{INT}>), is_iri)")
+    );
+}
+
+#[test]
+fn code_kind_verdicts_are_each_codes_kind_verdict() {
+    // Every kind, the default graph's code and the gaps between the ranges.
+    let kinds = KindRanges {
+        start: 0,
+        default_graph: Some(0),
+        literals: 1..3,
+        iris: 4..6,
+        blanks: 7..8,
+        len: 9,
+    };
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    let mut predicates = conjunction_members();
+    predicates.extend([
+        TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap(),
+        p("is_literal", ""),
+        p("is_blank", ""),
+    ]);
+    predicates.push(TermPredicate::All(predicates.clone()));
+    predicates.push(TermPredicate::All(vec![p("num_ne", "5"), p("lang", "en")]));
+    predicates.push(TermPredicate::All(vec![]));
+    for predicate in &predicates {
+        let verdict_of = predicate.code_kind_verdicts(&kinds);
+        for code in kinds.start..kinds.len {
+            let want = predicate.kind_verdict(kinds.kind_of_code(code));
+            assert_eq!(verdict_of(code), want, "{predicate} on code {code}");
         }
     }
 }
