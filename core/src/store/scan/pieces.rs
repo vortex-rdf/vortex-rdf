@@ -4,8 +4,10 @@
 //! fold after a piece of about their size, and a fold that runs to the end
 //! takes a handful of pieces. A file filter's early-exit fold evaluates its
 //! splits in them (`file_filter`), a residual compare left pending compares
-//! its selection in them (`view::pending`), and a window of an unlocated
-//! served file run's first rows reads the run in them (`serve::file`).
+//! its selection in them (`view::pending`), or in runs of its zones that grow
+//! alike in the rows they read ([`growing_runs`]), and a window of an
+//! unlocated served file run's first rows reads the run in them
+//! (`serve::file`).
 
 use std::ops::Range;
 
@@ -46,9 +48,65 @@ pub(crate) fn growing_pieces(
     })
 }
 
+/// `parts` (adjacent and ascending, each beside the rows a read of it reads)
+/// joined into runs that grow in what they read: the first reads at most
+/// `first` rows and each later one at most [`PIECE_GROWTH`] times as many as
+/// the one before may, each run taking the next part that reads a row and
+/// then every such part after it that fits. A run spans the parts between
+/// its first and its last, those that read no row included, and no run
+/// holds the parts before or after them, so a read walks past them once;
+/// and a run's first part that reads fewer rows than a whole part (a partial
+/// zone) is a run alone when the next would not fit, so a read it fills
+/// stops there.
+pub(crate) fn growing_runs(
+    parts: impl IntoIterator<Item = (Range<u64>, u64)>,
+    first: u64,
+) -> impl Iterator<Item = Range<u64>> {
+    let mut parts = parts.into_iter().filter(|&(_, reads)| reads > 0).peekable();
+    let mut size = first;
+    std::iter::from_fn(move || {
+        let (mut run, mut read) = parts.next()?;
+        while let Some((rows, reads)) = parts.next_if(|&(_, reads)| read + reads <= size) {
+            run.end = rows.end;
+            read += reads;
+        }
+        size = size.saturating_mul(PIECE_GROWTH);
+        Some(run)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs grow fourfold in the rows they may read, from the first run's:
+    /// one run of a part's rows, then four parts, then the rest. Parts that
+    /// read no row lie in a run only between two that read, so two of them
+    /// before the first part that reads leave the first run that part
+    /// alone; parts reading less than a run's size join while they fit in
+    /// it; and a first part reading fewer rows than the next is a run alone
+    /// when both would not fit.
+    #[test]
+    fn runs_grow_fourfold_in_the_rows_they_read() {
+        let runs = |parts: &[(Range<u64>, u64)]| {
+            growing_runs(parts.iter().cloned(), 10).collect::<Vec<_>>()
+        };
+        assert_eq!(runs(&[]), []);
+        let even: Vec<_> = (0..10).map(|i| (i * 10..i * 10 + 10, 10)).collect();
+        assert_eq!(runs(&even), [0..10, 10..50, 50..100]);
+        let late = [
+            (0..10, 0),
+            (10..20, 0),
+            (20..30, 10),
+            (30..40, 10),
+            (40..50, 0),
+            (50..60, 10),
+        ];
+        assert_eq!(runs(&late), [20..30, 30..60]);
+        assert_eq!(runs(&[(0..5, 5), (5..10, 5), (10..15, 5)]), [0..10, 10..15]);
+        let partial = [(0..3, 3), (3..13, 10), (13..23, 10)];
+        assert_eq!(runs(&partial), [0..3, 3..23]);
+    }
 
     /// The pieces start at the first piece's rows and grow fourfold, none
     /// crossing a range's end, the growth carried from range to range, so

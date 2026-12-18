@@ -243,6 +243,79 @@ async fn residual_windows_jump_by_zone_counts() {
     );
 }
 
+/// `(? ? ? g5)` on `Graphs::Seventeen` in memory: every zone holds seventeen
+/// graphs row by row, more than the zones record, so every zone is mixed and
+/// a seventeenth of its rows match. A window reads the zones in growing
+/// runs, compared one at a time, a zone's rows first and four times as many
+/// each after, and counts none of them first: a window its matches never
+/// fill takes three compares, and one the first zone fills compares that
+/// zone alone. A window with an offset counts the zones before it on their
+/// encoding, the zone holding its first match too, then reads from that
+/// zone in growing runs again. Each answers as with zones off.
+#[tokio::test]
+async fn residual_windows_compare_growing_runs() {
+    let store = built_store(
+        zone_quads(Graphs::Seventeen),
+        LayoutStrategy::Dictionary,
+        vec![],
+    )
+    .await;
+    let g5 = code_of(&store, "<http://example.org/g5>").await;
+    let pattern = crate::CodePattern::new(None, None, None, Some(g5));
+    let (rows, zone) = (2 * RUN as u64, ZONE_ROWS as u64);
+    // Each run's 40,000 rows hold graph 5 on every seventeenth row from
+    // its fifth: 482 rows in its first zone, 1,446 in three and 1,928 in
+    // four. Both runs hold 4,706 of them, too few to fill 5,000 rows.
+    for (offset, limit, counted, compared) in [
+        (0, 5_000, 0, vec![zone, 4 * zone, rows - 5 * zone]),
+        (0, 10, 0, vec![zone]),
+        (1_500, 5_000, 4, vec![zone, 4 * zone, rows - 8 * zone]),
+    ] {
+        let tag = format!("the window {offset}..+{limit}");
+        let window = || async {
+            code_rows::<4>(
+                &store
+                    .probe_codes(&Probe::from(pattern).window(offset, Some(limit)))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (_, rec) = zones_agree(&tag, window).await;
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::ZoneCounted(_) | Event::ZoneRecorded(_))),
+            counted,
+            "{tag}: the zones counted"
+        );
+        assert_eq!(compared_rows(&rec), compared, "{tag}: the runs compared");
+    }
+}
+
+/// `(? ? ? g2)` on `Graphs::Long` in memory: the first two zones hold graph
+/// 1 alone and the third holds graph 2 from its middle, so a ten-row window
+/// skips the first two, read free, and compares the third alone: a zone
+/// with no row to read adds nothing to the run that reads it.
+#[tokio::test]
+async fn residual_window_runs_grow_by_the_rows_they_read() {
+    let store = built_store(zone_quads(Graphs::Long), LayoutStrategy::Dictionary, vec![]).await;
+    let g2 = code_of(&store, "<http://example.org/g2>").await;
+    let pattern = crate::CodePattern::new(None, None, None, Some(g2));
+    let window = || async {
+        code_rows::<4>(
+            &store
+                .probe_codes(&Probe::from(pattern).window(0, Some(10)))
+                .await
+                .unwrap(),
+        )
+    };
+    let (rows, rec) = zones_agree("the window", window).await;
+    assert_eq!(rows.len(), 10);
+    assert_eq!(
+        compared_rows(&rec),
+        [ZONE_ROWS as u64],
+        "the third zone compared alone"
+    );
+}
+
 /// [`ROWS`]-free fixture of six zones: quads `(s{i:06}, p{i % 3}, "o{i % 50}",
 /// graph(i))` in row order.
 fn six_zones(graph: impl Fn(usize) -> GraphName) -> Vec<Quad> {
