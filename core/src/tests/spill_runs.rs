@@ -67,9 +67,11 @@ async fn store_bytes(
 
 /// A build that spills (24 runs of five quads, 12 of each index family)
 /// writes the same store as one that never does, whether its ranks spill
-/// in four bytes or in eight, and whether its merges open all of its runs
-/// or two at a time (the runs past two pre-merged), under every layout and
-/// index set.
+/// in four bytes or in eight, and whether its merges open all of its runs,
+/// seven at a time (passes of seven, seven and six quad runs, one of six
+/// runs a family, so each last merge reads spilled and pre-merged runs
+/// together) or two at a time (the runs past two pre-merged), under every
+/// layout and index set.
 #[tokio::test]
 async fn files_are_the_same_whatever_the_rank_width_and_fan_in() {
     let unspilled = BuildSizes {
@@ -80,7 +82,7 @@ async fn files_are_the_same_whatever_the_rank_width_and_fan_in() {
     for layout in LAYOUTS {
         for indexes in index_sets() {
             let want = store_bytes(spill_quads(), layout, indexes.clone(), unspilled).await;
-            for fan_in in [DEFAULT_FAN_IN, 2] {
+            for fan_in in [DEFAULT_FAN_IN, 7, 2] {
                 let spilled = BuildSizes {
                     chunk_rows: 16,
                     run_rows: 5,
