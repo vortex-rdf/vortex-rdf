@@ -53,7 +53,7 @@ A builder hands these back in one of two shapes
 |---|---|---|---|
 | CLI | `vortex-rdf-cli serialize -i in.ttl -o out.vortex [--layout <default\|typed-object\|dictionary>] [--indexes secondary-by-copy] [--indexes secondary-by-reference] [-f <format>]` (`--layout` defaults to `dictionary`; [`SerializeArgs`](../cli/src/main.rs#L33)) | out-of-core | file |
 | Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write.rs#L136) / [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L48) | out-of-core | file / any `VortexWrite` |
-| Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L67), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L63) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L113) to name the builder | either | in-memory store |
+| Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L67), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L64) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L113) to name the builder | either | in-memory store |
 | Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L109) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
 | Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L271) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
@@ -199,7 +199,7 @@ looked up without a copy and only a new term is copied in.
 
 ## 6. Pipeline B — sorted out of core
 
-[`SortedStreamBuilder`](../core/src/store/builders/sorted_stream.rs#L60) is an
+[`SortedStreamBuilder`](../core/src/store/builders/sorted_stream.rs#L61) is an
 external merge sort over term ids: peak memory is bounded by the dataset's
 distinct terms plus a run buffer and a chunk, not by the dataset, and the
 spill holds each quad once, as 16 bytes.
@@ -287,7 +287,7 @@ to 128 runs (about 134 million quads at the default run size) pays nothing;
 one of 128² runs (about 17 billion quads) passes over its quads once more.
 
 **Phase 3 — emission.** Without indexes the merge is lazy
-([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L233)):
+([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L234)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
@@ -332,9 +332,10 @@ The spill peaks at the end of the first merge, when the quad runs and every
 index run exist at once: 16 bytes a quad, plus 24 for the reference index and
 40 for the copy index (40 and 72 with eight-byte ranks; plus 8 bytes a run).
 A build of more than 128 runs adds to that: a pre-merge pass keeps its new run
-beside its inputs until it ends, up to 128 runs' worth, and an entry in a
-pre-merged run takes 4 bytes more, its row id whole. A record cut off partway,
-or an id or rank past its table, is a `Deserialization` error.
+beside its inputs until it ends, up to 128 runs' worth, and a pre-merged run
+holds a quad in 32 bytes with eight-byte ranks and an entry in 4 bytes more,
+its row id whole. A record cut off partway, or an id or rank past its table, is
+a `Deserialization` error.
 
 A build that writes a file names the directory after
 that file (where the links at its path end), `.<file name>.spill-<uuid>`
@@ -344,7 +345,7 @@ to; a build with no output path (an in-memory store, or
 [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L48) into a caller's
 writer), or one whose file name would make the directory's name longer than
 255 bytes, uses `.vortex-rdf.spill-<uuid>`. The parent directory is resolved in
-this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L104)):
+this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L115)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
 [`quads_stream_to_vortex_file`](../core/src/io/write.rs#L136) and so the CLI
@@ -356,7 +357,7 @@ fails reports the directory it failed in and suggests setting
 `VORTEX_RDF_SPILL_DIR` to a directory with more room (the volume or a quota is
 full) or to a writable directory (any other failure). A run a merge cannot
 open for want of file descriptors
-([`spill_open_error`](../core/src/store/builders/spill.rs#L52)) says that a
+([`spill_open_error`](../core/src/store/builders/spill.rs#L57)) says that a
 merge opens up to 128 runs at once and suggests raising the open-file limit
 (`ulimit -n`).
 

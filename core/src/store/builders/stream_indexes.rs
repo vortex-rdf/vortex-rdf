@@ -1,6 +1,6 @@
 //! The index side of the out-of-core build: each requested family's
 //! `(term ranks, row id)` entries spilled as the quad merge assigns row ids,
-//! then streamed off their own merger as native components beside the quad
+//! then streamed off their own merger as native components after the quad
 //! chunks, each rank spelled as the layout's term (a dictionary code, or the
 //! term's string) only as a child chunk is built. A family's merger opens at
 //! its child's first pull, so its runs are read only while that child is

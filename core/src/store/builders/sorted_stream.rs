@@ -55,8 +55,9 @@ use vortex_array::dtype::DType;
 /// With any secondary index requested, a first merge assigns the row ids
 /// while each index family's `(ranks, row id)` entries are spilled as sorted
 /// runs; the quad chunks then come off a second merge over the same runs,
-/// beside each family's child streaming off its own merger. Without indexes
-/// one lazy merge pass emits chunks as the consumer polls.
+/// and after them each family's child off its own merger, one family at a
+/// time. Without indexes one lazy merge pass emits chunks as the consumer
+/// polls.
 pub struct SortedStreamBuilder;
 
 impl VortexArrayBuilder for SortedStreamBuilder {
