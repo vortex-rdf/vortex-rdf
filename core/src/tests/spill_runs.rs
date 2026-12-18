@@ -143,3 +143,54 @@ async fn a_build_reads_at_most_fan_in_runs_at_once() {
     assert!(merges.contains(&2), "{merges:?}");
     assert!(merges.iter().all(|&runs| runs <= 2), "{merges:?}");
 }
+
+/// A family whose runs are gone when its turn to be written comes fails the
+/// write with the I/O error its open gave, the kind kept, as the build's own
+/// spill failures do: the error crosses the store writer, which pulls the
+/// family, without becoming a Vortex error.
+#[tokio::test]
+async fn a_family_whose_runs_are_gone_fails_its_write_with_an_io_error() {
+    let sizes = BuildSizes {
+        chunk_rows: 16,
+        run_rows: 5,
+        fan_in: DEFAULT_FAN_IN,
+    };
+    let rec = Recorder::start();
+    let built = sorted_stream::build_chunk_stream(
+        Box::new(quad_stream(spill_quads())),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+        sizes,
+        None,
+    )
+    .await
+    .unwrap();
+    let dir = last_spill_dir(&rec);
+    let mut removed = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("quads_")
+        {
+            std::fs::remove_file(path).unwrap();
+            removed += 1;
+        }
+    }
+    assert!(removed > 0, "no family runs in {}", dir.display());
+    let error = crate::io::write::built_stream_to_vortex_writer(built, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, VortexRdfError::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("IO error: spill run open failed in "),
+        "{error}"
+    );
+}
