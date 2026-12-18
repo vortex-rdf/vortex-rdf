@@ -369,6 +369,54 @@ async fn two_builds_at_once_write_what_one_writes() {
     assert_ne!(dirs[0], dirs[1]);
 }
 
+/// Two batched builds on two threads at once, as two Python threads run
+/// them, each write what a lone build writes, in spill directories of their
+/// own: no state the builds keep is shared across threads.
+#[test]
+fn two_builds_on_two_threads_write_what_one_writes() {
+    let indexes = ALL_INDEX_TYPES.to_vec();
+    let share = cost_of(&batch_quads()[..4]);
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let lone = raw_stream(batch_quads());
+    let want = runtime().block_on(store_bytes_from(lone, LAYOUT, indexes.clone(), sizes(2)));
+    let start = std::sync::Barrier::new(2);
+    let builds: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    let _share = ForcedTermShare::set(share);
+                    let rec = Recorder::start();
+                    start.wait();
+                    let quads = interleaved(batch_quads());
+                    let bytes = runtime().block_on(store_bytes_from(
+                        quads,
+                        LAYOUT,
+                        indexes.clone(),
+                        sizes(2),
+                    ));
+                    let dirs = rec.picked(|e| match e {
+                        Event::Spilled(dir) => Some(dir.clone()),
+                        _ => None,
+                    });
+                    (bytes, closed(&rec).len(), dirs)
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for (i, (bytes, batches, dirs)) in builds.iter().enumerate() {
+        assert!(*batches >= 10, "build {i}: {batches} batches");
+        assert!(*bytes == want, "build {i}");
+        assert_eq!(dirs.len(), 1, "build {i}");
+    }
+    assert_ne!(builds[0].2, builds[1].2);
+}
+
 /// A batched build never reads more runs at once than its fan-in, its term
 /// merge included: under a fan-in of two, ten batches or more merge their
 /// term files two at a time beside the quad runs' merges, and every run
