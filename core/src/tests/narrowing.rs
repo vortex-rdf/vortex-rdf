@@ -304,6 +304,8 @@ async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
     ] {
         let rec = Recorder::start();
         let narrowed = run.keep(QuadColumn::P, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        narrowed.size().await.unwrap();
         assert_eq!(
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
@@ -385,6 +387,8 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
     ] {
         let rec = Recorder::start();
         let narrowed = store.keep(QuadColumn::S, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        narrowed.size().await.unwrap();
         assert_eq!(
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
@@ -436,6 +440,8 @@ async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
     ] {
         let rec = Recorder::start();
         let narrowed = by_p.keep(QuadColumn::S, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        narrowed.size().await.unwrap();
         assert_eq!(
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
@@ -491,6 +497,8 @@ async fn test_keep_over_chunked_columns_decodes_dense_pieces() {
         for (column, keep) in &keeps {
             let rec = Recorder::start();
             let narrowed = view.keep(*column, keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert!(
                 rec.count(&Event::KeepPieceDecoded) > 0,
                 "{tag}: {column:?} {keep:?} decodes"
@@ -518,6 +526,8 @@ async fn test_keep_over_chunked_columns_decodes_dense_pieces() {
     let keep = Keep::range(g_lo..g_hi);
     let rec = Recorder::start();
     let narrowed = point.keep(QuadColumn::G, &keep).await.unwrap();
+    // The keep waits for the view's first read, which runs it.
+    narrowed.size().await.unwrap();
     assert_eq!(
         rec.count(&Event::KeepPieceDecoded),
         0,

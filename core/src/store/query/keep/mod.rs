@@ -24,8 +24,10 @@ pub(crate) mod cost;
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
+mod pending;
 mod sorted;
 
+pub(in crate::store) use pending::PendingKeeps;
 pub(in crate::store::query) use sorted::SortedColumn;
 
 use std::ops::Range;
@@ -286,6 +288,45 @@ impl VortexRdfStore {
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
+        // A served view's keep is resolved when called.
+        if Served::of(&self.quads).is_some() {
+            return self.keep_now(column, keep).await;
+        }
+        // Waiting keeps a read has run over every row: keep their run.
+        if let Some(run) = self.resolved_if_run() {
+            return Box::pin(run.keep(column, keep)).await;
+        }
+        // A keep no pass answers runs now, on the rows before the waiting
+        // keeps, and its view carries them; any other keep waits with them.
+        match self
+            .without_pending_keeps()
+            .keep_without_pass(column, keep)
+            .await?
+        {
+            Some(kept) => Ok(self.carrying_pending_keeps(kept)),
+            None => Ok(self.with_pending_keep(column, keep)),
+        }
+    }
+
+    /// [`keep`](Self::keep) for several columns at once, applied in the order
+    /// given (each over the previous one's result).
+    pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
+        let mut view = self.clone();
+        for (column, keep) in keeps {
+            view = view.keep(*column, keep).await?;
+        }
+        Ok(view)
+    }
+
+    /// The keep of this view, which no keep waits on, run when called: a
+    /// served view's served too, in the index's order, or a subject set
+    /// located in the base, in base order; any other view's searched, located
+    /// or passed over its rows, in base order.
+    async fn keep_now(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
+        self.ensure_code_view("keep")?;
+        if keep.is_empty() {
+            return Ok(self.empty_view());
+        }
         // A served view's keep: served too, in the index's order, or a
         // subject set located in the base, in base order.
         if let Some(kept) = self.served_keep(column, keep).await? {
@@ -298,12 +339,12 @@ impl VortexRdfStore {
         }
     }
 
-    /// [`keep`](Self::keep) for several columns at once, applied in the order
-    /// given (each over the previous one's result).
-    pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
+    /// [`keep_now`](Self::keep_now) for several columns at once, applied in
+    /// the order given (each over the previous one's result).
+    async fn keep_many_now(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
         let mut view = self.clone();
         for (column, keep) in keeps {
-            view = view.keep(*column, keep).await?;
+            view = view.keep_now(*column, keep).await?;
         }
         Ok(view)
     }
@@ -325,7 +366,7 @@ impl VortexRdfStore {
         reach: usize,
     ) -> Result<Self> {
         if reach == usize::MAX || Served::of(&self.quads).is_some() {
-            return self.keep_many(keeps).await;
+            return self.keep_many_now(keeps).await;
         }
         self.ensure_code_view("keep")?;
         // A read of no row keeps none, so it reads nothing.

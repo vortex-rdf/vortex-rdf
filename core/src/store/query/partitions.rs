@@ -25,10 +25,13 @@ impl VortexRdfStore {
     /// is the view itself, its serve plan and pending selection included; a
     /// view selecting no base row is its own one partition.
     pub async fn partitions(&self, n: NonZeroUsize) -> Result<Vec<Self>> {
-        let n = n.get();
-        if n == 1 {
+        if n == NonZeroUsize::MIN {
             return Ok(vec![self.clone()]);
         }
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.partitions(n)).await;
+        }
+        let n = n.get();
         if let Some(parts) = self.served_partitions_in_memory(n)? {
             return Ok(parts);
         }

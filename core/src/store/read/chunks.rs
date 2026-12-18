@@ -87,7 +87,7 @@ impl VortexRdfStore {
         check_batch(batch_rows)?;
         let store = self.clone();
         Ok(ending_at_error(deferred(
-            async move { store.row_chunk_source(batch_rows).await },
+            async move { store.resolved().await?.row_chunk_source(batch_rows).await },
             Err,
         )))
     }
@@ -135,7 +135,10 @@ impl VortexRdfStore {
         let columns = columns.to_vec();
         let store = self.clone();
         Ok(ending_at_error(deferred(
-            async move { store.code_chunk_source(&columns, batch_rows).await },
+            async move {
+                let store = store.resolved().await?;
+                store.code_chunk_source(&columns, batch_rows).await
+            },
             Err,
         )))
     }

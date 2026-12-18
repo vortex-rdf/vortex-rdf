@@ -152,12 +152,18 @@ impl VortexRdfStore {
     /// bound, a code range that would need a read is `None`, and an in-memory
     /// compare left pending is not run, its rows bounding the count.
     pub fn view_statistics(&self) -> ViewStatistics {
+        // Keeps waiting on the view that a read has run: their run's rows.
+        if let Some(run) = self.resolved_if_run() {
+            return run.view_statistics();
+        }
         // A filter whose masks a window kept is evaluated: the masks count
         // the base's rows, an explicit set of them.
         let evaluated = self.quads.evaluated_len();
-        // An in-memory compare not yet run stands as a pending filter does.
+        // An in-memory compare not yet run, and keeps waiting on the view,
+        // stand as a pending filter does.
         let filtered = (self.quads.has_filter() && evaluated.is_none())
-            || self.quads.selection.rows_to_compare().is_some();
+            || self.quads.selection.rows_to_compare().is_some()
+            || self.has_pending_keeps();
         let selection = &self.quads.selection;
         // The base's rows when known without I/O; else at most the
         // selection's rows (a pending run's width), or the base's.

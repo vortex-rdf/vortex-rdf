@@ -39,6 +39,7 @@ mod metadata;
 mod names;
 mod narrowing;
 mod open_errors;
+mod pending_keeps;
 mod predicates;
 mod roundtrip;
 mod row_limit;

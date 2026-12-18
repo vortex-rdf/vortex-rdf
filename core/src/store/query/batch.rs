@@ -280,6 +280,9 @@ impl VortexRdfStore {
     /// one, the whole run less the offset. Any other is counted through the
     /// general match ([`matched_count`](Self::matched_count)).
     pub async fn count_probe(&self, probe: &Probe) -> Result<usize> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.count_probe(probe)).await;
+        }
         let Some(coded) = self.coded(probe).await? else {
             return Ok(0);
         };
@@ -315,6 +318,9 @@ impl VortexRdfStore {
     /// reads below answer a probe from a located run instead, where one
     /// answers).
     pub async fn run_probe(&self, probe: &Probe) -> Result<Self> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.run_probe(probe)).await;
+        }
         // A windowed match is only windowed, which resolves what the window
         // reaches, so its ids may wait; an unwindowed one is read row by row.
         let windowed = probe.offset != 0 || probe.limit.is_some();
@@ -356,6 +362,9 @@ impl VortexRdfStore {
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_codes(&self, probe: &Probe) -> Result<[Buffer<TermCode>; 4]> {
         self.ensure_code_view("probe_codes")?;
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.probe_codes(probe)).await;
+        }
         let Some(coded) = self.coded(probe).await? else {
             return Ok(std::array::from_fn(|_| Buffer::empty()));
         };
@@ -384,6 +393,10 @@ impl VortexRdfStore {
         check_batch(batch_rows)?;
         check_columns(columns)?;
         self.ensure_code_view("probe_code_chunks")?;
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.probe_code_chunks(probe, columns, batch_rows)).await;
+        }
         let Some(coded) = self.coded(probe).await? else {
             return Ok(stream::empty().boxed());
         };
@@ -402,6 +415,9 @@ impl VortexRdfStore {
     /// other its view's rows decoded
     /// ([`shared_quads_vec`](Self::shared_quads_vec)).
     pub async fn probe_rows(&self, probe: &Probe) -> Result<QuadRows> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.probe_rows(probe)).await;
+        }
         if let Some(dict) = self.dict_reader() {
             let columns = self.probe_codes(probe).await?.into();
             return Ok(QuadRows::Codes { columns, dict });
@@ -428,6 +444,10 @@ impl VortexRdfStore {
     ) -> Result<QuadRowsStream> {
         check_batch(batch_rows)?;
         check_columns(columns)?;
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.probe_row_chunks(probe, columns, batch_rows)).await;
+        }
         if let Some(dict) = self.dict_reader() {
             let chunks = self.probe_code_chunks(probe, columns, batch_rows).await?;
             return Ok(chunks

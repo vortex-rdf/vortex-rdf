@@ -1006,6 +1006,8 @@ async fn test_only_a_counted_view_is_pending_without_a_plan() {
         let window = counted.window(3, 10).await.unwrap();
         assert!(!window.debug_pending_without_plan());
         let kept = counted.keep(QuadColumn::O, &admit_all).await.unwrap();
+        // The keep waits for the view's first read, which resolves the ids.
+        kept.size().await.unwrap();
         assert!(!kept.debug_pending_without_plan());
         let rows = matched_view(&store, None, Some(&p1), None, None).await;
         assert!(!rows.debug_pending_without_plan());

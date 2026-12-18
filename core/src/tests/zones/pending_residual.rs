@@ -456,6 +456,8 @@ async fn a_located_keep_narrows_a_pending_compare_before_it_runs() {
         let rec = Recorder::start();
         let o7 = Keep::set([code_of(store, "\"o7\"").await]);
         let kept = view.keep(QuadColumn::O, &o7).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        kept.size().await.unwrap();
         assert_eq!(summed(&rec), ROWS as u64, "{label}: compared first");
         let o7 = plain_literal("o7");
         let want: Vec<Quad> = quads
@@ -490,6 +492,8 @@ async fn a_pending_compare_weighs_its_search_as_a_bounded_one() {
         let view = matched_view(store, None, Some(&p0), None, None).await;
         let rec = Recorder::start();
         let kept = view.keep(QuadColumn::S, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        kept.size().await.unwrap();
         assert_eq!(
             compared_rows(&rec).iter().sum::<u64>(),
             ROWS as u64,

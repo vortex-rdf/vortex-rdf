@@ -71,6 +71,10 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<Self>> {
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.window(offset, limit)).await.map(Some);
+        }
         let t = debug::timer();
         if !self.window_may_cut(offset, limit)? {
             debug::step!(t, "[window] limit {limit} cuts no row: the view as it is");

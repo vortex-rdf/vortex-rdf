@@ -174,6 +174,7 @@ impl VortexRdfStore {
         Ok(Self {
             layout,
             indexes,
+            pending_keeps: None,
             generation: next_generation(),
             quads: QuadsSource::new(Backend::InMemory(MemoryBase {
                 base,

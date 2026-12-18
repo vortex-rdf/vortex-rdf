@@ -187,6 +187,8 @@ async fn test_kept_masks_never_outlive_a_derivation() {
         let located_view = view.keep(QuadColumn::S, &located).await.unwrap();
         assert_eq!(streams(), before, "{shape}: the sparse subject set located");
         let streamed_view = view.keep(QuadColumn::S, &streamed).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        streamed_view.size().await.unwrap();
         assert!(
             streams() > before,
             "{shape}: the dense subject set streamed"
@@ -227,8 +229,9 @@ async fn test_kept_masks_never_outlive_a_derivation() {
             let label = format!("{shape} {tag}");
             let want = row_list(twin_derived).await;
             assert!(!want.is_empty(), "{label}: rows to check");
-            assert_eq!(derived.debug_evaluated_len(), None, "{label}: no masks");
+            // Read first: a kept view's keep runs at its first read.
             assert_eq!(row_list(derived).await, want, "{label}: the twin's rows");
+            assert_eq!(derived.debug_evaluated_len(), None, "{label}: no masks");
             assert_eq!(derived.size().await.unwrap(), want.len(), "{label}: size");
         }
         let pieces = view

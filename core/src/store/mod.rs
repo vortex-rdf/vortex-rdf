@@ -55,8 +55,11 @@ pub(crate) fn next_generation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+use std::sync::Arc;
+
 use crate::error::{Result, VortexRdfError};
 use layouts::ResolvedLayout;
+use query::keep::PendingKeeps;
 
 /// An RDF quad store over a Vortex array or file. A store is a base (in
 /// memory or a file) plus a view over it (a row selection), with the layout
@@ -82,19 +85,30 @@ pub struct VortexRdfStore {
     /// The identity of the data behind this view: see
     /// [`generation`](Self::generation).
     generation: u64,
+    /// The keeps waiting on this unserved view, which only a pass over its
+    /// rows answers, run by its first read (`query/keep/pending.rs`): `None`
+    /// for every view the store's own paths read.
+    pending_keeps: Option<Arc<PendingKeeps>>,
 }
 
 impl VortexRdfStore {
     /// A view over the same data as this store (its layout, indexes and
     /// [`generation`](Self::generation)) reading `quads`: the constructor
-    /// every derived view goes through.
+    /// every derived view goes through. Its receiver holds no waiting keep:
+    /// a view's reads run its waiting keeps first, and derive from the view
+    /// they leave.
     #[inline]
     pub(crate) fn derived(&self, quads: QuadsSource) -> Self {
+        debug_assert!(
+            self.pending_keeps.is_none(),
+            "a view derived from one whose keeps still wait"
+        );
         Self {
             layout: self.layout.clone(),
             indexes: self.indexes.clone(),
             generation: self.generation,
             quads,
+            pending_keeps: None,
         }
     }
 
@@ -156,11 +170,11 @@ impl VortexRdfStore {
     /// An empty view of this store: the same base, selecting none of its
     /// rows, so scans plan no work and `size()` answers 0 without touching
     /// the data. Indexes and components are dropped, so chained matches run
-    /// no lookups, and no serve plan carries over.
+    /// no lookups, and no serve plan or waiting keep carries over.
     pub(crate) fn empty_view(&self) -> Self {
         Self {
             indexes: vec![],
-            ..self.derived(self.quads.emptied())
+            ..self.without_pending_keeps().derived(self.quads.emptied())
         }
     }
 }

@@ -20,6 +20,9 @@ impl VortexRdfStore {
     /// its masks alone: only the columns it references are read, and no row
     /// is projected or decoded to a quad.
     pub async fn size(&self) -> Result<usize> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.size()).await;
+        }
         if let Some(rows) = self.quads.evaluated_len() {
             return Ok(rows);
         }
@@ -50,6 +53,9 @@ impl VortexRdfStore {
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
+        }
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.size_capped(limit)).await;
         }
         if let Some(rows) = self.quads.evaluated_len() {
             return Ok(rows.min(limit));
