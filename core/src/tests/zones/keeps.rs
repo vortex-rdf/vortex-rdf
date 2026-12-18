@@ -31,12 +31,11 @@ fn zoned_quads() -> Vec<Quad> {
         .collect()
 }
 
-/// [`zoned_quads`]' Dictionary stores without an index, beside their names:
-/// built in memory, and its file, whose code columns the store's writer
-/// zones, read into memory and read off the file. The file is written once
-/// per process (see [`cached_store_bytes`]). Keep the `TempDir` alive for
-/// the stores' lifetime.
-async fn zoned_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
+/// [`zoned_quads`]' Dictionary store file without an index, whose code
+/// columns the store's writer zones, at a fresh path. The file is written
+/// once per process (see [`cached_store_bytes`]). Keep the `TempDir` alive
+/// while the path is read.
+async fn zoned_file() -> (tempfile::TempDir, std::path::PathBuf) {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     let bytes = cached_store_bytes(&BYTES, || async {
         let (_dir, path) =
@@ -44,7 +43,14 @@ async fn zoned_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore
         std::fs::read(&path).unwrap()
     })
     .await;
-    let (dir, path) = temp_store_file(bytes);
+    temp_store_file(bytes)
+}
+
+/// [`zoned_quads`]' Dictionary stores without an index, beside their names:
+/// built in memory, and its file ([`zoned_file`]) read into memory and read
+/// off the file. Keep the `TempDir` alive for the stores' lifetime.
+async fn zoned_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
+    let (dir, path) = zoned_file().await;
     let stores = vec![
         (
             "built in memory",
@@ -354,4 +360,45 @@ async fn a_keep_of_no_code_in_its_column_empties_the_view() {
             }
         }
     }
+}
+
+/// An opened file converts its footer's statistics to a code column's
+/// bounds once, however many keeps ask them: keeps on `o` one over another
+/// and as a probe's keep, zones on and off, convert `o`'s once, and keeps on
+/// `p` convert `p`'s once.
+#[tokio::test]
+async fn a_file_converts_a_columns_footer_bounds_once() {
+    let (_dir, path) = zoned_file().await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let all = row_list(&store).await;
+    let p0 = Keep::set([all[0][1]]);
+    let pattern = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
+    let rec = Recorder::start();
+    for zones in [true, false] {
+        let _zones = ForcedZones::set(zones);
+        for ks in [&[0][..], &[1, 2], &[3, 12]] {
+            let keep = objects(&store, ks).await;
+            let keeps = [(QuadColumn::O, keep.clone()), (QuadColumn::O, keep.clone())];
+            let what = format!("zones {zones}: objects {ks:?}");
+            assert_eq!(
+                kept_rows(&store, &keeps).await,
+                admitted(&all, &keeps),
+                "{what}"
+            );
+            let ten = pattern
+                .clone()
+                .keep(QuadColumn::O, keep)
+                .window(0, Some(10));
+            assert_eq!(probe_rows(&store, &ten).await.len(), 10, "{what}: ten");
+        }
+        let keeps = [(QuadColumn::P, p0.clone()), (QuadColumn::P, p0.clone())];
+        assert_eq!(
+            kept_rows(&store, &keeps).await,
+            admitted(&all, &keeps),
+            "zones {zones}: p"
+        );
+    }
+    let converted = |column: &str| rec.count(&Event::FooterBounds(column.to_string()));
+    assert_eq!(converted("o"), 1, "o converted");
+    assert_eq!(converted("p"), 1, "p converted");
 }

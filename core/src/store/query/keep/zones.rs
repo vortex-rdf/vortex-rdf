@@ -70,7 +70,7 @@ impl VortexRdfStore {
     /// they hold some, or the column has no exact bounds
     /// ([`Backend::column_bounds`](crate::store::Backend::column_bounds)).
     pub(super) fn settled_by_bounds(&self, column: QuadColumn, keep: &Keep) -> Option<bool> {
-        let (min, max) = self.quads.backend.column_bounds(column.name())?;
+        let (min, max) = self.quads.backend.column_bounds(column)?;
         let all = keep
             .zone_codes()
             .on_bounds(min, max)

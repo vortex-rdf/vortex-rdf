@@ -342,6 +342,9 @@ pub(crate) fn footer_bounds(file: &vortex_file::VortexFile, column: &str) -> Opt
     use vortex_array::dtype::FieldPath;
     use vortex_array::stats::Stat;
 
+    use crate::observe::observe;
+
+    observe!(FooterBounds(column.to_string()));
     let (aggregates, dtype) = file
         .file_stats()?
         .get_by_path(&FieldPath::from_name(column))?;

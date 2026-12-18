@@ -290,6 +290,9 @@ pub(crate) enum Event {
     /// A column's zone map read from its file, for a located run's checks or
     /// a file filter's every-row zones.
     ZoneMapRead,
+    /// A file's footer statistics converted to the exact bounds of its quad
+    /// table's column, named.
+    FooterBounds(String),
     /// A located run's checked slots put to its file's statistics, footer
     /// and zone maps.
     StatisticsAsked,
