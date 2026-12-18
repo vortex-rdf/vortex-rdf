@@ -55,6 +55,9 @@ pub(crate) enum Event {
     /// A block of a build's terms read from its block store
     /// (`builders::batches::blocks`).
     BlockRead,
+    /// An FSST training sample drawn from terms by hash
+    /// (`layouts::dictionary::sample`).
+    SampleDrawn,
     /// A root chunk let out of a build's gate, `out` chunks now out ahead
     /// of the quad table (`io::container::gate`).
     RootChunkOut { out: usize },

@@ -18,6 +18,7 @@ use vortex_error::VortexResult;
 use vortex_fsst::{FSSTArray, fsst_compress, fsst_train_compressor};
 
 use crate::error::Result;
+use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 
 /// Terms a sample holds at most.
@@ -84,6 +85,7 @@ fn least<'a>(
     terms: impl IntoIterator<Item = &'a str>,
     below: Option<Key<&str>>,
 ) -> Vec<Key<&'a str>> {
+    observe!(SampleDrawn);
     let (max_terms, max_bytes) = limits();
     let keep = max_terms.saturating_add(1);
     let terms = terms.into_iter();
@@ -228,7 +230,26 @@ impl TermCompressor {
     /// A compressor trained on the sample of `terms`, which are distinct:
     /// the one a [`TermSample`] that absorbed them trains, drawn without
     /// copying a term out, for a build that trains while it holds its terms.
-    pub(crate) fn train<'a>(terms: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+    /// Terms whose candidates fit both limits are their own sample: they are
+    /// counted first, and then trained on in byte order with none hashed.
+    pub(crate) fn train<'a, I>(terms: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = &'a str>,
+        I::IntoIter: Clone,
+    {
+        let (max_terms, max_bytes) = limits();
+        let terms = terms.into_iter();
+        let candidates = terms.clone().filter(|t| t.len() <= max_bytes);
+        let mut held = (0, 0);
+        let fits = candidates.clone().all(|term| {
+            held = (held.0 + 1, held.1 + term.len());
+            held.0 <= max_terms && held.1 <= max_bytes
+        });
+        if fits {
+            let mut all: Vec<&str> = candidates.collect();
+            all.sort_unstable();
+            return Self::train_in_order(all);
+        }
         let (picked, _) = take_prefix(least(terms, None).into_iter());
         let mut picked: Vec<&str> = picked.into_iter().map(|(_, term)| term).collect();
         picked.sort_unstable();
@@ -297,6 +318,7 @@ mod tests {
     use vortex_array::{IntoArray, VortexSessionExecute};
 
     use super::*;
+    use crate::observe::{Event, Recorder};
     use crate::session::VORTEX_SESSION;
     use crate::store::array::serialized_bytes;
     use crate::store::test_hooks::SampleSize;
@@ -571,6 +593,27 @@ mod tests {
                 "{limits:?}"
             );
         }
+    }
+
+    /// A set within both limits is its own sample, so training takes all of
+    /// it in byte order, however it is handed over, without drawing a
+    /// sample by hash; past a limit it draws one.
+    #[test]
+    fn a_set_within_the_limits_trains_without_drawing_a_sample() {
+        let terms = worded(400);
+        let probe = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array();
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        let mut rec = Recorder::start();
+        let sorted = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
+        let reversed = TermCompressor::train(terms.iter().rev().map(String::as_str)).unwrap();
+        assert_eq!(rec.take_count(&Event::SampleDrawn), 0);
+        assert_eq!(
+            serialized_bytes(&sorted.compress(&probe, &mut ctx).unwrap().into_array()),
+            serialized_bytes(&reversed.compress(&probe, &mut ctx).unwrap().into_array()),
+        );
+        let _size = SampleSize::set((399, usize::MAX));
+        TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
+        assert_eq!(rec.take_count(&Event::SampleDrawn), 1);
     }
 
     #[test]
