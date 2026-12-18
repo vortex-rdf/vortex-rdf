@@ -84,8 +84,9 @@ pub(super) struct IndexProbe<'a> {
 /// such a run first, while the residual over the run's ids in base order
 /// reaches the window through the base's zones. A checked run's ids are its
 /// matching rows ([`CheckedRun`]), found when a consumer needs them; a
-/// serving probe's plan pins the graph too, and serves only once the match
-/// has found those rows ([`InMemoryServePlan::located`]).
+/// serving probe's plan pins the graph too, and serves those rows, found on
+/// its first read, or a window's alone
+/// ([`InMemoryServePlan::window_span`]).
 pub(super) fn resolve_in_memory(
     probe: IndexProbe<'_>,
     components: &[IndexComponent],
@@ -155,16 +156,27 @@ pub(super) fn resolve_in_memory(
     // The matched quads are the contiguous matched run of the serving
     // component, so a read can slice them straight from it instead of
     // gathering the primary columns at the row ids. The plan shares the run
-    // with the lazy ids: its ids decode once for both.
+    // with the lazy ids: its ids decode once for both. A checked run's plan
+    // serves the rows the check keeps, and shares the check with the ids:
+    // it runs once for both, on first need.
     let run_ids = Arc::new(ComponentRun::new(rids.clone(), probe.rids_ascend));
+    let checked = check.map(|check| Arc::new(CheckedRun::new(rids, probe.rids_ascend, check)));
     let serve = probe
         .serve
-        .map(|decode| InMemoryServePlan::new(decode, component, run, Arc::clone(&run_ids), &terms))
+        .map(|decode| {
+            let checked = checked.clone();
+            InMemoryServePlan::new(
+                decode,
+                component,
+                run,
+                Arc::clone(&run_ids),
+                &terms,
+                checked,
+            )
+        })
         .transpose()?;
-    let ids = match check {
-        Some(check) => {
-            LazyRowIds::Checked(Arc::new(CheckedRun::new(rids, probe.rids_ascend, check)))
-        }
+    let ids = match checked {
+        Some(checked) => LazyRowIds::Checked(checked),
         None => LazyRowIds::Component(run_ids),
     };
     Ok(IndexResolution::Resolved {

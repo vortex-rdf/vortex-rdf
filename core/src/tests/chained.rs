@@ -46,12 +46,13 @@ async fn wide_chain_stores() -> (Vec<tempfile::TempDir>, Vec<(String, VortexRdfS
 }
 
 /// A match chained on the predicate's view of [`wide_chain_dataset`]:
-/// wherever that view's ids are pending (a served copy run), every chained
-/// pattern that binds no role of the first one to another term is one match
-/// of both, the first view's ids never computed. The rows are what the
-/// second pattern selects among the first view's, read in base order with
-/// no plan. A chain that binds the predicate to another term matches the
-/// patterns one after the other, and selects nothing.
+/// wherever that view's ids are pending (a served copy run, or a reference
+/// run left to its first read), every chained pattern that binds no role of
+/// the first one to another term is one match of both, the first view's ids
+/// never computed. The rows are what the second pattern selects among the
+/// first view's, read in base order with no plan. A chain that binds the
+/// predicate to another term matches the patterns one after the other, and
+/// selects nothing.
 #[tokio::test]
 async fn test_a_chained_match_is_one_match_of_both_patterns() {
     let (quads, graphs) = wide_chain_dataset();
@@ -112,8 +113,9 @@ async fn test_a_chained_match_is_one_match_of_both_patterns() {
 
 /// How many chains are one match of both patterns: one for each chain on a
 /// pending view of [`wide_chain_dataset`], none on a view whose ids the
-/// first match computed (a reference index), and, over the copy script's 30
-/// quads, one only on a pending run of unknown width (a file run the
+/// first match computed (a reference index's run on file the resolver did
+/// not locate, under a string layout), and, over the copy script's 30
+/// quads, one only on a pending run of unknown width (a file copy run the
 /// resolver did not locate): a known run of ten rows costs less to compute
 /// than to name.
 #[tokio::test]
@@ -193,8 +195,10 @@ async fn test_only_a_wide_pending_view_chains_as_one_match() {
             "{tag}"
         );
     }
-    // Every layout's copy index, in memory and on file.
-    assert_eq!(pending_views, 6);
+    // Every layout's copy index, in memory and on file, and its reference
+    // index in memory; on file only the Dictionary layout's reference run is
+    // located, so only it is left to its first read.
+    assert_eq!(pending_views, 10);
 }
 
 /// A term probe that binds the pending view's own role to its term again is
@@ -230,6 +234,7 @@ async fn test_a_term_probe_rebinding_a_pending_role_chains_as_one_match() {
             "{tag}"
         );
     }
-    // The Dictionary layout's copy index, in memory and on file.
-    assert_eq!(pending_code_views, 2);
+    // The Dictionary layout's copy and reference indexes, in memory and on
+    // file.
+    assert_eq!(pending_code_views, 4);
 }

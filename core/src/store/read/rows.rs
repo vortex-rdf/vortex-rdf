@@ -2,8 +2,6 @@
 //! through ([`BaseRead`]), code columns, and the selected-rows plumbing
 //! serialization reads through.
 
-use std::borrow::Cow;
-
 use crate::error::{Result, VortexRdfError};
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
@@ -276,12 +274,11 @@ impl VortexRdfStore {
     /// (serialization) reads the base through here; the served
     /// fast paths read the answering index instead.
     ///
-    /// The read is over the exact selection: a served view's pending
-    /// selection materializes here, since its plan orders the rows by the
-    /// index, and so does an in-memory compare left pending, compared once
-    /// and kept; deferred ids without a plan sit only on a view built to be
-    /// counted or windowed, which is never read
-    /// ([`unserved_rows`](crate::store::view::selection::ViewSelection::unserved_rows)).
+    /// The read is over the exact selection: a pending one materializes
+    /// here, a served view's since its plan orders the rows by the index, a
+    /// run no plan serves since the read needs its ids, and an in-memory
+    /// compare left pending, compared once and kept
+    /// ([`rows`](crate::store::view::selection::ViewSelection::rows)).
     /// In memory the selected rows are gathered, every primary column
     /// ([`in_memory_base_rows`](Self::in_memory_base_rows)). On file it is a
     /// one-shot read's plan ([`collected_plan`](Self::collected_plan)): a
@@ -307,10 +304,7 @@ impl VortexRdfStore {
     /// [`base_read`](Self::base_read)) gathered, point by point through the
     /// base's probes when the selection is small.
     pub(in crate::store) fn in_memory_base_rows(&self, memory: &MemoryBase) -> Result<ArrayRef> {
-        let selection = match &memory.serve {
-            Some(_) => Cow::Owned(self.quads.selection.materialized()?),
-            None => self.quads.selection.unserved_rows()?,
-        };
+        let selection = self.quads.selection.rows()?;
         gather_selection(&memory.base, &selection, Some(&memory.probes))
     }
 
@@ -330,7 +324,7 @@ impl VortexRdfStore {
         if memory.serve.is_some() || !self.layout.holds_codes() {
             return Ok(None);
         }
-        let selection = self.quads.selection.unserved_rows()?;
+        let selection = self.quads.selection.rows()?;
         Ok(gather::point_codes(
             &memory.base,
             columns,

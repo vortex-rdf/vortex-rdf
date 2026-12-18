@@ -660,9 +660,9 @@ fn window_probes() -> Vec<WindowProbe> {
 
 /// A window with no offset whose limit is at least the match's rows (the row
 /// count, one more, or every row) is the plain match: the same rows in the
-/// same order, the same serve plan, all the same statistics under an
-/// unbounded limit, and never a view pending without a plan, on every open
-/// and index set, in memory and on file. The exception is a filtered file
+/// same order, the same serve plan and the same ids left to the first read,
+/// all the same statistics under an unbounded limit, on every open and index
+/// set, in memory and on file. The exception is a filtered file
 /// match whose reads take its filter by the masks first: its window
 /// evaluates the filter whatever the limit, so the plain rows, in order, come
 /// with exact statistics.
@@ -716,9 +716,10 @@ async fn test_window_that_cannot_cut_is_the_plain_view() {
                     .run_probe(&probe.clone().window(0, Some(limit)))
                     .await
                     .unwrap();
-                assert!(
-                    !windowed.debug_pending_without_plan(),
-                    "{label} limit {limit}: readable"
+                assert_eq!(
+                    windowed.debug_pending_without_plan(),
+                    plain.debug_pending_without_plan(),
+                    "{label} limit {limit}: its ids left to the first read as the match's"
                 );
                 let got = windowed.view_statistics();
                 assert_eq!(
@@ -870,21 +871,23 @@ async fn test_window_that_the_run_width_cannot_clear_evaluates_the_filter() {
 /// `run_probe` hands back the matched view itself when the probe's window
 /// cannot cut a row (no offset, a limit at least the view's bound): no window
 /// is built, and the view reads the plain probe's codes in its order, with
-/// its statistics, readable. Over every store but the reference ones, whose
-/// windowed match holds its run pending for the window: copy-index served
-/// matches, located runs with a pending filter and in-memory views. A
-/// filtered file view read by its filter's masks first (the no-index file's
-/// index-eligible shapes) builds its window, which evaluates the filter: the
-/// plain rows, in order, known exactly.
+/// its statistics, its ids left to the first read where the plain match's
+/// are (a reference index's run). Over every store: copy-index served
+/// matches, located runs with a pending filter, reference runs and
+/// in-memory views. A filtered file view read by its filter's masks first
+/// (the no-index file's index-eligible shapes, and the predicate the
+/// reference index leaves beside the object's run) builds its window, which
+/// evaluates the filter: the plain rows, in order, known exactly.
 #[tokio::test]
 async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
     let stores = window_stores().await;
-    for fixture in stores.iter().filter(|f| f.index != IndexConfig::Reference) {
+    for fixture in &stores {
         let (tag, store) = (fixture.tag(), &fixture.store);
         for WindowProbe {
             shape,
             probe,
             index_eligible,
+            predicate_and_object,
             ..
         } in window_probes()
         {
@@ -894,9 +897,13 @@ async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
             let rows = row_list(&plain).await;
             let bound = stats.rows.upper_bound;
             let masks_first = plain.debug_reads_masks_first();
+            let expected = match (fixture.index, fixture.mapped()) {
+                (IndexConfig::NoIndex, true) => index_eligible,
+                (IndexConfig::Reference, true) => predicate_and_object,
+                _ => false,
+            };
             assert_eq!(
-                masks_first,
-                fixture.index == IndexConfig::NoIndex && fixture.mapped() && index_eligible,
+                masks_first, expected,
                 "{label}: read by the filter's masks first"
             );
             for limit in [bound, bound + 1, usize::MAX] {
@@ -905,9 +912,10 @@ async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
                     .run_probe(&probe.clone().window(0, Some(limit)))
                     .await
                     .unwrap();
-                assert!(
-                    !windowed.debug_pending_without_plan(),
-                    "{label} limit {limit}: readable"
+                assert_eq!(
+                    windowed.debug_pending_without_plan(),
+                    plain.debug_pending_without_plan(),
+                    "{label} limit {limit}: its ids left to the first read as the match's"
                 );
                 let got = windowed.view_statistics();
                 if masks_first {

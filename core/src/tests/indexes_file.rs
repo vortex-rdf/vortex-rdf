@@ -524,7 +524,7 @@ async fn test_reference_index_file_typed_object() {
 /// object-only, nothing residual) is the run's width: no row id is read — on
 /// file the located-rid-read hook stays at 0. `limit` caps it; a window reads
 /// only the rows it takes, in base order; a residual sends the count
-/// through the ids.
+/// through the ids. The public match leaves the run's ids to its first read.
 #[tokio::test]
 async fn test_reference_index_counts_located_runs_from_width() {
     use crate::store::{IdsNeed, Probe};
@@ -593,10 +593,20 @@ async fn test_reference_index_counts_located_runs_from_width() {
             no_rid_reads,
             "the count of a window(0, 10) probe reads no row id"
         );
-        // The public match still computes its ids: its rows may be streamed.
+        // The public match leaves its ids to the read of its rows.
         let matched = matched_view(&store, None, Some(&p1), None, None).await;
-        assert!(!selection_pending(&matched));
+        assert!(selection_pending(&matched));
+        assert_eq!(
+            matched.debug_row_ids_materialized(),
+            Some(false),
+            "the match reads no row id"
+        );
         let all = matched.code_columns_gathered().await.unwrap();
+        assert_eq!(
+            matched.debug_row_ids_materialized(),
+            Some(true),
+            "its first read reads them"
+        );
         for (offset, limit) in [(0usize, 5usize), (7, 20), (295, 10), (300, 3)] {
             let windowed = store
                 .run_probe(&by_p.clone().window(offset, Some(limit)))
@@ -678,6 +688,9 @@ async fn test_reference_index_file_checks_sparse_residual_by_point_reads() {
 /// - the row ids requested from the located run (the read counter) grow by
 ///   exactly the window's size — so by none for an empty window, which is no
 ///   limit, or an offset at or past the run's end;
+/// - a window that cannot cut the run (no offset, a limit reaching its end)
+///   is the run as the match left it, reading none of its ids until a read
+///   needs them;
 /// - a read within the point-read cap ([`point_sized`], which a test may
 ///   force smaller) takes the run's ids by point reads, a wider one by one
 ///   rid-only scan, wherever the run sits in its child;
@@ -738,6 +751,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
     assert_eq!(pending.debug_row_ids_materialized(), Some(false));
     for &(offset, limit) in windows {
         let (from, to) = span(offset, limit);
+        let cuts = offset != 0 || limit < width;
         let (before, scans_before) = (reads(), scans());
         let window = store
             .run_probe(&probe.clone().window(offset, Some(limit)))
@@ -745,12 +759,12 @@ pub(super) async fn assert_windows_read_only_their_rows(
             .unwrap();
         assert_eq!(
             reads() - before,
-            to - from,
+            if cuts { to - from } else { 0 },
             "({offset}, {limit}) reads exactly its own rows"
         );
         assert_eq!(
             scans() - scans_before,
-            usize::from(!point_sized((to - from) as u64)),
+            usize::from(cuts && !point_sized((to - from) as u64)),
             "({offset}, {limit}) scans only past the point-read cap"
         );
         // The same window taken beside the pending view leaves its ids unread.
@@ -760,7 +774,19 @@ pub(super) async fn assert_windows_read_only_their_rows(
             Some(false),
             "({offset}, {limit}) leaves the run's ids unread"
         );
-        for view in [&window, &beside] {
+        // A window that cannot cut the run is the pending view itself:
+        // reading it would read the ids every later window is taken beside.
+        let views = if cuts {
+            vec![&window, &beside]
+        } else {
+            assert_eq!(
+                window.debug_row_ids_materialized(),
+                Some(false),
+                "({offset}, {limit}) leaves its ids to the first read"
+            );
+            vec![&window]
+        };
+        for view in views {
             assert_eq!(view.size().await.unwrap(), to - from, "({offset}, {limit})");
             let cols = view.code_columns_gathered().await.unwrap();
             for (col, whole) in cols.iter().zip(&all) {
@@ -971,24 +997,29 @@ async fn test_reference_index_pending_run_composes() {
     }
 }
 
-/// A view built only to be counted or windowed is pending without a serve
-/// plan — the one state nothing that reads rows may hold — and no view a
-/// caller gets back is: not the row path's, nor a window, a keep, or a
-/// probe's, windowed or not, with keeps or without.
+/// A reference run's ids stay pending on whatever view its match leaves,
+/// one built to be counted as much as one built for its rows: no plan reads
+/// the run, so its width counts it, and the first read that needs its ids
+/// takes them. Every read answers the rows the ids name, as do the windows,
+/// keeps and probes of the view, windowed or not, with keeps or without.
 #[tokio::test]
-async fn test_only_a_counted_view_is_pending_without_a_plan() {
+async fn test_a_reference_run_leaves_its_ids_to_the_first_read() {
     use crate::store::{IdsNeed, Probe};
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_store_file(
-        quads,
+        quads.clone(),
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByReference],
     )
     .await;
     let p1 = iri("p1");
-    for store in [
-        VortexRdfStore::from_file(&path).await.unwrap(),
-        VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+    let by_p = expected_strings(&quads, |i| i % 3 == 1);
+    for (residency, store) in [
+        ("file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
     ] {
         let counted = store
             .match_pattern_for(
@@ -1000,74 +1031,58 @@ async fn test_only_a_counted_view_is_pending_without_a_plan() {
             )
             .await
             .unwrap();
-        assert!(counted.debug_pending_without_plan());
-        // Resolving it leaves none behind, and the row path never builds one.
-        let admit_all = Keep::range(0..TermCode::MAX);
-        let window = counted.window(3, 10).await.unwrap();
-        assert!(!window.debug_pending_without_plan());
-        let kept = counted.keep(QuadColumn::O, &admit_all).await.unwrap();
-        // The keep waits for the view's first read, which resolves the ids.
-        kept.size().await.unwrap();
-        assert!(!kept.debug_pending_without_plan());
         let rows = matched_view(&store, None, Some(&p1), None, None).await;
-        assert!(!rows.debug_pending_without_plan());
+        for (tag, view) in [("counted", &counted), ("rows", &rows)] {
+            let tag = format!("{residency}, {tag}");
+            assert!(view.debug_pending_without_plan(), "{tag}");
+            assert_eq!(view.size().await.unwrap(), 300, "{tag}");
+            assert_eq!(
+                view.debug_row_ids_materialized(),
+                Some(false),
+                "{tag}: counted by the run's width"
+            );
+            assert_eq!(view_strings(view).await, by_p, "{tag}");
+            assert_eq!(
+                view.debug_row_ids_materialized(),
+                Some(true),
+                "{tag}: read through the run's ids"
+            );
+        }
 
-        let by_p = Probe::new(None, Some(p1.clone()), None, None);
+        // What reads the view takes the ids it needs, and leaves none
+        // pending behind.
+        let window = rows.window(3, 10).await.unwrap();
+        assert_eq!(view_strings(&window).await, by_p[3..13], "{residency}");
+        let admit_all = Keep::range(0..TermCode::MAX);
+        let kept = rows.keep(QuadColumn::O, &admit_all).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        assert_eq!(view_strings(&kept).await, by_p, "{residency}");
+        assert!(!kept.debug_pending_without_plan(), "{residency}");
+
+        let probe = Probe::new(None, Some(p1.clone()), None, None);
         let probes = [
-            by_p.clone(),
-            by_p.clone().window(0, Some(5)),
-            by_p.clone().window(5, None),
-            by_p.clone().window(0, Some(0)),
-            by_p.clone().keep(QuadColumn::O, admit_all.clone()),
-            by_p.clone()
-                .keep(QuadColumn::O, admit_all.clone())
-                .window(1, Some(2)),
+            (probe.clone(), 0..300),
+            (probe.clone().window(0, Some(5)), 0..5),
+            (probe.clone().window(5, None), 5..300),
+            (probe.clone().window(0, Some(0)), 0..0),
+            (probe.clone().keep(QuadColumn::O, admit_all.clone()), 0..300),
+            (
+                probe
+                    .clone()
+                    .keep(QuadColumn::O, admit_all.clone())
+                    .window(1, Some(2)),
+                1..3,
+            ),
         ];
-        for probe in &probes {
+        for (probe, expected) in &probes {
             let view = store.run_probe(probe).await.unwrap();
-            assert!(!view.debug_pending_without_plan(), "{probe:?}");
+            assert_eq!(
+                view_strings(&view).await,
+                by_p[expected.clone()],
+                "{residency} {probe:?}"
+            );
         }
     }
-}
-
-/// Streaming the rows of a view built only to be counted is refused loudly,
-/// not answered from a selection nobody read.
-async fn stream_a_counted_view(open: impl AsyncFnOnce(&std::path::Path) -> VortexRdfStore) {
-    use crate::store::IdsNeed;
-    let quads = graph_modular_quads(60, 3, 3, 7, &[GraphName::DefaultGraph]);
-    let (_dir, path) = write_store_file(
-        quads,
-        LayoutStrategy::Dictionary,
-        vec![IndexType::SecondaryByReference],
-    )
-    .await;
-    let store = open(&path).await;
-    let p1 = iri("p1");
-    let counted = store
-        .match_pattern_for(
-            None,
-            Some(&p1),
-            None,
-            None,
-            IdsNeed::CountOrWindow { reach: usize::MAX },
-        )
-        .await
-        .unwrap();
-    assert!(counted.debug_pending_without_plan());
-    let _ = counted.quads_vec().await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "count/window view")]
-async fn test_a_counted_file_view_cannot_be_streamed() {
-    stream_a_counted_view(async |path| VortexRdfStore::from_file(path).await.unwrap()).await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "count/window view")]
-async fn test_a_counted_in_memory_view_cannot_be_streamed() {
-    stream_a_counted_view(async |path| VortexRdfStore::from_file_in_memory(path).await.unwrap())
-        .await;
 }
 
 /// The reference children's columns written as several flat leaves — as a

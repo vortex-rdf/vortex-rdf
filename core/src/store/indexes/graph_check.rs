@@ -11,9 +11,10 @@
 //! from its recorded graphs when the run holds the whole zone, else on the
 //! graph column's encoding (`count_eq`), else by comparing its graphs; its
 //! matching rows are found on the encoding (`eq_offsets`). A window of a run
-//! whose ids ascend skips the zones before it by their counts and reads only
-//! the zones it spans. The matches' positions map to row ids through the
-//! run's slice of the `rid` column, each zone holding matches decoded once.
+//! whose ids ascend, or of a served run, read in the component's order,
+//! skips the zones before it by their counts and reads only the zones it
+//! spans. The matches' positions map to row ids through the run's slice of
+//! the `rid` column, each zone holding matches decoded once.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -121,7 +122,31 @@ impl GraphCheck {
     /// are contiguous; else each one's position in the component beside its
     /// row id. Found as [`ids`](Self::ids) finds them.
     pub(crate) fn served_span(&self, rids: &ArrayRef) -> Result<ServedSpan> {
-        let matched = self.compare().rows()?;
+        self.span_of(rids, self.compare().rows()?)
+    }
+
+    /// The run's matches `offset..offset + limit`, in run order, as the span
+    /// a served window covers, `rids` being the run's slice of the rid
+    /// column: found as [`window`](Self::window) finds them, each beside its
+    /// row id. `None` for a window that holds no match.
+    pub(crate) fn window_span(
+        &self,
+        rids: &ArrayRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<ServedSpan>> {
+        let positions = self.compare().window(offset, limit)?;
+        if positions.is_empty() {
+            return Ok(None);
+        }
+        self.span_of(rids, RowSelection::Ids(positions)).map(Some)
+    }
+
+    /// The component rows `matched` (matches of the run, in run order) as
+    /// the span a served view covers: one range of the component, its ids
+    /// unread, for a run of them; else each one's position beside its row
+    /// id, `rids` being the run's slice of the rid column.
+    fn span_of(&self, rids: &ArrayRef, matched: RowSelection) -> Result<ServedSpan> {
         let positions: Buffer<u64> = match matched.as_rows(self.table.len()) {
             SelectedRows::Run(run) => {
                 return Ok(ServedSpan::Range(run.start as u64..run.end as u64));

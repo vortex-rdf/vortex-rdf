@@ -280,9 +280,10 @@ impl NarrowedRun {
 /// An in-memory component's matched run that keeps only the rows of its bound
 /// graph, checked inside the component ([`GraphCheck`]): the run's slice of
 /// the component's rid column, and, each found once and kept, the matches'
-/// count and their ids in the component's order and in base order. A serve
-/// plan of the run, which covers all of it, serves only once its match has
-/// found the rows the check keeps ([`served_span`](Self::served_span)).
+/// count, their ids in the component's order and in base order, and the
+/// span a serve plan of the run covers. The plan serves the matches: found
+/// whole on its first read ([`served_span`](Self::served_span)), or a
+/// window's alone ([`served_window`](Self::served_window)).
 pub(crate) struct CheckedRun {
     /// The run's slice of the component's rid column.
     rids: ArrayRef,
@@ -293,6 +294,7 @@ pub(crate) struct CheckedRun {
     count: OnceLock<usize>,
     run_order: OnceLock<Buffer<RowId>>,
     sorted: OnceLock<Buffer<RowId>>,
+    served: OnceLock<ServedSpan>,
 }
 
 impl CheckedRun {
@@ -306,16 +308,18 @@ impl CheckedRun {
             count: OnceLock::new(),
             run_order: OnceLock::new(),
             sorted: OnceLock::new(),
+            served: OnceLock::new(),
         }
     }
 
     /// How many rows match, when known without counting: once counted, or
-    /// once the ids are found.
+    /// once the ids or the served span are found.
     fn known_len(&self) -> Option<usize> {
         self.count
             .get()
             .copied()
             .or_else(|| self.sorted.get().or(self.run_order.get()).map(Buffer::len))
+            .or_else(|| self.served.get().map(ServedSpan::len))
     }
 
     /// How many rows match: known, else counted zone by zone
@@ -344,10 +348,27 @@ impl CheckedRun {
     }
 
     /// The matches, in the component's order, as the span a served view
-    /// covers ([`GraphCheck::served_span`]): what a serve plan of the run
-    /// serves ([`located`](super::InMemoryServePlan::located)).
-    pub(crate) fn served_span(&self) -> Result<ServedSpan> {
-        self.check.served_span(&self.rids)
+    /// covers, found on the first call ([`GraphCheck::served_span`]) and
+    /// kept: what a serve plan of the run serves
+    /// ([`span`](super::InMemoryServePlan::span)).
+    pub(crate) fn served_span(&self) -> Result<&ServedSpan> {
+        if let Some(span) = self.served.get() {
+            return Ok(span);
+        }
+        let span = self.check.served_span(&self.rids)?;
+        Ok(self.served.get_or_init(|| span))
+    }
+
+    /// The matches `offset..offset + limit`, in the component's order, as
+    /// the span a served window covers: cut from the served span when it is
+    /// found, else read from the zones the window spans
+    /// ([`GraphCheck::window_span`]). `None` for a window that holds no
+    /// match.
+    pub(crate) fn served_window(&self, offset: usize, limit: usize) -> Result<Option<ServedSpan>> {
+        match self.served.get() {
+            Some(span) => Ok(span.window(offset, limit)),
+            None => self.check.window_span(&self.rids, offset, limit),
+        }
     }
 
     /// The matches `offset..offset + limit` of a run whose rids ascend, in
@@ -559,6 +580,18 @@ impl LazyRowIds {
             LazyRowIds::LocatedRuns { runs, .. } => {
                 Some(runs.iter().map(|run| (run.end - run.start) as usize).sum())
             }
+        }
+    }
+
+    /// How many rows finding the ids reads, known without reading or
+    /// counting anything: a run checked against its graph reads its whole
+    /// run, which its matches are a part of; any other ids read as many rows
+    /// as they hold ([`len_if_known`](Self::len_if_known)). What a consumer
+    /// that answers without the ids weighs itself against.
+    pub(crate) fn width_if_known(&self) -> Option<usize> {
+        match self {
+            LazyRowIds::Checked(run) => Some(run.rids.len()),
+            _ => self.len_if_known(),
         }
     }
 

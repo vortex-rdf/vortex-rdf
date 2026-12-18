@@ -25,17 +25,21 @@ use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
 use crate::zone_stats::zone_map::eq_on_bounds;
 
-/// What the caller of a match does with the view's selection: whether a
-/// located index run may leave its row ids unread without a serve plan.
+/// What the caller of a match does with the view: read its rows, or only
+/// count or window it. Either way an index run that is the view's sole
+/// restriction leaves its row ids pending, behind its serve plan or, with
+/// none, for the first read that needs them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdsNeed {
-    /// The view may be read row by row: every resolution's ids are computed,
-    /// or deferred behind a serve plan (the public `match_pattern`).
+    /// The view may be read row by row, and chained on (the public
+    /// `match_pattern`): its pending run names its pattern where the run is
+    /// wide, so a match chained on it is one match of both patterns, and a
+    /// run its graph check narrowed has its served rows found at once.
     Rows,
     /// The view is only counted (`size`, `size_capped`), windowed or kept,
     /// and needs at most its first `reach` rows (`usize::MAX`: all of them):
-    /// a run whose width is known keeps its ids deferred, so a count reads
-    /// none and a window reads only the rows it takes.
+    /// a count of a pending run reads no id, and a window reads only the
+    /// rows it takes.
     CountOrWindow { reach: usize },
 }
 
@@ -78,9 +82,7 @@ impl VortexRdfStore {
 
     /// [`match_pattern`](Self::match_pattern) for a caller whose use of the
     /// view `need` describes; with [`IdsNeed::CountOrWindow`] the view must
-    /// only be counted, windowed or kept (each of which resolves it). A view
-    /// built for its rows never defers an index run's ids without a serve
-    /// plan, which a debug assertion checks.
+    /// only be counted, windowed or kept.
     pub(crate) async fn match_pattern_for(
         &self,
         subject: Option<&NamedOrBlankNode>,
@@ -101,12 +103,7 @@ impl VortexRdfStore {
         pattern: QuadPattern<'_>,
         need: IdsNeed,
     ) -> Result<Self> {
-        let matched = self.match_base(pattern, need).await?;
-        debug_assert!(
-            need.counts_or_windows() || !matched.quads.defers_run_without_plan(),
-            "a view built for its rows (IdsNeed::Rows) never defers a run without a serve plan"
-        );
-        Ok(matched)
+        self.match_base(pattern, need).await
     }
 
     /// Match the pattern against the base, composing its restrictions into a
@@ -160,7 +157,7 @@ impl VortexRdfStore {
             }
             #[cfg(feature = "file-io")]
             Backend::File(base) => {
-                self.match_base_file(base, base_pattern, &mut codes, need, t)
+                self.match_base_file(base, base_pattern, &mut codes, t)
                     .await?
             }
         };

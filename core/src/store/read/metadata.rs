@@ -65,8 +65,9 @@ pub enum SelectionKind {
     Ids,
     /// An index run whose base row ids are not read yet: a served match, or
     /// a window, keep, partition or chained match of one, whose reads take
-    /// its rows off the index. Reading such a view in base order, or reading
-    /// a view built only to be counted or windowed, materializes them.
+    /// its rows off the index; or a match a by-reference index answers,
+    /// which no plan serves, whose first read takes the ids. Reading a
+    /// served view in base order materializes them too.
     PendingIndexRun,
 }
 

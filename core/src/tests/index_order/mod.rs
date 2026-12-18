@@ -63,6 +63,28 @@ async fn memory_stores() -> Vec<(&'static str, Option<tempfile::TempDir>, Vortex
     ]
 }
 
+/// The by-reference Dictionary [`stock_file`] three ways, as
+/// [`served_stores`] has the by-copy one: built in memory, read into memory
+/// and read off its file. No plan serves their views: a whole match leaves
+/// its run's ids pending. Keep each `TempDir` alive while its store is used.
+async fn reference_stores() -> Vec<(&'static str, Option<tempfile::TempDir>, VortexRdfStore)> {
+    let built = built_store(
+        modular_quads(20_000, 7, 11),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByReference],
+    )
+    .await;
+    let (read_dir, read) = stock_file(LayoutStrategy::Dictionary, IndexConfig::Reference).await;
+    let read = VortexRdfStore::from_file_in_memory(&read).await.unwrap();
+    let (file_dir, file) = stock_file(LayoutStrategy::Dictionary, IndexConfig::Reference).await;
+    let file = VortexRdfStore::from_file(&file).await.unwrap();
+    vec![
+        ("built in memory", None, built),
+        ("read into memory", Some(read_dir), read),
+        ("on file", Some(file_dir), file),
+    ]
+}
+
 /// A quad's terms as the store spells them, `(s, p, o, g)`: their N-Triples
 /// forms, the default graph as the empty string.
 fn spellings(quad: &Quad) -> [String; 4] {

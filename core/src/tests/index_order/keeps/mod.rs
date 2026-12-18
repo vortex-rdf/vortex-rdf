@@ -1,7 +1,11 @@
 //! Keeps of a served view filter its rows in the index's order and stay
 //! served, and compose with windows, partitions and each other; a subject
 //! set kept of a view's whole run whose sort keys put the subject behind
-//! the object is located in the base instead, and reads in base order.
+//! the object is located in the base instead, and reads in base order, as
+//! is one kept of a by-reference index's whole run, whose ids stay unread
+//! (`reference.rs`).
+
+mod reference;
 
 use super::*;
 use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
@@ -200,7 +204,7 @@ fn keep_paths(rec: &Recorder) -> KeepPaths {
             _ => None,
         }),
         located: rec.picked(|e| match e {
-            Event::ServedKeepLocated(rows) => Some(*rows),
+            Event::SubjectsLocated(rows) => Some(*rows),
             _ => None,
         }),
         passed: rec.picked(|e| match e {

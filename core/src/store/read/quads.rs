@@ -197,7 +197,7 @@ impl VortexRdfStore {
             // A served view decodes the matched quads from the index
             // component's run a window at a time; the selection may stay
             // pending (the plan never needs it).
-            Some(plan) => stream::iter(plan.decode_windows::<T>(chunk_rows)).boxed(),
+            Some(plan) => stream::iter(plan.decode_windows::<T>(chunk_rows)?).boxed(),
             None => {
                 let layout = &self.layout;
                 match self.in_memory_point_codes(memory, &PRIMARY_COLUMNS)? {
@@ -246,7 +246,7 @@ impl VortexRdfStore {
             // component's contiguous run instead of gathering the primary
             // columns at scattered row ids; the selection may stay pending
             // (the plan never needs it).
-            Some(plan) => plan.decode::<T>(),
+            Some(plan) => plan.decode::<T>()?,
             // A few rows of a Dictionary view decode from their code buffers,
             // read point by point as the bindings' code read reads them.
             None => match self.in_memory_point_codes(memory, &PRIMARY_COLUMNS)? {

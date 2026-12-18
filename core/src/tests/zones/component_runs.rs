@@ -279,13 +279,13 @@ async fn checked_run_lengths_read_nothing_until_counted() {
     );
 }
 
-/// A view bound to a graph that a checked run answers reports its rows
-/// exactly in its statistics, as every in-memory view does (interfaces.md
-/// §3): only a count or a window leaves the run pending, uncounted, and a
-/// view built for its rows holds the run's matches, by copy served with
-/// their ids pending; by copy and by reference.
+/// A view bound to a graph that a checked run answers leaves the run's check
+/// pending, by copy and by reference, whatever its match is for: its rows
+/// are bounded by the run's width until its first read or count, as a view
+/// with a compare still to run is (interfaces.md §3), and exact once
+/// counted.
 #[tokio::test]
-async fn graph_bound_views_report_exact_statistics() {
+async fn graph_bound_views_report_their_rows() {
     use crate::store::IdsNeed;
 
     let _zones = ForcedZones::set(true);
@@ -313,19 +313,35 @@ async fn graph_bound_views_report_exact_statistics() {
             Some(None),
             "{tag}: a count's match, a checked run left pending"
         );
+        // The run the check tests: the predicate's rows in every graph.
+        let width = store
+            .match_pattern(None, Some(&ty), None, None)
+            .await
+            .unwrap()
+            .size()
+            .await
+            .unwrap();
         let view = store
             .match_pattern(None, Some(&ty), None, Some(&g1))
             .await
             .unwrap();
+        let before = view.view_statistics().rows;
         let size = view.size().await.unwrap();
-        // By copy the run's matches are served, their ids pending; by
-        // reference they are the view's ids.
-        let served = (index == IndexConfig::Copy).then_some(Some(size));
-        assert_eq!(view.debug_pending_len(), served, "{tag}: the run's matches");
+        assert!(size < width, "{tag}: the check keeps a part of the run");
+        assert_eq!(
+            before,
+            RowCountHint::at_most(width),
+            "{tag}: the rows before a count"
+        );
+        assert_eq!(
+            view.debug_pending_len(),
+            Some(Some(size)),
+            "{tag}: the run's matches, their ids pending"
+        );
         assert_eq!(
             view.view_statistics().rows,
-            RowCountHint::exact(view.size().await.unwrap()),
-            "{tag}"
+            RowCountHint::exact(size),
+            "{tag}: once counted"
         );
     }
 }

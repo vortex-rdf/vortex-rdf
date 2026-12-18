@@ -148,7 +148,7 @@ impl ServedRead<'_> {
                 gathered_code_chunks(all, asked, columns, id_windows(ids, batch_rows))
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
-                let rows = plan.span().clone();
+                let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| {
@@ -201,7 +201,7 @@ impl ServedRead<'_> {
                 gathered_row_chunks(memory, columns, id_windows(ids, batch_rows))?
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
-                let rows = plan.span().clone();
+                let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| plan.window_rows(&rows, window))
