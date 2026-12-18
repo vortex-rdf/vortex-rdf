@@ -138,10 +138,14 @@ impl Probe {
     }
 
     /// The rows of the match this probe's window reaches: the offset's and
-    /// the limit's, or every row without a limit.
+    /// the limit's, none for a limit of no row, whatever the offset, or
+    /// every row without a limit.
     pub(super) fn reach(&self) -> usize {
-        self.limit
-            .map_or(usize::MAX, |limit| self.offset.saturating_add(limit))
+        match self.limit {
+            Some(0) => 0,
+            Some(limit) => self.offset.saturating_add(limit),
+            None => usize::MAX,
+        }
     }
 
     /// The probe's pattern, as the match takes it.
@@ -492,8 +496,15 @@ impl VortexRdfStore {
         if pattern.binds_codes() {
             self.ensure_code_view("a code slot")?;
         }
-        // The keeps resolve the match's whole selection, whatever the window
-        // takes of what they keep.
+        // The rows of the kept match the read takes: a window's or a capped
+        // count's reach, else every row.
+        let reach = match need {
+            IdsNeed::CountOrWindow { reach } => reach,
+            IdsNeed::Rows => usize::MAX,
+        };
+        // The match resolves its whole selection for the keeps, whatever the
+        // window takes of what they keep, so the path that answers it never
+        // depends on the window: the keeps' pass stops at the reach instead.
         let need = match need {
             IdsNeed::CountOrWindow { .. } if !probe.keeps.is_empty() => {
                 IdsNeed::CountOrWindow { reach: usize::MAX }
@@ -504,7 +515,7 @@ impl VortexRdfStore {
         if probe.keeps.is_empty() {
             return Ok(matched);
         }
-        matched.keep_many(&probe.keeps).await
+        matched.keep_reaching(&probe.keeps, reach).await
     }
 }
 
