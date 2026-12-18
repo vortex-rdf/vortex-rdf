@@ -5,7 +5,10 @@
 //! compared where the selected rows are dense and read row by row through the
 //! column's probe where they are sparse or few. A compare left pending is
 //! narrowed by the binary search before it runs, and compared first for the
-//! pass.
+//! pass, unless a probe's window or capped count stops the pass short
+//! ([`passed_in_memory`](VortexRdfStore::passed_in_memory)): the pass then
+//! walks the compare part by part, comparing each as it tests it, and any
+//! other selection in growing pieces, until the window's rows are kept.
 
 use std::ops::Range;
 
@@ -22,6 +25,8 @@ use crate::observe::observe;
 use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
 use crate::store::resident::cached_code_primitive;
+use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
+use crate::store::scan::residual::extend_rows;
 use crate::store::schema::{self, QuadColumn, RowId, TermCode};
 use crate::store::view::selection::{
     RowSelection, SCATTERED_POINT_READ_MAX_ROWS, SelectedRows, ViewSelection,
@@ -179,6 +184,92 @@ impl VortexRdfStore {
         Ok(Some(self.derived(
             self.quads.with_selection(ViewSelection::Exact(narrowed)),
         )))
+    }
+
+    /// The rows of this in-memory view, `memory` its base, that every keep
+    /// of `passes` admits, by one pass over its selection in base order that
+    /// stops once `reach` are kept: the first `reach` of them. A compare left
+    /// pending is walked part by part as a window of `reach` rows walks it
+    /// ([`PendingResidual::walk`]), so its rows are compared only as far as
+    /// the pass goes; any other selection is materialized and passed in
+    /// growing pieces from a zone's rows ([`growing_pieces`]), whole where it
+    /// holds no more than `reach` rows. Each part is narrowed by every keep
+    /// in order ([`keep_by_pass`](Self::keep_by_pass)), each compiled once
+    /// for the rows the walk may pass.
+    ///
+    /// [`PendingResidual::walk`]: crate::store::view::pending::PendingResidual::walk
+    pub(super) fn passed_in_memory(
+        &self,
+        memory: &MemoryBase,
+        passes: &[(QuadColumn, &Keep)],
+        reach: usize,
+    ) -> Result<Self> {
+        let t = debug::timer();
+        let MemoryBase { base, probes, .. } = memory;
+        let base_len = base.len();
+        let struct_arr = into_struct_array(base.clone())?;
+        let tests = |rows: usize| -> Vec<(QuadColumn, KeepTest)> {
+            passes
+                .iter()
+                .map(|(column, keep)| (*column, keep.test(rows)))
+                .collect()
+        };
+        let mut ids: Vec<RowId> = Vec::new();
+        // A part of the walk narrowed by every keep in order, its kept rows
+        // pushed: whether the pass goes on.
+        let mut pass = |tests: &[(QuadColumn, KeepTest)], part: RowSelection| -> Result<bool> {
+            if part.is_empty(base_len) {
+                return Ok(true);
+            }
+            observe!(KeepPassPart(part.len(base_len)));
+            let mut kept = part;
+            for (column, test) in tests {
+                if kept.is_empty(base_len) {
+                    break;
+                }
+                kept = Self::keep_by_pass(&struct_arr, base, probes, &kept, *column, test)?;
+            }
+            extend_rows(&mut ids, &kept, base_len);
+            Ok(ids.len() < reach)
+        };
+        match &self.quads.selection {
+            ViewSelection::Residual(pending) if pending.rows_to_compare().is_some() => {
+                let rows = pending
+                    .rows_to_compare()
+                    .map_or(0, |rows| rows.len(base_len));
+                let tests = tests(rows);
+                pending.walk(reach, |part| pass(&tests, part))?;
+            }
+            selection => {
+                let selection = selection.materialized()?;
+                let rows = selection.len(base_len);
+                let tests = tests(rows);
+                if rows <= reach {
+                    pass(&tests, selection)?;
+                } else {
+                    let whole = std::iter::once(0..rows as u64);
+                    for (_, piece) in growing_pieces(whole, FIRST_PIECE_ROWS as u64) {
+                        let (start, end) = (piece.start as usize, piece.end as usize);
+                        let part = selection.window(start, end - start, base_len);
+                        if !pass(&tests, part)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        ids.truncate(reach);
+        debug::step!(
+            t,
+            "[keep] {:?} passed until {} rows were kept",
+            passes.iter().map(|(column, _)| column).collect::<Vec<_>>(),
+            ids.len()
+        );
+        if ids.is_empty() {
+            return Ok(self.empty_view());
+        }
+        let kept = RowSelection::from_ids(Buffer::from(ids));
+        Ok(self.derived(self.quads.with_selection(ViewSelection::Exact(kept))))
     }
 
     /// The keep by binary search, when the rows it admits are runs of the

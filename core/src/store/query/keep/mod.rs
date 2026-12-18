@@ -310,15 +310,15 @@ impl VortexRdfStore {
 
     /// [`keep_many`](Self::keep_many) for a probe's read that takes only the
     /// kept view's first `reach` rows (a window's `offset + limit`, a capped
-    /// count's cap; `usize::MAX`: every row): the view it returns holds
-    /// those rows, the kept view's first, and none past them. A read of every
-    /// row, and a view an index serves, is kept as `keep_many` keeps it. Any
-    /// other view takes first the keeps answered without a pass over its
-    /// rows, in order ([`keep_without_pass`](Self::keep_without_pass)), then
-    /// every other keep in one pass over its rows in base order, which stops
-    /// once `reach` rows are kept ([`passed`](Self::passed)). An unserved
-    /// kept view is in base order whichever keeps answer it, so its first
-    /// `reach` rows are those the pass stops at.
+    /// count's cap; `usize::MAX`: every row): the view it returns holds those
+    /// rows, the kept view's first, and none past them. A read of every row,
+    /// and a view an index serves, is kept as `keep_many` keeps it. Any other
+    /// view takes first the keeps answered without a pass over its rows, in
+    /// order ([`keep_without_pass`](Self::keep_without_pass)), then every
+    /// other keep in one pass over its rows in base order, which stops once
+    /// `reach` rows are kept ([`passed`](Self::passed)); a reach of no row
+    /// reads nothing. An unserved kept view is in base order whichever keeps
+    /// answer it, so its first `reach` rows are those the pass stops at.
     pub(in crate::store::query) async fn keep_reaching(
         &self,
         keeps: &[(QuadColumn, Keep)],
@@ -328,6 +328,10 @@ impl VortexRdfStore {
             return self.keep_many(keeps).await;
         }
         self.ensure_code_view("keep")?;
+        // A read of no row keeps none, so it reads nothing.
+        if reach == 0 {
+            return Ok(self.empty_view());
+        }
         let mut view = self.clone();
         let mut passes: Vec<(QuadColumn, &Keep)> = Vec::new();
         for (column, keep) in keeps {
@@ -363,14 +367,7 @@ impl VortexRdfStore {
     /// the first `reach` of them, every one for `usize::MAX`.
     async fn passed(&self, passes: &[(QuadColumn, &Keep)], reach: usize) -> Result<Self> {
         match &self.quads.backend {
-            // Every selected row is passed, then the first `reach` kept.
-            Backend::InMemory(_) => {
-                let mut view = self.clone();
-                for (column, keep) in passes {
-                    view = view.keep(*column, keep).await?;
-                }
-                Ok(view.window_cutting(0, reach).await?.unwrap_or(view))
-            }
+            Backend::InMemory(memory) => self.passed_in_memory(memory, passes, reach),
             #[cfg(feature = "file-io")]
             Backend::File(base) => self.passed_file(base, passes, reach).await,
         }

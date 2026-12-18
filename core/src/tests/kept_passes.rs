@@ -233,3 +233,125 @@ async fn a_kept_window_on_file_reads_only_the_splits_up_to_its_last_row() {
         "no row"
     );
 }
+
+/// The rows of each residual piece `rec` saw compared since its last take,
+/// and those of each part a probe's keep pass tested, in order.
+fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
+    let events = rec.take();
+    let picked = |pick: fn(&Event) -> Option<usize>| events.iter().filter_map(pick).collect();
+    (
+        picked(|e| match e {
+            Event::ResidualPiece(rows) => Some(*rows),
+            _ => None,
+        }),
+        picked(|e| match e {
+            Event::KeepPassPart(rows) => Some(*rows),
+            _ => None,
+        }),
+    )
+}
+
+/// In memory a window or a capped count over a kept pass compares the match
+/// it keeps part by part with the pass, only up to its last kept row: of
+/// `p0`'s rows kept to `"o7"`, whose tenth is row 1,407, ten rows or a count
+/// of ten compare the first piece with zones off, the first zone with them
+/// on, a window of one row more than they hold compares every piece, and one
+/// of no row compares none. An exact selection is passed in growing pieces
+/// from a zone's rows, as is a compare whose matches are known, compared no
+/// more. Each answer is the whole kept match's slice.
+#[tokio::test]
+async fn a_kept_window_in_memory_compares_only_the_parts_up_to_its_last_row() {
+    use crate::store::test_hooks::ForcedZones;
+
+    let (_dir, stores) = kept_stores().await;
+    let zone = ZONE_ROWS;
+    for residency in ["built in memory", "read into memory"] {
+        let (store, probe, whole) = kept_case(&stores, residency, "a:").await;
+        let n = whole.len();
+        let ten = probe.clone().window(0, Some(10));
+        let past = probe.clone().window(0, Some(n + 1));
+        {
+            let _zones = ForcedZones::set(false);
+            let mut rec = Recorder::start();
+            let what = format!("{residency}, zones off");
+            assert_eq!(
+                probe_rows(store, &ten).await,
+                &whole[..10],
+                "{what}: ten rows"
+            );
+            let (pieces, parts) = pieces_and_parts(&mut rec);
+            assert_eq!((pieces, parts.len()), (vec![zone], 1), "{what}: ten rows");
+            assert_eq!(store.count_probe(&ten).await.unwrap(), 10, "{what}: count");
+            let (pieces, parts) = pieces_and_parts(&mut rec);
+            assert_eq!((pieces, parts.len()), (vec![zone], 1), "{what}: count");
+            let none = probe.clone().window(0, Some(0));
+            assert!(probe_rows(store, &none).await.is_empty(), "{what}: no row");
+            assert_eq!(
+                pieces_and_parts(&mut rec),
+                (vec![], vec![]),
+                "{what}: no row"
+            );
+            assert_eq!(
+                probe_rows(store, &past).await,
+                whole,
+                "{what}: past the last"
+            );
+            let (pieces, parts) = pieces_and_parts(&mut rec);
+            assert_eq!(
+                (pieces, parts.len()),
+                (vec![zone, 4 * zone, ROWS - 5 * zone], 3),
+                "{what}: past the last"
+            );
+        }
+        {
+            let _zones = ForcedZones::set(true);
+            let rec = Recorder::start();
+            let what = format!("{residency}, zones on");
+            assert_eq!(
+                probe_rows(store, &ten).await,
+                &whole[..10],
+                "{what}: ten rows"
+            );
+            let compared: u64 = rec.rows(|e| match e {
+                Event::ResidualCompared(rows) => Some(*rows),
+                _ => None,
+            });
+            assert_eq!(compared, zone as u64, "{what}: ten rows compared");
+        }
+        let (store, every, every_whole) = kept_case(&stores, residency, "g:").await;
+        let mut rec = Recorder::start();
+        let every_ten = every.window(0, Some(10));
+        assert_eq!(
+            probe_rows(store, &every_ten).await,
+            &every_whole[..10],
+            "{residency}, every row: ten rows"
+        );
+        let (_, parts) = pieces_and_parts(&mut rec);
+        assert_eq!(parts, [zone], "{residency}, every row: ten rows");
+        let view = matched_view(store, None, Some(&iri("p0")), None, None).await;
+        let all = row_list(store).await;
+        let p0_rows = row_list(&view).await;
+        assert_eq!(p0_rows.len(), ROWS.div_ceil(3), "{residency}: p0's rows");
+        let (_, _, keeps) = kept_cases(&all)
+            .into_iter()
+            .find(|(name, ..)| name.starts_with("a:"))
+            .unwrap();
+        let free = Probe::new(None, None, None, None);
+        rec.take();
+        let known = view
+            .run_probe(&kept(&free, keeps).window(0, Some(10)))
+            .await
+            .unwrap();
+        assert_eq!(
+            row_list(&known).await,
+            &whole[..10],
+            "{residency}, known matches: ten rows"
+        );
+        let (pieces, parts) = pieces_and_parts(&mut rec);
+        assert_eq!(
+            (pieces, parts),
+            (vec![], vec![zone]),
+            "{residency}, known matches: ten rows"
+        );
+    }
+}

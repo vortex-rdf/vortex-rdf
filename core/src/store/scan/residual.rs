@@ -468,6 +468,42 @@ impl ResidualCompare<'_> {
         Ok(Buffer::from(cursor.into_rows()))
     }
 
+    /// The matches part by part, in table order, each handed to `take`
+    /// until it answers `false`: the parts a window of `want` rows walks
+    /// ([`parts`](Self::parts)), a "none" zone skipped unread, an "all"
+    /// zone taken uncompared and any other part compared. A part with no
+    /// match is handed on all the same, for `take` to decide.
+    pub(crate) fn walk(
+        &self,
+        want: usize,
+        mut take: impl FnMut(RowSelection) -> Result<bool>,
+    ) -> Result<()> {
+        let Some(span) = span(&self.selected_rows()) else {
+            return Ok(());
+        };
+        for part in self.parts(span, want) {
+            let matched = match &part {
+                Part::Zone {
+                    class: ZoneClass::None,
+                    ..
+                } => continue,
+                Part::Zone {
+                    class: ZoneClass::All,
+                    selected,
+                    ..
+                } => {
+                    self.observe_taken(selected);
+                    selected.clone()
+                }
+                _ => self.matched(&part)?,
+            };
+            if !take(matched)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Every match, in table order: zone by zone
     /// ([`rows_by`](Self::rows_by)), or in pieces the whole selection
     /// compared once, skipping the zones its bounds rule out where it may.
@@ -767,7 +803,7 @@ fn rows_at(rows: &SelectedRows<'_>, positions: Range<usize>) -> RowSelection {
 }
 
 /// Append `selection`'s rows to `ids`, in order.
-fn extend_rows(ids: &mut Vec<RowId>, selection: &RowSelection, base_len: usize) {
+pub(crate) fn extend_rows(ids: &mut Vec<RowId>, selection: &RowSelection, base_len: usize) {
     match selection.as_rows(base_len) {
         SelectedRows::Run(run) => ids.extend(run.start as RowId..run.end as RowId),
         SelectedRows::Ids(rows) => ids.extend_from_slice(rows),
