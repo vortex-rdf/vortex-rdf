@@ -59,7 +59,9 @@ async fn kept_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)
 fn kept(probe: &Probe, keeps: Vec<(QuadColumn, Keep)>) -> Probe {
     keeps
         .into_iter()
-        .fold(probe.clone(), |probe, (column, keep)| probe.keep(column, keep))
+        .fold(probe.clone(), |probe, (column, keep)| {
+            probe.keep(column, keep)
+        })
 }
 
 /// `rows`, those every one of `keeps` admits, in order.
@@ -74,13 +76,16 @@ fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCo
         .collect()
 }
 
+/// A probe case: its name, its pattern's probe, and its keeps.
+type KeptCase = (&'static str, Probe, Vec<(QuadColumn, Keep)>);
+
 /// The probe cases of a store whose rows, in base order, are `all`, each
 /// beside its name: `p0`'s rows kept to a sparse object, two dense ones, a
 /// range of objects, two dense objects and every graph (two passes), a
 /// subject range beside the dense objects in either order (a keep searched
 /// or located beside a pass), and every object (a keep admitting every
 /// row); and every row kept to the dense objects (an exact selection).
-fn kept_cases(all: &[[TermCode; 4]]) -> Vec<(&'static str, Probe, Vec<(QuadColumn, Keep)>)> {
+fn kept_cases(all: &[[TermCode; 4]]) -> Vec<KeptCase> {
     let p0 = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
     let every = Probe::from(CodePattern::new(None, None, None, None));
     let sparse = (QuadColumn::O, Keep::set([all[7][2]]));
@@ -93,11 +98,7 @@ fn kept_cases(all: &[[TermCode; 4]]) -> Vec<(&'static str, Probe, Vec<(QuadColum
         ("a: a sparse object", p0.clone(), vec![sparse]),
         ("b: dense objects", p0.clone(), vec![dense.clone()]),
         ("c: a range of objects", p0.clone(), vec![objects]),
-        (
-            "d: two passes",
-            p0.clone(),
-            vec![dense.clone(), graphs],
-        ),
+        ("d: two passes", p0.clone(), vec![dense.clone(), graphs]),
         (
             "e: subjects, then objects",
             p0.clone(),
@@ -135,7 +136,10 @@ async fn windows_and_capped_counts_of_kept_passes_are_slices_of_the_whole_match(
             let n = whole.len();
             assert!(n > 10, "{what}: {n} kept rows");
             assert_eq!(
-                store.count_probe(&probe.clone().window(0, None)).await.unwrap(),
+                store
+                    .count_probe(&probe.clone().window(0, None))
+                    .await
+                    .unwrap(),
                 n,
                 "{what}: the count"
             );
@@ -162,4 +166,70 @@ async fn windows_and_capped_counts_of_kept_passes_are_slices_of_the_whole_match(
             }
         }
     }
+}
+
+/// The ranges of the split masks the in-order folds handed on that `rec`
+/// saw since its last take, in order.
+fn consumed_ranges(rec: &mut Recorder) -> Vec<std::ops::Range<u64>> {
+    rec.take_picked(|e| match e {
+        Event::SplitConsumed(range) => Some(range.clone()),
+        _ => None,
+    })
+}
+
+/// [`kept_stores`]' store named `residency`, beside the probe of case `case`
+/// of [`kept_cases`] (named by its letter) with its keeps, and the rows of
+/// the whole kept match.
+async fn kept_case<'s>(
+    stores: &'s [(&'static str, VortexRdfStore)],
+    residency: &str,
+    case: &str,
+) -> (&'s VortexRdfStore, Probe, Vec<[TermCode; 4]>) {
+    let (_, store) = stores.iter().find(|(name, _)| *name == residency).unwrap();
+    let all = row_list(store).await;
+    let (_, pattern, keeps) = kept_cases(&all)
+        .into_iter()
+        .find(|(name, ..)| name.starts_with(case))
+        .unwrap();
+    let probe = kept(&pattern, keeps);
+    let whole = probe_rows(store, &probe).await;
+    (store, probe, whole)
+}
+
+/// On file a window or a capped count over a kept pass reads the splits in
+/// file order, only up to its last kept row, in pieces where it reaches
+/// fewer rows than a zone holds: of `p0`'s rows kept to `"o7"`, whose tenth
+/// is row 1,407, ten rows or a count of ten read the first zone, a window
+/// of one row more than they hold reads every piece, and one of no row
+/// reads none. Each answer is the whole kept match's slice.
+#[tokio::test]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "the consumed pieces are a list of ranges, and some cases hold just one"
+)]
+async fn a_kept_window_on_file_reads_only_the_splits_up_to_its_last_row() {
+    let (_dir, stores) = kept_stores().await;
+    let (store, probe, whole) = kept_case(&stores, "on file", "a:").await;
+    let n = whole.len();
+    let (zone, split, rows) = (ZONE_ROWS as u64, SPLIT_ROWS as u64, ROWS as u64);
+    let mut rec = Recorder::start();
+    let ten = probe.clone().window(0, Some(10));
+    assert_eq!(probe_rows(store, &ten).await, &whole[..10], "ten rows");
+    assert_eq!(consumed_ranges(&mut rec), [0..zone], "ten rows");
+    assert_eq!(store.count_probe(&ten).await.unwrap(), 10, "a count of ten");
+    assert_eq!(consumed_ranges(&mut rec), [0..zone], "a count of ten");
+    let past = probe.clone().window(0, Some(n + 1));
+    assert_eq!(probe_rows(store, &past).await, whole, "past the last row");
+    assert_eq!(
+        consumed_ranges(&mut rec),
+        [0..zone, zone..split, split..2 * split, 2 * split..rows],
+        "past the last row"
+    );
+    let none = probe.clone().window(0, Some(0));
+    assert!(probe_rows(store, &none).await.is_empty(), "no row");
+    assert_eq!(
+        consumed_ranges(&mut rec),
+        Vec::<std::ops::Range<u64>>::new(),
+        "no row"
+    );
 }

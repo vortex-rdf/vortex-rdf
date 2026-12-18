@@ -492,8 +492,15 @@ impl VortexRdfStore {
         if pattern.binds_codes() {
             self.ensure_code_view("a code slot")?;
         }
-        // The keeps resolve the match's whole selection, whatever the window
-        // takes of what they keep.
+        // The rows of the kept match the read takes: a window's or a capped
+        // count's reach, else every row.
+        let reach = match need {
+            IdsNeed::CountOrWindow { reach } => reach,
+            IdsNeed::Rows => usize::MAX,
+        };
+        // The match resolves its whole selection for the keeps, whatever the
+        // window takes of what they keep, so the path that answers it never
+        // depends on the window: the keeps' pass stops at the reach instead.
         let need = match need {
             IdsNeed::CountOrWindow { .. } if !probe.keeps.is_empty() => {
                 IdsNeed::CountOrWindow { reach: usize::MAX }
@@ -504,7 +511,7 @@ impl VortexRdfStore {
         if probe.keeps.is_empty() {
             return Ok(matched);
         }
-        matched.keep_many(&probe.keeps).await
+        matched.keep_reaching(&probe.keeps, reach).await
     }
 }
 

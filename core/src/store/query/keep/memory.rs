@@ -30,64 +30,52 @@ use crate::store::{MemoryBase, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The in-memory backend of [`keep`](Self::keep), `memory` the view's
-    /// base. Async only for its binary search, written once for both
-    /// backends ([`SortedColumn`]): nothing it awaits waits.
+    /// base: the keep where a binary search answers it
+    /// ([`keep_without_pass_in_memory`](Self::keep_without_pass_in_memory)),
+    /// else one pass over the selected rows of its column
+    /// ([`keep_by_pass`](Self::keep_by_pass)), a compare left pending
+    /// compared first, its matches searched again where they may be a run
+    /// the search takes. Async only for its binary search, written once for
+    /// both backends ([`SortedColumn`]): nothing it awaits waits.
     pub(super) async fn keep_in_memory(
         &self,
         memory: &MemoryBase,
         column: QuadColumn,
         keep: &Keep,
     ) -> Result<Self> {
+        if let Some(kept) = self
+            .keep_without_pass_in_memory(memory, column, keep)
+            .await?
+        {
+            return Ok(kept);
+        }
         let t = debug::timer();
         let MemoryBase { base, probes, .. } = memory;
         let base_len = base.len();
         let struct_arr = into_struct_array(base.clone())?;
-        // A compare left pending keeps only the rows a binary search locates
-        // in those it still has to compare, and stays pending over them, as a
-        // file view's pending filter waits on the rows a keep locates.
-        if let ViewSelection::Residual(pending) = &self.quads.selection
-            && let Some(rows) = pending.rows_to_compare()
-            && let Some(located) = Self::keep_sorted_run(
-                &struct_arr,
-                base,
-                probes,
-                rows,
-                column,
-                keep,
-                Declined::Compare,
-            )
-            .await?
-        {
-            observe!(SortedRunKeep);
-            debug::step!(
-                t,
-                "[keep] {:?} located by binary search before a pending compare",
-                column
-            );
-            let selection = pending.narrowed(located)?;
-            if selection.len_if_known(base_len) == Some(0) {
-                return Ok(self.empty_view());
-            }
-            return Ok(self.derived(self.quads.with_selection(selection)));
-        }
         // A pending view's deferred ids (or its compare) are needed now: the
         // keep narrows exact row ids, and a serve plan's run no longer
         // describes its result.
+        let compared = self.quads.selection.rows_to_compare().is_some();
         let selection = self.quads.selection.materialized()?;
         if selection.is_empty(base_len) {
             return Ok(self.empty_view());
         }
-        let narrowed = match Self::keep_sorted_run(
-            &struct_arr,
-            base,
-            probes,
-            &selection,
-            column,
-            keep,
-            Declined::Pass,
-        )
-        .await?
-        {
+        let searched = if compared {
+            Self::keep_sorted_run(
+                &struct_arr,
+                base,
+                probes,
+                &selection,
+                column,
+                keep,
+                Declined::Pass,
+            )
+            .await?
+        } else {
+            None
+        };
+        let narrowed = match searched {
             Some(narrowed) => {
                 observe!(SortedRunKeep);
                 debug::step!(
@@ -98,8 +86,9 @@ impl VortexRdfStore {
                 narrowed
             }
             None => {
+                let test = keep.test(selection.len(base_len));
                 let narrowed =
-                    Self::keep_by_pass(&struct_arr, base, probes, &selection, column, keep)?;
+                    Self::keep_by_pass(&struct_arr, base, probes, &selection, column, &test)?;
                 debug::step!(
                     t,
                     "[keep] {:?} narrowed by a pass over {} selected rows",
@@ -113,6 +102,83 @@ impl VortexRdfStore {
             return Ok(self.empty_view());
         }
         Ok(self.derived(self.quads.with_selection(ViewSelection::Exact(narrowed))))
+    }
+
+    /// The keep of this in-memory view, `memory` its base, where a binary
+    /// search answers it ([`keep_sorted_run`](Self::keep_sorted_run)): over
+    /// the rows a compare left pending still has to compare, which stays
+    /// pending over the rows it admits, as a file view's pending filter
+    /// waits on the rows a keep locates; else over the view's selection,
+    /// deferred ids materialized. `None` where only a pass answers it, a
+    /// pending compare left uncompared. The empty view for a selection of
+    /// no row.
+    pub(super) async fn keep_without_pass_in_memory(
+        &self,
+        memory: &MemoryBase,
+        column: QuadColumn,
+        keep: &Keep,
+    ) -> Result<Option<Self>> {
+        let t = debug::timer();
+        let MemoryBase { base, probes, .. } = memory;
+        let base_len = base.len();
+        let struct_arr = into_struct_array(base.clone())?;
+        if let ViewSelection::Residual(pending) = &self.quads.selection
+            && let Some(rows) = pending.rows_to_compare()
+        {
+            let Some(located) = Self::keep_sorted_run(
+                &struct_arr,
+                base,
+                probes,
+                rows,
+                column,
+                keep,
+                Declined::Compare,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            observe!(SortedRunKeep);
+            debug::step!(
+                t,
+                "[keep] {:?} located by binary search before a pending compare",
+                column
+            );
+            let selection = pending.narrowed(located)?;
+            if selection.len_if_known(base_len) == Some(0) {
+                return Ok(Some(self.empty_view()));
+            }
+            return Ok(Some(self.derived(self.quads.with_selection(selection))));
+        }
+        let selection = self.quads.selection.materialized()?;
+        if selection.is_empty(base_len) {
+            return Ok(Some(self.empty_view()));
+        }
+        let Some(narrowed) = Self::keep_sorted_run(
+            &struct_arr,
+            base,
+            probes,
+            &selection,
+            column,
+            keep,
+            Declined::Pass,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        observe!(SortedRunKeep);
+        debug::step!(
+            t,
+            "[keep] {:?} narrowed by binary search inside a sorted run",
+            column
+        );
+        if narrowed.is_empty(base_len) {
+            return Ok(Some(self.empty_view()));
+        }
+        Ok(Some(self.derived(
+            self.quads.with_selection(ViewSelection::Exact(narrowed)),
+        )))
     }
 
     /// The keep by binary search, when the rows it admits are runs of the
@@ -182,24 +248,24 @@ impl VortexRdfStore {
         }
     }
 
-    /// The keep by one pass over the selected rows of `column`: read in place
-    /// from its canonical primitive when one is materialized, else through
-    /// its cached probe a piece at a time ([`keep_by_pieces`]); a column
-    /// neither serves is decoded for the selected rows only.
+    /// The rows of `selection` whose code in `column` the keep's `test`
+    /// admits, by one pass over them: read in place from the column's
+    /// canonical primitive when one is materialized, else through its cached
+    /// probe a piece at a time ([`keep_by_pieces`]); a column neither serves
+    /// is decoded for the selected rows only.
     fn keep_by_pass(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
         probes: &StructProbes,
         selection: &RowSelection,
         column: QuadColumn,
-        keep: &Keep,
+        test: &KeepTest,
     ) -> Result<RowSelection> {
         use vortex_array::VortexSessionExecute as _;
         use vortex_array::arrays::PrimitiveArray;
 
         let col = struct_arr.unmasked_field_by_name(column.name())?;
         let base_len = base.len();
-        let test = keep.test(selection.len(base_len));
         if let Some(prim) = cached_code_primitive(col) {
             let codes = prim.as_slice::<TermCode>();
             let kept = selection.filter_rows(base_len, |row| test.admits(codes[row]));
@@ -210,7 +276,7 @@ impl VortexRdfStore {
                 col,
                 probe.probe(),
                 selection,
-                &test,
+                test,
                 base_len,
                 KEEP_PIECE_ROWS,
             );
@@ -220,7 +286,7 @@ impl VortexRdfStore {
         let prim = selection.apply(col)?.execute::<PrimitiveArray>(&mut ctx)?;
         Ok(selection
             .clone()
-            .refine(&keep_mask(prim.as_slice::<TermCode>(), &test)))
+            .refine(&keep_mask(prim.as_slice::<TermCode>(), test)))
     }
 }
 
@@ -656,7 +722,7 @@ mod tests {
                             &probes,
                             selection,
                             column,
-                            &keep,
+                            &keep.test(selection.len(ROWS)),
                         )
                         .unwrap();
                         assert_eq!(rows_of(&narrowed, ROWS), want, "{tag}");
