@@ -579,9 +579,9 @@ term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
 FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/mod.rs#L397)):
 one symbol table is trained on a sample of the terms
-([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L237);
+([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L235);
 a build of several batches folds each batch's terms into one
-[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L150) as the
+[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L148) as the
 batch closes), and the
 terms are compressed in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)

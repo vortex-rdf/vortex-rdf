@@ -266,21 +266,20 @@ mod tests {
 
     /// The `u32`s of a batch's rank file, in file order.
     fn read_ranks(path: &Path) -> Vec<u32> {
-        std::fs::read(path)
-            .unwrap()
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-            .collect()
+        let bytes = std::fs::read(path).unwrap();
+        let (words, _) = bytes.as_chunks::<4>();
+        words.iter().map(|&word| u32::from_le_bytes(word)).collect()
     }
 
     /// The quads of a run file, as ids.
     fn read_run(path: &Path) -> Vec<[u32; 4]> {
-        std::fs::read(path)
-            .unwrap()
-            .chunks_exact(16)
+        let bytes = std::fs::read(path).unwrap();
+        let (records, _) = bytes.as_chunks::<16>();
+        records
+            .iter()
             .map(|record| {
-                let word = |i: usize| u32::from_le_bytes(record[i..i + 4].try_into().unwrap());
-                [word(0), word(4), word(8), word(12)]
+                let (words, _) = record.as_chunks::<4>();
+                std::array::from_fn(|i| u32::from_le_bytes(words[i]))
             })
             .collect()
     }

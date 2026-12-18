@@ -46,12 +46,10 @@ pub(crate) const DRAWN_KEYS_BYTES: usize =
 pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
     const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
-        hash = (hash ^ word).wrapping_mul(MULTIPLIER);
+    let (words, rest) = bytes.as_chunks::<8>();
+    for &word in words {
+        hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(MULTIPLIER);
     }
-    let rest = words.remainder();
     if !rest.is_empty() {
         let mut last = [0; 8];
         last[..rest.len()].copy_from_slice(rest);

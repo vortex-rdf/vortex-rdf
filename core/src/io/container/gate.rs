@@ -157,7 +157,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
 
-    use futures::StreamExt as _;
     use vortex_array::IntoArray as _;
     use vortex_buffer::Buffer;
     use vortex_error::vortex_err;

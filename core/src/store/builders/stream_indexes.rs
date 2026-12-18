@@ -301,13 +301,8 @@ fn copy_chunk<R: EntryRank, V: TermColumn>(
     drop(ranks);
     let keys: Vec<_> = entries
         .iter()
-        .zip(terms.chunks_exact_mut(4))
-        .map(|(&(_, rid), key)| {
-            (
-                CopyKey(std::array::from_fn(|i| std::mem::take(&mut key[i]))),
-                rid,
-            )
-        })
+        .zip(terms.as_chunks_mut::<4>().0)
+        .map(|(&(_, rid), key)| (CopyKey(key.each_mut().map(std::mem::take)), rid))
         .collect();
     drop(terms);
     copy_child_chunk(family, &keys)
