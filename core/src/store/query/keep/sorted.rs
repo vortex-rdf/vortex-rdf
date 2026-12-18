@@ -13,6 +13,7 @@ use vortex_rdf_encoded_search::SortedProbe;
 
 use super::Keep;
 use crate::error::Result;
+use crate::observe::observe;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::schema::TermCode;
@@ -70,19 +71,25 @@ impl SortedColumn<'_> {
     /// its first code to that of its end, a set's one search per code, each
     /// after the run of the code before it (none for a code `window` lacks),
     /// runs that abut joined, so a selection they narrow stays a range where
-    /// it can. `None` declines as [`bounds_in`](Self::bounds_in) does.
+    /// it can. A window that is the whole column, sorted throughout, is
+    /// searched by its encoding ([`bounds`](Self::bounds)), whatever its
+    /// length; a narrower one by a bounded search, which reads the column at
+    /// each of its steps ([`bounds_in`](Self::bounds_in)). `None` declines as
+    /// either does.
     pub(in crate::store::query) async fn runs(
         &self,
         window: Range<u64>,
         keep: &Keep,
     ) -> Result<Option<Vec<Range<u64>>>> {
+        let whole = window == (0..self.len());
+        observe!(when whole, WholeColumnSearched);
         let mut runs = Vec::new();
         match keep {
             Keep::Range(lo, hi) => {
-                let Some(from) = self.bounds_in(window.clone(), *lo).await? else {
+                let Some(from) = self.search(whole, window.clone(), *lo).await? else {
                     return Ok(None);
                 };
-                let Some(to) = self.bounds_in(from.start..window.end, *hi).await? else {
+                let Some(to) = self.search(whole, from.start..window.end, *hi).await? else {
                     return Ok(None);
                 };
                 if from.start < to.start {
@@ -95,7 +102,7 @@ impl SortedColumn<'_> {
                     if from >= window.end {
                         break;
                     }
-                    let Some(rows) = self.bounds_in(from..window.end, code).await? else {
+                    let Some(rows) = self.search(whole, from..window.end, code).await? else {
                         return Ok(None);
                     };
                     from = rows.end;
@@ -108,6 +115,35 @@ impl SortedColumn<'_> {
             }
         }
         Ok(Some(runs))
+    }
+
+    /// The rows of `within` whose code is `code`, `within` part of a window
+    /// of the column that `whole` says is all of it: found in the whole
+    /// column by its encoding, then clipped to `within`, or by a bounded
+    /// search of `within` alone.
+    async fn search(
+        &self,
+        whole: bool,
+        within: Range<u64>,
+        code: TermCode,
+    ) -> Result<Option<Range<u64>>> {
+        if !whole {
+            return self.bounds_in(within, code).await;
+        }
+        let clip = |row: u64| row.clamp(within.start, within.end);
+        Ok(self
+            .bounds(code)
+            .await?
+            .map(|rows| clip(rows.start)..clip(rows.end)))
+    }
+
+    /// How many rows the column holds.
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(probe) => probe.len() as u64,
+            #[cfg(feature = "file-io")]
+            Self::File { chunks, .. } => chunks.row_count(),
+        }
     }
 }
 
