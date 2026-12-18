@@ -1702,8 +1702,16 @@ string, with no `case` and no `>` in the prefix — when the dictionary
 records its IRIs bracketed (`bracketed_iris`,
 [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)):
 it passes exactly when its code is in the range of `<` and the prefix.
-Every other candidate's spelling is read and evaluated. No verdict is
-memoized. Kinds:
+Every other candidate's spelling is read and evaluated; an `xsd:integer`
+spelled with a sign at most and up to 18 digits is compared with an integer
+constant within 64 bits straight from its digits, without parsing the
+literal. No verdict is memoized. A conjunction (`TermPredicate::All`, built
+from predicates, never parsed) is one predicate: false when a member is,
+else undecided when a member is, else true. A candidate its members' kinds
+leave open is read once and evaluated member by member, stopping at the
+first that fails it, so a range such as `?x > 5 && ?x < 10` reads its
+candidates once rather than once per bound; no `STR()` prefix decides a
+conjunction's IRIs by their code range. Kinds:
 `is_literal`, `is_iri`, `is_blank`, `datatype`, `lang`,
 `lang_matches`, `num_*`, and the string kinds `str_prefix`,
 `contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
