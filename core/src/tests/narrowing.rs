@@ -271,8 +271,9 @@ async fn assert_windows_match_slicing(store: &VortexRdfStore, tag: &str) {
 /// Inside a subject run of width 8, a range keep on `p` and a set of one code
 /// (one bounded search of ⌊log2 8⌋ + 1 = 4 steps, fewer than the run's rows;
 /// a code inside the run, and its last row, which ends the search) are
-/// answered by binary search inside the run; a set of two codes (8 steps)
-/// takes the pass over the run. Every keep equals brute force.
+/// answered by binary search inside the run, reading the column there rather
+/// than searching its encoding whole; a set of two codes (8 steps) takes the
+/// pass over the run. Every keep equals brute force.
 async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
     let quads: Vec<Quad> = (0..64)
         .map(|i| {
@@ -307,6 +308,11 @@ async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
             "{tag}: keep {keep:?}"
+        );
+        assert_eq!(
+            rec.count(&Event::WholeColumnSearched),
+            0,
+            "{tag}: keep {keep:?}: a run of the column, searched in place"
         );
         assert_eq!(
             sorted_rows(&narrowed).await,
@@ -352,9 +358,11 @@ async fn test_keep_on_a_column_no_probe_reads_decodes_the_selection() {
 }
 
 /// Over every row of a store sorted by subject, a keep on `s` is a binary
-/// search, the whole base being one run of the subject column: ranges and
-/// small sets equal brute force over the store's rows in base order; a set
-/// of more codes than its searches would beat takes the pass.
+/// search, the whole base being one run of the subject column, which its
+/// encoding searches whole: ranges and sets of up to 15 codes (⌊log2 3000⌋ +
+/// 1 = 12 probe reads a code, fewer than the pass's 3,000 / 16 = 187) equal
+/// brute force over the store's rows in base order; a set of 16 codes or
+/// more takes the pass.
 #[tokio::test]
 async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -371,6 +379,8 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
         (Keep::range(lo + 7..mid), true),
         (Keep::range(mid..mid + 1), true),
         (Keep::set([lo, lo + 41, mid, hi - 1]), true),
+        (Keep::set((lo..hi).step_by(100).take(15)), true),
+        (Keep::set((lo..hi).step_by(100).take(16)), false),
         (Keep::set(lo..hi), false),
     ] {
         let rec = Recorder::start();
@@ -379,6 +389,11 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
             "keep {keep:?}"
+        );
+        assert_eq!(
+            rec.count(&Event::WholeColumnSearched),
+            usize::from(searched),
+            "keep {keep:?}: the column's encoding searched"
         );
         assert_eq!(
             row_list(&narrowed).await,
@@ -390,11 +405,11 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
 
 /// Over an id list (the 600 rows of a predicate-bound view of a store sorted
 /// by subject), a keep on `s` is still a binary search: the rows it admits
-/// are runs of the whole sorted column, located there and intersected with
-/// the ids, so no selected row is read. Ranges and a set of two codes (two
-/// searches of ⌊log2 3000⌋ + 1 = 12 steps, fewer than the pass's 600 / 16)
-/// equal brute force over the view's rows; a set of four codes (48 steps)
-/// or more takes the pass.
+/// are runs of the whole sorted column, found by its encoding's own search
+/// and intersected with the ids, so no selected row is read. Ranges and sets
+/// of up to four codes (8 probe reads a code, fewer than the pass's 600 / 16
+/// = 37) equal brute force over the view's rows; a set of five codes (40
+/// reads) or more takes the pass.
 #[tokio::test]
 async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -415,7 +430,8 @@ async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
         (Keep::range(mid..mid + 1), true),
         (Keep::range(hi..hi + 3), true),
         (Keep::set([lo + 1, mid]), true),
-        (Keep::set([lo + 1, lo + 41, mid, hi - 1]), false),
+        (Keep::set([lo + 1, lo + 41, mid, hi - 1]), true),
+        (Keep::set([lo + 1, lo + 41, mid, mid + 9, hi - 1]), false),
         (Keep::set(lo..hi), false),
     ] {
         let rec = Recorder::start();
@@ -424,6 +440,11 @@ async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
             "keep {keep:?}"
+        );
+        assert_eq!(
+            rec.count(&Event::WholeColumnSearched),
+            usize::from(searched),
+            "keep {keep:?}: the column's encoding searched"
         );
         if searched {
             assert_eq!(probed_rows(&rec), 0, "keep {keep:?}: no row read");

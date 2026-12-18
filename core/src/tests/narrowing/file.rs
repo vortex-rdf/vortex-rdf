@@ -537,10 +537,11 @@ async fn test_s_range_keeps_are_located() {
     );
 }
 
-/// A set keep on the sorted subject column is looked up code by code
-/// while the set is small relative to its selection, and streamed past
-/// that: both agree with brute force in file order, and the admitted rows
-/// stay one range whenever they form one run.
+/// A set keep on the sorted subject column is looked up code by code, by
+/// the column's own search of its chunks, while the set is small relative
+/// to its selection, and streamed past that: both agree with brute force in
+/// file order, and the admitted rows stay one range whenever they form one
+/// run.
 #[tokio::test]
 async fn test_s_set_keeps_are_located_up_to_a_bound() {
     let fx = RunStore::open().await;
@@ -549,11 +550,17 @@ async fn test_s_set_keeps_are_located_up_to_a_bound() {
         let base = row_list(view).await;
         for (name, keep, located, contiguous) in fx.set_keeps() {
             let before = fx.store.debug_column_streams().unwrap();
+            let rec = Recorder::start();
             let narrowed = view.keep(QuadColumn::S, &keep).await.unwrap();
             assert_eq!(
                 fx.store.debug_column_streams().unwrap() - before,
                 usize::from(!located),
                 "{tag}: {name}: streamed only past the bound"
+            );
+            assert_eq!(
+                rec.count(&Event::WholeColumnSearched),
+                usize::from(located),
+                "{tag}: {name}: looked up by the column's own search"
             );
             let want = brute_keep(&base, QuadColumn::S, &keep);
             assert_eq!(row_list(&narrowed).await, want, "{tag}: {name}");

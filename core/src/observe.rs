@@ -150,6 +150,9 @@ pub(crate) enum Event {
     Window,
     /// An in-memory keep answered by a sorted column's runs.
     SortedRunKeep,
+    /// A keep's codes found by the encoding's own search of a sorted column
+    /// whole, rather than by point reads at each step of a bounded search.
+    WholeColumnSearched,
     /// An in-memory keep decoded a piece of its column.
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
