@@ -201,7 +201,8 @@ async fn kept_case<'s>(
 /// fewer rows than a zone holds: of `p0`'s rows kept to `"o7"`, whose tenth
 /// is row 1,407, ten rows or a count of ten read the first zone, a window
 /// of one row more than they hold reads every piece, and one of no row
-/// reads none. Each answer is the whole kept match's slice.
+/// reads none, whatever its offset. Each answer is the whole kept match's
+/// slice.
 #[tokio::test]
 #[allow(
     clippy::single_range_in_vec_init,
@@ -225,13 +226,17 @@ async fn a_kept_window_on_file_reads_only_the_splits_up_to_its_last_row() {
         [0..zone, zone..split, split..2 * split, 2 * split..rows],
         "past the last row"
     );
-    let none = probe.clone().window(0, Some(0));
-    assert!(probe_rows(store, &none).await.is_empty(), "no row");
-    assert_eq!(
-        consumed_ranges(&mut rec),
-        Vec::<std::ops::Range<u64>>::new(),
-        "no row"
-    );
+    for offset in [0, 7] {
+        let none = probe.clone().window(offset, Some(0));
+        let what = format!("no row from row {offset}");
+        assert!(probe_rows(store, &none).await.is_empty(), "{what}");
+        assert_eq!(store.count_probe(&none).await.unwrap(), 0, "{what}");
+        assert_eq!(
+            consumed_ranges(&mut rec),
+            Vec::<std::ops::Range<u64>>::new(),
+            "{what}"
+        );
+    }
 }
 
 /// A keep a sorted run answers is searched or located beside a kept pass,
@@ -291,9 +296,9 @@ fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
 /// `p0`'s rows kept to `"o7"`, whose tenth is row 1,407, ten rows or a count
 /// of ten compare the first piece with zones off, the first zone with them
 /// on, a window of one row more than they hold compares every piece, and one
-/// of no row compares none. An exact selection is passed in growing pieces
-/// from a zone's rows, as is a compare whose matches are known, compared no
-/// more. Each answer is the whole kept match's slice.
+/// of no row compares none, whatever its offset. An exact selection is passed
+/// in growing pieces from a zone's rows, as is a compare whose matches are
+/// known, compared no more. Each answer is the whole kept match's slice.
 #[tokio::test]
 async fn a_kept_window_in_memory_compares_only_the_parts_up_to_its_last_row() {
     use crate::store::test_hooks::ForcedZones;
@@ -319,13 +324,13 @@ async fn a_kept_window_in_memory_compares_only_the_parts_up_to_its_last_row() {
             assert_eq!(store.count_probe(&ten).await.unwrap(), 10, "{what}: count");
             let (pieces, parts) = pieces_and_parts(&mut rec);
             assert_eq!((pieces, parts.len()), (vec![zone], 1), "{what}: count");
-            let none = probe.clone().window(0, Some(0));
-            assert!(probe_rows(store, &none).await.is_empty(), "{what}: no row");
-            assert_eq!(
-                pieces_and_parts(&mut rec),
-                (vec![], vec![]),
-                "{what}: no row"
-            );
+            for offset in [0, 7] {
+                let none = probe.clone().window(offset, Some(0));
+                let what = format!("{what}: no row from row {offset}");
+                assert!(probe_rows(store, &none).await.is_empty(), "{what}");
+                assert_eq!(store.count_probe(&none).await.unwrap(), 0, "{what}");
+                assert_eq!(pieces_and_parts(&mut rec), (vec![], vec![]), "{what}");
+            }
             assert_eq!(
                 probe_rows(store, &past).await,
                 whole,

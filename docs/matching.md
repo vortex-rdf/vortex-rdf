@@ -1467,10 +1467,10 @@ compare left pending ([§6.3](#63-residual-column-filtering)) as a window
 does, zone by zone or in growing pieces of its rows, comparing each part as
 it goes, and any other selection in growing pieces from a zone's rows, so it
 compares and tests rows only as far as the window reaches. A window of no
-row reads nothing. The kept rows are in base order whichever keeps answer
-them, so the window holds the rows of the whole kept match, and the match
-itself, its path included, never depends on the window. A read of every row,
-and a served view, keeps its keeps in order, as above.
+row reads nothing, whatever its offset. The kept rows are in base order
+whichever keeps answer them, so the window holds the rows of the whole kept
+match, and the match itself, its path included, never depends on the window.
+A read of every row, and a served view, keeps its keeps in order, as above.
 
 ### 15.2 `window`, `size_capped`, `exists`
 

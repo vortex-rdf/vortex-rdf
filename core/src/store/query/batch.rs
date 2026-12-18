@@ -138,10 +138,14 @@ impl Probe {
     }
 
     /// The rows of the match this probe's window reaches: the offset's and
-    /// the limit's, or every row without a limit.
+    /// the limit's, none for a limit of no row, whatever the offset, or
+    /// every row without a limit.
     pub(super) fn reach(&self) -> usize {
-        self.limit
-            .map_or(usize::MAX, |limit| self.offset.saturating_add(limit))
+        match self.limit {
+            Some(0) => 0,
+            Some(limit) => self.offset.saturating_add(limit),
+            None => usize::MAX,
+        }
     }
 
     /// The probe's pattern, as the match takes it.
