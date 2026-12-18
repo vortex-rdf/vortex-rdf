@@ -40,6 +40,11 @@ const MIN_GRANKS: usize = 64;
 /// The most ranks a batch's buffer holds before it is written.
 const MAX_GRANKS: usize = 8_192;
 
+/// The bytes a run reader's term buffer keeps between terms: a run read
+/// buffer's ([`RecordReader`]'s), so a merge's heads hold no more than its
+/// readers do, besides the terms they hold now.
+const KEPT_TERM_BYTES: usize = 8 << 10;
+
 /// Where the merge sends each distinct term, in byte order, once.
 pub(crate) trait TermSink {
     fn push(&mut self, term: &str) -> Result<()>;
@@ -99,14 +104,19 @@ struct TermRunReader {
 impl TermRunReader {
     /// The run's next term, read into `term`, and its origin; `None` once
     /// the run ends. A run that ends inside a record is corrupt: a
-    /// `Deserialization` error.
+    /// `Deserialization` error. A buffer a longer term grew past
+    /// [`KEPT_TERM_BYTES`] shrinks back to it for a term that fits.
     fn next(&mut self, term: &mut Vec<u8>) -> Result<Option<Origin>> {
         let mut len = [0u8; 4];
         if !self.reader.read(&mut len, "term length")? {
             return Ok(None);
         }
+        let len = u32::from_le_bytes(len) as usize;
         term.clear();
-        term.resize(u32::from_le_bytes(len) as usize, 0);
+        if len <= KEPT_TERM_BYTES {
+            term.shrink_to(KEPT_TERM_BYTES);
+        }
+        term.resize(len, 0);
         // An empty term (the default graph) has no bytes to read, and a read
         // of none reports the run's end.
         if !term.is_empty() && !self.reader.read(term, "term")? {
@@ -505,6 +515,24 @@ mod tests {
 
     /// The union of [`BATCHES`], in byte order: each term's global rank.
     const MERGED: [&str; 7] = ["", "\"é\"", "<a>", "<b>", "<c>", "e", "z"];
+
+    /// A run reader gives back a long term's buffer once a shorter term
+    /// follows: it keeps at most [`KEPT_TERM_BYTES`] between terms, so a
+    /// merge of many runs never holds a long term's bytes a run.
+    #[test]
+    fn a_run_reader_gives_back_a_long_terms_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "x".repeat(100 << 10);
+        write_batch(dir.path(), 0, &[long.as_str(), "y"]);
+        let path = dir.path().join("terms_0.bin");
+        let mut reader = TermRun::Batch { batch: 0, path }.open().unwrap();
+        let mut term = Vec::new();
+        reader.next(&mut term).unwrap();
+        assert_eq!(term.len(), 100 << 10);
+        reader.next(&mut term).unwrap();
+        assert_eq!(term, b"y");
+        assert!(term.capacity() <= KEPT_TERM_BYTES, "{}", term.capacity());
+    }
 
     /// Each distinct term reaches the sink once, in byte order, and each
     /// batch's terms read back their global ranks, whether the term files
