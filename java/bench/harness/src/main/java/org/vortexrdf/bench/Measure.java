@@ -49,7 +49,7 @@ public final class Measure {
 	 * setup), with {@code teardown} given that state and the body's result, and append one row for {@code id}.
 	 * {@code regime} ({@code warm} or {@code cold}) is written only when not null. A body that throws still has its
 	 * state torn down (with a null result) before the throw goes on, so a store its setup opened is closed. The cell
-	 * is measured however long it takes: a build, an open or a mutation.
+	 * is measured however long it takes: a build or an open.
 	 */
 	public <S> void time(String id, String regime, int iters, int warmup, ThrowingSupplier<S> setup,
 			ThrowingFunction<S, Object> body, ThrowingBiConsumer<S, Object> teardown, List<Map<String, Object>> rows)
