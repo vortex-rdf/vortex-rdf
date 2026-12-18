@@ -467,6 +467,48 @@ async fn a_located_keep_narrows_a_pending_compare_before_it_runs() {
     }
 }
 
+/// A pending compare's search is weighed as a bounded search of the rows it
+/// still has to compare, against a pass over every one of them, whichever
+/// search runs: those rows stand in for comparing them and then keeping
+/// their matches, which costs far less than a pass over them. 200 subjects
+/// (16 probe reads a code, by ⌊log2 41,960⌋ + 1, past the pass's 41,960 /
+/// 16 = 2,622, where 8 a code, an id list's price, would not be) compare
+/// first, then take the pass over the matches.
+#[tokio::test]
+async fn a_pending_compare_weighs_its_search_as_a_bounded_one() {
+    let (_dir, stores) = residual_stores().await;
+    let p0 = iri("p0");
+    let quads = residual_quads();
+    let picked: Vec<usize> = (0..ROWS).step_by(ROWS / 200).take(200).collect();
+    for (label, store) in &stores {
+        let mut subjects = Vec::new();
+        for &i in &picked {
+            subjects.push(subject_code(store, i).await);
+        }
+        let keep = Keep::set(subjects);
+
+        let view = matched_view(store, None, Some(&p0), None, None).await;
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::S, &keep).await.unwrap();
+        assert_eq!(
+            compared_rows(&rec).iter().sum::<u64>(),
+            ROWS as u64,
+            "{label}: compared first"
+        );
+        assert_eq!(
+            rec.count(&Event::SortedRunKeep),
+            0,
+            "{label}: then the pass over the matches"
+        );
+        let want: Vec<Quad> = picked
+            .iter()
+            .map(|&i| quads[i].clone())
+            .filter(|quad| quad.predicate == p0)
+            .collect();
+        assert_eq!(kept.quads_vec().await.unwrap(), want, "{label}");
+    }
+}
+
 /// A keep a binary search locates in no row at all (a code no subject holds)
 /// leaves no row and compares nothing: the compare over the rows it located,
 /// none, runs at once.

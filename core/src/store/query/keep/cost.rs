@@ -60,21 +60,60 @@ pub(crate) fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> boo
 /// are cheaper read in place.
 pub(super) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 
+/// What one code of a set costs searched in the whole of a sorted column,
+/// in probe reads, against a pass over an id list: the column's encoding
+/// searched for its bounds ([`SortedColumn::runs`](super::SortedColumn::runs)),
+/// whatever the column's length. On a BSBM-shaped base of 3.37 M rows, a
+/// subject cost 0.29 to 0.33 µs searched so, where a pass over the 209,207
+/// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
+/// the pass's [`KEEP_DECODE_ROWS_PER_ID`] rows a read.
+const WHOLE_COLUMN_SEARCH_READS: usize = 8;
+
+/// What a keep that declines its search does instead, which the search is
+/// weighed against.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Declined {
+    /// A pass over the selected rows.
+    Pass,
+    /// A pending compare of the selected rows, then the keep over its
+    /// matches, by a search or a pass.
+    Compare,
+}
+
 /// Whether searching `window` (a run of the sorted base that the keep's
-/// column orders) for the rows `keep` admits costs less than a pass over
-/// the `selected` rows they stand in for: a range is always two lower
-/// bounds; a set's searches, one bounded search per code, are counted in
-/// probe reads, against a pass that reads each row through the probe up to
-/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, one probe read (`value_at`) a
-/// row, and decodes them when wider, a probe read costing
-/// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows.
-pub(super) fn searches_cost_less(keep: &Keep, window: &Range<usize>, selected: usize) -> bool {
+/// column orders, of a column of `column_rows` rows) for the rows `keep`
+/// admits costs less than what `declined` does over the `selected` rows: a
+/// range is always two lower bounds; a set's searches, one per code, are
+/// counted in probe reads against a pass that reads each row through the
+/// probe up to [`SCATTERED_POINT_READ_MAX_ROWS`] rows, one probe read
+/// (`value_at`) a row, and decodes them when wider, a probe read costing
+/// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows. A code costs
+/// [`WHOLE_COLUMN_SEARCH_READS`] against a pass over an id list, which only
+/// the whole column holds, else ⌊log2 window⌋ + 1, one at each step of a
+/// bounded search.
+///
+/// The whole column's encoding also searches a pass over every row, or a
+/// pending compare's rows, but their declines cost less than an id list's
+/// pass, so their searches keep the bounded price. Over a BSBM-shaped base of
+/// 3.37 M rows, a pass over every row took 1.1 ns a row, where one over a
+/// predicate's id list took 3.6 ns or more; and a pattern's compare took 0.05
+/// to 1.6 ms, where the pass over its rows is priced at about 10 ms.
+pub(super) fn searches_cost_less(
+    keep: &Keep,
+    window: &Range<usize>,
+    column_rows: usize,
+    selected: usize,
+    declined: Declined,
+) -> bool {
     let Keep::Set(codes) = keep else {
         return true;
     };
-    let searches = codes
-        .len()
-        .saturating_mul(window.len().max(1).ilog2() as usize + 1);
+    let over_ids = window.len() == column_rows && selected < column_rows;
+    let per_code = match declined {
+        Declined::Pass if over_ids => WHOLE_COLUMN_SEARCH_READS,
+        _ => window.len().max(1).ilog2() as usize + 1,
+    };
+    let searches = codes.len().saturating_mul(per_code);
     let pass = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
         selected
     } else {
@@ -353,6 +392,38 @@ mod tests {
         assert!(relisting_pays(61, Some(65), 4_425, 100_000));
         assert!(!relisting_pays(61, Some(65), 5_000, 5_520));
         assert!(relisting_pays(61, Some(65), 5_000, 5_521));
+    }
+
+    /// A set's search of a whole column costs 8 probe reads a code against a
+    /// pass over an id list, and ⌊log2 rows⌋ + 1 against any other decline,
+    /// whichever search runs: a pass over a run, every row of the column
+    /// included, or a pending compare. A pass reads up to 256 rows one at a
+    /// time and decodes wider ones at 16 a read. A range is always searched.
+    #[test]
+    fn searches_are_priced_by_how_the_column_is_searched() {
+        // Over a column of 3,000 rows.
+        let searched = |codes: u64, window: Range<usize>, selected, declined| {
+            searches_cost_less(&Keep::set(0..codes), &window, 3_000, selected, declined)
+        };
+        let (pass, compare) = (Declined::Pass, Declined::Compare);
+        // 600 rows of an id list: 37 reads; 4 codes cost 32, 5 cost 40.
+        assert!(searched(4, 0..3_000, 600, pass));
+        assert!(!searched(5, 0..3_000, 600, pass));
+        // 200 rows read one at a time: 24 codes cost 192, 25 cost 200.
+        assert!(searched(24, 0..3_000, 200, pass));
+        assert!(!searched(25, 0..3_000, 200, pass));
+        // Every row, 187 reads decoded, passed or compared: 12 reads a code;
+        // 15 codes cost 180, 16 cost 192.
+        for declined in [pass, compare] {
+            assert!(searched(15, 0..3_000, 3_000, declined));
+            assert!(!searched(16, 0..3_000, 3_000, declined));
+        }
+        // A run of 2,000 rows, 125 reads decoded: 11 reads a code; 11 codes
+        // cost 121, 12 cost 132.
+        assert!(searched(11, 500..2_500, 2_000, pass));
+        assert!(!searched(12, 500..2_500, 2_000, pass));
+        let range = Keep::range(0..1 << 20);
+        assert!(searches_cost_less(&range, &(0..3_000), 3_000, 1, pass));
     }
 
     /// A set is looked up while it has at most one code per sixteen rows of
