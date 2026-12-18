@@ -119,7 +119,8 @@ impl Served<'_> {
     /// the rows the view covers (`span`) that hold the kept codes, found by
     /// binary search through the index's probes
     /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
-    /// then the view's rows inside them ([`Served::rows_in_runs`]).
+    /// then the view's rows inside them, no row id read
+    /// ([`ServedSpan::in_runs`]).
     /// `None` declines to the pass: a set whose searches would not cost less
     /// than testing the view's rows ([`cheaper_than_pass`]), or a column
     /// without probes.
@@ -140,7 +141,7 @@ impl Served<'_> {
         let Some(runs) = index.runs(span.extent(), keep).await? else {
             return Ok(None);
         };
-        self.rows_in_runs(span, &runs).await.map(Some)
+        Ok(Some(span.in_runs(&runs)))
     }
 
     /// The view's base rows whose subject is one of `codes` (ascending and

@@ -34,7 +34,7 @@ use vortex_array::arrays::struct_::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt as _;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex_buffer::Buffer;
+use vortex_buffer::{Buffer, BufferMut};
 
 use super::LazyRowIds;
 use crate::error::Result;
@@ -347,70 +347,108 @@ impl ServedRows {
 /// The rows of its index a served view covers, in the index's order: what
 /// both plans hold of a run, and what every narrowing of a served view cuts
 /// or keeps. A match's plan covers its whole run; a narrowing's covers what
-/// it cut or kept ([`InMemoryServePlan::is_narrowed`]).
+/// it cut or kept ([`InMemoryServePlan::is_narrowed`]). A range and the runs
+/// a search found hold their rows unlisted: their count is known, and their
+/// row ids are read where something needs them; kept rows carry theirs.
 #[derive(Clone)]
 pub(crate) enum ServedSpan {
-    /// Rows `range` of the index: a match's run, or the part of it a window
-    /// or partition cut.
+    /// Rows `range` of the index: a match's run, the part of it a window or
+    /// partition cut, or the one run a keep's searches found within the
+    /// point-read cap.
     Range(Range<u64>),
-    /// The rows a keep or a chained match kept, a window or partition of
-    /// them, or an unlocated run's rows where they are not contiguous in the
-    /// index.
+    /// The runs of the index a keep's searches found, several or one past
+    /// the point-read cap, or a window or partition of them: read point by
+    /// point at their rows, where a range that long would be sliced or
+    /// scanned.
+    Runs(Arc<SpanRuns>),
+    /// The rows a keep or a chained match tested and kept, a window or
+    /// partition of them, or an unlocated run's rows where they are not
+    /// contiguous in the index.
     Kept(Arc<ServedRows>),
 }
 
+/// The rows of a [`ServedSpan`]: listed, each beside its base row id, or
+/// runs of the index whose ids are not read.
+pub(crate) enum SpanRows<'a> {
+    /// Kept rows.
+    Listed(&'a ServedRows),
+    /// A range's one run, or the runs a search found: ascending, disjoint,
+    /// none empty.
+    Runs(&'a [Range<u64>]),
+}
+
 impl ServedSpan {
+    /// The span of `runs` (ascending, disjoint runs of the index; adjacent
+    /// ones merge, empty ones drop): a range for one within the point-read
+    /// cap ([`point_sized`]), which a read takes in one pass, else the runs,
+    /// read point by point at their rows. No run is the empty range.
+    pub(crate) fn of_runs(runs: impl IntoIterator<Item = Range<u64>>) -> Self {
+        let mut merged: Vec<Range<u64>> = Vec::new();
+        for run in runs.into_iter().filter(|run| !run.is_empty()) {
+            match merged.last_mut() {
+                Some(last) if last.end == run.start => last.end = run.end,
+                _ => merged.push(run),
+            }
+        }
+        match merged.as_slice() {
+            [] => ServedSpan::Range(0..0),
+            [run] if point_sized(run.end - run.start) => ServedSpan::Range(run.clone()),
+            _ => ServedSpan::Runs(Arc::new(SpanRuns::new(merged))),
+        }
+    }
+
     /// How many rows the span covers.
     pub(crate) fn len(&self) -> usize {
         match self {
             ServedSpan::Range(range) => (range.end - range.start) as usize,
+            ServedSpan::Runs(runs) => runs.len,
             ServedSpan::Kept(rows) => rows.len(),
         }
     }
 
-    /// The rows of the index from the span's first to its last: the range,
-    /// or the kept rows' extent (empty for none). Inside the run the view was
-    /// matched on, so sorted as that run is.
-    pub(crate) fn extent(&self) -> Range<u64> {
+    /// The span's rows, listed or as runs ([`SpanRows`]).
+    pub(crate) fn rows(&self) -> SpanRows<'_> {
         match self {
-            ServedSpan::Range(range) => range.clone(),
-            ServedSpan::Kept(rows) => match (rows.positions.first(), rows.positions.last()) {
+            ServedSpan::Range(range) => SpanRows::Runs(std::slice::from_ref(range)),
+            ServedSpan::Runs(runs) => SpanRows::Runs(&runs.runs),
+            ServedSpan::Kept(rows) => SpanRows::Listed(rows),
+        }
+    }
+
+    /// The rows of the index from the span's first to its last: the range,
+    /// or the runs' or kept rows' extent (empty for none). Inside the run
+    /// the view was matched on, so sorted as that run is.
+    pub(crate) fn extent(&self) -> Range<u64> {
+        match self.rows() {
+            SpanRows::Runs([]) => 0..0,
+            SpanRows::Runs([first, .., last]) => first.start..last.end,
+            SpanRows::Runs([run]) => run.clone(),
+            SpanRows::Listed(rows) => match (rows.positions.first(), rows.positions.last()) {
                 (Some(&first), Some(&last)) => first..last + 1,
                 _ => 0..0,
             },
         }
     }
 
-    /// How a read takes rows `window` of the span (positions in it): kept
-    /// rows point by point, a range's as the whole range is read
+    /// How a read takes rows `window` of the span (positions in it): runs'
+    /// and kept rows point by point, a range's as the whole range is read
     /// ([`RowsRead`]).
     pub(crate) fn read(&self, window: Range<usize>) -> RowsRead {
         match self {
             ServedSpan::Range(range) => RowsRead::window(range, window),
+            ServedSpan::Runs(runs) => RowsRead::Listed(positions_of(&runs.cut(window))),
             ServedSpan::Kept(rows) => RowsRead::Listed(rows.positions.slice(window)),
         }
     }
 
     /// The span's rows inside `runs` (ascending runs of the index inside
-    /// the span) where no row id need be read: kept rows' own, none as an
-    /// empty range, and a range's one run as that range while a read takes
-    /// it point by point ([`RowsRead::range`]). `None` for rows to list, each
-    /// beside its base row id: several runs', or one run's past the
-    /// point-read cap, which listed are read point by point whatever their
-    /// count: on file that measured faster than the scan of the chunks the
-    /// run crosses, and in memory, where the run would be sliced, they read
-    /// as a file view's do.
-    pub(crate) fn in_runs(&self, runs: &[Range<u64>]) -> Option<ServedSpan> {
-        match self {
-            ServedSpan::Kept(kept) => Some(ServedSpan::Kept(Arc::new(kept.within_runs(runs)))),
-            ServedSpan::Range(range) => match runs {
-                [] => Some(ServedSpan::Range(range.start..range.start)),
-                [run] => match RowsRead::range(run.clone()) {
-                    RowsRead::PointRange(run) => Some(ServedSpan::Range(run)),
-                    _ => None,
-                },
-                _ => None,
-            },
+    /// the span's extent), as a keep's searches found them: kept rows' own,
+    /// else those runs, cut to the span's ([`of_runs`](Self::of_runs)). No
+    /// row id is read.
+    pub(crate) fn in_runs(&self, runs: &[Range<u64>]) -> ServedSpan {
+        match self.rows() {
+            SpanRows::Listed(kept) => ServedSpan::Kept(Arc::new(kept.within_runs(runs))),
+            SpanRows::Runs(span) => ServedSpan::of_runs(runs_within(span, runs)),
         }
     }
 
@@ -423,35 +461,105 @@ impl ServedSpan {
             ServedSpan::Range(range) => {
                 ServedSpan::Range(range.start + piece.start as u64..range.start + piece.end as u64)
             }
+            ServedSpan::Runs(runs) => ServedSpan::of_runs(runs.cut(piece)),
             ServedSpan::Kept(rows) => ServedSpan::Kept(Arc::new(rows.slice(piece))),
         }
     }
 
     /// The span (not empty) beside its rows' ids in the index's order, for
-    /// a plan narrowed to it: a range's ids are what `range_ids` gives (its
-    /// plan's); kept rows carry theirs.
+    /// a plan narrowed to it: a range's or runs' ids are what `ids_of`
+    /// gives for them (their plan's, read where something needs them); kept
+    /// rows carry theirs.
     #[inline(always)]
     pub(crate) fn with_ids(
         self,
-        range_ids: impl FnOnce(Range<u64>) -> Result<LazyRowIds>,
+        ids_of: impl FnOnce(&[Range<u64>]) -> Result<LazyRowIds>,
     ) -> Result<(ServedSpan, LazyRowIds)> {
-        let ids = match &self {
-            ServedSpan::Range(range) => range_ids(range.clone())?,
-            ServedSpan::Kept(rows) => LazyRowIds::from_unsorted_ids(rows.rids.clone()),
+        let ids = match self.rows() {
+            SpanRows::Runs(runs) => ids_of(runs)?,
+            SpanRows::Listed(rows) => LazyRowIds::from_unsorted_ids(rows.rids.clone()),
         };
         Ok((self, ids))
     }
 }
 
+/// The runs of a [`ServedSpan::Runs`] (ascending, disjoint, none empty)
+/// beside how many rows they hold.
+pub(crate) struct SpanRuns {
+    runs: Box<[Range<u64>]>,
+    len: usize,
+}
+
+impl SpanRuns {
+    fn new(runs: Vec<Range<u64>>) -> Self {
+        let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+        Self {
+            runs: runs.into_boxed_slice(),
+            len,
+        }
+    }
+
+    /// Rows `window` (positions in these rows) as runs of the index.
+    fn cut(&self, window: Range<usize>) -> Vec<Range<u64>> {
+        let mut cut = Vec::new();
+        let mut at = 0;
+        for run in &self.runs {
+            let rows = (run.end - run.start) as usize;
+            let (from, to) = (window.start.max(at), window.end.min(at + rows));
+            if from < to {
+                cut.push(run.start + (from - at) as u64..run.start + (to - at) as u64);
+            }
+            at += rows;
+            if at >= window.end {
+                break;
+            }
+        }
+        cut
+    }
+}
+
+/// The positions of the rows of `runs` (ascending, disjoint runs of an
+/// index), in order.
+pub(crate) fn positions_of(runs: &[Range<u64>]) -> Buffer<u64> {
+    let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+    let mut positions = BufferMut::with_capacity(len);
+    for run in runs {
+        positions.extend(run.clone());
+    }
+    positions.freeze()
+}
+
+/// The rows of `span` (ascending, disjoint runs) inside `runs` (the same):
+/// each run of one cut to the runs of the other it meets.
+fn runs_within(span: &[Range<u64>], runs: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut within = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < span.len() && j < runs.len() {
+        let (start, end) = (
+            span[i].start.max(runs[j].start),
+            span[i].end.min(runs[j].end),
+        );
+        if start < end {
+            within.push(start..end);
+        }
+        if span[i].end <= runs[j].end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    within
+}
+
 /// How a read takes rows of a served view: the one decision both plans make
 /// between point reads through the index's probes and one Vortex read, for
-/// the view's span ([`ServedSpan::read`]) or a range of its index
-/// ([`RowsRead::range`]). Listed rows (kept rows) are read point by point
-/// whatever their count, and so is a range within the point-read cap
-/// ([`point_sized`]); a wider range is read by one Vortex read, a slice of
-/// the component in memory and a scan of the child's range on file. A
-/// window of a range is read as the whole range is, so every window of a
-/// stream of it reads alike.
+/// the view's span ([`ServedSpan::read`]). Listed rows (kept rows, or the
+/// runs a keep's searches found) are read point by point whatever their
+/// count, and so is a range within the point-read cap ([`point_sized`]); a
+/// wider range is read by one Vortex read, a slice of the component in
+/// memory and a scan of the child's range on file. A window of a range is
+/// read as the whole range is, so every window of a stream of it reads
+/// alike.
 pub(crate) enum RowsRead {
     /// Listed rows at these positions of the index (ascending).
     Listed(Buffer<u64>),
@@ -462,12 +570,6 @@ pub(crate) enum RowsRead {
 }
 
 impl RowsRead {
-    /// How a read takes the rows `rows` of the index, a range.
-    pub(crate) fn range(rows: Range<u64>) -> Self {
-        let len = (rows.end - rows.start) as usize;
-        Self::window(&rows, 0..len)
-    }
-
     /// How a read takes rows `window` (positions in it) of the range
     /// `range`: as the whole range is read.
     fn window(range: &Range<u64>, window: Range<usize>) -> Self {

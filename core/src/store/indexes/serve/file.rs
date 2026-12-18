@@ -16,7 +16,7 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_mask::Mask;
 
-use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan};
+use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -27,7 +27,7 @@ use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::{component_point_rows, component_point_values};
 use crate::store::scan::file_scans::read_all_rows;
-use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
 
 /// An index's serving plan for a file-backed view: the matched rows are those
 /// where every `(column, value)` term equality holds, a contiguous run of
@@ -101,12 +101,6 @@ struct PlanCells {
     /// ([`located_span`](FileServePlan::located_span)), read once by row
     /// index for every narrowing after.
     located: OnceLock<ServedSpan>,
-}
-
-/// The child rows `range` beside the base row id each mirrors, `rids` being
-/// the range's rid column.
-fn child_rows(range: Range<u64>, rids: &Buffer<u64>) -> impl Iterator<Item = (u64, RowId)> + '_ {
-    range.zip(rids.iter().map(|&rid| base_row(rid)))
 }
 
 /// The fewest rows a located run's scan split carries: below this the
@@ -231,13 +225,21 @@ impl FileServePlan {
         }
     }
 
-    /// The base row ids of the child rows `range` (a part of the run), read
-    /// on first need off those rows of the child's rid column: what a window
-    /// or partition of a range holds. A copy child's rids follow its own sort
-    /// order, which nothing ties to base row order: they are not taken to
-    /// ascend.
-    pub(crate) fn range_ids(&self, file: &Arc<NativeStoreFile>, range: Range<u64>) -> LazyRowIds {
-        LazyRowIds::from_located_run(Arc::clone(file), self.child.clone(), range, false)
+    /// The base row ids of the child rows `runs` (ascending runs of the run),
+    /// read on first need off those rows of the child's rid column: what a
+    /// narrowing of a range or of runs holds, counted without them. A copy
+    /// child's rids follow its own sort order, which nothing ties to base
+    /// row order: they are not taken to ascend.
+    pub(crate) fn runs_ids(&self, file: &Arc<NativeStoreFile>, runs: &[Range<u64>]) -> LazyRowIds {
+        match runs {
+            [run] => LazyRowIds::from_located_run(
+                Arc::clone(file),
+                self.child.clone(),
+                run.clone(),
+                false,
+            ),
+            _ => LazyRowIds::from_located_runs(Arc::clone(file), self.child.clone(), runs),
+        }
     }
 
     /// The child's `columns` at the child rows `positions` (strictly
@@ -306,100 +308,71 @@ impl FileServePlan {
         }
     }
 
-    /// The code columns `columns` over the child rows `range`, read as
-    /// [`RowsRead::range`] decides ([`read_columns`](Self::read_columns)), as
-    /// `u64` buffers.
-    async fn range_columns(
+    /// The view's rows (`span`) in the child's order, each beside its base
+    /// row id, and the child's `columns` at them: kept rows carry their ids,
+    /// the columns read at their positions ([`columns_at`](Self::columns_at));
+    /// a range's or runs' rows have their rid column read beside the columns,
+    /// as the span reads them ([`ServedSpan::read`]).
+    async fn span_columns(
         &self,
         file: &NativeStoreFile,
-        range: Range<u64>,
+        span: &ServedSpan,
         columns: &[&'static str],
-    ) -> Result<Vec<Buffer<u64>>> {
-        if range.is_empty() {
-            return Ok(columns.iter().map(|_| Buffer::empty()).collect());
-        }
+    ) -> Result<(ServedRows, ArrayRef)> {
+        let runs = match span.rows() {
+            SpanRows::Listed(kept) => {
+                let read = self.columns_at(file, columns, &kept.positions).await?;
+                return Ok((kept.clone(), read));
+            }
+            SpanRows::Runs(runs) => runs,
+        };
+        let with_rids = [columns, &[COL_RID]].concat();
         let read = self
-            .read_columns(file, RowsRead::range(range), columns)
+            .read_columns(file, span.read(0..span.len()), &with_rids)
             .await?;
-        extract_codes(read, columns)
+        let rids = extract_codes(read.clone(), &[COL_RID])?.remove(0);
+        observe!(RidsRead(rids.len()));
+        let rows = runs
+            .iter()
+            .flat_map(Range::clone)
+            .zip(rids.iter().map(|&rid| base_row(rid)));
+        Ok((ServedRows::collect(rows, rids.len(), Some), read))
     }
 
     /// The view's rows in the child's order, each with its base row id: the
-    /// kept rows, or a range's (its rid column read), an unlocated run
-    /// located first ([`located_span`](Self::located_span)).
+    /// kept rows, or a range's or runs' (their rid column read), an
+    /// unlocated run located first ([`located_span`](Self::located_span)).
     pub(crate) async fn served_rows(&self, file: &NativeStoreFile) -> Result<ServedRows> {
-        match self.located_span().await? {
-            ServedSpan::Kept(kept) => Ok((*kept).clone()),
-            ServedSpan::Range(range) => self.range_rows(file, range).await,
+        let span = self.located_span().await?;
+        match span.rows() {
+            SpanRows::Listed(kept) => Ok(kept.clone()),
+            SpanRows::Runs(_) => Ok(self.span_columns(file, &span, &[]).await?.0),
         }
     }
 
-    /// The child rows `range` with their base row ids (the range's rid
-    /// column read), in the child's order.
-    async fn range_rows(&self, file: &NativeStoreFile, range: Range<u64>) -> Result<ServedRows> {
-        let rids = self
-            .range_columns(file, range.clone(), &[COL_RID])
-            .await?
-            .remove(0);
-        let len = (range.end - range.start) as usize;
-        Ok(ServedRows::collect(child_rows(range, &rids), len, Some))
-    }
-
     /// The view's rows whose `column` code `admits`, in the child's order:
-    /// what a keep of the view keeps. Kept rows have the column read at their
-    /// positions; a range has it read beside its rid column. An unlocated
-    /// run is located first ([`located_span`](Self::located_span)); the view
-    /// covers a row.
+    /// what a keep of the view keeps, the column read at the view's rows
+    /// ([`span_columns`](Self::span_columns)). An unlocated run is located
+    /// first ([`located_span`](Self::located_span)); the view covers a row.
     pub(crate) async fn kept_rows(
         &self,
         file: &NativeStoreFile,
         column: &'static str,
         admits: impl Fn(TermCode) -> bool,
     ) -> Result<ServedRows> {
-        Ok(match self.located_span().await? {
-            ServedSpan::Kept(kept) => {
-                let read = self.columns_at(file, &[column], &kept.positions).await?;
-                let codes = extract_codes(read, &[column])?.remove(0);
-                let rows = kept.positions_and_rids().zip(codes.iter());
-                ServedRows::collect(rows, kept.len(), |(row, &code)| admits(code).then_some(row))
-            }
-            ServedSpan::Range(range) => {
-                let mut columns = self
-                    .range_columns(file, range.clone(), &[column, COL_RID])
-                    .await?;
-                let (rids, codes) = (columns.remove(1), columns.remove(0));
-                let rows = child_rows(range, &rids).zip(codes.iter());
-                ServedRows::collect(rows, codes.len(), |(row, &code)| {
-                    admits(code).then_some(row)
-                })
-            }
-        })
-    }
-
-    /// The child rows `runs` (ascending runs of the run) listed, each beside
-    /// its base row id read off the child's rid column at them, point by
-    /// point where the chunks allow ([`columns_at`](Self::columns_at)), in
-    /// the child's order: a narrowing's rows where they are listed
-    /// ([`ServedSpan::in_runs`]).
-    pub(crate) async fn runs_rows(
-        &self,
-        file: &NativeStoreFile,
-        runs: &[Range<u64>],
-    ) -> Result<ServedRows> {
-        let positions: Buffer<u64> = runs.iter().flat_map(Range::clone).collect();
-        let read = self.columns_at(file, &[COL_RID], &positions).await?;
-        let rids = extract_codes(read, &[COL_RID])?.remove(0);
-        let rows = positions
-            .iter()
-            .copied()
-            .zip(rids.iter().map(|&rid| base_row(rid)));
-        Ok(ServedRows::collect(rows, positions.len(), Some))
+        let span = self.located_span().await?;
+        let (rows, read) = self.span_columns(file, &span, &[column]).await?;
+        let codes = extract_codes(read, &[column])?.remove(0);
+        let tested = rows.positions_and_rids().zip(codes.iter());
+        Ok(ServedRows::collect(tested, rows.len(), |(row, &code)| {
+            admits(code).then_some(row)
+        }))
     }
 
     /// The view's rows where `holds` holds, in the child's order: what a
     /// pattern chained on the view keeps. `holds` tests the child's `columns`
-    /// over every row the view covers, read once: a range's beside its rid
-    /// column, kept rows' at their positions. An unlocated run is located
+    /// over every row the view covers, read once
+    /// ([`span_columns`](Self::span_columns)). An unlocated run is located
     /// first ([`located_span`](Self::located_span)).
     pub(crate) async fn rows_where(
         &self,
@@ -407,25 +380,13 @@ impl FileServePlan {
         columns: &[&'static str],
         holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
     ) -> Result<ServedRows> {
-        Ok(match self.located_span().await? {
-            ServedSpan::Kept(kept) => {
-                let holding = holds(&self.columns_at(file, columns, &kept.positions).await?)?;
-                ServedRows::collect(
-                    kept.positions_and_rids().zip(0..),
-                    kept.len(),
-                    |(row, i)| holding.value(i).then_some(row),
-                )
-            }
-            ServedSpan::Range(range) => {
-                let with_rids = [columns, &[COL_RID]].concat();
-                let read = RowsRead::range(range.clone());
-                let read = self.read_columns(file, read, &with_rids).await?;
-                let holding = holds(&read)?;
-                let rids = extract_codes(read, &[COL_RID])?.remove(0);
-                let rows = child_rows(range, &rids).zip(0..);
-                ServedRows::collect(rows, rids.len(), |(row, i)| holding.value(i).then_some(row))
-            }
-        })
+        let span = self.located_span().await?;
+        let (rows, read) = self.span_columns(file, &span, columns).await?;
+        let holding = holds(&read)?;
+        let tested = rows.positions_and_rids().zip(0..);
+        Ok(ServedRows::collect(tested, rows.len(), |(row, i)| {
+            holding.value(i).then_some(row)
+        }))
     }
 
     /// The plan's projection, the quad's columns under the primary names

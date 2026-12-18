@@ -598,7 +598,7 @@ impl VortexRdfStore {
         use crate::store::indexes::ServedSpan;
         match self.quads.file()?.serve.as_ref()?.span()? {
             ServedSpan::Range(range) => Some(range),
-            ServedSpan::Kept(_) => None,
+            ServedSpan::Runs(_) | ServedSpan::Kept(_) => None,
         }
     }
 

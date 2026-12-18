@@ -65,13 +65,13 @@ impl ViewSelection {
     }
 
     /// The ids a narrowing of a served view (a window, keep, partition or
-    /// chained match) holds, in the index's order: what a read in
-    /// the index's order gathers at, with no run decoded. `None` for any
-    /// other selection.
-    pub(crate) fn held_index_order(&self) -> Option<&Buffer<RowId>> {
+    /// chained match) holds, in the index's order, read at its rows on first
+    /// need: what a read in the index's order gathers at, no run decoded.
+    /// `None` for any other selection.
+    pub(crate) fn index_order_ids(&self) -> Result<Option<Buffer<RowId>>> {
         match self {
             ViewSelection::Pending { ids, .. } => ids.index_order_ids(),
-            ViewSelection::Exact(_) | ViewSelection::Residual(_) => None,
+            ViewSelection::Exact(_) | ViewSelection::Residual(_) => Ok(None),
         }
     }
 
