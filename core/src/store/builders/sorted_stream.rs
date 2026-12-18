@@ -32,7 +32,7 @@ use super::budget::MemoryPlan;
 use super::interner::TermInterner;
 use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
-use super::stream_indexes::merge_feeding_indexes;
+use super::stream_indexes::{merge_feeding_indexes, one_a_rank};
 use super::{
     BuildSizes, BuiltArray, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
     build_struct_array,
@@ -175,17 +175,24 @@ impl TermSource {
                 })
                 .collect(),
             TermSource::Blocks(store) => {
-                let mut terms = lock(store).terms(ranks.as_flattened())?.into_iter();
-                let mut quads = Vec::with_capacity(ranks.len());
-                while let (Some(s), Some(p), Some(o), Some(g)) =
-                    (terms.next(), terms.next(), terms.next(), terms.next())
-                {
-                    quads.push(RawQuad { s, p, o, g });
-                }
-                Ok(quads)
+                quads_of(lock(store).terms(ranks.as_flattened())?, ranks.len())
             }
         }
     }
+}
+
+/// The `quads` quads `terms` spells, four terms a quad in order: a
+/// spelling of another length is a `Serialization` error
+/// ([`one_a_rank`]), never a quad dropped.
+fn quads_of(terms: Vec<String>, quads: usize) -> Result<Vec<RawQuad>> {
+    let mut terms = one_a_rank(terms, 4 * quads)?.into_iter();
+    let mut spelled = Vec::with_capacity(quads);
+    while let (Some(s), Some(p), Some(o), Some(g)) =
+        (terms.next(), terms.next(), terms.next(), terms.next())
+    {
+        spelled.push(RawQuad { s, p, o, g });
+    }
+    Ok(spelled)
 }
 
 /// The block store, locked. A spelling that panicked left no half-made
@@ -464,4 +471,26 @@ fn chunk_stream<S: Send + 'static>(
     });
     let chunks: ChunkStream = stream::once(async move { Ok(first) }).chain(rest).boxed();
     Ok((dtype, chunks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk's spelling one term short fails it with a `Serialization`
+    /// error, never drops its last quad; a whole spelling groups by four.
+    #[test]
+    fn a_short_spelling_fails_the_quads() {
+        let terms =
+            |n: usize| -> Vec<String> { (0..n).map(|i| format!("<http://x/{i}>")).collect() };
+        let whole = quads_of(terms(8), 2).unwrap();
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[1].g, "<http://x/7>");
+        let short = quads_of(terms(7), 2);
+        assert!(
+            matches!(&short, Err(VortexRdfError::Serialization(m)) if m.contains("spelled")),
+            "{:?}",
+            short.map(|quads| quads.len())
+        );
+    }
 }

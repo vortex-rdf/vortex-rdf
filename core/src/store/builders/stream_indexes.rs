@@ -13,7 +13,7 @@ use super::runs::{
     RankWidth, RefEntry, RunMerger,
 };
 use super::spill::TempRunsGuard;
-use crate::error::Result;
+use crate::error::{Result, VortexRdfError};
 use crate::io::container::sources::NativeComponentSource;
 use crate::store::indexes::components::{ChildStream, ComponentIdentity, TermColumn};
 use crate::store::indexes::copy::CopyFamily;
@@ -213,6 +213,21 @@ where
     )
 }
 
+/// `spelled`, the spelling of `ranks` ranks, checked to hold one term a
+/// rank: the chunks pair terms with their rows by position, so a spelling
+/// of another length would shift or drop rows. It fails the build with a
+/// `Serialization` error instead.
+pub(super) fn one_a_rank<V>(spelled: Vec<V>, ranks: usize) -> Result<Vec<V>> {
+    if spelled.len() == ranks {
+        Ok(spelled)
+    } else {
+        Err(VortexRdfError::Serialization(format!(
+            "spelled {} terms for {ranks} ranks",
+            spelled.len()
+        )))
+    }
+}
+
 /// Each family's child as a [`ChildStream`] whose source streams its chunks
 /// off its runs' merger ([`LazyMerger`]) in windows of `chunk_size` entries,
 /// never materialized and not in lockstep with the quad stream; `spell`
@@ -229,6 +244,7 @@ fn merger_components<R: EntryRank, V>(
 where
     V: TermColumn + Send + 'static,
 {
+    let spell = move |ranks: &[Rank]| one_a_rank(spell(ranks)?, ranks.len());
     let mut families: Vec<(&'static ComponentIdentity, ArrayRef, PullFn)> = Vec::new();
     if let Some((posg, ospg)) = runs.copies {
         for (family, runs) in [(CopyFamily::Posg, posg), (CopyFamily::Ospg, ospg)] {
@@ -431,6 +447,44 @@ mod tests {
             assert_eq!(children.len(), 2);
             let run = std::fs::metadata(guard.path().join("idx_o_run_0.bin")).unwrap();
             assert_eq!(run.len(), 8 + 2 * record, "{width:?}");
+        }
+    }
+
+    /// A spelling that hands back one term fewer than its ranks fails the
+    /// child's chunk with a `Serialization` error, never shortens it: a
+    /// by-copy child's four keys an entry, a by-reference child's keys.
+    #[test]
+    fn a_short_spelling_fails_the_chunk() {
+        for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+            let guard = Arc::new(TempRunsGuard::create(None, None).unwrap());
+            let quads: Arc<[[u32; 4]]> = (0..4u32).map(|i| [i, i + 1, i + 2, 0]).collect();
+            let sizes = BuildSizes {
+                chunk_rows: 2,
+                run_rows: 2,
+                ..BuildSizes::DEFAULT
+            };
+            let children = merge_feeding_indexes(
+                &QuadRuns::Memory(quads),
+                &guard,
+                sizes,
+                RankWidth::Four,
+                &[index],
+                |ranks| Ok(ranks.iter().skip(1).map(Rank::to_string).collect()),
+            )
+            .unwrap();
+            for child in children {
+                use futures::StreamExt;
+                let stream = child.source.open().unwrap();
+                let chunks = futures::executor::block_on(stream.collect::<Vec<_>>());
+                assert!(
+                    matches!(chunks.first(), Some(Err(e)) if e.to_string().contains("spelled")),
+                    "{index:?}: {:?}",
+                    chunks
+                        .iter()
+                        .map(|c| c.as_ref().map(|a| a.len()))
+                        .collect::<Vec<_>>()
+                );
+            }
         }
     }
 
