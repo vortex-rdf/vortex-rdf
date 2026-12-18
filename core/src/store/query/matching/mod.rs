@@ -205,8 +205,8 @@ impl VortexRdfStore {
     // ── pattern matching helpers ─────────────────────────────────────────────
 
     /// Whether the store holds a quad equal to `quad`: one fully-bound
-    /// `match_pattern`, through whatever fast path
-    /// applies, read only as far as its first row ([`exists`](Self::exists)).
+    /// `match_pattern`, through whatever fast path applies, read only as far
+    /// as its first row ([`exists`](Self::exists)).
     pub async fn contains(&self, quad: &Quad) -> Result<bool> {
         let matched = self
             .match_pattern(

@@ -127,22 +127,20 @@ impl VortexRdfStore {
     /// [`view_statistics`](Self::view_statistics), the base's rows from
     /// [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows): the
     /// selected rows (a pending run's width, or every base row while that is
-    /// unknown), which decodes nothing. A view whose window kept its
-    /// filter's masks knows its rows exactly from them. A view pending
-    /// without a serve plan always may cut: its window takes its rows into
-    /// exact
-    /// ids, the rows and order of the plain match, and where
+    /// unknown), which decodes nothing. A view whose window kept its filter's
+    /// masks knows its rows exactly from them. A view pending without a serve
+    /// plan always may cut: its window takes its rows into exact ids, the
+    /// rows and order of the plain match, and where
     /// [`QuadsSource::located_window`](crate::store::QuadsSource::located_window)
     /// answers (an in-memory residual compare left pending, compared only as
     /// far as the window reaches; an in-memory run whose rids ascend or a
-    /// file run with no filter) it reads them without the
-    /// selection's other ids. So does a
-    /// file view whose reads take its pending filter by the masks first
-    /// ([`reads_masks_first`](Self::reads_masks_first)), whatever its bound:
-    /// its window evaluates the filter, which its reads would evaluate
-    /// anyway, so its one-shot reads take the rows from that evaluation, its
-    /// streams read the matches' ids, and its statistics are exact. That test
-    /// runs after the bound's, which costs less.
+    /// file run with no filter) it reads them without the selection's other
+    /// ids. So does a file view whose reads take its pending filter by the
+    /// masks first ([`reads_masks_first`](Self::reads_masks_first)), whatever
+    /// its bound: its window evaluates the filter, which its reads would
+    /// evaluate anyway, so its one-shot reads take the rows from that
+    /// evaluation, its streams read the matches' ids, and its statistics are
+    /// exact. That test runs after the bound's, which costs less.
     fn window_may_cut(&self, offset: usize, limit: usize) -> Result<bool> {
         if offset != 0 || self.quads.is_pending_without_plan() {
             return Ok(true);
@@ -229,9 +227,9 @@ impl VortexRdfStore {
     }
 
     /// The base's window over its exact `selection`: a position range over
-    /// the selection; or, under a file filter, the
-    /// window of the first matches: a pending filter's evaluated only as far
-    /// as the window reaches, a window's kept masks' read off their bits.
+    /// the selection; or, under a file filter, the window of the first
+    /// matches: a pending filter's evaluated only as far as the window
+    /// reaches, a window's kept masks' read off their bits.
     async fn base_window(
         &self,
         selection: &RowSelection,

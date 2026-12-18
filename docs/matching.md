@@ -416,27 +416,24 @@ instead of stage 3 comparing the graph at the base rows the run lists:
   (`eq_offsets`).
 
 The resolution marks the graph resolved with its keys (`ResolvedRoles`), so
-stage 3 has nothing left to compare it on, and the run's ids are its
-matching rows: a count adds the zones' counts and decodes no id; a window
-of a run whose
-ids ascend (by reference) counts the zones before it and reads only the
-zones it spans; a capped count (an ASK) stops at the zone that meets its
-cap. A run whose ids follow its copy's order (by copy) is checked only when
-the view reaches every match (a count, a read of every row, a window with
-no limit, keeps); a window with a limit or a capped count leaves the graph
-to stage 3, whose zones over the run's ids in base order reach the window
-without finding every match first. A view read row by row
-(`match_pattern`: `IdsNeed::Rows`) whose sole restriction is a run that
-serves (by copy) has its matching rows found at match time, by the match
-rather than the resolver, as its ids would be, and keeps a serve plan over
-them: their positions in the component beside their row ids (one range
-of the component when they are contiguous), read in the component's order,
-the
-graph pinned beside the keys for a keep
-([§15.1](#151-keep--a-code-set-or-range-per-column)); its ids stay pending,
-never sorted. A run counted, windowed or kept stays lazy, with no plan, and
-a graph absent from the dictionary answers `Empty`. Without the zone map
-(the string layouts) or with zones off, the graph is left to stage 3.
+stage 3 has nothing left to compare it on, and the run's ids are its matching
+rows: a count adds the zones' counts and decodes no id; a window of a run
+whose ids ascend (by reference) counts the zones before it and reads only the
+zones it spans; a capped count (an ASK) stops at the zone that meets its cap.
+A run whose ids follow its copy's order (by copy) is checked only when the
+view reaches every match (a count, a read of every row, a window with no
+limit, keeps); a window with a limit or a capped count leaves the graph to
+stage 3, whose zones over the run's ids in base order reach the window without
+finding every match first. A view read row by row (`match_pattern`:
+`IdsNeed::Rows`) whose sole restriction is a run that serves (by copy) has its
+matching rows found at match time, by the match rather than the resolver, as
+its ids would be, and keeps a serve plan over them: their positions in the
+component beside their row ids (one range of the component when they are
+contiguous), read in the component's order, the graph pinned beside the keys
+for a keep ([§15.1](#151-keep--a-code-set-or-range-per-column)); its ids stay
+pending, never sorted. A run counted, windowed or kept stays lazy, with no
+plan, and a graph absent from the dictionary answers `Empty`. Without the zone
+map (the string layouts) or with zones off, the graph is left to stage 3.
 
 **Examples** (what each index holds for the running example is laid out
 where the index is described: [§8.2](#82-secondarybycopy--two-sorted-quad-copies)
@@ -590,19 +587,18 @@ pattern every zone holds compares the first piece, not the store; the first
 piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
-run answers it) counts a
-compare not yet run zone by zone
+run answers it) counts a compare not yet run zone by zone
 ([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L371)): a
-"none" zone counts nothing, an "all" zone its selected rows, and a mixed
-zone with one column left to compare counts from the zone's recorded graphs when the selection holds the whole
-zone, else on the column's encoding over contiguous rows (the store's probe's
-`count_eq`); any other zone is compared, adjacent ones on the same columns as
-one run. When the runs to compare hold more than half the selection, the
-count compares the whole selection once instead, as a read does, if they are
-several or if the selection is every row of the base, and it keeps the
-matches, so a later count or read compares nothing; otherwise it materializes
-no match. With zones off, or without zone maps, the count compares the whole
-selection once and keeps the matches.
+"none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
+with one column left to compare counts from the zone's recorded graphs when
+the selection holds the whole zone, else on the column's encoding over
+contiguous rows (the store's probe's `count_eq`); any other zone is compared,
+adjacent ones on the same columns as one run. When the runs to compare hold
+more than half the selection, the count compares the whole selection once
+instead, as a read does, if they are several or if the selection is every row
+of the base, and it keeps the matches, so a later count or read compares
+nothing; otherwise it materializes no match. With zones off, or without zone
+maps, the count compares the whole selection once and keeps the matches.
 
 **Examples** (no index unless stated):
 
@@ -1009,7 +1005,7 @@ longer list for each of the shorter's instead of merging the two.
 
 | | `InMemoryServePlan` | `FileServePlan` |
 |---|---|---|
-| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L731) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L490)); unlocated: the pushed-down projected+filtered scan of the index child |
+| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L730) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L490)); unlocated: the pushed-down projected+filtered scan of the index child |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
@@ -1205,7 +1201,7 @@ one and a tokio runtime is current.
 The streams (`quads()` and its twins, `nquad_line_chunks`, `row_chunks`,
 `code_chunks`) read such a view by its masks first too, but a split at a time
 as they are pulled
-([`masks_first_split_reads`](../core/src/store/scan/file_reads.rs#L486)): each
+([`masks_first_split_reads`](../core/src/store/scan/file_reads.rs#L485)): each
 split's future evaluates the filter over the split, then reads the rows its
 mask keeps as `MaskedRead` chooses for that split alone, so a stream stopped
 early has evaluated only the splits it reached. The futures run under the

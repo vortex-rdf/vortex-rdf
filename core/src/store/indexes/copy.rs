@@ -13,11 +13,11 @@
 //!
 //! Like [`reference`], resolutions answer in *base row ids* (each child's
 //! `rid` column), so they compose with row selections and chained matches
-//! unchanged. The full copies add locality: the rows matching
-//! a bound predicate or object are a *contiguous* run of the copy columns,
-//! which the serve plan this index hands back (`InMemoryServePlan`,
-//! `FileServePlan`) reads `quads()` from, instead of scattering row-id reads
-//! across the primary columns.
+//! unchanged. The full copies add locality: the rows matching a bound
+//! predicate or object are a *contiguous* run of the copy columns, which the
+//! serve plan this index hands back (`InMemoryServePlan`, `FileServePlan`)
+//! reads `quads()` from, instead of scattering row-id reads across the
+//! primary columns.
 //!
 //! The copies hold term strings (Default and TypedObject layouts, the object
 //! as its full N-Triples term) or dictionary codes ([`TermCode`]) under the

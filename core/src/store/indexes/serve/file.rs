@@ -275,7 +275,8 @@ impl FileServePlan {
 
     /// The child's rows at `positions` (strictly ascending, not empty), in
     /// that order: the quad's columns under the primary names
-    /// ([`PRIMARY_COLUMNS`]), not the row id ([`columns_at`](Self::columns_at)).
+    /// ([`PRIMARY_COLUMNS`]), not the row id
+    /// ([`columns_at`](Self::columns_at)).
     pub(crate) async fn rows_at(
         &self,
         file: &NativeStoreFile,
@@ -465,11 +466,10 @@ impl FileServePlan {
     }
 
     /// How the plan reads the view's rows, decided once from what it covers
-    /// ([`RowsRead`]): the kept rows, or a located range a point read
-    /// takes, point by point; a wider
-    /// located range by row range, split across the workers
-    /// (`run_split_rows`); an unlocated run under the plan's filter. A
-    /// scan's plan is bound before the read starts, so a bind failure fails
+    /// ([`RowsRead`]): the kept rows, or a located range a point read takes,
+    /// point by point; a wider located range by row range, split across the
+    /// workers (`run_split_rows`); an unlocated run under the plan's filter.
+    /// A scan's plan is bound before the read starts, so a bind failure fails
     /// this call rather than the read; rows read point by point bind nothing
     /// of the plan's.
     ///

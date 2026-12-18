@@ -1,5 +1,5 @@
-//! Counting a view's rows: the exact size, the capped count behind
-//! `exists`, and the base count without I/O ([`QuadsSource::selection_count`],
+//! Counting a view's rows: the exact size, the capped count behind `exists`,
+//! and the base count without I/O ([`QuadsSource::selection_count`],
 //! [`QuadsSource::base_rows`]) that the counts, the planner metadata and the
 //! window start from.
 
@@ -10,15 +10,15 @@ use crate::store::{QuadsSource, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The number of quads this view holds: the rows the selection and a
-    /// pending file filter cover. The masks a
-    /// window kept of its filter answer when the view holds them; with no
-    /// filter pending, the selection's count without I/O
-    /// ([`selection_count`](QuadsSource::selection_count)) does: a pending residual's
-    /// or a checked run's by their zones, never materializing their ids.
-    /// Otherwise the selection materializes (a file run's ids, read once and
-    /// cached on the view) and a pending filter is counted from its masks
-    /// alone: only the columns it references are read, and no row is
-    /// projected or decoded to a quad.
+    /// pending file filter cover. The masks a window kept of its filter
+    /// answer when the view holds them; with no filter pending, the
+    /// selection's count without I/O
+    /// ([`selection_count`](QuadsSource::selection_count)) does: a pending
+    /// residual's or a checked run's by their zones, never materializing
+    /// their ids. Otherwise the selection materializes (a file run's ids,
+    /// read once and cached on the view) and a pending filter is counted from
+    /// its masks alone: only the columns it references are read, and no row
+    /// is projected or decoded to a quad.
     pub async fn size(&self) -> Result<usize> {
         if let Some(rows) = self.quads.evaluated_len() {
             return Ok(rows);

@@ -388,9 +388,9 @@ impl ResidualCompare<'_> {
         Ok(count)
     }
 
-    /// How many rows match, beside every match where the count
-    /// compared the whole selection once to find them, for a caller that
-    /// keeps them: in pieces always; by zones, which plan every zone first
+    /// How many rows match, beside every match where the count compared the
+    /// whole selection once to find them, for a caller that keeps them: in
+    /// pieces always; by zones, which plan every zone first
     /// ([`zone_count`](Self::zone_count)), where their compares would hold
     /// enough of it ([`compares_whole`](Self::compares_whole)). The matches
     /// are [`rows`](Self::rows)'.
@@ -506,10 +506,10 @@ impl ResidualCompare<'_> {
 
     /// How a mixed zone's selected rows `part` are counted unread, where its
     /// one equality left to compare (`bits`) allows: the zone's recorded
-    /// count of the code when the selection
-    /// holds the whole zone ([`ZoneSet::recorded_in`]), else the column's
-    /// encoding counted over the selected rows when they are contiguous
-    /// (`count_eq`). `None` when neither applies.
+    /// count of the code when the selection holds the whole zone
+    /// ([`ZoneSet::recorded_in`]), else the column's encoding counted over
+    /// the selected rows when they are contiguous (`count_eq`). `None` when
+    /// neither applies.
     fn unread_plan(
         &self,
         set: &ZoneSet,

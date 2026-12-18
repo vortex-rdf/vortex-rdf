@@ -477,12 +477,11 @@ pub(crate) fn masked_split_tasks(
 /// first, one future per split the selection touches, in file order: each
 /// evaluates the filter over its split
 /// ([`split_filter_tasks`](file_filter::split_filter_tasks)), then reads
-/// `columns` at the rows its mask keeps, as
-/// [`MaskedRead`] chooses for that split alone, filling the columns the
-/// filter's equalities pin rather than reading them, and hands them on as
-/// `R` ([`KeptRead`]); a split the filter keeps nothing of reads nothing.
-/// Nothing is evaluated until a future is polled, so a stream of them
-/// evaluates only the splits it reaches.
+/// `columns` at the rows its mask keeps, as [`MaskedRead`] chooses for that
+/// split alone, filling the columns the filter's equalities pin rather than
+/// reading them, and hands them on as `R` ([`KeptRead`]); a split the filter
+/// keeps nothing of reads nothing. Nothing is evaluated until a future is
+/// polled, so a stream of them evaluates only the splits it reaches.
 pub(crate) fn masks_first_split_reads<R: KeptRead>(
     file: &Arc<NativeStoreFile>,
     filter: &PushedFilter,

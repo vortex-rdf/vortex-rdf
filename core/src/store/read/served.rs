@@ -53,10 +53,10 @@ pub(super) enum MemoryRead<'a> {
         ids: Buffer<RowId>,
     },
     /// The serving component's own columns at the view's rows: a Dictionary
-    /// base whose code columns are encoded ([`CodeAccess::Encoded`]), which a gather at the view's
-    /// scattered ids would decode again, or a whole read of a view that
-    /// holds no ids, which reads the plan's run once rather than computing
-    /// them.
+    /// base whose code columns are encoded ([`CodeAccess::Encoded`]), which a
+    /// gather at the view's scattered ids would decode again, or a whole read
+    /// of a view that holds no ids, which reads the plan's run once rather
+    /// than computing them.
     Component { plan: &'a InMemoryServePlan },
 }
 

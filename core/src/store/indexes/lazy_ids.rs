@@ -130,12 +130,12 @@ impl ComponentRun {
     }
 }
 
-/// An in-memory component's matched run that keeps only the rows of its
-/// bound graph, checked inside the component ([`GraphCheck`]): the run's
-/// slice of the component's rid column, and, each found once and kept, the
-/// matches' count and their ids in the component's order and in base order.
-/// A serve plan of the run, which covers all of it, serves only once its
-/// match has found the rows the check keeps ([`served_span`](Self::served_span)).
+/// An in-memory component's matched run that keeps only the rows of its bound
+/// graph, checked inside the component ([`GraphCheck`]): the run's slice of
+/// the component's rid column, and, each found once and kept, the matches'
+/// count and their ids in the component's order and in base order. A serve
+/// plan of the run, which covers all of it, serves only once its match has
+/// found the rows the check keeps ([`served_span`](Self::served_span)).
 pub(crate) struct CheckedRun {
     /// The run's slice of the component's rid column.
     rids: ArrayRef,
@@ -198,7 +198,7 @@ impl CheckedRun {
 
     /// The matches, in the component's order, as the span a served view
     /// covers ([`GraphCheck::served_span`]): what a serve plan of the run
-    /// serves ([`InMemoryServePlan::located`](super::InMemoryServePlan::located)).
+    /// serves ([`located`](super::InMemoryServePlan::located)).
     pub(crate) fn served_span(&self) -> Result<ServedSpan> {
         self.check.served_span(&self.rids)
     }

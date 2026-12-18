@@ -160,9 +160,9 @@ impl VortexRdfStore {
 
 /// A file view's base read, as [`VortexRdfStore::file_read`] scopes it: the
 /// file, the columns the scan projects, the columns a read by id reads, the
-/// filter still to run, the exact selection, and the codes every selected
-/// row holds. The [`ExactRead`] chosen for it travels beside
-/// it, so its id list moves into the read that takes it.
+/// filter still to run, the exact selection, and the codes every selected row
+/// holds. The [`ExactRead`] chosen for it travels beside it, so its id list
+/// moves into the read that takes it.
 pub(in crate::store) struct FileReadScope<'a> {
     pub(in crate::store) file: &'a Arc<NativeStoreFile>,
     /// The primary columns the scan projects, in the order its chunks carry
@@ -247,8 +247,8 @@ impl FileReadScope<'_> {
     /// The scan every unserved file read starts from: a projection of the
     /// scope's columns (index columns never surface), the view's pushed-down
     /// filter for the pattern components no index resolved, and its row
-    /// selection for those one did. The scan
-    /// decodes the projected columns and the columns the filter references.
+    /// selection for those one did. The scan decodes the projected columns
+    /// and the columns the filter references.
     pub(in crate::store) fn scan(&self) -> Result<ScanBuilder<ArrayRef>> {
         let mut scan = self.file.scan()?;
         // Filters and projections bind against the scan's scope (the root

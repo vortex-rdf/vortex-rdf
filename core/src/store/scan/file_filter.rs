@@ -587,10 +587,10 @@ where
 }
 
 /// A pending filter's evaluation over a selection: each evaluated split's
-/// surviving mask (one bit per row of its range)
-/// beside the split's range, clamped to the selection, in file order. Of an
-/// evaluation that stopped early, the last split may hold only its first
-/// rows (see [`split_masks_until`]).
+/// surviving mask (one bit per row of its range) beside the split's range,
+/// clamped to the selection, in file order. Of an evaluation that stopped
+/// early, the last split may hold only its first rows (see
+/// [`split_masks_until`]).
 pub(crate) struct SplitMasks(Vec<(Mask, Range<u64>)>);
 
 impl SplitMasks {

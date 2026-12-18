@@ -287,16 +287,15 @@ impl InMemoryServePlan {
     }
 
     /// The four `(s, p, o, g)` columns of the component's rows `read` takes,
-    /// read point by point at their global positions through the
-    /// component's cached probes, with no slice or take: listed rows at their
-    /// positions, and a range whole.
-    /// Each column as the `u64`s its probe reads, which are the child's codes
-    /// (a code column is `u64`, and a probe reads every width as one), a
-    /// range in one pass and positions a chunk of the column at a time. The
-    /// point read behind the decoded and the code-payload serve and the chunk
-    /// streams alike. `None` for a range a Vortex read takes, and where a
-    /// point read declines (a column no probe resolves, such as a string
-    /// copy's); the caller takes the rows off the component
+    /// read point by point at their global positions through the component's
+    /// cached probes, with no slice or take: listed rows at their positions,
+    /// and a range whole. Each column as the `u64`s its probe reads, which
+    /// are the child's codes (a code column is `u64`, and a probe reads every
+    /// width as one), a range in one pass and positions a chunk of the column
+    /// at a time. The point read behind the decoded and the code-payload
+    /// serve and the chunk streams alike. `None` for a range a Vortex read
+    /// takes, and where a point read declines (a column no probe resolves,
+    /// such as a string copy's); the caller takes the rows off the component
     /// ([`chunk`](Self::chunk)).
     fn point_columns(&self, read: &RowsRead) -> Option<[Buffer<TermCode>; 4]> {
         let rows = match read {

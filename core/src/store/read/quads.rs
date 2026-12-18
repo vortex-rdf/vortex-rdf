@@ -174,11 +174,10 @@ impl VortexRdfStore {
     /// memory and an in-memory store's dictionary is resident. A served
     /// view's chunks are windows of its plan's run
     /// ([`decode_windows`](crate::store::indexes::InMemoryServePlan::decode_windows)),
-    /// any other view's are its base rows as
-    /// [`row_chunks`](Self::row_chunks) cuts them (a contiguous selection
-    /// sliced, an id list gathered a window of ids a pull), a Dictionary
-    /// view's few rows read point by point straight into
-    /// their code buffers and decoded from them
+    /// any other view's are its base rows as [`row_chunks`](Self::row_chunks)
+    /// cuts them (a contiguous selection sliced, an id list gathered a window
+    /// of ids a pull), a Dictionary view's few rows read point by point
+    /// straight into their code buffers and decoded from them
     /// ([`in_memory_point_codes`](Self::in_memory_point_codes)).
     async fn in_memory_chunks<'a, T: ChunkDecode>(
         &'a self,

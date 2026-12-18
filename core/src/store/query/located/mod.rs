@@ -93,9 +93,9 @@ pub struct LocatedCodes {
 impl VortexRdfStore {
     /// Whether a located run can answer any probe of this view: locating is
     /// on ([`locate_enabled`]), every row is in the term dictionary
-    /// ([`is_code_view`](Self::is_code_view)), and the view selects every
-    /// row (a narrowed or pending selection is the
-    /// general match's to read). Whether one answers a given pattern is then
+    /// ([`is_code_view`](Self::is_code_view)), and the view selects every row
+    /// (a narrowed or pending selection is the general match's to read).
+    /// Whether one answers a given pattern is then
     /// [`located_run`](Self::located_run)'s to say.
     pub(in crate::store::query) fn can_locate(&self) -> bool {
         locate_enabled() && self.is_code_view() && self.quads.selection.is_all()
@@ -191,24 +191,24 @@ impl VortexRdfStore {
     /// [`run_probe`] instead, as a [`Probe`] of codes does.
     ///
     /// A run answers on a whole Dictionary-layout store, file-backed or in
-    /// memory (no narrowing), the same run on either, so
-    /// a store answers alike however it was opened, in any build. The bound
-    /// slots are searched as a prefix of a sorted table's key order: the
-    /// quad table's `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s
-    /// `(p, o, s, g)` or `index:ospg`'s `(o, s, p, g)`, and rows come in
-    /// that table's order. Bound slots past a free one (`s ? ? g`,
-    /// `? p ? g`) are checked on the run of the longest bound prefix: by the
-    /// quad table's whole-column bounds (a file's footer, an in-memory
-    /// base's zone maps) for the whole table, then zone by zone where the
-    /// checked columns have zone maps (in memory, the quad table's and an
-    /// index's `g`), and row by row otherwise, up to [`GAP_ROWS`]. A bound
-    /// `p` or `o` has a run in its reference index too (`index:ref-p`,
-    /// `index:ref-o`), which answers in the prefix run's place when it is
-    /// strictly shorter (a hub subject's many quads give way to its rare
-    /// object's few, `s ? o`), or alone when no prefix run does: its rows are
-    /// read from the quad table, a bound graph checked on the child's own `g`
-    /// where it holds one, zone by zone at any length, and the other slots at
-    /// the quad table's rows, up to [`GAP_ROWS`].
+    /// memory (no narrowing), the same run on either, so a store answers
+    /// alike however it was opened, in any build. The bound slots are
+    /// searched as a prefix of a sorted table's key order: the quad table's
+    /// `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s `(p, o, s, g)`
+    /// or `index:ospg`'s `(o, s, p, g)`, and rows come in that table's order.
+    /// Bound slots past a free one (`s ? ? g`, `? p ? g`) are checked on the
+    /// run of the longest bound prefix: by the quad table's whole-column
+    /// bounds (a file's footer, an in-memory base's zone maps) for the whole
+    /// table, then zone by zone where the checked columns have zone maps (in
+    /// memory, the quad table's and an index's `g`), and row by row
+    /// otherwise, up to [`GAP_ROWS`]. A bound `p` or `o` has a run in its
+    /// reference index too (`index:ref-p`, `index:ref-o`), which answers in
+    /// the prefix run's place when it is strictly shorter (a hub subject's
+    /// many quads give way to its rare object's few, `s ? o`), or alone when
+    /// no prefix run does: its rows are read from the quad table, a bound
+    /// graph checked on the child's own `g` where it holds one, zone by zone
+    /// at any length, and the other slots at the quad table's rows, up to
+    /// [`GAP_ROWS`].
     ///
     /// A code past the dictionary, or in a position no quad holds, matches
     /// nothing. Whether a run answers depends on the store and `pattern`

@@ -240,9 +240,8 @@ impl VortexRdfStore {
 }
 
 /// The count of a view whose base holds `base` rows, with a filter still to
-/// test them when `filtered`: exact when the rows are known and no filter
-/// is pending, else at most their
-/// [`upper_bound`](BaseRows::upper_bound).
+/// test them when `filtered`: exact when the rows are known and no filter is
+/// pending, else at most their [`upper_bound`](BaseRows::upper_bound).
 fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
     match (base.rows, filtered) {
         (Some(rows), false) => RowCountHint::exact(rows),

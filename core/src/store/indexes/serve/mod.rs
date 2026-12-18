@@ -277,12 +277,11 @@ impl ServedRows {
     /// order: `keep` takes each row offered, with whatever its caller zipped
     /// beside it, and returns the position and base row id of a row it keeps.
     /// Every narrowing that filters rows (a keep, a chained match) builds its
-    /// rows here, in one loop that inlines
-    /// `keep`. Each kept row is pushed once to buffers reserved for every row
-    /// offered: two allocations, which a doubling buffer would spend on its
-    /// growth. Keeping fewer than a quarter of them gives the rest back (two
-    /// more): the buffers live as long as the narrowed view and every window
-    /// of it.
+    /// rows here, in one loop that inlines `keep`. Each kept row is pushed
+    /// once to buffers reserved for every row offered: two allocations, which
+    /// a doubling buffer would spend on its growth. Keeping fewer than a
+    /// quarter of them gives the rest back (two more): the buffers live as
+    /// long as the narrowed view and every window of it.
     pub(crate) fn collect<T>(
         rows: impl IntoIterator<Item = T>,
         capacity: usize,

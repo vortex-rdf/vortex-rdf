@@ -32,9 +32,9 @@ use crate::store::scan::file_exprs::{CodeEqs, PushedFilter};
 use crate::store::scan::file_filter::SplitMasks;
 
 /// A view's base rows: the base the store was constructed from, never
-/// rewritten, and the selection that narrows it. Base row ids
-/// stay valid for as long as the view lives, so the index components' `rid`
-/// columns address them across matches.
+/// rewritten, and the selection that narrows it. Base row ids stay valid for
+/// as long as the view lives, so the index components' `rid` columns address
+/// them across matches.
 #[derive(Clone)]
 pub(crate) struct QuadsSource {
     /// The base rows this view covers. It may be pending: on a served match

@@ -88,9 +88,9 @@ impl ExactRead {
 
     /// Whether [`of`](Self::of) reads `columns` at `selection` with `filter`
     /// pending by the filter's masks first: the same choice, made without
-    /// building an id list. A selection with no
-    /// filter, or one of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows, never
-    /// does: it reads by id or by the scan.
+    /// building an id list. A selection with no filter, or one of at most
+    /// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, never does: it reads by id or
+    /// by the scan.
     pub(crate) fn reads_masks(
         file: &NativeStoreFile,
         columns: &[&str],

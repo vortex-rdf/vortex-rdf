@@ -30,9 +30,9 @@ pub(crate) fn gather_selection(
 }
 
 /// The rows of `base` at the base row ids `ids`, in the order of `ids` (any
-/// order, each id once): point by point through `probes`
-/// when they are few ([`point_sized`]), else one take. A served view's rows
-/// read off the base in its index's order.
+/// order, each id once): point by point through `probes` when they are few
+/// ([`point_sized`]), else one take. A served view's rows read off the base
+/// in its index's order.
 pub(crate) fn gather_rows_at(
     base: &ArrayRef,
     ids: &Buffer<RowId>,
@@ -48,17 +48,17 @@ pub(crate) fn gather_rows_at(
     base.take(indices).map_err(VortexRdfError::Vortex)
 }
 
-/// The rows of a selection of at most
-/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, read point by point through
-/// encoded-search probes into canonical columns, skipping the per-column
-/// slice/canonicalize pipeline whose fixed cost dominates tiny reads of a
-/// compressed base: a selection's rows can lie anywhere in the base (the ids
-/// of a match no index routes, or of a keep), and its probes may be resolved
-/// for this read alone (a served chunk's, or a store's on its first read
-/// after adopting bytes). `None` declines to the general pipeline: a wider
-/// or `All` selection, a non-struct base, or a child no probe resolves (a
-/// string column, say). The serve plans canonicalize their small chunks
-/// through it too (`Range(0..len)` over the sliced component rows).
+/// The rows of a selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows,
+/// read point by point through encoded-search probes into canonical columns,
+/// skipping the per-column slice/canonicalize pipeline whose fixed cost
+/// dominates tiny reads of a compressed base: a selection's rows can lie
+/// anywhere in the base (the ids of a match no index routes, or of a keep),
+/// and its probes may be resolved for this read alone (a served chunk's, or a
+/// store's on its first read after adopting bytes). `None` declines to the
+/// general pipeline: a wider or `All` selection, a non-struct base, or a
+/// child no probe resolves (a string column, say). The serve plans
+/// canonicalize their small chunks through it too (`Range(0..len)` over the
+/// sliced component rows).
 pub(crate) fn gather_by_point_reads(
     base: &ArrayRef,
     selection: &RowSelection,

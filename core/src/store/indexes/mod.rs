@@ -442,8 +442,8 @@ pub(crate) enum IndexResolution<Plan> {
     /// sorted form. The caller falls back to its non-indexed path.
     Declined,
     /// The index applies and proved the pattern matches no row: the probed
-    /// term is absent from the indexed column, say. The caller
-    /// short-circuits to an empty result.
+    /// term is absent from the indexed column, say. The caller short-circuits
+    /// to an empty result.
     Empty,
     /// The index resolved `resolves`, yielding exactly `row_ids`: ascending,
     /// unique base row ids, eager or lazy ([`ResolvedRowIds`]). The caller
