@@ -84,9 +84,11 @@ export type CodeKeep = {
  * `matchCodes`, `matchCodeChunks`) narrows its match: `keep` first, then a
  * window of the kept rows. A window that cuts rows takes them in the
  * match's order: a `secondary-by-copy` index's for a pattern it serves, else
- * base row order. A `limit` that cannot cut a row (no `offset`, and at least
- * the match's row count, or a bound on it, known without reading) leaves the
- * match as it is, read in the order the read without a limit reads it. A
+ * base row order, as for a set of subjects kept of such a pattern that the
+ * store locates in its base. A `limit` that cannot cut a row (no `offset`,
+ * and at least the match's row count, or a bound on it, known without
+ * reading) leaves the match as it is, read in the order the read without a
+ * limit reads it. A
  * value of the wrong type or an unknown key throws a `TypeError`, a number
  * outside its range a `RangeError`.
  */

@@ -174,23 +174,6 @@ impl InMemoryServePlan {
         Ok(ServedRows::live(rows, len, deleted))
     }
 
-    /// The component rows `range` with their base row ids (the rid column
-    /// read there through its cached probe), less the `deleted` tombstones,
-    /// in the component's order. `None` when no probe resolves the rid
-    /// column.
-    pub(crate) fn range_rows(
-        &self,
-        deleted: Option<&Mask>,
-        range: Range<u64>,
-    ) -> Option<ServedRows> {
-        let rid = self.probes.by_name(&self.array, COL_RID).flatten()?.probe();
-        let len = (range.end - range.start) as usize;
-        let mut rids = vec![0; len];
-        rid.read_into(range.start as usize, &mut rids);
-        let rows = range.zip(rids.into_iter().map(crate::store::indexes::base_row));
-        Some(ServedRows::live(rows, len, deleted))
-    }
-
     /// The view's live rows `admit` keeps, in the component's order: each
     /// row's position in the component and base row id offered to `admit`,
     /// the `deleted` tombstones skipped. What a keep of the view keeps.

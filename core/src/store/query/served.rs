@@ -3,6 +3,9 @@
 //! [`keep`](VortexRdfStore::keep) or a pattern chained on a view a by-copy
 //! index serves cut or filter its rows in the index's order ("index order,
 //! filtered") and stay served, so the narrowed view reads off the index too.
+//! A subject set kept of a view's whole run whose sort keys put the subject
+//! behind the object is located in the base instead, as a view on the base
+//! in base order (`served/keep.rs`).
 //! Each is written once over [`Served`], the view's plan beside its base: the
 //! one place a narrowing reads through a backend (the view's live rows, the
 //! index's columns at them) and builds the narrowed view.
@@ -157,21 +160,6 @@ impl<'a> Served<'a> {
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => plan.runs_rows(&base.file, deleted, runs).await?,
         }))
-    }
-
-    /// The live rows of the index rows `range`, each beside its base row id,
-    /// in the index's order: the rid column read there, the tombstoned rows
-    /// left out (the plans' `range_rows`). `None` for an in-memory rid column
-    /// without a probe.
-    async fn range_rows(&self, range: Range<u64>) -> Result<Option<ServedRows>> {
-        match &self.backend {
-            Backend::Memory { plan, .. } => Ok(plan.range_rows(self.deleted(), range)),
-            #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => plan
-                .range_rows(&base.file, range, self.deleted())
-                .await
-                .map(Some),
-        }
     }
 
     /// The index's `column`, searched through its cached probes: the

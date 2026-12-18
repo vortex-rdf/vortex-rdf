@@ -361,7 +361,7 @@ impl FileServePlan {
 
     /// The child rows `range` with their base row ids (the range's rid
     /// column read), less the `deleted` tombstones, in the child's order.
-    pub(crate) async fn range_rows(
+    async fn range_rows(
         &self,
         file: &NativeStoreFile,
         range: Range<u64>,

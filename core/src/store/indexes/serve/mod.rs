@@ -21,7 +21,8 @@
 //! narrowed it to, so an operation that cannot honor it (materialization in
 //! base order) reads through the ids instead. A match keeps the plan only
 //! while its resolution is the view's sole restriction; the narrowings of a
-//! served view keep it, narrowed (see `MemoryBase`, `FileBase`). A plan is
+//! served view keep it, narrowed, but a set of subjects a keep locates in
+//! the base, which drops it (see `MemoryBase`, `FileBase`). A plan is
 //! what lets the resolution defer the ids (`LazyRowIds`): reads through the
 //! plan never touch them.
 
@@ -361,17 +362,6 @@ impl ServedRows {
             positions: self.positions.slice(range.clone()),
             rids: self.rids.slice(range),
         }
-    }
-
-    /// Those of these rows (positions ascending) whose position `others`
-    /// (positions ascending) holds too, in order: a merge of the two.
-    pub(crate) fn among(&self, others: &ServedRows) -> Self {
-        let theirs = others.positions.as_slice();
-        let mut from = 0;
-        Self::collect(self.positions_and_rids(), self.len(), |(position, rid)| {
-            from += theirs[from..].partition_point(|&p| p < position);
-            (theirs.get(from) == Some(&position)).then_some((position, rid))
-        })
     }
 
     /// Those of these rows (positions ascending) inside `runs` (ascending,

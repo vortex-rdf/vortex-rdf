@@ -15,8 +15,8 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L87), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
-| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L158), [`index_components`](../core/src/store/read/metadata.rs#L230), [`partitions`](../core/src/store/query/partitions.rs#L27) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L88), [`code_chunks`](../core/src/store/read/chunks.rs#L126) |
+| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L163), [`index_components`](../core/src/store/read/metadata.rs#L235), [`partitions`](../core/src/store/query/partitions.rs#L28) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) (from [`dict_reader`](../core/src/store/mod.rs#L149)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L145), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L276) |
@@ -29,8 +29,9 @@ tests pin each interface
 Two streams read a view's rows as chunks, lazily (nothing is gathered or
 scanned until the first poll), in the view's order, every chunk holding at
 most `batch_rows` rows: a served view's (a match a `secondary-by-copy`
-index answers, and every window, keep, partition and chained match of one)
-in that index's order, any other view's in base row order. `sort_order` in
+index answers, and every window, keep, partition and chained match of one,
+but a set of subjects kept of its whole run and located in the base) in
+that index's order, any other view's in base row order. `sort_order` in
 `view_statistics` says which ([§3](#3-what-a-view-promises-before-it-is-read)):
 
 - `row_chunks(batch_rows)` — struct chunks in the layout's primary dtype.
@@ -99,7 +100,7 @@ any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L152), each distinct
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L153), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
 store's chunks hold codes, which `dict_reader` decodes). The bindings'
 chunked term reads are built on it (Java's `iterateQuads`, Python's
@@ -175,10 +176,10 @@ is the one way it fails.
 | Field | Meaning |
 |---|---|
 | `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare still to run, and every file view without a pending filter except one whose index run is unread and of unknown width or under tombstones; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter or compare has yet to test (their live rows under tombstones), or an unread index run's width, or the base's rows when that width is unknown. |
-| `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and on file `?p?g`) and for its windows, keeps, partitions and chained matches; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), a served one's index order being base order within its bound terms. `None` otherwise. |
+| `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and `?p?g` on file or with its graph checked inside an in-memory run) and for its windows, keeps, partitions and chained matches, but a subject set kept of its whole run, which is located in the base; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), that keep among them, a served one's index order being base order within its bound terms. `None` otherwise. |
 | `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a tombstone-free contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). |
 | `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. A view whose filter or compare is pending reads as the rows it tests. |
-| `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. |
+| `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. A subject set kept of the view's whole run and located in the base is a view on the base, with none. |
 | `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
 | `tombstones` | Rows tombstoned in the base (never counted). |
 | `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots)). |
@@ -279,9 +280,11 @@ sorted by, or on the subject of a reference run, whose rows come in the
 quad table's order, which it searches (a set code by code, a range by its
 bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
 set of subjects, which it locates in the subject-sorted quad table, past
-1,024 rows a subject (`LOCATED_TEST_ROWS`); on a copy index's run, only
+64 rows a subject (`LOCATED_TEST_ROWS`); on a copy index's run, only
 where it looks the keep up rather than pass over the view
-(`cheaper_than_pass`), a pass costing more than the run's test; and on a
+(`cheaper_than_pass`), a pass costing more than the run's test (a
+location's reads of its subjects' rows in every graph, which the run cannot
+count, taken to fit); and on a
 run checked against a slot past its prefix (below), whose check that match
 reads at every row of the view before any lookup, only where its lookups
 and that read, at half the test's cost a row
