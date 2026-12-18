@@ -34,9 +34,9 @@ impl VortexRdfStore {
     /// the residual column filter ([`residual_narrow`](Self::residual_narrow)),
     /// each narrowing the selection in base row ids. The ids are computed
     /// here, except that an index resolution that is the view's sole
-    /// restriction leaves them pending (`LazyRowIds`) when its plan serves
-    /// the view's reads, or when the caller only counts or windows the view
-    /// (`need`), and a residual compare over more rows than one piece holds
+    /// restriction leaves them pending (`LazyRowIds`), for its plan to serve
+    /// the view's reads or, with none, the first read that needs them to
+    /// compute, and a residual compare over more rows than one piece holds
     /// is left pending until a read needs it ([`residual_selection`]).
     ///
     /// The mask scan's positions stay aligned with `selection.apply`, which
@@ -127,10 +127,10 @@ impl VortexRdfStore {
 
         // An in-memory resolution is always lazy. Its ids stay deferred when
         // it is the view's sole restriction (the view started unrestricted, no
-        // prefix narrowed it, nothing residual is left) and either its plan
-        // serves the reads or the caller only counts or windows the view (the
-        // run's width is the count); the pending ids are then the whole
-        // selection. Anything else needs them now.
+        // prefix narrowed it, nothing residual is left): the pending ids are
+        // then the whole selection, which a plan serves the reads of, and
+        // which the first read no plan serves takes. Anything else needs them
+        // now.
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
         // A run its graph check narrowed keeps only some of the rows its plan
         // covers: the plan serves a view read row by row, the run its sole
@@ -151,8 +151,7 @@ impl VortexRdfStore {
         }
         let selection = match resolved {
             Some(row_ids) => {
-                let defer = sole && (serve.is_some() || need.counts_or_windows());
-                let selection = fold_row_ids(selection, row_ids, defer)?;
+                let selection = fold_row_ids(selection, row_ids, sole)?;
                 debug::step!(t, "[match_pattern] In-memory index resolved");
                 selection
             }

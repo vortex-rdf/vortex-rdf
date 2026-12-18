@@ -562,6 +562,18 @@ impl LazyRowIds {
         }
     }
 
+    /// How many rows finding the ids reads, known without reading or
+    /// counting anything: a run checked against its graph reads its whole
+    /// run, which its matches are a part of; any other ids read as many rows
+    /// as they hold ([`len_if_known`](Self::len_if_known)). What a consumer
+    /// that answers without the ids weighs itself against.
+    pub(crate) fn width_if_known(&self) -> Option<usize> {
+        match self {
+            LazyRowIds::Checked(run) => Some(run.rids.len()),
+            _ => self.len_if_known(),
+        }
+    }
+
     /// The ids, computed and cached on the first call; the awaiting form,
     /// which also runs a file child's deferred read.
     #[cfg(feature = "file-io")]

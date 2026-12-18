@@ -1,8 +1,9 @@
 //! A served view's [`keep`](VortexRdfStore::keep): the rows it keeps, found
 //! by the cheapest access path the view's sort keys and the keep's column
-//! leave ([`ServedKeys`]), so the rows tested are those that can pass rather
-//! than every row the view covers. The kept view stays served, in the
-//! index's order, but for a subject set located in the base (3).
+//! leave ([`ServedKeys`](crate::store::indexes::ServedKeys)), so the rows
+//! tested are those that can pass rather than every row the view covers.
+//! The kept view stays served, in the index's order, but for a subject set
+//! located in the base (3).
 //!
 //! 1. A column the view's terms pin holds one code over the view: the keep
 //!    keeps the view as it is, or nothing.
@@ -14,7 +15,7 @@
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
 //!    which is sorted by subject, for a set kept of the view's whole run:
 //!    each kept subject's rows found by binary search and narrowed to the
-//!    view's pinned prefix the same way ([`Served::located_subjects`]). A
+//!    view's pinned prefix the same way (`query/keep/subjects.rs`). A
 //!    column pinned past that prefix is read at those rows, which hold the
 //!    subjects' rows in every graph, so a graph-bound view is located only
 //!    while those reads cost less than the pass. The kept view is a view on
@@ -29,22 +30,16 @@
 //! The rules that weigh a lookup against the pass are with every other
 //! keep's, in `query/keep/cost.rs`.
 
-use std::ops::Range;
 use std::sync::Arc;
-
-use vortex_buffer::Buffer;
 
 use super::Served;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-use crate::store::indexes::{KeyRole, ServedKeys, ServedSpan};
+use crate::store::indexes::{KeyRole, ServedSpan};
 use crate::store::query::keep::Keep;
-use crate::store::query::keep::cost::{
-    CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass,
-};
-use crate::store::schema::{QuadColumn, TermCode};
-use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
+use crate::store::schema::QuadColumn;
 
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a served view: its rows whose `column` code
@@ -90,18 +85,13 @@ impl VortexRdfStore {
         } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
             && !served.is_narrowed()
             && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, span.len())
-            && let Some(rows) = served
-                .located_subjects(keys, codes.as_slice(), span.len())
+            && let Some(rows) = self
+                .quads
+                .backend
+                .located_subjects(&keys.pins(), codes.as_slice(), span.len())
                 .await?
         {
-            if rows.is_empty() {
-                return Ok(Some(self.empty_view()));
-            }
-            // Every located row passes the view's terms, so a file's filter
-            // is resolved, its pinned codes kept for the reads by id.
-            let selection = ViewSelection::Exact(RowSelection::from_ids(Buffer::from(rows)));
-            let quads = self.quads.with_selection(selection).with_filter_resolved();
-            return Ok(Some(self.derived(quads)));
+            return Ok(Some(self.located_view(rows)));
         }
         let test = keep.test(span.len());
         let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
@@ -142,101 +132,5 @@ impl Served<'_> {
             return Ok(None);
         };
         Ok(Some(span.in_runs(&runs)))
-    }
-
-    /// The view's base rows whose subject is one of `codes` (ascending and
-    /// unique), ascending, located in the base, which is sorted by subject:
-    /// the base rows of each subject the view's pinned prefix leaves
-    /// ([`subject_runs`](Self::subject_runs)), those holding the codes the
-    /// view pins past that prefix (a bound graph), read off the base at
-    /// them. Every row returned holds the view's pinned codes; the index is
-    /// not read. `None` declines to the pass: a base not sorted by subject, a
-    /// column without probes, or, where the view pins a column past the
-    /// prefix, runs whose rows would cost more to read than testing the
-    /// view's `span_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold the
-    /// subjects' rows in every graph, not the view's alone.
-    async fn located_subjects(
-        &self,
-        keys: ServedKeys,
-        codes: &[TermCode],
-        span_rows: usize,
-    ) -> Result<Option<Vec<u64>>> {
-        let Some(runs) = self.subject_runs(keys, codes).await? else {
-            return Ok(None);
-        };
-        // The base rows the subjects' runs hold.
-        let located: usize = runs.iter().map(|run| (run.end - run.start) as usize).sum();
-        let (columns, pinned): (Vec<QuadColumn>, Vec<TermCode>) =
-            [QuadColumn::P, QuadColumn::O, QuadColumn::G]
-                .into_iter()
-                .skip_while(|&column| keys.pinned(column).is_some())
-                .filter_map(|column| keys.pinned(column).map(|code| (column, code)))
-                .unzip();
-        // A column pinned past the prefix is read at every row the runs
-        // hold, whether the view holds it or not.
-        if !columns.is_empty() && !cheaper_than_pass(located, CHECKED_ROW_ROWS, span_rows) {
-            return Ok(None);
-        }
-        let mut rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
-        if !columns.is_empty() && !rows.is_empty() {
-            let Some(values) = self.base_codes_at(&columns, &rows).await? else {
-                return Ok(None);
-            };
-            rows = rows
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| pinned.iter().zip(&values).all(|(&code, at)| at[i] == code))
-                .map(|(_, &row)| row)
-                .collect();
-        }
-        observe!(ServedKeepLocated(located));
-        Ok(Some(rows))
-    }
-
-    /// The base rows of each subject of `codes` (ascending and unique) in a
-    /// base sorted by subject, narrowed by the codes the view pins behind the
-    /// subject in base order (a prefix of the predicate, object and graph:
-    /// the predicate of `?p??`), as one run per subject that holds rows,
-    /// ascending: each code's run found by binary search through the base's
-    /// probes, then each pinned column's inside the run before it. `None`
-    /// declines: a base not sorted by subject, or a column without probes.
-    async fn subject_runs(
-        &self,
-        keys: ServedKeys,
-        codes: &[TermCode],
-    ) -> Result<Option<Vec<Range<u64>>>> {
-        if !self.base_sorted_by_subject() {
-            return Ok(None);
-        }
-        let Some(subjects) = self.base_column(QuadColumn::S) else {
-            return Ok(None);
-        };
-        let Some(behind) = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
-            .into_iter()
-            .map_while(|column| keys.pinned(column).map(|code| (column, code)))
-            .map(|(column, code)| Some((self.base_column(column)?, code)))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        let mut runs = Vec::new();
-        for &code in codes {
-            let Some(mut run) = subjects.bounds(code).await? else {
-                return Ok(None);
-            };
-            for (column, code) in &behind {
-                if run.is_empty() {
-                    break;
-                }
-                let Some(narrowed) = column.bounds_in(run.clone(), *code).await? else {
-                    return Ok(None);
-                };
-                run = narrowed;
-            }
-            if !run.is_empty() {
-                runs.push(run);
-            }
-        }
-        Ok(Some(runs))
     }
 }

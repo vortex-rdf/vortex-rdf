@@ -97,8 +97,8 @@ impl VortexRdfStore {
             debug::step!(t, "[window] limit {limit} over the filter's masks");
             return Ok(Some(windowed));
         }
-        // A located run held pending for this window reads only the window's
-        // own rows; any other view windows its materialized selection.
+        // A located run left pending reads only the window's own rows; any
+        // other view windows its materialized selection.
         let windowed = match self.quads.located_window(offset, limit).await? {
             Some(located) => located,
             None => {
@@ -128,21 +128,18 @@ impl VortexRdfStore {
     /// [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows): the
     /// selected rows (a pending run's width, or every base row while that is
     /// unknown), which decodes nothing. A view whose window kept its filter's
-    /// masks knows its rows exactly from them. A view pending without a serve
-    /// plan always may cut: its window takes its rows into exact ids, the
-    /// rows and order of the plain match, and where
-    /// [`QuadsSource::located_window`](crate::store::QuadsSource::located_window)
-    /// answers (an in-memory residual compare left pending, compared only as
-    /// far as the window reaches; an in-memory run whose rids ascend or a
-    /// file run with no filter) it reads them without the selection's other
-    /// ids. So does a file view whose reads take its pending filter by the
+    /// masks knows its rows exactly from them. An in-memory compare left
+    /// pending always may cut: its window
+    /// ([`QuadsSource::located_window`](crate::store::QuadsSource::located_window))
+    /// compares only as far as it reaches, every row under a limit past them,
+    /// and holds the window's exact ids. So does a file view whose reads take its pending filter by the
     /// masks first ([`reads_masks_first`](Self::reads_masks_first)), whatever
     /// its bound: its window evaluates the filter, which its reads would
     /// evaluate anyway, so its one-shot reads take the rows from that
     /// evaluation, its streams read the matches' ids, and its statistics are
     /// exact. That test runs after the bound's, which costs less.
     fn window_may_cut(&self, offset: usize, limit: usize) -> Result<bool> {
-        if offset != 0 || self.quads.is_pending_without_plan() {
+        if offset != 0 || self.quads.selection.rows_to_compare().is_some() {
             return Ok(true);
         }
         let cut = self.quads.base_rows().upper_bound() > limit;
