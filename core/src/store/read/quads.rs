@@ -156,10 +156,14 @@ impl VortexRdfStore {
     /// ([`in_memory_chunks`](Self::in_memory_chunks)), each decoded when
     /// pulled, without suspending; on file the chunks of `file_chunks`, read
     /// as `mode` asks.
-    fn chunk_stream<T: ChunkDecode>(
-        &self,
-        #[cfg_attr(not(feature = "file-io"), allow(unused_variables))] mode: QuadRead,
-    ) -> BoxStream<'_, Vec<Result<T>>> {
+    #[cfg_attr(
+        not(feature = "file-io"),
+        allow(
+            clippy::only_used_in_recursion,
+            reason = "without file-io every read is in memory, which takes no mode"
+        )
+    )]
+    fn chunk_stream<T: ChunkDecode>(&self, mode: QuadRead) -> BoxStream<'_, Vec<Result<T>>> {
         if self.has_pending_keeps() {
             return deferred(
                 async move { Ok(self.resolved().await?.chunk_stream::<T>(mode)) },
