@@ -26,15 +26,28 @@ pub(crate) const SAMPLE_TERMS: usize = 65_536;
 pub(crate) const SAMPLE_BYTES: usize = 16 << 20;
 
 /// A 64-bit hash of `bytes` that never changes across builds, platforms or
-/// versions: FNV-1a, then splitmix64's finalizer to spread FNV's weak low
-/// bits. A test pins its values: a change re-draws every large dictionary's
-/// sample, and with it the dictionary's bytes.
+/// versions: the bytes taken eight at a time as little-endian words, the
+/// last zero-padded, each xored in and multiplied by an odd constant, then
+/// the length xored in and splitmix64's finalizer to spread the products'
+/// weak low bits. A word at a time, every term of a build is hashed at an
+/// eighth of the dependent multiplies a byte at a time takes. A test pins
+/// its values: a change re-draws every large dictionary's sample, and with
+/// it the dictionary's bytes.
 pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
+    const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+        hash = (hash ^ word).wrapping_mul(MULTIPLIER);
     }
+    let rest = words.remainder();
+    if !rest.is_empty() {
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        hash = (hash ^ u64::from_le_bytes(last)).wrapping_mul(MULTIPLIER);
+    }
+    hash ^= bytes.len() as u64;
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     hash ^ (hash >> 31)
@@ -231,15 +244,20 @@ mod tests {
     use crate::store::array::serialized_bytes;
     use crate::store::test_hooks::SampleSize;
 
+    /// The values a word at a time gives, the last word zero-padded and the
+    /// length folded in: a word and the same word with a zero byte after it
+    /// hash apart.
     #[test]
     fn the_stable_hash_is_pinned() {
         assert_eq!(stable_hash(b""), 0xf52a_15e9_a9b5_e89b);
-        assert_eq!(stable_hash(b"a"), 0x02c0_bdbf_4814_20f8);
+        assert_eq!(stable_hash(b"a"), 0x80c4_b095_2edd_6a61);
         assert_eq!(
             stable_hash(b"<http://example.org/a>"),
-            0x4161_1bb8_125e_6937
+            0xf35a_669f_297d_66cc
         );
-        assert_eq!(stable_hash("\"café\"@fr".as_bytes()), 0x9226_3279_34c2_77fa);
+        assert_eq!(stable_hash("\"café\"@fr".as_bytes()), 0x4c7a_9284_1055_70a1);
+        assert_eq!(stable_hash(b"abcdefgh"), 0x40b0_35bb_383d_2323);
+        assert_eq!(stable_hash(b"abcdefgh\0"), 0xbae1_b7bd_d66d_92ca);
     }
 
     /// `terms` in a sample's order: by hash, then by bytes.
