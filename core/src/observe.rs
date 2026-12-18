@@ -168,6 +168,14 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// An in-memory keep's pass classed its selected rows by its column's
+    /// zones: this many in zones holding none of its codes skipped, in zones
+    /// holding only its codes taken untested, and the rest tested.
+    KeepZones {
+        skipped: u64,
+        taken: u64,
+        tested: u64,
+    },
     /// A probe's in-memory keep pass, stopped by its window or capped
     /// count, tested a part of this many rows: a pending compare's part's
     /// matches, or a piece of an exact selection.

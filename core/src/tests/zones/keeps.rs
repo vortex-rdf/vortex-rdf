@@ -1,0 +1,255 @@
+//! A keep's pass by its column's zones: a zone whose bounds (or recorded
+//! values) hold none of the kept codes is skipped, a zone holding only kept
+//! codes is taken whole untested, and only the zones left are tested row by
+//! row. The rows are those every row's test admits, in base order, zones on
+//! or off, whatever the residency, the keeps before it and the window.
+
+use super::*;
+use crate::store::test_hooks::ForcedZones;
+use crate::{CodePattern, Keep, Probe, QuadColumn};
+
+/// The rows of [`zoned_quads`]: six zones and a thousand rows more.
+const ROWS: usize = 6 * ZONE_ROWS + 1_000;
+
+/// Rows each object of [`zoned_quads`] holds in a row: half a zone.
+const OBJECT_ROWS: usize = ZONE_ROWS / 2;
+
+/// [`ROWS`] quads, one per subject `s{i:06}`, so in row order, with the
+/// predicate `p{i % 2}` and the object `"o{i / 4096:02}"`, in the default
+/// graph: each object holds [`OBJECT_ROWS`] rows in a row, so zone `z`
+/// holds objects `2z` and `2z + 1`, and the last zone object 12 alone.
+fn zoned_quads() -> Vec<Quad> {
+    (0..ROWS)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:06}"),
+                &format!("http://example.org/p{}", i % 2),
+                &format!("o{:02}", i / OBJECT_ROWS),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// [`zoned_quads`]' Dictionary stores without an index, beside their names:
+/// built in memory, and its file, whose code columns the store's writer
+/// zones, read into memory and read off the file. The file is written once
+/// per process (see [`cached_store_bytes`]). Keep the `TempDir` alive for
+/// the stores' lifetime.
+async fn zoned_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = cached_store_bytes(&BYTES, || async {
+        let (_dir, path) =
+            write_store_file(zoned_quads(), LayoutStrategy::Dictionary, vec![]).await;
+        std::fs::read(&path).unwrap()
+    })
+    .await;
+    let (dir, path) = temp_store_file(bytes);
+    let stores = vec![
+        (
+            "built in memory",
+            built_store(zoned_quads(), LayoutStrategy::Dictionary, vec![]).await,
+        ),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    (dir, stores)
+}
+
+/// Whether `residency` (a name of [`zoned_stores`]) keeps its rows in memory.
+fn in_memory(residency: &str) -> bool {
+    residency != "on file"
+}
+
+/// The code of object `"o{k:02}"` in `store`.
+async fn object(store: &VortexRdfStore, k: usize) -> TermCode {
+    code_of(store, &format!("\"o{k:02}\"")).await
+}
+
+/// The keep of objects `ks`.
+async fn objects(store: &VortexRdfStore, ks: &[usize]) -> Keep {
+    let mut codes = Vec::new();
+    for &k in ks {
+        codes.push(object(store, k).await);
+    }
+    Keep::set(codes)
+}
+
+/// `rows`, those every one of `keeps` admits, in order.
+fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
+    rows.iter()
+        .filter(|row| {
+            keeps
+                .iter()
+                .all(|(column, keep)| keep.admits(row[column.index()]))
+        })
+        .copied()
+        .collect()
+}
+
+/// The rows of `store` kept by `keeps` in order, in base order.
+async fn kept_rows(store: &VortexRdfStore, keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
+    let mut view = store.clone();
+    for (column, keep) in keeps {
+        view = view.keep(*column, keep).await.unwrap();
+    }
+    row_list(&view).await
+}
+
+/// What each keep pass `rec` saw classed by zone: its rows skipped, taken
+/// whole and tested, in order.
+fn keep_zones(rec: &Recorder) -> Vec<(u64, u64, u64)> {
+    rec.picked(|e| match e {
+        Event::KeepZones {
+            skipped,
+            taken,
+            tested,
+        } => Some((*skipped, *taken, *tested)),
+        _ => None,
+    })
+}
+
+/// The rows [`keep_zones`] saw, summed over its passes.
+fn keep_zone_rows(rec: &Recorder) -> (u64, u64, u64) {
+    keep_zones(rec).into_iter().fold((0, 0, 0), |sum, pass| {
+        (sum.0 + pass.0, sum.1 + pass.1, sum.2 + pass.2)
+    })
+}
+
+/// A keep over every row answers as its rows do, zones on and off, in
+/// every residency: sets whose codes fill a zone, cross two zones or fill
+/// one and part of another, a range filling a zone and part of the next, a
+/// set of the first and the last zone's codes (the last zone short), and a
+/// keep on a column every zone holds both codes of.
+#[tokio::test]
+async fn zoned_keeps_answer_as_rows_do() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        assert_eq!(all.len(), ROWS, "{residency}: the rows");
+        let range = Keep::range(object(store, 2).await..object(store, 6).await);
+        let keeps = [
+            (QuadColumn::O, objects(store, &[2, 3]).await),
+            (QuadColumn::O, objects(store, &[3, 4]).await),
+            (QuadColumn::O, objects(store, &[2, 3, 5]).await),
+            (QuadColumn::O, range),
+            (QuadColumn::O, objects(store, &[1, 12]).await),
+            (QuadColumn::P, Keep::set([all[0][1]])),
+        ];
+        for keep in keeps {
+            let what = format!("{residency}: {keep:?}");
+            let keeps = [keep];
+            let (rows, _) = zones_agree(&what, || kept_rows(store, &keeps)).await;
+            assert_eq!(rows, admitted(&all, &keeps), "{what}");
+        }
+    }
+}
+
+/// In memory, a keep over every row skips the zones whose bounds hold none
+/// of its codes, takes the zone holding only its codes whole, and tests the
+/// zone holding some: with zones off, it tests that zone too, as bounds
+/// prove no zone whole.
+#[tokio::test]
+async fn a_keep_skips_zones_it_rules_out_and_takes_zones_it_holds() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in stores.iter().filter(|(name, _)| in_memory(name)) {
+        let all = row_list(store).await;
+        let keeps = [(QuadColumn::O, objects(store, &[2, 3, 5]).await)];
+        let off = {
+            let _zones = ForcedZones::set(false);
+            let rec = Recorder::start();
+            assert_eq!(kept_rows(store, &keeps).await, admitted(&all, &keeps));
+            keep_zone_rows(&rec)
+        };
+        let skipped = (ROWS - 2 * ZONE_ROWS) as u64;
+        let zone = ZONE_ROWS as u64;
+        assert_eq!(off, (skipped, 0, 2 * zone), "{residency}: zones off");
+        let (_, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(
+            keep_zone_rows(&rec),
+            (skipped, zone, zone),
+            "{residency}: zones on"
+        );
+    }
+}
+
+/// In memory, a keep after a keep classes the zones its id list reaches:
+/// the predicate's keep leaves every other row, in no zone settled; the
+/// object range then skips the zones its codes miss, between the ids, and
+/// takes the zone it fills, testing no row.
+#[tokio::test]
+async fn a_keep_after_a_keep_skips_and_takes_zones() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in stores.iter().filter(|(name, _)| in_memory(name)) {
+        let all = row_list(store).await;
+        let keeps = [
+            (QuadColumn::P, Keep::set([all[0][1]])),
+            (
+                QuadColumn::O,
+                Keep::range(object(store, 2).await..object(store, 4).await),
+            ),
+        ];
+        let (rows, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(rows, admitted(&all, &keeps), "{residency}: rows");
+        let half = (ZONE_ROWS / 2) as u64;
+        assert_eq!(
+            keep_zones(&rec),
+            [((ROWS / 2) as u64 - half, half, 0)],
+            "{residency}: the passes"
+        );
+    }
+}
+
+/// In memory, a keep over no more than a zone's rows classes no zone: the
+/// subject range searched to rows `100..5_100`, then an object kept by a
+/// plain pass.
+#[tokio::test]
+async fn a_keep_over_a_zone_or_less_classes_no_zone() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in stores.iter().filter(|(name, _)| in_memory(name)) {
+        let all = row_list(store).await;
+        let keeps = [
+            (QuadColumn::S, Keep::range(all[100][0]..all[5_100][0])),
+            (QuadColumn::O, objects(store, &[0]).await),
+        ];
+        let (rows, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(rows, all[100..OBJECT_ROWS], "{residency}: rows");
+        assert!(keep_zones(&rec).is_empty(), "{residency}: no zone classed");
+    }
+}
+
+/// A window over a probe whose keep its zones settle holds the rows of the
+/// whole kept match from its offset, and a capped count counts them, in
+/// every residency.
+#[tokio::test]
+async fn windows_over_zoned_keeps_are_slices_of_the_whole_match() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let pattern = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
+        let keep = (QuadColumn::O, objects(store, &[2, 3, 5]).await);
+        let probe = pattern.clone().keep(keep.0, keep.1.clone());
+        let (whole, _) = zones_agree(residency, || probe_rows(store, &probe)).await;
+        assert_eq!(
+            whole,
+            admitted(&all, &[(QuadColumn::P, Keep::set([all[0][1]])), keep])
+        );
+        let n = whole.len();
+        assert_eq!(n, (ZONE_ROWS + OBJECT_ROWS) / 2, "{residency}: kept rows");
+        for (offset, limit) in [(0, 1), (5, 100), (n - 3, 10), (0, n)] {
+            let what = format!("{residency}: offset {offset}, limit {limit}");
+            let windowed = probe.clone().window(offset, Some(limit));
+            let slice = &whole[offset..(offset + limit).min(n)];
+            let (rows, _) = zones_agree(&what, || probe_rows(store, &windowed)).await;
+            assert_eq!(rows, slice, "{what}: rows");
+            let (count, _) = zones_agree(&what, || async {
+                store.count_probe(&windowed).await.unwrap()
+            })
+            .await;
+            assert_eq!(count, slice.len(), "{what}: count");
+        }
+    }
+}

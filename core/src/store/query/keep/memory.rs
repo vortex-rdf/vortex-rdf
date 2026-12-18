@@ -18,6 +18,7 @@ use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
 use super::cost::{Declined, KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
+use super::zones::keep_zone_set;
 use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
 use crate::error::Result;
@@ -32,6 +33,7 @@ use crate::store::view::selection::{
     RowSelection, SCATTERED_POINT_READ_MAX_ROWS, SelectedRows, ViewSelection,
 };
 use crate::store::{MemoryBase, VortexRdfStore};
+use crate::zone_stats::zone_set::ZoneSet;
 
 impl VortexRdfStore {
     /// The in-memory backend of [`keep`](Self::keep), `memory` the view's
@@ -55,7 +57,12 @@ impl VortexRdfStore {
             return Ok(kept);
         }
         let t = debug::timer();
-        let MemoryBase { base, probes, .. } = memory;
+        let MemoryBase {
+            base,
+            probes,
+            zones,
+            ..
+        } = memory;
         let base_len = base.len();
         let struct_arr = into_struct_array(base.clone())?;
         // A pending view's deferred ids (or its compare) are needed now: the
@@ -91,9 +98,17 @@ impl VortexRdfStore {
                 narrowed
             }
             None => {
-                let test = keep.test(selection.len(base_len));
-                let narrowed =
-                    Self::keep_by_pass(&struct_arr, base, probes, &selection, column, &test)?;
+                let rows = selection.len(base_len);
+                let zones = keep_zone_set(zones.of_column(column.name()).cloned(), keep, rows);
+                let narrowed = Self::keep_by_zones(
+                    &struct_arr,
+                    base,
+                    probes,
+                    &selection,
+                    column,
+                    &keep.test(rows),
+                    zones.as_ref(),
+                )?;
                 debug::step!(
                     t,
                     "[keep] {:?} narrowed by a pass over {} selected rows",
@@ -205,29 +220,49 @@ impl VortexRdfStore {
         reach: usize,
     ) -> Result<Self> {
         let t = debug::timer();
-        let MemoryBase { base, probes, .. } = memory;
+        let MemoryBase {
+            base,
+            probes,
+            zones,
+            ..
+        } = memory;
         let base_len = base.len();
         let struct_arr = into_struct_array(base.clone())?;
-        let tests = |rows: usize| -> Vec<(QuadColumn, KeepTest)> {
+        // Each keep's test and zone checks, for a walk over `rows` rows.
+        let tests = |rows: usize| -> Vec<(QuadColumn, KeepTest, Option<ZoneSet>)> {
             passes
                 .iter()
-                .map(|(column, keep)| (*column, keep.test(rows)))
+                .map(|(column, keep)| {
+                    let column_zones = zones.of_column(column.name()).cloned();
+                    let zones = keep_zone_set(column_zones, keep, rows);
+                    (*column, keep.test(rows), zones)
+                })
                 .collect()
         };
         let mut ids: Vec<RowId> = Vec::new();
         // A part of the walk narrowed by every keep in order, its kept rows
         // pushed: whether the pass goes on.
-        let mut pass = |tests: &[(QuadColumn, KeepTest)], part: RowSelection| -> Result<bool> {
+        let mut pass = |tests: &[(QuadColumn, KeepTest, Option<ZoneSet>)],
+                        part: RowSelection|
+         -> Result<bool> {
             if part.is_empty(base_len) {
                 return Ok(true);
             }
             observe!(KeepPassPart(part.len(base_len)));
             let mut kept = part;
-            for (column, test) in tests {
+            for (column, test, zones) in tests {
                 if kept.is_empty(base_len) {
                     break;
                 }
-                kept = Self::keep_by_pass(&struct_arr, base, probes, &kept, *column, test)?;
+                kept = Self::keep_by_zones(
+                    &struct_arr,
+                    base,
+                    probes,
+                    &kept,
+                    *column,
+                    test,
+                    zones.as_ref(),
+                )?;
             }
             extend_rows(&mut ids, &kept, base_len);
             Ok(ids.len() < reach)
@@ -344,7 +379,7 @@ impl VortexRdfStore {
     /// canonical primitive when one is materialized, else through its cached
     /// probe a piece at a time ([`keep_by_pieces`]); a column neither serves
     /// is decoded for the selected rows only.
-    fn keep_by_pass(
+    pub(super) fn keep_by_pass(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
         probes: &StructProbes,

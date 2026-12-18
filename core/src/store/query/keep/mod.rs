@@ -28,6 +28,7 @@ mod file;
 mod memory;
 mod sorted;
 mod subjects;
+mod zones;
 
 pub(in crate::store::query) use sorted::SortedColumn;
 

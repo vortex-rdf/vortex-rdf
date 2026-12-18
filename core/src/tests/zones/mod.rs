@@ -3,8 +3,8 @@
 //! reads they decide: located runs (`located`), the in-memory residual
 //! (`residual`, `pending_residual`, `bounds`), index runs checked inside
 //! their component (`component_runs`, `component_zones`), reference
-//! indexes' graph column (`reference_graphs`), file counts (`file_counts`)
-//! and the recorded graphs (`value_counts`).
+//! indexes' graph column (`reference_graphs`), file counts (`file_counts`),
+//! the recorded graphs (`value_counts`) and the keep passes (`keeps`).
 //!
 //! The layer: the zone-quads stores ([`Graphs`], [`zone_quads`],
 //! [`zone_stores`]) and their files, each [`ZoneFile`] written once per
@@ -65,6 +65,7 @@ mod bounds;
 mod component_runs;
 mod component_zones;
 mod file_counts;
+mod keeps;
 mod located;
 mod pending_residual;
 mod reference_graphs;

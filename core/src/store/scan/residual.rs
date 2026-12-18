@@ -773,11 +773,7 @@ fn every_eq(eqs: usize) -> u32 {
 /// The base rows from a selection's first to its last, `None` for a
 /// selection of no row.
 fn span(rows: &SelectedRows<'_>) -> Option<Range<u64>> {
-    match rows {
-        SelectedRows::Run(run) if !run.is_empty() => Some(run.start as u64..run.end as u64),
-        SelectedRows::Ids(ids) => Some(*ids.first()?..*ids.last()? + 1),
-        SelectedRows::Run(_) => None,
-    }
+    rows.span()
 }
 
 /// The selected rows within `run`, as a selection of their own.
