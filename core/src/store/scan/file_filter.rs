@@ -17,7 +17,7 @@ use vortex_mask::{AllOr, Mask};
 use vortex_scan::selection::Selection;
 
 use crate::error::{Result, VortexRdfError};
-use crate::io::read::{available_parallelism, spawned_splits};
+use crate::io::read::{available_parallelism, ramped_splits, spawned_splits};
 use crate::observe::observe;
 use crate::store::indexes::StoreTable;
 #[cfg(test)]
@@ -445,12 +445,16 @@ pub(crate) type ChunkTest =
 /// where the filter and the tests before it kept rows, and no id list of
 /// the filter's own matches is built. The tests run on the values, never as
 /// expressions bound into the file's readers. The splits answer in file
-/// order. Without a reach every split is evaluated, spawned onto the
-/// runtime's workers from two up, as [`map_filter_splits`] spawns its own.
-/// With one, the pass is the early-exit fold [`fold_filter_splits_ordered`]
-/// is: it stops at the split that brings the kept rows to `reach`, evaluated
-/// in [`growing_pieces`] where the first piece alone could hold them
-/// ([`cut_into_pieces`]), on the row-scan driver with a few in flight; a
+/// order, their evaluations spawned onto the runtime's workers from two up,
+/// as [`map_filter_splits`] spawns its own, [`split_window`] in flight.
+/// Without a reach every split is evaluated. With one, the pass stops at
+/// the split that brings the kept rows to `reach`, as the early-exit fold
+/// [`fold_filter_splits_ordered`] does, evaluated in [`growing_pieces`]
+/// where the first piece alone could hold them ([`cut_into_pieces`]); it
+/// starts with as many in flight as the workers run at once and doubles
+/// them after each split that leaves it short, up to the whole pass's
+/// window ([`ramped_splits`]), so it reads little past the split it stops
+/// at, and a pass its rows never fill runs as fast as the whole pass. A
 /// reach of no row reads nothing.
 pub(crate) async fn kept_file_rows(
     file: &NativeStoreFile,
@@ -464,7 +468,6 @@ pub(crate) async fn kept_file_rows(
     }
     let bounded = reach != usize::MAX;
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
-    let splits = ranges.len();
     let ranges: Vec<Range<u64>> = if bounded && cut_into_pieces(reach) {
         growing_pieces(ranges, FIRST_PIECE_ROWS as u64)
             .map(|(_, piece)| piece)
@@ -519,21 +522,13 @@ pub(crate) async fn kept_file_rows(
         .collect();
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, tests.len());
-    let (driver, in_flight) = if bounded {
-        (
-            ScanDriver::for_row_scan(splits),
-            available_parallelism().max(2),
-        )
+    let spawn = ScanDriver::for_filter_evaluation(tasks.len()) == ScanDriver::Spawned;
+    let first = if bounded {
+        available_parallelism().max(2)
     } else {
-        (
-            ScanDriver::for_filter_evaluation(tasks.len()),
-            split_window(),
-        )
+        split_window()
     };
-    let mut results = match driver {
-        ScanDriver::Inline => stream::iter(tasks).buffered(in_flight).left_stream(),
-        ScanDriver::Spawned => spawned_splits(tasks, in_flight).right_stream(),
-    };
+    let mut results = ramped_splits(tasks, spawn, first, split_window());
     let mut ids = Vec::new();
     while let Some(result) = results.next().await {
         let (mask, range) = result?;

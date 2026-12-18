@@ -274,6 +274,56 @@ async fn a_kept_window_searches_or_locates_a_sorted_keep_beside_its_pass() {
     }
 }
 
+/// The evaluations spawned before the first a fold took, and the most in
+/// flight at once, of the events `rec` saw since its last take.
+fn spawned_in_flight(rec: &mut Recorder) -> (usize, usize) {
+    let (mut spawned, mut consumed, mut first, mut most) = (0, 0, None, 0);
+    for event in rec.take() {
+        match event {
+            Event::SplitSpawned => spawned += 1,
+            Event::SplitConsumed(_) => {
+                first.get_or_insert(spawned);
+                consumed += 1;
+            }
+            _ => continue,
+        }
+        most = most.max(spawned - consumed);
+    }
+    (first.unwrap_or(spawned), most)
+}
+
+/// On file a window or a capped count over a kept pass spawns its pieces'
+/// evaluations onto the workers, as many in flight at first as the workers
+/// run at once, then twice as many after each piece that leaves its rows
+/// short, up to a whole pass's window: over a file of 1,024-row splits, ten
+/// of `p0`'s rows kept to the dense objects, which the first split holds,
+/// spawn only the first ones, and a window its kept rows never fill reaches
+/// a whole pass's window.
+#[tokio::test]
+async fn a_kept_window_on_file_widens_its_evaluations_in_flight_until_it_fills() {
+    use crate::io::read::available_parallelism;
+    use crate::store::scan::file_scans::split_window;
+
+    let (_dir, path) = write_chunked_store_file(&kept_quads(), 1_024).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let splits = ROWS.div_ceil(1_024);
+    assert_eq!(open_mapped(&path).await.splits().unwrap().len(), splits);
+    let stores = vec![("on file", store)];
+    let (store, probe, whole) = kept_case(&stores, "on file", "b:").await;
+    let first = available_parallelism().max(2).min(splits);
+    let mut rec = Recorder::start();
+    let ten = probe.clone().window(0, Some(10));
+    assert_eq!(probe_rows(store, &ten).await, &whole[..10], "ten rows");
+    assert_eq!(spawned_in_flight(&mut rec), (first, first), "ten rows");
+    let past = probe.window(0, Some(whole.len() + 1));
+    assert_eq!(probe_rows(store, &past).await, whole, "past the last row");
+    assert_eq!(
+        spawned_in_flight(&mut rec),
+        (first, split_window().min(splits)),
+        "past the last row"
+    );
+}
+
 /// The rows of each residual piece `rec` saw compared since its last take,
 /// and those of each part a probe's keep pass tested, in order.
 fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
