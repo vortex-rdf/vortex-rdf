@@ -274,7 +274,7 @@ it.
 [`DEFAULT_FAN_IN`](../core/src/store/builders/mod.rs#L61) (128) runs at once,
 so a build holds at most 128 runs open for reading, whatever its size, well
 under the common open-file limits. A build that spilled more pre-merges first
-([`pre_merge`](../core/src/store/builders/runs/mod.rs#L357)): each pass merges
+([`pre_merge`](../core/src/store/builders/runs/mod.rs#L360)): each pass merges
 the oldest runs into one, 128 or just enough to leave 128, and deletes them.
 The quad runs pass right after the freeze
 ([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L198)), into
@@ -298,7 +298,7 @@ first merge runs to completion
 row ids are only known as the merge assigns them, and an index child is a
 *globally* sorted table over those ids, so it needs a second external sort.
 Each merged quad's ranks are pushed into one spiller per requested family
-([`EntrySpiller`](../core/src/store/builders/runs/entries.rs#L162)), each spilling its
+([`EntrySpiller`](../core/src/store/builders/runs/entries.rs#L170)), each spilling its
 own sorted runs:
 
 | Family | Spilled entry | Run files |
