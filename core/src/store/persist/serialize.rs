@@ -51,6 +51,7 @@ impl BuiltArray {
             components,
             quads_sorted,
             dict: dict.map(crate::store::builders::BuiltDict::Resident),
+            write_concurrency: None,
         })
     }
 }

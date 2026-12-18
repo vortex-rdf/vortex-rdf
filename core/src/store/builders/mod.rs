@@ -150,6 +150,13 @@ pub(crate) struct BuiltStream {
     /// The Dictionary layout's terms: the `dictionary` child, or the
     /// dictionary of the [`BuiltArray`] the stream is materialized into.
     pub(crate) dict: Option<BuiltDict>,
+    /// The chunks each column pipeline of the writer compresses at once, and
+    /// the root chunks it takes ahead of the quad table held at
+    /// [`ROOT_CHUNKS_AHEAD`](crate::io::container::gate::ROOT_CHUNKS_AHEAD):
+    /// a build's, sized to its memory budget's writer share
+    /// (`MemoryPlan::write_concurrency`). `None`, a store's parts, writes as
+    /// Vortex does by default: a chunk a core, nothing held back.
+    pub(crate) write_concurrency: Option<std::num::NonZeroUsize>,
 }
 
 /// The Dictionary layout's term dictionary as a build hands it on: in

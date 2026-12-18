@@ -148,6 +148,13 @@ override_hook! {
     /// which has no out-of-core build.
     TERM_SHARE: u64, forced_term_share, ForcedTermShare, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
+    /// While alive, every out-of-core build on this thread sizes its store
+    /// writer's concurrency for `cores` cores in place of the machine's
+    /// (`MemoryPlan::write_concurrency`), so a test on four cores sees the
+    /// concurrency a 64-core machine writes at. Not built for
+    /// wasm32-unknown-unknown, which has no out-of-core build.
+    CORES: usize, forced_cores, ForcedCores, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
     /// While alive, every indexed build on this thread numbers its rows from
     /// `base` instead of 0 (row id = `base` + row) and every reader on this
     /// thread maps a row id back to its row by taking `base` off again. A

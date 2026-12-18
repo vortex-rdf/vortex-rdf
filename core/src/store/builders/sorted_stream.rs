@@ -409,6 +409,7 @@ pub(crate) async fn build_chunk_stream(
         components,
         quads_sorted: true,
         dict,
+        write_concurrency: Some(plan.write_concurrency()),
     })
 }
 

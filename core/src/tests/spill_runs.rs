@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::store::builders::runs::RankWidth;
-use crate::store::builders::{BuildSizes, DEFAULT_FAN_IN, sorted_stream};
-use crate::store::test_hooks::ForcedRankWidth;
+use crate::store::builders::{BuildSizes, BuiltStream, DEFAULT_FAN_IN, sorted_stream};
+use crate::store::test_hooks::{ForcedCores, ForcedRankWidth};
 
 /// 60 distinct quads, each pushed twice: quad `i` comes again right after
 /// quad `i + 1`'s first push, so a repeat meets its first push in the same
@@ -73,6 +73,83 @@ pub(super) async fn store_bytes_from(
         .await
         .unwrap();
     bytes
+}
+
+/// A build writes the same store whatever the cores its writer's
+/// concurrency is sized for, under every layout and index set: one chunk in
+/// compression a column (one core), as many as the default budget's writer
+/// share holds (64 cores), or this machine's count; and that is the store
+/// Vortex's default write makes of the same build, a chunk a core with no
+/// root chunks held back. Chunks of eight quads put seven through the gate
+/// of the root chunks, which lets two out at a time.
+#[tokio::test]
+async fn concurrency_leaves_the_file_unchanged() {
+    let sizes = BuildSizes {
+        chunk_rows: 8,
+        ..BuildSizes::DEFAULT
+    };
+    let build = |layout, indexes| {
+        sorted_stream::build_chunk_stream(
+            Box::new(quad_stream(spill_quads())),
+            layout,
+            indexes,
+            sizes,
+            None,
+        )
+    };
+    for layout in LAYOUTS {
+        for indexes in index_sets() {
+            let want = store_bytes(spill_quads(), layout, indexes.clone(), sizes).await;
+            for cores in [64, 1] {
+                let _cores = ForcedCores::set(cores);
+                let got = store_bytes(spill_quads(), layout, indexes.clone(), sizes).await;
+                assert!(got == want, "{layout:?} {indexes:?} on {cores} cores");
+            }
+            let built = build(layout, indexes.clone()).await.unwrap();
+            assert!(built.write_concurrency.is_some(), "a build sizes its write");
+            let stock = BuiltStream {
+                write_concurrency: None,
+                ..built
+            };
+            let mut bytes = Vec::new();
+            crate::io::write::built_stream_to_vortex_writer(stock, &mut bytes)
+                .await
+                .unwrap();
+            assert!(
+                bytes == want,
+                "{layout:?} {indexes:?} written as by default"
+            );
+        }
+    }
+}
+
+/// A build's write takes its root chunks through the gate: each of the
+/// quad table's chunks (eight quads a chunk, eight chunks) takes a permit,
+/// and never more than two are out ahead of the quad table, under every
+/// layout.
+#[tokio::test]
+async fn a_builds_write_holds_its_root_chunks_at_the_gate() {
+    use crate::io::container::gate::ROOT_CHUNKS_AHEAD;
+
+    let sizes = BuildSizes {
+        chunk_rows: 8,
+        ..BuildSizes::DEFAULT
+    };
+    for layout in LAYOUTS {
+        let rec = Recorder::start();
+        store_bytes(spill_quads(), layout, Vec::new(), sizes).await;
+        let out: Vec<usize> = (rec.events().iter())
+            .filter_map(|event| match event {
+                Event::RootChunkOut { out } => Some(*out),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(out.len(), 8, "{layout:?}: a permit a chunk");
+        assert!(
+            out.iter().all(|&n| n <= ROOT_CHUNKS_AHEAD),
+            "{layout:?}: {out:?} out at once"
+        );
+    }
 }
 
 /// A build that spills (24 runs of five quads, 12 of each index family)

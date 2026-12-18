@@ -55,6 +55,9 @@ pub(crate) enum Event {
     /// A block of a build's terms read from its block store
     /// (`builders::batches::blocks`).
     BlockRead,
+    /// A root chunk let out of a build's gate, `out` chunks now out ahead
+    /// of the quad table (`io::container::gate`).
+    RootChunkOut { out: usize },
     /// A term copied into a build's interner, on its first sight.
     TermInterned,
     /// An untouched file-backed store's bytes copied as they are.

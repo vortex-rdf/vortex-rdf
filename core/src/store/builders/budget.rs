@@ -8,15 +8,19 @@
 //! merges' read buffers, the FSST training sample, one dictionary window
 //! (the dictionary layout) or the block store's cache (the string layouts),
 //! the root chunks the writer holds, and the writer's share of the budget,
-//! an eighth of it. The zone maps the writer keeps of the quads seen so far
-//! come out of the term share too, so it shrinks a little as quads arrive.
-//! The parts are estimates of what each buffer holds at its fullest.
+//! an eighth of it, which sets how many chunks each of the writer's column
+//! pipelines compresses at once ([`MemoryPlan::write_concurrency`]). The zone
+//! maps the writer keeps of the quads seen so far come out of the term share
+//! too, so it shrinks a little as quads arrive. The parts are estimates of
+//! what each buffer holds at its fullest.
 
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 
 use super::BuildSizes;
 use super::runs::{CopyEntry, RefEntry};
 use crate::error::{Result, VortexRdfError};
+use crate::io::container::gate::ROOT_CHUNKS_AHEAD;
 use crate::store::indexes::{IndexType, copy, reference};
 use crate::store::layouts::LayoutStrategy;
 use crate::store::layouts::dictionary::sample::{SAMPLE_BYTES, SAMPLE_TERMS};
@@ -64,10 +68,8 @@ const WINDOW_BYTES: u64 = 16 << 20;
 /// batches spells its ranks back into terms: one, of fixed size.
 pub(crate) const BLOCK_CACHE_BYTES: usize = 8 << 20;
 
-/// Root chunks the writer takes ahead of the quad table's compression.
-pub(crate) const ROOT_CHUNKS_AHEAD: usize = 2;
-
-/// Root chunks held beside those: the one the merge is cutting and the one
+/// Root chunks held beside the ones the writer takes ahead
+/// ([`ROOT_CHUNKS_AHEAD`]): the one the merge is cutting and the one
 /// being compressed.
 const ROOT_CHUNKS_BESIDE: u64 = 2;
 
@@ -81,6 +83,14 @@ const STRING_CELL_BYTES: u64 = 96;
 /// The writer's share of the budget is this fraction of it: its column
 /// pipelines' compression in flight.
 const WRITER_SHARE_DIVISOR: u64 = 8;
+
+/// What a column pipeline holds for each chunk it compresses at once: the
+/// chunk coalesced to 1 MiB, its canonical form and its compression.
+const PER_TASK_BYTES: u64 = 4 << 20;
+
+/// What a column pipeline buffers beside its chunks in compression: the
+/// compressed chunks it holds until 2 MiB of them are written together.
+const COLUMN_BUFFER_BYTES: u64 = 2 << 20;
 
 /// The zone record of a code or row-id column: its bounds and counts.
 const CODE_ZONE_BYTES: u64 = 48;
@@ -145,8 +155,10 @@ pub(crate) struct MemoryPlan {
     budget: u64,
     /// The reserve's parts that do not grow with the budget.
     buffers: u64,
+    /// The columns of the widest table the writer holds at once.
+    columns: u64,
     /// The zone-map bytes each zone of quads takes: a zone record of each
-    /// column of the widest table the writer holds at once.
+    /// of those columns.
     zone_bytes: u64,
 }
 
@@ -159,10 +171,12 @@ impl MemoryPlan {
         indexes: &[IndexType],
         sizes: BuildSizes,
     ) -> Result<Self> {
+        let columns = widest_table_columns(layout, indexes);
         let plan = Self {
             budget: sizes.memory,
             buffers: buffers(layout, indexes, sizes),
-            zone_bytes: zone_columns(layout, indexes) * zone_record(layout),
+            columns,
+            zone_bytes: columns * zone_record(layout),
         };
         let floor = Self {
             budget: plan.minimum(),
@@ -217,6 +231,29 @@ impl MemoryPlan {
             .saturating_sub(zones)
             .max(MIN_TERM_SHARE)
     }
+
+    /// The chunks each of the store writer's column pipelines compresses at
+    /// once: as many as the writer's share holds for every column of the
+    /// widest table, each column also buffering [`COLUMN_BUFFER_BYTES`] and
+    /// each chunk taking [`PER_TASK_BYTES`]; at least one, and at most one a
+    /// core (a `ForcedCores` on this thread counts the cores instead).
+    pub(crate) fn write_concurrency(&self) -> NonZeroUsize {
+        let column_share = self.budget / WRITER_SHARE_DIVISOR / self.columns;
+        let chunks = column_share.saturating_sub(COLUMN_BUFFER_BYTES) / PER_TASK_BYTES;
+        let chunks = usize::try_from(chunks).unwrap_or(usize::MAX).min(cores());
+        NonZeroUsize::new(chunks).unwrap_or(NonZeroUsize::MIN)
+    }
+}
+
+/// The cores the writer's column pipelines run on, as Vortex counts them
+/// (`std::thread::available_parallelism`), or a `ForcedCores` on this
+/// thread.
+fn cores() -> usize {
+    #[cfg(test)]
+    if let Some(cores) = crate::store::test_hooks::forced_cores() {
+        return cores;
+    }
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
 /// The reserve's parts that do not grow with the budget, for a build of
@@ -251,8 +288,9 @@ fn buffers(layout: LayoutStrategy, indexes: &[IndexType], sizes: BuildSizes) -> 
 
 /// The columns of the widest table the writer holds at once, the quad
 /// table's or a requested index's child's: the writer takes them one at a
-/// time, each keeping its zone maps until it is written.
-fn zone_columns(layout: LayoutStrategy, indexes: &[IndexType]) -> u64 {
+/// time, each keeping its zone maps until it is written and compressing all
+/// of its columns at once.
+fn widest_table_columns(layout: LayoutStrategy, indexes: &[IndexType]) -> u64 {
     let child = |index: &IndexType| match index {
         IndexType::SecondaryByReference => reference::GRAPH_CHILD_COLUMNS.len(),
         IndexType::SecondaryByCopy => copy::CHILD_COLUMNS.len(),
@@ -275,7 +313,7 @@ fn zone_record(layout: LayoutStrategy) -> u64 {
 mod tests {
     use super::*;
     use crate::store::indexes::ALL_INDEX_TYPES;
-    use crate::store::test_hooks::ForcedTermShare;
+    use crate::store::test_hooks::{ForcedCores, ForcedTermShare};
 
     /// Spellings a person plausibly types that are not a byte count: a
     /// word, a sign, an unknown or two-letter suffix, nothing, a fraction,
@@ -502,5 +540,36 @@ mod tests {
         let _forced = ForcedTermShare::set(500);
         assert_eq!(codes.term_share(0), 500);
         assert_eq!(codes.term_share(u64::MAX), 500);
+    }
+
+    /// On 64 cores the writer's concurrency fills the writer's share and no
+    /// more: under every layout and index set, at the default budget and at
+    /// the floor, every column of the widest table compresses `c` chunks of
+    /// 4 MiB beside its 2 MiB buffer within an eighth of the budget (one
+    /// chunk a column even where that does not fit), and one more chunk a
+    /// column would not fit. Four code columns under the default budget
+    /// take seven chunks each (32 MiB a column); two cores take two.
+    #[test]
+    fn the_writer_share_holds_every_pipeline_on_64_cores() {
+        let cores = ForcedCores::set(64);
+        for (layout, indexes) in builds() {
+            let columns = widest_table_columns(layout, &indexes);
+            for memory in [DEFAULT_BUILD_MEMORY, plan(layout, &indexes).minimum()] {
+                let share = memory / 8;
+                let held = |chunks: u64| columns * (chunks * (4 << 20) + (2 << 20));
+                let c = MemoryPlan::new(layout, &indexes, sizes(memory))
+                    .unwrap()
+                    .write_concurrency()
+                    .get() as u64;
+                let build = format!("{layout:?} {indexes:?} under {memory}: {c} chunks");
+                assert!(c == 1 || held(c) <= share, "{build} overflow the share");
+                assert!(c == 64 || held(c + 1) > share, "{build} leave room");
+            }
+        }
+        let codes = plan(LayoutStrategy::Dictionary, &[]);
+        assert_eq!(codes.write_concurrency().get(), 7);
+        drop(cores);
+        let _two = ForcedCores::set(2);
+        assert_eq!(codes.write_concurrency().get(), 2);
     }
 }
