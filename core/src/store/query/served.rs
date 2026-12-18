@@ -12,7 +12,6 @@
 
 mod keep;
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
@@ -27,7 +26,7 @@ use crate::store::array::batch_ranges;
 use crate::store::array::bool_array_to_mask;
 #[cfg(feature = "file-io")]
 use crate::store::indexes::FileServePlan;
-use crate::store::indexes::{InMemoryServePlan, LazyRowIds, ServedKeys, ServedRows, ServedSpan};
+use crate::store::indexes::{InMemoryServePlan, ServedKeys, ServedRows, ServedSpan};
 use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::query::keep::SortedColumn;
 use crate::store::scan::residual::mask_for;
@@ -135,22 +134,6 @@ impl<'a> Served<'a> {
             #[cfg(feature = "file-io")]
             Backend::File { plan, .. } => plan.located_span().await?,
         })
-    }
-
-    /// The view's rows inside `runs` (ascending runs of the index inside
-    /// `span`, the rows the view covers), in the index's order: as `span`
-    /// keeps them where no row id need be read
-    /// ([`in_runs`](ServedSpan::in_runs)), else the runs' rows listed beside
-    /// the base row ids the plans read there (their `runs_rows`).
-    async fn rows_in_runs(&self, span: &ServedSpan, runs: &[Range<u64>]) -> Result<ServedSpan> {
-        if let Some(rows) = span.in_runs(runs) {
-            return Ok(rows);
-        }
-        Ok(ServedSpan::Kept(Arc::new(match &self.backend {
-            Backend::Memory { plan, .. } => plan.runs_rows(runs)?,
-            #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => plan.runs_rows(&base.file, runs).await?,
-        })))
     }
 
     /// The index's `column`, searched through its cached probes: the
@@ -275,12 +258,14 @@ impl<'a> Served<'a> {
             Backend::Memory { memory, plan } => {
                 if let Some(codes) = memory.base_code_primitive(column) {
                     let codes = codes.as_slice::<TermCode>();
-                    return Ok(Some(plan.kept_rows(|_, rid| admits(codes[rid as usize]))?));
+                    return Ok(Some(
+                        plan.kept_rows(|_, _, rid| admits(codes[rid as usize]))?,
+                    ));
                 }
                 let Some(codes) = plan.component_probe(column.name()) else {
                     return Ok(None);
                 };
-                Ok(Some(plan.kept_rows(|position, _| {
+                Ok(Some(plan.kept_rows(|_, position, _| {
                     admits(codes.value_at(position as usize))
                 })?))
             }
@@ -294,16 +279,15 @@ impl<'a> Served<'a> {
 
     /// The view narrowed to `rows` (some of its rows), served: its plan over
     /// the span they cover, its ids theirs in the index's order (a range's
-    /// its plan's, read off those rows of the rid column alone: in memory
-    /// at once, on file on first need).
+    /// or runs' read off those rows of the rid column alone on first need,
+    /// so a count of them reads none).
     // Inlined, so a narrowing of a view known to be in memory (its windows)
     // builds the view in place, the file arm left out.
     #[inline(always)]
     fn narrowed(&self, rows: ServedSpan) -> Result<QuadsSource> {
         match &self.backend {
             Backend::Memory { memory, plan } => {
-                let (span, ids) = rows
-                    .with_ids(|range| Ok(LazyRowIds::from_unsorted_ids(plan.range_rids(range)?)))?;
+                let (span, ids) = rows.with_ids(|runs| Ok(plan.ids_of(runs)))?;
                 let plan = Some(plan.with_span(span));
                 Ok(self
                     .quads
@@ -314,7 +298,7 @@ impl<'a> Served<'a> {
             // reads by id.
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => {
-                let (span, ids) = rows.with_ids(|range| Ok(plan.range_ids(&base.file, range)))?;
+                let (span, ids) = rows.with_ids(|runs| Ok(plan.runs_ids(&base.file, runs)))?;
                 let (filter, plan) = (base.filter.clone(), Some(plan.with_span(span)));
                 Ok(self
                     .quads

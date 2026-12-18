@@ -561,8 +561,8 @@ fn rids_decoded(rec: &Recorder) -> usize {
     })
 }
 
-/// The `rid` rows of in-memory index components `rec` saw read through their
-/// probes.
+/// The `rid` rows of index components `rec` saw a served view's narrowings
+/// read at their rows.
 fn rids_read(rec: &Recorder) -> usize {
     rec.rows(|e| match e {
         Event::RidsRead(rows) => Some(*rows),

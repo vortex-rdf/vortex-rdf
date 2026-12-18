@@ -206,23 +206,22 @@ fn big_run_quads() -> Vec<Quad> {
         .collect()
 }
 
-/// An in-memory narrowing of a served view lists the ids of the rows it
-/// keeps alone, read off its component's rid column at those rows, and
-/// decodes none of its run's: a searched keep of one run within the
-/// point-read cap and of one past it, of several runs and of a range, a
-/// window, and a pass over a window, each of a view matched afresh. Built in
-/// memory and read into memory, each holds the rows brute force keeps.
+/// A narrowing of a served view (a keep of one run within the point-read
+/// cap or past it, of several runs or of a range, a window, a window or keep
+/// of those) reads none of its rows' ids: its count is its runs' rows, its
+/// ids read only when a read asks for them, at those rows alone, never its
+/// run's whole; a pass over a window reads the window's ids at most. Each of
+/// a view matched afresh, whose run no read has decoded; in memory and on
+/// file, each holds the rows brute force keeps.
 #[tokio::test]
-async fn in_memory_narrowings_read_only_their_rows_ids() {
+async fn narrowings_read_their_rows_ids_only_when_read() {
     let quads = big_run_quads();
     let indexes = vec![IndexType::SecondaryByCopy];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
-    for (residency, store) in stores.iter().filter(|(name, _)| *name != "on file") {
-        // A view matched afresh, whose run's ids no read has decoded.
+    for (residency, store) in &stores {
         let big = iri("big");
         let view = || matched_view(store, None, Some(&big), None, None);
         let want = posg(base_ordered_codes(&view().await).await);
-        assert_eq!(want.len(), 8_000, "{residency}");
         let objects = objects_of(&want);
         let rows_of = |code: TermCode| want.iter().filter(|r| r[2] == code).count();
         let within = objects.iter().copied().find(|&o| rows_of(o) == 500);
@@ -234,71 +233,74 @@ async fn in_memory_narrowings_read_only_their_rows_ids() {
         let (Some(within), [one, two, ..]) = (within, past.as_slice()) else {
             panic!("{residency}: one object within the cap, three past it");
         };
-        let window = || async { view().await.window(600, 3_000).await.unwrap() };
-        let cases = [
-            (
-                "one run within the cap",
-                view().await,
-                Keep::set([within]),
-                want.clone(),
-            ),
-            (
-                "one run past the cap",
-                view().await,
-                Keep::set([*one]),
-                want.clone(),
-            ),
-            (
-                "two runs",
-                view().await,
-                Keep::set([within, *two]),
-                want.clone(),
-            ),
-            (
-                "a range",
-                view().await,
-                Keep::range(*one..*two + 1),
-                want.clone(),
-            ),
+        let kept = |rows: &[[TermCode; 4]], keep: &Keep| -> Vec<[TermCode; 4]> {
+            rows.iter().copied().filter(|r| keep.admits(r[2])).collect()
+        };
+        let (pair, wide) = (Keep::set([within, *two]), Keep::set([within, *one, *two]));
+        let narrowings: Vec<(&str, Vec<[TermCode; 4]>)> = vec![
+            ("one run within the cap", kept(&want, &Keep::set([within]))),
+            ("one run past the cap", kept(&want, &Keep::set([*one]))),
+            ("two runs", kept(&want, &pair)),
+            ("a range", kept(&want, &Keep::range(*one..*two + 1))),
+            ("a window", want[600..3_600].to_vec()),
             (
                 "a window's run",
-                window().await,
-                Keep::set([*one]),
-                want[600..3_600].to_vec(),
+                kept(&want[600..3_600], &Keep::set([*one])),
             ),
+            (
+                "a window of two runs",
+                kept(&want, &pair)[100..2_100].to_vec(),
+            ),
+            ("a keep of three runs", kept(&kept(&want, &wide), &pair)),
         ];
-        for (shape, narrowed, keep, rows) in cases {
+        for (shape, expected) in narrowings {
             let tag = format!("{residency}, {shape}");
-            let expected: Vec<_> = rows.iter().copied().filter(|r| keep.admits(r[2])).collect();
+            let view = view().await;
+            let located = view.debug_located_rid_reads();
             let rec = Recorder::start();
-            let kept = narrowed.keep(QuadColumn::O, &keep).await.unwrap();
+            let narrowed = match shape {
+                "one run within the cap" => view.keep(QuadColumn::O, &Keep::set([within])).await,
+                "one run past the cap" => view.keep(QuadColumn::O, &Keep::set([*one])).await,
+                "two runs" => view.keep(QuadColumn::O, &pair).await,
+                "a range" => view.keep(QuadColumn::O, &Keep::range(*one..*two + 1)).await,
+                "a window" => view.window(600, 3_000).await,
+                "a window's run" => {
+                    let cut = view.window(600, 3_000).await.unwrap();
+                    cut.keep(QuadColumn::O, &Keep::set([*one])).await
+                }
+                "a window of two runs" => {
+                    let kept = view.keep(QuadColumn::O, &pair).await.unwrap();
+                    kept.window(100, 2_000).await
+                }
+                _ => {
+                    let kept = view.keep(QuadColumn::O, &wide).await.unwrap();
+                    kept.keep(QuadColumn::O, &pair).await
+                }
+            }
+            .unwrap();
+            assert_eq!(
+                narrowed.size().await.unwrap(),
+                expected.len(),
+                "{tag}: size"
+            );
+            assert_eq!(rids_read(&rec), 0, "{tag}: no row id read");
             assert_eq!(rids_decoded(&rec), 0, "{tag}: no run decoded");
-            assert_eq!(rids_read(&rec), expected.len(), "{tag}: the kept rows' ids");
-            assert_eq!(kept.size().await.unwrap(), expected.len(), "{tag}: size");
-            assert_eq!(row_list(&kept).await, expected, "{tag}: rows");
+            assert_eq!(
+                narrowed.debug_located_rid_reads(),
+                located,
+                "{tag}: no located run's ids read"
+            );
+            assert_eq!(row_list(&narrowed).await, expected, "{tag}: rows");
+            assert_eq!(rids_decoded(&rec), 0, "{tag}: no run decoded by a read");
+            assert!(
+                rids_read(&rec) <= expected.len(),
+                "{tag}: a read reads its rows' ids at most"
+            );
         }
-        let view = view().await;
-        let rec = Recorder::start();
-        let cut = view.window(600, 3_000).await.unwrap();
-        assert_eq!(
-            rids_decoded(&rec),
-            0,
-            "{residency}, a window: no run decoded"
-        );
-        assert_eq!(
-            rids_read(&rec),
-            3_000,
-            "{residency}, a window: its rows' ids"
-        );
-        assert_eq!(
-            row_list(&cut).await,
-            want[600..3_600],
-            "{residency}, a window"
-        );
         // A subject keep of a window tests the window's rows, reading their
         // ids rather than the run's.
         let subjects = Keep::set(want[600..3_600].iter().map(|r| r[0]).step_by(3));
-        let cut = window().await;
+        let cut = view().await.window(600, 3_000).await.unwrap();
         let rec = Recorder::start();
         let passed = cut.keep(QuadColumn::S, &subjects).await.unwrap();
         assert_eq!(rids_decoded(&rec), 0, "{residency}, a pass: no run decoded");
