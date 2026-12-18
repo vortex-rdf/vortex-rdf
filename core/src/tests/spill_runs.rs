@@ -125,25 +125,66 @@ async fn a_build_reads_at_most_fan_in_runs_at_once() {
     )
     .await
     .unwrap();
+    let (most, open, merges) = run_files_seen(&rec.events());
+    assert!(most <= 2, "{most} runs open at once");
+    assert_eq!(open, 0, "runs left open");
+    assert!(merges.contains(&2), "{merges:?}");
+    assert!(merges.iter().all(|&runs| runs <= 2), "{merges:?}");
+}
+
+/// A build the store writer pulls reads no more runs at once than one
+/// `build_array` materializes: the writer takes the components after the
+/// quad table, one at a time, so a family's merge never opens beside the
+/// quad chunks' or another family's. It makes the same merges, so the
+/// recorder, which sees what this thread polls, saw every one.
+#[tokio::test]
+async fn a_written_build_reads_at_most_fan_in_runs_at_once() {
+    let sizes = BuildSizes {
+        chunk_rows: 16,
+        run_rows: 5,
+        fan_in: 2,
+    };
+    let mut rec = Recorder::start();
+    sorted_stream::build_array(
+        Box::new(quad_stream(spill_quads())),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+        sizes,
+    )
+    .await
+    .unwrap();
+    let (_, _, materialized) = run_files_seen(&rec.take());
+    store_bytes(
+        spill_quads(),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+        sizes,
+    )
+    .await;
+    let (most, open, merges) = run_files_seen(&rec.events());
+    assert!(most <= 2, "{most} runs open at once");
+    assert_eq!(open, 0, "runs left open");
+    assert_eq!(merges, materialized);
+}
+
+/// What `events` show of a build's run files: the most open at once, how
+/// many were still open at the end, and how many runs each merge opened,
+/// in order.
+fn run_files_seen(events: &[Event]) -> (usize, usize, Vec<usize>) {
     let (mut open, mut most) = (0usize, 0usize);
-    for event in rec.events() {
+    let mut merges = Vec::new();
+    for event in events {
         match event {
             Event::RunFileOpened => {
                 open += 1;
                 most = most.max(open);
             }
             Event::RunFileClosed => open -= 1,
+            Event::MergeOpened(runs) => merges.push(*runs),
             _ => {}
         }
     }
-    assert!(most <= 2, "{most} runs open at once");
-    assert_eq!(open, 0, "runs left open");
-    let merges = rec.picked(|event| match event {
-        Event::MergeOpened(runs) => Some(*runs),
-        _ => None,
-    });
-    assert!(merges.contains(&2), "{merges:?}");
-    assert!(merges.iter().all(|&runs| runs <= 2), "{merges:?}");
+    (most, open, merges)
 }
 
 /// A family whose runs are gone when its turn to be written comes fails the
