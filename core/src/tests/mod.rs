@@ -534,14 +534,14 @@ async fn matched_size(
 /// the [`served_component`](ViewStatistics::served_component) of its
 /// statistics.
 fn served_component(view: &VortexRdfStore) -> Option<&'static str> {
-    view.view_statistics().unwrap().served_component
+    view.view_statistics().served_component
 }
 
 /// Whether `view`'s base selection is an index run whose row ids no consumer
 /// has needed yet: its statistics' [`selection`](ViewStatistics::selection)
 /// is [`SelectionKind::PendingIndexRun`].
 fn selection_pending(view: &VortexRdfStore) -> bool {
-    view.view_statistics().unwrap().selection == SelectionKind::PendingIndexRun
+    view.view_statistics().selection == SelectionKind::PendingIndexRun
 }
 
 /// The probes the matches `rec` saw bind a column: `(the store's own,
@@ -1314,7 +1314,7 @@ fn posg(mut rows: Vec<[TermCode; 4]>) -> Vec<[TermCode; 4]> {
 /// too, whose own order puts no unbound role ahead of the subject. Takes the
 /// view's statistics (see the note on [`served_component`]).
 async fn read_order_codes(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
-    let stats = view.view_statistics().unwrap();
+    let stats = view.view_statistics();
     let base = base_ordered_codes(view).await;
     match stats.served_component {
         Some("index:posg") => posg(base),

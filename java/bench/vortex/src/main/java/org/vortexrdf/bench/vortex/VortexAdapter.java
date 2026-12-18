@@ -49,11 +49,6 @@ public final class VortexAdapter implements Adapter<VortexRdfStore, Pattern> {
 	}
 
 	@Override
-	public String mutationUnsupported() {
-		return "the Java bindings are read-only";
-	}
-
-	@Override
 	public boolean persistent() {
 		return true;
 	}

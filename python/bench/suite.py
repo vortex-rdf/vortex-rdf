@@ -3,8 +3,8 @@
 `python/bench/run.py` (the Python tab) and `java/bench/run.py` (the Java tab)
 each bring their own workers and provenance line; this module holds the rest:
 the scale knobs, the one dataset every library builds from, the loop that runs
-every adapter's query role, then its mutate role, then its memory runs, the
-cross-library count check, and the dashboard-shaped JSON `scripts/render_bench_dashboard.py` reads.
+every adapter's query role, then its memory runs, the cross-library count
+check, and the dashboard-shaped JSON `scripts/render_bench_dashboard.py` reads.
 """
 
 from __future__ import annotations
@@ -44,11 +44,6 @@ def bench_graphs() -> int:
     """The named graphs the quad dataset asks for, before the generator's
     coprimality nudge."""
     return int(os.environ.get("BENCH_GRAPHS_QUADS", 8))
-
-
-def mut_batch() -> int:
-    """Quads per add/delete batch."""
-    return int(os.environ.get("MUT_BATCH", 10_000))
 
 
 def bench_memory_runs() -> int:
@@ -192,7 +187,7 @@ class SuiteRun:
 def run_roles(
     slugs: Sequence[str], run_worker: Callable[[str, str], Optional[dict]], *, memory_runs: int = 0
 ) -> SuiteRun:
-    """Run every adapter's query role, then its mutate role, then its memory runs.
+    """Run every adapter's query role, then its memory runs.
 
     `run_worker(slug, role)` returns the worker's result, or None when the
     worker failed: one library failing must not discard the rest of the run.
@@ -224,21 +219,6 @@ def run_roles(
         run.sizes.append({"slug": slug, "label": res["label"], "bytes": res.get("artifact_bytes")})
         run.failures.extend(res.get("failures", []))
 
-    # Every adapter, including the ones that cannot mutate: a worker that finds
-    # the operation unsupported exits before building anything, so the sweep is
-    # cheap, and the rows it emits are what the dashboard renders as an
-    # explained `unsupported` cell rather than a blank one.
-    for slug in slugs:
-        res = run_worker(slug, "mutate")
-        if not res:
-            continue
-        run.rows.extend(res["rows"])
-        if res.get("peak_rss_mb") is not None:
-            run.memory.append(
-                {"slug": slug, "label": res["label"], "role": "mutate", "peakRssMb": res["peak_rss_mb"]}
-            )
-        run.failures.extend(res.get("failures", []))
-
     for slug in slugs if memory_runs > 0 else ():
         label = run.labels.get(slug, slug)
         expected = run.counts_by_slug.get(slug)
@@ -268,7 +248,6 @@ def suite_output(
     run: SuiteRun,
     provenance: str,
     dataset: Dataset,
-    mut_batch: int,
     mem: dict[str, int],
     warnings: list[str],
     extra_config: Optional[dict] = None,
@@ -291,7 +270,6 @@ def suite_output(
             "triplesCount": dataset.n,
             "cardinality": dataset.moduli.__dict__,
             "matchedRows": matched,
-            "mutBatch": mut_batch,
             # Same key names the JS harness emits, so the tabs state their
             # repetition counts identically.
             "queryIterations": run.iters.get("query"),

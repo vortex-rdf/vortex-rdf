@@ -120,7 +120,7 @@ export function objectTerm(i: number, literalFrac: number): Term {
         : df.namedNode(`${BASE}/resource/2026/object/${String(i).padStart(9, '0')}`);
 }
 
-/** Quad `i` of the `n`-row dataset. Pure in `i`, so probes and prefixes can be
+/** Quad `i` of the `n`-row dataset. Pure in `i`, so a single row can be
  *  derived without materializing the array. */
 export function quadAt(i: number, m: ReturnType<typeof moduli>, literalFrac: number): Quad {
     return df.quad(
@@ -155,31 +155,6 @@ export function flattenTerms(quads: readonly Quad[]): void {
             if (t.termType === 'Literal') enc.encodeInto(t.datatype.value, scratch);
         }
     }
-}
-
-/** The first `take` quads `genDataset(n, opts)` would produce, without building
- *  the full array — the mutation worker needs only a MUT_BATCH-sized slice for
- *  the delete phase, and `n` can be a couple of million. */
-export function genDatasetPrefix(n: number, take: number, opts: DatasetOpts = {}): Quad[] {
-    const o = datasetOpts(opts);
-    const m = moduli(n, opts);
-    const k = Math.min(take, n);
-    const out: Quad[] = new Array(k);
-    for (let i = 0; i < k; i++) out[i] = quadAt(i, m, o.literalFrac);
-    return out;
-}
-
-/** A batch of fresh quads in a disjoint namespace, for the add phase. */
-export function genFresh(n: number): Quad[] {
-    const out: Quad[] = new Array(n);
-    for (let i = 0; i < n; i++) {
-        out[i] = df.quad(
-            df.namedNode(`${BASE}/fresh/2026/subject/${String(i).padStart(9, '0')}`),
-            df.namedNode(`${BASE}/fresh/2026/property/0000`),
-            df.namedNode(`${BASE}/fresh/2026/object/${String(i).padStart(9, '0')}`),
-        );
-    }
-    return out;
 }
 
 // ─── Query patterns (probe terms fixed at index 0, so they always hit rows) ──

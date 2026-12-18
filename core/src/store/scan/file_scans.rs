@@ -11,8 +11,6 @@ use vortex_array::dtype::DType;
 use vortex_buffer::Buffer;
 use vortex_error::{VortexExpect as _, VortexResult};
 use vortex_layout::scan::scan_builder::ScanBuilder;
-use vortex_mask::{AllOr, Mask};
-use vortex_scan::selection::Selection;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use crate::error::{Result, VortexRdfError};
@@ -46,11 +44,11 @@ impl ScanDriver {
         }
     }
 
-    /// The driver for a filter evaluated over every one of `splits` splits
-    /// (a count, a delete's rows, a `keep`'s pass): spawned from two splits
-    /// up, where a runtime runs, since each split's evaluation decodes and
-    /// compares its rows, work that keeps a worker busy for longer than
-    /// waking it takes; inline for one split, or with no runtime.
+    /// The driver for a filter evaluated over every one of `splits` splits (a
+    /// count, a `keep`'s pass): spawned from two splits up, where a runtime
+    /// runs, since each split's evaluation decodes and compares its rows,
+    /// work that keeps a worker busy for longer than waking it takes; inline
+    /// for one split, or with no runtime.
     pub(crate) fn for_filter_evaluation(splits: usize) -> Self {
         if splits < 2 || tokio::runtime::Handle::try_current().is_err() {
             ScanDriver::Inline
@@ -176,60 +174,19 @@ pub(crate) async fn read_index_row_ids(scan: ScanBuilder<ArrayRef>) -> Result<Ar
 }
 
 impl RowSelection {
-    /// This selection and the `deleted` tombstones applied to a file scan.
+    /// This selection applied to a file scan.
     ///
-    /// A range sets the scan's row range and an id list its [`Selection`].
+    /// A range sets the scan's row range and an id list its row indices.
     /// A `RowSelection` never holds both, though Vortex would read their
     /// intersection. `All` keeps the full row range (every file row is a quad
     /// row).
-    ///
-    /// Tombstoned rows are dropped inside the scan, so this composes with a
-    /// pushed-down filter, whose output carries no row ids to realign
-    /// against. Under `All` or a range they are an `ExcludeByIndex`
-    /// selection; an id list, which would claim the same knob, has them
-    /// subtracted up front.
-    pub(crate) fn restrict_scan<A: 'static + Send>(
-        &self,
-        scan: ScanBuilder<A>,
-        deleted: Option<&Mask>,
-    ) -> ScanBuilder<A> {
-        match (self, deleted) {
-            (RowSelection::All, None) => scan,
-            (RowSelection::All, Some(deleted)) => {
-                scan.with_selection(Selection::ExcludeByIndex(deleted_ids(deleted)))
-            }
-            (RowSelection::Range(range), None) => scan.with_row_range(range.clone()),
-            (RowSelection::Range(range), Some(deleted)) => scan
-                .with_row_range(range.clone())
-                .with_selection(Selection::ExcludeByIndex(deleted_ids(deleted))),
-            (RowSelection::Ids(ids), None) => scan.with_row_indices(strict_ids(ids)),
-            (RowSelection::Ids(ids), Some(deleted)) => {
-                scan.with_row_indices(subtract_deleted(ids, deleted))
-            }
+    pub(crate) fn restrict_scan<A: 'static + Send>(&self, scan: ScanBuilder<A>) -> ScanBuilder<A> {
+        match self {
+            RowSelection::All => scan,
+            RowSelection::Range(range) => scan.with_row_range(range.clone()),
+            RowSelection::Ids(ids) => scan.with_row_indices(strict_ids(ids)),
         }
     }
-}
-
-/// The set positions of a tombstone mask as an ascending id list, the sparse
-/// form the scan wants for an exclusion.
-fn deleted_ids(deleted: &Mask) -> StrictSortedBuffer<RowId> {
-    let ids = match deleted.indices() {
-        AllOr::All => Buffer::from_iter(0..deleted.len() as RowId),
-        AllOr::None => Buffer::empty(),
-        AllOr::Some(indices) => Buffer::from_iter(indices.iter().map(|&i| i as RowId)),
-    };
-    StrictSortedBuffer::try_new(ids).vortex_expect("mask indices are ascending and unique")
-}
-
-/// An ascending id list with the tombstoned rows removed, for when an id
-/// selection and the tombstones would both claim the scan's selection knob.
-fn subtract_deleted(ids: &Buffer<RowId>, deleted: &Mask) -> StrictSortedBuffer<RowId> {
-    let ids = Buffer::from_iter(
-        ids.iter()
-            .copied()
-            .filter(|&id| !deleted.value(id as usize)),
-    );
-    StrictSortedBuffer::try_new(ids).vortex_expect("a RowSelection id list is ascending and unique")
 }
 
 /// A [`RowSelection::Ids`] list as the strictly sorted buffer the scan wants:

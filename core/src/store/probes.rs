@@ -1,7 +1,6 @@
 //! Per-base cache of resolved encoded-search probes over a struct array's
-//! children. A base is immutable for a store's lifetime (mutation constructs
-//! a new source), so probes are resolved once per base and shared by every
-//! derived view.
+//! children. A base is immutable for a store's lifetime, so probes are
+//! resolved once per base and shared by every derived view.
 
 use std::sync::{Arc, OnceLock};
 

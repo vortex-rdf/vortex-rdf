@@ -17,9 +17,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * What every adapter must do on the fixture, whichever library it drives: answer every probe it supports with the
- * fixture's row count through both of its count paths, answer the same after a reopen, move the full count by
- * exactly the batch it adds or deletes, read the terms it materializes, and count the same in a memory run. Each
- * library module's test extends it.
+ * fixture's row count through both of its count paths, answer the same after a reopen, read the terms it materializes,
+ * and count the same in a memory run. Each library module's test extends it.
  */
 public abstract class AdapterContract {
 	@TempDir
@@ -41,14 +40,6 @@ public abstract class AdapterContract {
 		Pattern s = Inputs.probes(f.probes()).get(0);
 		return adapters().stream().filter(Adapter::persistent)
 				.map(a -> dynamicTest(a.slug(), () -> reopenedCountsMatch(a, f, s)));
-	}
-
-	@TestFactory
-	Stream<DynamicTest> addAndDeleteMoveTheFullCount() throws Exception {
-		WorkerFiles f = Fixture.extract(tmp.resolve("fixture"));
-		Pattern full = Inputs.probes(f.probes()).get(8);
-		return adapters().stream().filter(a -> a.mutationUnsupported() == null)
-				.map(a -> dynamicTest(a.slug(), () -> mutationsMoveTheCount(a, f, full)));
 	}
 
 	@TestFactory
@@ -90,25 +81,6 @@ public abstract class AdapterContract {
 			assertEquals(11L, a.countOnly(h, q), a.slug() + " countOnly S after a reopen");
 		} finally {
 			a.dispose(h);
-		}
-	}
-
-	private <H, Q> void mutationsMoveTheCount(Adapter<H, Q> a, WorkerFiles f, Pattern full) throws Exception {
-		H empty = a.build(f.empty(), location(a, "add"));
-		try {
-			a.add(empty, Inputs.rows(f.fresh()));
-			Q q = a.prepare(full);
-			assertEquals(16L, a.countOnly(empty, q), a.slug() + " full after adding 16 rows to an empty store");
-			assertEquals(16L, a.count(empty, q), a.slug() + " materialized full after the add");
-		} finally {
-			a.dispose(empty);
-		}
-		H whole = a.build(source(a, f), location(a, "delete"));
-		try {
-			a.delete(whole, Inputs.rows(f.prefix()));
-			assertEquals(496L, a.countOnly(whole, a.prepare(full)), a.slug() + " full after deleting 16 rows");
-		} finally {
-			a.dispose(whole);
 		}
 	}
 

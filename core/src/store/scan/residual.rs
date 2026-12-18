@@ -33,7 +33,6 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 use web_time::Instant;
 
 use crate::debug;
@@ -43,7 +42,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::MemoryBase;
 use crate::store::array::{bool_array_to_mask, into_struct_array, unsigned_value};
 use crate::store::probes::StructProbes;
-use crate::store::read::live::WindowCursor;
+use crate::store::read::window_cursor::WindowCursor;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::typed_eq::typed_residual_ids_reading;
 use crate::store::schema::{RowId, primary_slot};
@@ -216,14 +215,12 @@ impl<'a> ResidualTable<'a> {
 }
 
 /// A residual compare: the rows of `selection` (of `table`'s) where every
-/// equality of `eqs` holds, walked as `classes` say, the rows `deleted`
-/// tombstones left out of its live counts and windows.
+/// equality of `eqs` holds, walked as `classes` say.
 pub(crate) struct ResidualCompare<'a> {
     pub(crate) table: ResidualTable<'a>,
     pub(crate) selection: &'a RowSelection,
     pub(crate) eqs: &'a [(&'static str, Scalar)],
     pub(crate) classes: &'a Classes,
-    pub(crate) deleted: Option<&'a Mask>,
     /// The match's timer, for its debug steps.
     pub(crate) t: Option<Instant>,
 }
@@ -288,11 +285,6 @@ impl ResidualCompare<'_> {
     /// whether a compare decodes its columns ([`typed_residual_ids_reading`]).
     fn work(&self) -> usize {
         self.selection.len(self.len())
-    }
-
-    /// How many matches `matched` (selected rows) holds that are live.
-    fn live(&self, matched: &RowSelection) -> usize {
-        live_rows(matched, self.deleted, self.len())
     }
 
     /// The parts of the selection's `span`, in table order: its zones' rows
@@ -371,7 +363,7 @@ impl ResidualCompare<'_> {
         steps
     }
 
-    /// How many live rows match, stopping once `cap` are counted (`None`:
+    /// How many rows match, stopping once `cap` are counted (`None`:
     /// every one, [`full_count`](Self::full_count)): the count, or at least
     /// `cap` and never more than the count. A capped count goes part by
     /// part, each counted unread where it can be ([`unread`](Self::unread))
@@ -390,18 +382,18 @@ impl ResidualCompare<'_> {
             }
             count += match self.unread(&part) {
                 Some(matches) => matches,
-                None => self.live(&self.matched(&part)?),
+                None => self.matched(&part)?.len(self.len()),
             };
         }
         Ok(count)
     }
 
-    /// How many live rows match, beside every match where the count
-    /// compared the whole selection once to find them, for a caller that
-    /// keeps them: in pieces always; by zones, which plan every zone first
+    /// How many rows match, beside every match where the count compared the
+    /// whole selection once to find them, for a caller that keeps them: in
+    /// pieces always; by zones, which plan every zone first
     /// ([`zone_count`](Self::zone_count)), where their compares would hold
-    /// enough of it ([`compares_whole`](Self::compares_whole)). The matches,
-    /// tombstoned rows among them, are [`rows`](Self::rows)'.
+    /// enough of it ([`compares_whole`](Self::compares_whole)). The matches
+    /// are [`rows`](Self::rows)'.
     pub(crate) fn full_count(&self) -> Result<(usize, Option<RowSelection>)> {
         let Some(span) = span(&self.selected_rows()) else {
             return Ok((0, None));
@@ -410,7 +402,7 @@ impl ResidualCompare<'_> {
             Classes::Zoned(set) => self.zone_count(set, span),
             Classes::Pieces { .. } => {
                 let matches = self.rows()?;
-                Ok((self.live(&matches), Some(matches)))
+                Ok((matches.len(self.len()), Some(matches)))
             }
         }
     }
@@ -432,7 +424,7 @@ impl ResidualCompare<'_> {
         if self.compares_whole(&rows, &steps, self.work()) {
             let every = every_eq(self.eqs.len());
             let matches = self.compare(self.selection.clone(), every)?;
-            return Ok((self.live(&matches), Some(matches)));
+            return Ok((matches.len(self.len()), Some(matches)));
         }
         let mut count = 0;
         for (run, step) in steps {
@@ -441,16 +433,16 @@ impl ResidualCompare<'_> {
                 Step::Take => {
                     let part = part_of(&rows, run);
                     self.observe_taken(&part);
-                    self.live(&part)
+                    part.len(self.len())
                 }
                 Step::Unread(plan) => unread_count(plan),
-                Step::Compare(bits) => self.live(&self.compare(part_of(&rows, run), bits)?),
+                Step::Compare(bits) => self.compare(part_of(&rows, run), bits)?.len(self.len()),
             };
         }
         Ok((count, None))
     }
 
-    /// The live matches `offset..offset + limit`, in table order. Each part
+    /// The matches `offset..offset + limit`, in table order. Each part
     /// is counted unread first where it can be, so a part counted empty is
     /// never read and the parts before the window are skipped by their
     /// counts; the matches are read from the part holding the window's first,
@@ -471,12 +463,12 @@ impl ResidualCompare<'_> {
                 _ => {}
             }
             let matched = self.matched(&part)?;
-            cursor.take(&live_ids(&matched, self.deleted, self.len()));
+            cursor.take(&selected_ids(&matched, self.len()));
         }
         Ok(Buffer::from(cursor.into_rows()))
     }
 
-    /// Every match, in table order, tombstoned rows among them: zone by zone
+    /// Every match, in table order: zone by zone
     /// ([`rows_by`](Self::rows_by)), or in pieces the whole selection
     /// compared once, skipping the zones its bounds rule out where it may.
     pub(crate) fn rows(&self) -> Result<RowSelection> {
@@ -487,7 +479,7 @@ impl ResidualCompare<'_> {
     }
 
     /// A part's matches counted unread, where a zone's can be: none in a
-    /// "none" zone, the live rows of an "all" zone, a mixed zone's from its
+    /// "none" zone, the rows of an "all" zone, a mixed zone's from its
     /// record or its column's encoding ([`unread_plan`](Self::unread_plan)).
     /// `None` for a zone that must be compared, and for every piece.
     fn unread(&self, part: &Part<'_>) -> Option<usize> {
@@ -504,7 +496,7 @@ impl ResidualCompare<'_> {
             ZoneClass::None => Some(0),
             ZoneClass::All => {
                 self.observe_taken(selected);
-                Some(self.live(selected))
+                Some(selected.len(self.len()))
             }
             ZoneClass::Mixed { unsettled } => self
                 .unread_plan(set, zone, selected, unsettled)
@@ -513,11 +505,11 @@ impl ResidualCompare<'_> {
     }
 
     /// How a mixed zone's selected rows `part` are counted unread, where its
-    /// one equality left to compare (`bits`) allows and no selected row is
-    /// tombstoned: the zone's recorded count of the code when the selection
-    /// holds the whole zone ([`ZoneSet::recorded_in`]), else the column's
-    /// encoding counted over the selected rows when they are contiguous
-    /// (`count_eq`). `None` when neither applies.
+    /// one equality left to compare (`bits`) allows: the zone's recorded
+    /// count of the code when the selection holds the whole zone
+    /// ([`ZoneSet::recorded_in`]), else the column's encoding counted over
+    /// the selected rows when they are contiguous (`count_eq`). `None` when
+    /// neither applies.
     fn unread_plan(
         &self,
         set: &ZoneSet,
@@ -526,7 +518,7 @@ impl ResidualCompare<'_> {
         bits: u32,
     ) -> Option<Unread> {
         let len = self.len();
-        if bits.count_ones() != 1 || self.deleted.is_some_and(|d| tombstoned(part, d, len) > 0) {
+        if bits.count_ones() != 1 {
             return None;
         }
         let eq = bits.trailing_zeros();
@@ -557,8 +549,7 @@ impl ResidualCompare<'_> {
         Some(Unread::Encoded { column, code, run })
     }
 
-    /// A part's matches, read: none, every row, or those the compare keeps
-    /// (tombstoned rows among them).
+    /// A part's matches, read: none, every row, or those the compare keeps.
     fn matched(&self, part: &Part<'_>) -> Result<RowSelection> {
         match part {
             Part::Zone {
@@ -730,27 +721,11 @@ fn picked(eqs: &[(&'static str, Scalar)], bits: u32) -> Vec<(&'static str, Scala
         .collect()
 }
 
-/// How many of `selection`'s rows `deleted` tombstones.
-fn tombstoned(selection: &RowSelection, deleted: &Mask, base_len: usize) -> usize {
-    match selection.as_rows(base_len) {
-        SelectedRows::Run(run) => deleted.slice(run).true_count(),
-        SelectedRows::Ids(ids) => ids.iter().filter(|&&id| deleted.value(id as usize)).count(),
-    }
-}
-
-/// `selection`'s rows `deleted` leaves live, in order.
-fn live_ids(selection: &RowSelection, deleted: Option<&Mask>, base_len: usize) -> Vec<RowId> {
+/// `selection`'s rows, in order.
+fn selected_ids(selection: &RowSelection, base_len: usize) -> Vec<RowId> {
     let mut ids = Vec::with_capacity(selection.len(base_len));
     extend_rows(&mut ids, selection, base_len);
-    if let Some(deleted) = deleted {
-        ids.retain(|&id| !deleted.value(id as usize));
-    }
     ids
-}
-
-/// How many of `selection`'s rows `deleted` leaves live.
-fn live_rows(selection: &RowSelection, deleted: Option<&Mask>, base_len: usize) -> usize {
-    selection.len(base_len) - deleted.map_or(0, |d| tombstoned(selection, d, base_len))
 }
 
 /// One bit for each of `eqs` equalities.

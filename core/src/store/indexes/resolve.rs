@@ -7,7 +7,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::IntoArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::scalar::Scalar;
 
@@ -158,17 +157,10 @@ pub(super) fn resolve_in_memory(
     // gathering the primary columns at the row ids. The plan shares the run
     // with the lazy ids: its ids decode once for both.
     let run_ids = Arc::new(ComponentRun::new(rids.clone(), probe.rids_ascend));
-    let serve = probe.serve.map(|decode| {
-        InMemoryServePlan::new(
-            decode,
-            component.identity.name,
-            rows.clone().into_array(),
-            run,
-            Arc::clone(&run_ids),
-            component.probes_arc(),
-            &terms,
-        )
-    });
+    let serve = probe
+        .serve
+        .map(|decode| InMemoryServePlan::new(decode, component, run, Arc::clone(&run_ids), &terms))
+        .transpose()?;
     let ids = match check {
         Some(check) => {
             LazyRowIds::Checked(Arc::new(CheckedRun::new(rids, probe.rids_ascend, check)))

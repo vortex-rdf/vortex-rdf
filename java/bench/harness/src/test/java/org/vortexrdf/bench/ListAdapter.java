@@ -6,7 +6,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -14,11 +13,11 @@ import java.util.function.Supplier;
 /**
  * A test store: the rows of the file it is built from, in a list. Its flags make it behave like the kinds of
  * library the harness meets: persistent (it writes a copy of its source into the store location and reopens from
- * it), triples-only, failing on one pattern, chatty on stdout, unable to mutate, or locking its files so that a
- * second handle cannot open while one is open, as RDF4J's on-disk stores do. {@link #throwing} and {@link #slowOn}
- * add a chosen error or a delay at one pattern (or at {@code add} / {@code delete}), {@link #calls} counts how
- * often each pattern was materialized, and {@link #holding} has every store keep a known amount of memory, which
- * {@link #pinnedToItsThreads} leaves reachable from the thread that opened or queried it.
+ * it), triples-only, failing on one pattern, chatty on stdout, or locking its files so that a second handle cannot open
+ * while one is open, as RDF4J's on-disk stores do. {@link #throwing} and {@link #slowOn} add a chosen error or a delay
+ * at one pattern, {@link #calls} counts how often each pattern was materialized, and {@link #holding} has every store
+ * keep a known amount of memory, which {@link #pinnedToItsThreads} leaves reachable from the thread that opened or
+ * queried it.
  */
 public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 	/**
@@ -34,7 +33,6 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 	private final boolean triplesOnly;
 	private final String failOn;
 	private final boolean printsToStdout;
-	private final boolean immutable;
 	private final boolean exclusive;
 	private int openHandles;
 	private int heldHeap;
@@ -50,44 +48,38 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 	private final Map<String, Integer> calls = new HashMap<>();
 
 	private ListAdapter(String slug, boolean persistent, boolean triplesOnly, String failOn, boolean printsToStdout,
-			boolean immutable, boolean exclusive) {
+			boolean exclusive) {
 		this.slug = slug;
 		this.persistent = persistent;
 		this.triplesOnly = triplesOnly;
 		this.failOn = failOn;
 		this.printsToStdout = printsToStdout;
-		this.immutable = immutable;
 		this.exclusive = exclusive;
 	}
 
 	public static ListAdapter persistent(String slug) {
-		return new ListAdapter(slug, true, false, null, false, false, false);
+		return new ListAdapter(slug, true, false, null, false, false);
 	}
 
 	public static ListAdapter inMemory(String slug) {
-		return new ListAdapter(slug, false, false, null, false, false, false);
+		return new ListAdapter(slug, false, false, null, false, false);
 	}
 
-	/** Triples-only, and immutable as the triples-only libraries are. */
 	public static ListAdapter triplesOnly(String slug) {
-		return new ListAdapter(slug, true, true, null, false, true, false);
+		return new ListAdapter(slug, true, true, null, false, false);
 	}
 
 	public static ListAdapter failingOn(String slug, String pattern) {
-		return new ListAdapter(slug, true, false, pattern, false, false, false);
+		return new ListAdapter(slug, true, false, pattern, false, false);
 	}
 
 	public static ListAdapter printingToStdout(String slug) {
-		return new ListAdapter(slug, true, false, null, true, false, false);
+		return new ListAdapter(slug, true, false, null, true, false);
 	}
 
-	public static ListAdapter immutable(String slug) {
-		return new ListAdapter(slug, true, false, null, false, true, false);
-	}
-
-	/** Throw what {@code error} makes whenever {@code what} (a pattern's name, {@code add} or {@code delete}) runs. */
-	public ListAdapter throwing(String what, Supplier<? extends Throwable> error) {
-		errors.put(what, error);
+	/** Throw what {@code error} makes in every count of pattern {@code name}. */
+	public ListAdapter throwing(String name, Supplier<? extends Throwable> error) {
+		errors.put(name, error);
 		return this;
 	}
 
@@ -141,7 +133,7 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 
 	/** Persistent, and refusing a second open handle, as a store that locks its directory does. */
 	public static ListAdapter exclusive(String slug) {
-		return new ListAdapter(slug, true, false, null, false, false, true);
+		return new ListAdapter(slug, true, false, null, false, true);
 	}
 
 	@Override
@@ -157,11 +149,6 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 	@Override
 	public boolean supportsQuads() {
 		return !triplesOnly;
-	}
-
-	@Override
-	public String mutationUnsupported() {
-		return immutable ? "a test store that cannot change" : null;
 	}
 
 	@Override
@@ -181,7 +168,7 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 		if (persistent) {
 			Files.copy(src, location.resolve("store.nq"), StandardCopyOption.REPLACE_EXISTING);
 		}
-		return store(new ArrayList<>(Inputs.rows(src)));
+		return store(Inputs.rows(src));
 	}
 
 	@Override
@@ -193,7 +180,7 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 				leaked.add(new byte[leakedOnFirstOpen]);
 			}
 		}
-		return store(new ArrayList<>(Inputs.rows(persistent ? location.resolve("store.nq") : src)));
+		return store(Inputs.rows(persistent ? location.resolve("store.nq") : src));
 	}
 
 	@Override
@@ -235,18 +222,6 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 	}
 
 	@Override
-	public void add(Store store, List<Quad> quads) throws Exception {
-		check("add");
-		store.rows().addAll(quads);
-	}
-
-	@Override
-	public void delete(Store store, List<Quad> quads) throws Exception {
-		check("delete");
-		store.rows().removeAll(new HashSet<>(quads));
-	}
-
-	@Override
 	public void dispose(Store store) {
 		openHandles--;
 		if (store.offHeap() != null) {
@@ -280,11 +255,11 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 		openHandles++;
 	}
 
-	private void check(String what) throws Exception {
-		if (what.equals(failOn)) {
-			throw new IllegalStateException("failing on purpose at " + what);
+	private void check(String name) throws Exception {
+		if (name.equals(failOn)) {
+			throw new IllegalStateException("failing on purpose at " + name);
 		}
-		Supplier<? extends Throwable> error = errors.get(what);
+		Supplier<? extends Throwable> error = errors.get(name);
 		if (error != null) {
 			Throwable t = error.get();
 			if (t instanceof Exception e) {
@@ -292,7 +267,7 @@ public final class ListAdapter implements Adapter<ListAdapter.Store, Pattern> {
 			}
 			throw (Error) t;
 		}
-		Long delay = delays.get(what);
+		Long delay = delays.get(name);
 		if (delay != null) {
 			Thread.sleep(delay);
 		}

@@ -57,17 +57,14 @@ export function decodeAll(quads: readonly Quad[]): number {
 // `bench.add` as well as by the task's name, so that call stays in the bench
 // file.
 
-/** Time making a handle with `make`, then `fill` on it if given; `dispose`
- *  gets each handle made, or `undefined` if `make` threw, in `afterEach`. */
+/** Time making a handle with `make`; `dispose` gets each handle made, or
+ *  `undefined` if `make` threw, in `afterEach`. */
 export function making<H>(
-    make: () => Promise<H> | H, dispose: (h: H | undefined) => void, fill?: (h: H) => unknown,
+    make: () => Promise<H> | H, dispose: (h: H | undefined) => void,
 ): [Fn, FnOptions] {
     let h: H | undefined;
     return [
-        async () => {
-            h = await make();
-            if (fill) await fill(h);
-        },
+        async () => { h = await make(); },
         { afterEach: () => { dispose(h); h = undefined; } },
     ];
 }

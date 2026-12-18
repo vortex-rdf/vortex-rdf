@@ -15,8 +15,7 @@ also keeps them honest.
 
 Where the two suites cannot correspond:
 
-* `mutate::*` has no Python counterpart — the bindings expose no add/delete.
-* `readback::toRdf_*` has none — there is no export API.
+* `readback::toRdf_*` has no Python counterpart — there is no export API.
 * `readpath::match_stream` has no exact counterpart: the bindings stream a
   match as quads (`iter_quads`), as string columns in chunks
   (`test_readpath_column_chunks`) or as code chunks (`test_pushdown_chunks`).

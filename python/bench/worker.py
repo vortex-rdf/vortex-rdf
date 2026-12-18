@@ -36,14 +36,7 @@ import time
 from typing import Any, Callable, NamedTuple, Optional
 
 from adapters import Adapter, build_adapter
-from datasets import (
-    FULL_SCAN_PATTERN,
-    Pat,
-    dataset_opts,
-    dataset_prefix,
-    dataset_probes,
-    fresh_quads,
-)
+from datasets import FULL_SCAN_PATTERN, Pat, dataset_opts, dataset_probes
 
 # ─── Timing ─────────────────────────────────────────────────────────────────
 #
@@ -59,11 +52,11 @@ FULL_SCAN_ITERS = int(os.environ.get("PY_BENCH_FULL_SCAN_ITERS", 3))
 #: The time limit for query cells, the same for every library in every suite:
 #: a match or count cell, warm or cold, the full scan included, whose first
 #: run, warmup or sample, takes longer than this is not measured, and reads
-#: "timeout" with that run's time as its tooltip; ``0`` disables it. Builds,
-#: opens and mutations are always measured. A query that takes tens of seconds
-#: per run is orders of magnitude slower than the rest of its column, and its
-#: repetitions would cost minutes for one number. Same knob and default as the
-#: JS worker, the Java harness and ``compare.rs``.
+#: "timeout" with that run's time as its tooltip; ``0`` disables it. Builds and
+#: opens are always measured. A query that takes tens of seconds per run is
+#: orders of magnitude slower than the rest of its column, and its repetitions
+#: would cost minutes for one number. Same knob and default as the JS worker,
+#: the Java harness and ``compare.rs``.
 TIMEOUT_NS = float(os.environ.get("BENCH_TIMEOUT_MS", 30_000)) * 1e6
 
 
@@ -534,52 +527,6 @@ def run_query(adapter: Adapter, args: argparse.Namespace) -> dict:
     }
 
 
-def run_mutate(adapter: Adapter, args: argparse.Namespace) -> dict:
-    a = adapter
-    rows: list = []
-
-    if a.mutation_unsupported:
-        reason = a.mutation_unsupported
-        rows.append(unsupported_row(f"add::{a.slug}", reason))
-        rows.append(unsupported_row(f"delete::{a.slug}", reason))
-        # No memory reading: this process did nothing but start an interpreter,
-        # so its peak RSS would be a bare-interpreter figure masquerading as a
-        # mutation-workload measurement in the memory panel.
-        return {"rows": rows, "counts": {}, "artifact_bytes": None, "peak_rss_mb": None}
-
-    src = args.quads if a.supports_quads else args.triples
-    fresh = fresh_quads(args.mut_batch)
-    del_slice = dataset_prefix(args.n, args.mut_batch, dataset_opts(graphs=args.graphs))
-
-    # add: into an empty store, so the measurement is the insert path and not a
-    # lookup against however many rows the dataset happens to hold.
-    log(a.label, f"add ({args.mut_batch})…")
-    empty_src = os.path.join(args.workdir, "empty.nt")
-    if not os.path.exists(empty_src):
-        open(empty_src, "w").close()
-    measure(
-        f"add::{a.slug}",
-        lambda h: a.add(h, fresh),
-        rows,
-        HEAVY_ITERS,
-        setup=lambda: a.build(empty_src, a.artifact_path(args.workdir, empty_src)),
-        teardown=lambda h, _: a.dispose(h),
-    )
-
-    # delete: from a store that actually contains the batch.
-    log(a.label, f"delete ({args.mut_batch})…")
-    measure(
-        f"delete::{a.slug}",
-        lambda h: a.delete(h, del_slice),
-        rows,
-        HEAVY_ITERS,
-        setup=lambda: a.build(src, a.artifact_path(args.workdir, src)),
-        teardown=lambda h, _: a.dispose(h),
-    )
-
-    return {"rows": rows, "counts": {}, "artifact_bytes": None, "peak_rss_mb": peak_rss_mb()}
-
-
 def run_memory(adapter: Adapter, args: argparse.Namespace) -> dict:
     """One store's memory: what disposing a store no read has touched
     releases, then the peaks during the reads on a second open. Each figure is
@@ -640,13 +587,12 @@ def run_memory(adapter: Adapter, args: argparse.Namespace) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--slug", required=True)
-    ap.add_argument("--role", choices=["query", "mutate", "memory"], default="query")
+    ap.add_argument("--role", choices=["query", "memory"], default="query")
     ap.add_argument("--triples", required=True)
     ap.add_argument("--quads", required=True)
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--n", type=int, required=True)
     ap.add_argument("--graphs", type=int, default=8)
-    ap.add_argument("--mut-batch", type=int, default=10_000)
     args = ap.parse_args()
 
     if args.role == "memory" and os.environ.get("PYTHONMALLOC") != "malloc":
@@ -655,7 +601,7 @@ def main() -> int:
             "so that mallinfo2 counts Python objects too"
         )
     adapter = build_adapter(args.slug)
-    run = {"query": run_query, "mutate": run_mutate, "memory": run_memory}[args.role]
+    run = {"query": run_query, "memory": run_memory}[args.role]
     result = run(adapter, args)
     result.update({"slug": adapter.slug, "label": adapter.label, "role": args.role})
     print(json.dumps(result))
