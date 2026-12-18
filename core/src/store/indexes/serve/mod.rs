@@ -28,15 +28,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
-use vortex_array::dtype::FieldNames;
+use vortex_array::arrays::struct_::StructArray;
+#[cfg(test)]
+use vortex_array::arrays::struct_::StructArrayExt as _;
 use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
 
 use super::LazyRowIds;
-use crate::error::{Result, VortexRdfError};
+use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
@@ -145,8 +145,10 @@ impl ServeDecode {
         Ok([column(s)?, column(p)?, column(o)?, column(g)?])
     }
 
-    /// A chunk's rows as a primary-named `(s, p, o, g)` struct: the four quad
-    /// columns a serve read takes.
+    /// A chunk's rows as the struct a serve read decodes. Every plan reads
+    /// the four quad columns under the primary names ([`PRIMARY_COLUMNS`]),
+    /// which each decode takes by name, so the chunk's struct is decoded as
+    /// read.
     pub(crate) fn chunk_rows(&self, chunk: &ArrayRef) -> Result<ArrayRef> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let struct_arr = chunk.clone().execute::<StructArray>(&mut ctx)?;
@@ -157,21 +159,8 @@ impl ServeDecode {
                 .map(|name| name.to_string())
                 .collect()
         ));
-        let col = |name: &'static str| {
-            struct_arr
-                .unmasked_field_by_name(name)
-                .cloned()
-                .map_err(VortexRdfError::Vortex)
-        };
-        let [s, p, o, g] = PRIMARY_COLUMNS;
         let len = struct_arr.len();
-        let rows = StructArray::try_new(
-            FieldNames::from(PRIMARY_COLUMNS),
-            vec![col(s)?, col(p)?, col(o)?, col(g)?],
-            len,
-            Validity::NonNullable,
-        )?
-        .into_array();
+        let rows = struct_arr.into_array();
         // A small run is point-read (`gather_by_point_reads` gates on
         // `SCATTERED_POINT_READ_MAX_ROWS`); a wider one decodes as sliced.
         Ok(
