@@ -6,7 +6,7 @@
 //! both limits is its own sample, trained on in byte order as the whole
 //! column always was, so its bytes do not change.
 
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
@@ -91,24 +91,45 @@ impl TermSample {
         }
     }
 
-    /// The sample of `terms`, which are distinct. Keeps the least keys in a
-    /// heap of one more than the term limit, so the term past the prefix is
-    /// at hand whichever limit ends it.
+    /// The sample of `terms`, which are distinct. Keeps the least keys, one
+    /// more than the term limit so the term past the prefix is at hand
+    /// whichever limit ends it, in a buffer cut back to them whenever it
+    /// fills twice over, every key past the greatest kept passed over: in
+    /// sequence, where a heap of them took a scattered sift a key.
     pub(crate) fn of<'a>(terms: impl IntoIterator<Item = &'a str>) -> Self {
         let (max_terms, max_bytes) = limits();
-        let mut least: BinaryHeap<(u64, &str)> = BinaryHeap::new();
-        for term in terms.into_iter().filter(|t| t.len() <= max_bytes) {
+        let keep = max_terms.saturating_add(1);
+        let terms = terms.into_iter();
+        let mut least = Vec::with_capacity(terms.size_hint().0.min(keep.saturating_mul(2)));
+        // No key at or past it is among the least `keep`.
+        let mut bound = None;
+        for term in terms.filter(|t| t.len() <= max_bytes) {
             let key = (stable_hash(term.as_bytes()), term);
-            if least.len() <= max_terms {
-                least.push(key);
-            } else if let Some(mut greatest) = least.peek_mut()
-                && key < *greatest
-            {
-                *greatest = key;
+            if bound.is_some_and(|bound| key >= bound) {
+                continue;
+            }
+            least.push(key);
+            if least.len() == keep.saturating_mul(2) {
+                bound = Some(Self::cut(&mut least, keep));
             }
         }
-        let ordered = least.into_sorted_vec().into_iter();
-        Self::prefix(ordered.map(|(hash, term)| (hash, Box::from(term))))
+        if least.len() > keep {
+            Self::cut(&mut least, keep);
+        }
+        least.sort_unstable();
+        Self::prefix(
+            least
+                .into_iter()
+                .map(|(hash, term)| (hash, Box::from(term))),
+        )
+    }
+
+    /// `keys` cut back to their least `keep`, and the greatest of those.
+    fn cut<'a>(keys: &mut Vec<(u64, &'a str)>, keep: usize) -> (u64, &'a str) {
+        let (_, greatest, _) = keys.select_nth_unstable(keep - 1);
+        let greatest = *greatest;
+        keys.truncate(keep);
+        greatest
     }
 
     /// The longest prefix of `ordered`, ascending keys, within the limits,
@@ -284,6 +305,33 @@ mod tests {
         let sample = TermSample::of(terms.iter().map(String::as_str));
         assert_eq!(sample.byte_ordered(), want);
         assert_eq!(sample.byte_ordered().len(), 3);
+    }
+
+    /// A sample drawn through its buffer, cut back many times over, is the
+    /// one every key sorted gives: the same terms, and the same key past
+    /// them, whichever limit ends it.
+    #[test]
+    fn a_sample_drawn_through_cuts_is_the_one_every_key_sorted_gives() {
+        let terms = iris(200);
+        let sorted = by_hash(terms.iter().map(String::as_str));
+        for limits in [
+            (1, usize::MAX),
+            (3, usize::MAX),
+            (7, 300),
+            (50, usize::MAX),
+            (199, 1 << 20),
+        ] {
+            let _size = SampleSize::set(limits);
+            let drawn = TermSample::of(terms.iter().map(String::as_str));
+            let every = TermSample::prefix(
+                sorted
+                    .iter()
+                    .map(|t| (stable_hash(t.as_bytes()), Box::from(*t))),
+            );
+            assert_eq!(drawn.picked, every.picked, "{limits:?}");
+            assert_eq!(drawn.bytes, every.bytes, "{limits:?}");
+            assert_eq!(drawn.past, every.past, "{limits:?}");
+        }
     }
 
     #[test]
