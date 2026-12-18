@@ -7,7 +7,6 @@
 use std::ops::Range;
 
 use super::Keep;
-use crate::store::query::located::FIRST_GAP_BLOCK;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 
 // ── A served view (`query/served/keep.rs`) ──────────────────────────────
@@ -253,18 +252,19 @@ const PROJECTED_SEARCHES: usize = 16;
 /// first search, and after each with the rows listed so far, or from the
 /// [`PROJECTED_SEARCHES`]th on with those the codes not yet searched would
 /// list at the same rate. The test reads the run in order and stops at the
-/// window's last kept row, having read at least its first block
-/// ([`FIRST_GAP_BLOCK`]): the kept rows taken as spread evenly, as many as
-/// the rows listed, and at least one a code, a window short of them all
-/// reads its share of the run. A listing this ends has spent its searches
-/// alone, its row ids read after the last: fewer than its codes, which cost
-/// less than the test where the listing began.
+/// window's last kept row, having read at least its first block, of `first`
+/// rows: the kept rows taken as spread evenly, as many as the rows listed,
+/// and at least one a code, a window short of them all reads its share of
+/// the run. A listing this ends has spent its searches alone, its row ids
+/// read after the last: fewer than its codes, which cost less than the test
+/// where the listing began.
 pub(crate) fn listing_pays(
     codes: usize,
     searched: usize,
     listed: u64,
     rows: u64,
     reach: usize,
+    first: u64,
 ) -> bool {
     let listed = match searched < PROJECTED_SEARCHES {
         true => listed,
@@ -272,7 +272,7 @@ pub(crate) fn listing_pays(
     };
     let kept = listed.max(codes as u64).max(1);
     let tested = (reach as u64).saturating_mul(rows) / kept;
-    listing_costs_less(codes, listed, tested.max(FIRST_GAP_BLOCK).min(rows))
+    listing_costs_less(codes, listed, tested.max(first).min(rows))
 }
 
 /// Whether a window that [`listing_pays`] left to test a set of `codes`
@@ -359,22 +359,27 @@ mod tests {
     /// weighed against the whole run for a read of every row, and against
     /// a window's share of it, the first block at least: a window reaching
     /// 5 of the 100 kept rows of a 100,000-row run reads 5,000 of its rows,
-    /// one reaching 1 the first block's 4,096. From the sixteenth search,
-    /// the codes not yet searched list as many rows each as those searched:
-    /// 32 codes whose first 16 listed 160 rows list 320, 4,608 rows of the
-    /// test; at the fifteenth, the 150 rows listed cost 3,248.
+    /// one reaching 1 a first block of 4,096. A listing of 16 codes and 128
+    /// rows, 2,048 rows of the test, costs less than that first block, but
+    /// more than the window's share, 781 rows, where the first block is 64.
+    /// From the sixteenth search, the codes not yet searched list as many
+    /// rows each as those searched: 32 codes whose first 16 listed 160 rows
+    /// list 320, 4,608 rows of the test; at the fifteenth, the 150 rows
+    /// listed cost 3,248.
     #[test]
     fn listing_weighs_the_rows_a_window_reaches() {
-        assert!(!listing_pays(64, 64, 100, 4_896, usize::MAX));
-        assert!(listing_pays(64, 64, 100, 4_897, usize::MAX));
-        assert!(listing_pays(64, 64, 100, 100_000, 5));
-        assert!(!listing_pays(64, 64, 100, 100_000, 1));
-        assert!(!listing_pays(32, 16, 160, 4_608, usize::MAX));
-        assert!(listing_pays(32, 16, 160, 4_609, usize::MAX));
-        assert!(!listing_pays(32, 15, 150, 3_248, usize::MAX));
-        assert!(listing_pays(32, 15, 150, 3_249, usize::MAX));
-        assert!(!listing_pays(1, 0, 0, 64, usize::MAX));
-        assert!(listing_pays(1, 0, 0, 65, usize::MAX));
+        assert!(!listing_pays(64, 64, 100, 4_896, usize::MAX, 4_096));
+        assert!(listing_pays(64, 64, 100, 4_897, usize::MAX, 4_096));
+        assert!(listing_pays(64, 64, 100, 100_000, 5, 4_096));
+        assert!(!listing_pays(64, 64, 100, 100_000, 1, 4_096));
+        assert!(listing_pays(16, 16, 128, 100_000, 1, 4_096));
+        assert!(!listing_pays(16, 16, 128, 100_000, 1, 64));
+        assert!(!listing_pays(32, 16, 160, 4_608, usize::MAX, 4_096));
+        assert!(listing_pays(32, 16, 160, 4_609, usize::MAX, 4_096));
+        assert!(!listing_pays(32, 15, 150, 3_248, usize::MAX, 4_096));
+        assert!(listing_pays(32, 15, 150, 3_249, usize::MAX, 4_096));
+        assert!(!listing_pays(1, 0, 0, 64, usize::MAX, 4_096));
+        assert!(listing_pays(1, 0, 0, 65, usize::MAX, 4_096));
     }
 
     /// A window left to test a set of 61 codes searches them, 3,904 rows of

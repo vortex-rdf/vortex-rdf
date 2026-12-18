@@ -244,11 +244,15 @@ each row's graph (`g`, in files written from this version on): as the run's
 only check, it is decided a zone at a time from those rows' zone maps and
 recorded graphs, as below, at any length. Otherwise, and in files written
 before, the run is checked row by row, for runs of at most 8,388,608 rows
-(`GAP_ROWS`). With a free predicate, a bound subject's run of a
-subject-sorted quad table (below) is read instead unless a shorter
-reference run answers in its place, so `s?o` reads the subject's few rows
-rather than a common object's many, and a rare object's few rather than a
-hub subject's many.
+(`GAP_ROWS`). A window with a limit reads a run checked row by row, or at
+its other bound slot, a block at a time: first the rows it reaches rounded
+up to a power of two, 64 at least, then four times as many each block up to
+4,096 rows, and twice as many after, so a count capped at one row reads 64
+rows of a run whose first rows match. With a free predicate, a bound
+subject's run of a subject-sorted quad table (below) is read instead unless
+a shorter reference run answers in its place, so `s?o` reads the subject's
+few rows rather than a common object's many, and a rare object's few rather
+than a hub subject's many.
 A probe that binds terms, alone or beside codes, takes the same run,
 after one dictionary search per term, on a store whose rows are all in its
 term dictionary; a term the dictionary lacks matches nothing. A probe's
