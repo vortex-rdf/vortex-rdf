@@ -20,6 +20,7 @@ pub(crate) mod file_backed;
 mod handles;
 pub(crate) mod ingest;
 pub mod predicates;
+pub(crate) mod sample;
 mod sharing;
 pub(crate) mod storage;
 pub(crate) mod term_dict;

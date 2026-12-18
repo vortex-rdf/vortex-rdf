@@ -14,7 +14,7 @@ use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _, fsst_compress, fsst_train_compressor};
+use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _};
 
 use vortex_buffer::Buffer;
 
@@ -25,6 +25,7 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
+use super::sample::TermSample;
 use super::term_dict::{TermDictionary, lower_bound_by};
 use super::window_search::{SearchSamples, WindowBounds};
 
@@ -381,8 +382,9 @@ impl TermDictionary {
     }
 
     /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms: one
-    /// symbol table trained on the whole column, each window compressed with
-    /// it into a self-contained array. The writer writes each window verbatim
+    /// symbol table trained on the column's [`TermSample`] (the whole
+    /// column, when it is within the sample's limits), each window
+    /// compressed with it into a self-contained array. The writer writes each window verbatim
     /// as one flat leaf (no re-encoding, no parent buffers dragged along),
     /// and those leaves are what a file-backed dictionary reads. An empty
     /// column stays canonical: there is nothing to train a symbol table on.
@@ -402,12 +404,15 @@ impl TermDictionary {
         }
         let start = debug::timer();
         let len = plain.len();
+        let compressor = {
+            let terms = StrColReader::new(&plain);
+            TermSample::of((0..len).map(|i| terms.str_at(i))).train()?
+        };
         let array = plain.into_array();
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let compressor = fsst_train_compressor(&array, &mut ctx)?;
         let chunks = if len <= window {
             // One window: the column compresses as it is, unsliced.
-            let fsst = fsst_compress(&array, &compressor, &mut ctx)?;
+            let fsst = compressor.compress(&array, &mut ctx)?;
             vec![TermChunk::Fsst(FsstTerms::new(fsst)?)]
         } else {
             let mut chunks = Vec::with_capacity(len.div_ceil(window));
@@ -421,7 +426,7 @@ impl TermDictionary {
                     .slice(at..end)?
                     .execute::<VarBinViewArray>(&mut ctx)?
                     .into_array();
-                let fsst = fsst_compress(&piece, &compressor, &mut ctx)?;
+                let fsst = compressor.compress(&piece, &mut ctx)?;
                 chunks.push(TermChunk::Fsst(FsstTerms::new(fsst)?));
                 at = end;
             }

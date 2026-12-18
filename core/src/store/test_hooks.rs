@@ -134,6 +134,12 @@ override_hook! {
     /// which has no out-of-core build.
     TERM_CAP: usize, term_cap, TermCap, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
+    /// While alive, this thread's FSST training samples hold at most
+    /// `(terms, bytes)` in place of `SAMPLE_TERMS` and `SAMPLE_BYTES`
+    /// (`TermSample`), so a handful of terms makes a sample smaller than its
+    /// dictionary.
+    SAMPLE_SIZE: (usize, usize), sample_size, SampleSize;
+
     /// While alive, every out-of-core build on this thread spills its term
     /// ranks at `width` instead of the width its term count picks
     /// ([`RankWidth::for_terms`], read once at the freeze), so a handful of
