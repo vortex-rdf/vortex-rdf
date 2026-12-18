@@ -110,8 +110,8 @@ impl VortexRdfStore {
 
     /// What a read of this file view's `base` rows covers, and the
     /// [`ExactRead`] that reads them, chosen once: its exact selection, a
-    /// served view's pending one materialized here (the plan orders the rows
-    /// by the index, and the read needs base order); the columns a read by id
+    /// pending one materialized here (a served view's plan orders the rows by
+    /// the index, and the read needs base order); the columns a read by id
     /// reads, every primary column while a filter is pending (the read checks
     /// it on the columns it reads), else `columns`; and the filter still to
     /// run. A view whose window kept its filter's masks ([`FileFilter::Kept`])
@@ -127,11 +127,8 @@ impl VortexRdfStore {
                 (Cow::Owned(RowSelection::from_ids(ids)), columns, None)
             }
             filter => {
-                let selection = match base.serve {
-                    // Runs the deferred index-child read once, cached on the view.
-                    Some(_) => Cow::Owned(self.quads.selection.materialized_async().await?),
-                    None => self.quads.selection.unserved_rows()?,
-                };
+                // Runs a deferred index-child read once, cached on the view.
+                let selection = self.quads.selection.rows_async().await?;
                 let filter = filter.to_evaluate();
                 let by_id_columns = match filter {
                     Some(_) => self.layout.strategy().primary_column_names(),

@@ -94,10 +94,11 @@ impl VortexRdfStore {
     /// in its index's order: the one place an in-memory read, a chunk stream
     /// or the one-shot code read, asks whether and how a plan serves the
     /// view. A Dictionary view reads the serving component's columns when
-    /// its base's code columns are encoded, and in a whole read of a view
-    /// that holds no ids (the plan's run read once, its ids never computed);
-    /// any other read gathers the base at the view's ids, those a narrowing
-    /// holds, else the plan's. `None` for a view no in-memory plan serves.
+    /// its base's code columns are encoded (no row id read), and in a whole
+    /// read of a view no narrowing holds ids of (the plan's run read once,
+    /// its ids never computed); any other read gathers the base at the
+    /// view's ids, those a narrowing holds (read at its rows), else the
+    /// plan's. `None` for a view no in-memory plan serves.
     #[inline]
     pub(super) fn memory_read(&self, shape: ReadShape) -> Result<Option<MemoryRead<'_>>> {
         let Some(memory) = self.quads.in_memory() else {
@@ -106,15 +107,16 @@ impl VortexRdfStore {
         let Some(plan) = &memory.serve else {
             return Ok(None);
         };
-        let held = self.quads.selection.held_index_order();
-        if plan.decoder().decodes_codes()
-            && (memory.code_access == CodeAccess::Encoded
-                || (shape == ReadShape::Whole && held.is_none()))
-        {
+        let decodes = plan.decoder().decodes_codes();
+        if decodes && memory.code_access == CodeAccess::Encoded {
+            return Ok(Some(MemoryRead::Component { plan }));
+        }
+        let held = self.quads.selection.index_order_ids()?;
+        if decodes && shape == ReadShape::Whole && held.is_none() {
             return Ok(Some(MemoryRead::Component { plan }));
         }
         let ids = match held {
-            Some(ids) => ids.clone(),
+            Some(ids) => ids,
             None => plan.span_rids()?,
         };
         Ok(Some(MemoryRead::Gather { memory, ids }))
@@ -146,7 +148,7 @@ impl ServedRead<'_> {
                 gathered_code_chunks(all, asked, columns, id_windows(ids, batch_rows))
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
-                let rows = plan.span().clone();
+                let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| {
@@ -199,7 +201,7 @@ impl ServedRead<'_> {
                 gathered_row_chunks(memory, columns, id_windows(ids, batch_rows))?
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
-                let rows = plan.span().clone();
+                let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| plan.window_rows(&rows, window))

@@ -3,9 +3,11 @@
 //! [`PIECE_GROWTH`] times the one before. Matches in the first rows end the
 //! fold after a piece of about their size, and a fold that runs to the end
 //! takes a handful of pieces. A file filter's early-exit fold evaluates its
-//! splits in them (`file_filter`), and a residual compare left pending
-//! compares its selection in them (`view::pending`), or in runs of its zones
-//! that grow alike in the rows they read ([`growing_runs`]).
+//! splits in them (`file_filter`), a residual compare left pending compares
+//! its selection in them (`view::pending`), or in runs of its zones that grow
+//! alike in the rows they read ([`growing_runs`]), and a window of an
+//! unlocated served file run's first rows reads the run in them
+//! (`serve::file`).
 
 use std::ops::Range;
 

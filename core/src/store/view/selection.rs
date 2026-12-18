@@ -30,13 +30,14 @@ use crate::store::view::pending::PendingResidual;
 /// uncomputed ids ([`LazyRowIds`]), or an in-memory residual compare not yet
 /// run ([`PendingResidual`]), which any view a match leaves may hold and any
 /// read runs. A pending index run rides with a serve plan that reads without
-/// the ids (`serve: Some` on its `QuadsSource`), or sits alone over a located
-/// run of known width on a view built only to be counted or windowed
-/// (`IdsNeed::CountOrWindow`): such a view is counted, windowed or kept and
-/// never streamed. Every consumer either reads through the plan or
-/// materializes first, and a pending selection materializes to the ids the
-/// eager path would have produced, so laziness changes only when the ids are
-/// paid for, never what a view covers.
+/// the ids (`serve: Some` on its `QuadsSource`), or sits alone over a run no
+/// plan serves (a by-reference index's): a count takes its width, a window
+/// its rows, a subject keep of a whole match locates its rows in the base,
+/// and the first read that needs the ids computes them. Every consumer
+/// either reads through the plan or materializes first, and a pending
+/// selection materializes to the ids the eager path would have produced, so
+/// laziness changes only when the ids are paid for, never what a view
+/// covers.
 #[derive(Clone)]
 pub(crate) enum ViewSelection {
     Exact(RowSelection),
@@ -65,13 +66,13 @@ impl ViewSelection {
     }
 
     /// The ids a narrowing of a served view (a window, keep, partition or
-    /// chained match) holds, in the index's order: what a read in
-    /// the index's order gathers at, with no run decoded. `None` for any
-    /// other selection.
-    pub(crate) fn held_index_order(&self) -> Option<&Buffer<RowId>> {
+    /// chained match) holds, in the index's order, read at its rows on first
+    /// need: what a read in the index's order gathers at, no run decoded.
+    /// `None` for any other selection.
+    pub(crate) fn index_order_ids(&self) -> Result<Option<Buffer<RowId>>> {
         match self {
             ViewSelection::Pending { ids, .. } => ids.index_order_ids(),
-            ViewSelection::Exact(_) | ViewSelection::Residual(_) => None,
+            ViewSelection::Exact(_) | ViewSelection::Residual(_) => Ok(None),
         }
     }
 
@@ -180,18 +181,24 @@ impl ViewSelection {
         }
     }
 
-    /// The rows a read of a view with no serve plan covers: the exact
-    /// selection, or an in-memory compare left pending, compared once and
-    /// kept. Unreachable on deferred index ids, which ride with a serve plan
-    /// or on a view that is only counted or windowed, never read.
-    pub(crate) fn unserved_rows(&self) -> Result<Cow<'_, RowSelection>> {
+    /// The rows a read of an in-memory view covers, in base order: the
+    /// exact selection, or a pending one materialized, its ids computed once
+    /// for every clone of the view, a compare run once and kept
+    /// ([`materialized`](Self::materialized)).
+    pub(crate) fn rows(&self) -> Result<Cow<'_, RowSelection>> {
         match self {
             ViewSelection::Exact(selection) => Ok(Cow::Borrowed(selection)),
-            ViewSelection::Residual(residual) => Ok(Cow::Owned(residual.materialized()?)),
-            ViewSelection::Pending { .. } => unreachable!(
-                "deferred ids ride with a serve plan or on a count/window view; \
-                 consumers that stream rows never meet them"
-            ),
+            pending => pending.materialized().map(Cow::Owned),
+        }
+    }
+
+    /// [`rows`](Self::rows) of a file view, whose pending ids take the index
+    /// child's read ([`materialized_async`](Self::materialized_async)).
+    #[cfg(feature = "file-io")]
+    pub(crate) async fn rows_async(&self) -> Result<Cow<'_, RowSelection>> {
+        match self {
+            ViewSelection::Exact(selection) => Ok(Cow::Borrowed(selection)),
+            pending => pending.materialized_async().await.map(Cow::Owned),
         }
     }
 }

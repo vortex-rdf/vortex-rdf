@@ -11,7 +11,9 @@
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
 //! the rows the pending filter leaves. A served view's keep stays served,
-//! but for a subject set located in the base (`query/served/keep.rs`). Every
+//! but for a subject set located in the base (`query/served/keep.rs`), as a
+//! by-reference view's whole run, its ids unread, is kept too
+//! (`subjects.rs`). Every
 //! keep on a view that locates its rows by binary search searches through one
 //! handle, whichever backend holds the column ([`SortedColumn`]), and every
 //! rule that weighs a lookup against the pass, or a located run's listing
@@ -25,6 +27,7 @@ pub(crate) mod cost;
 mod file;
 mod memory;
 mod sorted;
+mod subjects;
 
 pub(in crate::store::query) use sorted::SortedColumn;
 
@@ -276,9 +279,12 @@ impl VortexRdfStore {
     /// keep or chained match of such a view tests its rows. In memory that pass
     /// needs the column's codes from the base's code cache or the serving
     /// component's probes; a column neither reads (an encoding the probes
-    /// decline) is kept as an unserved view is, in base order. Any other
-    /// pending view's deferred row ids (a run held for a count) materialize
-    /// first.
+    /// decline) is kept as an unserved view is, in base order. A small
+    /// subject set of a by-reference index's whole run (`?p??`, `??o?`),
+    /// whose ids the match leaves unread, is located in the base the same
+    /// way, none of the run's ids read. Any other pending view's deferred row
+    /// ids (a narrower run, a larger set, a keep on another column)
+    /// materialize first.
     ///
     /// [`match_pattern`]: Self::match_pattern
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
@@ -289,6 +295,10 @@ impl VortexRdfStore {
         // A served view's keep: served too, in the index's order, or a
         // subject set located in the base, in base order.
         if let Some(kept) = self.served_keep(column, keep).await? {
+            return Ok(kept);
+        }
+        // A subject set of a run whose ids are unread, located in the base.
+        if let Some(kept) = self.located_keep(column, keep).await? {
             return Ok(kept);
         }
         match &self.quads.backend {

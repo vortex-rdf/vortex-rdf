@@ -563,6 +563,15 @@ fn rids_decoded(rec: &Recorder) -> usize {
     })
 }
 
+/// The `rid` rows of index components `rec` saw a served view's narrowings
+/// read at their rows.
+fn rids_read(rec: &Recorder) -> usize {
+    rec.rows(|e| match e {
+        Event::RidsRead(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
 /// The directory the last out-of-core build `rec` saw spill its runs under.
 fn last_spill_dir(rec: &Recorder) -> std::path::PathBuf {
     rec.picked(|e| match e {
