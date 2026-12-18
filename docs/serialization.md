@@ -229,7 +229,7 @@ kept as its four ids. The buffer holds up to
 [`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L53) (1,048,576) quads,
 16 bytes each; a buffer that would overflow is sorted in its terms' order,
 deduplicated and spilled as one run
-([`QuadSpiller`](../core/src/store/builders/runs/mod.rs#L424)). Where its terms
+([`QuadSpiller`](../core/src/store/builders/runs/quads.rs#L47)). Where its terms
 repeat (at most one distinct term for two quads), the buffer's distinct terms
 are compared once, to rank them among themselves, and the quads sort in place
 as tuples of those ranks; otherwise they are compared term by term, a role's
@@ -249,7 +249,7 @@ byte order, and maps each id to its term's rank. A rank keeps its term's order
 sorted by its terms is sorted by rank tuple once its ids are read as ranks: no
 spilled run is sorted again. The in-memory run of a build that spilled nothing
 is sorted here, its ids replaced by their ranks
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L575)), so its
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L198)), so its
 sort compares integers where a spilled run's compares terms. Under the Dictionary layout the ranked terms become the
 term dictionary (a rank's code is its position), each term moved into the
 column and freed as it is copied. From here on a rank is a `u64` in memory,
@@ -271,10 +271,10 @@ it.
 [`DEFAULT_FAN_IN`](../core/src/store/builders/mod.rs#L61) (128) runs at once,
 so a build holds at most 128 runs open for reading, whatever its size, well
 under the common open-file limits. A build that spilled more pre-merges first
-([`pre_merge`](../core/src/store/builders/runs/mod.rs#L373)): each pass merges
+([`pre_merge`](../core/src/store/builders/runs/mod.rs#L349)): each pass merges
 the oldest runs into one, 128 or just enough to leave 128, and deletes them.
 The quad runs pass right after the freeze
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L575)), into
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L198)), into
 runs of ranks at the build's width, so the merges then read id runs and rank
 runs side by side; each index family's runs pass once the first merge has
 ended, into runs that hold each row id whole, as a merged run may span more
@@ -295,7 +295,7 @@ first merge runs to completion
 row ids are only known as the merge assigns them, and an index child is a
 *globally* sorted table over those ids, so it needs a second external sort.
 Each merged quad's ranks are pushed into one spiller per requested family
-([`EntrySpiller`](../core/src/store/builders/runs/mod.rs#L850)), each spilling its
+([`EntrySpiller`](../core/src/store/builders/runs/entries.rs#L93)), each spilling its
 own sorted runs:
 
 | Family | Spilled entry | Run files |
@@ -685,7 +685,7 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | `RawQuad`, text parsing, format names | [`core/src/common/quad.rs`](../core/src/common/quad.rs), [`terms.rs`](../core/src/common/terms.rs), [`formats.rs`](../core/src/common/formats.rs) |
 | Builder contract, `BuiltArray`/`BuiltStream`, `build_struct_array`, `build_components` | [`core/src/store/builders/mod.rs`](../core/src/store/builders/mod.rs) |
 | In-memory sort | [`core/src/store/builders/sorted_in_memory.rs`](../core/src/store/builders/sorted_in_memory.rs) |
-| External merge sort, index spill mergers and their pull-based component source | [`core/src/store/builders/sorted_stream.rs`](../core/src/store/builders/sorted_stream.rs), [`stream_indexes.rs`](../core/src/store/builders/stream_indexes.rs), [`spill.rs`](../core/src/store/builders/spill.rs) |
+| External merge sort, its spill runs and their merges, index spill mergers and their pull-based component source | [`core/src/store/builders/sorted_stream.rs`](../core/src/store/builders/sorted_stream.rs), [`runs/mod.rs`](../core/src/store/builders/runs/mod.rs), [`runs/quads.rs`](../core/src/store/builders/runs/quads.rs), [`runs/entries.rs`](../core/src/store/builders/runs/entries.rs), [`stream_indexes.rs`](../core/src/store/builders/stream_indexes.rs), [`spill.rs`](../core/src/store/builders/spill.rs) |
 | Layout columns | [`core/src/store/layouts/default.rs`](../core/src/store/layouts/default.rs), [`typed_object.rs`](../core/src/store/layouts/typed_object.rs), [`dictionary/codec/mod.rs`](../core/src/store/layouts/dictionary/codec/mod.rs) |
 | Dictionary construction, interning, FSST windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs) |
 | Index children | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::quads::{QUAD_RECORD_BYTES, SpilledQuads};
 use super::*;
 use crate::error::VortexRdfError;
 use crate::observe::{Event, Recorder};
@@ -9,6 +10,7 @@ use crate::store::RawQuad;
 use crate::store::builders::DEFAULT_FAN_IN;
 use crate::store::builders::interner::{FrozenTerms, TermInterner};
 use crate::store::builders::spill::TempRunsGuard;
+use crate::store::schema::RowId;
 use crate::store::test_hooks::ForcedRankWidth;
 
 /// Twelve distinct quads: every subject differs, objects include a
