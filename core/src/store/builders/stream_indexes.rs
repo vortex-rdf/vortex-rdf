@@ -253,22 +253,7 @@ where
             let spell = spell.clone();
             let pull = pull_fn(guard, move |n| {
                 chunk_of(merger.next_batch(n)?, |entries| {
-                    let ranks: Vec<Rank> = entries
-                        .iter()
-                        .flat_map(|(key, _)| key.map(R::widen))
-                        .collect();
-                    let mut terms = spell(&ranks)?;
-                    let keys: Vec<_> = entries
-                        .iter()
-                        .zip(terms.chunks_exact_mut(4))
-                        .map(|(&(_, rid), key)| {
-                            (
-                                CopyKey(std::array::from_fn(|i| std::mem::take(&mut key[i]))),
-                                rid,
-                            )
-                        })
-                        .collect();
-                    copy_child_chunk(family, &keys)
+                    copy_chunk(family, entries, &spell)
                 })
             });
             families.push((family.identity(), empty, pull));
@@ -283,25 +268,7 @@ where
             let spell = spell.clone();
             let pull = pull_fn(guard, move |n| {
                 chunk_of(merger.next_batch(n)?, |entries| {
-                    // The entries' key ranks, then their graphs' if the child
-                    // records them.
-                    let mut ranks: Vec<Rank> = entries.iter().map(|e| e.0.widen()).collect();
-                    if graphs {
-                        ranks.extend(entries.iter().map(|e| e.2.widen()));
-                    }
-                    let mut keys = spell(&ranks)?;
-                    let graph_terms = if graphs {
-                        keys.split_off(entries.len())
-                    } else {
-                        vec![V::default(); entries.len()]
-                    };
-                    let rows: Vec<_> = keys
-                        .into_iter()
-                        .zip(entries)
-                        .zip(graph_terms)
-                        .map(|((key, &(_, rid, _)), graph)| (key, rid, graph))
-                        .collect();
-                    ref_child_chunk(&rows, graphs)
+                    ref_chunk(entries, graphs, &spell)
                 })
             });
             families.push((family.identity(), empty, pull));
@@ -315,6 +282,63 @@ where
             source: Arc::new(PullComponentSource::new(empty, chunk_size, pull)),
         })
         .collect())
+}
+
+/// A by-copy family's child chunk of `entries`: their keys' ranks spelled
+/// in one call, four terms an entry. The ranks go once they are spelled,
+/// and the spelled terms once they are moved into the keys, so building
+/// the chunk holds no more than spelling each key on its own would.
+fn copy_chunk<R: EntryRank, V: TermColumn>(
+    family: CopyFamily,
+    entries: &[CopyEntry<R>],
+    spell: &impl Fn(&[Rank]) -> Result<Vec<V>>,
+) -> Result<ArrayRef> {
+    let ranks: Vec<Rank> = entries
+        .iter()
+        .flat_map(|(key, _)| key.map(R::widen))
+        .collect();
+    let mut terms = spell(&ranks)?;
+    drop(ranks);
+    let keys: Vec<_> = entries
+        .iter()
+        .zip(terms.chunks_exact_mut(4))
+        .map(|(&(_, rid), key)| {
+            (
+                CopyKey(std::array::from_fn(|i| std::mem::take(&mut key[i]))),
+                rid,
+            )
+        })
+        .collect();
+    drop(terms);
+    copy_child_chunk(family, &keys)
+}
+
+/// A by-reference family's child chunk of `entries`: their key ranks, then
+/// their graphs' if the child records them, spelled in one call. The ranks
+/// and the spelled terms go as in [`copy_chunk`].
+fn ref_chunk<R: EntryRank, V: TermColumn>(
+    entries: &[RefEntry<R>],
+    graphs: bool,
+    spell: &impl Fn(&[Rank]) -> Result<Vec<V>>,
+) -> Result<ArrayRef> {
+    let mut ranks: Vec<Rank> = entries.iter().map(|e| e.0.widen()).collect();
+    if graphs {
+        ranks.extend(entries.iter().map(|e| e.2.widen()));
+    }
+    let mut spelled = spell(&ranks)?;
+    drop(ranks);
+    let (keys, graph_terms) = spelled.split_at_mut(entries.len());
+    let mut graph_terms = graph_terms.iter_mut();
+    let rows: Vec<_> = keys
+        .iter_mut()
+        .zip(entries)
+        .map(|(key, &(_, rid, _))| {
+            let graph = graph_terms.next().map(std::mem::take).unwrap_or_default();
+            (std::mem::take(key), rid, graph)
+        })
+        .collect();
+    drop(spelled);
+    ref_child_chunk(&rows, graphs)
 }
 
 /// `batch`, a window of a family's merged entries, as one child chunk;
@@ -405,6 +429,8 @@ impl NativeComponentSource for PullComponentSource {
 mod tests {
     use super::*;
     use crate::error::VortexRdfError;
+    use crate::store::schema::TermCode;
+    use crate::tests::heap::peak_growth;
 
     /// The spillers of a width-four build hold four-byte ranks: a quad with
     /// a rank past `u32::MAX` is refused as it is pushed, never truncated.
@@ -486,6 +512,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 1,024 terms of 48 bytes, about an IRI's length, and a spelling of
+    /// their ranks as the terms, or as codes, in one call.
+    fn terms() -> Vec<String> {
+        (0..1024)
+            .map(|i| format!("http://example.org/terms/{i:0>23}"))
+            .collect()
+    }
+
+    fn term(terms: &[String], rank: u32) -> String {
+        terms[usize::try_from(rank).unwrap()].clone()
+    }
+
+    /// A by-copy chunk builds its child from its keys with nothing more
+    /// beside them than main's pull held, which spelled each entry's key on
+    /// its own: the ranks and the spelled terms the keys came out of are
+    /// gone first. Terms and codes alike.
+    #[test]
+    fn a_copy_chunk_holds_only_its_keys_while_it_builds() {
+        let terms = terms();
+        let entries: Vec<CopyEntry<u32>> = (0..4096u32)
+            .map(|i| {
+                (
+                    [i % 1024, (i * 7) % 1024, (i * 13) % 1024, 0],
+                    RowId::from(i),
+                )
+            })
+            .collect();
+        let spell_terms = |ranks: &[Rank]| -> Result<Vec<String>> {
+            Ok(ranks
+                .iter()
+                .map(|&r| term(&terms, u32::try_from(r).unwrap()))
+                .collect())
+        };
+        let (_, at_once) =
+            peak_growth(|| copy_chunk(CopyFamily::Posg, &entries, &spell_terms).unwrap());
+        let (_, by_entry) = peak_growth(|| {
+            let keys: Vec<_> = entries
+                .iter()
+                .map(|&(key, rid)| (CopyKey(key.map(|r| term(&terms, r))), rid))
+                .collect();
+            copy_child_chunk(CopyFamily::Posg, &keys).unwrap()
+        });
+        assert!(at_once <= by_entry, "terms: {at_once} > {by_entry}");
+
+        let spell_codes = |ranks: &[Rank]| -> Result<Vec<TermCode>> { Ok(ranks.to_vec()) };
+        let (_, at_once) =
+            peak_growth(|| copy_chunk(CopyFamily::Ospg, &entries, &spell_codes).unwrap());
+        let (_, by_entry) = peak_growth(|| {
+            let keys: Vec<_> = entries
+                .iter()
+                .map(|&(key, rid)| (CopyKey(key.map(TermCode::from)), rid))
+                .collect();
+            copy_child_chunk(CopyFamily::Ospg, &keys).unwrap()
+        });
+        assert!(at_once <= by_entry, "codes: {at_once} > {by_entry}");
+    }
+
+    /// A by-reference chunk builds its child from its rows with nothing more
+    /// beside them than main's pull held: the ranks the rows were spelled
+    /// from are gone first. Terms, and codes with their graphs.
+    #[test]
+    fn a_reference_chunk_holds_only_its_rows_while_it_builds() {
+        let terms = terms();
+        let entries: Vec<RefEntry<u32>> = (0..4096u32)
+            .map(|i| (i % 1024, RowId::from(i), (i * 7) % 1024))
+            .collect();
+        let spell_terms = |ranks: &[Rank]| -> Result<Vec<String>> {
+            Ok(ranks
+                .iter()
+                .map(|&r| term(&terms, u32::try_from(r).unwrap()))
+                .collect())
+        };
+        let (_, at_once) = peak_growth(|| ref_chunk(&entries, false, &spell_terms).unwrap());
+        let (_, by_entry) = peak_growth(|| {
+            let rows: Vec<_> = entries
+                .iter()
+                .map(|&(r, rid, _)| (term(&terms, r), rid, String::default()))
+                .collect();
+            ref_child_chunk(&rows, false).unwrap()
+        });
+        assert!(at_once <= by_entry, "terms: {at_once} > {by_entry}");
+
+        let spell_codes = |ranks: &[Rank]| -> Result<Vec<TermCode>> { Ok(ranks.to_vec()) };
+        let (_, at_once) = peak_growth(|| ref_chunk(&entries, true, &spell_codes).unwrap());
+        let (_, by_entry) = peak_growth(|| {
+            let rows: Vec<_> = entries
+                .iter()
+                .map(|&(r, rid, g)| (TermCode::from(r), rid, TermCode::from(g)))
+                .collect();
+            ref_child_chunk(&rows, true).unwrap()
+        });
+        assert!(at_once <= by_entry, "codes: {at_once} > {by_entry}");
     }
 
     /// A pull-backed source hands out its stream once; a second open is an
