@@ -14,10 +14,8 @@
 //!   piece compared, skipping the zones whose bounds rule a code out.
 //!
 //! A compare is the typed fast path or the mask scan over the base, and the
-//! graph column's encoding over a component; the mask of an array's rows
-//! holding the equalities ([`mask_for`]) is the tail's match's compare too.
-//! Nothing here holds store state: the match narrows a selection with these,
-//! and a residual left pending
+//! graph column's encoding over a component. Nothing here holds store state:
+//! the match narrows a selection with these, and a residual left pending
 //! ([`PendingResidual`](crate::store::view::pending::PendingResidual)) and an
 //! index run's graph check
 //! ([`GraphCheck`](crate::store::indexes::graph_check::GraphCheck)) walk only
@@ -45,7 +43,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::MemoryBase;
 use crate::store::array::{bool_array_to_mask, into_struct_array, unsigned_value};
 use crate::store::probes::StructProbes;
-use crate::store::read::live::{Live, WindowCursor};
+use crate::store::read::live::WindowCursor;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::typed_eq::typed_residual_ids_reading;
 use crate::store::schema::{RowId, primary_slot};
@@ -452,22 +450,19 @@ impl ResidualCompare<'_> {
         Ok((count, None))
     }
 
-    /// The live matches `offset..offset + limit`, in table order, beside the
-    /// live matches as far as they are known ([`Live`]): every one when the
-    /// window reaches the last. Each part is counted unread first where it
-    /// can be, so a part counted empty is never read and the parts before
-    /// the window are skipped by their counts; the matches are read from the
-    /// part holding the window's first, a part at a time, until the window
-    /// is full. A window of no rows reads nothing.
-    pub(crate) fn window(&self, offset: usize, limit: usize) -> Result<(Buffer<RowId>, Live)> {
+    /// The live matches `offset..offset + limit`, in table order. Each part
+    /// is counted unread first where it can be, so a part counted empty is
+    /// never read and the parts before the window are skipped by their
+    /// counts; the matches are read from the part holding the window's first,
+    /// a part at a time, until the window is full. A window of no rows reads
+    /// nothing.
+    pub(crate) fn window(&self, offset: usize, limit: usize) -> Result<Buffer<RowId>> {
         let Some(span) = span(&self.selected_rows()) else {
-            return Ok((Buffer::empty(), Live::Exact(0)));
+            return Ok(Buffer::empty());
         };
         let mut cursor = WindowCursor::new(offset, Some(limit));
-        let mut ended = true;
         for part in self.parts(span, offset.saturating_add(limit)) {
             if cursor.is_full() {
-                ended = false;
                 break;
             }
             match self.unread(&part) {
@@ -478,8 +473,7 @@ impl ResidualCompare<'_> {
             let matched = self.matched(&part)?;
             cursor.take(&live_ids(&matched, self.deleted, self.len()));
         }
-        let (ids, live) = cursor.finish(ended);
-        Ok((Buffer::from(ids), live))
+        Ok(Buffer::from(cursor.into_rows()))
     }
 
     /// Every match, in table order, tombstoned rows among them: zone by zone
@@ -900,9 +894,8 @@ fn component_compared(
 
 /// A boolean mask, one bit per row of `array` in its own order, of the
 /// rows that satisfy `eqs`: the per-column equalities a pattern compiled
-/// to under the layout of `array`'s rows (the store's for the base, the
-/// tail's for the tail; see [`Tail::layout_for`](crate::store::Tail::layout_for)). The mask is
-/// positional, so a caller holding a view maps it back to base row ids
+/// to under the layout of `array`'s rows. The mask is positional, so a
+/// caller holding a view maps it back to base row ids
 /// with [`RowSelection::refine`]. The fallback of the typed comparison
 /// paths: callers pass in the constraints they compiled to try those.
 pub(crate) fn mask_for(array: &ArrayRef, eqs: &[(&'static str, Scalar)]) -> Result<ArrayRef> {

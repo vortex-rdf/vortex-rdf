@@ -24,7 +24,6 @@ use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::store::indexes::LazyRowIds;
 use crate::store::layouts::OwnedQuadPattern;
-use crate::store::read::live::Live;
 use crate::store::schema::RowId;
 use crate::store::view::pending::PendingResidual;
 
@@ -172,14 +171,13 @@ impl ViewSelection {
     }
 
     /// The rows `offset..offset + limit` of a pending selection, read
-    /// without its other ids, beside the base's live rows as far as the
-    /// window knows them ([`Live`]): a pending residual compared only as far
-    /// as the window's last live row, or whole, its matches kept, where the
-    /// window reaches every row ([`PendingResidual::window`]); with
-    /// nothing tombstoned, a run whose rids ascend cut by position, before
-    /// its ids are decoded ([`LazyRowIds::window_with_live`]: a checked
-    /// run's zones counted only until the window fills, a located file
-    /// run's window read from its rows). `None` for an exact selection, a
+    /// without its other ids: a pending residual compared only as far as the
+    /// window's last live row, or whole, its matches kept, where the window
+    /// reaches every row ([`PendingResidual::window`]); with nothing
+    /// tombstoned, a run whose rids ascend cut by position, before its ids
+    /// are decoded ([`LazyRowIds::window`]: a checked run's zones counted
+    /// only until the window fills, a located file run's window read from
+    /// its rows). `None` for an exact selection, a
     /// run under tombstones, or one of unknown width or whose rids do not
     /// ascend, whose window comes from the materialized selection.
     ///
@@ -189,15 +187,14 @@ impl ViewSelection {
         offset: usize,
         limit: usize,
         deleted: Option<&Mask>,
-    ) -> Result<Option<(RowSelection, Live)>> {
+    ) -> Result<Option<RowSelection>> {
         match (self, deleted) {
             (ViewSelection::Residual(residual), _) => {
                 residual.window(offset, limit, deleted).map(Some)
             }
-            (ViewSelection::Pending { ids, .. }, None) => Ok(ids
-                .window_with_live(offset, limit)
-                .await?
-                .map(|(ids, live)| (RowSelection::from_ids(ids), live))),
+            (ViewSelection::Pending { ids, .. }, None) => {
+                Ok(ids.window(offset, limit).await?.map(RowSelection::from_ids))
+            }
             _ => Ok(None),
         }
     }

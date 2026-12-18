@@ -238,10 +238,7 @@ impl TermRef<'_> {
 /// needed only long enough to search the dictionary with it, so one buffer
 /// serves all four roles and every stage.
 ///
-/// Scoped to a single `match_base`: the tail is matched under a *different*
-/// layout (it stores terms as strings so a term the base's dictionary has
-/// never seen can still match), so a code cached here would be meaningless
-/// there, and the tail's match prepares its own witness.
+/// Scoped to a single `match_base`.
 pub(crate) struct PatternCodes {
     /// Per role: `None` = not resolved yet, `Some(None)` = resolved and absent
     /// from the dictionary (so the pattern cannot match).

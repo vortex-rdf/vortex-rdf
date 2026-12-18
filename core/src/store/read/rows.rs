@@ -134,9 +134,8 @@ impl VortexRdfStore {
     ///
     /// A served in-memory view's codes are read here, in its index's order,
     /// or the read's error is returned: never the base's codes in base
-    /// order. `Ok(None)` for a non-Dictionary layout, a non-empty tail (its
-    /// strings are not in the dictionary), a file-backed source, or an
-    /// unserved view over base columns the cache cannot hand out as
+    /// order. `Ok(None)` for a non-Dictionary layout, a file-backed source,
+    /// or an unserved view over base columns the cache cannot hand out as
     /// non-nullable code primitives (encoded); callers then read the rows, as
     /// [`code_columns_gathered`](Self::code_columns_gathered) does after
     /// trying this.
@@ -232,9 +231,8 @@ impl VortexRdfStore {
     /// and the rows they keep are read point by point, by one take, or by
     /// projecting each split at its mask, whichever their density makes
     /// cheapest. An [`InvalidOperation`](crate::VortexRdfError::InvalidOperation)
-    /// where codes are not the store's vocabulary: a non-Dictionary layout,
-    /// or a non-empty tail, whose terms the dictionary lacks. The bindings'
-    /// code-column reads go through here.
+    /// where codes are not the store's vocabulary: a non-Dictionary layout.
+    /// The bindings' code-column reads go through here.
     pub async fn code_columns_gathered(&self) -> Result<[Buffer<TermCode>; 4]> {
         self.ensure_code_view("code_columns_gathered")?;
         if let Some(columns) = self.code_columns()? {
@@ -289,8 +287,8 @@ impl VortexRdfStore {
         primary_codes(rows)
     }
 
-    /// The base rows this view covers, without the tail, in base row order,
-    /// as [`BaseRead`] carries them, read whole: at least the `columns`
+    /// The base rows this view covers, in base row order, as [`BaseRead`]
+    /// carries them, read whole: at least the `columns`
     /// (primary column names), each found by name. The whole-base read
     /// (serialization) reads the base through here; the served
     /// fast paths read the answering index instead.
@@ -364,7 +362,7 @@ impl VortexRdfStore {
         ))
     }
 
-    /// The base rows this view covers, without the tail, as one array: the
+    /// The base rows this view covers as one array: the
     /// [`base_read`](Self::base_read) read to completion, with the subject
     /// stamp restored. A read keeps base row order, so the base's
     /// `(s, p, o, g)` provenance (an in-memory base's stamp, the file's

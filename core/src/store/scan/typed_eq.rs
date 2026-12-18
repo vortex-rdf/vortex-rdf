@@ -2,7 +2,7 @@
 //! instead of the vectorized mask pipeline when every residual constraint
 //! binds a typed column view (slice compares over canonical code columns,
 //! encoded point reads over compressed integer columns, view-level compares
-//! over the Default, TypedObject and tail string columns). Anything else
+//! over the Default and TypedObject string columns). Anything else
 //! declines to the mask pipeline, as do selections too wide for a row loop.
 
 use vortex_array::ArrayRef;
@@ -49,8 +49,8 @@ impl Needle {
 /// cache), compared as slice loads; non-nullable unsigned-integer columns
 /// whose encoding resolves an encoded-search probe (wire-encoded adoptions,
 /// narrower widths such as TypedObject's kind column), compared by per-row
-/// point reads; and canonical non-nullable Utf8 `VarBinView`s (the Default,
-/// TypedObject and tail string columns), compared at the view level.
+/// point reads; and canonical non-nullable Utf8 `VarBinView`s (the Default
+/// and TypedObject string columns), compared at the view level.
 /// Anything else (nullable, other encodings, string-encoded columns)
 /// declines, and the caller falls back to the mask pipeline.
 enum TypedEq<'a> {
@@ -249,7 +249,7 @@ pub(crate) fn typed_residual_ids(
 /// constant compares, a boolean canonicalization) is the fixed cost this path
 /// avoids. A probe-read column reads through the store's probe in `probes`
 /// (the base `struct_arr` was taken from, with its probe cache) when it holds
-/// one. The base counterpart of [`typed_positions`].
+/// one.
 ///
 /// `selection` is one part of a residual that reads `work` rows in all (its
 /// zones compared apart): a payload wrapper's canonical form is
@@ -291,60 +291,6 @@ pub(crate) fn typed_residual_ids_reading(
         selection.filter_rows(base_len, |i| cols.iter().all(|c| c.matches(i)))
     };
     Some(vortex_buffer::Buffer::from_iter(ids))
-}
-
-/// The positions (in `applied`'s own row order) matching every constraint,
-/// by the typed comparisons of [`TypedEq`]: the tail counterpart of
-/// [`typed_residual_ids`]. Takes a flat canonical struct or a chunked
-/// array of them; `None` on any other shape, which falls back to the mask
-/// pipeline.
-pub(crate) fn typed_positions(
-    applied: &ArrayRef,
-    eqs: &[(&'static str, Scalar)],
-) -> Option<Vec<usize>> {
-    use vortex_array::arrays::chunked::ChunkedArrayExt;
-    use vortex_array::arrays::{Chunked, Struct};
-    let needles = Needle::extract(eqs)?;
-    fn positions_of(
-        sa: &StructArray,
-        eqs: &[(&'static str, Scalar)],
-        needles: &[Needle],
-        offset: usize,
-        out: &mut Vec<usize>,
-    ) -> Option<()> {
-        // Every row of the chunk is tested, so a compressed column is always
-        // worth reading through its canonical form.
-        let cols = TypedEq::bind(sa, eqs, needles, true, None)?;
-        if let Some(codes) = TypedEq::code_views(&cols) {
-            out.extend(
-                (0..sa.len())
-                    .filter(|&i| codes.iter().all(|(s, c)| s[i] == *c))
-                    .map(|i| offset + i),
-            );
-        } else {
-            out.extend(
-                (0..sa.len())
-                    .filter(|&i| cols.iter().all(|c| c.matches(i)))
-                    .map(|i| offset + i),
-            );
-        }
-        Some(())
-    }
-    let mut out = Vec::new();
-    if let Ok(sa) = applied.clone().try_downcast::<Struct>() {
-        positions_of(&sa, eqs, &needles, 0, &mut out)?;
-        return Some(out);
-    }
-    if let Ok(ch) = applied.clone().try_downcast::<Chunked>() {
-        let mut offset = 0usize;
-        for chunk in ch.chunks() {
-            let sa = chunk.try_downcast::<Struct>().ok()?;
-            positions_of(&sa, eqs, &needles, offset, &mut out)?;
-            offset += sa.len();
-        }
-        return Some(out);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -597,34 +543,5 @@ mod tests {
         let sa = mixed_struct(10);
         let eqs = vec![("p", Scalar::from(true))];
         assert!(typed_residual_ids(&sa, &RowSelection::All, 10, &eqs, None).is_none());
-    }
-
-    fn code_struct(codes: &[TermCode]) -> ArrayRef {
-        let p = Buffer::from_iter(codes.iter().copied()).into_array();
-        StructArray::try_new(["p"].into(), vec![p], codes.len(), Validity::NonNullable)
-            .unwrap()
-            .into_array()
-    }
-
-    /// Positions over a chunked accretion are offset by the preceding
-    /// chunks' rows; a chunk that is not a struct declines.
-    #[test]
-    fn typed_positions_offsets_across_chunks() {
-        use vortex_array::arrays::ChunkedArray;
-        let first = code_struct(&[0, 1, 2]);
-        let second = code_struct(&[5, 7, 9]);
-        let dtype = first.dtype().clone();
-        let chunked = ChunkedArray::try_new(vec![first, second], dtype)
-            .unwrap()
-            .into_array();
-        let eqs = eqs(&[("p", 7)]);
-        assert_eq!(typed_positions(&chunked, &eqs), Some(vec![4]));
-
-        let plain = Buffer::from_iter([7u64, 7]).into_array();
-        let dtype = plain.dtype().clone();
-        let non_struct = ChunkedArray::try_new(vec![plain], dtype)
-            .unwrap()
-            .into_array();
-        assert!(typed_positions(&non_struct, &eqs).is_none());
     }
 }

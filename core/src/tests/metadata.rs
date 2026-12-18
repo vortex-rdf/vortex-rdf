@@ -158,9 +158,9 @@ async fn assert_rows_bound(view: &VortexRdfStore, stats: &crate::store::ViewStat
 }
 
 /// In memory every count is exact and every view keeps its store's order and
-/// generation, its `tombstones` and `tail_rows` zero; a run of the sorted base
-/// is bounded by its subject codes, a served match names the index child
-/// serving it, and a string layout has no codes.
+/// generation, its `tombstones` zero; a run of the sorted base is bounded by
+/// its subject codes, a served match names the index child serving it, and a
+/// string layout has no codes.
 #[tokio::test]
 async fn test_view_statistics_in_memory() {
     let quads = fixture_quads();
@@ -180,7 +180,6 @@ async fn test_view_statistics_in_memory() {
         assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{name}");
         assert_eq!(stats.tombstones, 0, "{name}");
         assert!(!stats.pending_filter && !stats.file_backed, "{name}");
-        assert_eq!(stats.tail_rows, 0, "{name}");
         assert_eq!(stats.generation, store.generation(), "{name}");
     }
 
@@ -242,9 +241,8 @@ async fn test_view_statistics_in_memory() {
 /// test, when the selection's rows bound it; a pushed-down equality bounds
 /// its column by its code, and a served match names the index child serving
 /// it. Every open of a file describes its views as the file's own, their
-/// `tombstones` and `tail_rows` zero. Read under a point-read cap of 256
-/// rows, past which the fixture's 600-row predicate runs are wide: their ids
-/// stay pending.
+/// `tombstones` zero. Read under a point-read cap of 256 rows, past which the
+/// fixture's 600-row predicate runs are wide: their ids stay pending.
 #[tokio::test]
 async fn test_view_statistics_file_backed() {
     let _cap = crate::store::test_hooks::ForcedPointCap::set(256);
@@ -265,7 +263,6 @@ async fn test_view_statistics_file_backed() {
             assert_eq!(stats.file_backed, mapped, "{tag}");
             assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{tag}");
             assert_eq!(stats.tombstones, 0, "{tag}");
-            assert_eq!(stats.tail_rows, 0, "{tag}");
             assert_eq!(stats.generation, store.generation(), "{tag}");
         }
     }

@@ -74,12 +74,12 @@ pub enum SelectionKind {
 }
 
 /// What a view promises about its rows before they are read: how many, the
-/// order every read of them follows (a served view's base rows in its
-/// index's order, any other view's in base row order, then the tail's), the
-/// code ranges they lie in, and how the view selects them.
+/// order every read of them follows (a served view's in its index's order,
+/// any other view's in base row order), the code ranges they lie in, and how
+/// the view selects them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewStatistics {
-    /// The row count, base and tail, exact or bounded.
+    /// The row count, exact or bounded.
     pub rows: RowCountHint,
     /// The order the view's rows come out in, when it is a known sort: the
     /// order every read follows ([`quads`](VortexRdfStore::quads),
@@ -89,14 +89,12 @@ pub struct ViewStatistics {
     /// and on file `?p?g`) and for its windows, keeps, partitions and chained
     /// matches; `Spog` for any other view over a globally sorted base (every
     /// base this crate writes), a served one's index order being base order
-    /// within its bound terms. A view that reads any tail row has none,
-    /// since the tail's rows follow the base's in append order.
+    /// within its bound terms.
     pub sort_order: Option<SortOrder>,
     /// Per column (`s`, `p`, `o`, `g`), the inclusive code range the view's
     /// base rows are known to lie in (a pushed-down equality's code, a
     /// subject run's first and last code), or `None` when nothing is known
-    /// without reading. Only the Dictionary layout has codes, and only in the
-    /// base.
+    /// without reading. Only the Dictionary layout has codes.
     pub code_bounds: [Option<(TermCode, TermCode)>; 4],
     /// The shape of the view's selection over its base rows.
     pub selection: SelectionKind,
@@ -114,8 +112,6 @@ pub struct ViewStatistics {
     pub pending_filter: bool,
     /// Rows tombstoned in the base (never counted).
     pub tombstones: usize,
-    /// Live rows in the append tail, which follow the base.
-    pub tail_rows: usize,
     /// Whether the base is read from a file.
     pub file_backed: bool,
     /// The [`generation`](VortexRdfStore::generation) of the data.
@@ -160,7 +156,6 @@ impl VortexRdfStore {
     /// run's shared `LazyRowIds` for the view and every clone of it; that
     /// decode is the one way it fails.
     pub fn view_statistics(&self) -> Result<ViewStatistics> {
-        let tail_rows = self.tail_size();
         // A filter whose masks a window kept is evaluated: the masks count
         // the base's live rows, an explicit set of them.
         let evaluated = self.quads.evaluated_len();
@@ -173,8 +168,8 @@ impl VortexRdfStore {
         // base's.
         let base = self.quads.base_rows(|_| true)?;
         Ok(ViewStatistics {
-            rows: row_count_hint(base, filtered, tail_rows),
-            sort_order: (tail_rows == 0).then(|| self.quads.read_order()).flatten(),
+            rows: row_count_hint(base, filtered),
+            sort_order: self.quads.read_order(),
             code_bounds: self.code_bounds(),
             selection: match evaluated {
                 Some(_) => SelectionKind::Ids,
@@ -183,14 +178,13 @@ impl VortexRdfStore {
             served_component: self.quads.served_component(),
             pending_filter: filtered,
             tombstones: self.quads.deleted.as_ref().map_or(0, Mask::true_count),
-            tail_rows,
             file_backed: self.quads.is_file_backed(),
             generation: self.generation,
         })
     }
 
     /// The [`code_bounds`](ViewStatistics::code_bounds) of this view: only a
-    /// Dictionary layout has codes, and only in the base.
+    /// Dictionary layout has codes.
     fn code_bounds(&self) -> [Option<(TermCode, TermCode)>; 4] {
         let mut code_bounds = [None; 4];
         if self.layout.strategy() != LayoutStrategy::Dictionary {
@@ -258,14 +252,13 @@ impl VortexRdfStore {
 }
 
 /// The count of a view whose base holds `base` rows, with a filter still to
-/// test them when `filtered`, and `tail_rows` tail rows after them: exact
-/// when the live base rows are counted and no filter is pending, else at
-/// most their [`upper_bound`](BaseRows::upper_bound) plus the tail's.
-fn row_count_hint(base: BaseRows, filtered: bool, tail_rows: usize) -> RowCountHint {
-    let upper_bound = base.upper_bound() + tail_rows;
+/// test them when `filtered`: exact when the live rows are counted and no
+/// filter is pending, else at most their
+/// [`upper_bound`](BaseRows::upper_bound).
+fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
     match (base.live, filtered) {
-        (Some(_), false) => RowCountHint::exact(upper_bound),
-        _ => RowCountHint::at_most(upper_bound),
+        (Some(live), false) => RowCountHint::exact(live),
+        _ => RowCountHint::at_most(base.upper_bound()),
     }
 }
 

@@ -37,7 +37,6 @@ pub(crate) use self::dictionary::DictAccess;
 pub(crate) use self::pattern::{
     Constraints, OwnedQuadPattern, PatternCodes, Prepared, QuadPattern, TermRef,
 };
-pub(crate) use self::strings::StringLayout;
 use crate::store::schema::{CODE_PTYPE, COL_O_KIND, COL_S, PRIMARY_COLUMNS};
 
 /// The columnar schema a store's quads are stored in.

@@ -184,7 +184,6 @@ impl VortexRdfStore {
                 serve: None,
                 located: Default::default(),
             })),
-            tail: None,
         })
     }
 }

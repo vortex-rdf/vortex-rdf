@@ -357,7 +357,6 @@ impl VortexRdfStore {
                 filter: FileFilter::None,
                 serve: None,
             })),
-            tail: None,
         })
     }
 

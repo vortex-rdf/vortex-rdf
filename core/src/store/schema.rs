@@ -23,7 +23,7 @@ pub type TermCode = u64;
 /// store's term dictionary, which a caller holding codes (a join's bindings)
 /// probes with as they are, no term spelled out and searched for. A code
 /// binds only a store whose rows are all in its dictionary (a Dictionary
-/// layout without a tail); a code past the dictionary, or one no quad holds
+/// layout); a code past the dictionary, or one no quad holds
 /// at its position, matches nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot<T> {

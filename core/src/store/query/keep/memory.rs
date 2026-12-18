@@ -60,7 +60,7 @@ impl VortexRdfStore {
             if selection.len_if_known(base_len) == Some(0) {
                 return Ok(self.empty_view());
             }
-            return Ok(self.derived(self.quads.with_selection(selection), self.tail.clone()));
+            return Ok(self.derived(self.quads.with_selection(selection)));
         }
         // A pending view's deferred ids (or its compare) are needed now: the
         // keep narrows exact row ids, and a serve plan's run no longer
@@ -96,10 +96,7 @@ impl VortexRdfStore {
         if narrowed.is_empty(base_len) {
             return Ok(self.empty_view());
         }
-        Ok(self.derived(
-            self.quads.with_selection(ViewSelection::Exact(narrowed)),
-            self.tail.clone(),
-        ))
+        Ok(self.derived(self.quads.with_selection(ViewSelection::Exact(narrowed))))
     }
 
     /// The keep by binary search, when the rows it admits are runs of the

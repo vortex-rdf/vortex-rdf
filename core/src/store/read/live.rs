@@ -5,8 +5,7 @@
 /// the last ([`Exact`](Live::Exact)), else at least so many
 /// ([`AtLeast`](Live::AtLeast)): a window that filled before the matches
 /// ended counted no further, so its total is at least `offset + limit` when
-/// its limit is not zero. A tailed view's window hands its tail what the
-/// base did not consume by it.
+/// its limit is not zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Live {
     Exact(usize),
@@ -82,6 +81,11 @@ impl<T: Copy> WindowCursor<T> {
     /// Whether the window holds its limit's rows, so the walk stops.
     pub(crate) fn is_full(&self) -> bool {
         self.limit.is_some_and(|limit| self.rows.len() >= limit)
+    }
+
+    /// The window's rows, for a walk that needs no total.
+    pub(crate) fn into_rows(self) -> Vec<T> {
+        self.rows
     }
 
     /// The window's rows, beside the total: exact when the walk `ended` at

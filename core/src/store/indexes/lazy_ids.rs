@@ -24,7 +24,6 @@ use crate::error::Result;
 use crate::observe::observe;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
-use crate::store::read::live::Live;
 use crate::store::schema::RowId;
 use crate::store::view::selection::window_rows;
 
@@ -208,15 +207,14 @@ impl CheckedRun {
     }
 
     /// The matches `offset..offset + limit` of a run whose rids ascend, in
-    /// base row order, beside the matches as far as they are known
-    /// ([`Live`]): cut from the ids when they are found, else read from the
-    /// zones the window spans ([`GraphCheck::window`]).
-    fn window(&self, offset: usize, limit: usize) -> Result<(Buffer<RowId>, Live)> {
+    /// base row order: cut from the ids when they are found, else read from
+    /// the zones the window spans ([`GraphCheck::window`]).
+    fn window(&self, offset: usize, limit: usize) -> Result<Buffer<RowId>> {
         match self.sorted.get().or(self.run_order.get()) {
             Some(ids) => {
                 let rows = window_rows(offset, limit, ids.len() as u64)
                     .map_or(0..0, |rows| rows.start as usize..rows.end as usize);
-                Ok((ids.slice(rows), Live::Exact(ids.len())))
+                Ok(ids.slice(rows))
             }
             None => self.check.window(&self.rids, offset, limit),
         }
@@ -317,7 +315,7 @@ impl LazyRowIds {
             }
             // A checked run counts the zones before the window and reads
             // only the zones it spans.
-            LazyRowIds::Checked(run) if run.ascending => run.window(offset, limit)?.0,
+            LazyRowIds::Checked(run) if run.ascending => run.window(offset, limit)?,
             #[cfg(feature = "file-io")]
             LazyRowIds::LocatedRun {
                 file,
@@ -335,29 +333,6 @@ impl LazyRowIds {
             _ => return Ok(None),
         };
         Ok(Some(ids))
-    }
-
-    /// [`window`](Self::window), beside the rows the ids cover as far as
-    /// they are known ([`Live`]): every one, the run's width
-    /// ([`len_if_known`](Self::len_if_known)), or for a run checked against
-    /// its graph its matches, counted only until the window fills
-    /// ([`CheckedRun::window`]). `None` where `window` is, or where the rows
-    /// are not known without I/O.
-    pub(crate) async fn window_with_live(
-        &self,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Option<(Buffer<RowId>, Live)>> {
-        if let LazyRowIds::Checked(run) = self {
-            return run.ascending.then(|| run.window(offset, limit)).transpose();
-        }
-        let Some(live) = self.len_if_known() else {
-            return Ok(None);
-        };
-        Ok(self
-            .window(offset, limit)
-            .await?
-            .map(|ids| (ids, Live::Exact(live))))
     }
 
     /// `min(rows, limit)` exactly, for a run checked against its graph: its
