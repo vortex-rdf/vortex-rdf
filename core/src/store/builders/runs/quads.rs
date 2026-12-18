@@ -4,6 +4,7 @@
 //! after it merges them back as ranks ([`QuadRuns`]).
 
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -49,6 +50,12 @@ pub(crate) struct QuadSpiller {
     capacity: usize,
     buf: Vec<[u32; 4]>,
     run_paths: Vec<PathBuf>,
+    /// The first run of the open batch of terms.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a build's batches close their runs")
+    )]
+    batch_start: usize,
     /// Scratch for sorting a buffer, two `u32`s per interned term: the rank
     /// of each term the buffer holds among the buffer's terms, and the sort
     /// that last saw each term, so no slot is cleared between sorts.
@@ -66,6 +73,7 @@ impl QuadSpiller {
             capacity,
             buf: Vec::with_capacity(capacity.min(4096)),
             run_paths: Vec::new(),
+            batch_start: 0,
             ranks: Vec::new(),
             seen: Vec::new(),
             sorts: 0,
@@ -153,6 +161,22 @@ impl QuadSpiller {
         self.run_paths.push(path);
         self.buf.clear();
         Ok(())
+    }
+
+    /// Close the batch of terms the buffered ids came from: the buffer, if
+    /// it holds a quad, spills as a run though not full, so no run mixes two
+    /// batches' ids. The runs written since the last close, by index.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a build's batches close their runs")
+    )]
+    pub(crate) fn close_batch(&mut self, terms: &TermInterner) -> Result<Range<usize>> {
+        if !self.buf.is_empty() {
+            self.flush_run(terms)?;
+        }
+        let runs = self.batch_start..self.run_paths.len();
+        self.batch_start = self.run_paths.len();
+        Ok(runs)
     }
 
     /// The runs, the last buffer spilled too; when nothing spilled, the

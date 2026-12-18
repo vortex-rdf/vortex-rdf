@@ -49,6 +49,9 @@ pub(crate) enum Event {
     RechunkCut,
     /// An out-of-core build spilled its runs under this directory.
     Spilled(PathBuf),
+    /// An out-of-core build closed a batch of this many distinct terms
+    /// into its term and rank files (`builders::batches`).
+    BatchClosed { terms: usize },
     /// A term copied into a build's interner, on its first sight.
     TermInterned,
     /// An untouched file-backed store's bytes copied as they are.

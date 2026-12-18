@@ -205,6 +205,8 @@ impl BuiltDict {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod batches;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod budget;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod interner;
