@@ -290,7 +290,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:54-80`](../core/src/store/query/matching/memory.rs#L54-L80 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L208), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:83-160`](../core/src/store/query/matching/memory.rs#L83-L160 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L231) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:162-178`](../core/src/store/query/matching/memory.rs#L162-L178 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L289), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L876) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:162-178`](../core/src/store/query/matching/memory.rs#L162-L178 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L289), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L912) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:179-186`](../core/src/store/query/matching/memory.rs#L179-L186 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -498,7 +498,7 @@ otherwise (a test pins the classes to Vortex's falsifier on each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L482)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L510)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -550,11 +550,11 @@ struct canonicalization — are exactly the per-call cost the gate avoids.
 
 **Left pending until a read needs it.** A compare over more rows than one
 8,192-row piece holds is left pending
-([`PendingResidual`](../core/src/store/view/pending.rs#L67)) as the view's
+([`PendingResidual`](../core/src/store/view/pending.rs#L69)) as the view's
 selection (`ViewSelection::Residual`), whatever the caller does next, as a
 file view's filter is pushed down and left pending; a selection no wider
 than one piece is compared at once and its matches kept as the view's ids
-([`residual_selection`](../core/src/store/view/pending.rs#L36)). A keep a
+([`residual_selection`](../core/src/store/view/pending.rs#L38)). A keep a
 binary search locates in the rows still to compare
 ([§15.1](#151-keep--a-code-set-or-range-per-column)) narrows them and leaves
 the compare pending over them, compared at once where they fit a piece; any
@@ -717,7 +717,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:45-51`](../core/src/store/query/matching/file.rs#L45-L51 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L222), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:52-65`](../core/src/store/query/matching/file.rs#L52-L65 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L523) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-91`](../core/src/store/query/matching/file.rs#L22-L91 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L231) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L250), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L764) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L231) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L250), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L805) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:171-186`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
@@ -766,7 +766,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When no index resolved anything and no subject range was found,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L764) runs one
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L805) runs one
 `pruning_evaluation` per filter conjunct over the whole file — statistics only,
 no row data — stopping at the first conjunct that leaves no row (the conjuncts
 after it are never bound), and collapses the surviving mask to its enclosing
@@ -1239,7 +1239,7 @@ file run) and a rid-only scan of the index child otherwise.
 | 4 | in memory | resolution `Lazy` ∧ unrefined ∧ untouched ∧ nothing bound ∧ (plan ∨ count or window) | defer the ids (`Pending`) |
 | 4b | in memory | `g` checked inside a serving run ∧ read row by row ∧ the run the view's sole restriction | its matching rows found now, the plan over them kept; otherwise the plan dropped |
 | 5 | in memory | selection non-empty ∧ something still bound | residual filtering |
-| 5b | in memory | the selection > 8,192 rows | the residual left pending (`Residual`) until a read needs it: a located keep narrows it first, a count or window compares as far as it reaches, any other read compares it once and keeps the matches |
+| 5b | in memory | the selection > 8,192 rows | the residual left pending (`Residual`) until a read needs it: a located keep narrows it first, a count or window, a probe's kept one included, compares as far as it reaches, any other read compares it once and keeps the matches |
 | 6 | in memory | every residual column typed-bindable ∧ not (single eq over > 4096 rows) ∧ no probe-bound column over > 256 rows | typed row loop, else mask scan |
 | 7 | in memory | `unrefined ∧ !prefix_narrowed ∧ !residual_narrowed` | keep the serve plan |
 | 8 | file | `s` bound ∧ `quads_sorted` ∧ integer probe ∧ chunk probes resolve | exact subject row range; subject cleared |
@@ -1451,6 +1451,31 @@ materializes its ids first. The result is an exact selection in base order
 (`Ids`, a `Range`, or in memory the selection itself when the keep admits
 every selected row), so a chained `match_pattern` narrows it exactly as
 [§10](#10-chained-matches) describes.
+
+A probe's keeps ([§15.3](#153-batches)) are kept as these are, but a window
+or a capped count takes only the first `offset + limit` rows of the kept
+match. Over an unserved view such a read applies first the keeps answered
+without a pass over the rows, in the order given: the binary searches and
+locations above, and on file the point reads. It then tests every other keep
+in one pass over the view's rows in base order, which stops at the kept row
+its window reaches. On file the pass consumes the splits in file order, a
+split's pending filter evaluated with the keeps, and where the reach is
+under a zone's rows it evaluates them in growing pieces, a zone's rows first
+and four times as many each after, as a filter's early-exit fold does
+([§15.2](#152-window-size_capped-exists)). Its evaluations are spawned onto
+the runtime's workers as the whole pass's are, at first only as many in
+flight as the workers run at once, then twice as many after each split or
+piece that leaves the window short, up to the whole pass's window, so a read
+its first rows fill reads little past them and one they never fill runs as
+fast as the whole pass. In memory the pass walks a compare left pending
+([§6.3](#63-residual-column-filtering)) as a window does, zone by zone or in
+growing pieces of its rows, comparing each part as it goes, and any other
+selection in growing pieces from a zone's rows, so it compares and tests
+rows only as far as the window reaches. A window of no row reads nothing,
+whatever its offset. The kept rows are in base order whichever keeps answer
+them, so the window holds the rows of the whole kept match, and the match
+itself, its path included, never depends on the window. A read of every row,
+and a served view, keeps its keeps in order, as above.
 
 ### 15.2 `window`, `size_capped`, `exists`
 

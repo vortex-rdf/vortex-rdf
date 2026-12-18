@@ -95,6 +95,55 @@ where
         .buffered(window)
 }
 
+/// Per-split futures driven in split order as the stream is polled, their
+/// results in that order: `first` of them in flight at the start, and twice
+/// as many each time the stream is polled for another result, up to `most`,
+/// each spawned onto the session's runtime where `spawn` says so, as
+/// [`spawned_splits`] spawns them, else polled on the calling task. A fold
+/// that stops at its first results so reads little past them, and one that
+/// runs on soon keeps `most` in flight. Dropping the stream aborts the
+/// spawned splits it still holds. Spawning needs a tokio runtime on the
+/// polling thread.
+#[cfg(feature = "file-io")]
+pub(crate) fn ramped_splits<F, T>(
+    tasks: Vec<F>,
+    spawn: bool,
+    first: usize,
+    most: usize,
+) -> futures::stream::BoxStream<'static, T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    use futures::FutureExt as _;
+    use futures::stream::FuturesOrdered;
+    use vortex_io::session::RuntimeSessionExt as _;
+
+    let handle = spawn.then(|| crate::session::VORTEX_SESSION.handle());
+    let launch = move |task: F| match &handle {
+        Some(handle) => {
+            observe!(SplitSpawned);
+            handle.spawn(task).boxed()
+        }
+        None => task.boxed(),
+    };
+    // No split in flight would end the stream before its splits.
+    let first = first.max(1);
+    let most = most.max(first);
+    let state = (tasks.into_iter(), FuturesOrdered::new(), first, launch);
+    futures::stream::unfold(
+        state,
+        move |(mut queued, mut running, in_flight, launch)| async move {
+            let room = in_flight.saturating_sub(running.len());
+            running.extend(queued.by_ref().take(room).map(&launch));
+            let result = running.next().await?;
+            let in_flight = in_flight.saturating_mul(2).min(most);
+            Some((result, (queued, running, in_flight, launch)))
+        },
+    )
+    .boxed()
+}
+
 /// [`collect_scan`] with each split future spawned onto the session's runtime
 /// ([`spawned_splits`]), `window` of them in flight. The chunks come back in
 /// split order, as the inline driver returns them. Needs a tokio runtime on

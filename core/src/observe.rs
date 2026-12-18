@@ -168,6 +168,10 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// A probe's in-memory keep pass, stopped by its window or capped
+    /// count, tested a part of this many rows: a pending compare's part's
+    /// matches, or a piece of an exact selection.
+    KeepPassPart(usize),
     /// A served view's keep on a column its terms pin, answered by the
     /// pinned code alone: the view as it is, or the empty view.
     ServedKeepPinned,
