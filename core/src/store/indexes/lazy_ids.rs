@@ -158,9 +158,10 @@ impl ComponentRun {
     /// The ids of the component rows `runs` (ascending runs of this run,
     /// which starts at component row `start`), in the component's order:
     /// cut from the run's ids where a read has decoded them, or where `runs`
-    /// is the whole run, which decodes them once for every read of it; else
-    /// read off the component's rid column at those rows alone through its
-    /// `probe` ([`probed_row_ids`]), so a part of the run never decodes the
+    /// take a quarter of the run or more ([`decodes_whole`](Self::decodes_whole)),
+    /// which decodes them once for this and every later read of the run;
+    /// else read off the component's rid column at those rows alone through
+    /// its `probe` ([`probed_row_ids`]), so a smaller part never decodes the
     /// whole unless no probe reads the column.
     pub(crate) fn ids_at(
         &self,
@@ -168,9 +169,8 @@ impl ComponentRun {
         probe: Option<&SortedProbe<'_>>,
         runs: &[Range<u64>],
     ) -> Result<Buffer<RowId>> {
-        let whole = matches!(runs, [run] if run.start == start
-            && (run.end - start) as usize == self.rids.len());
-        if !whole
+        let rows = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+        if !self.decodes_whole(rows)
             && self.decoded().is_none()
             && let Some(probe) = probe
         {
@@ -192,7 +192,10 @@ impl ComponentRun {
     /// from the run's ids where a read has decoded them, or where
     /// `positions` is every row of the run; else read off the component's
     /// rid column at those rows alone through its `probe`
-    /// ([`probed_row_ids_at`]), as [`ids_at`](Self::ids_at) reads runs.
+    /// ([`probed_row_ids_at`]). Unlike [`ids_at`](Self::ids_at)'s runs, a
+    /// quarter of the run or more is read at its rows too: the rows a keep's
+    /// pass admits cost less to read there than the run's whole decode, and
+    /// the pass, not this read, is most of a repeated keep.
     pub(crate) fn ids_at_positions(
         &self,
         start: u64,
@@ -210,6 +213,16 @@ impl ComponentRun {
             .iter()
             .map(|&position| ids[(position - start) as usize])
             .collect())
+    }
+
+    /// Whether `rows` of the run take a quarter of it or more (a deep
+    /// window, each of four partitions): their ids are then cut from the
+    /// run's, decoded whole once, rather than read at those rows. Reading
+    /// that many rows' ids through the rid probe costs a good part of the
+    /// whole decode, which every later narrowing of the run cuts from, as an
+    /// engine paging or partitioning a view reads it again.
+    fn decodes_whole(&self, rows: usize) -> bool {
+        rows.saturating_mul(4) >= self.rids.len()
     }
 }
 

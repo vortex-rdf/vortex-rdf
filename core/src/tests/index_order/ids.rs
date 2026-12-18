@@ -181,10 +181,10 @@ async fn served_located_ids_decline_a_window_by_position() {
 
 /// The quads of a `big` predicate whose run holds four objects past the
 /// point-read cap but one: `o0` in 500 rows, `o1` and `o2` in 2,000 each and
-/// `o3` in 3,500; beside 1,000 rows of `small`, so the run is a part of its
-/// component.
+/// `o3` in 15,500, so a quarter of the run is 5,000 rows; beside 1,000 rows
+/// of `small`, so the run is a part of its component.
 fn big_run_quads() -> Vec<Quad> {
-    let big = (0..8_000).map(|i| {
+    let big = (0..20_000).map(|i| {
         let object = match i {
             0..500 => 0,
             500..2_500 => 1,
@@ -206,13 +206,60 @@ fn big_run_quads() -> Vec<Quad> {
         .collect()
 }
 
-/// A narrowing of a served view (a keep of one run within the point-read
-/// cap or past it, of several runs or of a range, a window, a window or keep
-/// of those) reads none of its rows' ids: its count is its runs' rows, its
-/// ids read only when a read asks for them, at those rows alone, never its
-/// run's whole; a pass over a window reads the window's ids at most. Each of
-/// a view matched afresh, whose run no read has decoded; in memory and on
-/// file, each holds the rows brute force keeps.
+/// A narrowing of a built store's served view that takes a quarter of its
+/// run or more (a deep window, each of four partitions) decodes the run's
+/// ids whole, once, on its first read; a smaller one reads its own rows'
+/// ids alone. Every later narrowing of the view, a few rows too, cuts its
+/// ids from that decode, reading none: a view paged or partitioned again
+/// decodes its run once.
+#[tokio::test]
+async fn a_quarter_of_a_run_decodes_its_ids_once_for_later_narrowings() {
+    let store = built_store(
+        big_run_quads(),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let big = iri("big");
+    let view = matched_view(&store, None, Some(&big), None, None).await;
+    let want = posg(base_ordered_codes(&view).await);
+    let (run, quarter) = (want.len(), want.len() / 4);
+    let ids = |rec: &Recorder| (rids_read(rec), rids_decoded(rec));
+
+    let rec = Recorder::start();
+    let small = view.window(10, quarter - 1).await.unwrap();
+    assert_eq!(row_list(&small).await, want[10..9 + quarter]);
+    assert_eq!(
+        ids(&rec),
+        (quarter - 1, 0),
+        "under a quarter: its rows' ids"
+    );
+
+    let rec = Recorder::start();
+    let deep = view.window(run / 2, quarter).await.unwrap();
+    assert_eq!(row_list(&deep).await, want[run / 2..run / 2 + quarter]);
+    assert_eq!(ids(&rec), (0, run), "a quarter: the run's, decoded once");
+
+    let rec = Recorder::start();
+    let four = std::num::NonZeroUsize::new(4).unwrap();
+    let mut parts = Vec::new();
+    for part in view.partitions(four).await.unwrap() {
+        parts.extend(row_list(&part).await);
+    }
+    assert_eq!(parts, want, "the partitions");
+    let few = view.window(3, 5).await.unwrap();
+    assert_eq!(row_list(&few).await, want[3..8]);
+    assert_eq!(ids(&rec), (0, 0), "later narrowings: cut, none read");
+}
+
+/// A narrowing of a served view under a quarter of its run (a keep of one
+/// run within the point-read cap or past it, of several runs or of a range,
+/// a window, a window or keep of those) reads none of its rows' ids: its
+/// count is its runs' rows, its ids read only when a read asks for them, at
+/// those rows alone, never its run's whole; a pass over a window reads the
+/// window's ids at most. Each of a view matched afresh, whose run no read
+/// has decoded; in memory and on file, each holds the rows brute force
+/// keeps.
 #[tokio::test]
 async fn narrowings_read_their_rows_ids_only_when_read() {
     let quads = big_run_quads();
@@ -236,7 +283,7 @@ async fn narrowings_read_their_rows_ids_only_when_read() {
         let kept = |rows: &[[TermCode; 4]], keep: &Keep| -> Vec<[TermCode; 4]> {
             rows.iter().copied().filter(|r| keep.admits(r[2])).collect()
         };
-        let (pair, wide) = (Keep::set([within, *two]), Keep::set([within, *one, *two]));
+        let (pair, three) = (Keep::set([within, *two]), Keep::set([within, *one, *two]));
         let narrowings: Vec<(&str, Vec<[TermCode; 4]>)> = vec![
             ("one run within the cap", kept(&want, &Keep::set([within]))),
             ("one run past the cap", kept(&want, &Keep::set([*one]))),
@@ -251,7 +298,7 @@ async fn narrowings_read_their_rows_ids_only_when_read() {
                 "a window of two runs",
                 kept(&want, &pair)[100..2_100].to_vec(),
             ),
-            ("a keep of three runs", kept(&kept(&want, &wide), &pair)),
+            ("a keep of three runs", kept(&kept(&want, &three), &pair)),
         ];
         for (shape, expected) in narrowings {
             let tag = format!("{residency}, {shape}");
@@ -273,7 +320,7 @@ async fn narrowings_read_their_rows_ids_only_when_read() {
                     kept.window(100, 2_000).await
                 }
                 _ => {
-                    let kept = view.keep(QuadColumn::O, &wide).await.unwrap();
+                    let kept = view.keep(QuadColumn::O, &three).await.unwrap();
                     kept.keep(QuadColumn::O, &pair).await
                 }
             }

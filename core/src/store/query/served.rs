@@ -275,7 +275,7 @@ impl<'a> Served<'a> {
     fn narrowed(&self, rows: ServedSpan) -> Result<QuadsSource> {
         match &self.backend {
             Backend::Memory { memory, plan } => {
-                let (span, ids) = rows.with_ids(|runs| Ok(plan.ids_of(runs)))?;
+                let (span, ids) = rows.with_ids(|runs| plan.ids_of(runs))?;
                 let plan = Some(plan.with_span(span));
                 Ok(self
                     .quads

@@ -152,7 +152,7 @@ impl InMemoryServePlan {
         if rows.len() == 0 {
             return Ok(None);
         }
-        let (span, ids) = rows.with_ids(|runs| Ok(self.ids_of(runs)))?;
+        let (span, ids) = rows.with_ids(|runs| self.ids_of(runs))?;
         Ok(Some((Self { span, ..self }, ids)))
     }
 
@@ -167,12 +167,17 @@ impl InMemoryServePlan {
     }
 
     /// The lazy ids of the component rows `runs` (ascending runs of the
-    /// run) a narrowing leaves the view, in the component's order: counted
-    /// up front, read at those rows on first need ([`NarrowedRun`]).
-    pub(crate) fn ids_of(&self, runs: &[Range<u64>]) -> LazyRowIds {
+    /// run) a narrowing leaves the view, in the component's order: cut at
+    /// once from the run's ids where a read has decoded them, else counted
+    /// up front and read on first need ([`NarrowedRun`]).
+    pub(crate) fn ids_of(&self, runs: &[Range<u64>]) -> Result<LazyRowIds> {
+        if self.ids.decoded().is_some() {
+            let ids = self.ids.ids_at(self.run.start, None, runs)?;
+            return Ok(LazyRowIds::from_unsorted_ids(ids));
+        }
         let probe = self.probes.by_name(&self.array, COL_RID).flatten().cloned();
         let run = NarrowedRun::new(Arc::clone(&self.ids), self.run.start, probe, runs);
-        LazyRowIds::Narrowed(Arc::new(run))
+        Ok(LazyRowIds::Narrowed(Arc::new(run)))
     }
 
     /// The view's rows `admit` keeps, in the component's order: each row's
