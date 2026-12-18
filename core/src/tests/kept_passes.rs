@@ -1,0 +1,165 @@
+//! A probe's keeps answered by a pass over the rows its pattern selects: on
+//! an unindexed store, a keep on any slot but a run's sorted one. A window
+//! or a capped count over such a probe takes the first rows of the whole
+//! kept match, in base order: its rows are the slice of the unwindowed
+//! probe's, whatever the keeps, their order, the window and the residency.
+
+use super::*;
+use crate::zone_stats::zone_map::ZONE_ROWS;
+use crate::{CodePattern, Keep, Probe, QuadColumn};
+
+/// The rows of [`kept_quads`]: five zones and a thousand rows more.
+const ROWS: usize = 5 * ZONE_ROWS + 1_000;
+
+/// The rows of each leaf, and so of each split, of [`kept_stores`]' file:
+/// two zones.
+const SPLIT_ROWS: usize = 2 * ZONE_ROWS;
+
+/// [`ROWS`] quads, one per subject `s{i:06}`, so in row order, with the
+/// predicate `p{i % 3}`, the object `"o{i % 50}"` and the default graph:
+/// `p0` holds every third row, `"o7"` every fiftieth, both every 150th from
+/// row 57.
+fn kept_quads() -> Vec<Quad> {
+    graph_modular_quads(ROWS, 6, 3, 50, &[GraphName::DefaultGraph])
+}
+
+/// [`kept_quads`]' Dictionary stores without an index: built in memory, and
+/// its file of [`SPLIT_ROWS`]-row leaves read into memory and read off the
+/// file, beside their names. The file is written once per process (see
+/// [`cached_store_bytes`]). Keep the `TempDir` alive for the stores'
+/// lifetime.
+async fn kept_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = cached_store_bytes(&BYTES, || async {
+        let (_dir, path) = write_chunked_store_file(&kept_quads(), SPLIT_ROWS).await;
+        std::fs::read(&path).unwrap()
+    })
+    .await;
+    let (dir, path) = temp_store_file(bytes);
+    assert_eq!(
+        open_mapped(&path).await.splits().unwrap().len(),
+        ROWS.div_ceil(SPLIT_ROWS),
+        "the file's splits"
+    );
+    let stores = vec![
+        (
+            "built in memory",
+            built_store(kept_quads(), LayoutStrategy::Dictionary, vec![]).await,
+        ),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    (dir, stores)
+}
+
+/// `probe` with `keeps` added, in order.
+fn kept(probe: &Probe, keeps: Vec<(QuadColumn, Keep)>) -> Probe {
+    keeps
+        .into_iter()
+        .fold(probe.clone(), |probe, (column, keep)| probe.keep(column, keep))
+}
+
+/// `rows`, those every one of `keeps` admits, in order.
+fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
+    rows.iter()
+        .filter(|row| {
+            keeps
+                .iter()
+                .all(|(column, keep)| keep.admits(row[column.index()]))
+        })
+        .copied()
+        .collect()
+}
+
+/// The probe cases of a store whose rows, in base order, are `all`, each
+/// beside its name: `p0`'s rows kept to a sparse object, two dense ones, a
+/// range of objects, two dense objects and every graph (two passes), a
+/// subject range beside the dense objects in either order (a keep searched
+/// or located beside a pass), and every object (a keep admitting every
+/// row); and every row kept to the dense objects (an exact selection).
+fn kept_cases(all: &[[TermCode; 4]]) -> Vec<(&'static str, Probe, Vec<(QuadColumn, Keep)>)> {
+    let p0 = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
+    let every = Probe::from(CodePattern::new(None, None, None, None));
+    let sparse = (QuadColumn::O, Keep::set([all[7][2]]));
+    let dense = (QuadColumn::O, Keep::set([all[1][2], all[2][2]]));
+    let objects = (QuadColumn::O, Keep::range(all[10][2]..all[19][2] + 1));
+    let graphs = (QuadColumn::G, Keep::range(0..TermCode::MAX));
+    let subjects = (QuadColumn::S, Keep::range(all[100][0]..all[20_000][0]));
+    let admits_all = (QuadColumn::O, Keep::set(all[..50].iter().map(|row| row[2])));
+    vec![
+        ("a: a sparse object", p0.clone(), vec![sparse]),
+        ("b: dense objects", p0.clone(), vec![dense.clone()]),
+        ("c: a range of objects", p0.clone(), vec![objects]),
+        (
+            "d: two passes",
+            p0.clone(),
+            vec![dense.clone(), graphs],
+        ),
+        (
+            "e: subjects, then objects",
+            p0.clone(),
+            vec![subjects.clone(), dense.clone()],
+        ),
+        (
+            "e: objects, then subjects",
+            p0.clone(),
+            vec![dense.clone(), subjects],
+        ),
+        ("f: every object", p0, vec![admits_all]),
+        ("g: every row", every, vec![dense]),
+    ]
+}
+
+/// A window of a probe kept by a pass holds the rows of the whole kept
+/// match from its offset, as many as its limit reaches, in their order, and
+/// a capped count counts them: in every residency, for keeps searched,
+/// located or passed, alone, two at once in either order, admitting a few
+/// rows, many or every one, and for windows of no row, within the kept
+/// rows, reaching their last row or past it, from past their last row, and
+/// one whose reach overflows.
+#[tokio::test]
+async fn windows_and_capped_counts_of_kept_passes_are_slices_of_the_whole_match() {
+    let (_dir, stores) = kept_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        assert_eq!(all.len(), ROWS, "{residency}: the rows");
+        for (case, pattern, keeps) in kept_cases(&all) {
+            let what = format!("{residency}, {case}");
+            let probe = kept(&pattern, keeps.clone());
+            let whole = probe_rows(store, &probe).await;
+            let matched = row_list(&store.run_probe(&pattern).await.unwrap()).await;
+            assert_eq!(whole, admitted(&matched, &keeps), "{what}: the whole match");
+            let n = whole.len();
+            assert!(n > 10, "{what}: {n} kept rows");
+            assert_eq!(
+                store.count_probe(&probe.clone().window(0, None)).await.unwrap(),
+                n,
+                "{what}: the count"
+            );
+            for (offset, limit) in [
+                (0, 0),
+                (0, 1),
+                (0, 10),
+                (7, 10),
+                (0, n),
+                (0, n + 1),
+                (n.saturating_sub(3), 10),
+                (n + 5, 10),
+                (1, usize::MAX),
+            ] {
+                let what = format!("{what}: offset {offset}, limit {limit}");
+                let windowed = probe.clone().window(offset, Some(limit));
+                let slice = &whole[offset.min(n)..offset.saturating_add(limit).min(n)];
+                assert_eq!(probe_rows(store, &windowed).await, slice, "{what}: rows");
+                assert_eq!(
+                    store.count_probe(&windowed).await.unwrap(),
+                    slice.len(),
+                    "{what}: count"
+                );
+            }
+        }
+    }
+}

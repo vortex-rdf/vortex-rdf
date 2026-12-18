@@ -27,6 +27,7 @@ mod file_backed;
 mod index_order;
 mod indexes;
 mod indexes_file;
+mod kept_passes;
 mod leaf_geometry;
 mod locate_codes;
 mod located_keeps;
