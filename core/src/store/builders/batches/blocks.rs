@@ -194,7 +194,9 @@ impl BlockStore {
     }
 
     /// The term of `rank`, its block read unless the cache holds it. A
-    /// block the cache has no room for empties it first.
+    /// block with no room beside the cache empties it before it is read, so
+    /// the cache and a block never sit together past the cache's bytes; a
+    /// block larger than the whole cache is held alone.
     fn term(&mut self, rank: Rank) -> Result<String> {
         if rank >= self.len {
             return Err(VortexRdfError::Deserialization(format!(
@@ -204,12 +206,13 @@ impl BlockStore {
         }
         let block = rank / BLOCK_TERMS as u64;
         if !self.cache.contains_key(&block) {
-            let bytes = self.read_block(block)?;
-            if self.cached + bytes.len() > self.cache_bytes {
+            let (start, len) = self.block_span(block)?;
+            if self.cached + len > self.cache_bytes {
                 self.cache.clear();
                 self.cached = 0;
             }
-            self.cached += bytes.len();
+            let bytes = self.read_block(block, start, len)?;
+            self.cached += len;
             self.cache.insert(block, bytes);
         }
         let local = (rank % BLOCK_TERMS as u64) as usize;
@@ -220,9 +223,9 @@ impl BlockStore {
             .map_err(|_| corrupt(block))
     }
 
-    /// Block `block`'s bytes, read from the files.
-    fn read_block(&mut self, block: u64) -> Result<Box<[u8]>> {
-        observe!(BlockRead);
+    /// Where block `block`'s bytes start in the blocks file, and how many
+    /// there are: its index entry and the next.
+    fn block_span(&mut self, block: u64) -> Result<(u64, usize)> {
         let mut span = [0u8; 2 * INDEX_ENTRY_BYTES as usize];
         read_at(&mut self.index, block * INDEX_ENTRY_BYTES, &mut span)
             .map_err(|e| self.read_error(block, e))?;
@@ -233,6 +236,12 @@ impl BlockStore {
             .checked_sub(start)
             .and_then(|len| usize::try_from(len).ok())
             .ok_or_else(|| corrupt(block))?;
+        Ok((start, len))
+    }
+
+    /// Block `block`'s `len` bytes, read from `start` in the blocks file.
+    fn read_block(&mut self, block: u64, start: u64, len: usize) -> Result<Box<[u8]>> {
+        observe!(BlockRead);
         let mut bytes = vec![0u8; len].into_boxed_slice();
         read_at(&mut self.blocks, start, &mut bytes).map_err(|e| self.read_error(block, e))?;
         Ok(bytes)
@@ -293,6 +302,7 @@ mod tests {
     use crate::error::VortexRdfError;
     use crate::observe::{Event, Recorder};
     use crate::store::layouts::dictionary::windows::tests::sorted_terms;
+    use crate::tests::heap::peak_growth;
 
     /// 1,000 distinct terms in byte order: IRIs, an unclosed one, non-ASCII
     /// and prefix-sharing literals, blank nodes, and a literal of 10 KiB.
@@ -385,6 +395,42 @@ mod tests {
         assert_eq!(rec.take_count(&Event::BlockRead), 0);
         store.terms(&[1]).unwrap();
         assert_eq!(rec.take_count(&Event::BlockRead), 1);
+    }
+
+    /// 256 distinct terms of 2,048 pseudo-random hex digits, in byte
+    /// order: blocks of about the same size, too varied to compress away.
+    fn wide_terms() -> Vec<String> {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut terms: Vec<String> = (0..256)
+            .map(|_| {
+                (0..2_048)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        char::from_digit((state % 16) as u32, 16).unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        terms.sort_unstable();
+        terms
+    }
+
+    /// A block with no room beside the cache empties it before it is read:
+    /// the heap holds the cache or the next block, never both at once.
+    #[test]
+    fn a_block_past_the_cache_is_read_once_the_cache_is_empty() {
+        let terms = wide_terms();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_of(dir.path(), &terms).with_cache_bytes(1);
+        let (_, first) = peak_growth(|| store.terms(&[0]).unwrap());
+        let (_, next) = peak_growth(|| store.terms(&[64]).unwrap());
+        assert!(first > 64 << 10, "{first}");
+        assert!(
+            next < first / 4,
+            "the next block grew the heap {next} B, the first {first} B"
+        );
     }
 
     /// A block store whose files are not what the build wrote is a
