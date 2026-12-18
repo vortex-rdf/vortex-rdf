@@ -8,8 +8,8 @@
 //! [`dict_reader`](VortexRdfStore::dict_reader).
 //!
 //! The values a test forces on production code (a code or row-id base, a
-//! term cap, a split limit, an in-memory chunk size, a failing cut) are here
-//! too, each a guard of [`Override`]. Which points production code reached
+//! term cap, a spilled rank's width, a split limit, an in-memory chunk size,
+//! a failing cut) are here too, each a guard of [`Override`]. Which points production code reached
 //! is recorded as events instead ([`crate::observe`]).
 
 use std::cell::Cell;
@@ -23,6 +23,8 @@ use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
 use crate::store::array;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::store::builders::runs::RankWidth;
 use crate::store::indexes::IndexComponent;
 use crate::store::layouts::ResolvedLayout;
 #[cfg(feature = "file-io")]
@@ -131,6 +133,13 @@ override_hook! {
     /// term interner at every new term. Not built for wasm32-unknown-unknown,
     /// which has no out-of-core build.
     TERM_CAP: usize, term_cap, TermCap, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every out-of-core build on this thread spills its term
+    /// ranks at `width` instead of the width its term count picks
+    /// ([`RankWidth::for_terms`], read once at the freeze), so a handful of
+    /// terms writes the eight-byte records of a build past 2^32 terms. Not
+    /// built for wasm32-unknown-unknown, which has no out-of-core build.
+    RANK_WIDTH: RankWidth, forced_rank_width, ForcedRankWidth, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
     /// While alive, every indexed build on this thread numbers its rows from
     /// `base` instead of 0 (row id = `base` + row) and every reader on this

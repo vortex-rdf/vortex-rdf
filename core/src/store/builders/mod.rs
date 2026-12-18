@@ -46,36 +46,49 @@ pub(crate) const DEFAULT_CHUNK_ROWS: usize = 100_000;
 
 /// Entries per spill run of the out-of-core build: quads per quad run, and
 /// entries per run of each index family. A run's records are term ids and
-/// ranks (16 bytes a quad, 8 or 20 an index entry), so a run of ten chunks'
-/// worth is buffered in a few megabytes and a build opens a tenth as many
+/// ranks (16 bytes a quad, 12 or 20 an index entry at four bytes a rank), so
+/// a run of ten chunks' worth is buffered in a few megabytes and a build opens a tenth as many
 /// run files as runs of a chunk would.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DEFAULT_RUN_ROWS: usize = 1 << 20;
 
+/// Most spill runs one merge of the out-of-core build reads at once. A
+/// merge of more runs first pre-merges the oldest until this many remain,
+/// so however large the dataset, a build holds at most this many runs open
+/// for reading (and one for writing), under the common soft open-file
+/// limits (1,024 on Linux, 256 on macOS).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) const DEFAULT_FAN_IN: usize = 128;
+
 /// The out-of-core build's sizes: rows per emitted chunk (quad chunks and
-/// index-child chunks alike) and entries per spill run.
+/// index-child chunks alike), entries per spill run, and the most runs one
+/// merge reads at once.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildSizes {
     pub(crate) chunk_rows: usize,
     pub(crate) run_rows: usize,
+    pub(crate) fan_in: usize,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl BuildSizes {
-    /// [`DEFAULT_CHUNK_ROWS`] and [`DEFAULT_RUN_ROWS`]: every build's.
+    /// [`DEFAULT_CHUNK_ROWS`], [`DEFAULT_RUN_ROWS`] and
+    /// [`DEFAULT_FAN_IN`]: every build's.
     pub(crate) const DEFAULT: Self = Self {
         chunk_rows: DEFAULT_CHUNK_ROWS,
         run_rows: DEFAULT_RUN_ROWS,
+        fan_in: DEFAULT_FAN_IN,
     };
 
-    /// One size for both, so a test of a few quads cuts several runs and
-    /// several chunks.
+    /// One size for chunks and runs, so a test of a few quads cuts several
+    /// runs and several chunks; the default fan-in.
     #[cfg(test)]
     pub(crate) const fn uniform(rows: usize) -> Self {
         Self {
             chunk_rows: rows,
             run_rows: rows,
+            fan_in: DEFAULT_FAN_IN,
         }
     }
 }

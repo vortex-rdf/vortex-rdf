@@ -14,8 +14,8 @@ use crate::zone_stats::zone_map::ZONE_ROWS;
 /// A producer of one component's chunks: buffered arrays
 /// ([`BufferedComponentSource`], replayable) or a spill-run merger pulled
 /// chunk by chunk (the out-of-core builder's, single-shot). Nothing is
-/// produced until the write strategy polls, so it bounds how many components
-/// compress at once.
+/// produced until the write strategy opens it, after the quad table and the
+/// components before it are written, so one component compresses at a time.
 pub(crate) trait NativeComponentSource: Send + Sync + 'static {
     fn dtype(&self) -> &DType;
     fn open(&self) -> VortexResult<vortex_array::stream::SendableArrayStream>;
