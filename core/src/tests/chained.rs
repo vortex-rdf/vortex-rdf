@@ -1,8 +1,7 @@
 //! Matches chained on a view whose base still holds the pending matches of
 //! one pattern over a wide run: each is one match of both patterns, which
 //! never computes those pending ids, and answers what matching the second
-//! pattern over the first view's rows answers, tombstones and an appended
-//! tail included.
+//! pattern over the first view's rows answers.
 
 use super::indexes::copy_index_script_dataset;
 use super::*;
@@ -233,36 +232,4 @@ async fn test_a_term_probe_rebinding_a_pending_role_chains_as_one_match() {
     }
     // The Dictionary layout's copy index, in memory and on file.
     assert_eq!(pending_code_views, 2);
-}
-
-/// A chained match over a store with a tombstoned row and an appended quad:
-/// the deleted row stays out and the tail's row that both patterns select
-/// comes in, as when the patterns match one after the other.
-#[tokio::test]
-async fn test_a_chained_match_keeps_tombstones_and_the_tail() {
-    let (quads, graphs) = wide_chain_dataset();
-    let (_dirs, stores) = wide_chain_stores().await;
-    let (p1, o1) = (iri("p1"), plain_literal("o1"));
-    let appended = make_quad(
-        "http://example.org/s99",
-        "http://example.org/p1",
-        "o1",
-        graphs[0].clone(),
-    );
-    for (tag, store) in stores {
-        let store = store
-            .delete_quad(&quads[16])
-            .await
-            .unwrap()
-            .add_quad(appended.clone())
-            .await
-            .unwrap();
-        let by_p = matched_view(&store, None, Some(&p1), None, None).await;
-        let chained = matched_view(&by_p, None, None, Some(&o1), None).await;
-        let mut expected = expected_strings(&quads, |i| i % 15 == 1 && i != 16);
-        expected.push(appended.to_string());
-        expected.sort();
-        assert_eq!(view_strings(&chained).await, expected, "{tag}");
-        assert_eq!(chained.size().await.unwrap(), expected.len(), "{tag}");
-    }
 }

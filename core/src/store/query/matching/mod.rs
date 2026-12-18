@@ -1,15 +1,14 @@
 //! Pattern matching: composing a pattern's restrictions into derived views
-//! over the base and the tail. This module takes a pattern to the backend
-//! that matches it, chains a match on a view that still holds a pattern's
-//! pending matches into one match of both, and decides what a view's ids may
-//! leave pending ([`IdsNeed`]); `memory` matches an in-memory base, `file` a
-//! file's, and `tail` the append tail. A pattern chained on a narrowed served
-//! view filters its rows in its index's order (`query::served`).
+//! over the base. This module takes a pattern to the backend that matches
+//! it, chains a match on a view that still holds a pattern's pending matches
+//! into one match of both, and decides what a view's ids may leave pending
+//! ([`IdsNeed`]); `memory` matches an in-memory base and `file` a file's. A
+//! pattern chained on a narrowed served view filters its rows in its index's
+//! order (`query::served`).
 
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
-mod tail;
 
 use std::sync::Arc;
 
@@ -57,12 +56,11 @@ impl VortexRdfStore {
     // ── pattern matching ──────────────────────────────────────────────────────
 
     /// A view of this store narrowed to the quads matching the pattern
-    /// (`None` = free), with no quad decoded: the base and the tail are
-    /// matched independently, and the restrictions compose with this view's
-    /// own (a prefix binary search over the sorted base, an index's row ids,
-    /// on file also a pushed-down filter or a pruned row range, then a
-    /// column-wise scan of whatever remains). The view shares the base, so
-    /// matches chain; every read of it excludes tombstoned rows.
+    /// (`None` = free), with no quad decoded: the restrictions compose with
+    /// this view's own (a prefix binary search over the sorted base, an
+    /// index's row ids, on file also a pushed-down filter or a pruned row
+    /// range, then a column-wise scan of whatever remains). The view shares
+    /// the base, so matches chain; every read of it excludes tombstoned rows.
     pub async fn match_pattern(
         &self,
         subject: Option<&NamedOrBlankNode>,
@@ -93,20 +91,13 @@ impl VortexRdfStore {
 
     /// [`match_pattern_for`](Self::match_pattern_for) of a pattern whose
     /// bound positions may be codes as well as terms (a probe's); a code
-    /// needs the term dictionary of a store with no tail, which the caller
-    /// has checked.
+    /// needs the term dictionary, which the caller has checked.
     pub(crate) async fn match_slots(
         &self,
         pattern: QuadPattern<'_>,
         need: IdsNeed,
     ) -> Result<Self> {
-        let mut matched = self.match_base(pattern, need).await?;
-        // The tail is matched whatever the base concluded: a term the base's
-        // dictionary has never seen proves nothing about rows appended since
-        // (the tail stores strings so such a term can still match).
-        if let Some(tail) = &self.tail {
-            matched.tail = Some(Self::match_tail(tail, pattern).await?);
-        }
+        let matched = self.match_base(pattern, need).await?;
         debug_assert!(
             need.counts_or_windows() || !matched.quads.defers_run_without_plan(),
             "a view built for its rows (IdsNeed::Rows) never defers a run without a serve plan"
@@ -114,10 +105,9 @@ impl VortexRdfStore {
         Ok(matched)
     }
 
-    /// Match the pattern against the base alone, composing its restrictions
-    /// into a derived view (the tail carries over untouched; `match_pattern`
-    /// narrows it separately). `need` is the caller's use of the view, which
-    /// decides whether a resolution's ids may stay deferred.
+    /// Match the pattern against the base, composing its restrictions into a
+    /// derived view. `need` is the caller's use of the view, which decides
+    /// whether a resolution's ids may stay deferred.
     async fn match_base(&self, pattern: QuadPattern<'_>, need: IdsNeed) -> Result<Self> {
         // A view whose base still holds the pending matches of one pattern
         // over every row is matched as one match of both patterns, which
@@ -195,7 +185,7 @@ impl VortexRdfStore {
     async fn match_both(&self, both: QuadPattern<'_>, need: IdsNeed) -> Result<Self> {
         observe!(ChainMerged);
         let t = debug::timer();
-        let every_row = self.derived(self.quads.unrestricted(), self.tail.clone());
+        let every_row = self.derived(self.quads.unrestricted());
         let matched = Box::pin(every_row.match_base(both, need)).await?;
         if need.counts_or_windows() {
             debug::step!(
@@ -209,18 +199,14 @@ impl VortexRdfStore {
             t,
             "[match_pattern] Chained match answered as one match of both patterns (ids in base order)"
         );
-        Ok(matched.derived(
-            matched.quads.with_selection(ViewSelection::Exact(ids)),
-            matched.tail.clone(),
-        ))
+        Ok(matched.derived(matched.quads.with_selection(ViewSelection::Exact(ids))))
     }
 
     // ── pattern matching helpers ─────────────────────────────────────────────
 
     /// Whether the store holds a quad equal to `quad`, tombstoned rows counting
-    /// as absent: one fully-bound `match_pattern` over the base and the tail,
-    /// through whatever fast path applies, read only as far as its first row
-    /// ([`exists`](Self::exists)).
+    /// as absent: one fully-bound `match_pattern`, through whatever fast path
+    /// applies, read only as far as its first row ([`exists`](Self::exists)).
     pub async fn contains(&self, quad: &Quad) -> Result<bool> {
         let matched = self
             .match_pattern(

@@ -3,13 +3,13 @@
 // rows at a time and only once the last chunk's quads are taken. The handle is
 // freed at the end, on an early exit, when a data listener throws and when a
 // pull fails, and the stream reads the store as it was when match was called,
-// freed or mutated since.
+// freed since or not.
 import { afterEach, describe, expect, test, vi, type MockInstance } from 'vitest';
 import type { Quad, Stream } from '@rdfjs/types';
 import { VortexRdfStore, type BuildOptions } from '@vortex-rdf/vortex-rdf-store';
 // The wasm handle under match's stream, which the package entries do not re-export.
 import { QuadChunks } from '../pkg/web/vortex_rdf.js';
-import { CHUNKED_PATTERNS, CHUNKED_ROWS, NEW_QUAD, VARIANTS, chunkedNquads, collect, df, quadKey } from './support.js';
+import { CHUNKED_PATTERNS, CHUNKED_ROWS, VARIANTS, chunkedNquads, collect, df, quadKey } from './support.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -80,13 +80,10 @@ describe('match streams the quads getQuads returns, in its order', () => {
     for (const { name, options } of VARIANTS) {
         test(name, async () => {
             const built = await chunkedStore(options);
-            const tailed = await chunkedStore(options);
-            await tailed.addQuad(NEW_QUAD);
             const stores: [string, VortexRdfStore][] = [
                 ['fromString', built],
                 ['fromQuads', await VortexRdfStore.fromQuads(built.getQuads(), options)],
                 ['fromBytes', await VortexRdfStore.fromBytes(await built.toBytes())],
-                ['an append tail', tailed],
             ];
             for (const [source, store] of stores) {
                 for (const p of CHUNKED_PATTERNS) {
@@ -100,18 +97,11 @@ describe('match streams the quads getQuads returns, in its order', () => {
 
 test('a match bigger than one chunk arrives over several pulls of at most 8,192 rows', async () => {
     const next = vi.spyOn(QuadChunks.prototype, 'next');
-    const tailed = await chunkedStore({ layout: 'dictionary' });
-    await tailed.addQuad(NEW_QUAD);
-    const stores: [string, VortexRdfStore, number][] = [
-        ['dictionary', await chunkedStore({ layout: 'dictionary' }), CHUNKED_ROWS],
-        ['default', await chunkedStore({ layout: 'default' }), CHUNKED_ROWS],
-        ['typed-object', await chunkedStore({ layout: 'typed-object' }), CHUNKED_ROWS],
-        ['dictionary with an append tail', tailed, CHUNKED_ROWS + 1],
-    ];
-    for (const [label, store, rows] of stores) {
+    for (const layout of ['dictionary', 'default', 'typed-object'] as const) {
+        const store = await chunkedStore({ layout });
         next.mockClear();
-        expect((await readEvents(store.match())).length, label).toBe(rows);
-        expect(sizes(next), label).toEqual([8192, 8192, rows - 16384, undefined]);
+        expect((await readEvents(store.match())).length, layout).toBe(CHUNKED_ROWS);
+        expect(sizes(next), layout).toEqual([8192, 8192, CHUNKED_ROWS - 16384, undefined]);
     }
 });
 
@@ -200,26 +190,6 @@ test('a pull that fails is an error event, after the quads already pulled', asyn
         ...failed,
         errors: [expect.stringMatching(/^Error: .*a code slot needs the Dictionary layout/)],
     });
-});
-
-test('a mutation during the iteration leaves the matched snapshot', async () => {
-    for (const layout of ['dictionary', 'default'] as const) {
-        const store = await chunkedStore({ layout });
-        const want = keys(store.getQuads());
-        const last = store.getQuads().at(-1)!;
-        const got: Quad[] = [];
-        for await (const quad of store.match() as unknown as AsyncIterable<Quad>) {
-            got.push(quad);
-            if (got.length === 1) {
-                await store.deleteQuad(last);
-                await store.addQuad(NEW_QUAD);
-            }
-        }
-        expect(keys(got), layout).toEqual(want);
-        expect(store.has(last), layout).toBe(false);
-        expect(store.has(NEW_QUAD), layout).toBe(true);
-        expect(store.size(), layout).toBe(CHUNKED_ROWS);
-    }
 });
 
 describe('the stream rules', () => {
@@ -370,20 +340,5 @@ describe('the stream rules', () => {
         await new Promise((resolve) => failed.on('error', resolve));
         expect(failed._buffer).toHaveLength(0);
         expect(failed.read()).toBeNull();
-    });
-
-    test('a mutation between match() and its first pull leaves the snapshot', async () => {
-        const next = vi.spyOn(QuadChunks.prototype, 'next');
-        for (const layout of ['dictionary', 'default'] as const) {
-            const store = await chunkedStore({ layout });
-            const want = keys(store.getQuads());
-            const last = store.getQuads().at(-1)!;
-            next.mockClear();
-            const stream = store.match();
-            await store.deleteQuad(last);
-            await store.addQuad(NEW_QUAD);
-            expect(next, layout).not.toHaveBeenCalled();
-            expect(keys(await collect(stream)), layout).toEqual(want);
-        }
     });
 });

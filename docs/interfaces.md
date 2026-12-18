@@ -15,11 +15,11 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L91), [`code_chunks`](../core/src/store/read/chunks.rs#L131) |
-| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L167), [`index_components`](../core/src/store/read/metadata.rs#L241), [`partitions`](../core/src/store/query/partitions.rs#L30) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) (from [`dict_reader`](../core/src/store/mod.rs#L196)), see [matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle) |
-| Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L154), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L276) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L88), [`code_chunks`](../core/src/store/read/chunks.rs#L126) |
+| Row counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L163), [`index_components`](../core/src/store/read/metadata.rs#L235), [`partitions`](../core/src/store/query/partitions.rs#L28) |
+| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) (from [`dict_reader`](../core/src/store/mod.rs#L149)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L145), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L276) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
 
 ---
@@ -34,16 +34,15 @@ but a set of subjects kept of its whole run and located in the base) in
 that index's order, any other view's in base row order. `sort_order` in
 `view_statistics` says which ([§3](#3-what-a-view-promises-before-it-is-read)):
 
-- `row_chunks(batch_rows)` — struct chunks in the layout's primary dtype;
-  under a string layout the tail's live rows follow the base.
+- `row_chunks(batch_rows)` — struct chunks in the layout's primary dtype.
 - `code_chunks(columns, batch_rows)` — `u64` code columns
   (`Buffer<TermCode>`), one buffer per requested `QuadColumn` in the
-  requested order; Dictionary layout, empty tail. In memory only the
+  requested order; Dictionary layout. In memory only the
   requested columns are read: decoded into their shared caches, or gathered
   from the base cut to them.
 
-In memory, chunks are exactly `batch_rows` long but the last of the base
-(and of the tail); a file-backed view's scan chunks follow the file's
+In memory, chunks are exactly `batch_rows` long but the last; a
+file-backed view's scan chunks follow the file's
 splits, cut to the cap. In memory a contiguous selection without tombstones
 is sliced from the base, zero-copy over its canonical code columns, and any
 other selection is gathered one window of `batch_rows` live ids per pulled
@@ -96,12 +95,12 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L422) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L419) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L158), each distinct
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L153), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
 store's chunks hold codes, which `dict_reader` decodes). The bindings'
 chunked term reads are built on it (Java's `iterateQuads`, Python's
@@ -156,11 +155,10 @@ Every read is lazy, and a stream's first poll decides how it runs:
   finds a runtime, and run inline without one
   ([file-format.md §8](file-format.md#8-reading-a-file)). A filtered file view's capped count,
   window and one-shot reads evaluate the filter split by split under the
-  same rule. Its uncapped count, a delete's search for the rows it
-  tombstones and a `keep`'s pass spawn their splits, as `quads_vec` and
-  `shared_quads_vec` spawn their split reads, whenever there is more than
-  one and a runtime is current: each such call, once it has spawned, must
-  be polled to completion inside that runtime.
+  same rule. Its uncapped count and a `keep`'s pass spawn their splits, as
+  `quads_vec` and `shared_quads_vec` spawn their split reads, whenever there
+  is more than one and a runtime is current: each such call, once it has
+  spawned, must be polled to completion inside that runtime.
 
 An engine that polls on tokio, as DataFusion does, meets every one of
 these. A consumer polling outside tokio gets the inline driver on a view's
@@ -177,14 +175,14 @@ is the one way it fails.
 
 | Field | Meaning |
 |---|---|
-| `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare still to run, and every file view without a pending filter except one whose index run is unread and of unknown width or under tombstones; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter or compare has yet to test (their live rows under tombstones), or an unread index run's width, or the base's rows when that width is unknown. The tail's live rows count in both. |
-| `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort and the view reads no tail row. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and `?p?g` on file or with its graph checked inside an in-memory run) and for its windows, keeps, partitions and chained matches, but a subject set kept of its whole run, which is located in the base; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), that keep among them, a served one's index order being base order within its bound terms. `None` for a view that reads tail rows (they follow the base in append order). |
+| `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare still to run, and every file view without a pending filter except one whose index run is unread and of unknown width or under tombstones; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter or compare has yet to test (their live rows under tombstones), or an unread index run's width, or the base's rows when that width is unknown. |
+| `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and `?p?g` on file or with its graph checked inside an in-memory run) and for its windows, keeps, partitions and chained matches, but a subject set kept of its whole run, which is located in the base; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), that keep among them, a served one's index order being base order within its bound terms. `None` otherwise. |
 | `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a tombstone-free contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). |
 | `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. A view whose filter or compare is pending reads as the rows it tests. |
 | `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. A subject set kept of the view's whole run and located in the base is a view on the base, with none. |
 | `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
-| `tombstones`, `tail_rows` | Rows tombstoned in the base (never counted) and live rows in the append tail (counted, read last). |
-| `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots-and-mutation)). |
+| `tombstones` | Rows tombstoned in the base (never counted). |
+| `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots)). |
 
 `index_components()` lists the store's index children, each with its
 component name, its `IndexType`, its sort order (`Posg`, `Ospg`, or none
@@ -199,18 +197,16 @@ file it lists the file's children, as every file view does.
 contiguous pieces of its rows, in the view's order: reading them in turn
 reads the view. A served view is cut in its index's order into served
 windows of about equal live rows, each keeping the view's `sort_order`.
-Any other view is cut in base order, each partition applying the view's
-filter and tombstones to its own rows only, its size about equal *before*
-filtering. For `n` = 1 the one partition is the view itself, its serve plan
-and pending selection included. The append tail rides with the last
-partition, so every partition but the last keeps the view's order, and the
-last keeps it only when the view reads no tail row; a view selecting no
-base row is its own one partition. Each partition is an ordinary view, so
+Any other view is cut in base order, each partition keeping the view's
+order and applying the view's filter and tombstones to its own rows only,
+its size about equal *before* filtering. For `n` = 1 the one partition is
+the view itself, its serve plan and pending selection included; a view
+selecting no base row is its own one partition. Each partition is an ordinary view, so
 an engine reads one per worker through its chunk streams.
 
 ## 4. Narrowing natively
 
-Everything in [matching.md §16](./matching.md#16-narrowing-beyond-a-pattern)
+Everything in [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)
 is the engine's pushdown vocabulary: `keep`/`keep_many` (a code set or range
 per column, applied through the store's probes, zone maps or a scan
 conjunct), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
@@ -223,7 +219,7 @@ for all the terms it holds.
 `filter_codes(predicate, candidates)` answers `(passed, undecided)`, both
 ascending subsets of the candidate codes: a candidate is decided only where
 the native rule is certain
-([matching.md §16.4](./matching.md#164-predicates-and-the-dictionary-handle)),
+([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)),
 and one in neither set fails. An engine keeps `passed` (as a `keep`),
 evaluates `undecided` itself, and drops the rest. A `FILTER` holding several
 conjuncts on one variable, such as the two bounds of a range, is one
@@ -349,44 +345,37 @@ each later one, and a reference run's rows at the quad table), each with its
 rows.
 
 `locate_codes(CodePattern, offset, limit)` is the located run alone: it
-answers only a whole Dictionary store (no tail, tombstones or narrowing),
+answers only a whole Dictionary store (no tombstones or narrowing),
 mapped from a file or held in memory, and returns `None` otherwise. Both
 locate the same run, so a store answers a pattern with the same rows in the
 same order however it was opened; in memory the run reads the base's and the
 index components' probes, and builds without the `file-io` feature (wasm)
 locate in memory as native ones do.
 
-## 5. Snapshots and mutation
+## 5. Snapshots
 
 A `VortexRdfStore` value is a snapshot: views share an immutable base, and
-every read of a view sees the same rows. `add_quads`, `delete_quad`,
-`delete_matching` and `compact` return new stores and leave the old ones
-valid.
+every read of a view sees the same rows. A store never changes once built or
+opened: there is no way to add or delete a quad in place. An engine that
+needs row-level changes keeps them in a table format above the files, such
+as Apache Iceberg, and builds or opens a store for each file it writes.
 
 - `generation()` identifies the data behind a view. Views derived by
-  `match_pattern`, `keep`, `window` and `partitions` keep it; a build, an
-  open, `add_quads`, a delete and `compact` each take a new one from one
-  process-wide counter (an `add_quads` that adds nothing returns the store
-  as it is). Views of one generation select from the same base rows, codes
-  and tail — the key for cached plans and statistics. A generation is never
-  persisted.
+  `match_pattern`, `keep`, `window` and `partitions` keep it; a build and an
+  open each take a new one from one process-wide counter, so two opens of one
+  file have different generations. Views of one generation select from the
+  same base rows and codes — the key for cached plans and statistics. A
+  generation is never persisted.
 - `DictReader::dictionary_id()` (and `DictSnapshot::dictionary_id`)
-  identifies the code vocabulary. Every view of one store shares it; a
-  `compact` re-encodes against a new dictionary and changes it, as does
-  opening the file again. Equal ids promise equal codes; different ids
-  promise nothing, so an engine that interns codes re-encodes its constants
-  when the id changes.
-- Under the Dictionary layout an append tail holds strings whose terms have
-  no code: `row_chunks`, `code_chunks` and `keep` refuse such a view, and
-  `code_columns_gathered` and `dict_reader()` answer `None`. A
-  transactional engine therefore compacts on commit, or serves strings
-  (`quads`, `row_chunks` on a string layout) while a tail exists, and
-  re-takes the dictionary handle after the compaction.
+  identifies the code vocabulary. Every view of one store shares it; another
+  build, or opening the file again, gives a new one. Equal ids promise equal
+  codes; different ids promise nothing, so an engine that interns codes
+  re-encodes its constants when the id changes.
 - A store opened by [`from_file`](../core/src/store/persist/open.rs#L261)
   reads its memory-mapped file in place, and so does every view, partition
   and stream derived from it: the file must not be truncated or rewritten
   while any of them lives. Replacing it by a rename
-  (as `compact` and the file writers do) is fine on Unix, where the mapping
+  (as the file writers do) is fine on Unix, where the mapping
   keeps the old file; Windows refuses to rename over a mapped file.
   [`from_file_in_memory`](../core/src/store/persist/open.rs#L271) loads the
   file whole instead and never reads it again.
@@ -401,8 +390,8 @@ count and scan to child 0
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
 [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L252) decodes.
-That is the file's base alone: a view's narrowing, tombstones and tail live
-in the store, and its rows come out through the streams of
+That is the file's base alone: a view's narrowing and tombstones live in
+the store, and its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion
 integration can register the file through vortex's own data source over it
 (`VortexFile::data_source`); this repository tests the open and the scan

@@ -32,7 +32,6 @@ describe('term validation and malformed input', () => {
             const input = [...quads.slice(0, n - 1), malformed];
             const atLast = new RegExp(`Invalid quad object at index ${n - 1}$`);
             await expect.soft(VortexRdfStore.fromQuads(input)).rejects.toThrow(atLast);
-            await expect.soft(VortexRdfStore.empty().addQuads(input)).rejects.toThrow(atLast);
         }
     });
 
@@ -42,19 +41,10 @@ describe('term validation and malformed input', () => {
             .toThrow(/Invalid quad object in RDF\/JS stream at position 1/);
     });
 
-    test('addQuads rejects a batch with a malformed quad and leaves the store unchanged', async () => {
+    test('has throws a malformed quad object as an Error', async () => {
         const store = await nquadsStore();
-        await expect(store.addQuads([good, badObject])).rejects.toThrow(/Invalid quad object/);
-        expect(await store.size()).toBe(6);
-    });
-
-    test('addQuad / deleteQuad reject and has throws a malformed quad object as an Error', async () => {
-        const store = await nquadsStore();
-        await expect(store.addQuad({} as any)).rejects.toThrow(/Invalid quad/);
-        await expect(store.deleteQuad({} as any)).rejects.toThrow(/Invalid quad/);
         expect(() => store.has({} as any)).toThrow(/Invalid quad/);
         expect(() => store.has({} as any)).toThrow(Error);
-        expect(await store.size()).toBe(6);
     });
 
     test('fromBytes / fromQuads reject garbage input', async () => {
@@ -91,9 +81,6 @@ describe('term validation and malformed input', () => {
         for (const quad of cases) {
             // Soft, so that one run reports every entry point that accepts a case.
             expect.soft(() => store.has(quad)).toThrow(/Invalid quad object/);
-            await expect.soft(store.addQuad(quad)).rejects.toThrow(/Invalid quad object/);
-            await expect.soft(store.deleteQuad(quad)).rejects.toThrow(/Invalid quad object/);
-            await expect.soft(store.addQuads([quad])).rejects.toThrow(/Invalid quad object at index 0/);
             await expect.soft(VortexRdfStore.fromQuads([quad])).rejects.toThrow(/Invalid quad object at index 0/);
             await expect.soft(VortexRdfStore.fromQuads(Readable.from([quad], { objectMode: true }))).rejects
                 .toThrow(/Invalid quad object in RDF\/JS stream at position 0/);
@@ -102,17 +89,23 @@ describe('term validation and malformed input', () => {
     });
 
     test('an absent graph field means the default graph', async () => {
-        const store = VortexRdfStore.empty();
-        await store.addQuad({ subject: s, predicate: p, object: o } as unknown as Quad);
-        expect(await store.has(df.quad(ex('s'), ex('p'), df.literal('o')))).toBe(true);
-        expect(store.countQuads(null, null, null, df.defaultGraph())).toBe(1);
+        const graphless = { subject: s, predicate: p, object: o } as unknown as Quad;
+        for (const store of [
+            await VortexRdfStore.fromQuads([graphless]),
+            await VortexRdfStore.fromQuads(Readable.from([graphless], { objectMode: true })),
+        ]) {
+            expect(store.has(df.quad(ex('s'), ex('p'), df.literal('o')))).toBe(true);
+            expect(store.has(graphless)).toBe(true);
+            expect(store.countQuads(null, null, null, df.defaultGraph())).toBe(1);
+        }
     });
 
     test('blank-node labels are validated on both ingest paths', async () => {
         const store = await nquadsStore();
         const bad = df.quad(df.blankNode('not a label'), ex('p'), df.literal('o'));
-        await expect(store.addQuad(bad)).rejects.toThrow(/Invalid quad object/);
         await expect(VortexRdfStore.fromQuads([bad])).rejects.toThrow(/Invalid quad object at index 0/);
+        await expect(VortexRdfStore.fromQuads(Readable.from([bad], { objectMode: true }))).rejects
+            .toThrow(/Invalid quad object in RDF\/JS stream at position 0/);
         expect(() => store.has(bad)).toThrow(/Invalid quad object/);
     });
 
@@ -160,9 +153,7 @@ describe('error types', () => {
         expect(() => store.countQuads(null, { termType: 'Nope', value: '' } as unknown as Term)).toThrow(TypeError);
         expect(() => store.countQuads(10n as unknown as Term)).toThrow(TypeError);
         expect(() => store.has(badQuad)).toThrow(TypeError);
-        await expect(store.addQuad(badQuad)).rejects.toThrow(TypeError);
-        await expect(store.deleteQuad(badQuad)).rejects.toThrow(TypeError);
-        await expect(store.addQuads([NEW_QUAD, badQuad])).rejects.toThrow(TypeError);
+        await expect(VortexRdfStore.fromQuads([NEW_QUAD, badQuad])).rejects.toThrow(TypeError);
         // The packer and the Rust-side term constructors alike.
         await expect(VortexRdfStore.fromQuads([badQuad])).rejects.toThrow(TypeError);
         const badIri = df.quad(df.namedNode('not an iri'), ex('p'), df.literal('o'));

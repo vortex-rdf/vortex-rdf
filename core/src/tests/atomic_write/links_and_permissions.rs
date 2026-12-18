@@ -158,27 +158,6 @@ async fn test_a_symlink_to_a_directory_or_a_loop_is_refused() {
     assert_eq!(entries(&target_dir), Vec::<PathBuf>::new());
 }
 
-/// Compaction rewrites the store file through the same writer, so a store
-/// opened through a link is compacted in place and the link stays.
-#[tokio::test]
-async fn test_compacting_a_store_opened_through_a_symlink_keeps_the_link() {
-    let (_dir, v3, current) = versioned_store().await;
-    let store = VortexRdfStore::from_file(&current).await.unwrap();
-    let extra = extra_quad();
-
-    let compacted = store
-        .add_quad(extra)
-        .await
-        .unwrap()
-        .compact()
-        .await
-        .unwrap();
-
-    assert!(is_link(&current) && !is_link(&v3));
-    assert_eq!(compacted.size().await.unwrap(), 13);
-    assert_eq!(stored_size(&v3).await, 13);
-}
-
 /// The new store has the permission bits of the one it replaces, however
 /// restrictive or permissive they are.
 #[tokio::test]
@@ -326,22 +305,6 @@ async fn test_a_store_the_process_cannot_write_is_never_replaced() {
     assert_eq!(entries(dir.path()), vec![path.clone()]);
 }
 
-/// The gather the refusals below are checked against is recorded:
-/// compacting a store file the process can write gathers its live rows
-/// exactly once.
-#[tokio::test]
-async fn test_compaction_of_a_writable_store_gathers_once() {
-    let (_dir, path) =
-        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Default, vec![]).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let rec = Recorder::start();
-
-    let compacted = store.compact().await.unwrap();
-
-    assert_eq!(rec.count(&Event::RawQuadsGathered), 1);
-    assert_eq!(compacted.size().await.unwrap(), 12);
-}
-
 /// Through a link, the file the link ends at is the one probed: a link to
 /// a read-only store is refused and left as it was, and so is the store.
 #[tokio::test]
@@ -364,41 +327,6 @@ async fn test_a_symlink_to_a_store_the_process_cannot_write_is_refused() {
     assert!(is_link(&current));
     assert_eq!(std::fs::read(&v3).unwrap(), before);
     assert_eq!(entries(&dir.path().join("versions")), vec![v3]);
-}
-
-/// Compaction rewrites the store file through the same writer, so a store
-/// file the process cannot write is not compacted either: the compaction
-/// fails and the file is left as it was — and it fails first, before the
-/// live rows are gathered, sorted and built (the gather is counted).
-#[tokio::test]
-async fn test_compaction_leaves_a_store_the_process_cannot_write_alone() {
-    let (dir, path) =
-        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Default, vec![]).await;
-    if !read_only_is_honoured(&path) {
-        return;
-    }
-    let before = std::fs::read(&path).unwrap();
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let extra = extra_quad();
-
-    let tailed = store.add_quad(extra).await.unwrap();
-    let rec = Recorder::start();
-
-    let error = tailed
-        .compact()
-        .await
-        .err()
-        .expect("a read-only store file must not be rewritten");
-
-    assert_eq!(
-        rec.count(&Event::RawQuadsGathered),
-        0,
-        "the live rows were gathered although the store file cannot be rewritten"
-    );
-
-    assert_permission_denied(&error);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
 }
 
 /// Puts a directory's mode back when dropped, so the temp directory can
@@ -439,14 +367,51 @@ fn read_only_dir(path: &Path) -> Option<RestoreMode> {
     Some(restore)
 }
 
-/// Compaction's spill runs go where its temp file goes — beside the file
-/// the store replaces, links followed — not beside the link the store was
-/// opened through. Through `current -> versions/v3.vortex` in a directory
-/// that takes no new files, the compaction succeeds because `versions/`
-/// does, and nothing is left in either directory. The run directory is
-/// named after the file it sits beside, not after the link.
+/// The replacement also needs the directory (the temp file is created
+/// beside the store, then renamed over it), so a writable store file in a
+/// directory that takes no new files is refused too: with
+/// `PermissionDenied` naming the path, before any input is read, and the
+/// store stays byte-identical with nothing left beside it.
 #[tokio::test]
-async fn test_compaction_spills_beside_the_file_it_replaces_not_the_link() {
+async fn test_a_store_in_a_directory_the_process_cannot_write_is_never_replaced() {
+    let (dir, path) =
+        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Default, vec![]).await;
+    let before = std::fs::read(&path).unwrap();
+    let Some(_read_only) = read_only_dir(dir.path()) else {
+        return;
+    };
+    let polled = Arc::new(AtomicBool::new(false));
+
+    let error = crate::io::quads_stream_to_vortex_file(
+        recording_stream(polled.clone()),
+        &path,
+        LayoutStrategy::Dictionary,
+        vec![],
+    )
+    .await
+    .expect_err("a store in a read-only directory must not be replaced");
+
+    assert_permission_denied(&error);
+    assert!(
+        error.to_string().contains(&format!("{path:?}")),
+        "the error must name the path: {error}"
+    );
+    assert!(
+        !polled.load(Ordering::SeqCst),
+        "the input was read although the store cannot be replaced"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(entries(dir.path()), vec![path.clone()]);
+}
+
+/// A write's spill runs go where its temp file goes — beside the file it
+/// replaces, links followed — not beside the link it was asked to write
+/// through. Through `current -> versions/v3.vortex` in a directory that
+/// takes no new files, the write succeeds because `versions/` does, and
+/// nothing is left in either directory. The run directory is named after
+/// the file it sits beside, not after the link.
+#[tokio::test]
+async fn test_a_write_through_a_link_spills_beside_the_file_it_replaces() {
     // `VORTEX_RDF_SPILL_DIR` outranks any placement by design: only assert
     // the default placement when it is absent.
     if std::env::var_os("VORTEX_RDF_SPILL_DIR").is_some() {
@@ -454,21 +419,16 @@ async fn test_compaction_spills_beside_the_file_it_replaces_not_the_link() {
         return;
     }
     let (dir, v3, current) = versioned_store().await;
-    let store = VortexRdfStore::from_file(&current).await.unwrap();
-    let extra = extra_quad();
-    let tailed = store.add_quad(extra).await.unwrap();
     let Some(_read_only) = read_only_dir(dir.path()) else {
         return;
     };
     let rec = Recorder::start();
 
-    let compacted = tailed
-        .compact()
+    rebuild(&current, modular_quads(13, 3, 4))
         .await
         .expect("the link's directory takes no spill runs, the target's directory does");
 
     assert!(is_link(&current) && !is_link(&v3));
-    assert_eq!(compacted.size().await.unwrap(), 13);
     assert_eq!(stored_size(&v3).await, 13);
     let versions = dir.path().join("versions");
     let spilled = last_spill_dir(&rec);
@@ -568,325 +528,4 @@ async fn test_serialize_spills_beside_the_output() {
     let name = spilled.file_name().unwrap().to_string_lossy().into_owned();
     assert!(name.starts_with(".out.vortex.spill-"), "{name}");
     assert_eq!(entries(dir.path()), vec![path]);
-}
-
-/// 4,200 new quads: past the 4,096-row auto-compaction floor.
-fn past_the_floor() -> Vec<Quad> {
-    (100..4_300)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/s{i:05}"),
-                &format!("http://example.org/p{}", i % 3),
-                &format!("object {}", i % 5),
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect()
-}
-
-/// What an append whose auto-compaction was refused leaves: `batch` is in
-/// the tail on top of the twelve quads of the base, matches and counts
-/// see it, nothing was gathered since `rec` started (the refusal came
-/// before any work), an explicit `compact()` still reports
-/// `PermissionDenied`, and a later append goes the same way and is kept
-/// too. Returns the store after that later append.
-async fn assert_kept_in_the_tail(
-    appended: VortexRdfStore,
-    batch: &[Quad],
-    rec: &Recorder,
-) -> VortexRdfStore {
-    assert_eq!(appended.tail_len(), 4_200, "the batch is in the tail");
-    assert_eq!(appended.size().await.unwrap(), 12 + 4_200);
-    let appended_subject = iri_subject("s00100");
-    assert_eq!(
-        matched_size(&appended, Some(&appended_subject), None, None, None).await,
-        1
-    );
-    let p0 = iri("p0");
-    let expected_p0 = modular_quads(12, 3, 4)
-        .iter()
-        .chain(batch.iter())
-        .filter(|quad| quad.predicate == p0)
-        .count();
-    assert_eq!(
-        matched_size(&appended, None, Some(&p0), None, None).await,
-        expected_p0
-    );
-    assert_eq!(rec.count(&Event::RawQuadsGathered), 0);
-
-    // Explicit compaction still says why it cannot happen.
-    let error = appended
-        .compact()
-        .await
-        .err()
-        .expect("an explicit compaction of a store that cannot be rewritten must fail");
-    assert_permission_denied(&error);
-
-    // A later append retries, is refused the same way, and is kept too.
-    let extra = make_quad(
-        "http://example.org/s99999",
-        "http://example.org/p0",
-        "object 9",
-        GraphName::DefaultGraph,
-    );
-    let more = appended.add_quad(extra).await.unwrap();
-    assert_eq!(more.tail_len(), 4_201);
-    assert_eq!(more.size().await.unwrap(), 12 + 4_201);
-    assert_eq!(rec.count(&Event::RawQuadsGathered), 0);
-    more
-}
-
-/// An append whose auto-compaction is refused because the store file
-/// cannot be written keeps its batch: the quads stay in the in-memory
-/// tail, where matches and counts see them, and the store comes back.
-/// Nothing is gathered or built to find that out, the file is untouched,
-/// an explicit `compact()` still reports `PermissionDenied`, and later
-/// appends go the same way.
-#[tokio::test]
-async fn test_appends_past_the_floor_stay_in_the_tail_when_the_file_cannot_be_rewritten() {
-    let (dir, path) = write_store_file(
-        modular_quads(12, 3, 4),
-        LayoutStrategy::Default,
-        vec![IndexType::SecondaryByReference],
-    )
-    .await;
-    if !read_only_is_honoured(&path) {
-        return;
-    }
-    let before = std::fs::read(&path).unwrap();
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let batch = past_the_floor();
-    let rec = Recorder::start();
-
-    let appended = store
-        .add_quads(batch.clone())
-        .await
-        .expect("the batch must be kept in the tail, not lost to the refused compaction");
-    assert_kept_in_the_tail(appended, &batch, &rec).await;
-
-    // The file is as it was.
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(mode_of(&path), 0o444);
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
-}
-
-/// The rewrite also needs the directory (the temp file is created beside
-/// the store, then renamed over it), so a writable store file in a
-/// directory the process cannot write into is no more compactable than a
-/// read-only file, and its appends are kept in the tail the same way.
-#[tokio::test]
-async fn test_appends_stay_in_the_tail_when_the_directory_cannot_be_written() {
-    let (dir, path) = write_store_file(
-        modular_quads(12, 3, 4),
-        LayoutStrategy::Default,
-        vec![IndexType::SecondaryByReference],
-    )
-    .await;
-    let before = std::fs::read(&path).unwrap();
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let Some(_read_only) = read_only_dir(dir.path()) else {
-        return;
-    };
-    let batch = past_the_floor();
-    let rec = Recorder::start();
-
-    let appended = store
-        .add_quads(batch.clone())
-        .await
-        .expect("the batch must be kept in the tail, not lost to the refused compaction");
-    assert_kept_in_the_tail(appended, &batch, &rec).await;
-
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
-}
-
-/// What compaction says when the file at the store's path is not the file
-/// the store opened.
-fn assert_replaced_since_open(error: &VortexRdfError, path: &Path) {
-    assert!(
-        matches!(
-            error,
-            VortexRdfError::InvalidOperation(message)
-                if message.contains("was replaced since this store opened it")
-                    && message.contains("reopen it")
-                    && message.contains(&format!("{path:?}"))
-        ),
-        "{error}"
-    );
-    assert!(!error.is_unwritable(), "{error}");
-}
-
-/// A store opened through `current -> versions/v3.vortex` compacts the
-/// file it opened. A link retargeted to another store since then is
-/// refused, and neither store is touched.
-#[tokio::test]
-async fn test_compaction_refuses_a_link_retargeted_since_the_store_opened() {
-    let (dir, v3, current) = versioned_store().await;
-    let store = VortexRdfStore::from_file(&current).await.unwrap();
-    let versions = dir.path().join("versions");
-    let v4 = versions.join("v4.vortex");
-    rebuild(&v4, modular_quads(5, 2, 2)).await.unwrap();
-    std::fs::remove_file(&current).unwrap();
-    symlink("versions/v4.vortex", &current).unwrap();
-    let (v3_before, v4_before) = (std::fs::read(&v3).unwrap(), std::fs::read(&v4).unwrap());
-    let extra = extra_quad();
-    let tailed = store.add_quad(extra).await.unwrap();
-
-    let error = tailed
-        .compact()
-        .await
-        .err()
-        .expect("the link names another store");
-
-    assert_replaced_since_open(&error, &current);
-    assert_eq!(std::fs::read(&v4).unwrap(), v4_before, "v4 was overwritten");
-    assert_eq!(std::fs::read(&v3).unwrap(), v3_before);
-    assert_eq!(entries(&versions), vec![v3, v4]);
-}
-
-/// A file rebuilt by rename while the store has it open is another file
-/// than the one the store opened: compaction refuses it and leaves the
-/// rebuilt store as it is.
-#[tokio::test]
-async fn test_compaction_refuses_a_file_rebuilt_by_rename_since_the_store_opened() {
-    let (dir, path) =
-        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Dictionary, vec![]).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    rebuild(&path, modular_quads(5, 2, 2)).await.unwrap();
-    let rebuilt = std::fs::read(&path).unwrap();
-
-    let error = store
-        .compact()
-        .await
-        .err()
-        .expect("the file is not the one the store opened");
-
-    assert_replaced_since_open(&error, &path);
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        rebuilt,
-        "the rebuild was overwritten"
-    );
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
-}
-
-/// A file removed since the store opened it is no other file: compaction
-/// writes the store's rows to the path again, and leaves nothing else
-/// beside them.
-#[tokio::test]
-async fn test_compacting_a_store_whose_file_was_removed_writes_it_again() {
-    let quads = modular_quads(12, 3, 4);
-    let (dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let extra = extra_quad();
-    let tailed = store.add_quad(extra.clone()).await.unwrap();
-    std::fs::remove_file(&path).unwrap();
-
-    let compacted = tailed.compact().await.unwrap();
-
-    let mut want = quads;
-    want.push(extra);
-    assert_eq!(view_strings(&compacted).await, quad_strings(&want));
-    let reopened = VortexRdfStore::from_file(&path).await.unwrap();
-    assert_eq!(view_strings(&reopened).await, quad_strings(&want));
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
-}
-
-/// The append that crosses the auto-compaction threshold does not take
-/// the refusal for the writer's "unwritable": it comes back as the error
-/// it is, and the rebuilt file is untouched.
-#[tokio::test]
-async fn test_an_append_past_the_floor_does_not_absorb_a_replaced_file() {
-    let (dir, path) =
-        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Default, vec![]).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    rebuild(&path, modular_quads(5, 2, 2)).await.unwrap();
-    let rebuilt = std::fs::read(&path).unwrap();
-
-    let error = store
-        .add_quads(past_the_floor())
-        .await
-        .err()
-        .expect("the refusal is reported, not kept in the tail");
-
-    assert_replaced_since_open(&error, &path);
-    assert_eq!(std::fs::read(&path).unwrap(), rebuilt);
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
-}
-
-/// The file is checked again just before the rename: a store replaced
-/// while the new one was being written is not overwritten, and the temp
-/// file goes.
-#[tokio::test]
-async fn test_a_file_replaced_during_the_write_is_not_overwritten() {
-    use crate::io::file::FileIdentity;
-    use crate::io::pending::PendingStore;
-    use vortex_io::VortexWrite as _;
-
-    let (dir, path) =
-        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Default, vec![]).await;
-    let opened = FileIdentity::of(&std::fs::metadata(&path).unwrap());
-    let pending = PendingStore::create_over(&path, opened).await.unwrap();
-    let replacement = path.clone();
-
-    let error = pending
-        .write(|mut writer| async move {
-            writer.write_all(b"the compacted rows".to_vec()).await?;
-            rebuild(&replacement, modular_quads(5, 2, 2)).await
-        })
-        .await
-        .expect_err("the file changed while the store was written");
-
-    assert_replaced_since_open(&error, &path);
-    assert_eq!(stored_size(&path).await, 5, "the rebuild was overwritten");
-    assert_eq!(entries(dir.path()), vec![path.clone()]);
-}
-
-/// Only the writer's refusal before it builds anything — the store file
-/// or its directory cannot be written — says "unwritable". A permission
-/// error from later in the rewrite (here the rename, in a directory that
-/// stopped taking files after the temp file was made) is a failure like
-/// any other, and an append does not hide it.
-#[tokio::test]
-async fn test_only_the_refusal_before_the_build_counts_as_unwritable() {
-    let (dir, path) =
-        write_store_file(modular_quads(12, 3, 4), LayoutStrategy::Default, vec![]).await;
-    if !read_only_is_honoured(&path) {
-        return;
-    }
-    let error = rebuild(&path, modular_quads(5, 2, 2))
-        .await
-        .expect_err("a read-only store must not be replaced");
-    assert!(error.is_unwritable(), "a read-only file: {error}");
-
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    {
-        let Some(_read_only) = read_only_dir(dir.path()) else {
-            return;
-        };
-        let error = rebuild(&path, modular_quads(5, 2, 2))
-            .await
-            .expect_err("a store in a read-only directory must not be replaced");
-        assert!(error.is_unwritable(), "a read-only directory: {error}");
-    }
-
-    let restore = RestoreMode::new(dir.path());
-    let watched = dir.path().to_path_buf();
-    let result = write_store_atomically(&path, |writer| async move {
-        drop(writer);
-        // The temp file exists; from here on the directory takes no rename.
-        std::fs::set_permissions(&watched, std::fs::Permissions::from_mode(0o555)).unwrap();
-        Ok(())
-    })
-    .await;
-    drop(restore);
-    let Err(error) = result else {
-        eprintln!("skipped: the rename went through in a 0555 directory (root?)");
-        return;
-    };
-    assert_permission_denied(&error);
-    assert!(
-        !error.is_unwritable(),
-        "a refused rename after the build is not the pre-flight refusal: {error}"
-    );
 }

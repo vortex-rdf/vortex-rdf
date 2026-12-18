@@ -100,33 +100,6 @@ async fn file_counts_take_every_row_zones_from_sizes() {
     );
 }
 
-/// Rows deleted in zones of graph A alone and in zone 6: the count is the
-/// live rows', the deleted rows left out of the zones taken.
-#[tokio::test]
-async fn file_all_side_respects_tombstones() {
-    let _zones_on = crate::store::test_hooks::ForcedZones::set(true);
-    let (_dir, path) = write_store_file(whole_quads(), LayoutStrategy::Dictionary, vec![]).await;
-    let mut store = VortexRdfStore::from_file(&path).await.unwrap();
-    for i in [100, ZONE_ROWS + 8, 6 * ZONE_ROWS + 2] {
-        let subject = NamedOrBlankNode::from(iri(&format!("s{i:05}")));
-        store = store
-            .delete_matching(Some(&subject), None, None, None)
-            .await
-            .unwrap();
-    }
-    let want = 4 * ZONE_ROWS + ZONE_ROWS / 2 - 3;
-    let rec = Recorder::start();
-    assert_eq!(count(&store, None, "A").await, want, "the live rows");
-    let (all, _) = split_rows(&rec);
-    assert_eq!(
-        all,
-        4 * ZONE_ROWS as u64 - 2,
-        "the zones taken, their deleted rows left out"
-    );
-    let _zones = ForcedZones::set(false);
-    assert_eq!(count(&store, None, "A").await, want, "as with zones off");
-}
-
 /// A filter's every-row zones come from the quad table's zone maps, each
 /// read once per file whatever the splits and the filters: the first count
 /// of `(? ? ? A)` reads `g`'s, a count of graph B reads none more, and

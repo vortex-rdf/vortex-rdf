@@ -333,9 +333,6 @@ async function runMutate(a: StoreAdapter): Promise<Row[]> {
     const dispose = (h: unknown) => reclaim(a, h);
     await bench('add', rows, HEAVY_OPTS, (b) => {
         b.add(`add::${a.slug}`, ...making(() => a.newEmpty(), dispose, (h) => a.addAll(h, fresh)));
-        if (a.addBatch) {
-            b.add(`add_batch::${a.slug}`, ...making(() => a.newEmpty(), dispose, (h) => a.addBatch!(h, fresh)));
-        }
     });
 
     console.log(`[${a.label}] delete (${MUT_BATCH})…`);

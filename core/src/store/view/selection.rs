@@ -24,7 +24,6 @@ use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::store::indexes::LazyRowIds;
 use crate::store::layouts::OwnedQuadPattern;
-use crate::store::read::live::Live;
 use crate::store::schema::RowId;
 use crate::store::view::pending::PendingResidual;
 
@@ -172,14 +171,13 @@ impl ViewSelection {
     }
 
     /// The rows `offset..offset + limit` of a pending selection, read
-    /// without its other ids, beside the base's live rows as far as the
-    /// window knows them ([`Live`]): a pending residual compared only as far
-    /// as the window's last live row, or whole, its matches kept, where the
-    /// window reaches every row ([`PendingResidual::window`]); with
-    /// nothing tombstoned, a run whose rids ascend cut by position, before
-    /// its ids are decoded ([`LazyRowIds::window_with_live`]: a checked
-    /// run's zones counted only until the window fills, a located file
-    /// run's window read from its rows). `None` for an exact selection, a
+    /// without its other ids: a pending residual compared only as far as the
+    /// window's last live row, or whole, its matches kept, where the window
+    /// reaches every row ([`PendingResidual::window`]); with nothing
+    /// tombstoned, a run whose rids ascend cut by position, before its ids
+    /// are decoded ([`LazyRowIds::window`]: a checked run's zones counted
+    /// only until the window fills, a located file run's window read from
+    /// its rows). `None` for an exact selection, a
     /// run under tombstones, or one of unknown width or whose rids do not
     /// ascend, whose window comes from the materialized selection.
     ///
@@ -189,15 +187,14 @@ impl ViewSelection {
         offset: usize,
         limit: usize,
         deleted: Option<&Mask>,
-    ) -> Result<Option<(RowSelection, Live)>> {
+    ) -> Result<Option<RowSelection>> {
         match (self, deleted) {
             (ViewSelection::Residual(residual), _) => {
                 residual.window(offset, limit, deleted).map(Some)
             }
-            (ViewSelection::Pending { ids, .. }, None) => Ok(ids
-                .window_with_live(offset, limit)
-                .await?
-                .map(|(ids, live)| (RowSelection::from_ids(ids), live))),
+            (ViewSelection::Pending { ids, .. }, None) => {
+                Ok(ids.window(offset, limit).await?.map(RowSelection::from_ids))
+            }
             _ => Ok(None),
         }
     }
@@ -343,15 +340,6 @@ impl RowSelection {
         }
     }
 
-    /// Whether the selection holds row `row`.
-    pub(crate) fn contains(&self, row: RowId) -> bool {
-        match self {
-            RowSelection::All => true,
-            RowSelection::Range(range) => range.contains(&row),
-            RowSelection::Ids(ids) => ids.binary_search(&row).is_ok(),
-        }
-    }
-
     /// Narrow to the base rows also named by `ids`, which must be ascending
     /// and unique.
     pub(crate) fn intersect_ids(self, ids: Buffer<RowId>) -> Self {
@@ -461,26 +449,6 @@ impl RowSelection {
     ) -> Option<Vec<u64>> {
         self.holds_at_most(rows)
             .then(|| self.filter_rows(base_len, move |id| deleted.is_none_or(|d| !d.value(id))))
-    }
-
-    /// This selection as a mask over the whole base, one bit per base row, to
-    /// fold into another base-wide mask (the tombstones).
-    pub(crate) fn to_mask(&self, base_len: usize) -> Mask {
-        match self {
-            RowSelection::All => Mask::new_true(base_len),
-            RowSelection::Range(range) => {
-                let range = clamped(range, base_len);
-                // `from_slices` rejects an empty slice, which the canonical
-                // empty selection (`0..0`) is.
-                if range.is_empty() {
-                    return Mask::new_false(base_len);
-                }
-                Mask::from_slices(base_len, vec![(range.start, range.end)])
-            }
-            RowSelection::Ids(ids) => {
-                Mask::from_indices(base_len, ids.iter().map(|&id| id as usize))
-            }
-        }
     }
 
     /// Which of this selection's own rows are not tombstoned: one bit per row
@@ -878,19 +846,6 @@ mod tests {
             as_vec(&RowSelection::Ids(ids(&[1, 3, 5, 9])).intersect_ids(ids(&[3, 4, 9]))),
             vec![3, 9]
         );
-    }
-
-    #[test]
-    fn to_mask_covers_the_selected_base_rows() {
-        assert!(RowSelection::All.to_mask(3).all_true());
-        assert_eq!(set_bits(&RowSelection::Range(1..3).to_mask(4)), vec![1, 2]);
-        assert_eq!(
-            set_bits(&RowSelection::Ids(ids(&[0, 3])).to_mask(4)),
-            vec![0, 3]
-        );
-        // The canonical empty selection is an empty range, which the mask
-        // builder would otherwise reject outright.
-        assert!(RowSelection::empty().to_mask(4).all_false());
     }
 
     #[test]

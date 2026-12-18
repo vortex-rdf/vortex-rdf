@@ -2,7 +2,7 @@
 // oxigraph comparison). This is the JavaScript counterpart of the Rust suite
 // (core/benches/benchmark.rs): same "star" (one-factor-at-a-time) design over
 // the store's real axes — layout × secondary index — swept across the query
-// routing patterns, plus the build, read-back and mutation paths.
+// routing patterns, plus the build and read-back paths.
 //
 // Unlike js/bench/compare.bench.ts (wall-clock, comparative, feeds the Pages
 // dashboard, NEVER uploaded), THIS file IS uploaded to CodSpeed: it runs under
@@ -33,8 +33,8 @@ import { VortexRdfStore, type BuildOptions } from '@vortex-rdf/vortex-rdf-store'
 // module scope, which this instrumented process must never do.
 import { decodeAll, fmtNs, making, onFresh } from './util.js';
 import {
-    FULL_SCAN_PATTERN, genDataset, genFresh, genLiteralTriples, genQuads,
-    genTriples, genTriplesPrefix, nn, routingProbes, type Pat,
+    FULL_SCAN_PATTERN, genDataset, genLiteralTriples, genQuads,
+    genTriples, nn, routingProbes, type Pat,
 } from './datasets.js';
 
 // ─── Dataset shape (env-tunable) ─────────────────────────────────────────────
@@ -55,7 +55,6 @@ import {
 // has anything to prune.
 const DIM = Number(process.env.CODSPEED_BENCH_DIM ?? 32); // triples: DIM³ rows
 const DIM_QUADS = Number(process.env.CODSPEED_BENCH_DIM_QUADS ?? 13); // quads: DIM_QUADS⁴ rows
-const MUT_N = Number(process.env.CODSPEED_MUT_N ?? 500); // add/delete batch size
 
 // ─── Query patterns (probe terms fixed at index 0, so they always hit rows) ──
 const t0 = nn(0);
@@ -103,7 +102,7 @@ async function drain(stream: unknown): Promise<number> {
 // --no-liftoff (codspeed.yml, package.json): with background wasm tier-up
 // enabled, the measured invocation nondeterministically executes Liftoff or
 // TurboFan code, swinging the instruction count on identical code. Reads get a
-// time budget; the costly build/mutation phases
+// time budget; the costly build phases
 // get warmup plus a fixed iteration count so local numbers are stable too.
 const READ_OPTS: BenchOptions = { time: 200, iterations: 10, warmup: true, warmupIterations: 3, throws: true };
 const HEAVY_OPTS: BenchOptions = { time: 0, iterations: 7, warmup: true, warmupIterations: 2, throws: true };
@@ -286,28 +285,10 @@ async function benchReadback(triples: Quad[]): Promise<void> {
     store.free();
 }
 
-/** mutate::<op> — the mutation paths on the JS-default store: per-quad addQuad
- * loop, batched addQuads, per-quad deleteQuad loop. */
-async function benchMutate(): Promise<void> {
-    const fresh = genFresh(MUT_N);
-    const delSlice = genTriplesPrefix(DIM, MUT_N);
-    const opts: BuildOptions = { layout: 'dictionary' };
-
-    await runGroup(HEAVY_OPTS, (b) => {
-        b.add('mutate::addQuad_loop', ...making(() => VortexRdfStore.empty(), free, async (h) => {
-            for (const q of fresh) await h.addQuad(q);
-        }));
-        b.add('mutate::addQuads_batch', ...making(() => VortexRdfStore.empty(), free, (h) => h.addQuads(fresh)));
-        b.add('mutate::deleteQuad_loop', ...onFresh(() => VortexRdfStore.fromQuads(delSlice, opts), async (h) => {
-            for (const q of delSlice) await h.deleteQuad(q);
-        }, free));
-    });
-}
-
 async function main(): Promise<void> {
     console.log(
         `CodSpeed JS bench · triples DIM=${DIM} (${(DIM ** 3).toLocaleString()} rows), ` +
-        `quads DIM_QUADS=${DIM_QUADS} (${(DIM_QUADS ** 4).toLocaleString()} rows), MUT_N=${MUT_N}`,
+        `quads DIM_QUADS=${DIM_QUADS} (${(DIM_QUADS ** 4).toLocaleString()} rows)`,
     );
     const triples = genTriples(DIM);
     const quads = genQuads(DIM_QUADS);
@@ -321,7 +302,6 @@ async function main(): Promise<void> {
     await benchReadPath(triples, realistic);
     await benchReadback(triples);
     await benchLiterals(literals);
-    await benchMutate();
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

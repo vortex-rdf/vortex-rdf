@@ -228,7 +228,7 @@ pub fn dataset_quad(i: usize, m: Moduli) -> Quad {
 }
 
 /// The first `take` rows of an `n`-row dataset generated under moduli `m` —
-/// the delete batch of every mutation bench, so each delete tombstones a row
+/// the delete batch of every mutation bench, so each delete removes a row
 /// the store holds.
 pub fn dataset_prefix(n: usize, m: Moduli, take: usize) -> Vec<Quad> {
     (0..take.min(n)).map(|i| dataset_quad(i, m)).collect()

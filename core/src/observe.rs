@@ -44,12 +44,8 @@ pub(crate) enum Event {
     Spilled(PathBuf),
     /// A term copied into a build's interner, on its first sight.
     TermInterned,
-    /// A dictionary rebuilt from a build's codes (`rebuild_from_codes`).
-    DictionaryRebuilt,
     /// An untouched file-backed store's bytes copied as they are.
     BytesCopied,
-    /// A store's live rows gathered into raw quads (`live_raw_quads`).
-    RawQuadsGathered,
     /// A shared code column decoded into its cache, once.
     SharedDecoded,
 
@@ -100,10 +96,6 @@ pub(crate) enum Event {
     ResidualPiece(usize),
     /// A chained match merged into one match of both patterns.
     ChainMerged,
-    /// A tail matched: `keyed` through its keys, else by a scan.
-    TailMatch { keyed: bool },
-    /// Tail rows keyed, this many.
-    TailKeyed(usize),
     /// A file index child's row ids scanned.
     RidScan,
     /// A served view's rows read point by point in one read: its kept rows,
@@ -178,7 +170,7 @@ pub(crate) enum Event {
     /// A chunk of an in-memory view's decoded stream (`quads`,
     /// `shared_quad_chunks`, the export) read and decoded as it was pulled,
     /// of this many rows: base rows (a served view's covered rows,
-    /// tombstoned ones among them) or tail rows.
+    /// tombstoned ones among them).
     InMemoryChunk(usize),
     /// A chunk of a Dictionary view's quads decoded from its codes read
     /// straight into code buffers, as the bindings' code reads read them
@@ -190,7 +182,7 @@ pub(crate) enum Event {
     PointCodesRead(usize),
     /// A point read resolved a column's encoded-search probe for itself, the
     /// store's probe cache not answering for the array it reads (a transient
-    /// one: a tail, served rows, a projection of the base).
+    /// one: served rows, a projection of the base).
     ProbeResolved,
     /// An in-memory gather of a window of ids: `width`, the columns gathered
     /// off the base (as rows, or point by point into code buffers); `None`

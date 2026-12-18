@@ -269,7 +269,7 @@ impl DictReader {
 
     /// The identity of the dictionary this handle reads: the same for every
     /// view of one store, whose codes are one vocabulary, and a new one for
-    /// the dictionary a build, an open or a `compact` makes, so a consumer
+    /// the dictionary a build or an open makes, so a consumer
     /// that caches codes knows when they stop applying. Equal ids promise
     /// equal codes; dictionaries under different ids may still hold the same
     /// terms. Ids come from one process-wide counter and are never persisted.

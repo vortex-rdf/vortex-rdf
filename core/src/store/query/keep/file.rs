@@ -87,7 +87,6 @@ impl VortexRdfStore {
         Ok(self.derived(
             self.quads
                 .file_with(base, filter, ViewSelection::Exact(narrowed), None),
-            self.tail.clone(),
         ))
     }
 

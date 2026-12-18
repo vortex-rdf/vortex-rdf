@@ -63,7 +63,7 @@ out.flush()?;
 # Ok::<(), Box<dyn std::error::Error>>(()) })?; Ok(()) }
 ```
 
-**Rust** — build in memory, then mutate:
+**Rust** — build in memory, then match:
 
 ```rust
 use oxrdf::{GraphName, NamedNode, Quad};
@@ -77,14 +77,13 @@ let a = Quad::new(s.clone(), p.clone(), NamedNode::new("http://ex/a")?, GraphNam
 let b = Quad::new(s, p, NamedNode::new("http://ex/b")?, GraphName::DefaultGraph);
 
 // Sort the quads and adopt the result as a store (Dictionary layout, no indexes)
-let quads = futures::stream::iter([Ok(RawQuad::from_quad(&a))]);
+let quads = futures::stream::iter([Ok(RawQuad::from_quad(&a)), Ok(RawQuad::from_quad(&b))]);
 let store = VortexRdfStore::from_quads(quads, LayoutStrategy::Dictionary, vec![]).await?;
 
-// Mutations return derived stores: additions append to a tail, deletions tombstone rows
-let store = store.add_quad(b).await?;
-let store = store.delete_quad(&a).await?;
-
-assert_eq!(store.size().await?, 1);
+// A store never changes once built: a match derives a narrowed view of it
+let matched = store.match_pattern(None, None, Some(&b.object), None).await?;
+assert_eq!(matched.size().await?, 1);
+assert_eq!(store.size().await?, 2);
 # Ok::<(), Box<dyn std::error::Error>>(()) })?; Ok(()) }
 ```
 
@@ -152,10 +151,9 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
 - **Column layouts** — `Default` stores the four terms as N-Triples strings; `TypedObject` splits the object into kind/value/datatype/language columns; `Dictionary` stores `u64` codes into one sorted term dictionary of at most `i32::MAX` terms, held as the file's `dictionary` child and read in place from the mapped file, one FSST window at a time. See [docs/file-format.md §4–5](docs/file-format.md#4-the-quad-table).
 - **Secondary indexes** — `SecondaryByCopy` keeps two extra copies of the quads sorted by `(p, o, s, g)` and `(o, s, p, g)`; `SecondaryByReference` keeps sorted `{val, rid}` pairs for predicates and objects. In memory they are binary-searched; in a file, a run is located by a chunk-probe binary search, then range-scanned or point-read. See [docs/file-format.md §6](docs/file-format.md#6-the-index-children) and [docs/matching.md §8](docs/matching.md#8-the-index-resolvers).
 - **Builders** — every build sorts globally by `(s, p, o, g)`: in memory on wasm, out of core (spilling sorted runs to disk) everywhere a filesystem exists. A built store holds each quad once and each term once, in its canonical spelling. See [docs/serialization.md](docs/serialization.md).
-- **The store** — a base (array or memory-mapped file) plus a view: a row selection, tombstone masks and an append tail; `match_pattern` routes each bound position to the cheapest path (subject prefix probe, index, pushed-down filter, mask scan) and matches the tail independently. See [docs/matching.md](docs/matching.md).
-- **Narrowing beyond a pattern** — `keep` restricts a view to a code set or range per column (a `VALUES` block, a term predicate's codes, a namespace) inside the store; `window`/`size_capped`/`exists` stop a filtered file scan at the first block that fills a `LIMIT` or answers an `ASK`; `count_many` counts a batch of probes through a bounded window; `DictReader` serves the dictionary — read in place from a memory-mapped file, or held in memory — with `prefix_range`, candidate `filter_codes` (FILTER predicates over the codes a query produced, including `regex`, `contains`, `strstarts`, `strends`) and a spelling-tolerant `encode`. See [docs/matching.md §16](docs/matching.md#16-narrowing-beyond-a-pattern).
+- **The store** — a base (array or memory-mapped file) plus a view, its row selection; `match_pattern` routes each bound position to the cheapest path (subject prefix probe, index, pushed-down filter, mask scan). A store never changes once built or opened; row-level changes belong to a table format above the files, such as Apache Iceberg. See [docs/matching.md](docs/matching.md).
+- **Narrowing beyond a pattern** — `keep` restricts a view to a code set or range per column (a `VALUES` block, a term predicate's codes, a namespace) inside the store; `window`/`size_capped`/`exists` stop a filtered file scan at the first block that fills a `LIMIT` or answers an `ASK`; `count_many` counts a batch of probes through a bounded window; `DictReader` serves the dictionary — read in place from a memory-mapped file, or held in memory — with `prefix_range`, candidate `filter_codes` (FILTER predicates over the codes a query produced, including `regex`, `contains`, `strstarts`, `strends`) and a spelling-tolerant `encode`. See [docs/matching.md §15](docs/matching.md#15-narrowing-beyond-a-pattern).
 - **Interfaces for a query engine** — `row_chunks`/`code_chunks` stream a view's columns without Arrow (`UInt64` codes under the Dictionary layout); `view_statistics`, `partitions`, `generation` and `dictionary_id` tell a planner what a view holds and when its codes stop applying; vortex's own reader opens a store file as its quad table through `vortex_session()`. See [docs/interfaces.md](docs/interfaces.md).
-- **Mutations & compaction** — additions are accumulated in the `Tail`, deletions set tombstone bits, nothing is rewritten until a compaction rebuilds one sorted, indexed base (automatically once the tail outgrows its thresholds). See [docs/mutations.md](docs/mutations.md).
 - **The `.vortex` container** — one self-describing Vortex file: the quad table, the `dictionary` child and the index children under a `vortex-rdf.store.v2` root, also the byte-exchange format of the bindings. See [docs/file-format.md](docs/file-format.md).
 
 ## Read more
@@ -165,7 +163,6 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
 | [docs/file-format.md](docs/file-format.md) | the `.vortex` store file: root, quad table, dictionary and index children, a worked example |
 | [docs/matching.md](docs/matching.md) | how a quad pattern is resolved on each backend, and what each path costs |
 | [docs/serialization.md](docs/serialization.md) | how a store is built and written: both sort pipelines, columns per layout, index builds |
-| [docs/mutations.md](docs/mutations.md) | the merge-on-read model: tail, tombstones, compaction and auto-compaction |
 | [docs/interfaces.md](docs/interfaces.md) | the contract an external query engine reads the store through: chunk streams, runtimes, view statistics, native narrowing, snapshots, a store file through vortex's reader |
 | [js/README.md](js/README.md) | the JavaScript/WebAssembly bindings |
 | [python/README.md](python/README.md) | the Python bindings |

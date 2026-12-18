@@ -4,9 +4,8 @@
 //! quads carry row ids a 32-bit width cannot hold, through every path that
 //! stores or reads one: the in-memory index builds, the out-of-core merge's
 //! spilled `(key, rid)` runs, the written `rid` columns, located-run counts
-//! and windows, the copy index's served reads under tombstones, chained
-//! matches, the partitions of a match, compaction, `to_bytes` and
-//! `from_parts`.
+//! and windows, the copy index's served reads, chained matches, the
+//! partitions of a match, `to_bytes` and `from_parts`.
 //!
 //! An id narrowed to 32 bits anywhere on the way lands below the base, where
 //! the readers' subtraction fails loudly, instead of naming another row.
@@ -40,7 +39,7 @@ const N: usize = 900;
 const RUN_ROWS: usize = 64;
 
 /// Each index alone: the copy index would answer every probe of a store
-/// holding both. (The spilled and compacted stores carry both.)
+/// holding both.
 fn single_index_sets() -> impl Iterator<Item = Indexes> {
     index_sets().into_iter().filter(|set| set.len() == 1)
 }
@@ -102,8 +101,8 @@ async fn read_strings(view: &VortexRdfStore) -> Vec<String> {
 /// Every row-id-reading surface of `store`, which holds [`dataset`] and was
 /// built or opened under the guard: index matches (served from a copy, or
 /// gathered by a reference's ids), a graph scan, a match chained onto an
-/// index match, the matches' partitions, counts and windows of an index run,
-/// and tombstones over index matches.
+/// index match, the matches' partitions, and counts and windows of an index
+/// run.
 async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
     let p1 = iri("p1");
     let o2 = plain_literal("o2");
@@ -195,64 +194,6 @@ async fn check_store(store: &VortexRdfStore, quads: &[Quad], label: &str) {
             "{label}: window ({offset}, {limit})"
         );
     }
-
-    // ── tombstones over index matches ────────────────────────────────────
-    // Quad 1 carries `p1`, quad 2 `"o2"`: each index match drops one row,
-    // by the row id its child records.
-    let deleted = store
-        .delete_quad(&quads[1])
-        .await
-        .unwrap()
-        .delete_quad(&quads[2])
-        .await
-        .unwrap();
-    let live = |i: usize| i != 1 && i != 2;
-    let by_p = matched_view(&deleted, None, Some(&p1), None, None).await;
-    assert_eq!(
-        view_strings(&by_p).await,
-        rows_where(quads, |i| i % 3 == 1 && live(i)),
-        "{label}: by predicate after deletes"
-    );
-    let live_rows = rows_where(quads, |i| i % 3 == 1 && live(i));
-    let (parts, parts_served) = partition_strings(&by_p, 4).await;
-    let p_served = served_component(&by_p).is_some();
-    assert_eq!(
-        parts_served, p_served,
-        "{label}: partitions after deletes served as the match is"
-    );
-    let live_order = narrowing_order(&by_p, &live_rows, p_served).await;
-    assert_eq!(
-        parts, live_order,
-        "{label}: partitions of the predicate match after deletes"
-    );
-    let by_o = matched_view(&deleted, None, None, Some(&o2), None).await;
-    assert_eq!(
-        view_strings(&by_o).await,
-        rows_where(quads, |i| i % 7 == 2 && live(i)),
-        "{label}: by object after deletes"
-    );
-    assert_eq!(
-        deleted
-            .count_many(&[probe_p.clone(), probe_o.clone()])
-            .await
-            .unwrap(),
-        vec![299, 128],
-        "{label}: counts after deletes"
-    );
-    let window = deleted
-        .run_probe(&probe_p.clone().window(0, Some(3)))
-        .await
-        .unwrap();
-    assert_eq!(
-        served_component(&window).is_some(),
-        p_served,
-        "{label}: window after deletes served as the match is"
-    );
-    assert_eq!(
-        read_strings(&window).await,
-        live_order[..3],
-        "{label}: window after deletes"
-    );
 }
 
 /// What the index children of `parts` record, checked against a store of
@@ -520,61 +461,5 @@ async fn reference_children_keep_val_rid_order_across_u32_max() {
             &[(140, 20), (100, 180), (0, 300), (149, 2)],
         )
         .await;
-    }
-}
-
-/// The rebuilds — an append compacted in memory and in a file, a deletion
-/// compacted, the serialization of a store with a tail — number the rebuilt
-/// rows from the base again, and the rebuilt stores read them.
-#[tokio::test]
-async fn row_ids_past_u32_survive_compaction() {
-    let _base = RowIdBase::set(BASE);
-    let mut quads = dataset();
-    let extra = quads.pop().unwrap();
-    for layout in LAYOUTS {
-        let label = format!("{layout:?}");
-        let indexes = ALL_INDEX_TYPES.to_vec();
-        let store = streamed_store(quads.clone(), layout, indexes.clone()).await;
-        let grown = store.add_quad(extra.clone()).await.unwrap();
-        let mut all = quads.clone();
-        all.push(extra.clone());
-        let compacted = grown.compact().await.unwrap();
-        check_children(
-            &compacted.to_serializable_parts().await.unwrap(),
-            BASE,
-            &label,
-        );
-        check_store(&compacted, &all, &format!("{label}: compacted")).await;
-        let bytes = grown.to_bytes().await.unwrap();
-        let reopened = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-        check_store(&reopened, &all, &format!("{label}: tail serialized")).await;
-        let shrunk = compacted
-            .delete_quad(&extra)
-            .await
-            .unwrap()
-            .compact()
-            .await
-            .unwrap();
-        assert_eq!(view_strings(&shrunk).await, quad_strings(&quads), "{label}");
-
-        {
-            let (_dir, path) = write_store_file(quads.clone(), layout, indexes).await;
-            let file = VortexRdfStore::from_file(&path).await.unwrap();
-            let compacted = file
-                .add_quad(extra.clone())
-                .await
-                .unwrap()
-                .compact()
-                .await
-                .unwrap();
-            assert_eq!(compacted.debug_file_mapped(), Some(true), "{label}");
-            check_store(&compacted, &all, &format!("{label}: file compacted")).await;
-            let reopened = VortexRdfStore::from_file(&path).await.unwrap();
-            check_children(
-                &reopened.to_serializable_parts().await.unwrap(),
-                BASE,
-                &format!("{label}: file compacted"),
-            );
-        }
     }
 }

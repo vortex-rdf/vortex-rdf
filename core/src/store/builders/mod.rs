@@ -24,9 +24,7 @@
 //! arrives as canonical [`RawQuad`]s, one spelling per RDF term, so interning
 //! a spelling interns the term; and both sorts drop repeated quads right after
 //! sorting, before any column, row id or index child is derived, so the rows
-//! and every child describe the same deduplicated dataset. The rebuilds
-//! (compaction, a mutated store's serialization) do the same in one place
-//! (`sorted_live_raw_quads`) before they call [`build_parts_from_raws`].
+//! and every child describe the same deduplicated dataset.
 
 use crate::error::Result;
 use crate::store::RawQuad;
@@ -43,6 +41,7 @@ use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
 
 /// Number of quads per StructArray chunk in streaming/chunked builders.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DEFAULT_CHUNK_ROWS: usize = 100_000;
 
 /// Entries per spill run of the out-of-core build: quads per quad run, and
@@ -215,10 +214,9 @@ pub(crate) fn build_components(
 /// the requested indexes' components over them and, under the Dictionary
 /// layout, a fresh term dictionary derived from `raws` (empty for no rows,
 /// with the components over empty codes, so the index roster and its code
-/// dtypes survive). Every compaction and every mutated store's serialization
-/// runs it, and so does the in-memory builder under the string layouts.
-/// `raws` must be SPOG-sorted with each quad once (as `sorted_live_raw_quads`
-/// and the in-memory builder's sort hand them over): the `s` column is
+/// dtypes survive). The in-memory builder runs it under the string layouts.
+/// `raws` must be SPOG-sorted with each quad once (as the in-memory
+/// builder's sort hands them over): the `s` column is
 /// stamped sorted and the index children are numbered by these rows.
 pub(crate) fn build_parts_from_raws(
     raws: &[RawQuad],

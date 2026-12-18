@@ -83,45 +83,6 @@ pub(crate) fn path_error(what: &str, path: &std::path::Path, e: std::io::Error) 
     ))
 }
 
-/// The source of the `Io` error a store writer returns when it finds, before
-/// anything is built, that this process cannot write the store file or its
-/// directory; [`VortexRdfError::is_unwritable`] looks for it. The error keeps
-/// its kind ([`kind_means_unwritable`]) and its message.
-///
-/// A permission error later in a rewrite (a spill directory, a rename over a
-/// file someone else owns) is not this refusal: it comes after the work was
-/// done, and is reported as the failure it is.
-#[cfg(feature = "file-io")]
-#[derive(Error, Debug)]
-#[error("{0}")]
-pub(crate) struct StoreNotWritable(String);
-
-#[cfg(feature = "file-io")]
-impl StoreNotWritable {
-    /// The I/O error for a refusal of kind `kind` (see
-    /// [`kind_means_unwritable`]) described by `message`.
-    pub(crate) fn error(kind: std::io::ErrorKind, message: String) -> std::io::Error {
-        debug_assert!(kind_means_unwritable(kind), "{kind:?}");
-        std::io::Error::new(kind, Self(message))
-    }
-}
-
-impl VortexRdfError {
-    /// Whether this is a store writer's refusal ([`StoreNotWritable`]), made
-    /// before anything is built, rather than any other I/O failure: the one
-    /// error on which an append's auto-compaction keeps the batch in the tail.
-    /// Never true without `file-io`, where no store is written to a path.
-    pub(crate) fn is_unwritable(&self) -> bool {
-        #[cfg(feature = "file-io")]
-        if let Self::Io(error) = self {
-            return error
-                .get_ref()
-                .is_some_and(|source| source.is::<StoreNotWritable>());
-        }
-        false
-    }
-}
-
 /// `std::result::Result` with [`VortexRdfError`] as the error type.
 pub type Result<T> = std::result::Result<T, VortexRdfError>;
 
@@ -161,25 +122,5 @@ mod tests {
             );
         }
         assert!(!kind_means_unwritable(Error::from_raw_os_error(2).kind()));
-    }
-
-    /// The writer's refusal is recognised, whichever of the two kinds it
-    /// carries, and keeps its kind and message. A bare I/O error of the same
-    /// kind is not the refusal (it can come from anywhere in a rewrite), and
-    /// neither is an error of another origin.
-    #[test]
-    fn only_the_writers_refusal_is_unwritable() {
-        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
-            let refusal = VortexRdfError::Io(StoreNotWritable::error(kind, "no write".into()));
-            assert!(refusal.is_unwritable(), "{kind:?}");
-            assert_eq!(refusal.to_string(), "IO error: no write");
-            assert!(matches!(&refusal, VortexRdfError::Io(e) if e.kind() == kind));
-
-            assert!(!VortexRdfError::Io(Error::from(kind)).is_unwritable());
-            assert!(!VortexRdfError::Io(Error::new(kind, "no write")).is_unwritable());
-        }
-        assert!(!VortexRdfError::Io(Error::from(ErrorKind::NotFound)).is_unwritable());
-        assert!(!VortexRdfError::Deserialization("permission denied".into()).is_unwritable());
-        assert!(!VortexRdfError::InvalidOperation("read-only".into()).is_unwritable());
     }
 }

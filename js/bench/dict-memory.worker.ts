@@ -37,8 +37,6 @@ const opts: DatasetOpts = {
 
 /** Concurrently-live stores used to read off the retained per-store cost. */
 const STORES = Number(process.env.DICT_MEM_STORES ?? 4);
-/** Deletes to run before re-querying, exercising the dictionary-view rebuild. */
-const DELETES = Number(process.env.DICT_MEM_DELETES ?? 5);
 
 async function main(): Promise<void> {
     const variant = VORTEX_VARIANTS.find((v) => v.slug === slugArg);
@@ -90,19 +88,6 @@ async function main(): Promise<void> {
     const wasmAfterFullScan = await wasmHeapMb();
     const jsAfterFullScan = jsHeapMb();
 
-    // ── mutate-then-query ────────────────────────────────────────────────────
-    // Each delete drops the cached dictionary view, so the next read rebuilds
-    // it. That rebuild must be O(1), not O(dictionary).
-    const delQuads = quads.slice(0, DELETES);
-    const mutStart = performance.now();
-    for (const q of delQuads) {
-        await h.deleteQuad(q);
-        await a.countMatch(h, pPat);
-    }
-    const mutateQueryMs = performance.now() - mutStart;
-    const wasmAfterRebuild = await wasmHeapMb();
-    const jsAfterRebuild = jsHeapMb();
-
     for (const s of live) reclaim(a, s);
     live.length = 0;
     const wasmAfterFree = await wasmHeapMb();
@@ -120,19 +105,15 @@ async function main(): Promise<void> {
         decodedChars,
         scanMs,
         decodeMs,
-        mutateQueryMs,
-        deletes: DELETES,
         wasmAfterInit,
         wasmAfterGen,
         wasmAfterFirstQuery,
         wasmAfterFullScan,
-        wasmAfterRebuild,
         wasmAfterFree,
         jsAfterInit,
         jsAfterBuild,
         jsAfterFirstQuery,
         jsAfterFullScan,
-        jsAfterRebuild,
         rssAfterBuild,
         peakRssMb: peakRssMb(),
     };

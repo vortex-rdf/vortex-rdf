@@ -102,9 +102,7 @@ struct PlanCells {
     /// ([`located_span`](FileServePlan::located_span)), read once by row
     /// index for every narrowing after. Its kept rows are the live ones under
     /// the first caller's tombstones, which every caller shares: a plan's
-    /// views keep the tombstones of the view it was resolved for, as only an
-    /// owner's source, which holds no plan, takes new ones
-    /// ([`with_tombstones`](crate::store::QuadsSource::with_tombstones)).
+    /// views keep the tombstones of the view it was resolved for.
     located: OnceLock<ServedSpan>,
 }
 

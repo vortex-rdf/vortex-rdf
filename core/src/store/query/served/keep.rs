@@ -100,7 +100,7 @@ impl VortexRdfStore {
             // is resolved, its pinned codes kept for the reads by id.
             let selection = ViewSelection::Exact(RowSelection::from_ids(Buffer::from(rows)));
             let quads = self.quads.with_selection(selection).with_filter_resolved();
-            return Ok(Some(self.derived(quads, self.tail.clone())));
+            return Ok(Some(self.derived(quads)));
         }
         let test = keep.test(span.len());
         let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {

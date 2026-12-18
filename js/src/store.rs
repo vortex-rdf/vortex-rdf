@@ -6,7 +6,7 @@
 //! are synchronous although core's are `async`: no wasm read path performs
 //! I/O (see `resolve_now`), and only `match` defers its read, to its stream.
 
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::io::Cursor;
 
 use futures::{Stream, stream};
@@ -23,9 +23,7 @@ use crate::chunks::{
 };
 use crate::codes::{ABSENT, code_from_js, code_to_js};
 use crate::error::{core_err, core_err_ctx, js_err, js_range_err, js_type_err};
-use crate::ingest::{
-    js_array_to_dictionary_array, js_array_to_quads, js_array_to_raw_quads, rdfjs_stream_to_quads,
-};
+use crate::ingest::{js_array_to_dictionary_array, js_array_to_raw_quads, rdfjs_stream_to_quads};
 use crate::options::{BuildConfig, parse_build_options};
 use crate::probes::{batch_signal, chunk_probe, parse_probes, read_probe};
 use crate::resolve_now;
@@ -57,14 +55,14 @@ pub struct VortexRdfStore {
     // The store's term dictionary as a JS `LazyDict`, built once on the first
     // Dictionary-layout read and shared by every LazyTerm this store produces
     // (their `.equals` fast path keys on its identity). Not exposed to JS.
-    dict_view: RefCell<Option<JsValue>>,
+    dict_view: OnceCell<JsValue>,
 }
 
 impl VortexRdfStore {
     fn wrap(inner: CoreStore) -> Self {
         Self {
             inner,
-            dict_view: RefCell::new(None),
+            dict_view: OnceCell::new(),
         }
     }
 
@@ -84,8 +82,8 @@ impl VortexRdfStore {
 
     /// The store's dictionary as a snapshot, or `None` when the code path
     /// does not apply. Core's [`dict_reader`](CoreStore::dict_reader) is the
-    /// one "codes are decodable" gate (Dictionary layout, no append tail — see
-    /// its doc for why anything less decodes to wrong terms), and a snapshot
+    /// one "codes are decodable" gate (the Dictionary layout — see its doc for
+    /// why anything less decodes to wrong terms), and a snapshot
     /// needs the dictionary resident, as every dictionary in this build is.
     fn dict_snapshot(&self) -> Option<DictSnapshot> {
         self.inner.dict_reader()?.snapshot()
@@ -101,16 +99,13 @@ impl VortexRdfStore {
     /// crossing per *distinct* term it actually reads, and a query that only
     /// counts rows or compares terms by code pays none at all. Building it is
     /// O(1): nothing is flattened or copied up front. `makeDictView` only
-    /// constructs it and never calls back into the store, so the cache can
-    /// stay borrowed across that call.
-    ///
-    /// Because the snapshot is immutable, `LazyQuad`s handed out before a
-    /// mutation keep decoding against the dictionary their codes address, even
-    /// though `self.dict_view` is dropped so later reads pick up the new one.
+    /// constructs it and never calls back into the store, so the cache is
+    /// filled once and never changes: the store's dictionary never does.
     fn lazy_dict(&self) -> Option<JsValue> {
         let snapshot = self.dict_snapshot()?;
-        let mut cached = self.dict_view.borrow_mut();
-        let view = cached.get_or_insert_with(|| make_dict_view(TermDict { snapshot }));
+        let view = self
+            .dict_view
+            .get_or_init(|| make_dict_view(TermDict { snapshot }));
         Some(view.clone())
     }
 }
@@ -118,10 +113,8 @@ impl VortexRdfStore {
 /// An immutable snapshot of a store's term dictionary, the JS `TermDict`. Its
 /// codes cross as JS numbers, checked both ways by `crate::codes`.
 ///
-/// Handed to the JS lazy read model so that codes produced by one read stay
-/// decodable after the store is mutated — a mutation re-encodes the store
-/// against a fresh dictionary, which would otherwise silently resolve old codes
-/// to the wrong terms. Retains the dictionary only, not the store's quad data.
+/// Handed to the JS lazy read model, which decodes a read's codes through it.
+/// Retains the dictionary only, not the store's quad data.
 #[wasm_bindgen(skip_typescript)]
 pub struct TermDict {
     snapshot: DictSnapshot,
@@ -161,10 +154,6 @@ impl VortexRdfStore {
     #[wasm_bindgen(getter = ABSENT)]
     pub fn absent() -> f64 {
         ABSENT
-    }
-
-    pub fn empty() -> VortexRdfStore {
-        VortexRdfStore::wrap(CoreStore::empty())
     }
 
     /// Takes ownership of the buffer wasm-bindgen marshalled from the caller's
@@ -248,47 +237,6 @@ impl VortexRdfStore {
         resolve_now(self.inner.contains(&quad))
     }
 
-    /// The inner store as one owning its rows, ready for in-place mutation;
-    /// `add*`/`delete*` replace `self.inner` with the result (RDF/JS
-    /// `DatasetCore` mutates in place).
-    async fn owned(&self) -> Result<CoreStore, JsValue> {
-        self.inner.owned().await.map_err(core_err)
-    }
-
-    /// Apply one core mutation to the owned store and install the result.
-    ///
-    /// The dictionary may have changed (auto-compaction re-encodes), so the
-    /// cached `LazyDict` view is dropped and the next read snapshots the new
-    /// one; any `LazyQuad` already handed out keeps the snapshot its codes
-    /// address alive.
-    async fn mutate(
-        &mut self,
-        op: impl AsyncFnOnce(&CoreStore) -> CoreResult<CoreStore>,
-    ) -> Result<(), JsValue> {
-        let owned = self.owned().await?;
-        self.inner = op(&owned).await.map_err(core_err)?;
-        self.dict_view.replace(None);
-        Ok(())
-    }
-
-    #[wasm_bindgen(js_name = addQuad)]
-    pub async fn add_quad(&mut self, quad_js: JsValue) -> Result<(), JsValue> {
-        let quad = quad_arg(&quad_js)?;
-        self.mutate(async |s| s.add_quad(quad).await).await
-    }
-
-    #[wasm_bindgen(js_name = addQuads)]
-    pub async fn add_quads(&mut self, quads_js: js_sys::Array) -> Result<(), JsValue> {
-        let quads = js_array_to_quads(&quads_js)?;
-        self.mutate(async |s| s.add_quads(quads).await).await
-    }
-
-    #[wasm_bindgen(js_name = deleteQuad)]
-    pub async fn delete_quad(&mut self, quad_js: JsValue) -> Result<(), JsValue> {
-        let quad = quad_arg(&quad_js)?;
-        self.mutate(async |s| s.delete_quad(&quad).await).await
-    }
-
     /// The probe is parsed now; the match is read by the pulls of a
     /// [`QuadChunks`] handle, which lazy-rdf.js's `makeLazyQuadStream` serves
     /// as the RDF/JS stream.
@@ -307,8 +255,8 @@ impl VortexRdfStore {
             pattern_probe(subject, predicate, object, graph)?,
             options.as_deref(),
         )?;
-        // The store's rows and its `LazyDict` as they are now: the snapshot
-        // the stream reads, which a later mutation leaves alone.
+        // The store's rows and its `LazyDict`, which the stream holds: a
+        // later `free()` leaves them to it.
         let chunks = QuadChunks::new(self.inner.clone(), probe, self.lazy_dict());
         Ok(make_lazy_quad_stream(chunks))
     }

@@ -25,7 +25,6 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::MemoryBase;
 use crate::store::indexes::get_or_try_init;
-use crate::store::read::live::Live;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
 use crate::store::view::selection::{RowSelection, ViewSelection};
@@ -192,8 +191,7 @@ impl PendingResidual {
     }
 
     /// The live rows `offset..offset + limit` of the matches (`deleted`
-    /// tombstoned), in base row order, beside the base's live matches as far
-    /// as they are known ([`Live`]): walked part by part only until the
+    /// tombstoned), in base row order: walked part by part only until the
     /// window's last row, or taken from every match where the window reaches
     /// every selected row or the matches are kept. A window of no rows walks
     /// wherever it starts, so it reads nothing: its offset alone may reach
@@ -203,17 +201,15 @@ impl PendingResidual {
         offset: usize,
         limit: usize,
         deleted: Option<&Mask>,
-    ) -> Result<(RowSelection, Live)> {
+    ) -> Result<RowSelection> {
         if self.matches.get().is_none()
             && (limit == 0 || !self.reaches_every_row(offset.saturating_add(limit)))
         {
-            let (ids, live) = self.compare(deleted).window(offset, limit)?;
-            return Ok((RowSelection::from_ids(ids), live));
+            let ids = self.compare(deleted).window(offset, limit)?;
+            return Ok(RowSelection::from_ids(ids));
         }
         let matches = self.every_match()?;
-        let base_len = self.base_len();
-        let live = Live::Exact(matches.live_len(deleted, base_len));
-        Ok((matches.window(offset, limit, deleted, base_len), live))
+        Ok(matches.window(offset, limit, deleted, self.base_len()))
     }
 
     /// Test-only hook: whether every match has been computed, so a test can

@@ -156,8 +156,8 @@ async fn read_codes(
 /// file, in memory and over adopted bytes, with no index (a subject's rows
 /// searched on the base, a predicate's and an object's read by a pending
 /// filter's masks, split by split in a stream), a reference index or a copy
-/// (a view the copy serves read off its run), tombstones dropped. Each read
-/// returns the view's rows in the order its one-shot code read has them.
+/// (a view the copy serves read off its run). Each read returns the view's
+/// rows in the order its one-shot code read has them.
 #[tokio::test]
 async fn small_reads_land_in_code_buffers() {
     // Ten quads a subject, two thousand subjects; objects recur every 997
@@ -191,68 +191,59 @@ async fn small_reads_land_in_code_buffers() {
             write_store_file(quads.clone(), LayoutStrategy::Dictionary, config.types()).await;
         for open in Open::FILE {
             let store = open.open(&path).await.unwrap();
-            let tombstoned = store
-                .delete_matching(Some(&s), Some(&p), None, None)
-                .await
-                .unwrap()
-                .delete_matching(None, Some(&iri("p5")), Some(&o), None)
-                .await
-                .unwrap();
             let dict = store.dict_reader().unwrap();
-            for (deleted, owner) in [(false, &store), (true, &tombstoned)] {
-                for (pattern, (s, p, o)) in &patterns {
-                    let tag = format!("{} {open} deleted={deleted} {pattern}", config.name());
-                    let view = owner.match_pattern(*s, *p, *o, None).await.unwrap();
-                    let codes = row_list(&view).await;
-                    let mut want = Vec::new();
-                    for row in &codes {
-                        let terms: Vec<String> = (dict.decode_many(row).await.unwrap())
-                            .into_iter()
-                            .map(Option::unwrap)
-                            .collect();
-                        want.push(<[String; 4]>::try_from(terms).unwrap());
-                    }
-                    assert!(!want.is_empty() && want.len() < 64, "{tag}: {}", want.len());
-                    for api in [
-                        "quads_vec",
-                        "shared_quads_vec",
-                        "quads",
-                        "shared_quad_chunks",
-                    ] {
-                        let rec = Recorder::start();
-                        assert_eq!(read_terms(&view, api).await, want, "{tag} {api}");
-                        let decoded: usize = rec
-                            .picked(|e| match e {
-                                Event::CodesDecoded(rows) => Some(*rows),
-                                _ => None,
-                            })
-                            .into_iter()
-                            .sum();
-                        assert_eq!(
-                            decoded,
-                            want.len(),
-                            "{tag} {api}: decoded from code buffers"
-                        );
-                        assert_eq!(point_codes(&rec), want.len(), "{tag} {api}: read into them");
-                    }
-                    for (columns, batch_rows) in [
-                        (&QuadColumn::ALL[..], None),
-                        (&QuadColumn::ALL[..], Some(4)),
-                        (&[QuadColumn::O, QuadColumn::S][..], Some(3)),
-                    ] {
-                        let api = format!("code read {columns:?} in {batch_rows:?}");
-                        let rec = Recorder::start();
-                        let got = read_codes(&view, columns, batch_rows).await;
-                        let asked: Vec<Vec<TermCode>> = (codes.iter())
-                            .map(|row| columns.iter().map(|c| row[c.index()]).collect())
-                            .collect();
-                        assert_eq!(got, asked, "{tag} {api}");
-                        assert_eq!(
-                            point_codes(&rec),
-                            want.len(),
-                            "{tag} {api}: read into code buffers"
-                        );
-                    }
+            for (pattern, (s, p, o)) in &patterns {
+                let tag = format!("{} {open} {pattern}", config.name());
+                let view = store.match_pattern(*s, *p, *o, None).await.unwrap();
+                let codes = row_list(&view).await;
+                let mut want = Vec::new();
+                for row in &codes {
+                    let terms: Vec<String> = (dict.decode_many(row).await.unwrap())
+                        .into_iter()
+                        .map(Option::unwrap)
+                        .collect();
+                    want.push(<[String; 4]>::try_from(terms).unwrap());
+                }
+                assert!(!want.is_empty() && want.len() < 64, "{tag}: {}", want.len());
+                for api in [
+                    "quads_vec",
+                    "shared_quads_vec",
+                    "quads",
+                    "shared_quad_chunks",
+                ] {
+                    let rec = Recorder::start();
+                    assert_eq!(read_terms(&view, api).await, want, "{tag} {api}");
+                    let decoded: usize = rec
+                        .picked(|e| match e {
+                            Event::CodesDecoded(rows) => Some(*rows),
+                            _ => None,
+                        })
+                        .into_iter()
+                        .sum();
+                    assert_eq!(
+                        decoded,
+                        want.len(),
+                        "{tag} {api}: decoded from code buffers"
+                    );
+                    assert_eq!(point_codes(&rec), want.len(), "{tag} {api}: read into them");
+                }
+                for (columns, batch_rows) in [
+                    (&QuadColumn::ALL[..], None),
+                    (&QuadColumn::ALL[..], Some(4)),
+                    (&[QuadColumn::O, QuadColumn::S][..], Some(3)),
+                ] {
+                    let api = format!("code read {columns:?} in {batch_rows:?}");
+                    let rec = Recorder::start();
+                    let got = read_codes(&view, columns, batch_rows).await;
+                    let asked: Vec<Vec<TermCode>> = (codes.iter())
+                        .map(|row| columns.iter().map(|c| row[c.index()]).collect())
+                        .collect();
+                    assert_eq!(got, asked, "{tag} {api}");
+                    assert_eq!(
+                        point_codes(&rec),
+                        want.len(),
+                        "{tag} {api}: read into code buffers"
+                    );
                 }
             }
         }
@@ -323,10 +314,10 @@ async fn small_stream_windows_read_through_the_base_probes() {
 }
 
 /// A code chunk stream over an encoded in-memory base cuts a wide view into
-/// windows of live ids, and reads each window small enough for point reads
+/// windows of ids, and reads each window small enough for point reads
 /// point by point straight into code buffers, as a small view's whole read
 /// is, with no row struct built and read back: with no index, a predicate's
-/// rows, a tenth of the base, scattered through it, tombstones dropped.
+/// rows, a tenth of the base, scattered through it.
 #[tokio::test]
 async fn small_code_chunk_windows_land_in_code_buffers() {
     let quads: Vec<Quad> = (0..20_000usize)
@@ -348,37 +339,32 @@ async fn small_code_chunk_windows_land_in_code_buffers() {
     .await;
     for open in [Open::Loaded, Open::BytesOwned] {
         let store = open.open(&path).await.unwrap();
-        let tombstoned = (store.delete_matching(Some(&iri_subject("s0123")), None, None, None))
+        let tag = open.to_string();
+        let view = store
+            .match_pattern(None, Some(&p), None, None)
             .await
             .unwrap();
-        for (deleted, owner) in [(false, &store), (true, &tombstoned)] {
-            let tag = format!("{open} deleted={deleted}");
-            let view = owner
-                .match_pattern(None, Some(&p), None, None)
-                .await
-                .unwrap();
-            let codes = row_list(&view).await;
-            assert!(codes.len() > 1_000, "{tag}: {}", codes.len());
-            for columns in [&QuadColumn::ALL[..], &[QuadColumn::O, QuadColumn::S][..]] {
-                let rec = Recorder::start();
-                let got = read_codes(&view, columns, Some(100)).await;
-                let asked: Vec<Vec<TermCode>> = (codes.iter())
-                    .map(|row| columns.iter().map(|c| row[c.index()]).collect())
-                    .collect();
-                assert_eq!(got, asked, "{tag} {columns:?}");
-                let read: usize = rec
-                    .picked(|e| match e {
-                        Event::PointCodesRead(rows) => Some(*rows),
-                        _ => None,
-                    })
-                    .into_iter()
-                    .sum();
-                assert_eq!(
-                    read,
-                    codes.len(),
-                    "{tag} {columns:?}: read into code buffers"
-                );
-            }
+        let codes = row_list(&view).await;
+        assert!(codes.len() > 1_000, "{tag}: {}", codes.len());
+        for columns in [&QuadColumn::ALL[..], &[QuadColumn::O, QuadColumn::S][..]] {
+            let rec = Recorder::start();
+            let got = read_codes(&view, columns, Some(100)).await;
+            let asked: Vec<Vec<TermCode>> = (codes.iter())
+                .map(|row| columns.iter().map(|c| row[c.index()]).collect())
+                .collect();
+            assert_eq!(got, asked, "{tag} {columns:?}");
+            let read: usize = rec
+                .picked(|e| match e {
+                    Event::PointCodesRead(rows) => Some(*rows),
+                    _ => None,
+                })
+                .into_iter()
+                .sum();
+            assert_eq!(
+                read,
+                codes.len(),
+                "{tag} {columns:?}: read into code buffers"
+            );
         }
     }
 }

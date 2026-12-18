@@ -1,5 +1,5 @@
 //! Planner-facing metadata: generations and dictionary identities across
-//! views, opens and mutations, view statistics against the views' reads, the
+//! builds, views and opens, view statistics against the views' reads, the
 //! index child roster, and partitions that tile a view.
 
 use std::collections::BTreeMap;
@@ -58,9 +58,8 @@ async fn assert_views_share_identity(store: &VortexRdfStore, tag: &str) {
     }
 }
 
-/// Views share their store's generation and dictionary. A build, an open, an
-/// append, a delete and a compaction each make new data; a build, an open and
-/// a compaction each a new dictionary, which a delete keeps.
+/// Views share their store's generation and dictionary. A build and an open
+/// each make new data over a new dictionary.
 #[tokio::test]
 async fn test_generation_and_dictionary_identity() {
     let quads = fixture_quads();
@@ -83,41 +82,15 @@ async fn test_generation_and_dictionary_identity() {
         "two builds, two dictionaries"
     );
     assert_ne!(
-        VortexRdfStore::empty().generation(),
-        VortexRdfStore::empty().generation(),
+        built_store(Vec::new(), LayoutStrategy::Dictionary, vec![])
+            .await
+            .generation(),
+        built_store(Vec::new(), LayoutStrategy::Dictionary, vec![])
+            .await
+            .generation(),
         "two empty stores, two generations"
     );
     assert_views_share_identity(&store, "built").await;
-
-    let tailed = store.add_quads(appended_quads(5)).await.unwrap();
-    assert_ne!(
-        tailed.generation(),
-        store.generation(),
-        "an append is new data"
-    );
-    let deleted = store.delete_quad(&quads[0]).await.unwrap();
-    assert_ne!(
-        deleted.generation(),
-        store.generation(),
-        "a delete is new data"
-    );
-    assert_ne!(deleted.generation(), tailed.generation());
-    assert_eq!(
-        deleted.dict_reader().unwrap().dictionary_id(),
-        dictionary,
-        "a delete keeps the dictionary"
-    );
-    let compacted = tailed.compact().await.unwrap();
-    assert_ne!(
-        compacted.generation(),
-        tailed.generation(),
-        "a compaction is new data"
-    );
-    assert_ne!(
-        compacted.dict_reader().unwrap().dictionary_id(),
-        dictionary,
-        "a compaction re-encodes against a new dictionary"
-    );
 
     {
         use std::collections::BTreeSet;
@@ -140,9 +113,7 @@ async fn test_generation_and_dictionary_identity() {
             assert_views_share_identity(&fixture.store, &fixture.tag()).await;
         }
 
-        // The same file opened twice; a delete on a file, which keeps its
-        // dictionary, and its compaction, which rewrites the file and opens
-        // it again.
+        // The same file opened twice.
         let (_dir, path) =
             write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
         let mapped = VortexRdfStore::from_file(&path).await.unwrap();
@@ -157,28 +128,6 @@ async fn test_generation_and_dictionary_identity() {
             again.dict_reader().unwrap().dictionary_id(),
             dictionary,
             "a second open reads a second dictionary"
-        );
-        let deleted = mapped.delete_quad(&quads[0]).await.unwrap();
-        assert_ne!(
-            deleted.generation(),
-            mapped.generation(),
-            "a delete on a file is new data"
-        );
-        assert_eq!(
-            deleted.dict_reader().unwrap().dictionary_id(),
-            dictionary,
-            "a delete on a file keeps its dictionary"
-        );
-        let compacted = deleted.compact().await.unwrap();
-        assert_ne!(
-            compacted.generation(),
-            deleted.generation(),
-            "a file's compaction is new data"
-        );
-        assert_ne!(
-            compacted.dict_reader().unwrap().dictionary_id(),
-            dictionary,
-            "a file's compaction reads a new dictionary"
         );
     }
 }
@@ -209,9 +158,9 @@ async fn assert_rows_bound(view: &VortexRdfStore, stats: &crate::store::ViewStat
 }
 
 /// In memory every count is exact and every view keeps its store's order and
-/// generation; a run of the sorted base is bounded by its subject codes, a
-/// served match names the index child serving it, and tombstones and a tail
-/// are counted.
+/// generation, its `tombstones` zero; a run of the sorted base is bounded by
+/// its subject codes, a served match names the index child serving it, and a
+/// string layout has no codes.
 #[tokio::test]
 async fn test_view_statistics_in_memory() {
     let quads = fixture_quads();
@@ -221,22 +170,17 @@ async fn test_view_statistics_in_memory() {
         vec![IndexType::SecondaryByCopy],
     )
     .await;
-    let deleted = delete_all(&store, quads.iter().step_by(50).take(20)).await;
-    for (base, tombstones) in [(&store, 0), (&deleted, 20)] {
-        for (name, view) in views_of(base).await {
-            let tag = format!("{tombstones} tombstones, {name}");
-            let stats = view.view_statistics().unwrap();
-            assert_eq!(
-                stats.rows,
-                RowCountHint::exact(view.size().await.unwrap()),
-                "{tag}"
-            );
-            assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{tag}");
-            assert_eq!(stats.tombstones, tombstones, "{tag}");
-            assert!(!stats.pending_filter && !stats.file_backed, "{tag}");
-            assert_eq!(stats.tail_rows, 0, "{tag}");
-            assert_eq!(stats.generation, base.generation(), "{tag}");
-        }
+    for (name, view) in views_of(&store).await {
+        let stats = view.view_statistics().unwrap();
+        assert_eq!(
+            stats.rows,
+            RowCountHint::exact(view.size().await.unwrap()),
+            "{name}"
+        );
+        assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{name}");
+        assert_eq!(stats.tombstones, 0, "{name}");
+        assert!(!stats.pending_filter && !stats.file_backed, "{name}");
+        assert_eq!(stats.generation, store.generation(), "{name}");
     }
 
     let views: BTreeMap<&str, VortexRdfStore> = views_of(&store).await.into_iter().collect();
@@ -271,48 +215,34 @@ async fn test_view_statistics_in_memory() {
     let chained = stats_of("chained");
     assert_eq!(chained.selection, SelectionKind::Ids);
     assert_eq!(chained.served_component, None);
-    assert_eq!(
-        deleted.view_statistics().unwrap().code_bounds,
-        [None; 4],
-        "tombstones leave the run's extremes unknown"
-    );
 
-    // The tail is counted after the base, and a string layout has no codes.
-    // The tail's rows follow the base unsorted: a view that reads any of
-    // them has no sort order, one that reads none keeps the base's.
-    let base = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
-    let strings = base.add_quads(appended_quads(7)).await.unwrap();
-    assert_eq!(
-        base.view_statistics().unwrap().sort_order,
-        Some(SortOrder::Spog),
-        "a sorted base without a tail"
-    );
+    // A string layout's sorted base keeps its order and has no codes, and so
+    // does a match on it.
+    let strings = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
     let stats = strings.view_statistics().unwrap();
-    assert_eq!(stats.tail_rows, 7);
-    assert_eq!(stats.rows, RowCountHint::exact(quads.len() + 7));
-    assert_eq!(stats.sort_order, None, "a sorted base with a tail");
+    assert_eq!(stats.rows, RowCountHint::exact(quads.len()));
+    assert_eq!(stats.sort_order, Some(SortOrder::Spog), "a sorted base");
     assert_eq!(
         stats.code_bounds, [None; 4],
         "no codes under a string layout"
     );
-    let base_rows_only = matched_view(&strings, Some(&subject_node(17, 4)), None, None, None)
+    let subject_stats = matched_view(&strings, Some(&subject_node(17, 4)), None, None, None)
         .await
         .view_statistics()
         .unwrap();
     assert_eq!(
-        (base_rows_only.tail_rows, base_rows_only.sort_order),
-        (0, Some(SortOrder::Spog)),
-        "a tailed store's view that reads no tail row"
+        subject_stats.sort_order,
+        Some(SortOrder::Spog),
+        "a string layout's subject match"
     );
 }
 
 /// On file a count is exact unless a pushed-down filter has rows still to
-/// test, when the selection's live rows bound it, or the base has tombstones
-/// and a pending run's ids are unread, when the run's width bounds it; a
-/// pushed-down equality bounds its column by its code, and a served match
-/// names the index child serving it. Every open of a file describes its views
-/// as the file's own. Read under a point-read cap of 256 rows, past which
-/// the fixture's 600-row predicate runs are wide: their ids stay pending.
+/// test, when the selection's rows bound it; a pushed-down equality bounds
+/// its column by its code, and a served match names the index child serving
+/// it. Every open of a file describes its views as the file's own, their
+/// `tombstones` zero. Read under a point-read cap of 256 rows, past which the
+/// fixture's 600-row predicate runs are wide: their ids stay pending.
 #[tokio::test]
 async fn test_view_statistics_file_backed() {
     let _cap = crate::store::test_hooks::ForcedPointCap::set(256);
@@ -320,23 +250,20 @@ async fn test_view_statistics_file_backed() {
     let stores = file_stores().await;
     for fixture in &stores {
         let (tag, store, mapped) = (fixture.tag(), &fixture.store, fixture.mapped());
-        let deleted = delete_all(store, quads.iter().step_by(100).take(10)).await;
-        for (base, tombstones) in [(store, 0), (&deleted, 10)] {
-            for (name, view) in views_of(base).await {
-                let tag = format!("{tag} {tombstones} tombstones, {name}");
-                let stats = view.view_statistics().unwrap();
-                assert_rows_bound(&view, &stats, &tag).await;
-                if !stats.pending_filter && stats.selection != SelectionKind::PendingIndexRun {
-                    assert!(
-                        stats.rows.exact.is_some(),
-                        "{tag}: an exact selection with no filter pending counts exactly"
-                    );
-                }
-                assert_eq!(stats.file_backed, mapped, "{tag}");
-                assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{tag}");
-                assert_eq!(stats.tombstones, tombstones, "{tag}");
-                assert_eq!(stats.generation, base.generation(), "{tag}");
+        for (name, view) in views_of(store).await {
+            let tag = format!("{tag} {name}");
+            let stats = view.view_statistics().unwrap();
+            assert_rows_bound(&view, &stats, &tag).await;
+            if !stats.pending_filter && stats.selection != SelectionKind::PendingIndexRun {
+                assert!(
+                    stats.rows.exact.is_some(),
+                    "{tag}: an exact selection with no filter pending counts exactly"
+                );
             }
+            assert_eq!(stats.file_backed, mapped, "{tag}");
+            assert_eq!(stats.sort_order, Some(read_order(name, &stats)), "{tag}");
+            assert_eq!(stats.tombstones, 0, "{tag}");
+            assert_eq!(stats.generation, store.generation(), "{tag}");
         }
     }
 
@@ -357,19 +284,7 @@ async fn test_view_statistics_file_backed() {
         whole.code_bounds, [None; 4],
         "bounds that would need a read"
     );
-    // The tail's rows follow the file's sorted rows unsorted.
-    assert_eq!(
-        whole.sort_order,
-        Some(SortOrder::Spog),
-        "a sorted file without a tail"
-    );
-    let tailed = store.add_quads(appended_quads(3)).await.unwrap();
-    let stats = tailed.view_statistics().unwrap();
-    assert_eq!(
-        (stats.tail_rows, stats.sort_order),
-        (3, None),
-        "a sorted file with a tail"
-    );
+    assert_eq!(whole.sort_order, Some(SortOrder::Spog), "a sorted file");
     // Unindexed, a predicate match pushes a filter down: the rows it still
     // has to test bound the count, and its code bounds the column.
     let by_p = matched_view(&store, None, Some(&p1), None, None).await;
@@ -387,30 +302,6 @@ async fn test_view_statistics_file_backed() {
         stats.code_bounds,
         [None, Some((p_code, p_code)), None, None]
     );
-    // Rows appended under the predicate add to the bound: the base
-    // selection's rows, then the tail's.
-    let p1_tail: Vec<Quad> = (0..3)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/tail{i}"),
-                "http://example.org/p1",
-                "late",
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect();
-    let by_p = matched_view(
-        &store.add_quads(p1_tail.clone()).await.unwrap(),
-        None,
-        Some(&p1),
-        None,
-        None,
-    )
-    .await;
-    let stats = by_p.view_statistics().unwrap();
-    assert!(stats.pending_filter);
-    assert_eq!(stats.tail_rows, 3);
-    assert_eq!(stats.rows, RowCountHint::at_most(quads.len() + 3));
 
     // Indexed, the match is served and its count exact.
     let copy = mapped_file(IndexConfig::Copy);
@@ -429,26 +320,6 @@ async fn test_view_statistics_file_backed() {
     assert!(stats.pending_filter);
     assert_eq!(stats.rows, RowCountHint::at_most(600));
     assert_eq!(by_pg.size().await.unwrap(), 200);
-    // A tombstone in the served run: the run's width bounds its live rows
-    // until its ids are read, which counts them.
-    let deleted = copy.delete_quad(&quads[1]).await.unwrap();
-    let by_p = matched_view(&deleted, None, Some(&p1), None, None).await;
-    let rows = |view: &VortexRdfStore| view.view_statistics().unwrap().rows;
-    assert_eq!(rows(&by_p), RowCountHint::at_most(600));
-    assert_eq!(by_p.size().await.unwrap(), 599);
-    assert_eq!(rows(&by_p), RowCountHint::exact(599));
-    // With rows appended under the predicate, the bound is the run's width
-    // and the tail's rows.
-    let by_p = matched_view(
-        &deleted.add_quads(p1_tail).await.unwrap(),
-        None,
-        Some(&p1),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(rows(&by_p), RowCountHint::at_most(600 + 3));
-    assert_eq!(by_p.size().await.unwrap(), 602);
 }
 
 /// The children each index set holds, in the order a build emits them.
@@ -561,7 +432,7 @@ const PARTITION_COUNTS: [usize; 5] = [1, 2, 3, 7, 64];
 
 /// A partition count past any view's rows, which cuts the rows a view
 /// selects into one-row partitions — under a pending filter, mostly
-/// partitions without a live row: asked of the views of at most
+/// partitions without a matching row: asked of the views of at most
 /// [`PAST_THE_ROWS_VIEW_ROWS`] rows, which in [`views_of`] are the subject,
 /// the window, the chained match and the empty window.
 const PAST_THE_ROWS: usize = 100_000;
@@ -606,26 +477,19 @@ async fn assert_partitions_tile(view: &VortexRdfStore, tag: &str) {
     }
 }
 
-/// In memory, over every index set: partitions tile each planner view, with
-/// and without tombstones, and a string layout's tail rides with the last.
+/// In memory, over every index set: partitions tile each planner view, and a
+/// string layout's partitions tile its rows, each in the base's order.
 #[tokio::test]
 async fn test_partitions_in_memory() {
     let quads = fixture_quads();
     for indexes in IndexConfig::ALL.map(IndexConfig::types) {
         let store = built_store(quads.clone(), LayoutStrategy::Dictionary, indexes.clone()).await;
-        let deleted = delete_all(&store, quads.iter().step_by(9).take(40)).await;
-        for (base, tombstones) in [(&store, 0), (&deleted, 40)] {
-            for (name, view) in views_of(base).await {
-                assert_partitions_tile(&view, &format!("{indexes:?} {tombstones} {name}")).await;
-            }
+        for (name, view) in views_of(&store).await {
+            assert_partitions_tile(&view, &format!("{indexes:?} {name}")).await;
         }
     }
 
-    let strings = built_store(quads.clone(), LayoutStrategy::Default, vec![])
-        .await
-        .add_quads(appended_quads(7))
-        .await
-        .unwrap();
+    let strings = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
     let parts = strings
         .partitions(NonZeroUsize::new(4).unwrap())
         .await
@@ -643,17 +507,12 @@ async fn test_partitions_in_memory() {
                 .map(|q| q.subject.to_string()),
         );
     }
-    assert_eq!(sizes.iter().sum::<usize>(), quads.len() + 7);
-    assert_eq!(parts[3].tail_size(), 7, "the tail rides with the last");
-    assert!(parts[..3].iter().all(|p| p.tail_size() == 0));
-    // Only the last partition reads tail rows, so only it loses the base's
-    // order.
+    assert_eq!(sizes.iter().sum::<usize>(), quads.len());
     let orders: Vec<Option<SortOrder>> = parts
         .iter()
         .map(|p| p.view_statistics().unwrap().sort_order)
         .collect();
-    let spog = Some(SortOrder::Spog);
-    assert_eq!(orders, [spog, spog, spog, None]);
+    assert_eq!(orders, [Some(SortOrder::Spog); 4]);
     let expected: Vec<String> = strings
         .quads_vec()
         .await
@@ -664,18 +523,14 @@ async fn test_partitions_in_memory() {
     assert_eq!(subjects, expected);
 }
 
-/// Every open of a file, under each index: partitions tile each planner view,
-/// with and without tombstones — served runs, pushed-down filters and windows.
+/// Every open of a file, under each index: partitions tile each planner view —
+/// served runs, pushed-down filters and windows.
 #[tokio::test]
 async fn test_partitions_file_backed() {
-    let quads = fixture_quads();
     for fixture in file_stores().await {
         let (tag, store) = (fixture.tag(), &fixture.store);
-        let deleted = delete_all(store, quads.iter().step_by(13).take(30)).await;
-        for (base, tombstones) in [(store, 0), (&deleted, 30)] {
-            for (name, view) in views_of(base).await {
-                assert_partitions_tile(&view, &format!("{tag} {tombstones} {name}")).await;
-            }
+        for (name, view) in views_of(store).await {
+            assert_partitions_tile(&view, &format!("{tag} {name}")).await;
         }
     }
 }

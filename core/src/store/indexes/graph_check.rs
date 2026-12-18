@@ -27,7 +27,6 @@ use super::components::{IndexComponent, run_order_row_ids};
 use super::serve::{LiveRows, ServedRows};
 use crate::error::Result;
 use crate::store::probes::StructProbes;
-use crate::store::read::live::Live;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
 use crate::store::schema::{COL_G, RowId};
 use crate::store::view::selection::{RowSelection, SelectedRows};
@@ -139,9 +138,8 @@ impl GraphCheck {
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,
-    /// `rids` being the run's slice of the rid column, beside the run's
-    /// matches as far as they are known ([`Live`]). The zones are counted in
-    /// run order only until the window fills, those before it skipped by
+    /// `rids` being the run's slice of the rid column. The zones are counted
+    /// in run order only until the window fills, those before it skipped by
     /// their counts, and only the zones it spans read; a window of no rows
     /// reads nothing.
     pub(crate) fn window(
@@ -149,9 +147,9 @@ impl GraphCheck {
         rids: &ArrayRef,
         offset: usize,
         limit: usize,
-    ) -> Result<(Buffer<RowId>, Live)> {
-        let (positions, live) = self.compare().window(offset, limit)?;
-        Ok((self.ids_at(rids, &RowSelection::Ids(positions))?, live))
+    ) -> Result<Buffer<RowId>> {
+        let positions = self.compare().window(offset, limit)?;
+        self.ids_at(rids, &RowSelection::Ids(positions))
     }
 
     /// The row ids `rids` (the run's slice of the rid column) lists at the

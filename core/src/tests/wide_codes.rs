@@ -3,9 +3,9 @@
 //! `u32::MAX`: a handful of terms then carry codes a 32-bit width cannot
 //! hold, and every path that takes or returns a code — the build's code map,
 //! the written code columns, matches through each index, keeps, batched
-//! probes, mutation and compaction rebuilds, the dictionary handles under
-//! both residencies, the view statistics' code bounds, the chunk exports and
-//! the column kernels — has to carry them unchanged.
+//! probes, the dictionary handles under both residencies, the view
+//! statistics' code bounds, the chunk exports and the column kernels — has
+//! to carry them unchanged.
 //! A code narrowed anywhere on the way lands below the base, where no term
 //! is, so a truncation fails loudly instead of answering with another term.
 
@@ -503,36 +503,6 @@ async fn codes_past_u32_round_trip_through_a_file() {
     let resident = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
     assert!(!resident.dict_reader().unwrap().is_file_backed());
     check_store(&resident, &quads, "from_file_in_memory").await;
-}
-
-/// The rebuilds — an append flattened by compaction, a deletion — mint a
-/// fresh dictionary under the guard, and the rebuilt store's codes are wide
-/// again.
-#[tokio::test]
-async fn codes_past_u32_survive_mutation_rebuilds() {
-    let _base = CodeBase::set(BASE);
-    let mut quads = dataset();
-    let extra = quads.pop().unwrap();
-    let store = streamed_store(quads.clone(), LayoutStrategy::Dictionary, indexes()).await;
-    let grown = store
-        .add_quad(extra.clone())
-        .await
-        .unwrap()
-        .compact()
-        .await
-        .unwrap();
-    quads.push(extra.clone());
-    check_store(&grown, &quads, "added and compacted").await;
-
-    let shrunk = grown
-        .delete_quad(&extra)
-        .await
-        .unwrap()
-        .compact()
-        .await
-        .unwrap();
-    quads.pop();
-    check_store(&shrunk, &quads, "deleted and compacted").await;
 }
 
 /// `code_chunks` and `row_chunks` of `store`, built or opened under the

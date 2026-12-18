@@ -1,13 +1,12 @@
 //! The row/code read surface: the one base-row seam every row reader goes
-//! through ([`BaseRead`]), code columns, and the selected-rows plumbing the
-//! serialization and compaction paths share.
+//! through ([`BaseRead`]), code columns, and the selected-rows plumbing
+//! serialization reads through.
 
 use std::borrow::Cow;
 
 use crate::error::{Result, VortexRdfError};
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
-use crate::store::RawQuad;
 use crate::store::array::{rechunk, with_subject_stamp};
 #[cfg(feature = "file-io")]
 use crate::store::read::chunks::cut_each;
@@ -135,9 +134,8 @@ impl VortexRdfStore {
     ///
     /// A served in-memory view's codes are read here, in its index's order,
     /// or the read's error is returned: never the base's codes in base
-    /// order. `Ok(None)` for a non-Dictionary layout, a non-empty tail (its
-    /// strings are not in the dictionary), a file-backed source, or an
-    /// unserved view over base columns the cache cannot hand out as
+    /// order. `Ok(None)` for a non-Dictionary layout, a file-backed source,
+    /// or an unserved view over base columns the cache cannot hand out as
     /// non-nullable code primitives (encoded); callers then read the rows, as
     /// [`code_columns_gathered`](Self::code_columns_gathered) does after
     /// trying this.
@@ -233,9 +231,8 @@ impl VortexRdfStore {
     /// and the rows they keep are read point by point, by one take, or by
     /// projecting each split at its mask, whichever their density makes
     /// cheapest. An [`InvalidOperation`](crate::VortexRdfError::InvalidOperation)
-    /// where codes are not the store's vocabulary: a non-Dictionary layout,
-    /// or a non-empty tail, whose terms the dictionary lacks. The bindings'
-    /// code-column reads go through here.
+    /// where codes are not the store's vocabulary: a non-Dictionary layout.
+    /// The bindings' code-column reads go through here.
     pub async fn code_columns_gathered(&self) -> Result<[Buffer<TermCode>; 4]> {
         self.ensure_code_view("code_columns_gathered")?;
         if let Some(columns) = self.code_columns()? {
@@ -290,10 +287,10 @@ impl VortexRdfStore {
         primary_codes(rows)
     }
 
-    /// The base rows this view covers, without the tail, in base row order,
-    /// as [`BaseRead`] carries them, read whole: at least the `columns`
-    /// (primary column names), each found by name. The whole-base reads
-    /// (compaction, serialization) read the base through here; the served
+    /// The base rows this view covers, in base row order, as [`BaseRead`]
+    /// carries them, read whole: at least the `columns`
+    /// (primary column names), each found by name. The whole-base read
+    /// (serialization) reads the base through here; the served
     /// fast paths read the answering index instead.
     ///
     /// The read is over the exact selection: a served view's pending
@@ -365,7 +362,7 @@ impl VortexRdfStore {
         ))
     }
 
-    /// The base rows this view covers, without the tail, as one array: the
+    /// The base rows this view covers as one array: the
     /// [`base_read`](Self::base_read) read to completion, with the subject
     /// stamp restored. A read keeps base row order, so the base's
     /// `(s, p, o, g)` provenance (an in-memory base's stamp, the file's
@@ -380,21 +377,6 @@ impl VortexRdfStore {
             .collect()
             .await?;
         with_subject_stamp(rows, self.quads.subject_sorted())
-    }
-
-    /// Every live quad this view covers, decoded to raw N-Triples term strings
-    /// (a file-backed dictionary lifted resident for the decode), base rows
-    /// first in base row order, then the tail's live rows, and how many of
-    /// them came from the base.
-    pub(in crate::store) async fn live_raw_quads(&self) -> Result<(Vec<RawQuad>, usize)> {
-        observe!(RawQuadsGathered);
-        let base = self.base_selected_rows().await?;
-        let mut raws = self.layout.raw_quads_async(&base).await?;
-        let base_rows = raws.len();
-        if let Some(tail) = &self.tail {
-            raws.extend(tail.raw_quads()?);
-        }
-        Ok((raws, base_rows))
     }
 }
 

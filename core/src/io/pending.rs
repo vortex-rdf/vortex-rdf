@@ -4,8 +4,7 @@
 //! up as (its links, its permissions); a store this process cannot write is
 //! never replaced.
 
-use crate::error::{Result, VortexRdfError, path_error};
-use crate::io::file::FileIdentity;
+use crate::error::{Result, path_error};
 
 /// A store file about to be written all-or-nothing: the path has been checked,
 /// the file that takes the bytes is open, and nothing has been built yet.
@@ -37,24 +36,12 @@ use crate::io::file::FileIdentity;
 /// file and no rename; opening a pipe waits for its reader. Any other file
 /// that is not a regular file is refused.
 ///
-/// A store written over the file it was opened from
-/// ([`create_over`](Self::create_over)) replaces only that file: the path must
-/// still name the file with the given identity when the temp file is created
-/// and again just before the rename, or the write is refused with
-/// [`InvalidOperation`](VortexRdfError::InvalidOperation) and nothing is
-/// replaced. A file that is gone is not another file: the store is written
-/// there.
-///
 /// A store the process cannot write is never replaced: before anything is
 /// built, the old file is opened for writing as a probe (not truncated, not
 /// created, nothing changes), and a `PermissionDenied` answer (or a read-only
 /// filesystem's) fails the write with an error naming the path and keeping
 /// the kind. A directory that takes no new file is refused the same way, when
-/// the temp file cannot be created. These two refusals, and only these, are
-/// marked ([`StoreNotWritable`](crate::error::StoreNotWritable)), so a caller
-/// that can do without the write (an append whose auto-compaction is refused)
-/// tells them from a permission error that comes later, such as a refused
-/// rename.
+/// the temp file cannot be created.
 ///
 /// The old file is never modified: overwriting it in place would pull its
 /// pages from under a reader that maps it (SIGBUS, or another store's bytes
@@ -88,8 +75,6 @@ enum Sink {
         /// end.
         target: std::path::PathBuf,
         tmp: TempFile,
-        /// The identity `target` must still have when it is replaced.
-        opened: Option<FileIdentity>,
     },
     /// A character device or a pipe, written in place.
     InPlace,
@@ -103,24 +88,7 @@ impl PendingStore {
     /// the store will replace (private, for an existing store: see
     /// [`create_temp`]) and copy that file's permissions onto it.
     pub(crate) async fn create(path: &std::path::Path) -> Result<Self> {
-        Self::create_over(path, None).await
-    }
-
-    /// [`create`](Self::create) for a store that replaces the file `opened`
-    /// identifies, if there is one.
-    pub(crate) async fn create_over(
-        path: &std::path::Path,
-        opened: Option<FileIdentity>,
-    ) -> Result<Self> {
         let io_error = |what: &str, e: std::io::Error| path_error(what, path, e);
-        // The refusal to write this path: an error like `io_error`'s, marked as
-        // the writer's own (see `StoreNotWritable`).
-        let refusal = |what: &str, e: std::io::Error| {
-            VortexRdfError::Io(crate::error::StoreNotWritable::error(
-                e.kind(),
-                format!("{what} {path:?}: {e}"),
-            ))
-        };
 
         // What the kernel resolves the path to, links included (`/dev/stdout`
         // is a link to the descriptor): a character device or a pipe takes the
@@ -128,9 +96,6 @@ impl PendingStore {
         if let Ok(meta) = tokio::fs::metadata(path).await
             && is_stream(&meta)
         {
-            if opened.is_some() {
-                return Err(replaced_since_open(path));
-            }
             let file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -167,9 +132,6 @@ impl PendingStore {
                 ));
             }
             Ok(meta) => {
-                if opened.is_some_and(|opened| FileIdentity::of(&meta) != Some(opened)) {
-                    return Err(replaced_since_open(path));
-                }
                 // A read-only store signals that it should not be overwritten,
                 // but the rename needs only the directory, so the file itself
                 // is asked: opened for writing, neither truncated nor created,
@@ -190,7 +152,7 @@ impl PendingStore {
                         } else {
                             format!(" ({target:?})")
                         };
-                        return Err(refusal(
+                        return Err(io_error(
                             "replace",
                             std::io::Error::new(
                                 e.kind(),
@@ -210,15 +172,8 @@ impl PendingStore {
         };
 
         let tmp_path = target.with_extension(format!("write-{}.tmp", uuid::Uuid::new_v4()));
-        let file = create_temp(&tmp_path, permissions.is_some()).map_err(|e| {
-            // A directory that takes no new file is as unwritable as a
-            // read-only store; a missing one is just an error.
-            if crate::error::kind_means_unwritable(e.kind()) {
-                refusal("create a temporary file beside", e)
-            } else {
-                io_error("create a temporary file beside", e)
-            }
-        })?;
+        let file = create_temp(&tmp_path, permissions.is_some())
+            .map_err(|e| io_error("create a temporary file beside", e))?;
         // No await between the creation and the guard: dropping this future
         // from here on removes the file.
         let tmp = TempFile(Some(tmp_path));
@@ -233,11 +188,7 @@ impl PendingStore {
 
         Ok(Self {
             path: path.to_path_buf(),
-            sink: Sink::Replace {
-                target,
-                tmp,
-                opened,
-            },
+            sink: Sink::Replace { target, tmp },
             file,
         })
     }
@@ -265,13 +216,8 @@ impl PendingStore {
         let Self { path, sink, file } = self;
         match sink {
             Sink::InPlace => write(file).await,
-            Sink::Replace {
-                target,
-                tmp,
-                opened,
-            } => {
+            Sink::Replace { target, tmp } => {
                 write(file).await?;
-                ensure_unreplaced(&path, &target, opened).await?;
                 tokio::fs::rename(tmp.path(), &target)
                     .await
                     .map_err(|e| path_error("replace", &path, e))?;
@@ -296,31 +242,6 @@ fn is_stream(meta: &std::fs::Metadata) -> bool {
     {
         let _ = meta;
         false
-    }
-}
-
-/// The refusal to replace a file that is not the one the store opened.
-fn replaced_since_open(path: &std::path::Path) -> VortexRdfError {
-    VortexRdfError::InvalidOperation(format!(
-        "the file at {path:?} was replaced since this store opened it; reopen it"
-    ))
-}
-
-/// Refuse unless the file at `target` is still the one `opened` identifies.
-/// A file that is gone is not another file.
-async fn ensure_unreplaced(
-    path: &std::path::Path,
-    target: &std::path::Path,
-    opened: Option<FileIdentity>,
-) -> Result<()> {
-    let Some(opened) = opened else {
-        return Ok(());
-    };
-    match tokio::fs::metadata(target).await {
-        Ok(meta) if FileIdentity::of(&meta) == Some(opened) => Ok(()),
-        Ok(_) => Err(replaced_since_open(path)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(path_error("inspect", path, e)),
     }
 }
 

@@ -179,8 +179,8 @@ pub(crate) fn point_rows_at(
 ///
 /// A probe comes from `probes` when that cache holds `array`'s resolutions
 /// (resolution walks the encoding tree, the fixed cost this path avoids), and
-/// a column the cache declined declines the read; for a transient array (a
-/// tail, served rows) it is resolved per call.
+/// a column the cache declined declines the read; for a transient array
+/// (served rows, say) it is resolved per call.
 fn point_read_columns<'n, C>(
     array: &ArrayRef,
     names: impl IntoIterator<Item = &'n str>,

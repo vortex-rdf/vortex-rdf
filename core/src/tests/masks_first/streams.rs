@@ -1,13 +1,13 @@
 //! The chunk streams over a filtered no-index file view take its pending filter by its masks first, a split at a time
-//! as the stream reaches it: over a code held only by the last split's rows, a code no row holds, a filter whose rows
-//! are all deleted, and filters that keep many rows.
+//! as the stream reaches it: over a code held only by the last split's rows, a code no row holds, and filters that keep
+//! many rows.
 
 use super::*;
 
 /// `rows` quads `s{i:05} p{i % 3} "o{i % 4}"` in the default graph, except
 /// the last three, whose object is `"rare"`, as a Dictionary file of 32-row
 /// leaves with no index: the rare object's rows in the last split only.
-async fn rare_tail_file(rows: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+async fn rare_last_split_file(rows: usize) -> (tempfile::TempDir, std::path::PathBuf) {
     let quads: Vec<Quad> = (0..rows)
         .map(|i| {
             let o = if i + 3 >= rows {
@@ -28,7 +28,7 @@ async fn rare_tail_file(rows: usize) -> (tempfile::TempDir, std::path::PathBuf) 
 
 #[tokio::test]
 async fn test_masked_streams_of_rare_and_absent_codes() {
-    let (_dir, path) = rare_tail_file(8_192).await;
+    let (_dir, path) = rare_last_split_file(8_192).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     // Held only by the last split's rows: the whole file is evaluated before
     // the first chunk, which holds them.
@@ -47,39 +47,6 @@ async fn test_masked_streams_of_rare_and_absent_codes() {
     let mut chunks = absent.code_chunks(&QuadColumn::ALL, 256).unwrap();
     assert!(chunks.next().await.is_none(), "no chunk");
     assert!(masked_reads(&mut rec).is_empty(), "no read of kept rows");
-    // Every row the filter keeps deleted: the masked streams are taken and
-    // their masks keep nothing, so no batch yields a chunk or reads a row.
-    let tombstoned = store
-        .delete_matching(None, None, Some(&plain_literal("rare")), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        tombstoned.size().await.unwrap(),
-        store.size().await.unwrap() - 3
-    );
-    let gone = matched_view(&tombstoned, None, None, Some(&plain_literal("rare")), None).await;
-    for batch_rows in [1, 256, 65_536] {
-        rec.take();
-        let mut codes = gone.code_chunks(&QuadColumn::ALL, batch_rows).unwrap();
-        assert!(
-            codes.next().await.is_none(),
-            "no code chunk, batch {batch_rows}"
-        );
-        let mut rows = gone.row_chunks(batch_rows).unwrap();
-        assert!(
-            rows.next().await.is_none(),
-            "no row chunk, batch {batch_rows}"
-        );
-        assert_eq!(
-            rec.count(&Event::MasksFirstStream),
-            2,
-            "both streams masked, batch {batch_rows}"
-        );
-        assert!(
-            masked_reads(&mut rec).is_empty(),
-            "no read of kept rows, batch {batch_rows}"
-        );
-    }
 }
 
 #[tokio::test]

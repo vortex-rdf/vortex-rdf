@@ -211,7 +211,6 @@ impl VortexRdfStore {
         Ok(self.derived(
             self.quads
                 .file_with(base, FileFilter::pending(filter), selection, serve),
-            self.tail.clone(),
         ))
     }
 

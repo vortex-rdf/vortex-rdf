@@ -41,8 +41,7 @@
 //
 // Alongside: what the first Dictionary read costs, what a full scan with every
 // term materialized costs (the on-demand dictionary's worst case, one boundary
-// crossing per distinct term), and whether repeated mutate-then-query grows the
-// high-water mark.
+// crossing per distinct term).
 //
 // Every config runs in its own process because wasm memory never shrinks; see
 // dict-memory.worker.ts.
@@ -162,9 +161,8 @@ function main(): void {
             console.log(
                 `   terms=${p.cardinality.terms.toLocaleString()}  retained/store=${per === null ? '?' : per.toFixed(1)} MB  ` +
                 `wasm: [${p.wasmPerStore.join(',')}] query=${p.wasmAfterFirstQuery} ` +
-                `scan=${p.wasmAfterFullScan} rebuild=${p.wasmAfterRebuild} MB  ` +
-                `scan=${p.scanMs.toFixed(0)}ms decode=${p.decodeMs.toFixed(0)}ms ` +
-                `mutQuery=${p.mutateQueryMs.toFixed(0)}ms`,
+                `scan=${p.wasmAfterFullScan} MB  ` +
+                `scan=${p.scanMs.toFixed(0)}ms decode=${p.decodeMs.toFixed(0)}ms`,
             );
         }
     }
@@ -186,11 +184,6 @@ function main(): void {
                 terms: p.cardinality.terms,
                 wasm: (p.wasmAfterFirstQuery ?? 0) - (p.wasmPerStore.at(-1) ?? 0)!,
                 js: p.jsAfterFirstQuery - p.jsAfterBuild,
-            })),
-            rebuildGrowthMb: ps.map((p) => ({
-                terms: p.cardinality.terms,
-                growth: (p.wasmAfterRebuild ?? 0) - (p.wasmAfterFullScan ?? 0),
-                mutateQueryMs: Math.round(p.mutateQueryMs),
             })),
             fullScan: ps.map((p) => ({
                 terms: p.cardinality.terms, rows: p.fullRows,

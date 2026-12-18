@@ -131,48 +131,36 @@ async fn test_file_backed_dictionary_serves_from_copy_index() {
     assert_eq!(served.len(), 4);
 }
 
-/// The operations that need the whole dictionary — serialization, mutation
-/// with its tail merge, compaction — lift a file-backed dictionary
-/// transiently and stay correct.
+/// Serialization, which writes the whole dictionary, stays correct over a
+/// file-backed one: the store as opened writes its file's bytes, and a
+/// narrowed view lifts the dictionary transiently, once, and writes it as the
+/// dictionary child, the view's dictionary left file-backed. A fresh store
+/// decodes either standalone.
 #[tokio::test]
-async fn test_file_backed_dictionary_serializes_and_mutates() {
+async fn test_file_backed_dictionary_serializes() {
     let quads = dictionary_test_quads();
     let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
     let fb = VortexRdfStore::from_file(&path).await.unwrap();
 
-    // Serialization lifts the dictionary transiently and writes it as the
-    // dictionary child, which a fresh store decodes standalone.
     let bytes = fb.to_bytes().await.unwrap();
     let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-    let expected = quad_strings(&quads);
     let got: Vec<Quad> = reread.quads().try_collect().await.unwrap();
-    assert_eq!(quad_strings(&got), expected);
+    assert_eq!(quad_strings(&got), quad_strings(&quads), "the whole store");
 
-    // Mutation: an added quad lands in the string tail; reads merge it with
-    // the file-backed base (tail-merge re-encoding lifts transiently).
-    let mut mutated = fb.clone();
-    let extra = make_quad(
-        "http://example.org/added",
-        "http://example.org/p0",
-        "added object",
-        GraphName::DefaultGraph,
+    let p0 = iri("p0");
+    let view = matched_view(&fb, None, Some(&p0), None, None).await;
+    let want: Vec<Quad> = view.quads().try_collect().await.unwrap();
+    assert!(!want.is_empty(), "the view holds rows");
+    assert_eq!(view.debug_dict_lifts(), Some(0), "nothing lifted yet");
+    let bytes = view.to_bytes().await.unwrap();
+    assert_eq!(view.debug_dict_lifts(), Some(1), "the write lifts once");
+    assert!(
+        view.dict_reader().unwrap().is_file_backed(),
+        "a transient lift"
     );
-    mutated = mutated.add_quad(extra.clone()).await.unwrap();
-    assert_eq!(mutated.size().await.unwrap(), quads.len() + 1);
-    assert!(mutated.contains(&extra).await.unwrap());
-    assert_shared_matches_quads(&mutated, "file-backed tailed").await;
-    let merged = mutated.to_bytes().await.unwrap();
-    let merged_store = VortexRdfStore::from_bytes(&merged).await.unwrap();
-    assert_eq!(merged_store.size().await.unwrap(), quads.len() + 1);
-
-    // Deletion + compaction rewrite the source file through the lifted
-    // dictionary; the reopened store serves the surviving quads.
-    let doomed = quads[0].clone();
-    let deleted = fb.delete_quad(&doomed).await.unwrap();
-    assert_shared_matches_quads(&deleted, "file-backed tombstoned").await;
-    let compacted = deleted.compact().await.unwrap();
-    assert_eq!(compacted.size().await.unwrap(), quads.len() - 1);
-    assert!(!compacted.contains(&doomed).await.unwrap());
+    let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
+    let got: Vec<Quad> = reread.quads().try_collect().await.unwrap();
+    assert_eq!(quad_strings(&got), quad_strings(&want), "the narrowed view");
 }
 
 /// An N-Quads export of a file-backed store reads each scan chunk's terms
@@ -213,42 +201,9 @@ async fn export_of_a_file_backed_store_never_lifts_the_dictionary() {
     assert_eq!(String::from_utf8(exported).unwrap(), want);
 }
 
-/// Pins the rows-only read path's dictionary contract: a tombstoned,
-/// *indexed* owner (compacting nothing) must answer `code_columns_gathered`
-/// with codes addressing the store's own dictionary — the one its
-/// `dict_reader` handle decodes. Re-encoding this shape against a fresh
-/// dictionary of the surviving terms, as a serialization-shaped read would,
-/// silently renumbers codes the caller can then only decode wrongly.
-#[tokio::test]
-async fn test_tombstoned_indexed_codes_address_the_stores_dictionary() {
-    let quads = dictionary_test_quads();
-    let (_dir, path) = write_store_file(
-        quads.clone(),
-        LayoutStrategy::Dictionary,
-        vec![IndexType::SecondaryByCopy],
-    )
-    .await;
-    // A file store: the dictionary stays file-backed, the quad rows are read from the file.
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-
-    // Tombstone the quad whose subject sorts first among the s-terms: a
-    // fresh re-encode of the survivors would shift every later subject's
-    // code down by one, so decoding through the store's dictionary handle
-    // would visibly name the wrong terms.
-    let deleted = store.delete_quad(&quads[0]).await.unwrap();
-
-    let cols = deleted.code_columns_gathered().await.unwrap();
-    let reader = deleted
-        .dict_reader()
-        .expect("a tombstoned Dictionary view keeps its dictionary handle");
-    let mut got = decoded_rows(&cols, &reader).await;
-    got.sort();
-    assert_eq!(got, expected_rows(&quads, |i| i > 0));
-}
-
 /// Direct probe parity at multi-chunk scale: every sampled term must resolve
 /// to the same code through the child's point-read probe as through the
-/// resident dictionary, and mutated absent terms must come back `None`.
+/// resident dictionary, and altered terms it lacks must come back `None`.
 #[tokio::test]
 async fn test_file_backed_dictionary_probe_parity() {
     // Enough unique terms to spread the dictionary across several chunk

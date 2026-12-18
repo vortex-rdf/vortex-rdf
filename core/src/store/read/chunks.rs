@@ -13,20 +13,18 @@
 //! of them per chunk, or, over a Dictionary base whose columns stay encoded
 //! (a store read off a file or adopted from bytes, which every take decodes
 //! again), read off the index component, a window of the run's live rows per
-//! chunk; a served file view's are the index child's own chunks
-//! (its located range, its kept rows, or its filtered scan), except
-//! TypedObject's rows, taken from the base a window of ids at a time. Under a
-//! string layout the tail's live rows follow the base, as `quads` orders
-//! them. Nothing is read until the first poll. In memory an unserved
-//! contiguous selection without tombstones is sliced from the base, and any
-//! other is cut into windows of live ids, each gathered when its chunk is
-//! pulled. On file a selection `ExactRead` takes by id is taken one window
-//! of ids per pull; a pending filter it leaves to the masks is evaluated a
-//! split at a time as the stream reaches the split, only the requested
-//! columns read at the rows the split's mask keeps; any other read goes
-//! through the one base-row seam (`base_read`): the few rows `ExactRead`
-//! reads point by point, read at once, or the scan's chunks, streamed
-//! through the row-scan driver.
+//! chunk; a served file view's are the index child's own chunks (its
+//! located range, its kept rows, or its filtered scan), except TypedObject's
+//! rows, taken from the base a window of ids at a time. Nothing is read until
+//! the first poll. In memory an unserved contiguous selection without
+//! tombstones is sliced from the base, and any other is cut into windows of
+//! live ids, each gathered when its chunk is pulled. On file a selection
+//! `ExactRead` takes by id is taken one window of ids per pull; a pending
+//! filter it leaves to the masks is evaluated a split at a time as the
+//! stream reaches the split, only the requested columns read at the rows the
+//! split's mask keeps; any other read goes through the one base-row seam
+//! (`base_read`): the few rows `ExactRead` reads point by point, read at
+//! once, or the scan's chunks, streamed through the row-scan driver.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -46,7 +44,9 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
-use crate::store::array::{batch_ranges, field_as, into_struct_array, rechunk};
+#[cfg(feature = "file-io")]
+use crate::store::array::rechunk;
+use crate::store::array::{batch_ranges, field_as, into_struct_array};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 #[cfg(feature = "file-io")]
 use crate::store::read::file_plan::{FileReadScope, StreamedPlan};
@@ -81,16 +81,12 @@ impl VortexRdfStore {
     /// each of at most `batch_rows` rows (a
     /// file view read split by split, scanned or by its filter's masks, has
     /// its chunks follow the splits, cut to the cap).
-    /// Tombstoned rows are skipped; under a string layout the tail's live
-    /// rows come last. Nothing is read until the first poll, and a read error
-    /// is the stream's last item.
+    /// Tombstoned rows are skipped. Nothing is read until the first poll, and
+    /// a read error is the stream's last item.
     ///
-    /// Errors: `batch_rows == 0` (invalid input); a Dictionary view with a
-    /// non-empty tail, whose strings have no code (an invalid operation:
-    /// `compact` the store first).
+    /// Errors: `batch_rows == 0` (invalid input).
     pub fn row_chunks(&self, batch_rows: usize) -> Result<RowChunkStream> {
         check_batch(batch_rows)?;
-        self.ensure_no_dictionary_tail("row_chunks")?;
         let store = self.clone();
         Ok(ending_at_error(deferred(
             async move { store.row_chunk_source(batch_rows).await },
@@ -126,8 +122,7 @@ impl VortexRdfStore {
     /// read to evaluate it), as does a read by id with no filter pending; one
     /// under a pending filter reads every primary column. Errors:
     /// `batch_rows == 0` or no columns (invalid input), or a view whose rows
-    /// are not code-addressable (an invalid operation: a string layout, or a
-    /// Dictionary view with a non-empty tail).
+    /// are not code-addressable (an invalid operation: a string layout).
     pub fn code_chunks(
         &self,
         columns: &[QuadColumn],
@@ -169,15 +164,13 @@ impl VortexRdfStore {
     }
 
     /// The chunk stream behind [`row_chunks`](Self::row_chunks), built when
-    /// the stream is first polled: the base's rows, then the tail's.
+    /// the stream is first polled.
     async fn row_chunk_source(&self, batch_rows: usize) -> Result<RowChunkStream> {
-        let tail = self.tail_chunks(batch_rows)?;
         let primary = self.layout.strategy().primary_column_names();
-        let base = match self.served_read()? {
-            Some(served) => served.row_chunks(self, primary, batch_rows).await?,
-            None => self.base_chunks(primary, batch_rows).await?,
-        };
-        Ok(base.chain(stream::iter(tail)).boxed())
+        match self.served_read()? {
+            Some(served) => served.row_chunks(self, primary, batch_rows).await,
+            None => self.base_chunks(primary, batch_rows).await,
+        }
     }
 
     /// The chunk stream behind [`code_chunks`](Self::code_chunks), built when
@@ -304,10 +297,10 @@ impl VortexRdfStore {
         Some((all, asked))
     }
 
-    /// The base rows this view covers, without the tail, in chunks of at
-    /// most `batch_rows` rows of at least the `columns` (primary column
-    /// names). In memory a window of live ids ([`MemoryRows::Windows`]) is
-    /// gathered per pull; a file view's read is chosen once
+    /// The base rows this view covers, in chunks of at most `batch_rows`
+    /// rows of at least the `columns` (primary column names). In memory a
+    /// window of live ids ([`MemoryRows::Windows`]) is gathered per pull; a
+    /// file view's read is chosen once
     /// ([`file_base_chunks`](Self::file_base_chunks)); any other read is
     /// [`base_read`](Self::base_read)'s, cut to the cap.
     pub(super) async fn base_chunks(
@@ -369,22 +362,6 @@ impl VortexRdfStore {
             }
             StreamedPlan::Exact(scope, read) => exact_row_chunks(scope, read, batch_rows).await,
         }
-    }
-
-    /// The tail's live rows cut to `batch_rows`, each slice cut when it is
-    /// reached; none without a tail.
-    pub(super) fn tail_chunks(
-        &self,
-        batch_rows: usize,
-    ) -> Result<impl Iterator<Item = Result<ArrayRef>> + Send + 'static> {
-        let rows = self
-            .tail
-            .as_ref()
-            .map(|tail| tail.live_rows())
-            .transpose()?;
-        Ok(rows
-            .into_iter()
-            .flat_map(move |rows| rechunk(rows, batch_rows)))
     }
 }
 

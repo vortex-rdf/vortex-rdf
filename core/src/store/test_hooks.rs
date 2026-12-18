@@ -30,9 +30,7 @@ use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::{DictSnapshot, RowId, Slot, TermCode, VortexRdfStore};
-
-pub(crate) use crate::store::view::{TAIL_FLATTEN_FLOOR, TAIL_MAX_CHUNKS};
+use crate::store::{RowId, Slot, TermCode, VortexRdfStore};
 
 /// A column's recorded graphs per zone, as
 /// [`VortexRdfStore::debug_zone_records`] reads them: `(code, rows)` pairs,
@@ -265,7 +263,7 @@ impl VortexRdfStore {
     pub(crate) async fn debug_unserved(&self) -> Result<VortexRdfStore> {
         let selection = self.quads.materialized_selection().await?;
         let quads = self.quads.with_selection(ViewSelection::Exact(selection));
-        Ok(self.derived(quads, self.tail.clone()))
+        Ok(self.derived(quads))
     }
 
     /// The exact row range this view's base selection is, when it is one
@@ -302,23 +300,6 @@ impl VortexRdfStore {
         match &self.quads.selection {
             ViewSelection::Pending { ids, .. } => ids.window(offset, limit).await,
             ViewSelection::Residual(_) | ViewSelection::Exact(_) => Ok(None),
-        }
-    }
-
-    /// The append tail's physical rows, `None` when nothing has been
-    /// appended.
-    pub(crate) fn debug_tail_rows(&self) -> Option<&ArrayRef> {
-        self.tail.as_ref().map(|tail| &tail.rows)
-    }
-
-    /// The resident dictionary as a snapshot, whatever the append tail:
-    /// [`dict_reader`](VortexRdfStore::dict_reader) withholds a tailed view's
-    /// dictionary, whose codes the view's rows do not address. `None` for
-    /// another layout or a file-backed dictionary.
-    pub(crate) fn debug_dictionary_snapshot(&self) -> Option<DictSnapshot> {
-        match &self.layout {
-            ResolvedLayout::Dictionary(access) => access.reader().snapshot(),
-            _ => None,
         }
     }
 

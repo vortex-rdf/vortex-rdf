@@ -657,8 +657,7 @@ fn sophia_term_bytes<T: sophia::api::term::Term>(t: T) -> usize {
 
 // ─── Mutations ──────────────────────────────────────────────────────────────
 
-/// Quads per mutation batch (`MUT_BATCH`), unclamped: the add row includes
-/// whatever auto-compaction the batch triggers.
+/// Quads per mutation batch (`MUT_BATCH`).
 fn mut_batch() -> usize {
     std::env::var("MUT_BATCH")
         .ok()
@@ -675,8 +674,7 @@ fn memory_runs() -> usize {
 }
 
 /// The primitives of a library that can mutate, which [`run_mutations`] times
-/// as the add and delete phases. Each takes and returns the store, the shape of
-/// Vortex's consuming API.
+/// as the add and delete phases. Each takes and returns the store.
 trait Mutable: Adapter {
     /// A store being mutated.
     type Store;
@@ -816,50 +814,18 @@ impl Adapter for VortexAdapter {
             Obtained::Mapped
         }
     }
-    /// One Vortex row runs the mutation phases: the add phase starts from an
-    /// empty store, which no index or residency knob reaches.
-    fn mutate(&self, run: &Run, rows: &mut Vec<Row>) {
+    /// One Vortex row reports the mutation phases, each unsupported: a store
+    /// is immutable once built. No index or residency knob changes that, so
+    /// the other rows report none.
+    fn mutate(&self, _run: &Run, rows: &mut Vec<Row>) {
         if self.indexes.is_empty() && !self.in_memory {
-            run_mutations(self, run, rows);
+            for phase in ["add", "add_batch", "delete"] {
+                rows.push(unsupported_row(
+                    &format!("{phase}::{}", self.slug()),
+                    "vortex-rdf stores are immutable",
+                ));
+            }
         }
-    }
-}
-
-impl Mutable for VortexAdapter {
-    type Store = VortexRdfStore;
-    type Batch = Vec<Quad>;
-
-    fn batch(&self, quads: Vec<Quad>) -> Self::Batch {
-        quads
-    }
-    fn empty(&self, _run: &Run) -> Self::Store {
-        VortexRdfStore::empty()
-    }
-    fn add(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        rt().block_on(async {
-            let mut store = store;
-            for q in batch {
-                store = store.add_quad(q.clone()).await.expect("add_quad");
-            }
-            store
-        })
-    }
-    fn add_batch(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        rt().block_on(store.add_quads(batch.iter().cloned()))
-            .expect("add_quads")
-    }
-    fn loaded(&self, run: &Run) -> Self::Store {
-        rt().block_on(VortexRdfStore::from_file(&run.artifact))
-            .expect("reopen")
-    }
-    fn delete(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        rt().block_on(async {
-            let mut store = store;
-            for q in batch {
-                store = store.delete_quad(q).await.expect("delete_quad");
-            }
-            store
-        })
     }
 }
 
