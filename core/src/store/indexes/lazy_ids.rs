@@ -13,7 +13,9 @@ use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::{OwnedSortedProbe, SortedProbe};
 
-use super::components::{self, probed_row_ids, run_order_row_ids, sorted_row_ids};
+use super::components::{
+    self, probed_row_ids, probed_row_ids_at, run_order_row_ids, sorted_row_ids,
+};
 use super::get_or_try_init;
 use super::graph_check::GraphCheck;
 #[cfg(feature = "file-io")]
@@ -183,6 +185,31 @@ impl ComponentRun {
                 .flat_map(|run| ids[slots(run)].iter().copied())
                 .collect(),
         })
+    }
+
+    /// The ids of the component rows at `positions` (ascending rows of this
+    /// run, which starts at component row `start`), in their order: picked
+    /// from the run's ids where a read has decoded them, or where
+    /// `positions` is every row of the run; else read off the component's
+    /// rid column at those rows alone through its `probe`
+    /// ([`probed_row_ids_at`]), as [`ids_at`](Self::ids_at) reads runs.
+    pub(crate) fn ids_at_positions(
+        &self,
+        start: u64,
+        probe: Option<&SortedProbe<'_>>,
+        positions: &[u64],
+    ) -> Result<Buffer<RowId>> {
+        if positions.len() < self.rids.len()
+            && self.decoded().is_none()
+            && let Some(probe) = probe
+        {
+            return probed_row_ids_at(probe, positions);
+        }
+        let ids = self.run_order()?;
+        Ok(positions
+            .iter()
+            .map(|&position| ids[(position - start) as usize])
+            .collect())
     }
 }
 

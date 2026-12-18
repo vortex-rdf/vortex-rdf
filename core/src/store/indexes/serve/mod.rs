@@ -280,9 +280,7 @@ impl ServedRows {
     /// Every narrowing that filters rows (a keep, a chained match) builds its
     /// rows here, in one loop that inlines `keep`. Each kept row is pushed
     /// once to buffers reserved for every row offered: two allocations, which
-    /// a doubling buffer would spend on its growth. Keeping fewer than a
-    /// quarter of them gives the rest back (two more): the buffers live as
-    /// long as the narrowed view and every window of it.
+    /// a doubling buffer would spend on its growth ([`kept_buffer`]).
     pub(crate) fn collect<T>(
         rows: impl IntoIterator<Item = T>,
         capacity: usize,
@@ -296,13 +294,9 @@ impl ServedRows {
                 rids.push(rid);
             }
         }
-        if positions.len() < capacity / 4 {
-            positions.shrink_to_fit();
-            rids.shrink_to_fit();
-        }
         Self {
-            positions: Buffer::from(positions),
-            rids: Buffer::from(rids),
+            positions: kept_buffer(positions, capacity),
+            rids: kept_buffer(rids, capacity),
         }
     }
 
@@ -516,6 +510,17 @@ impl SpanRuns {
         }
         cut
     }
+}
+
+/// What a narrowing kept of `offered` rows (their positions, or their base
+/// row ids), pushed to `kept` (reserved for every row offered), as a buffer.
+/// Keeping fewer than a quarter of them gives the rest back: the buffer lives
+/// as long as the narrowed view and every window of it.
+pub(crate) fn kept_buffer(mut kept: Vec<u64>, offered: usize) -> Buffer<u64> {
+    if kept.len() < offered / 4 {
+        kept.shrink_to_fit();
+    }
+    Buffer::from(kept)
 }
 
 /// The positions of the rows of `runs` (ascending, disjoint runs of an

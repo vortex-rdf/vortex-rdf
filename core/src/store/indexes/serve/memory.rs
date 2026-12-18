@@ -15,7 +15,9 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
-use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, positions_of};
+use super::{
+    RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, kept_buffer, positions_of,
+};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
@@ -26,6 +28,13 @@ use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
 use vortex_rdf_encoded_search::SortedProbe;
+
+/// How many of a view's rows a keep's pass over them in memory reads off
+/// the component at once ([`InMemoryServePlan::rows_admitted`]): a piece's
+/// codes in one bounded buffer (512 KiB), the work a read's rows share (a
+/// chunk unpacked, a dictionary's values decoded) done once a piece rather
+/// than once a row.
+const PASS_PIECE_ROWS: usize = 1 << 16;
 
 /// An index's serving plan for an in-memory view: the matched rows are the
 /// contiguous run `range` of the index component's own array, bounded by a
@@ -167,17 +176,11 @@ impl InMemoryServePlan {
     }
 
     /// The view's rows `admit` keeps, in the component's order: each row's
-    /// index among the view's rows, position in the component and base row
-    /// id offered to `admit`, a range's or runs' ids read at their rows
-    /// ([`rids_at`](Self::rids_at)). What a keep or a chained match of the
-    /// view keeps.
-    pub(crate) fn kept_rows(
-        &self,
-        mut admit: impl FnMut(usize, u64, RowId) -> bool,
-    ) -> Result<ServedRows> {
-        let keep = |((position, rid), i): ((u64, RowId), usize)| {
-            admit(i, position, rid).then_some((position, rid))
-        };
+    /// index among the view's rows offered to `admit`, a range's or runs'
+    /// ids read at their rows ([`rids_at`](Self::rids_at)). What a chained
+    /// match of the view keeps.
+    fn kept_rows(&self, mut admit: impl FnMut(usize) -> bool) -> Result<ServedRows> {
+        let keep = |(row, i): ((u64, RowId), usize)| admit(i).then_some(row);
         Ok(match self.span.rows() {
             SpanRows::Listed(kept) => {
                 ServedRows::collect(kept.positions_and_rids().zip(0..), kept.len(), keep)
@@ -188,6 +191,55 @@ impl InMemoryServePlan {
                 ServedRows::collect(rows.zip(0..), rids.len(), keep)
             }
         })
+    }
+
+    /// The view's rows whose code in the component's column `column`
+    /// `admits`, in the component's order: what a keep of the view keeps.
+    /// The column is read through its cached probe a piece of the view's
+    /// rows at a time ([`codes_in_pieces`]), and the admitted rows' base row
+    /// ids at those rows alone ([`ComponentRun::ids_at_positions`]); kept
+    /// rows carry theirs. Whether the base's codes are resident or encoded,
+    /// this costs less than testing each row's code at its row id in the
+    /// base, which takes every row's id and reads the base out of order.
+    /// `None` where no probe reads the column.
+    pub(crate) fn rows_admitted(
+        &self,
+        column: &str,
+        admits: impl Fn(TermCode) -> bool,
+    ) -> Result<Option<ServedRows>> {
+        let Some(probe) = self.component_probe(column) else {
+            return Ok(None);
+        };
+        let offered = self.span_len();
+        let mut positions = Vec::with_capacity(offered);
+        let rids = match self.span.rows() {
+            SpanRows::Listed(kept) => {
+                let mut rids = Vec::with_capacity(offered);
+                codes_in_pieces(&self.span, probe, PASS_PIECE_ROWS, |i, position, code| {
+                    if admits(code) {
+                        positions.push(position);
+                        rids.push(kept.rids[i]);
+                    }
+                });
+                kept_buffer(rids, offered)
+            }
+            SpanRows::Runs(_) => {
+                codes_in_pieces(&self.span, probe, PASS_PIECE_ROWS, |_, position, code| {
+                    if admits(code) {
+                        positions.push(position);
+                    }
+                });
+                self.ids.ids_at_positions(
+                    self.run.start,
+                    self.component_probe(COL_RID),
+                    &positions,
+                )?
+            }
+        };
+        Ok(Some(ServedRows {
+            positions: kept_buffer(positions, offered),
+            rids,
+        }))
     }
 
     /// The view's rows where `holds` holds, in the component's order: what a
@@ -227,7 +279,7 @@ impl InMemoryServePlan {
             Validity::NonNullable,
         )?;
         let holding = holds(&read.into_array())?;
-        self.kept_rows(|i, _, _| holding.value(i))
+        self.kept_rows(|i| holding.value(i))
     }
 
     /// The serving component's `name` column through its cached probe, which
@@ -269,27 +321,15 @@ impl InMemoryServePlan {
     /// such as a string copy's); the caller takes the rows off the component
     /// ([`chunk`](Self::chunk)).
     fn point_columns(&self, read: &RowsRead) -> Option<[Buffer<TermCode>; 4]> {
-        let rows = match read {
-            RowsRead::Listed(positions) => PointRows::at(positions),
-            RowsRead::PointRange(range) => {
-                PointRows::Range(range.start as usize..range.end as usize)
-            }
-            RowsRead::VortexRange(_) => return None,
-        };
+        if let RowsRead::VortexRange(_) = read {
+            return None;
+        }
+        let rows = PointRows::of(read);
         let column = |name: &str| -> Option<Buffer<TermCode>> {
             let probe = self.probes.by_name(&self.array, name).flatten()?.probe();
-            Some(match &rows {
-                PointRows::Range(range) => {
-                    let mut codes = vec![0; range.len()];
-                    probe.read_into(range.start, &mut codes);
-                    Buffer::from(codes)
-                }
-                PointRows::At(positions) => {
-                    let mut codes = vec![0; positions.len()];
-                    probe.read_at(positions, &mut codes);
-                    Buffer::from(codes)
-                }
-            })
+            let mut codes = vec![0; rows.len()];
+            rows.read(probe, &mut codes);
+            Some(Buffer::from(codes))
         };
         let [s, p, o, g] = PRIMARY_COLUMNS;
         let columns = [column(s)?, column(p)?, column(o)?, column(g)?];
@@ -431,7 +471,8 @@ impl InMemoryServePlan {
 }
 
 /// The rows a point read of a view takes
-/// ([`InMemoryServePlan::point_columns`]).
+/// ([`InMemoryServePlan::point_columns`]), or a piece of a pass reads
+/// ([`codes_in_pieces`]).
 enum PointRows {
     /// A range.
     Range(Range<usize>),
@@ -440,14 +481,68 @@ enum PointRows {
 }
 
 impl PointRows {
-    /// The rows at the component positions `positions`.
-    fn at(positions: &[u64]) -> Self {
-        PointRows::At(
-            positions
-                .iter()
-                .map(|&position| position as usize)
-                .collect(),
-        )
+    /// The rows `read` takes, read point by point however wide: a range in
+    /// one pass, listed rows at their positions.
+    fn of(read: &RowsRead) -> Self {
+        match read {
+            RowsRead::Listed(positions) => PointRows::At(
+                positions
+                    .iter()
+                    .map(|&position| position as usize)
+                    .collect(),
+            ),
+            RowsRead::PointRange(range) | RowsRead::VortexRange(range) => {
+                PointRows::Range(range.start as usize..range.end as usize)
+            }
+        }
+    }
+
+    /// How many rows these are.
+    fn len(&self) -> usize {
+        match self {
+            PointRows::Range(range) => range.len(),
+            PointRows::At(positions) => positions.len(),
+        }
+    }
+
+    /// The `k`th row's position in the component.
+    fn position(&self, k: usize) -> u64 {
+        match self {
+            PointRows::Range(range) => (range.start + k) as u64,
+            PointRows::At(positions) => positions[k] as u64,
+        }
+    }
+
+    /// The values `probe`'s column holds at these rows into `out` (one a
+    /// row): a range in one pass, positions in one batched read.
+    fn read(&self, probe: &SortedProbe<'_>, out: &mut [u64]) {
+        match self {
+            PointRows::Range(range) => probe.read_into(range.start, out),
+            PointRows::At(positions) => probe.read_at(positions, out),
+        }
+    }
+}
+
+/// Calls `each` with the index among `span`'s rows, the component position
+/// and the code `probe` reads there of every row of the span, in order: the
+/// codes read `piece_rows` rows at a time into one buffer, each piece as a
+/// read of the span takes it ([`ServedSpan::read`]), a range in one pass and
+/// listed rows in one batched read, rather than a probe walk a row.
+fn codes_in_pieces(
+    span: &ServedSpan,
+    probe: &SortedProbe<'_>,
+    piece_rows: usize,
+    mut each: impl FnMut(usize, u64, TermCode),
+) {
+    let mut codes = Vec::new();
+    for window in batch_ranges(span.len(), piece_rows) {
+        let rows = PointRows::of(&span.read(window.clone()));
+        codes.resize(rows.len(), 0);
+        rows.read(probe, &mut codes);
+        observe!(ServedPassRead(codes.len()));
+        for (k, &code) in codes.iter().enumerate() {
+            each(window.start + k, rows.position(k), code);
+        }
     }
 }
 
@@ -461,4 +556,74 @@ fn primary_struct(columns: [Buffer<TermCode>; 4]) -> Result<ArrayRef> {
         Validity::NonNullable,
     )?
     .into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_rdf_encoded_search::OwnedSortedProbe;
+
+    use super::codes_in_pieces;
+    use crate::observe::{Event, Recorder};
+    use crate::store::indexes::serve::{ServedRows, ServedSpan};
+
+    /// A pass over a span in pieces of any size offers each of its rows
+    /// once, in order, with the row's index among the span's rows, its
+    /// position and the code the column holds there: a range, runs and kept
+    /// rows alike, each piece one read.
+    #[test]
+    fn a_pass_in_pieces_offers_every_row_once_in_order() {
+        // Not sorted: a pass reads codes, it searches none.
+        let column: Vec<u64> = (0..100).map(|row| row * 37 % 101).collect();
+        let array = PrimitiveArray::new(Buffer::from(column.clone()), Validity::NonNullable);
+        let probe = OwnedSortedProbe::resolve(array.into_array()).expect("a u64 column resolves");
+        let runs = [3..5, 20..40, 41..42, 60..95];
+        let kept = ServedRows {
+            positions: Buffer::from(vec![1, 4, 9, 16, 25, 36, 49, 64, 81]),
+            rids: Buffer::from(vec![9, 8, 7, 6, 5, 4, 3, 2, 1]),
+        };
+        let spans = [
+            ("a range", ServedSpan::Range(10..90), (10..90).collect()),
+            ("no rows", ServedSpan::Range(5..5), Vec::new()),
+            (
+                "runs",
+                ServedSpan::of_runs(runs.clone()),
+                runs.into_iter().flatten().collect(),
+            ),
+            (
+                "kept rows",
+                ServedSpan::Kept(Arc::new(kept.clone())),
+                kept.positions.to_vec(),
+            ),
+        ];
+        for (shape, span, positions) in &spans {
+            let want: Vec<(usize, u64, u64)> = (positions.iter().enumerate())
+                .map(|(i, &position)| (i, position, column[position as usize]))
+                .collect();
+            for piece_rows in [1, 3, 7, positions.len().max(1), positions.len() + 5] {
+                let tag = format!("{shape} in pieces of {piece_rows}");
+                let rec = Recorder::start();
+                let mut offered = Vec::new();
+                codes_in_pieces(span, probe.probe(), piece_rows, |i, position, code| {
+                    offered.push((i, position, code))
+                });
+                assert_eq!(offered, want, "{tag}");
+                let pieces = rec.picked(|e| match e {
+                    Event::ServedPassRead(rows) => Some(*rows),
+                    _ => None,
+                });
+                assert_eq!(
+                    pieces.len(),
+                    positions.len().div_ceil(piece_rows),
+                    "{tag}: a read a piece"
+                );
+                assert!(pieces.iter().all(|&rows| rows <= piece_rows), "{tag}");
+            }
+        }
+    }
 }

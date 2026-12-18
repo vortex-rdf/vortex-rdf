@@ -55,8 +55,8 @@ impl VortexRdfStore {
     /// order on the plan, row ids unsorted, but the location, which keeps
     /// them as a view on the base, in base order. None kept is the empty
     /// view. `None` for a view no plan serves, or an in-memory one whose
-    /// column neither the base's code cache nor the component's probes
-    /// read.
+    /// column no probe of its component reads: an in-memory pass reads the
+    /// column through it.
     pub(in crate::store::query) async fn served_keep(
         &self,
         column: QuadColumn,

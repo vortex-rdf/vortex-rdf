@@ -846,3 +846,61 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
         }
     }
 }
+
+/// A served keep's pass in memory, on a store built there (its code
+/// columns resident) or read from a file (encoded), reads the kept column
+/// off the index component a piece of the view's rows at a time, every row
+/// once, and reads the ids of the rows it keeps alone: no run's ids decoded,
+/// and none read where the view's rows carry theirs. Over a view's whole
+/// run, the runs an object keep searched and the rows a pass kept, it keeps
+/// what brute force keeps, in the index's order.
+#[tokio::test]
+async fn an_in_memory_pass_reads_its_column_in_pieces_and_its_kept_rows_ids() {
+    for (residency, _dir, store) in memory_stores().await {
+        let (_, want) = p2_view(&store).await;
+        let subjects = subject_codes(&want);
+        let objects = objects_of(&want);
+        // Every other subject: more than a location of them costs less than
+        // testing the rows, so a view of any shape tests every row it covers.
+        let half = Keep::set(subjects.iter().copied().step_by(2));
+        let third = Keep::set(subjects.iter().copied().step_by(3));
+        let object_keep = Keep::set([objects[2], objects[6]]);
+        for (shape, narrowing, carries_ids) in [
+            ("the view's run", None, false),
+            (
+                "two searched runs",
+                Some((QuadColumn::O, &object_keep)),
+                false,
+            ),
+            ("a pass's kept rows", Some((QuadColumn::S, &third)), true),
+        ] {
+            let tag = format!("{residency}, {shape}");
+            // A view of its own each, so no shape reads ids another decoded.
+            let (p, _) = p2_view(&store).await;
+            let (view, rows) = match narrowing {
+                None => (p, want.clone()),
+                Some((column, keep)) => (
+                    p.keep(column, keep).await.unwrap(),
+                    kept_of(&want, column, keep),
+                ),
+            };
+            let rec = Recorder::start();
+            let (kept, paths) = keep_recorded(&view, QuadColumn::S, &half).await;
+            let expected = kept_of(&rows, QuadColumn::S, &half);
+            let pieces = rec.picked(|e| match e {
+                Event::ServedPassRead(rows) => Some(*rows),
+                _ => None,
+            });
+            assert_eq!(
+                pieces.iter().sum::<usize>(),
+                rows.len(),
+                "{tag}: the column read a piece at a time, every row once"
+            );
+            assert_eq!(rids_decoded(&rec), 0, "{tag}: no run's ids decoded");
+            let read = if carries_ids { 0 } else { expected.len() };
+            assert_eq!(rids_read(&rec), read, "{tag}: the kept rows' ids alone");
+            let passed = KeepPaths::passed(rows.len());
+            assert_kept(&kept, paths, passed, &expected, "index:posg", &tag).await;
+        }
+    }
+}

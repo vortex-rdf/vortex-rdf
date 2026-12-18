@@ -245,30 +245,18 @@ impl<'a> Served<'a> {
     }
 
     /// The view's rows whose `column` code `admits`, in the index's
-    /// order: what a keep keeps. In memory each row's code is read where it
-    /// lies (the base's code cache at its row id, else the component's probe
-    /// at its position); on file the column is read over the range, or at
-    /// the kept rows. `None` for an in-memory column neither reads.
+    /// order: what a keep keeps. In memory the component's column is read
+    /// through its probe a piece of the rows at a time, and the ids of the
+    /// rows kept alone ([`rows_admitted`](InMemoryServePlan::rows_admitted));
+    /// on file the column is read over the range, or at the kept rows.
+    /// `None` for an in-memory column no probe reads.
     async fn admitted(
         &self,
         column: QuadColumn,
         admits: impl Fn(TermCode) -> bool,
     ) -> Result<Option<ServedRows>> {
         match &self.backend {
-            Backend::Memory { memory, plan } => {
-                if let Some(codes) = memory.base_code_primitive(column) {
-                    let codes = codes.as_slice::<TermCode>();
-                    return Ok(Some(
-                        plan.kept_rows(|_, _, rid| admits(codes[rid as usize]))?,
-                    ));
-                }
-                let Some(codes) = plan.component_probe(column.name()) else {
-                    return Ok(None);
-                };
-                Ok(Some(plan.kept_rows(|_, position, _| {
-                    admits(codes.value_at(position as usize))
-                })?))
-            }
+            Backend::Memory { plan, .. } => plan.rows_admitted(column.name(), admits),
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => plan
                 .kept_rows(&base.file, column.name(), admits)
