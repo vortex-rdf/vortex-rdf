@@ -315,8 +315,8 @@ impl VortexRdfStore {
     /// reads below answer a probe from a located run instead, where one
     /// answers).
     pub async fn run_probe(&self, probe: &Probe) -> Result<Self> {
-        // A windowed match is only windowed, which resolves what the window
-        // reaches, so its ids may wait; an unwindowed one is read row by row.
+        // A windowed match is only windowed, which reaches only the rows the
+        // window takes; an unwindowed one is read row by row.
         let windowed = probe.offset != 0 || probe.limit.is_some();
         let need = if windowed {
             IdsNeed::CountOrWindow {
@@ -326,22 +326,15 @@ impl VortexRdfStore {
             IdsNeed::Rows
         };
         let view = self.run_pattern_and_keeps(probe, need).await?;
+        if !windowed {
+            return Ok(view);
+        }
         // A window that cannot cut a row is the matched view itself.
         let limit = probe.limit.unwrap_or(usize::MAX);
-        let view = if windowed {
-            match view.window_cutting(probe.offset, limit).await? {
-                Some(cut) => cut,
-                None => view,
-            }
-        } else {
-            view
-        };
-        // The view leaves the store's hands, and its rows may be streamed.
-        debug_assert!(
-            !view.quads.defers_run_without_plan(),
-            "a probe's view never defers a run without a serve plan: only a count or a window does"
-        );
-        Ok(view)
+        Ok(view
+            .window_cutting(probe.offset, limit)
+            .await?
+            .unwrap_or(view))
     }
 
     /// The `(s, p, o, g)` code columns of one probe's rows: a located run's

@@ -263,22 +263,6 @@ impl QuadsSource {
         Some((&base.file, base.filter.to_evaluate()?))
     }
 
-    /// Whether the selection is pending with no serve plan: an index run's
-    /// ids deferred ([`defers_run_without_plan`](Self::defers_run_without_plan))
-    /// or an in-memory compare left pending, which a window resolves only as
-    /// far as it reaches.
-    pub(crate) fn is_pending_without_plan(&self) -> bool {
-        !matches!(self.selection, ViewSelection::Exact(_)) && self.served_component().is_none()
-    }
-
-    /// Whether an index run's ids are deferred with no serve plan: a view
-    /// built only to be counted or windowed (`IdsNeed::CountOrWindow`).
-    /// Counting, windowing or keeping resolves it; nothing that reads rows
-    /// holds one, so no view a caller gets back is in this state.
-    pub(crate) fn defers_run_without_plan(&self) -> bool {
-        matches!(self.selection, ViewSelection::Pending { .. }) && self.served_component().is_none()
-    }
-
     /// Whether this source still covers every base row: no pushed-down
     /// filter and an all-rows selection.
     pub(crate) fn is_unrefined(&self) -> bool {
@@ -400,9 +384,10 @@ impl QuadsSource {
         }
     }
 
-    /// The `limit` rows after skipping `offset` of a selection held pending
-    /// for a window (`IdsNeed::CountOrWindow`), read without the selection's
-    /// other ids ([`ViewSelection::window`]). `None` for a view with a
+    /// The `limit` rows after skipping `offset` of a pending selection with
+    /// no plan to serve it (a run whose ids a match left to the first read,
+    /// or a compare left pending), read without the selection's other ids
+    /// ([`ViewSelection::window`]). `None` for a view with a
     /// pending file filter, and for any selection that window does not cut,
     /// whose window comes from its materialized selection.
     pub(crate) async fn located_window(
@@ -464,8 +449,7 @@ impl QuadsSource {
     /// This source under `selection`, with no serve plan; a file source keeps
     /// the filter its rows must still pass, pending
     /// ([`FileFilter::derived`]). A pending `selection` keeps its deferred
-    /// ids without a plan, which only a view built to be counted or windowed
-    /// may hold ([`defers_run_without_plan`](Self::defers_run_without_plan)).
+    /// ids without a plan, for the first read that needs them.
     #[inline]
     pub(crate) fn with_selection(&self, selection: ViewSelection) -> Self {
         match &self.backend {

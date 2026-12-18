@@ -134,6 +134,7 @@ pub(super) async fn resolve_file(
     // The plan filters on every bound term the child holds: the keys, then
     // the residual terms. A residual term absent from the dictionary matches
     // nothing.
+    let searched = keys.len();
     let mut constraints = keys.clone();
     for &(column, term) in &probe.residual {
         let Some(native) = codes.probe_scalar(term)? else {
@@ -160,21 +161,22 @@ pub(super) async fn resolve_file(
             located.clone(),
         )),
     };
-    // A located range is exactly the constrained rows only when the location
-    // covered every constraint: it searched the keys alone, so a residual
-    // term (never a searched key) demotes the range back to the filter scan.
-    let row_range = if probe.residual.is_empty() {
-        located
-    } else {
-        None
-    };
     Ok(IndexResolution::Resolved {
         row_ids,
         resolves: probe.resolves,
         // A serving resolution reads the matched quads straight from the
         // child's columns: point reads or a range scan over a located run,
-        // or the pushed-down filter scan.
-        serve: Some(FileServePlan::new(decode, child, constraints, row_range)),
+        // or the pushed-down filter scan. A located range is exactly the
+        // constrained rows only when the location covered every constraint:
+        // it searched the keys alone, so a residual term (never a searched
+        // key) leaves the run unlocated within the keys' range.
+        serve: Some(FileServePlan::new(
+            decode,
+            child,
+            constraints,
+            searched,
+            located,
+        )),
     })
 }
 

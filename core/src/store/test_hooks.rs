@@ -456,10 +456,11 @@ impl VortexRdfStore {
     }
 
     /// Whether this view defers an index run's ids with no serve plan to
-    /// read through: the state only a view built to be counted or windowed
-    /// may be in, and none a caller gets back is.
+    /// read through: a by-reference index's run, whose first read that
+    /// needs its ids computes them.
     pub(crate) fn debug_pending_without_plan(&self) -> bool {
-        self.quads.defers_run_without_plan()
+        matches!(self.quads.selection, ViewSelection::Pending { .. })
+            && self.quads.served_component().is_none()
     }
 
     /// The base columns with zone bounds, of an in-memory view; none for any

@@ -35,8 +35,10 @@ Three pieces of vocabulary recur below:
   list are mutually exclusive by construction.
 - **`ViewSelection`** — `Exact(RowSelection)`, `Pending { ids, matches }` or
   `Residual(PendingResidual)`. Pending means an index resolved the match but
-  the exact ids (`LazyRowIds`) were never computed, because a serve plan
-  answers reads without them or the view is only counted or windowed;
+  the exact ids (`LazyRowIds`) were never computed: a serve plan answers
+  reads without them, and with none (a by-reference run) a count takes the
+  run's width, a window reads only its own rows and the first read that needs
+  every id computes them;
   `matches` names the pattern they are the matches of when a match over
   every base row left them. Residual is an in-memory residual compare left
   pending until a read needs it: a keep a binary search locates narrows it
@@ -244,7 +246,7 @@ flowchart LR
 
 ## 6. The in-memory path
 
-[`match_base_in_memory`](../core/src/store/query/matching/memory.rs#L46) runs four stages
+[`match_base_in_memory`](../core/src/store/query/matching/memory.rs#L45) runs four stages
 over the base `StructArray`. Each one asks the same two questions — *can I answer
 part of this pattern cheaply?* and *which rows survive?* — narrowing the shared
 `RowSelection` and clearing whatever pattern components it answered, so the next
@@ -287,11 +289,11 @@ Each stage in the code, and where the details are below:
 
 | Stage | Code | Details |
 |---|---|---|
-| Prelude | [`memory.rs:54-80`](../core/src/store/query/matching/memory.rs#L54-L80 "MemoryBase") | [§6](#6-the-in-memory-path) |
-| 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L208), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
-| 2 · secondary-index routing | [`memory.rs:83-160`](../core/src/store/query/matching/memory.rs#L83-L160 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L231) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:162-178`](../core/src/store/query/matching/memory.rs#L162-L178 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L289), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L912) | [§6.3](#63-residual-column-filtering) |
-| 4 · finalize | [`memory.rs:179-186`](../core/src/store/query/matching/memory.rs#L179-L186 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
+| Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
+| 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
+| 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L228) | [§6.2](#62-secondary-index-routing) |
+| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L912) | [§6.3](#63-residual-column-filtering) |
+| 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
 
@@ -391,13 +393,15 @@ decline. It answers with one of three resolutions:
 
 In memory the resolver answers `Lazy` ids for both indexes: the run's slice
 of the `rid` column, decoded and sorted only when a consumer needs them. They
-stay **uncomputed** — becoming the view's `Pending` selection — only when that
+stay **uncomputed** — becoming the view's `Pending` selection — when that
 resolution is this view's sole restriction (the view started as `All`, no
-subject search narrowed it, nothing is left bound) and either a serve plan
-came with it or the caller only counts or windows the view (`count_probe`, a
-windowed `run_probe`: `IdsNeed::CountOrWindow`). Reads then go through
-the plan, and a count takes the run's width. In every other case the ids are
-materialized and intersected immediately.
+subject search narrowed it, nothing is left bound). A count then takes the
+run's width, and reads go through the serve plan that came with it; with
+none (by reference) a window decodes only its own rows, a keep of a few
+subjects locates them in the base
+([§15.1](#151-keep--a-code-set-or-range-per-column)), and the first read that
+needs every id decodes them, once for every clone of the view. In every other
+case the ids are materialized and intersected immediately.
 
 **A bound graph, checked inside the run.** With zones on (`VORTEX_RDF_ZONES`
 not `0`), the in-memory resolver checks a pattern's bound graph inside the
@@ -405,7 +409,7 @@ run it located when the probed component keeps a zone map of its graph
 column ([`graph_zones`](../core/src/store/indexes/components.rs#L316): the
 Dictionary layout's components, built or loaded). The run's rows are
 contiguous in the component, so the component's own `g` column decides them
-a zone at a time ([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L38))
+a zone at a time ([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L39))
 instead of stage 3 comparing the graph at the base rows the run lists:
 
 - a zone whose bounds or recorded graphs rule the graph out is skipped, and
@@ -425,14 +429,19 @@ view reaches every match (a count, a read of every row, a window with no
 limit, keeps); a window with a limit or a capped count leaves the graph to
 stage 3, whose zones over the run's ids in base order reach the window without
 finding every match first. A view read row by row (`match_pattern`:
-`IdsNeed::Rows`) whose sole restriction is a run that serves (by copy) has its
-matching rows found at match time, by the match rather than the resolver, as
-its ids would be, and keeps a serve plan over them: their positions in the
-component beside their row ids (one range of the component when they are
-contiguous), read in the component's order, the graph pinned beside the keys
-for a keep ([§15.1](#151-keep--a-code-set-or-range-per-column)); its ids stay
-pending, never sorted. A run counted, windowed or kept stays lazy, with no
-plan, and a graph absent from the dictionary answers `Empty`. Without the zone
+`IdsNeed::Rows`) whose sole restriction is a run that serves (by copy) keeps a
+serve plan over the run with its check still pending, shared with the view's
+pending ids, so the match tests no row. A count adds the zones' counts; a
+window, in the component's order, checks only the zones up to its last row
+([`window_span`](../core/src/store/indexes/graph_check.rs#L132)); the first
+partition, keep or read of every row finds the run's matching rows once, for
+the plan and the ids alike: their positions in the component beside their row
+ids (one range of the component when they are contiguous), read in the
+component's order, the graph pinned beside the keys for a keep
+([§15.1](#151-keep--a-code-set-or-range-per-column)); its ids stay pending,
+never sorted. Until then the view's statistics bound its rows by the run's
+width. A run counted, windowed or kept stays lazy, with no plan, and a graph
+absent from the dictionary answers `Empty`. Without the zone
 map (the string layouts) or with zones off, the graph is left to stage 3.
 
 **Examples** (what each index holds for the running example is laid out
@@ -442,7 +451,7 @@ for the `{val, rid}` pairs).
 
 | Pattern | With `SecondaryByCopy` | With `SecondaryByReference` |
 |---|---|---|
-| `(? a ? ?)` | `choose` picks the POSG family; `p = 4` bounds `index:posg` to `[0, 2)` (rids `0, 2`) → `Resolved`, `Lazy` rids, plan over that run. The view started `All`, stage 1 never ran, nothing is left bound → the ids stay **pending** and the plan is kept | `ref-p`, `val = 4` → `[0, 2)` → `Lazy` rids, no plan → materialized and sorted now → selection `Ids [0, 2]` |
+| `(? a ? ?)` | `choose` picks the POSG family; `p = 4` bounds `index:posg` to `[0, 2)` (rids `0, 2`) → `Resolved`, `Lazy` rids, plan over that run. The view started `All`, stage 1 never ran, nothing is left bound → the ids stay **pending** and the plan is kept | `ref-p`, `val = 4` → `[0, 2)` → `Lazy` rids, no plan; the run is the view's sole restriction, as by copy → the ids stay **pending** until a read needs them (`Ids [0, 2]`, already in base order) |
 | `(? a foaf:Person ?)` | the `(p, o)` prefix: `p = 4` → `[0, 2)`, then `o = 5` within it → `[0, 2)`; both components resolved, nothing residual | the object is preferred: `ref-o`, `val = 5` → `[2, 4)` → rids `[0, 2]`; `p` stays bound, and stage 3 tests it on those two rows |
 | `(? ? ? "")` | every quad is in `""`: the prelude drops `g`, and nothing is left to route. Over a base of several graphs no family sorts by `g` → `Declined`; stage 3 scans `g` | same |
 | `(? a ? "")` | every quad is in `""`: the prelude drops `g`, and this is `(? a ? ?)`. Over a base of several graphs `p` resolves as above, and `g` is checked inside the run, on `index:posg`'s own `g` column: the run's matching rows are found now, and the plan serves them in `index:posg`'s order, their ids pending. Zones off: the lazy ids materialize, stage 3 tests `g` on them, and stage 4 drops the plan | as `(? a ? ?)`; over several graphs `ref-p` → `[0, 2]`, `g` checked on `index:ref-p`'s own `g` column; zones off, stage 3 tests `g` |
@@ -450,9 +459,11 @@ for the `{val, rid}` pairs).
 | `(? ? "Carol" ?)`, `Default` layout | the dictionary cannot prove absence, the index can: the `index:ospg` run for `"Carol"` is empty → `Empty` → empty view | `ref-o` run empty → `Empty` |
 
 **Cost.** A by-copy resolution slices its run's rids without decoding them,
-whatever the run's width. A by-reference resolution read by `match_pattern`
-decodes and sorts its rids at match time, in proportion to the run. Without
-an index the same shapes fall to stage 3's scan of the column.
+whatever the run's width, and so does a by-reference one that is the view's
+sole restriction: its rids are decoded by the first read that needs them, in
+proportion to the run. One the view restricts further (a residual term)
+decodes them at match time. Without an index the same shapes fall to stage
+3's scan of the column.
 
 ### 6.3 Residual column filtering
 
@@ -713,12 +724,12 @@ Each stage in the code, and where the details are below:
 
 | Stage | Code | Details |
 |---|---|---|
-| Prelude | [`file.rs:42-44`](../core/src/store/query/matching/file.rs#L42-L44 "existing_filter") | [§7](#7-the-file-path) |
-| 1 · subject chunk probe and prefix | [`file.rs:45-51`](../core/src/store/query/matching/file.rs#L45-L51 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L222), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
-| 2 · secondary-index routing | [`file.rs:52-65`](../core/src/store/query/matching/file.rs#L52-L65 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L523) | [§8](#8-the-index-resolvers) |
-| 3 · pushed-down filter | [`file.rs:22-91`](../core/src/store/query/matching/file.rs#L22-L91 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:70-71`](../core/src/store/query/matching/file.rs#L70-L71 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L231) and [`file.rs:155-169`](../core/src/store/query/matching/file.rs#L155-L169 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L250), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L805) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
-| 5 · filter at sparse ids | [`file.rs:171-186`](../core/src/store/query/matching/file.rs#L171-L186 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
+| Prelude | [`file.rs:41-43`](../core/src/store/query/matching/file.rs#L41-L43 "existing_filter") | [§7](#7-the-file-path) |
+| 1 · subject chunk probe and prefix | [`file.rs:44-50`](../core/src/store/query/matching/file.rs#L44-L50 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L221), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
+| 2 · secondary-index routing | [`file.rs:51-64`](../core/src/store/query/matching/file.rs#L51-L64 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L523) | [§8](#8-the-index-resolvers) |
+| 3 · pushed-down filter | [`file.rs:22-90`](../core/src/store/query/matching/file.rs#L22-L90 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L228) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L805) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 5 · filter at sparse ids | [`file.rs:170-185`](../core/src/store/query/matching/file.rs#L170-L185 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
 stage narrows a `RowSelection` directly; here stage 3 can only *describe* the
@@ -832,10 +843,10 @@ read touches one zone rather than the file.
   zone-map pruning collapses the filter to, or the selection the view arrived
   with. An index's ids stay **`Pending`** — never computed — when the serve
   plan below survives, because the plan answers reads without them, and when
-  the caller only counts or windows the view (`IdsNeed::CountOrWindow`) and
-  the ids cover a located run with nothing residual on an otherwise
-  unrestricted view, because the run's width is the count; in every other
-  case they materialize here.
+  they cover a located run with nothing residual on an otherwise
+  unrestricted view (a by-reference run), because the run's width is the
+  count, a window reads only its own rows and the first read that needs
+  every id reads them; in every other case they materialize here.
 - **Serve plan** — kept only when this match is the view's sole restriction: no
   filter carried in, the incoming selection was `All`, and stage 1 found no
   subject range. The plan reads a contiguous run of the index's own columns,
@@ -958,9 +969,12 @@ supplies a serve plan**.
 
 **In memory:** binary-search the sorted `val` column and slice the paired
 `rid` run: `Lazy` ids, which `sorted_row_ids` puts back in base row order when
-a consumer needs them; a count takes the run's width, and a window cuts its
-own rows out of the run before decoding them (the rows of one value are in row
-id order). Declines when the component is absent or probe-incompatible.
+a consumer needs them; a count takes the run's width, a window cuts its own
+rows out of the run before decoding them (the rows of one value are in row
+id order), and a keep of a few subjects of the whole run locates their rows
+in the base without them
+([§15.1](#151-keep--a-code-set-or-range-per-column)). Declines when the
+component is absent or probe-incompatible.
 
 **On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L39)
 binary-searches the value column's chunk probes (an integer probe required;
@@ -1008,7 +1022,7 @@ longer list for each of the shorter's instead of merging the two.
 
 | | `InMemoryServePlan` | `FileServePlan` |
 |---|---|---|
-| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L730) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L447)); unlocated: the pushed-down projected+filtered scan of the index child |
+| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L730) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file.rs#L598)); unlocated: the pushed-down projected+filtered scan of the index child, or of the keys' located run filtered on the residual terms alone |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed, but a set of subjects located in the base, which drops it ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
@@ -1040,7 +1054,7 @@ indexes. `→` reads "then".
 |---|---|---|---|
 | `????` (nothing bound) | no work: selection stays `All` | same | same |
 | `S???` | prefix probe → `Range` | same | same |
-| `?P??` | POSG lead probe → lazy ids **+ serve plan** | ref-p probe → lazy ids, materialized unless only counted or windowed | typed/mask scan of `p` over all rows |
+| `?P??` | POSG lead probe → lazy ids **+ serve plan** | ref-p probe → lazy ids, no plan, pending until a read needs them | typed/mask scan of `p` over all rows |
 | `??O?` | OSPG lead probe → lazy ids **+ serve plan** | ref-o probe → same as above | typed/mask scan of `o` |
 | `?PO?` | POSG `(p, o)` prefix probe → both resolved, lazy ids **+ serve plan** | ref-o probe (object preferred) → ids → residual `p` scan | typed/mask scan of `p ∧ o` |
 | `???G` | indexes decline → residual `g`: the column's whole bounds (a graph no row holds settles here), then the zone classes, "none" zones skipped, "all" zones taken, mixed ones compared; a count takes mixed zones from their recorded graphs or the encoding (§6.3) | same | same |
@@ -1065,7 +1079,7 @@ and the object of a `TypedObject` store expands into 2–4 residual equalities.
 |---|---|---|---|
 | `????` | selection `All`, no filter | same | same |
 | `S???` | subject chunk probe → exact `Range`, no filter | same | same |
-| `?P??` | POSG located run → eager ids (≤ 256) or lazy ids **+ serve plan** | ref-p located run → lazy ids, materialized unless only counted or windowed; filter empty | filter `p = code` → pruning envelope |
+| `?P??` | POSG located run → eager ids (≤ 256) or lazy ids **+ serve plan** | ref-p located run → lazy ids, no plan, pending until a read needs them; filter empty | filter `p = code` → pruning envelope |
 | `??O?` | OSPG located run → same as above | ref-o located run → same as above | filter `o = code` → pruning envelope |
 | `???G` | filter `g = code` → pruning envelope, from the zones' bounds and their recorded graphs; per split, the zones of the graph alone taken unevaluated (§7.2) | same | same |
 | `?PO?` | POSG `(p, o)` windowed location → both resolved, **serve plan** | ref-o located run → ids; `p` read at them by point reads when they are sparse in their splits, else the filter keeps `p` | filter `p ∧ o` → pruning envelope |
@@ -1109,7 +1123,7 @@ or a stream reads its graph column.
   (`ViewSelection::Pending`'s `matches`; a narrower run costs less to compute than
   the pattern's terms cost to copy, `CHAIN_MIN_ROWS`). A match chained on such
   a view is **one match of both patterns** over every base row
-  ([`match_both`](../core/src/store/query/matching/mod.rs#L185)): the pending ids
+  ([`match_both`](../core/src/store/query/matching/mod.rs#L182)): the pending ids
   are never computed, and two roles one index orders together are one run of
   it. A view built for its rows gets the ids in base order with no serve plan,
   as a chained match on an un-narrowed view leaves them; one only counted or
@@ -1164,8 +1178,8 @@ a one-shot read, `StreamedPlan` for a stream):
 |---|---|---|
 | `quads()` / `quads_vec()` | decode the plan's run (in memory: slice or point reads, a stream 65,536 rows a chunk; file: point reads ≤ 1,024 rows, else a range scan of the located run (`FileServePlan::read`); a projected+filtered scan of the child only when the run was not located) — the pending ids are never touched | gather the selection from the primaries (in memory a stream 65,536 rows a chunk); on file, read it by id or scan it as `ExactRead` chooses (below) |
 | `shared_quads_vec()` / `shared_quad_chunks()` | as `quads()`, through the plan's shared-term decode twins — under the Dictionary layout one `Arc<str>` per distinct term of a chunk, under the string layouts one per run of rows repeating a term, each read in place, handed to every row that holds it | the same gather or file read, decoded to shared terms |
-| `size()` | in memory a lazy component run knows its width without decoding, and a narrowing of it (a window, or a keep's searched runs) its rows' count without reading their ids; on file a located run's width, or the rows of the runs a narrowing kept, answers outright when no filter applies, otherwise the ids materialize (then filter masks are counted if a filter is pending) | selection length — a located reference run held for a count answers with its width — or `count_matching_rows` over the filter |
-| `code_columns()` / `code_columns_gathered()` | read the four `u64` code columns straight off the index's own columns, in the index's order as `quads()` reads them: in memory point reads through its probes for kept rows at any count, as on file, and for a run of at most 1,024 rows, else the component sliced to the run and each column decoded whole; on file a run whose ids are still deferred through the plan's scan ([`code_columns`](../core/src/store/indexes/serve/file.rs#L495)) | materialize the selection, then slice/gather the base's buffers — `code_columns_gathered` runs the full read pipeline where the zero-copy path declines (file-backed or non-canonical views), on file read by id or scanned as `ExactRead` chooses, a point read filling the code buffers straight from the chunk probes |
+| `size()` | in memory a lazy component run knows its width without decoding, and a narrowing of it (a window, or a keep's searched runs) its rows' count without reading their ids; on file a located run's width, or the rows of the runs a narrowing kept, answers outright when no filter applies, otherwise the ids materialize (then filter masks are counted if a filter is pending) | selection length — a located reference run left pending answers with its width — or `count_matching_rows` over the filter |
+| `code_columns()` / `code_columns_gathered()` | read the four `u64` code columns straight off the index's own columns, in the index's order as `quads()` reads them: in memory point reads through its probes for kept rows at any count, as on file, and for a run of at most 1,024 rows, else the component sliced to the run and each column decoded whole; on file a run whose ids are still deferred through the plan's scan ([`code_columns`](../core/src/store/indexes/serve/file.rs#L649)) | materialize the selection, then slice/gather the base's buffers — `code_columns_gathered` runs the full read pipeline where the zero-copy path declines (file-backed or non-canonical views), on file read by id or scanned as `ExactRead` chooses, a point read filling the code buffers straight from the chunk probes |
 | `row_chunks()` / `code_chunks()` | the plan's rows in the index's order, the ids never sorted: in memory gathered off the base at the run's ids, one window of ids per chunk, or, over a Dictionary base whose columns stay encoded (read off a file or adopted from bytes), read off the index component, per chunk a window of the run read point by point through its probes while the run is at most 1,024 rows, else a slice of the window, or a window of its kept rows read point by point, as on file; on file the index child's own chunks (the located range, the kept rows' positions, or the filtered scan) cut to the cap, except TypedObject's rows, taken from the base a window of ids at a time | the selection's rows in base row order: sliced or gathered in memory; on file read by id, by a pending filter's masks, or scanned |
 | `nquad_line_chunks()` (the N-Triples/N-Quads export) | as `quads()`, in the index's order, each chunk written as N-Quads lines | as `quads()`, in base row order, each chunk written as N-Quads lines: gathered in memory; on file read by id or scanned as `ExactRead` chooses |
 
@@ -1241,7 +1255,7 @@ file run) and a rid-only scan of the index child otherwise.
 | 2 | in memory | `s` bound ∧ `s` stamped sorted ∧ probe casts | binary-search `[lo, hi)`; subject cleared |
 | 2b | in memory | selection is a `Range` ∧ next role in (p, o, g) bound ∧ it has a code and a cached probe | `bounds_in` narrows the run; that role cleared; repeat until a role declines |
 | 3 | in memory | selection non-empty ∧ something bound ∧ (`!prefix_narrowed` ∨ `len ≥ 4096`) | try index routing |
-| 4 | in memory | resolution `Lazy` ∧ unrefined ∧ untouched ∧ nothing bound ∧ (plan ∨ count or window) | defer the ids (`Pending`) |
+| 4 | in memory | resolution `Lazy` ∧ unrefined ∧ untouched ∧ nothing bound | defer the ids (`Pending`): behind the plan, else until a read needs them |
 | 4b | in memory | `g` checked inside a serving run ∧ read row by row ∧ the run the view's sole restriction | its matching rows found now, the plan over them kept; otherwise the plan dropped |
 | 5 | in memory | selection non-empty ∧ something still bound | residual filtering |
 | 5b | in memory | the selection > 8,192 rows | the residual left pending (`Residual`) until a read needs it: a located keep narrows it first, a count or window, a probe's kept one included, compares as far as it reaches, any other read compares it once and keeps the matches |
@@ -1251,7 +1265,7 @@ file run) and a rid-only scan of the index child otherwise.
 | 8b | file | subject run found ∧ next role in (p, o, g) bound ∧ it has a code and chunk probes | `bounds_in` narrows the run; that role cleared; repeat until a role declines |
 | 9 | file | no subject range ∨ range ≥ 4096 rows | try index routing |
 | 10 | file | no existing filter ∧ existing selection `All` ∧ no subject range | `keep_serve` |
-| 11 | file | resolution `Lazy` ∧ (plan kept ∨ (count or window ∧ located width ∧ no residual ∧ unrestricted view)) | selection stays `Pending` |
+| 11 | file | resolution `Lazy` ∧ (plan kept ∨ (located width ∧ no residual ∧ unrestricted view)) | selection stays `Pending` |
 | 12 | file | no index resolution ∧ no subject range ∧ filter present | zone-map pruning envelope |
 | 12b | file | `Exact` ids ∧ filter of code equalities ∧ at most one id per 256 rows of their splits ∧ chunk probes resolve | filter checked at the ids by point reads; no filter left |
 | 13 | file | `Exact` selection empty | `empty_view()` |
@@ -1260,11 +1274,11 @@ file run) and a rid-only scan of the index child otherwise.
 
 | Constant | Value | Defined in | Meaning |
 |---|---|---|---|
-| `INDEX_ROUTING_MIN_ROWS` | 4096 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L258) | an already-narrowed view below this skips index routing |
+| `INDEX_ROUTING_MIN_ROWS` | 4096 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L255) | an already-narrowed view below this skips index routing |
 | `TYPED_EQ_MAX_ROWS` | 4096 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L216) | selection size above which the typed row loop declines to the vectorized mask scan for a lone residual equality |
 | `TYPED_PROBE_MAX_ROWS` | 256 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L225) | the same for any set that binds a column through an encoded-search probe, read a row at a time: the mask scan costs less from about 256 rows of a range and 512 of scattered ids |
-| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L14) | the first piece of a residual compare left pending, and of a file filter's early-exit loop, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
-| `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L252) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§10](#10-chained-matches)) |
+| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L15) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
+| `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L249) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§10](#10-chained-matches)) |
 
 The point-read thresholds (`LOCATED_POINT_READ_MAX_ROWS`,
 `SCATTERED_POINT_READ_MAX_ROWS`, `EAGER_RID_READ_MAX_ROWS`, `POINT_READ_ROWS`,
@@ -1294,11 +1308,14 @@ How the paths' costs scale:
   a file's chunk probes, whatever the run's width.
 - **Answering by scan grows with the rows scanned**, whatever the result, and
   a string column costs more per row than a code column.
-- **By-reference pays at match time, by-copy at read time.** A by-reference
-  match read row by row decodes and sorts its run's rids, and every read
-  gathers the primaries at those ids; a by-copy match slices its rids, and
-  reads serve the copy's contiguous run — on file through a range scan split
-  by row count across the workers. Narrow runs are point-read either way.
+- **By-reference reads gather, by-copy reads serve.** A by-reference match
+  leaves its run's rids to the first read that needs them (one with a
+  residual term decodes them at once), which decodes them once for every
+  read of the view, and every read gathers the primaries at those ids; a
+  by-copy match slices its rids, and reads serve the copy's contiguous run —
+  on file through a range scan split by row count across the workers. A
+  count takes the run's width on both, and narrow runs are point-read either
+  way.
 - **Wide reads are decode-bound**: their cost is per row decoded, served or
   gathered. A run of at most `LOCATED_POINT_READ_MAX_ROWS` rows is
   point-read, as are a served view's kept rows at any count on either
@@ -1424,7 +1441,7 @@ as a view on the base, in base order. Its rows lie in the run of the sort
 keys its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o`
 of `??o?`), which the copy sorts by the keys after them, so the keep takes
 the first of these that applies
-([`served_keep`](../core/src/store/query/served/keep.rs#L60)). A set is
+([`served_keep`](../core/src/store/query/served/keep.rs#L55)). A set is
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, in memory and on file (a search over
@@ -1437,12 +1454,13 @@ views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
 | a column the view's terms pin (`p` of `?p??`, `p` and `o` of `?po?`, `o` of `??o?`; a bound graph too, on file and checked inside an in-memory run) | the pinned code answers: the view as it is, or the empty view |
 | the first sort key the terms leave free (`o` of `?p??`, `s` of `?po?` and `??o?`): a range, or a set of at most 16 codes plus one per 512 rows the view covers | binary search of the rows the view covers, from the first to the last, through the copy's probes (the component's in memory; on file the child's chunk probes, which fetch only the leaves the searches cross): a search per code, two lower bounds for a range. A run stays a range while point-sized (at most 1,024 rows), on either backend; a longer one, or several, is kept as those runs and their rows read point by point, where a range that long would be sliced or scanned. No row id is read: the kept view counts the runs' rows, and a read that needs the ids reads them off the rid column at those rows alone, on first need (in memory, runs that take a quarter of the run or more decode its ids whole, once: [§15.2](#152-window-size_capped-exists)) |
 | `s` of a whole view whose run sorts another key first (`?p??` by `index:posg`, and `?p?g`, its graph pinned past the object): a set of at most 32 codes plus one per 256 rows the view covers, and for `?p?g` whose subjects hold at most 2,730 rows of the predicate in every graph plus one per 3 rows the view covers | located in the base, which is sorted by subject: each subject's run and the view's predicate inside it by binary search, each row's graph read off the base where the view pins one (a row of another graph left out). The kept view is a view on the base: an exact selection of those rows, unserved, read in base order (`sort_order` `Spog`), its file filter resolved, since finding the rows in the copy would cost a search a row. None of the view's rows is read (on file an unlocated run is located first). A window, keep, partition or chained match of the view takes the last row instead |
-| anything else | the column is read at the view's rows in that order (in memory the base's code column at their row ids, else the component's at their positions; on file the child's over its located range or at its kept rows, an unlocated run read once by row index first), and each row tested |
+| anything else | the column is read at the view's rows in that order, and each row tested. In memory: the component's through its probe at their positions, 65,536 rows a read (a range's in one pass, runs' and kept rows' in one batched point read), and then the ids of the rows it keeps alone, off the rid column at those rows ([`rows_admitted`](../core/src/store/indexes/serve/memory.rs#L223)): whether the base's codes are resident or encoded, this costs less than reading each row's code off the base at its row id, which takes every row's id. On file: the child's over its located range or at its kept rows, an unlocated run read once by row index first |
 
 Any other view is narrowed in the first way that applies:
 
 | Backend | Shape | How |
 |---|---|---|
+| either | `s` of a by-reference index's whole run whose ids the match left pending and whose match names its pattern ([§10](#10-chained-matches): built for its rows, the run at least 1,024 rows wide), as `?p??` by `index:ref-p` or `??o?` by `index:ref-o` leave (in memory a graph checked inside the run too): a set of at most 32 codes plus one per 256 rows of the run, and where the pattern pins a column past the predicate (the object of `??o?`, a graph) whose subjects hold at most 2,730 rows plus one per 3 rows of the run | located in the base as a served view's whole run is (above): each subject's run and the pattern's predicate inside it by binary search, a column pinned past the predicate read off the base at those rows ([`located_keep`](../core/src/store/query/keep/subjects.rs#L48)). None of the run's ids is read; the kept view is an exact selection in base order |
 | memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first |
 | memory | the selection is a run of the sorted base that `column` orders — every earlier column of the `(s, p, o, g)` order is constant over it, as a subject-bound match leaves; every row of a base sorted by subject is one such run for a keep on `s` | binary search inside the run through the base's cached probe: two lower bounds for a range, one bounded sub-run per code for a set whose searches cost less than the pass below, counted in probe reads (⌊log2 rows⌋ + 1 a code). A run of every row is searched by the column's encoding instead, at the same price: its pass costs less a row than an id list's |
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column by its encoding, a set's searches priced at 8 probe reads a code against the pass below, the admitted runs then intersected with the ids: no selected row is read |
@@ -1451,8 +1469,9 @@ Any other view is narrowed in the first way that applies:
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L255)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | any other keep | one pass over the splits the view's rows touch, spawned onto the runtime's workers from two splits up: each split evaluates the view's pending filter (zone pruning, then its conjuncts), reads the column at the rows it left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |
 
-On an unserved view, a pending selection (a run held for a count)
-materializes its ids first. The result is an exact selection in base order
+On an unserved view, a pending selection the location above declines (a
+narrower run, a larger set, a keep on another column) materializes its ids
+first. The result is an exact selection in base order
 (`Ids`, a `Range`, or in memory the selection itself when the keep admits
 every selected row), so a chained `match_pattern` narrows it exactly as
 [§10](#10-chained-matches) describes.
@@ -1493,15 +1512,13 @@ bound on it, known without reading: the `rows.upper_bound` of
 `view_statistics`
 ([interfaces §3](interfaces.md#3-what-a-view-promises-before-it-is-read)),
 the base's selected rows (a pending run's width; under a pending file
-filter, the rows it has yet to test), which decodes nothing. A view pending
-without a plan, an index run of a
-view built only to be counted or windowed (`IdsNeed::CountOrWindow`) or an
-in-memory residual compare, is windowed as below whatever the limit:
-the window's rows are the plain match's rows in base order, and where
-`QuadsSource::located_window` answers (a residual compare, compared only as
-far as the window reaches; an in-memory run whose rids ascend or a file
-run with no filter) the window reads them without the
-selection's other ids. So is a file
+filter, the rows it has yet to test), which decodes nothing: a by-reference
+run whose ids the match left pending is cut only by a window shorter than
+the run, or with an offset, and is otherwise left as it is, its ids to the
+first read that needs them. An in-memory residual compare left pending is
+windowed as below whatever the limit: the window's rows are the plain
+match's rows in base order, compared only as far as the window reaches
+(`QuadsSource::located_window`). So is a file
 view whose reads take its pending filter by the masks first
 (`ExactRead::Masks`: no serve plan, a filter of code equalities over
 columns with chunk probes, at an exact selection the reads by id decline):
@@ -1527,19 +1544,27 @@ its run once.
 A file run whose width is
 unknown until it is read (an index child the resolver could not locate:
 under the Default and TypedObject layouts, a Dictionary leaf without a chunk
-probe, or a run a residual graph term filters) is read once by row index
-first, the child position beside the row id of each of its rows, kept on the
-plan for every narrowing of the view: a run whose rows are contiguous in the
-child is then a located range, a residual-filtered one kept rows. The order
-is the same on every call, so paging by repeated windows reads each row
-once.
+probe, or a run a residual graph term filters, whose reads take only the
+keys' located run) is read by row index, the child position beside the row
+id of each of its rows. Within the keys' run, whose every row holds the keys,
+those rows' residual columns and row ids are read by row range and the
+residual terms compared in them, with no filter pushed down: a filter's zone
+maps cost more to consult than a piece of the run costs to read. Elsewhere
+the rows are read under the plan's filter. A window of its first rows (no
+offset) reads it in pieces ([`first_rows`](../core/src/store/indexes/serve/file.rs#L272)), a
+zone's rows first and four times as many each after, and stops at the piece
+that holds its last row. Any other narrowing reads it whole, once, as do
+pieces that reach its end, kept on the plan for every narrowing of the view:
+a run whose rows are contiguous in the child is then a located range, a
+residual-filtered one kept rows. The order is the same on every call, so
+paging by repeated windows reads each row once.
 
 Any other window is a position range over base order, in read order — base
 rows in base row order — with no serve plan. In
 memory and on an unfiltered file view it is a position range over the
 selection, no I/O (`RowSelection::window`). On a view
 whose selection is a located reference run
-held pending (`IdsNeed::CountOrWindow`), it reads only the run's rows the
+left pending, it reads only the run's rows the
 window takes (`QuadsSource::located_window`): the run is in `(val, rid)` order,
 so those rows hold the window's ids — in memory cut out of the run's rid column
 before it is decoded, on file read from the child. On an in-memory view whose
@@ -1554,7 +1579,7 @@ stopped at the first split that fills `offset + limit` rows — so `LIMIT`
 over a filtered scan costs the matching prefix of the file, not all of it.
 A loop that stops at fewer matches than a zone has rows (8,192: an
 `exists`, a small `LIMIT`) evaluates the splits in pieces
-([`growing_pieces`](../core/src/store/scan/pieces.rs#L24)): the
+([`growing_pieces`](../core/src/store/scan/pieces.rs#L25)): the
 first zone, then pieces four times the one before inside a split, which
 reach whole splits within the first, so matches in the first rows end the
 loop there; a loop that runs to the end evaluates its first split in a few

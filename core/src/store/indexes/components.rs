@@ -590,10 +590,36 @@ pub(crate) fn probed_row_ids(
         probe.read_into(run.start as usize, &mut ids.as_mut_slice()[at..at + rows]);
         at += rows;
     }
+    probed_base_rows(ids)
+}
+
+/// The rows at `positions` (ascending) of a row-id column read through its
+/// probe into the base rows their ids name, in order: [`probed_row_ids`]
+/// for scattered rows, read in one batched pass.
+pub(crate) fn probed_row_ids_at(
+    probe: &vortex_rdf_encoded_search::SortedProbe<'_>,
+    positions: &[u64],
+) -> Result<Buffer<RowId>> {
+    observe!(RidsRead(positions.len()));
+    let indices: Vec<usize> = positions.iter().map(|&row| row as usize).collect();
+    let mut ids = BufferMut::<RowId>::zeroed(positions.len());
+    probe.read_at(&indices, ids.as_mut_slice());
+    probed_base_rows(ids)
+}
+
+/// Ids a probe read off a row-id column as the base rows they name
+/// ([`base_row`]), refused past what a `usize` holds.
+///
+/// [`base_row`]: super::base_row
+fn probed_base_rows(ids: BufferMut<RowId>) -> Result<Buffer<RowId>> {
     #[cfg(test)]
-    for id in ids.as_mut_slice() {
-        *id = super::base_row(*id);
-    }
+    let ids = {
+        let mut ids = ids;
+        for id in ids.as_mut_slice() {
+            *id = super::base_row(*id);
+        }
+        ids
+    };
     check_all_addressable(&ids)?;
     Ok(ids.freeze())
 }

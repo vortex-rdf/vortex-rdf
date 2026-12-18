@@ -1,0 +1,287 @@
+//! A subject keep located in the base rather than tested at the view's rows:
+//! the base is sorted by subject, so each kept subject's rows are one run of
+//! it, found by binary search, and narrowed to the codes the view's terms
+//! pin behind the subject the same way ([`Backend::located_subjects`]). The
+//! kept view is a view on the base, an exact selection read in base order
+//! ([`located_view`](VortexRdfStore::located_view)). Two views take it:
+//!
+//! - a served view's whole run whose index sorts the subject behind another
+//!   key (`?p??` by `index:posg`), where finding the rows in the index would
+//!   cost a search a row (`query/served/keep.rs`);
+//! - a by-reference index's whole run, whose ids a match leaves pending with
+//!   no plan to read them through: it keeps the subjects' rows without
+//!   reading any of the run's ids ([`located_keep`](VortexRdfStore::located_keep)).
+//!
+//! Either way the rows' only cost is the subjects' lookups, which a set too
+//! large to cost less than a pass over the view's rows declines
+//! ([`cheaper_than_pass`]).
+
+use std::ops::Range;
+
+use vortex_buffer::Buffer;
+
+use super::Keep;
+use super::SortedColumn;
+use super::cost::{CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, cheaper_than_pass};
+use crate::error::Result;
+use crate::observe::observe;
+use crate::store::layouts::{Prepared, TermRef};
+use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
+use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::store::{Backend, VortexRdfStore};
+use crate::zone_stats::zone_map::eq_on_bounds;
+
+/// The code each column holds over every row of a view, where its terms pin
+/// one, by the column's `(s, p, o, g)` position.
+pub(in crate::store::query) type Pins = [Option<TermCode>; 4];
+
+impl VortexRdfStore {
+    /// [`keep`](Self::keep) of a subject set of a view whose run's ids are
+    /// pending with no plan to read them through (a by-reference index's
+    /// whole run, its match naming its pattern): the rows of the kept
+    /// subjects located in the base from the codes the pattern pins
+    /// ([`Backend::located_subjects`]), as a view on the base in base order,
+    /// none of the run's ids read. `None` declines to the keep over the
+    /// run's ids: any other keep or view, a run of unknown width, a pattern
+    /// binding the subject or a term the layout gives no code, or a set too
+    /// large for its lookups to cost less than a pass over the run.
+    pub(in crate::store::query) async fn located_keep(
+        &self,
+        column: QuadColumn,
+        keep: &Keep,
+    ) -> Result<Option<Self>> {
+        let (QuadColumn::S, Keep::Set(codes)) = (column, keep) else {
+            return Ok(None);
+        };
+        let ViewSelection::Pending {
+            ids,
+            matches: Some(pattern),
+        } = &self.quads.selection
+        else {
+            return Ok(None);
+        };
+        if self.quads.served_component().is_some() {
+            return Ok(None);
+        }
+        let Some(view_rows) = ids.width_if_known() else {
+            return Ok(None);
+        };
+        if !cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, view_rows) {
+            return Ok(None);
+        }
+        let pattern = pattern.as_pattern();
+        if pattern.subject.is_some() {
+            return Ok(None);
+        }
+        // The pattern's codes: the match resolved them once, and this
+        // resolves them again, a dictionary search per term.
+        let Prepared::Codes(prepared) = self.layout.prepare_pattern(pattern).await? else {
+            return Ok(Some(self.empty_view()));
+        };
+        let mut pins: Pins = [None; 4];
+        for term in pattern.bound_roles() {
+            let Some(code) = prepared.probe_code(term)? else {
+                return Ok(None);
+            };
+            pins[term.role().index()] = Some(code);
+        }
+        // A graph every base quad is in, which the match dropped, pins
+        // nothing.
+        if let Some(graph) = pattern.graph
+            && let Some((min, max)) = self.quads.backend.column_bounds(PRIMARY_COLUMNS[3])
+            && let Some(code) = prepared.probe_code(TermRef::Graph(graph))?
+            && eq_on_bounds(min, max, code) == Some(true)
+        {
+            pins[QuadColumn::G.index()] = None;
+        }
+        let rows = self
+            .quads
+            .backend
+            .located_subjects(&pins, codes.as_slice(), view_rows)
+            .await?;
+        Ok(rows.map(|rows| self.located_view(rows)))
+    }
+
+    /// The view on the base a located keep leaves: the base rows `rows`
+    /// (ascending) as an exact selection, read in base order, or the empty
+    /// view for none. Every located row passes the view's terms, so a file's
+    /// filter is resolved, its pinned codes kept for the reads by id.
+    pub(in crate::store::query) fn located_view(&self, rows: Vec<u64>) -> Self {
+        if rows.is_empty() {
+            return self.empty_view();
+        }
+        let selection = ViewSelection::Exact(RowSelection::from_ids(Buffer::from(rows)));
+        self.derived(self.quads.with_selection(selection).with_filter_resolved())
+    }
+}
+
+impl Backend {
+    /// The base rows whose subject is one of `codes` (ascending and unique)
+    /// and that hold every code of `pins`, ascending, located in the base,
+    /// which is sorted by subject: the base rows of each subject the pinned
+    /// prefix behind it leaves ([`subject_runs`](Self::subject_runs)), those
+    /// holding the codes pinned past that prefix (a bound graph) read off
+    /// the base at them. `None` declines to the pass: a base not sorted by
+    /// subject, a column without probes, or, where a column is pinned past
+    /// the prefix, runs whose rows would cost more to read than testing the
+    /// view's `view_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold the
+    /// subjects' rows in every graph, not the view's alone.
+    pub(in crate::store::query) async fn located_subjects(
+        &self,
+        pins: &Pins,
+        codes: &[TermCode],
+        view_rows: usize,
+    ) -> Result<Option<Vec<u64>>> {
+        let Some(runs) = self.subject_runs(pins, codes).await? else {
+            return Ok(None);
+        };
+        // The base rows the subjects' runs hold.
+        let located: usize = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+        let pinned = |column: QuadColumn| pins[column.index()];
+        let (columns, past): (Vec<QuadColumn>, Vec<TermCode>) =
+            [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+                .into_iter()
+                .skip_while(|&column| pinned(column).is_some())
+                .filter_map(|column| pinned(column).map(|code| (column, code)))
+                .unzip();
+        // A column pinned past the prefix is read at every row the runs
+        // hold, whether the view holds it or not.
+        if !columns.is_empty() && !cheaper_than_pass(located, CHECKED_ROW_ROWS, view_rows) {
+            return Ok(None);
+        }
+        let mut rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
+        if !columns.is_empty() && !rows.is_empty() {
+            let Some(values) = self.base_codes_at(&columns, &rows).await? else {
+                return Ok(None);
+            };
+            rows = rows
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| past.iter().zip(&values).all(|(&code, at)| at[i] == code))
+                .map(|(_, &row)| row)
+                .collect();
+        }
+        observe!(SubjectsLocated(located));
+        Ok(Some(rows))
+    }
+
+    /// The base rows of each subject of `codes` (ascending and unique) in a
+    /// base sorted by subject, narrowed by the codes `pins` holds behind the
+    /// subject in base order (a prefix of the predicate, object and graph:
+    /// the predicate of `?p??`), as one run per subject that holds rows,
+    /// ascending: each code's run found by binary search through the base's
+    /// probes, then each pinned column's inside the run before it. `None`
+    /// declines: a base not sorted by subject, or a column without probes.
+    async fn subject_runs(
+        &self,
+        pins: &Pins,
+        codes: &[TermCode],
+    ) -> Result<Option<Vec<Range<u64>>>> {
+        if !self.sorted_by_subject() {
+            return Ok(None);
+        }
+        let Some(subjects) = self.sorted_column(QuadColumn::S) else {
+            return Ok(None);
+        };
+        let Some(behind) = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+            .into_iter()
+            .map_while(|column| pins[column.index()].map(|code| (column, code)))
+            .map(|(column, code)| Some((self.sorted_column(column)?, code)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let mut runs = Vec::new();
+        for &code in codes {
+            let Some(mut run) = subjects.bounds(code).await? else {
+                return Ok(None);
+            };
+            for (column, code) in &behind {
+                if run.is_empty() {
+                    break;
+                }
+                let Some(narrowed) = column.bounds_in(run.clone(), *code).await? else {
+                    return Ok(None);
+                };
+                run = narrowed;
+            }
+            if !run.is_empty() {
+                runs.push(run);
+            }
+        }
+        Ok(Some(runs))
+    }
+
+    /// Whether the base's rows are sorted by subject, then by predicate,
+    /// object and graph: what lets a subject keep locate them.
+    fn sorted_by_subject(&self) -> bool {
+        match self {
+            Backend::InMemory(memory) => crate::store::array::subject_sorted(&memory.base),
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => base.file.quads_sorted(),
+        }
+    }
+
+    /// The base's `column`, searched through its cached probes: the base
+    /// array's in memory, the quad table's chunk probes on file. `None` for a
+    /// column without probes.
+    fn sorted_column(&self, column: QuadColumn) -> Option<SortedColumn<'_>> {
+        match self {
+            Backend::InMemory(memory) => memory
+                .probes
+                .by_name(&memory.base, column.name())
+                .flatten()
+                .map(|probe| SortedColumn::Memory(probe.probe())),
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => {
+                base.file
+                    .column_chunks(column.name())
+                    .map(|chunks| SortedColumn::File {
+                        chunks,
+                        file: &base.file,
+                    })
+            }
+        }
+    }
+
+    /// The base's `columns` at the base rows `rows`, one code buffer per
+    /// column in that order, read through their cached probes: point by
+    /// point on file ([`file_point_codes`]). `None` for a column without
+    /// probes.
+    ///
+    /// [`file_point_codes`]: crate::store::scan::file_reads::file_point_codes
+    async fn base_codes_at(
+        &self,
+        columns: &[QuadColumn],
+        rows: &[u64],
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
+        match self {
+            Backend::InMemory(memory) => {
+                let indices: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
+                Ok(columns
+                    .iter()
+                    .map(|column| {
+                        let probe = memory
+                            .probes
+                            .by_name(&memory.base, column.name())
+                            .flatten()?;
+                        let mut codes = vec![0; rows.len()];
+                        probe.probe().read_at(&indices, &mut codes);
+                        Some(Buffer::from(codes))
+                    })
+                    .collect())
+            }
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => {
+                let names: Vec<&str> = columns.iter().map(|column| column.name()).collect();
+                crate::store::scan::file_reads::file_point_codes(
+                    &base.file,
+                    &names,
+                    None,
+                    rows.to_vec(),
+                )
+                .await
+            }
+        }
+    }
+}

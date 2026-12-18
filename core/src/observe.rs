@@ -152,9 +152,13 @@ pub(crate) enum Event {
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
     ServedRunChunks,
-    /// A served file run its index did not locate read once by row index,
-    /// its rows' child positions and row ids.
+    /// A served file run its index did not locate read by row index, its
+    /// rows' child positions and row ids: in one scan, or piece by piece by a
+    /// window of its first rows that reached its end.
     ServedRunLocated,
+    /// A piece of a served file run its index did not locate, these child
+    /// rows, read by row index for a window of its first rows.
+    ServedRunPiece(Range<u64>),
     /// A bound graph left out of a base match, as every quad of the base (a
     /// file's, or an in-memory one) is in it.
     GraphImplied,
@@ -187,13 +191,18 @@ pub(crate) enum Event {
     /// answered by searching the view's run for the kept codes: this many
     /// rows kept.
     ServedKeepSearched(usize),
-    /// A served view's subject keep located in the subject-sorted base and
-    /// kept as a view on it, in base order: this many base rows of the kept
-    /// subjects and the view's predicate located, in every graph.
-    ServedKeepLocated(usize),
+    /// A subject keep located in the subject-sorted base and kept as a view
+    /// on it, in base order (of a served view's whole run, or of a run whose
+    /// ids are unread): this many base rows of the kept subjects and the
+    /// view's predicate located, in every graph.
+    SubjectsLocated(usize),
     /// A served view's keep that tested every row the view covers, this
     /// many.
     ServedKeepPass(usize),
+    /// An in-memory served keep's pass read this many of the view's rows'
+    /// codes at once off the index component, through the kept column's
+    /// probe: one piece of the rows it tests.
+    ServedPassRead(usize),
 
     // ── Reading ──────────────────────────────────────────────────────────
     /// A chunk stream built.
