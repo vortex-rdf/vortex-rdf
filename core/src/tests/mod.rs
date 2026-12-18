@@ -43,6 +43,7 @@ mod roundtrip;
 mod row_limit;
 mod serialization;
 mod small_reads;
+mod spill_runs;
 mod streaming;
 mod unique_quads;
 mod wide_codes;

@@ -23,7 +23,7 @@
 //! are spelled back from.
 
 use super::interner::TermInterner;
-use super::runs::QuadSpiller;
+use super::runs::{QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
 use super::stream_indexes::merge_feeding_indexes;
 use super::{
@@ -149,7 +149,7 @@ impl Encoding {
 
     /// `ranks`, a non-empty window of the global merge, as one chunk with
     /// `s` stamped sorted.
-    fn chunk(&self, ranks: &[[u32; 4]]) -> Result<ArrayRef> {
+    fn chunk(&self, ranks: &[[Rank; 4]]) -> Result<ArrayRef> {
         match self {
             Encoding::Codes { dict } => {
                 let n = ranks.len();
@@ -191,28 +191,29 @@ impl Encoding {
 }
 
 /// A term rank past the build's terms: only a corrupt spill record names one.
-fn rank_error(rank: u32, terms: usize) -> VortexRdfError {
+fn rank_error(rank: Rank, terms: usize) -> VortexRdfError {
     VortexRdfError::Deserialization(format!(
         "spill record names term rank {rank}, past the {terms} terms"
     ))
 }
 
+/// `rank` as a position among `terms` terms; a rank past them is
+/// [`rank_error`].
+fn rank_position(rank: Rank, terms: usize) -> Result<usize> {
+    usize::try_from(rank)
+        .ok()
+        .filter(|&at| at < terms)
+        .ok_or_else(|| rank_error(rank, terms))
+}
+
 /// The dictionary code of the term of `rank`.
-fn code_of_rank(dict: &TermDictionary, rank: u32) -> Result<TermCode> {
-    let at = rank as usize;
-    if at < dict.len() {
-        Ok(dict.code_at(at))
-    } else {
-        Err(rank_error(rank, dict.len()))
-    }
+fn code_of_rank(dict: &TermDictionary, rank: Rank) -> Result<TermCode> {
+    Ok(dict.code_at(rank_position(rank, dict.len())?))
 }
 
 /// The spelling of the term of `rank`.
-fn term_of_rank(terms: &[Box<str>], rank: u32) -> Result<String> {
-    terms
-        .get(rank as usize)
-        .map(|term| term.to_string())
-        .ok_or_else(|| rank_error(rank, terms.len()))
+fn term_of_rank(terms: &[Box<str>], rank: Rank) -> Result<String> {
+    Ok(terms[rank_position(rank, terms.len())?].to_string())
 }
 
 /// External merge sort into a lazily evaluated stream of sorted chunks, each
@@ -260,6 +261,8 @@ pub(crate) async fn build_chunk_stream(
     let freeze = debug::timer();
     let frozen = terms.finish();
     let ranked_terms = frozen.rank_of.len();
+    // Every run that stores ranks from here on stores them at this width.
+    let width = RankWidth::for_terms(ranked_terms);
     let encoding = Encoding::new(layout, frozen.sorted)?;
     // A build that spilled nothing sorts its one run here, by rank.
     let runs = spilled.ranked(Arc::new(frozen.rank_of))?;
@@ -279,13 +282,13 @@ pub(crate) async fn build_chunk_stream(
         match &encoding {
             Encoding::Codes { dict } => {
                 let dict = Arc::clone(dict);
-                merge_feeding_indexes(&runs, &guard, sizes, &indexes, move |rank| {
+                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |rank| {
                     code_of_rank(&dict, rank)
                 })?
             }
             Encoding::Strings { terms, .. } => {
                 let terms = Arc::clone(terms);
-                merge_feeding_indexes(&runs, &guard, sizes, &indexes, move |rank| {
+                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |rank| {
                     term_of_rank(&terms, rank)
                 })?
             }

@@ -228,7 +228,7 @@ kept as its four ids. The buffer holds up to
 [`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L53) (1,048,576) quads,
 16 bytes each; a buffer that would overflow is sorted in its terms' order,
 deduplicated and spilled as one run
-([`QuadSpiller`](../core/src/store/builders/runs/mod.rs#L269)). Where its terms
+([`QuadSpiller`](../core/src/store/builders/runs/mod.rs#L340)). Where its terms
 repeat (at most one distinct term for two quads), the buffer's distinct terms
 are compared once, to rank them among themselves, and the quads sort in place
 as tuples of those ranks; otherwise they are compared term by term, a role's
@@ -248,10 +248,13 @@ byte order, and maps each id to its term's rank. A rank keeps its term's order
 sorted by its terms is sorted by rank tuple once its ids are read as ranks: no
 spilled run is sorted again. The in-memory run of a build that spilled nothing
 is sorted here, its ids replaced by their ranks
-([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L415)), so its
+([`SpilledQuads::ranked`](../core/src/store/builders/runs/mod.rs#L486)), so its
 sort compares integers where a spilled run's compares terms. Under the Dictionary layout the ranked terms become the
 term dictionary (a rank's code is its position), each term moved into the
-column and freed as it is copied.
+column and freed as it is copied. From here on a rank is a `u64` in memory,
+and the freeze fixes how many bytes every spill record that stores one gives
+it ([`RankWidth`](../core/src/store/builders/runs/mod.rs#L58)): four while
+every rank fits a `u32` (at most 2^32 terms), eight past that.
 
 **Phase 2 — merge.** A binary heap holds the head of every run, its ids read
 as ranks (a lone run is read straight through); popping it yields the globally
@@ -264,18 +267,18 @@ same way, are unique because their row ids are: none equals the one before
 it.
 
 **Phase 3 — emission.** Without indexes the merge is lazy
-([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L232)):
+([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L233)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
 under the string layouts, as their terms again
 ([`build_struct_array`](../core/src/store/builders/mod.rs#L171)). With indexes a
 first merge runs to completion
-([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L115)):
+([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L119)):
 row ids are only known as the merge assigns them, and an index child is a
 *globally* sorted table over those ids, so it needs a second external sort.
 Each merged quad's ranks are pushed into one spiller per requested family
-([`EntrySpiller`](../core/src/store/builders/runs/mod.rs#L596)), each spilling its
+([`EntrySpiller`](../core/src/store/builders/runs/mod.rs#L688)), each spilling its
 own sorted runs:
 
 | Family | Spilled entry | Run files |
@@ -296,14 +299,14 @@ directory, removed when the stream is dropped:
 | Run | Header | Record |
 |---|---|---|
 | `quads_run_N.bin` | none | four `u32` term ids: 16 bytes |
-| `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | value rank `u32`, graph rank `u32` (the row's graph, for the Dictionary children's `g`), row offset `u32`: 12 bytes |
-| `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks `u32`, row offset `u32`: 20 bytes |
+| `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | value rank, graph rank (the row's graph, for the Dictionary children's `g`), row offset `u32`: 12 bytes, or 20 with eight-byte ranks |
+| `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks, row offset `u32`: 20 bytes, or 36 with eight-byte ranks |
 
 A run holds at most `DEFAULT_RUN_ROWS` entries numbered consecutively (one per
 quad, in row order), so a row offset from the run's first row id fits a `u32`.
 The spill peaks at the end of the first merge, when the quad runs and every
 index run exist at once: 16 bytes a quad, plus 24 for the reference index and
-40 for the copy index (plus 8 bytes a run). A record cut off partway, or an id
+40 for the copy index (40 and 72 with eight-byte ranks; plus 8 bytes a run). A record cut off partway, or an id
 or rank past its table, is a `Deserialization` error.
 
 A build that writes a file names the directory after
@@ -329,7 +332,7 @@ full) or to a writable directory (any other failure).
 | Build | Peak memory |
 |---|---|
 | no indexes | the distinct terms (the interner during ingest, then the term dictionary, or the sorted terms under the string layouts) + a run buffer of up to 1,048,576 quads (16 MB) + heap heads + one chunk |
-| with indexes | as above, plus each family spiller's buffer of up to 1,048,576 entries (16 MB a reference spiller, 24 MB a copy spiller); the components are written after the quad table, one at a time ([`write_stream`](../core/src/io/container/write.rs#L93)), so none waits in the writer |
+| with indexes | as above, plus each family spiller's buffer of up to 1,048,576 entries, its ranks held as `u64`s (24 MB a reference spiller, 40 MB a copy spiller); the components are written after the quad table, one at a time ([`write_stream`](../core/src/io/container/write.rs#L93)), so none waits in the writer |
 
 ---
 

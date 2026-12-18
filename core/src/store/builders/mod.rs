@@ -46,8 +46,8 @@ pub(crate) const DEFAULT_CHUNK_ROWS: usize = 100_000;
 
 /// Entries per spill run of the out-of-core build: quads per quad run, and
 /// entries per run of each index family. A run's records are term ids and
-/// ranks (16 bytes a quad, 8 or 20 an index entry), so a run of ten chunks'
-/// worth is buffered in a few megabytes and a build opens a tenth as many
+/// ranks (16 bytes a quad, 12 or 20 an index entry at four bytes a rank), so
+/// a run of ten chunks' worth is buffered in a few megabytes and a build opens a tenth as many
 /// run files as runs of a chunk would.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DEFAULT_RUN_ROWS: usize = 1 << 20;

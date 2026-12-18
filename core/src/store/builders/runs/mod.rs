@@ -2,13 +2,15 @@
 //! provisional term ids, index-family entries as term ranks beside a row
 //! offset — and the K-way merge that streams sorted runs back in global
 //! order. Every record is little-endian, one width per kind of run, so a
-//! run's size is its record count times that width (plus the header):
+//! run's size is its record count times that width (plus the header). A
+//! rank takes the build's [`RankWidth`], W bytes: four while every rank
+//! fits a `u32`, eight past that:
 //!
 //! | Run | Header | Record |
 //! |---|---|---|
 //! | `quads_run_N.bin` | none | `[u32; 4]` ids: 16 bytes |
-//! | `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | rank `u32`, row offset `u32`: 8 bytes |
-//! | `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks in key order, row offset `u32`: 20 bytes |
+//! | `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | value rank and graph rank, W bytes each, row offset `u32`: 12 bytes (W = 4) or 20 (W = 8) |
+//! | `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks in key order, W bytes each, row offset `u32`: 20 bytes (W = 4) or 36 (W = 8) |
 //!
 //! A build that spills nothing keeps its one run in memory, unsorted, and
 //! sorts it once the build's terms are ranked, as rank tuples: integers
@@ -39,14 +41,76 @@ use crate::store::schema::RowId;
 pub(crate) const QUAD_RECORD_BYTES: usize = 16;
 /// Bytes of an index run's header: its first row id, a `u64`.
 pub(crate) const RUN_HEADER_BYTES: usize = 8;
-/// Bytes of a reference-index record: the value's rank, the graph's rank and
-/// a row offset.
-pub(crate) const REF_RECORD_BYTES: usize = 12;
-/// Bytes of a copy-index record: four ranks and a row offset.
-pub(crate) const COPY_RECORD_BYTES: usize = 20;
 
 /// Bytes of a row offset inside an index record.
 const ROW_OFFSET_BYTES: usize = 4;
+
+/// A term's rank: its position among the build's distinct terms in byte
+/// order. Every rank read back after the freeze is one, whatever the width
+/// its run stores it in, so a build is not bound to 2^32 terms.
+pub(crate) type Rank = u64;
+
+/// The bytes a spill record gives each rank. Chosen once, at the freeze
+/// ([`for_terms`](Self::for_terms)), and handed to every run that stores
+/// ranks: a build of up to 2^32 terms spills four bytes a rank, as it
+/// always has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RankWidth {
+    Four,
+    Eight,
+}
+
+impl RankWidth {
+    /// The width of a build of `terms` distinct terms, ranked from 0: four
+    /// while its last rank fits a `u32` (at most 2^32 terms), eight past
+    /// that. A `ForcedRankWidth` on this thread decides instead, so a test
+    /// of a handful of terms writes the records a build past 2^32 writes.
+    pub(crate) fn for_terms(terms: usize) -> Self {
+        #[cfg(test)]
+        if let Some(width) = crate::store::test_hooks::forced_rank_width() {
+            return width;
+        }
+        if terms as u64 > 1 << 32 {
+            RankWidth::Eight
+        } else {
+            RankWidth::Four
+        }
+    }
+
+    /// Bytes per rank.
+    pub(crate) const fn bytes(self) -> usize {
+        match self {
+            RankWidth::Four => 4,
+            RankWidth::Eight => 8,
+        }
+    }
+
+    /// `rank`, little-endian, into the first [`bytes`](Self::bytes) of
+    /// `out`. A rank past `u32::MAX` at width four is a `Serialization`
+    /// error: only a build that picked the wrong width writes one.
+    fn write(self, rank: Rank, out: &mut [u8]) -> Result<()> {
+        match self {
+            RankWidth::Four => {
+                let narrow = u32::try_from(rank).map_err(|_| {
+                    VortexRdfError::Serialization(format!(
+                        "term rank {rank} does not fit a four-byte spill record"
+                    ))
+                })?;
+                out[..4].copy_from_slice(&narrow.to_le_bytes());
+            }
+            RankWidth::Eight => out[..8].copy_from_slice(&rank.to_le_bytes()),
+        }
+        Ok(())
+    }
+
+    /// The rank at the start of `bytes`.
+    fn read(self, bytes: &[u8]) -> Rank {
+        match self {
+            RankWidth::Four => Rank::from(le_u32(bytes)),
+            RankWidth::Eight => le_u64(bytes),
+        }
+    }
+}
 
 /// A build's id → rank table ([`FrozenTerms::rank_of`]), shared by every
 /// reader of its quad runs, the table moved in rather than copied.
@@ -59,6 +123,13 @@ fn le_u32(bytes: &[u8]) -> u32 {
     let mut word = [0u8; 4];
     word.copy_from_slice(&bytes[..4]);
     u32::from_le_bytes(word)
+}
+
+/// The little-endian `u64` at the start of `bytes`.
+fn le_u64(bytes: &[u8]) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(word)
 }
 
 /// Four `u32`s, little-endian, into the first 16 bytes of `out`.
@@ -483,7 +554,8 @@ impl QuadRuns {
 
 /// One quad run read back as ranks.
 pub(crate) enum QuadRunReader {
-    /// The in-memory run, held as ranks already, read from `at` on.
+    /// The in-memory run, held as ranks already (a single run's ranks fit a
+    /// `u32`), read from `at` on.
     Memory { ranks: Arc<[[u32; 4]]>, at: usize },
     /// A spilled run, its ids mapped to their ranks as they are read.
     File {
@@ -504,16 +576,16 @@ fn rank_in(rank_of: &[u32], id: u32) -> Result<u32> {
 }
 
 impl RunRead for QuadRunReader {
-    type Item = [u32; 4];
+    type Item = [Rank; 4];
 
-    fn next(&mut self) -> Result<Option<[u32; 4]>> {
+    fn next(&mut self) -> Result<Option<[Rank; 4]>> {
         match self {
             QuadRunReader::Memory { ranks, at } => {
                 let Some(&quad) = ranks.get(*at) else {
                     return Ok(None);
                 };
                 *at += 1;
-                Ok(Some(quad))
+                Ok(Some(quad.map(Rank::from)))
             }
             QuadRunReader::File { reader, rank_of } => {
                 let mut record = [0u8; QUAD_RECORD_BYTES];
@@ -522,10 +594,10 @@ impl RunRead for QuadRunReader {
                 }
                 let ids = read_u32s(&record);
                 Ok(Some([
-                    rank_in(rank_of, ids[0])?,
-                    rank_in(rank_of, ids[1])?,
-                    rank_in(rank_of, ids[2])?,
-                    rank_in(rank_of, ids[3])?,
+                    rank_in(rank_of, ids[0])?.into(),
+                    rank_in(rank_of, ids[1])?.into(),
+                    rank_in(rank_of, ids[2])?.into(),
+                    rank_in(rank_of, ids[3])?.into(),
                 ]))
             }
         }
@@ -535,77 +607,103 @@ impl RunRead for QuadRunReader {
 /// An index family's spilled entry: a key of term ranks, compared first,
 /// and the primary row id.
 pub(crate) trait IndexEntry: Copy + Ord {
-    /// Bytes of the key in a record.
-    const KEY_BYTES: usize;
+    /// Ranks in the key.
+    const RANKS: usize;
 
     fn row_id(&self) -> RowId;
 
-    /// The key, little-endian, into `out` (`KEY_BYTES` long).
-    fn write_key(&self, out: &mut [u8]);
+    /// The key's ranks at `width`, little-endian, into `out`
+    /// ([`key_bytes`](Self::key_bytes) long).
+    fn write_key(&self, width: RankWidth, out: &mut [u8]) -> Result<()>;
 
-    /// The entry of `key` (`KEY_BYTES` long) at `row_id`.
-    fn from_parts(key: &[u8], row_id: RowId) -> Self;
+    /// The entry of `key` (ranks at `width`, [`key_bytes`](Self::key_bytes)
+    /// long) at `row_id`.
+    fn from_parts(key: &[u8], width: RankWidth, row_id: RowId) -> Self;
+
+    /// Bytes of the key in a record at `width`.
+    fn key_bytes(width: RankWidth) -> usize {
+        Self::RANKS * width.bytes()
+    }
 }
 
 /// A reference-index entry: the value's rank, its row id, and the rank of
 /// the graph of that row's quad (the column a Dictionary child holds beside
 /// the row id). Entries order by value, then row id: a family's row ids are
 /// unique, so the graph never decides.
-pub(crate) type RefEntry = (u32, RowId, u32);
+pub(crate) type RefEntry = (Rank, RowId, Rank);
 
 /// A copy-index entry: the quad's four ranks in the family's key order and
 /// its row id.
-pub(crate) type CopyEntry = ([u32; 4], RowId);
+pub(crate) type CopyEntry = ([Rank; 4], RowId);
+
+/// `ranks` at `width`, one after another, into `out`.
+fn write_ranks(ranks: &[Rank], width: RankWidth, out: &mut [u8]) -> Result<()> {
+    for (&rank, slot) in ranks.iter().zip(out.chunks_exact_mut(width.bytes())) {
+        width.write(rank, slot)?;
+    }
+    Ok(())
+}
+
+/// The `N` ranks at `width` at the start of `bytes`.
+fn read_ranks<const N: usize>(bytes: &[u8], width: RankWidth) -> [Rank; N] {
+    std::array::from_fn(|i| width.read(&bytes[i * width.bytes()..]))
+}
 
 impl IndexEntry for RefEntry {
-    const KEY_BYTES: usize = REF_RECORD_BYTES - ROW_OFFSET_BYTES;
+    const RANKS: usize = 2;
 
     fn row_id(&self) -> RowId {
         self.1
     }
 
-    fn write_key(&self, out: &mut [u8]) {
-        out[..4].copy_from_slice(&self.0.to_le_bytes());
-        out[4..8].copy_from_slice(&self.2.to_le_bytes());
+    fn write_key(&self, width: RankWidth, out: &mut [u8]) -> Result<()> {
+        write_ranks(&[self.0, self.2], width, out)
     }
 
-    fn from_parts(key: &[u8], row_id: RowId) -> Self {
-        (le_u32(key), row_id, le_u32(&key[4..]))
+    fn from_parts(key: &[u8], width: RankWidth, row_id: RowId) -> Self {
+        let [value, graph] = read_ranks(key, width);
+        (value, row_id, graph)
     }
 }
 
 impl IndexEntry for CopyEntry {
-    const KEY_BYTES: usize = COPY_RECORD_BYTES - ROW_OFFSET_BYTES;
+    const RANKS: usize = 4;
 
     fn row_id(&self) -> RowId {
         self.1
     }
 
-    fn write_key(&self, out: &mut [u8]) {
-        write_u32s(&self.0, out);
+    fn write_key(&self, width: RankWidth, out: &mut [u8]) -> Result<()> {
+        write_ranks(&self.0, width, out)
     }
 
-    fn from_parts(key: &[u8], row_id: RowId) -> Self {
-        (read_u32s(key), row_id)
+    fn from_parts(key: &[u8], width: RankWidth, row_id: RowId) -> Self {
+        (read_ranks(key, width), row_id)
     }
 }
 
 /// External sort of one index family's entries: buffers up to `capacity`
 /// entries and spills each full buffer sorted as `{name}_run_N.bin`, every
-/// entry kept (their row ids differ).
+/// entry kept (their row ids differ), its ranks at the build's width.
 pub(crate) struct EntrySpiller<E: IndexEntry> {
     dir: PathBuf,
     name: &'static str,
     capacity: usize,
+    width: RankWidth,
     buf: Vec<E>,
     run_paths: Vec<PathBuf>,
 }
 
 impl<E: IndexEntry> EntrySpiller<E> {
-    /// Runs of up to `capacity` entries (at least one) under `dir`. A
-    /// capacity past `u32::MAX` is refused: a run's row offsets would not fit
-    /// its records.
-    pub(crate) fn new(dir: &Path, name: &'static str, capacity: usize) -> Result<Self> {
+    /// Runs of up to `capacity` entries (at least one) under `dir`, ranks
+    /// spilled at `width`. A capacity past `u32::MAX` is refused: a run's
+    /// row offsets would not fit its records.
+    pub(crate) fn new(
+        dir: &Path,
+        name: &'static str,
+        capacity: usize,
+        width: RankWidth,
+    ) -> Result<Self> {
         if capacity > u32::MAX as usize {
             return Err(VortexRdfError::InvalidInput(format!(
                 "an index spill run of {capacity} entries is past the {} a row offset reaches",
@@ -617,6 +715,7 @@ impl<E: IndexEntry> EntrySpiller<E> {
             dir: dir.to_path_buf(),
             name,
             capacity,
+            width,
             buf: Vec::with_capacity(capacity.min(4096)),
             run_paths: Vec::new(),
         })
@@ -638,7 +737,8 @@ impl<E: IndexEntry> EntrySpiller<E> {
             .join(format!("{}_run_{}.bin", self.name, self.run_paths.len()));
         let mut writer = RecordWriter::create(&path)?;
         writer.write(&first.to_le_bytes())?;
-        let mut record = vec![0u8; E::KEY_BYTES + ROW_OFFSET_BYTES];
+        let key_bytes = E::key_bytes(self.width);
+        let mut record = vec![0u8; key_bytes + ROW_OFFSET_BYTES];
         for entry in &self.buf {
             let offset = u32::try_from(entry.row_id() - first).map_err(|_| {
                 VortexRdfError::Serialization(format!(
@@ -648,8 +748,8 @@ impl<E: IndexEntry> EntrySpiller<E> {
                     entry.row_id()
                 ))
             })?;
-            entry.write_key(&mut record[..E::KEY_BYTES]);
-            record[E::KEY_BYTES..].copy_from_slice(&offset.to_le_bytes());
+            entry.write_key(self.width, &mut record[..key_bytes])?;
+            record[key_bytes..].copy_from_slice(&offset.to_le_bytes());
             writer.write(&record)?;
         }
         writer.finish()?;
@@ -680,7 +780,7 @@ impl<E: IndexEntry> EntrySpiller<E> {
         let runs = self
             .run_paths
             .iter()
-            .map(|path| EntryRunReader::open(path))
+            .map(|path| EntryRunReader::open(path, self.width))
             .collect::<Result<_>>()?;
         RunMerger::new(runs)
     }
@@ -695,13 +795,14 @@ enum EntrySource<E> {
         reader: RecordReader,
         /// The run's first row id, which its records' offsets count from.
         first: RowId,
+        width: RankWidth,
         record: Vec<u8>,
     },
 }
 
 impl<E: IndexEntry> EntryRunReader<E> {
-    /// The run at `path`, its header read.
-    fn open(path: &Path) -> Result<Self> {
+    /// The run at `path`, ranks at `width`, its header read.
+    fn open(path: &Path, width: RankWidth) -> Result<Self> {
         let mut reader = RecordReader::open(path)?;
         let mut header = [0u8; RUN_HEADER_BYTES];
         if !reader.read(&mut header, "header")? {
@@ -712,7 +813,8 @@ impl<E: IndexEntry> EntryRunReader<E> {
         Ok(Self(EntrySource::File {
             reader,
             first: RowId::from_le_bytes(header),
-            record: vec![0u8; E::KEY_BYTES + ROW_OFFSET_BYTES],
+            width,
+            record: vec![0u8; E::key_bytes(width) + ROW_OFFSET_BYTES],
         }))
     }
 }
@@ -726,18 +828,20 @@ impl<E: IndexEntry> RunRead for EntryRunReader<E> {
             EntrySource::File {
                 reader,
                 first,
+                width,
                 record,
             } => {
                 if !reader.read(record, "entry")? {
                     return Ok(None);
                 }
-                let offset = le_u32(&record[E::KEY_BYTES..]);
+                let key_bytes = E::key_bytes(*width);
+                let offset = le_u32(&record[key_bytes..]);
                 let row_id = first.checked_add(RowId::from(offset)).ok_or_else(|| {
                     VortexRdfError::Deserialization(format!(
                         "spill record's row offset {offset} past row id {first} overflows"
                     ))
                 })?;
-                Ok(Some(E::from_parts(&record[..E::KEY_BYTES], row_id)))
+                Ok(Some(E::from_parts(&record[..key_bytes], *width, row_id)))
             }
         }
     }

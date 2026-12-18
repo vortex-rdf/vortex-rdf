@@ -6,7 +6,8 @@
 
 use super::BuildSizes;
 use super::runs::{
-    CopyEntry, EntryRunReader, EntrySpiller, IndexEntry, QuadRuns, RefEntry, RunMerger,
+    CopyEntry, EntryRunReader, EntrySpiller, IndexEntry, QuadRuns, Rank, RankWidth, RefEntry,
+    RunMerger,
 };
 use super::spill::TempRunsGuard;
 use crate::error::Result;
@@ -49,37 +50,39 @@ struct IndexMergers {
     copies: Option<Pair<EntryMerger<CopyEntry>>>,
 }
 
-/// Both spillers of a family named `names`, runs of `capacity` entries.
+/// Both spillers of a family named `names`, runs of `capacity` entries,
+/// ranks at `width`.
 fn spiller_pair<E: IndexEntry>(
     dir: &Path,
     names: Pair<&'static str>,
     capacity: usize,
+    width: RankWidth,
 ) -> Result<Pair<EntrySpiller<E>>> {
     Ok((
-        EntrySpiller::new(dir, names.0, capacity)?,
-        EntrySpiller::new(dir, names.1, capacity)?,
+        EntrySpiller::new(dir, names.0, capacity, width)?,
+        EntrySpiller::new(dir, names.1, capacity, width)?,
     ))
 }
 
 impl IndexSpillers {
     /// Spillers for the families `indexes` need, their runs under `dir` in
-    /// windows of `capacity` entries.
-    fn new(indexes: &[IndexType], dir: &Path, capacity: usize) -> Result<Self> {
+    /// windows of `capacity` entries, ranks at `width`.
+    fn new(indexes: &[IndexType], dir: &Path, capacity: usize, width: RankWidth) -> Result<Self> {
         Ok(Self {
             refs: indexes
                 .contains(&IndexType::SecondaryByReference)
-                .then(|| spiller_pair(dir, ("idx_o", "idx_p"), capacity))
+                .then(|| spiller_pair(dir, ("idx_o", "idx_p"), capacity, width))
                 .transpose()?,
             copies: indexes
                 .contains(&IndexType::SecondaryByCopy)
-                .then(|| spiller_pair(dir, ("idx_posg", "idx_ospg"), capacity))
+                .then(|| spiller_pair(dir, ("idx_posg", "idx_ospg"), capacity, width))
                 .transpose()?,
         })
     }
 
     /// Push the quad of ranks `[s, p, o, g]` at row `rid`: the ranks each
     /// requested family keys on, in its key order.
-    fn push(&mut self, ranks: [u32; 4], rid: RowId) -> Result<()> {
+    fn push(&mut self, ranks: [Rank; 4], rid: RowId) -> Result<()> {
         if let Some((o, p)) = self.refs.as_mut() {
             o.push((ranks[2], rid, ranks[3]))?;
             p.push((ranks[1], rid, ranks[3]))?;
@@ -111,19 +114,21 @@ fn finish_pair<E: IndexEntry>(pair: Pair<EntrySpiller<E>>) -> Result<Pair<EntryM
 /// spelled as `V` by `decode` (a dictionary code, or the term's string). The
 /// merge yields each distinct quad once, so its row ids number the
 /// deduplicated rows. `sizes` gives the run capacity and the child chunk
-/// size; `runs` stays readable for the quad chunks' own merge.
+/// size, `width` the bytes the entry runs give each rank; `runs` stays
+/// readable for the quad chunks' own merge.
 pub(super) fn merge_feeding_indexes<V>(
     runs: &QuadRuns,
     guard: &Arc<TempRunsGuard>,
     sizes: BuildSizes,
+    width: RankWidth,
     indexes: &[IndexType],
-    decode: impl Fn(u32) -> Result<V> + Clone + Send + 'static,
+    decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
 ) -> Result<Vec<ChildStream>>
 where
     V: TermColumn + Send + 'static,
 {
     let mut merger = runs.merger()?;
-    let mut spillers = IndexSpillers::new(indexes, guard.path(), sizes.run_rows)?;
+    let mut spillers = IndexSpillers::new(indexes, guard.path(), sizes.run_rows, width)?;
     // Rows are numbered as the merge emits them, so the count is unknown up
     // front: each id is a checked increment, refusing the store at the first
     // row past the last row id rather than wrapping.
@@ -139,7 +144,7 @@ where
 }
 
 /// A copy key's four ranks spelled as `V`.
-fn decode_key<V>(decode: &impl Fn(u32) -> Result<V>, key: &[u32; 4]) -> Result<[V; 4]> {
+fn decode_key<V>(decode: &impl Fn(Rank) -> Result<V>, key: &[Rank; 4]) -> Result<[V; 4]> {
     Ok([
         decode(key[0])?,
         decode(key[1])?,
@@ -158,7 +163,7 @@ fn merger_components<V>(
     mergers: IndexMergers,
     chunk_size: usize,
     guard: &Arc<TempRunsGuard>,
-    decode: impl Fn(u32) -> Result<V> + Clone + Send + 'static,
+    decode: impl Fn(Rank) -> Result<V> + Clone + Send + 'static,
 ) -> Result<Vec<ChildStream>>
 where
     V: TermColumn + Send + 'static,
