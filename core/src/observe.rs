@@ -182,6 +182,10 @@ pub(crate) enum Event {
     /// A served view's keep that tested every row the view covers, this
     /// many.
     ServedKeepPass(usize),
+    /// An in-memory served keep's pass read this many of the view's rows'
+    /// codes at once off the index component, through the kept column's
+    /// probe: one piece of the rows it tests.
+    ServedPassRead(usize),
 
     // ── Reading ──────────────────────────────────────────────────────────
     /// A chunk stream built.
