@@ -326,7 +326,8 @@ columns' whole bounds first, then classes the zones it touches once:
 it skips the zones that cannot hold its codes, takes the zones that hold
 only them, and compares the rest; a count takes a mixed zone from its
 recorded graphs or the column's encoding, and a window skips the zones
-before it by their counts.
+before it by their counts, then reads the rest in growing runs of zones
+(a window over every row of a base of at most 40,960 rows compares it whole).
 `VORTEX_RDF_ZONES=0` (read once)
 checks every row instead, and leaves the general match's zone pruning to the
 bounds, without the recorded graphs.

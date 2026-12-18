@@ -611,6 +611,36 @@ async fn reaching_every_row_takes_a_pending_compare_whole() {
     }
 }
 
+/// A window over every row of a base no larger than a walk's first two
+/// parts (four zones here) compares the whole base once, with zones on and
+/// off, though its first zone would fill it, and keeps the matches, so a
+/// later read compares nothing; its rows are the eager match's. A base one
+/// piece larger walks ([`a_window_compares_only_the_pieces_it_reaches`]).
+#[tokio::test]
+async fn a_window_over_a_small_base_compares_it_whole() {
+    let rows = 4 * ZONE_ROWS;
+    let quads = graph_modular_quads(rows, 6, 3, 50, &[GraphName::DefaultGraph]);
+    let store = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let eager = p0_quads(quads);
+    for zones in [true, false] {
+        let _zones = ForcedZones::set(zones);
+        let view = matched_view(&store, None, Some(&iri("p0")), None, None).await;
+        let rec = Recorder::start();
+        let page = view.window(10, 64).await.unwrap();
+        assert_eq!(
+            page.quads_vec().await.unwrap(),
+            eager[10..74],
+            "zones {zones}"
+        );
+        assert_eq!(view.quads_vec().await.unwrap(), eager, "zones {zones}");
+        assert_eq!(
+            compared_rows(&rec),
+            [rows as u64],
+            "zones {zones}: one compare of the whole base, its matches kept"
+        );
+    }
+}
+
 /// A count that compares the whole selection by zones (no zone counted
 /// unread: both equalities are left to compare in every zone) keeps the
 /// matches it found, so a second count and a read compare nothing more.
