@@ -140,9 +140,13 @@ pub(crate) enum Event {
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
     ServedRunChunks,
-    /// A served file run its index did not locate read once by row index,
-    /// its rows' child positions and row ids.
+    /// A served file run its index did not locate read by row index, its
+    /// rows' child positions and row ids: in one scan, or piece by piece by a
+    /// window of its first rows that reached its end.
     ServedRunLocated,
+    /// A piece of a served file run its index did not locate, these child
+    /// rows, read by row index for a window of its first rows.
+    ServedRunPiece(Range<u64>),
     /// A bound graph left out of a base match, as every quad of the base (a
     /// file's, or an in-memory one) is in it.
     GraphImplied,

@@ -162,11 +162,12 @@ pub(super) async fn resolve_file(
     };
     // A located range is exactly the constrained rows only when the location
     // covered every constraint: it searched the keys alone, so a residual
-    // term (never a searched key) demotes the range back to the filter scan.
-    let row_range = if probe.residual.is_empty() {
-        located
+    // term (never a searched key) demotes the range back to the filter scan,
+    // which reads only that range.
+    let (row_range, bound) = if probe.residual.is_empty() {
+        (located, None)
     } else {
-        None
+        (None, located)
     };
     Ok(IndexResolution::Resolved {
         row_ids,
@@ -174,7 +175,13 @@ pub(super) async fn resolve_file(
         // A serving resolution reads the matched quads straight from the
         // child's columns: point reads or a range scan over a located run,
         // or the pushed-down filter scan.
-        serve: Some(FileServePlan::new(decode, child, constraints, row_range)),
+        serve: Some(FileServePlan::new(
+            decode,
+            child,
+            constraints,
+            row_range,
+            bound,
+        )),
     })
 }
 

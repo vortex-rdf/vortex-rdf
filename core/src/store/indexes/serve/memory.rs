@@ -57,9 +57,8 @@ pub(crate) struct InMemoryServePlan {
     quads: ArrayRef,
     /// The rows of the component the match resolved: the run.
     run: Range<u64>,
-    /// The rows of the run the view covers: the run, or what a narrowing
-    /// left of it.
-    span: ServedSpan,
+    /// The rows of the run the view covers ([`span`](Self::span)).
+    span: PlanSpan,
     /// Whether a narrowing (a window, keep, partition or chained match) cut
     /// the view's rows ([`is_narrowed`](Self::is_narrowed)).
     narrowed: bool,
@@ -75,27 +74,45 @@ pub(crate) struct InMemoryServePlan {
     keys: ServedKeys,
 }
 
+/// The rows of its run an [`InMemoryServePlan`] covers.
+#[derive(Clone)]
+enum PlanSpan {
+    /// The run, or what a narrowing left of it.
+    Known(ServedSpan),
+    /// The run's rows its graph check keeps, found on first need and kept by
+    /// the check for every clone of the plan and the view's ids alike
+    /// ([`CheckedRun::served_span`]); a window finds its own rows alone
+    /// ([`CheckedRun::served_window`]).
+    Checked(Arc<CheckedRun>),
+}
+
 impl InMemoryServePlan {
     /// A plan serving the contiguous `range` of the rows of the in-memory
     /// copy `component`, decoded through `decode`, sharing the component's
     /// rows, quad columns and probes; `ids` is the run's row ids, which the
     /// view's lazy ids share, and `terms` the term equalities its rows hold
-    /// ([`ServedKeys::new`]).
+    /// ([`ServedKeys::new`]). With `checked`, the run's graph check, which
+    /// the view's lazy ids share, the plan serves the rows the check keeps.
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
         component: &IndexComponent,
         range: Range<usize>,
         ids: Arc<ComponentRun>,
         terms: &[(&str, Scalar)],
+        checked: Option<Arc<CheckedRun>>,
     ) -> Result<Self> {
         let run = range.start as u64..range.end as u64;
         let keys = ServedKeys::new(decode.keys, terms);
+        let span = match checked {
+            Some(checked) => PlanSpan::Checked(checked),
+            None => PlanSpan::Known(ServedSpan::Range(run.clone())),
+        };
         Ok(Self {
             decode,
             component: component.identity.name,
             array: component.rows()?.clone().into_array(),
             quads: component.quads()?,
-            span: ServedSpan::Range(run.clone()),
+            span,
             run,
             narrowed: false,
             ids,
@@ -110,9 +127,26 @@ impl InMemoryServePlan {
         self.keys
     }
 
-    /// The rows of the component the view covers.
-    pub(crate) fn span(&self) -> &ServedSpan {
-        &self.span
+    /// The rows of the component the view covers: the run, what a narrowing
+    /// left of it, or the run's rows its graph check keeps, found on the
+    /// first call ([`CheckedRun::served_span`]).
+    pub(crate) fn span(&self) -> Result<&ServedSpan> {
+        match &self.span {
+            PlanSpan::Known(span) => Ok(span),
+            PlanSpan::Checked(checked) => checked.served_span(),
+        }
+    }
+
+    /// Rows `offset..offset + limit` of the view's, in the component's
+    /// order: what a window of the view covers, cut from its
+    /// [`span`](Self::span), or, while the run's graph check is pending, the
+    /// window's rows alone ([`CheckedRun::served_window`]). `None` when the
+    /// window holds no row.
+    pub(crate) fn window_span(&self, offset: usize, limit: usize) -> Result<Option<ServedSpan>> {
+        match &self.span {
+            PlanSpan::Known(span) => Ok(span.window(offset, limit)),
+            PlanSpan::Checked(checked) => checked.served_window(offset, limit),
+        }
     }
 
     pub(crate) fn component(&self) -> &'static str {
@@ -129,38 +163,17 @@ impl InMemoryServePlan {
         &self.decode
     }
 
-    /// How many rows of the component the view covers: the run's, or what a
-    /// narrowing left of it.
-    pub(crate) fn span_len(&self) -> usize {
-        self.span.len()
-    }
-
     /// Whether a narrowing (a window, keep, partition or chained match) left
     /// the view only part of its match's run.
     pub(crate) fn is_narrowed(&self) -> bool {
         self.narrowed
     }
 
-    /// This plan over the rows of its run that its match keeps, where a
-    /// graph check narrowed the match to them (`check`): those of the run's
-    /// rows that hold the graph, found now, beside their row ids in the
-    /// component's order (a range's [`ids_of`](Self::ids_of)). All of the
-    /// match's rows, so not a narrowing of them. `None` when no row holds
-    /// the graph.
-    pub(crate) fn located(self, check: &CheckedRun) -> Result<Option<(Self, LazyRowIds)>> {
-        let rows = check.served_span()?;
-        if rows.len() == 0 {
-            return Ok(None);
-        }
-        let (span, ids) = rows.with_ids(|runs| self.ids_of(runs))?;
-        Ok(Some((Self { span, ..self }, ids)))
-    }
-
     /// This plan over `span`, what a narrowing left of the view's rows.
     #[inline]
     pub(crate) fn with_span(&self, span: ServedSpan) -> Self {
         Self {
-            span,
+            span: PlanSpan::Known(span),
             narrowed: true,
             ..self.clone()
         }
@@ -186,7 +199,7 @@ impl InMemoryServePlan {
     /// match of the view keeps.
     fn kept_rows(&self, mut admit: impl FnMut(usize) -> bool) -> Result<ServedRows> {
         let keep = |(row, i): ((u64, RowId), usize)| admit(i).then_some(row);
-        Ok(match self.span.rows() {
+        Ok(match self.span()?.rows() {
             SpanRows::Listed(kept) => {
                 ServedRows::collect(kept.positions_and_rids().zip(0..), kept.len(), keep)
             }
@@ -215,12 +228,13 @@ impl InMemoryServePlan {
         let Some(probe) = self.component_probe(column) else {
             return Ok(None);
         };
-        let offered = self.span_len();
+        let span = self.span()?;
+        let offered = span.len();
         let mut positions = Vec::with_capacity(offered);
-        let rids = match self.span.rows() {
+        let rids = match span.rows() {
             SpanRows::Listed(kept) => {
                 let mut rids = Vec::with_capacity(offered);
-                codes_in_pieces(&self.span, probe, PASS_PIECE_ROWS, |i, position, code| {
+                codes_in_pieces(span, probe, PASS_PIECE_ROWS, |i, position, code| {
                     if admits(code) {
                         positions.push(position);
                         rids.push(kept.rids[i]);
@@ -229,7 +243,7 @@ impl InMemoryServePlan {
                 kept_buffer(rids, offered)
             }
             SpanRows::Runs(_) => {
-                codes_in_pieces(&self.span, probe, PASS_PIECE_ROWS, |_, position, code| {
+                codes_in_pieces(span, probe, PASS_PIECE_ROWS, |_, position, code| {
                     if admits(code) {
                         positions.push(position);
                     }
@@ -258,7 +272,8 @@ impl InMemoryServePlan {
         holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
     ) -> Result<ServedRows> {
         let rows = into_struct_array(self.array.clone())?;
-        let taken = match self.span.rows() {
+        let span = self.span()?;
+        let taken = match span.rows() {
             SpanRows::Runs([_]) => None,
             SpanRows::Runs(runs) => Some(positions_of(runs)),
             SpanRows::Listed(kept) => Some(kept.positions.clone()),
@@ -266,7 +281,7 @@ impl InMemoryServePlan {
         .map(|positions: Buffer<u64>| {
             PrimitiveArray::new(positions, Validity::NonNullable).into_array()
         });
-        let extent = self.span.extent();
+        let extent = span.extent();
         let fields = columns
             .iter()
             .map(|name| {
@@ -280,7 +295,7 @@ impl InMemoryServePlan {
         let read = StructArray::try_new(
             FieldNames::from(columns),
             fields,
-            self.span.len(),
+            span.len(),
             Validity::NonNullable,
         )?;
         let holding = holds(&read.into_array())?;
@@ -298,7 +313,7 @@ impl InMemoryServePlan {
     /// theirs; a range's or runs' are read at their rows
     /// ([`rids_at`](Self::rids_at)).
     pub(crate) fn span_rids(&self) -> Result<Buffer<RowId>> {
-        match self.span.rows() {
+        match self.span()?.rows() {
             SpanRows::Listed(kept) => Ok(kept.rids.clone()),
             SpanRows::Runs(runs) => self.rids_at(runs),
         }
@@ -371,7 +386,8 @@ impl InMemoryServePlan {
     /// Under a Dictionary decode layout only ([`ServeDecode::decodes_codes`]):
     /// the string layouts' copies hold terms, not codes.
     pub(crate) fn code_columns(&self) -> Result<[Buffer<TermCode>; 4]> {
-        let read = self.span.read(0..self.span_len());
+        let span = self.span()?;
+        let read = span.read(0..span.len());
         if let Some(columns) = self.point_columns(&read) {
             return Ok(columns);
         }
@@ -384,8 +400,14 @@ impl InMemoryServePlan {
     /// and a small run, decoded from their code buffers
     /// ([`decode_points`](Self::decode_points)), else the component sliced to
     /// the run.
-    pub(crate) fn decode<T: ChunkDecode>(&self) -> Vec<Result<T>> {
-        let read = self.span.read(0..self.span_len());
+    pub(crate) fn decode<T: ChunkDecode>(&self) -> Result<Vec<Result<T>>> {
+        Ok(self.decode_span(self.span()?))
+    }
+
+    /// The rows of `span`, the view's, decoded as [`decode`](Self::decode)
+    /// decodes them.
+    fn decode_span<T: ChunkDecode>(&self, span: &ServedSpan) -> Vec<Result<T>> {
+        let read = span.read(0..span.len());
         if let Some(columns) = self.point_columns(&read) {
             observe!(ServePointRead);
             return self.decode_points(columns);
@@ -402,19 +424,20 @@ impl InMemoryServePlan {
     pub(crate) fn decode_windows<'a, T: ChunkDecode>(
         &'a self,
         chunk_rows: usize,
-    ) -> impl Iterator<Item = Vec<Result<T>>> + Send + 'a {
-        let fits = self.span_len() <= chunk_rows;
-        batch_ranges(self.span_len(), chunk_rows).map(move |window| {
+    ) -> Result<impl Iterator<Item = Vec<Result<T>>> + Send + 'a> {
+        let span = self.span()?;
+        let fits = span.len() <= chunk_rows;
+        Ok(batch_ranges(span.len(), chunk_rows).map(move |window| {
             observe!(InMemoryChunk(window.len()));
             if fits {
-                return self.decode();
+                return self.decode_span(span);
             }
-            let read = self.span.read(window);
+            let read = span.read(window);
             match self.point_columns(&read) {
                 Some(columns) => self.decode_points(columns),
                 None => self.decode_chunk(&read),
             }
-        })
+        }))
     }
 
     /// Four code columns read point by point, decoded as the primary

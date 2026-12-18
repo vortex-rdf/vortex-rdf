@@ -69,6 +69,7 @@ mod located;
 mod pending_residual;
 mod reference_graphs;
 mod residual;
+mod served_checks;
 mod value_counts;
 
 /// Rows of each run of a [`zone_quads`] store.
