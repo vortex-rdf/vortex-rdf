@@ -730,6 +730,7 @@ open rather than being read around.
 | `MAX_INLINE_SPLITS` | 42 splits — a row scan of at most this many runs inline, a larger one is spawned ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs#L65) |
 | `DEFAULT_CHUNK_ROWS` | 100,000 rows per builder chunk: an emitted chunk's size, an index child chunk's size (a producer batch size; the writer re-blocks at 8,192) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L45) |
 | `DEFAULT_RUN_ROWS` | 1,048,576 entries per out-of-core spill run: quads per quad run, entries per index-family run (whose `u32` row offsets this bounds) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L53) |
+| `DEFAULT_FAN_IN` | 128 runs — the most spill runs one out-of-core merge reads at once; a build of more pre-merges its oldest until 128 remain ([serialization.md §6](serialization.md#6-pipeline-b--sorted-out-of-core)) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L61) |
 
 ---
 

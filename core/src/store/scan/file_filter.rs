@@ -17,7 +17,7 @@ use vortex_mask::{AllOr, Mask};
 use vortex_scan::selection::Selection;
 
 use crate::error::{Result, VortexRdfError};
-use crate::io::read::{available_parallelism, spawned_splits};
+use crate::io::read::{available_parallelism, ramped_splits, spawned_splits};
 use crate::observe::observe;
 use crate::store::indexes::StoreTable;
 #[cfg(test)]
@@ -436,23 +436,45 @@ pub(crate) type ChunkTest =
     Arc<dyn Fn(ArrayRef, &mut ExecutionCtx) -> Result<Mask> + Send + Sync + 'static>;
 
 /// The rows of `selection` (exact) that `filter` keeps, every one of them
-/// when there is none, whose value in `column` passes `test`, as ascending
-/// row ids: one pass, split by split. Each split evaluates the filter
-/// ([`evaluate_filter_split`]: zone pruning, then its conjuncts), reads
-/// `column` at the rows the filter left and tests them, and maps the result
-/// back onto the split by rank, so the column is read only where the filter
-/// kept rows and no id list of the filter's own matches is built. The test
-/// runs on the values, never as an expression bound into the file's readers.
-/// The splits are spawned onto the runtime's workers from two up, as
-/// [`map_filter_splits`] spawns its own, and answer in file order.
+/// when there is none, whose value in each column of `tests` passes its
+/// test, as ascending row ids: the first `reach` of them, every one for
+/// `usize::MAX`. One pass, split by split: each split evaluates the filter
+/// ([`evaluate_filter_split`]: zone pruning, then its conjuncts), then reads
+/// each tested column in turn at the rows left so far and tests them,
+/// mapping the result back onto the split by rank, so a column is read only
+/// where the filter and the tests before it kept rows, and no id list of
+/// the filter's own matches is built. The tests run on the values, never as
+/// expressions bound into the file's readers. The splits answer in file
+/// order, their evaluations spawned onto the runtime's workers from two up,
+/// as [`map_filter_splits`] spawns its own, [`split_window`] in flight.
+/// Without a reach every split is evaluated. With one, the pass stops at
+/// the split that brings the kept rows to `reach`, as the early-exit fold
+/// [`fold_filter_splits_ordered`] does, evaluated in [`growing_pieces`]
+/// where the first piece alone could hold them ([`cut_into_pieces`]); it
+/// starts with as many in flight as the workers run at once and doubles
+/// them after each split that leaves it short, up to the whole pass's
+/// window ([`ramped_splits`]), so it reads little past the split it stops
+/// at, and a pass its rows never fill runs as fast as the whole pass. A
+/// reach of no row reads nothing.
 pub(crate) async fn kept_file_rows(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
     selection: &RowSelection,
-    column: &'static str,
-    test: ChunkTest,
+    tests: &[(&'static str, ChunkTest)],
+    reach: usize,
 ) -> Result<Vec<RowId>> {
+    if reach == 0 {
+        return Ok(Vec::new());
+    }
+    let bounded = reach != usize::MAX;
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
+    let ranges: Vec<Range<u64>> = if bounded && cut_into_pieces(reach) {
+        growing_pieces(ranges, FIRST_PIECE_ROWS as u64)
+            .map(|(_, piece)| piece)
+            .collect()
+    } else {
+        ranges
+    };
     let tasks = match filter {
         Some(filter) => filter_split_tasks(file, filter, &mask_selection, ranges)?,
         None => ranges
@@ -464,42 +486,61 @@ pub(crate) async fn kept_file_rows(
             .collect(),
     };
     let reader = file.layout_reader()?;
-    let projection =
-        file.bound_exprs()
-            .bind(QUAD_SCOPE, &get_item(column, root()), reader.dtype())?;
+    // Each tested column's projection, bound once for every split.
+    let projections = tests
+        .iter()
+        .map(|(column, test)| {
+            let projection =
+                file.bound_exprs()
+                    .bind(QUAD_SCOPE, &get_item(*column, root()), reader.dtype())?;
+            Ok((projection, Arc::clone(test)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let projections = Arc::new(projections);
     let tasks: Vec<SplitTask> = tasks
         .into_iter()
         .map(|task| {
             let reader = Arc::clone(&reader);
-            let projection = projection.clone();
-            let test = Arc::clone(&test);
+            let projections = Arc::clone(&projections);
             async move {
-                let (mask, range) = task.await?;
-                if mask.all_false() {
-                    return Ok((mask, range));
-                }
-                let values = reader
-                    .projection_evaluation(&range, &projection, MaskFuture::ready(mask.clone()))?
-                    .await?;
+                let (mut mask, range) = task.await?;
                 let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-                let admitted = test(values, &mut ctx)?;
-                Ok((mask.intersect_by_rank(&admitted), range))
+                for (projection, test) in projections.iter() {
+                    if mask.all_false() {
+                        break;
+                    }
+                    let values = reader
+                        .projection_evaluation(&range, projection, MaskFuture::ready(mask.clone()))?
+                        .await?;
+                    let admitted = test(values, &mut ctx)?;
+                    mask = mask.intersect_by_rank(&admitted);
+                }
+                Ok((mask, range))
             }
             .boxed()
         })
         .collect();
     #[cfg(test)]
-    file.note(FileCounter::ColumnStreams, 1);
-    let window = split_window();
-    let mut results = match ScanDriver::for_filter_evaluation(tasks.len()) {
-        ScanDriver::Inline => stream::iter(tasks).buffered(window).left_stream(),
-        ScanDriver::Spawned => spawned_splits(tasks, window).right_stream(),
+    file.note(FileCounter::ColumnStreams, tests.len());
+    let spawn = ScanDriver::for_filter_evaluation(tasks.len()) == ScanDriver::Spawned;
+    let first = if bounded {
+        available_parallelism().max(2)
+    } else {
+        split_window()
     };
+    let mut results = ramped_splits(tasks, spawn, first, split_window());
     let mut ids = Vec::new();
     while let Some(result) = results.next().await {
         let (mask, range) = result?;
+        if bounded {
+            observe!(SplitConsumed(range.clone()));
+        }
         push_kept_ids(&mut ids, &mask, &range);
+        if ids.len() >= reach {
+            break;
+        }
     }
+    ids.truncate(reach);
     Ok(ids)
 }
 

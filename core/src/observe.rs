@@ -36,6 +36,13 @@ pub(crate) enum Event {
     FileMapped,
     /// A split future spawned onto the runtime (`io::read::spawned_splits`).
     SplitSpawned,
+    /// A spill run file opened for reading (`builders::runs`).
+    RunFileOpened,
+    /// A spill run file read closed.
+    RunFileClosed,
+    /// A merge of this many spill runs opened: a pre-merge pass, or a merge
+    /// a build reads (`builders::runs`).
+    MergeOpened(usize),
 
     // ── Building ─────────────────────────────────────────────────────────
     /// A slice cut off an array by `rechunk`.
@@ -157,6 +164,10 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// A probe's in-memory keep pass, stopped by its window or capped
+    /// count, tested a part of this many rows: a pending compare's part's
+    /// matches, or a piece of an exact selection.
+    KeepPassPart(usize),
     /// A served view's keep on a column its terms pin, answered by the
     /// pinned code alone: the view as it is, or the empty view.
     ServedKeepPinned,

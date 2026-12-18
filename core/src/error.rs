@@ -10,7 +10,7 @@ use vortex_error::VortexError;
 pub enum VortexRdfError {
     /// A failure inside the Vortex array, layout, or file machinery.
     #[error("Vortex error: {0}")]
-    Vortex(#[from] VortexError),
+    Vortex(#[source] VortexError),
 
     /// A filesystem or writer I/O failure (creating, renaming, or flushing a
     /// store file, spilling sort runs).
@@ -51,16 +51,57 @@ pub enum VortexRdfError {
     Cancelled,
 }
 
-/// This crate's error as a vortex error. A wrapped [`VortexError`] passes
-/// through unchanged.
+impl VortexRdfError {
+    /// A copy of this error: the same variant and message. An I/O error
+    /// keeps its kind; its OS code and inner error are not copied.
+    fn copied(&self) -> Self {
+        match self {
+            Self::Vortex(e) => Self::Vortex(e.clone()),
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::Serialization(m) => Self::Serialization(m.clone()),
+            Self::Deserialization(m) => Self::Deserialization(m.clone()),
+            Self::InvalidOperation(m) => Self::InvalidOperation(m.clone()),
+            Self::InvalidInput(m) => Self::InvalidInput(m.clone()),
+            Self::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// This crate's error as a vortex error, for a pull or a stream Vortex
+/// drives. A wrapped [`VortexError`] passes through unchanged; any other is
+/// carried as the vortex error's source, shown as `vortex-rdf: {error}`, and
+/// is that error again once the vortex error is made this crate's.
 impl From<VortexRdfError> for VortexError {
     fn from(e: VortexRdfError) -> Self {
         match e {
             VortexRdfError::Vortex(v) => v,
-            other => vortex_error::vortex_err!("vortex-rdf: {other}"),
+            other => VortexError::external(Carried(other)),
         }
     }
 }
+
+/// A vortex error as this crate's: one that carries a crate error, context
+/// Vortex added on the way or not, is a copy of that error (the same variant
+/// and message, an I/O error's kind); any other is
+/// [`Vortex`](VortexRdfError::Vortex).
+impl From<VortexError> for VortexRdfError {
+    fn from(e: VortexError) -> Self {
+        let carried =
+            std::iter::successors(Some(&e as &(dyn std::error::Error + 'static)), |error| {
+                error.source()
+            })
+            .find_map(|error| error.downcast_ref::<Carried>());
+        match carried {
+            Some(Carried(own)) => own.copied(),
+            None => VortexRdfError::Vortex(e),
+        }
+    }
+}
+
+/// A crate error inside a [`VortexError`], shown with the crate's name.
+#[derive(Error, Debug)]
+#[error("vortex-rdf: {0}")]
+struct Carried(VortexRdfError);
 
 /// Whether an I/O error of this kind means this process cannot write the
 /// file: permission denied, or a read-only filesystem. Neither goes away by
@@ -105,6 +146,53 @@ mod tests {
         ] {
             assert!(!kind_means_unwritable(kind), "{kind:?}");
         }
+    }
+
+    /// A crate error made a vortex error, as a pull or a stream the store
+    /// writer drives makes it, is that error again once made this crate's,
+    /// context Vortex added or not: the same variant and message, an I/O
+    /// error's kind kept. As a vortex error it names the crate.
+    #[test]
+    fn a_crate_error_comes_back_from_vortex_as_itself() {
+        let errors = || {
+            [
+                VortexRdfError::Io(Error::new(ErrorKind::NotFound, "spill run open failed")),
+                VortexRdfError::Serialization("no dictionary".to_owned()),
+                VortexRdfError::Deserialization("code past the dictionary".to_owned()),
+                VortexRdfError::InvalidOperation("no term dictionary".to_owned()),
+                VortexRdfError::InvalidInput("bad term".to_owned()),
+                VortexRdfError::Cancelled,
+            ]
+        };
+        for (sent, want) in errors().into_iter().zip(errors()) {
+            let vortex = VortexError::from(sent);
+            assert!(
+                vortex
+                    .to_string()
+                    .starts_with(&format!("vortex-rdf: {want}")),
+                "{vortex}"
+            );
+            let shared = vortex.clone();
+            for vortex in [shared, vortex.with_context("writing a component")] {
+                let back = VortexRdfError::from(vortex);
+                assert_eq!(back.to_string(), want.to_string());
+                assert_eq!(
+                    std::mem::discriminant(&back),
+                    std::mem::discriminant(&want),
+                    "{back:?}"
+                );
+            }
+        }
+        let io = VortexRdfError::from(VortexError::from(VortexRdfError::Io(Error::new(
+            ErrorKind::NotFound,
+            "gone",
+        ))));
+        assert!(
+            matches!(&io, VortexRdfError::Io(e) if e.kind() == ErrorKind::NotFound),
+            "{io:?}"
+        );
+        let own = VortexRdfError::from(vortex_error::vortex_err!("a foreign layout"));
+        assert!(matches!(own, VortexRdfError::Vortex(_)), "{own:?}");
     }
 
     /// The errors the operating system gives for those two cases map to

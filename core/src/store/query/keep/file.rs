@@ -19,22 +19,96 @@ impl VortexRdfStore {
     /// keep on `s` is first located (see [`keep_located`](Self::keep_located)):
     /// the rows it admits are runs of the sorted column, found in the mapped
     /// leaf metadata, so the selection narrows to them and a pending filter
-    /// stays pending. Every other keep, and any the location declines, is one
-    /// pass over the splits the view's rows touch
-    /// ([`kept_file_rows`](file_filter::kept_file_rows)): deferred row ids
-    /// materialize, then each split evaluates the pending filter, reads the
-    /// column at the rows it left and tests them (a range by Vortex's
-    /// `between` kernel over the chunk, a set against the decoded codes),
-    /// and the survivors are the narrowed selection, the filter consumed. A
-    /// keep never becomes a filter expression: its code list is per query,
-    /// and every distinct expression would pin new entries in vortex's
-    /// identity-keyed reader caches; the test runs on the values read.
+    /// stays pending. A small selection is read point by point
+    /// ([`keep_by_points`](Self::keep_by_points)). Every other keep, and any
+    /// both decline, is one pass over the splits the view's rows touch
+    /// ([`passed_file`](Self::passed_file)): deferred row ids materialize,
+    /// then each split evaluates the pending filter, reads the column at the
+    /// rows it left and tests them (a range by Vortex's `between` kernel over
+    /// the chunk, a set against the decoded codes), and the survivors are the
+    /// narrowed selection, the filter consumed. A keep never becomes a filter
+    /// expression: its code list is per query, and every distinct expression
+    /// would pin new entries in vortex's identity-keyed reader caches; the
+    /// test runs on the values read.
     #[cfg(feature = "file-io")]
     pub(super) async fn keep_file(
         &self,
         base: &FileBase,
         column: QuadColumn,
         keep: &Keep,
+    ) -> Result<Self> {
+        match self.keep_without_pass_file(base, column, keep).await? {
+            Some(kept) => Ok(kept),
+            None => self.passed_file(base, &[(column, keep)], usize::MAX).await,
+        }
+    }
+
+    /// The keep of this file view, `base` its base, where no pass over its
+    /// splits answers it: located on a file sorted by subject (a keep on
+    /// `s`, [`keep_located`](Self::keep_located)), the pending filter left
+    /// pending, or read point by point at a small selection
+    /// ([`keep_by_points`](Self::keep_by_points)), the filter consumed; the
+    /// empty view for a selection of no row. `None` where only a pass
+    /// answers it ([`passed_file`](Self::passed_file)).
+    #[cfg(feature = "file-io")]
+    pub(super) async fn keep_without_pass_file(
+        &self,
+        base: &FileBase,
+        column: QuadColumn,
+        keep: &Keep,
+    ) -> Result<Option<Self>> {
+        let t = debug::timer();
+        let file = &base.file;
+        let filter = base.filter.over_selection();
+        let row_count = file.row_count() as usize;
+        let selection = self.quads.selection.materialized_async().await?;
+        if selection.is_empty(row_count) {
+            return Ok(Some(self.empty_view()));
+        }
+        if matches!(column, QuadColumn::S)
+            && let Some(narrowed) = Self::keep_located(file, &selection, keep, row_count).await?
+        {
+            debug::step!(
+                t,
+                "[keep] {:?} located as runs of the sorted column",
+                column
+            );
+            let filter = FileFilter::pending(filter.cloned());
+            return Ok(Some(self.file_kept(base, filter, narrowed, row_count)));
+        }
+        let selected = selection.len(row_count);
+        let Some(ids) =
+            Self::keep_by_points(file, filter, &selection, column, keep, selected).await?
+        else {
+            return Ok(None);
+        };
+        debug::step!(
+            t,
+            "[keep] {:?} read point by point at {} file rows",
+            column,
+            selected
+        );
+        let narrowed = selection.narrow_to_ids(ids, selected);
+        Ok(Some(self.file_kept(
+            base,
+            FileFilter::None,
+            narrowed,
+            row_count,
+        )))
+    }
+
+    /// The rows of this file view, `base` its base, that every keep of
+    /// `passes` admits, by one pass over the splits its rows touch
+    /// ([`kept_file_rows`](file_filter::kept_file_rows)), the pending filter
+    /// evaluated on the way and consumed: the first `reach` of them in file
+    /// order, the pass stopping at the split that brings them, or every one
+    /// for `usize::MAX`.
+    #[cfg(feature = "file-io")]
+    pub(super) async fn passed_file(
+        &self,
+        base: &FileBase,
+        passes: &[(QuadColumn, &Keep)],
+        reach: usize,
     ) -> Result<Self> {
         let t = debug::timer();
         let file = &base.file;
@@ -44,50 +118,39 @@ impl VortexRdfStore {
         if selection.is_empty(row_count) {
             return Ok(self.empty_view());
         }
-        let located = match column {
-            QuadColumn::S => Self::keep_located(file, &selection, keep, row_count).await?,
-            _ => None,
-        };
-        let (filter, narrowed) = match located {
-            Some(narrowed) => {
-                debug::step!(
-                    t,
-                    "[keep] {:?} located as runs of the sorted column",
-                    column
-                );
-                (FileFilter::pending(filter.cloned()), narrowed)
-            }
-            None => {
-                let selected = selection.len(row_count);
-                let (ids, how) =
-                    match Self::keep_by_points(file, filter, &selection, column, keep, selected)
-                        .await?
-                    {
-                        Some(ids) => (ids, "read point by point at"),
-                        None => {
-                            let ids = file_filter::kept_file_rows(
-                                file,
-                                filter,
-                                &selection,
-                                column.name(),
-                                keep.chunk_test(selected),
-                            )
-                            .await?;
-                            (ids, "tested in one pass over")
-                        }
-                    };
-                let narrowed = selection.narrow_to_ids(ids, selected);
-                debug::step!(t, "[keep] {:?} {} {} file rows", column, how, selected);
-                (FileFilter::None, narrowed)
-            }
-        };
+        let selected = selection.len(row_count);
+        let tests: Vec<_> = passes
+            .iter()
+            .map(|(column, keep)| (column.name(), keep.chunk_test(selected)))
+            .collect();
+        let ids = file_filter::kept_file_rows(file, filter, &selection, &tests, reach).await?;
+        debug::step!(
+            t,
+            "[keep] {:?} tested in one pass over {} file rows",
+            passes.iter().map(|(column, _)| column).collect::<Vec<_>>(),
+            selected
+        );
+        let narrowed = selection.narrow_to_ids(ids, selected);
+        Ok(self.file_kept(base, FileFilter::None, narrowed, row_count))
+    }
+
+    /// The view of `base`'s rows `narrowed` (of its `row_count`) under
+    /// `filter`, exact and unserved: the empty view where none is left.
+    #[cfg(feature = "file-io")]
+    fn file_kept(
+        &self,
+        base: &FileBase,
+        filter: FileFilter,
+        narrowed: RowSelection,
+        row_count: usize,
+    ) -> Self {
         if narrowed.is_empty(row_count) {
-            return Ok(self.empty_view());
+            return self.empty_view();
         }
-        Ok(self.derived(
+        self.derived(
             self.quads
                 .file_with(base, filter, ViewSelection::Exact(narrowed), None),
-        ))
+        )
     }
 
     /// The ids of a small `selection` (of `selected` rows) whose `column`

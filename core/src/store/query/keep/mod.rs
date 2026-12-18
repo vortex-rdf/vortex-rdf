@@ -35,6 +35,7 @@ use vortex_buffer::Buffer;
 use crate::error::Result;
 use crate::store::Backend;
 use crate::store::VortexRdfStore;
+use crate::store::query::served::Served;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_filter::ChunkTest;
 use crate::store::schema::{QuadColumn, TermCode};
@@ -305,6 +306,71 @@ impl VortexRdfStore {
             view = view.keep(*column, keep).await?;
         }
         Ok(view)
+    }
+
+    /// [`keep_many`](Self::keep_many) for a probe's read that takes only the
+    /// kept view's first `reach` rows (a window's `offset + limit`, a capped
+    /// count's cap; `usize::MAX`: every row): the view it returns holds those
+    /// rows, the kept view's first, and none past them. A read of every row,
+    /// and a view an index serves, is kept as `keep_many` keeps it. Any other
+    /// view takes first the keeps answered without a pass over its rows, in
+    /// order ([`keep_without_pass`](Self::keep_without_pass)), then every
+    /// other keep in one pass over its rows in base order, which stops once
+    /// `reach` rows are kept ([`passed`](Self::passed)); a reach of no row
+    /// reads nothing. An unserved kept view is in base order whichever keeps
+    /// answer it, so its first `reach` rows are those the pass stops at.
+    pub(in crate::store::query) async fn keep_reaching(
+        &self,
+        keeps: &[(QuadColumn, Keep)],
+        reach: usize,
+    ) -> Result<Self> {
+        if reach == usize::MAX || Served::of(&self.quads).is_some() {
+            return self.keep_many(keeps).await;
+        }
+        self.ensure_code_view("keep")?;
+        // A read of no row keeps none, so it reads nothing.
+        if reach == 0 {
+            return Ok(self.empty_view());
+        }
+        let mut view = self.clone();
+        let mut passes: Vec<(QuadColumn, &Keep)> = Vec::new();
+        for (column, keep) in keeps {
+            if keep.is_empty() {
+                return Ok(self.empty_view());
+            }
+            match view.keep_without_pass(*column, keep).await? {
+                Some(kept) => view = kept,
+                None => passes.push((*column, keep)),
+            }
+        }
+        if passes.is_empty() {
+            return Ok(view);
+        }
+        view.passed(&passes, reach).await
+    }
+
+    /// The keep of this unserved view where no pass over its rows answers it:
+    /// searched or located in the sorted base, or on file read point by
+    /// point at a small selection. `None` where only a pass answers it.
+    async fn keep_without_pass(&self, column: QuadColumn, keep: &Keep) -> Result<Option<Self>> {
+        match &self.quads.backend {
+            Backend::InMemory(memory) => {
+                self.keep_without_pass_in_memory(memory, column, keep).await
+            }
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => self.keep_without_pass_file(base, column, keep).await,
+        }
+    }
+
+    /// The rows of this unserved view that every keep of `passes` admits, by
+    /// one pass over them in base order that stops once `reach` are kept:
+    /// the first `reach` of them, every one for `usize::MAX`.
+    async fn passed(&self, passes: &[(QuadColumn, &Keep)], reach: usize) -> Result<Self> {
+        match &self.quads.backend {
+            Backend::InMemory(memory) => self.passed_in_memory(memory, passes, reach),
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => self.passed_file(base, passes, reach).await,
+        }
     }
 }
 
