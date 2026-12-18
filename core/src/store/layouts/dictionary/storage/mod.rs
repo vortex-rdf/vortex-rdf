@@ -343,12 +343,18 @@ impl TermDictionary {
     /// A dictionary of `plain`'s sorted unique terms, FSST-compressed in
     /// windows ([`compress`](Self::compress)), recording whether its IRIs
     /// are bracketed; a `Serialization` error past `i32::MAX` terms.
+    ///
+    /// The cap is the in-memory pipeline's (`SortedInMemoryBuilder`,
+    /// `InterningQuadBuilder`, `DictionaryQuadSink`), the only callers: they
+    /// hold every term in memory, and the column beside them. The out-of-core
+    /// build streams its dictionary through the window builder instead and
+    /// has no cap short of its disk.
     pub(crate) fn from_sorted_column(plain: VarBinViewArray) -> Result<Self> {
         // A conservative cap, not a format limit: nothing in the format needs
         // the count to fit an `i32` (the column's length is a `usize`, codes
         // are `u64`, and each FSST window's offsets span `DICT_CHUNK_ROWS`
-        // terms), but no larger dictionary is tested, and this build holds
-        // every term in memory.
+        // terms), but no larger dictionary is tested in memory, and this
+        // pipeline holds every term there.
         if plain.len() > i32::MAX as usize {
             return Err(VortexRdfError::Serialization(format!(
                 "Dictionary of {} unique terms exceeds the supported maximum ({})",

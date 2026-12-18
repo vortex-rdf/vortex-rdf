@@ -299,11 +299,12 @@ fn term_of_rank(terms: &[Box<str>], rank: Rank) -> Result<String> {
 /// External merge sort into a lazily evaluated stream of sorted chunks, each
 /// distinct quad once. Ingest into sorted runs completes before this returns:
 /// no sorted output exists before all input is seen. Without secondary
-/// indexes the K-way merge then builds chunks only as the consumer polls, at
-/// a peak memory of the distinct terms plus a run buffer and a chunk; with
-/// them a first merge runs to the end (it assigns the row ids the index runs
-/// carry) and the chunks come lazily off a second. The run files are removed
-/// when the stream is dropped.
+/// indexes the K-way merge then builds chunks only as the consumer polls;
+/// with them a first merge runs to the end (it assigns the row ids the index
+/// runs carry) and the chunks come lazily off a second. Either way the
+/// build's working memory stays within its budget ([`MemoryPlan`]): its
+/// terms close in batches once they fill the budget's term share. The run
+/// files are removed when the stream is dropped.
 ///
 /// `spill` is the output file's name and the directory to spill beside: a
 /// build that writes a file passes its temp file's directory, beside the file

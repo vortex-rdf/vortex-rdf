@@ -3,14 +3,20 @@
 //! consumes), the primary chunk build ([`build_struct_array`]) and the
 //! globally sorted index emission ([`build_components`]). `sorted_in_memory`
 //! and `sorted_stream` are the two pipelines; `interner` (the term ids),
-//! `runs` (the sort runs and their merge), `spill` (the run directory) and
-//! `stream_indexes` (the index children) back the out-of-core one.
+//! `budget` (the build's memory budget and how it is split), `batches` (the
+//! terms' batches and their merge), `runs` (the sort runs and their merge),
+//! `spill` (the run directory) and `stream_indexes` (the index children)
+//! back the out-of-core one.
 //!
 //! Which pipeline runs is a property of the target, never a caller's choice:
-//! the out-of-core global sort (`SortedStreamBuilder`), whose peak memory
-//! scales with the dataset's distinct terms, not its quads, wherever a
-//! filesystem exists; the in-memory one ([`SortedInMemoryBuilder`]) on
-//! `wasm32-unknown-unknown`, the only one compiled there.
+//! the out-of-core global sort (`SortedStreamBuilder`) wherever a filesystem
+//! exists, which keeps its working memory within the build's memory budget
+//! (1 GiB unless `VORTEX_RDF_BUILD_MEMORY` says otherwise) by closing its
+//! terms in batches once they fill the budget's term share, so no cap binds
+//! its distinct terms; the in-memory one ([`SortedInMemoryBuilder`]) on
+//! `wasm32-unknown-unknown`, the only one compiled there, which holds the
+//! dataset and its terms in memory and caps the Dictionary layout's terms
+//! at `i32::MAX`.
 //!
 //! A builder emits primary-only quad rows plus one *component* per requested
 //! index's persisted child, the one form index data takes: the in-memory sort
