@@ -9,7 +9,7 @@ use crate::store::RawQuad;
 use crate::store::builders::interner::TermInterner;
 use crate::store::builders::runs::RankWidth;
 use crate::store::builders::{BuildSizes, DEFAULT_FAN_IN, sorted_stream};
-use crate::store::test_hooks::{ForcedRankWidth, ForcedTermShare};
+use crate::store::test_hooks::{ForcedBlockCache, ForcedRankWidth, ForcedTermShare};
 
 const LAYOUT: LayoutStrategy = LayoutStrategy::Dictionary;
 
@@ -194,6 +194,90 @@ async fn string_layout_files_are_the_same_in_one_batch_or_many() {
             "{layout:?}"
         );
     }
+}
+
+/// 200 quads whose roles' terms rank apart: each subject its own, three
+/// predicates, 300 objects spread over the quads, the default graph. A
+/// chunk of rows in subject order then falls in a few subject blocks, a
+/// predicate block and most object blocks at once.
+fn spread_quads() -> Vec<RawQuad> {
+    (0..200)
+        .map(|i| {
+            raw(
+                &format!("<http://x/s/{i:04}>"),
+                &format!("<http://x/p/{}>", i % 3),
+                &format!("\"o {:03}\"", i * 37 % 300),
+                "",
+            )
+        })
+        .collect()
+}
+
+/// The block reads a one-block cache costs a build that spells each block
+/// once a chunk: for each chunk of `chunk_rows` rows in the store's order
+/// (the quads' term ranks, subject first), the blocks of 64 ranks its terms
+/// fall in. Beside it, the blocks all the terms fill.
+fn block_reads_a_chunk(quads: &[RawQuad], chunk_rows: usize) -> (usize, usize) {
+    let mut terms: Vec<&str> = quads
+        .iter()
+        .flat_map(|q| [q.s.as_str(), q.p.as_str(), q.o.as_str(), q.g.as_str()])
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
+    let rank = |term: &str| terms.binary_search(&term).unwrap();
+    let mut rows: Vec<[usize; 4]> = quads
+        .iter()
+        .map(|q| [rank(&q.s), rank(&q.p), rank(&q.o), rank(&q.g)])
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let reads = rows
+        .chunks(chunk_rows)
+        .map(|chunk| {
+            let mut blocks: Vec<usize> = chunk.iter().flatten().map(|r| r / 64).collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            blocks.len()
+        })
+        .sum();
+    (reads, terms.len().div_ceil(64))
+}
+
+/// A string-layout build of several batches, spelling its ranks through a
+/// block store that caches one block, spells every term (it writes what one
+/// batch writes) and reads each block a chunk's ranks fall in once for that
+/// chunk: no more reads than the chunks' blocks, though more than the
+/// blocks, which a cache of every block would read once each.
+#[tokio::test]
+async fn a_one_block_cache_reads_each_block_once_a_chunk() {
+    let layout = LayoutStrategy::Default;
+    let quads = spread_quads();
+    let want = store_bytes_from(
+        raw_stream(quads.clone()),
+        layout,
+        vec![],
+        sizes(DEFAULT_FAN_IN),
+    )
+    .await;
+    let _share = ForcedTermShare::set(cost_of(&quads[..40]));
+    let _cache = ForcedBlockCache::set(1);
+    let rec = Recorder::start();
+    let got = store_bytes_from(
+        raw_stream(quads.clone()),
+        layout,
+        vec![],
+        sizes(DEFAULT_FAN_IN),
+    )
+    .await;
+    let batches = closed(&rec).len();
+    assert!(batches >= 3, "{batches} batches");
+    assert!(got == want);
+    let (most, blocks) = block_reads_a_chunk(&quads, sizes(DEFAULT_FAN_IN).chunk_rows);
+    let reads = rec.count(&Event::BlockRead);
+    assert!(
+        blocks < reads && reads <= most,
+        "{reads} block reads: {blocks} blocks, {most} over the chunks"
+    );
 }
 
 /// A batch closes after the quad that brings its cost to the share, and

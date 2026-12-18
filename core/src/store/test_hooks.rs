@@ -148,6 +148,13 @@ override_hook! {
     /// which has no out-of-core build.
     TERM_SHARE: u64, forced_term_share, ForcedTermShare, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
+    /// While alive, every block store a build on this thread writes caches
+    /// `bytes` of blocks in place of `BLOCK_CACHE_BYTES`, so a handful of
+    /// terms meets the cache misses of a string-layout build whose blocks
+    /// outnumber its cache. Not built for wasm32-unknown-unknown, which has
+    /// no out-of-core build.
+    BLOCK_CACHE: usize, forced_block_cache, ForcedBlockCache, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
     /// While alive, every out-of-core build on this thread sizes its store
     /// writer's concurrency for `cores` cores in place of the machine's
     /// (`MemoryPlan::write_concurrency`), so a test on four cores sees the

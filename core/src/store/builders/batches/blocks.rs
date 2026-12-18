@@ -103,7 +103,8 @@ impl BlockStoreWriter {
     }
 
     /// The store of every term pushed, the last block written here, its
-    /// files kept as long as `keep` is.
+    /// files kept as long as `keep` is, caching [`BLOCK_CACHE_BYTES`] of
+    /// blocks.
     pub(crate) fn finish(mut self, keep: Arc<dyn Any + Send + Sync>) -> Result<BlockStore> {
         if !self.terms.is_empty() {
             self.write_block()?;
@@ -122,7 +123,7 @@ impl BlockStoreWriter {
             table: self.compressor.compress_column(TermColumn::new())?,
             cache: HashMap::new(),
             cached: 0,
-            cache_bytes: BLOCK_CACHE_BYTES,
+            cache_bytes: cache_bytes(),
             scratch: Vec::new(),
             dir,
             _keep: keep,
@@ -162,6 +163,16 @@ pub(crate) struct BlockStore {
     /// What keeps the files: the build's spill directory guard. Last, so
     /// the files close before it goes.
     _keep: Arc<dyn Any + Send + Sync>,
+}
+
+/// The bytes a block store caches: [`BLOCK_CACHE_BYTES`], or the tests'
+/// `ForcedBlockCache` hook's.
+fn cache_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = crate::store::test_hooks::forced_block_cache() {
+        return bytes;
+    }
+    BLOCK_CACHE_BYTES
 }
 
 impl BlockStore {
