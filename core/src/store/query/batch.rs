@@ -22,7 +22,7 @@ use crate::store::query::keep::Keep;
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
-use crate::{CodeChunkStream, CodePattern, DictReader, LayoutStrategy, SharedQuad};
+use crate::{CodeChunkStream, CodePattern, DictReader, SharedQuad};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
@@ -186,7 +186,7 @@ fn parsed<T>(
 }
 
 /// A probe's rows as the bindings read them: a store whose rows are all in
-/// its term dictionary (a Dictionary layout without a tail,
+/// its term dictionary (a Dictionary layout,
 /// [`dict_reader`](VortexRdfStore::dict_reader)) hands out their codes
 /// beside that dictionary, any other its rows decoded to terms.
 #[derive(Clone)]
@@ -410,15 +410,12 @@ impl VortexRdfStore {
     /// chunks of at most `batch_rows` rows: on a store whose rows are all in
     /// its term dictionary each chunk's code columns `columns`, in that order
     /// ([`probe_code_chunks`](Self::probe_code_chunks)), beside that
-    /// dictionary; on any other each
-    /// chunk's rows decoded, every position (a string layout's
-    /// [`row_chunks`](Self::row_chunks), each decoded by
-    /// [`decode_row_chunk`](Self::decode_row_chunk); a Dictionary view with
-    /// an append tail, which `row_chunks` cannot cut, read whole by
-    /// [`shared_quads_vec`](Self::shared_quads_vec) and then cut). The probe
-    /// is matched now and its rows read as the stream is pulled; a read error
-    /// is the stream's last item. Errors: `batch_rows == 0` or no columns
-    /// (invalid input, checked first).
+    /// dictionary; on any other each chunk's rows decoded, every position (a
+    /// string layout's [`row_chunks`](Self::row_chunks), each decoded by
+    /// [`decode_row_chunk`](Self::decode_row_chunk)). The probe is matched
+    /// now and its rows read as the stream is pulled; a read error is the
+    /// stream's last item. Errors: `batch_rows == 0` or no columns (invalid
+    /// input, checked first).
     pub async fn probe_row_chunks(
         &self,
         probe: &Probe,
@@ -437,14 +434,6 @@ impl VortexRdfStore {
                 .boxed());
         }
         let view = self.run_probe(probe).await?;
-        if view.layout() == LayoutStrategy::Dictionary {
-            let mut quads = view.shared_quads_vec().await?.into_iter();
-            let chunks = std::iter::from_fn(move || {
-                let chunk: Vec<SharedQuad> = quads.by_ref().take(batch_rows).collect();
-                (!chunk.is_empty()).then_some(Ok(QuadRows::Terms(chunk)))
-            });
-            return Ok(futures::stream::iter(chunks).boxed());
-        }
         let chunks = view.row_chunks(batch_rows)?;
         // The view decodes its own chunks, so the stream holds it; a chunk
         // that fails to decode ends the stream as a failed read does.

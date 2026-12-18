@@ -263,7 +263,7 @@ impl VortexRdfStore {
     pub(crate) async fn debug_unserved(&self) -> Result<VortexRdfStore> {
         let selection = self.quads.materialized_selection().await?;
         let quads = self.quads.with_selection(ViewSelection::Exact(selection));
-        Ok(self.derived(quads, self.tail.clone()))
+        Ok(self.derived(quads))
     }
 
     /// The exact row range this view's base selection is, when it is one

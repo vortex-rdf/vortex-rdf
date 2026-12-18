@@ -161,13 +161,11 @@ async fn test_copy_index_file_serving_wide_located_run_stays_pending() {
         view_strings(&by_p).await,
         expected_strings(&quads, |i| i % 3 == 1)
     );
-    // The served stream arrives one chunk per row-count split of the run
-    // (plus the empty tail item), never as the single chunk the child's own
-    // split would make of it.
+    // The served stream arrives one chunk per row-count split of the run,
+    // never as the single chunk the child's own split would make of it.
     let chunks: Vec<usize> = by_p
         .shared_quad_chunks()
         .map(|chunk| chunk.len())
-        .filter(|len| futures::future::ready(*len > 0))
         .collect()
         .await;
     // The splits share one width, the last taking the remainder (`file.rs`'s

@@ -194,7 +194,7 @@ impl VortexRdfStore {
     /// [`run_probe`] instead, as a [`Probe`] of codes does.
     ///
     /// A run answers on a whole Dictionary-layout store, file-backed or in
-    /// memory (no tail, tombstones or narrowing), the same run on either, so
+    /// memory (no tombstones or narrowing), the same run on either, so
     /// a store answers alike however it was opened, in any build. The bound
     /// slots are searched as a prefix of a sorted table's key order: the
     /// quad table's `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s

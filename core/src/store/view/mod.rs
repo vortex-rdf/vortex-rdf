@@ -1,8 +1,7 @@
 //! A view's data: [`QuadsSource`] (the base, in memory or in a file as its
 //! [`Backend`], with the [`ViewSelection`] and tombstones that pick the rows
-//! a view exposes), [`Tail`] (the rows appended since construction) and
-//! `selection` (the selection types). A derived view is built from its
-//! parent's source through the constructors here
+//! a view exposes) and `selection` (the selection types). A derived view is
+//! built from its parent's source through the constructors here
 //! ([`QuadsSource::in_memory_with`], [`QuadsSource::with_selection`], …),
 //! never field by field.
 
@@ -18,12 +17,9 @@ use crate::error::Result;
 use crate::store::SortOrder;
 use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
-use crate::store::layouts::{ChunkDecode, ResolvedLayout, StringLayout};
 use crate::store::probes::StructProbes;
 use crate::store::query::located::LocatedTables;
-use crate::store::read::live::Live;
 use crate::store::resident::CodeAccess;
-use crate::store::scan::gather::gather_live;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::zone_stats::quad_zones::QuadZones;
 
@@ -409,16 +405,15 @@ impl QuadsSource {
     }
 
     /// The `limit` rows after skipping `offset` of a selection held pending
-    /// for a window (`IdsNeed::CountOrWindow`), beside the base's live rows
-    /// as far as the window knows them ([`Live`]), read without the
-    /// selection's other ids ([`ViewSelection::window`]). `None` for a view
-    /// with a pending file filter, and for any selection that window does
-    /// not cut, whose window comes from its materialized selection.
+    /// for a window (`IdsNeed::CountOrWindow`), read without the selection's
+    /// other ids ([`ViewSelection::window`]). `None` for a view with a
+    /// pending file filter, and for any selection that window does not cut,
+    /// whose window comes from its materialized selection.
     pub(crate) async fn located_window(
         &self,
         offset: usize,
         limit: usize,
-    ) -> Result<Option<(RowSelection, Live)>> {
+    ) -> Result<Option<RowSelection>> {
         if self.has_filter() {
             return Ok(None);
         }
@@ -525,82 +520,5 @@ impl QuadsSource {
             Backend::File(_) => {}
         }
         source
-    }
-}
-
-/// Rows held apart from the base, which a match unions with the base's own
-/// paths by a mask scan. Nothing builds one any more: a store never changes
-/// once built or opened, so every store's tail is `None`, and the reads of
-/// a tail go with this type.
-///
-/// Selection and tombstones work as the base's do, in tail-local row ids
-/// (`0..rows.len()`): views narrow `selection`, and every read applies both
-/// (`scan::gather::gather_live`).
-#[derive(Clone)]
-pub(crate) struct Tail {
-    /// The tail's rows.
-    pub(crate) rows: ArrayRef,
-    /// The tail rows visible through this store or derived view, in tail-local
-    /// ids.
-    pub(crate) selection: RowSelection,
-    /// Tombstoned tail rows, one bit per tail row (`None` without any).
-    pub(crate) deleted: Option<Mask>,
-    /// The string layout `rows` are stored in: [`layout_for`](Self::layout_for)
-    /// the store's.
-    pub(crate) layout: StringLayout,
-}
-
-impl Tail {
-    /// The layout of a tail beside a base in `base`, always one that stores
-    /// strings: the base's, except Default under the Dictionary layout, whose
-    /// sorted dictionary has no code for an appended term; patterns then
-    /// probe the base by code and the tail by string.
-    pub(crate) fn layout_for(base: &ResolvedLayout) -> StringLayout {
-        match base {
-            ResolvedLayout::Default | ResolvedLayout::Dictionary(_) => StringLayout::Default,
-            ResolvedLayout::TypedObject => StringLayout::TypedObject,
-        }
-    }
-
-    /// The same rows and tombstones under a different `selection`.
-    pub(crate) fn with_selection(&self, selection: RowSelection) -> Tail {
-        Tail {
-            rows: self.rows.clone(),
-            selection,
-            deleted: self.deleted.clone(),
-            layout: self.layout,
-        }
-    }
-
-    /// How many tail rows this view selects that are not tombstoned.
-    pub(crate) fn live_len(&self) -> usize {
-        self.selection
-            .live_len(self.deleted.as_ref(), self.rows.len())
-    }
-
-    /// This tail narrowed to its `limit` live rows after skipping `offset`,
-    /// in tail order.
-    pub(crate) fn window(&self, offset: usize, limit: usize) -> Tail {
-        self.with_selection(self.selection.window(
-            offset,
-            limit,
-            self.deleted.as_ref(),
-            self.rows.len(),
-        ))
-    }
-
-    /// The tail rows visible through this store, tombstones dropped, in tail
-    /// order.
-    pub(crate) fn live_rows(&self) -> Result<ArrayRef> {
-        gather_live(&self.rows, &self.selection, self.deleted.as_ref(), None)
-    }
-
-    /// The tail rows visible through this store decoded to `T`, in tail
-    /// order; a gather failure is the one `Err` element.
-    pub(crate) fn decode<T: ChunkDecode>(&self) -> Vec<Result<T>> {
-        match self.live_rows() {
-            Ok(rows) => T::from_strings(self.layout, &rows),
-            Err(e) => vec![Err(e)],
-        }
     }
 }

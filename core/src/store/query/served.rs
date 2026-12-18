@@ -392,9 +392,7 @@ impl VortexRdfStore {
     /// read on first need from those rows of the child's rid column on file)
     /// or a slice of its kept rows, their ids kept unsorted
     /// ([`LazyRowIds::from_unsorted_ids`]); under tombstones the window counts
-    /// live rows. The tail is windowed with what the base did not fill, as
-    /// [`window_cutting`](Self::window_cutting) windows it. A window that
-    /// holds no base row selects none, with no plan.
+    /// live rows. A window that holds no row selects none, with no plan.
     // Inlined into both shells, so the in-memory one builds its view in
     // place: the hottest narrowing, on views of a few rows.
     #[inline(always)]
@@ -405,23 +403,13 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Self> {
-        let base_live = live.len();
-        let cut = window_rows(offset, limit, base_live as u64)
-            .map(|rows| live.slice(rows.start as usize..rows.end as usize));
-        let base_taken = cut.as_ref().map_or(0, LiveRows::len);
-        let tail = self.windowed_tail(
-            offset,
-            limit,
-            crate::store::read::live::Live::Exact(base_live),
-            base_taken,
-        );
-        let quads = match cut {
-            Some(cut) => served.narrowed(cut)?,
+        let quads = match window_rows(offset, limit, live.len() as u64) {
+            Some(rows) => served.narrowed(live.slice(rows.start as usize..rows.end as usize))?,
             None => self
                 .quads
                 .with_selection(ViewSelection::Exact(RowSelection::empty())),
         };
-        Ok(self.derived(quads, tail))
+        Ok(self.derived(quads))
     }
 
     /// A view an in-memory plan serves cut into served windows, as
@@ -455,10 +443,9 @@ impl VortexRdfStore {
 
     /// A served view (`served`, its `live` rows) cut into at most `n` served
     /// windows of `ceil(rows / n)` of its live rows each, in its index's
-    /// order, as [`served_window_of`](Self::served_window_of) cuts one, the
-    /// tail with the last. `None` for a view whose base holds no live row,
-    /// which is cut as an unserved view is: there are no live rows to cut in
-    /// the index's order.
+    /// order, as [`served_window_of`](Self::served_window_of) cuts one.
+    /// `None` for a view that holds no live row, which is cut as an unserved
+    /// view is: there are no live rows to cut in the index's order.
     fn served_partitions_of(
         &self,
         served: &Served<'_>,
@@ -470,11 +457,9 @@ impl VortexRdfStore {
             return Ok(None);
         }
         let size = rows.div_ceil(n);
-        let count = rows.div_ceil(size);
-        let mut parts = Vec::with_capacity(count);
-        for (i, piece) in batch_ranges(rows, size).enumerate() {
-            let quads = served.narrowed(live.slice(piece))?;
-            parts.push(self.derived(quads, self.partition_tail(i + 1 == count)));
+        let mut parts = Vec::with_capacity(rows.div_ceil(size));
+        for piece in batch_ranges(rows, size) {
+            parts.push(self.derived(served.narrowed(live.slice(piece))?));
         }
         Ok(Some(parts))
     }
@@ -484,10 +469,9 @@ impl VortexRdfStore {
     /// columns spell it (`codes`), compared with the copy's columns over the
     /// rows the view covers, read once ([`Served::rows_where`]: the
     /// component's in memory, the child's on file), the matching live rows
-    /// kept on the plan with their row ids unsorted. A term the layout proves absent, or no row matching, gives
-    /// the empty view; a pattern binding nothing, the view as it is. The tail
-    /// is left as it is: [`match_pattern_for`](Self::match_pattern_for)
-    /// matches it.
+    /// kept on the plan with their row ids unsorted. A term the layout proves
+    /// absent, or no row matching, gives the empty view; a pattern binding
+    /// nothing, the view as it is.
     pub(in crate::store::query) async fn served_chain(
         &self,
         served: Served<'_>,
@@ -512,13 +496,11 @@ impl VortexRdfStore {
     }
 
     /// The view `served` narrowed to the `kept` rows (some of its live rows:
-    /// a keep's or a chained match's), its tail as it is; the empty view when
-    /// none was kept.
+    /// a keep's or a chained match's); the empty view when none was kept.
     fn served_kept(&self, served: &Served<'_>, kept: LiveRows) -> Result<Self> {
         if kept.len() == 0 {
             return Ok(self.empty_view());
         }
-        let quads = served.narrowed(kept)?;
-        Ok(self.derived(quads, self.tail.clone()))
+        Ok(self.derived(served.narrowed(kept)?))
     }
 }

@@ -58,8 +58,8 @@ impl ResolvedLayout {
 }
 
 /// A representation a chunk's rows decode into. Each pipeline over chunks
-/// (the serve plans, the reads by id, the scan streams, the tail) is written
-/// once against this trait for every representation, and the dispatch over
+/// (the serve plans, the reads by id, the scan streams) is written once
+/// against this trait for every representation, and the dispatch over
 /// where the layout keeps its terms is written once, in the provided
 /// methods: a representation supplies its string-layout read
 /// ([`from_strings`](Self::from_strings)) and its decode of codes

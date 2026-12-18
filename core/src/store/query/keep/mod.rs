@@ -235,9 +235,8 @@ impl VortexRdfStore {
     /// gathered columns. Composes with [`match_pattern`] in either order and
     /// reads through the same paths; an empty keep is the empty view.
     ///
-    /// Requires the Dictionary layout with an empty append tail (codes are
-    /// the store's vocabulary only then, as for
-    /// [`dict_reader`](Self::dict_reader)); anything else is an
+    /// Requires the Dictionary layout (codes are the store's vocabulary only
+    /// then, as for [`dict_reader`](Self::dict_reader)); anything else is an
     /// `InvalidOperation` error.
     ///
     /// In memory the keep is a binary search when the selected rows are a

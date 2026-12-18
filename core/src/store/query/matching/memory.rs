@@ -194,10 +194,7 @@ impl VortexRdfStore {
             serve.is_some(),
             !matches!(selection, ViewSelection::Exact(_))
         );
-        Ok(self.derived(
-            self.quads.in_memory_with(memory, selection, serve),
-            self.tail.clone(),
-        ))
+        Ok(self.derived(self.quads.in_memory_with(memory, selection, serve)))
     }
 
     /// The prefix probe over the base's `(s, p, o, g)` order: `selection`
@@ -309,7 +306,7 @@ impl VortexRdfStore {
         // The statistics ladder's first levels, asked once, before the
         // compare is deferred or run. The base columns' whole bounds:
         // an equality no row holds leaves the selection no row (the view
-        // keeps its tail and indexes), one every row holds leaves the
+        // keeps its indexes), one every row holds leaves the
         // compare, and with none left the selection is the answer. Either way
         // the residual has narrowed the view, so a serve plan is dropped as a
         // compare drops it, and the rows read in base order. Then the zones

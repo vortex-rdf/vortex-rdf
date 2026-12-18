@@ -105,9 +105,9 @@ impl VortexRdfStore {
     /// children as auxiliary children. Read back with
     /// [`from_bytes`](Self::from_bytes), or written as a `.vortex` file.
     ///
-    /// A store opened from a file it has not changed since (no tail, no
-    /// tombstone, no narrowing) is that file: its mapped bytes are copied as
-    /// they are, with no row read or written.
+    /// A store opened from a file it has not changed since (no tombstone, no
+    /// narrowing) is that file: its mapped bytes are copied as they are, with
+    /// no row read or written.
     pub async fn to_bytes(&self) -> Result<Vec<u8>> {
         #[cfg(feature = "file-io")]
         if let Some(bytes) = self.untouched_file_bytes() {
@@ -127,15 +127,14 @@ impl VortexRdfStore {
 
     /// The bytes of the file this store was opened from, while the store is
     /// still exactly that file's: a mapped file's base with no pushed-down
-    /// filter, an all-rows selection, no tombstone and no tail. `None`
-    /// otherwise, and for a file not mapped.
+    /// filter, an all-rows selection and no tombstone. `None` otherwise, and
+    /// for a file not mapped.
     #[cfg(feature = "file-io")]
     fn untouched_file_bytes(&self) -> Option<&vortex_buffer::ByteBuffer> {
         let Backend::File(FileBase { file, .. }) = &self.quads.backend else {
             return None;
         };
-        let untouched =
-            self.quads.is_unrefined() && self.quads.deleted.is_none() && self.tail.is_none();
+        let untouched = self.quads.is_unrefined() && self.quads.deleted.is_none();
         if untouched { file.bytes() } else { None }
     }
 }

@@ -1,30 +1,25 @@
-//! Counting a view's rows: the exact size and its base and tail halves, the
-//! capped count behind `exists`, and the base count without I/O
-//! ([`QuadsSource::live_count`], [`QuadsSource::base_rows`]) that the
-//! counts, the planner metadata and the window start from.
+//! Counting a view's rows: the exact size, the capped count behind
+//! `exists`, and the base count without I/O ([`QuadsSource::live_count`],
+//! [`QuadsSource::base_rows`]) that the counts, the planner metadata and the
+//! window start from.
 
 use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_filter;
-use crate::store::{QuadsSource, Tail, VortexRdfStore};
+use crate::store::{QuadsSource, VortexRdfStore};
 
 impl VortexRdfStore {
-    /// The number of quads this view holds, tombstoned rows excluded. A
-    /// pending file filter is counted from its masks alone: only the columns
-    /// it references are read, and no row is projected or decoded to a quad.
+    /// The number of quads this view holds, tombstoned rows excluded: the
+    /// live rows the selection and a pending file filter cover. The masks a
+    /// window kept of its filter answer when the view holds them; with no
+    /// filter pending, the selection's count without I/O
+    /// ([`live_count`](QuadsSource::live_count)) does: a pending residual's
+    /// or a checked run's by their zones, never materializing their ids.
+    /// Otherwise the selection materializes (a file run's ids, read once and
+    /// cached on the view) and a pending filter is counted from its masks
+    /// alone: only the columns it references are read, and no row is
+    /// projected or decoded to a quad.
     pub async fn size(&self) -> Result<usize> {
-        Ok(self.base_size().await? + self.tail_size())
-    }
-
-    /// [`size`](Self::size) of the base alone: the live rows the selection
-    /// and a pending file filter cover. The masks a window kept of its filter
-    /// answer when the view holds them; with no filter pending, the
-    /// selection's count without I/O ([`live_count`](QuadsSource::live_count))
-    /// does: a pending residual's or a checked run's by their zones, never
-    /// materializing their ids. Otherwise the selection materializes (a
-    /// file run's ids, read once and cached on the view) and a pending filter
-    /// is evaluated over its live rows.
-    pub(crate) async fn base_size(&self) -> Result<usize> {
         if let Some(live) = self.quads.evaluated_len() {
             return Ok(live);
         }
@@ -47,35 +42,21 @@ impl VortexRdfStore {
         Ok(selection.live_len(self.quads.deleted.as_ref(), self.quads.base_len()))
     }
 
-    /// The tail's live rows, the rest of [`size`](Self::size); a tail's
-    /// selection is always exact, as tail matches resolve eagerly.
-    pub(crate) fn tail_size(&self) -> usize {
-        self.tail.as_ref().map_or(0, Tail::live_len)
-    }
-
     /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
-    /// pending file filter evaluates its splits in file order and stops at
-    /// the first that reaches the cap, and an in-memory residual compare not
-    /// yet run walks its zones (or, without zone classes, its pieces) in base
-    /// row order and stops at the first that does. Available on every layout.
+    /// window's kept masks answer first; a pending file filter evaluates its
+    /// splits in file order and stops at the first that reaches the cap; a
+    /// selection that counts only as far as its limit
+    /// ([`ViewSelection::count_capped`]: an in-memory residual compare not
+    /// yet run, which walks its zones, or without zone classes its pieces, in
+    /// base row order, or a checked run) stops at the first that does; any
+    /// other view is counted whole ([`size`](Self::size)). Available on every
+    /// layout.
+    ///
+    /// [`ViewSelection::count_capped`]: crate::store::view::selection::ViewSelection::count_capped
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
         }
-        let base = self.base_size_capped(limit).await?;
-        if base >= limit {
-            return Ok(limit);
-        }
-        Ok((base + self.tail_size()).min(limit))
-    }
-
-    /// [`base_size`](Self::base_size), a pending file filter or a selection
-    /// that counts only as far as its limit (a residual compare, a checked
-    /// run: [`ViewSelection::count_capped`]) stopping at `limit` matches; a
-    /// window's kept masks answer first.
-    ///
-    /// [`ViewSelection::count_capped`]: crate::store::view::selection::ViewSelection::count_capped
-    async fn base_size_capped(&self, limit: usize) -> Result<usize> {
         if let Some(live) = self.quads.evaluated_len() {
             return Ok(live.min(limit));
         }
@@ -101,7 +82,7 @@ impl VortexRdfStore {
             )
             .await;
         }
-        Ok(self.base_size().await?.min(limit))
+        Ok(self.size().await?.min(limit))
     }
 
     /// Whether the view holds any quad: [`size_capped`](Self::size_capped) at
