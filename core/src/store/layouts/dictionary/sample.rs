@@ -9,6 +9,9 @@
 use std::collections::{BTreeSet, BinaryHeap};
 
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
+use vortex_array::dtype::{DType, Nullability};
+use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_error::VortexResult;
 use vortex_fsst::{FSSTArray, fsst_compress, fsst_train_compressor};
@@ -179,18 +182,42 @@ impl TermCompressor {
         Ok((self.compress)(array, ctx)?)
     }
 
-    /// The terms `text` holds end to end, each ending where `ends` says,
-    /// FSST-compressed into one array: a dictionary window, or a block of a
-    /// build's block store.
-    pub(crate) fn compress_joined(&self, text: &str, ends: &[usize]) -> Result<FSSTArray> {
-        let mut start = 0;
-        let terms = VarBinViewArray::from_iter_str(ends.iter().map(|&end| {
-            let term = &text[start..end];
-            start = end;
-            term
-        }))
-        .into_array();
+    /// The terms `column` gathered, FSST-compressed into one array: a
+    /// dictionary window, or a block of a build's block store.
+    pub(crate) fn compress_column(&self, column: TermColumn) -> Result<FSSTArray> {
+        let mut builder = column.0;
+        let terms = builder.finish_into_varbinview().into_array();
         self.compress(&terms, &mut VORTEX_SESSION.create_execution_ctx())
+    }
+}
+
+/// Terms gathered for a [`TermCompressor`] to compress together, a
+/// dictionary window or a block of a build's block store: each is copied
+/// once, as it arrives, into the string column the compressor reads, so a
+/// filling window is held once.
+pub(crate) struct TermColumn(VarBinViewBuilder);
+
+impl TermColumn {
+    pub(crate) fn new() -> Self {
+        Self(VarBinViewBuilder::with_capacity_in(
+            DType::Utf8(Nullability::NonNullable),
+            0,
+            BufferAllocatorRef::statically_allocated(),
+        ))
+    }
+
+    /// Append `term`.
+    pub(crate) fn push(&mut self, term: &str) {
+        self.0.append_value(term);
+    }
+
+    /// The terms gathered.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

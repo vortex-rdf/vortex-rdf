@@ -23,7 +23,7 @@ use crate::observe::observe;
 use crate::store::builders::budget::BLOCK_CACHE_BYTES;
 use crate::store::builders::runs::Rank;
 use crate::store::builders::spill::{spill_io_error, spill_open_error};
-use crate::store::layouts::dictionary::sample::TermCompressor;
+use crate::store::layouts::dictionary::sample::{TermColumn, TermCompressor};
 use crate::store::layouts::dictionary::storage::{fsst_code_offsets, fsst_decode_into};
 
 /// Terms a block holds: rank `r` is term `r % BLOCK_TERMS` of block
@@ -51,10 +51,8 @@ pub(crate) struct BlockStoreWriter {
     dir: PathBuf,
     blocks: BufWriter<File>,
     index: BufWriter<File>,
-    /// The filling block's terms, end to end.
-    text: String,
-    /// Where each of them ends in `text`.
-    ends: Vec<usize>,
+    /// The filling block's terms.
+    terms: TermColumn,
     /// The bytes of the blocks written: where the next one starts.
     end: u64,
     /// The terms pushed.
@@ -75,8 +73,7 @@ impl BlockStoreWriter {
             dir: dir.to_path_buf(),
             blocks: create(BLOCKS_FILE)?,
             index: create(INDEX_FILE)?,
-            text: String::new(),
-            ends: Vec::with_capacity(BLOCK_TERMS),
+            terms: TermColumn::new(),
             end: 0,
             len: 0,
         })
@@ -84,13 +81,15 @@ impl BlockStoreWriter {
 
     /// The filling block, compressed and appended, its start indexed.
     fn write_block(&mut self) -> Result<()> {
-        let block = self.compressor.compress_joined(&self.text, &self.ends)?;
+        let terms = std::mem::replace(&mut self.terms, TermColumn::new());
+        let count = terms.len();
+        let block = self.compressor.compress_column(terms)?;
         let offsets = fsst_code_offsets(&block)?;
         let (first, last) = (offsets[0], offsets[offsets.len() - 1]);
         let codes = &block.codes_bytes()[first as usize..last as usize];
         let mut bytes = Vec::with_capacity(WORD_BYTES * (offsets.len() + 1) + codes.len());
         // A block holds at most `BLOCK_TERMS` terms.
-        bytes.extend_from_slice(&(self.ends.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
         for offset in offsets.iter() {
             bytes.extend_from_slice(&(offset - first).to_le_bytes());
         }
@@ -100,15 +99,13 @@ impl BlockStoreWriter {
             .and_then(|()| self.blocks.write_all(&bytes))
             .map_err(|e| spill_io_error(&self.dir, "write", e))?;
         self.end += bytes.len() as u64;
-        self.text.clear();
-        self.ends.clear();
         Ok(())
     }
 
     /// The store of every term pushed, the last block written here, its
     /// files kept as long as `keep` is.
     pub(crate) fn finish(mut self, keep: Arc<dyn Any + Send + Sync>) -> Result<BlockStore> {
-        if !self.ends.is_empty() {
+        if !self.terms.is_empty() {
             self.write_block()?;
         }
         let dir = self.dir;
@@ -122,7 +119,7 @@ impl BlockStoreWriter {
             blocks: open(BLOCKS_FILE)?,
             index: open(INDEX_FILE)?,
             len: self.len,
-            table: self.compressor.compress_joined("", &[])?,
+            table: self.compressor.compress_column(TermColumn::new())?,
             cache: HashMap::new(),
             cached: 0,
             cache_bytes: BLOCK_CACHE_BYTES,
@@ -135,10 +132,9 @@ impl BlockStoreWriter {
 
 impl TermSink for BlockStoreWriter {
     fn push(&mut self, term: &str) -> Result<()> {
-        self.text.push_str(term);
-        self.ends.push(self.text.len());
+        self.terms.push(term);
         self.len += 1;
-        if self.ends.len() == BLOCK_TERMS {
+        if self.terms.len() == BLOCK_TERMS {
             self.write_block()?;
         }
         Ok(())

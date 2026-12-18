@@ -11,7 +11,7 @@
 
 use vortex_fsst::FSSTArray;
 
-use super::sample::TermCompressor;
+use super::sample::{TermColumn, TermCompressor};
 use crate::error::Result;
 
 /// Where a [`WindowBuilder`] puts each window it compressed, in order.
@@ -51,17 +51,15 @@ pub(crate) struct Windows {
 
 /// Cuts sorted distinct terms into windows of `window` terms, the last
 /// shorter, and compresses each with `compressor` as it fills. A filling
-/// window's terms are held end to end in one string, so pushing a term
-/// allocates nothing of its own; a dictionary of one window compresses
+/// window's terms are copied, each once as it arrives, into the column the
+/// compressor reads ([`TermColumn`]); a dictionary of one window compresses
 /// whole.
 pub(crate) struct WindowBuilder<S> {
     compressor: TermCompressor,
     window: usize,
     sink: S,
-    /// The filling window's terms, end to end.
-    text: String,
-    /// Where each of them ends in `text`.
-    ends: Vec<usize>,
+    /// The filling window's terms.
+    terms: TermColumn,
     lens: Vec<usize>,
     bracketed_iris: bool,
 }
@@ -72,8 +70,7 @@ impl<S: WindowSink> WindowBuilder<S> {
             compressor,
             window,
             sink,
-            text: String::new(),
-            ends: Vec::new(),
+            terms: TermColumn::new(),
             lens: Vec::new(),
             bracketed_iris: true,
         }
@@ -85,9 +82,8 @@ impl<S: WindowSink> WindowBuilder<S> {
         if term.starts_with('<') && !term.ends_with('>') {
             self.bracketed_iris = false;
         }
-        self.text.push_str(term);
-        self.ends.push(self.text.len());
-        if self.ends.len() == self.window {
+        self.terms.push(term);
+        if self.terms.len() == self.window {
             self.compress_window()?;
         }
         Ok(())
@@ -95,16 +91,15 @@ impl<S: WindowSink> WindowBuilder<S> {
 
     /// The filling window, compressed and handed to the sink.
     fn compress_window(&mut self) -> Result<()> {
-        let window = self.compressor.compress_joined(&self.text, &self.ends)?;
-        self.lens.push(self.ends.len());
-        self.text.clear();
-        self.ends.clear();
+        let terms = std::mem::replace(&mut self.terms, TermColumn::new());
+        self.lens.push(terms.len());
+        let window = self.compressor.compress_column(terms)?;
         self.sink.put(window)
     }
 
     /// The sink with every window, the last one compressed here.
     pub(crate) fn finish(mut self) -> Result<(S, Windows)> {
-        if !self.ends.is_empty() {
+        if !self.terms.is_empty() {
             self.compress_window()?;
         }
         let windows = Windows {
@@ -124,7 +119,9 @@ pub(crate) mod tests {
     use crate::session::VORTEX_SESSION;
     use crate::store::array::serialized_bytes;
     use crate::store::layouts::dictionary::sample::TermSample;
+    use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
     use crate::store::layouts::dictionary::term_dict::lower_bound_by;
+    use crate::tests::heap::peak_growth;
 
     /// Sorted terms with an unclosed IRI among the bracketed ones, and
     /// non-ASCII and prefix-sharing literals.
@@ -213,6 +210,42 @@ pub(crate) mod tests {
             !built(&sorted_terms(5), 4, ResidentWindows::new())
                 .1
                 .bracketed_iris
+        );
+    }
+
+    /// A window streamed in peaks no higher than its terms built into one
+    /// column and compressed whole, as the dictionary was built before its
+    /// windows were streamed: a full window of 100-byte terms, 6.5 MB, is not
+    /// held a second time while it fills.
+    #[test]
+    fn a_streamed_window_peaks_no_higher_than_its_column_compressed_whole() {
+        let mut terms: Vec<String> = (0..DICT_CHUNK_ROWS)
+            .map(|i| format!("\"{:0>98}\"", i.wrapping_mul(0x9e37_79b9)))
+            .collect();
+        terms.sort_unstable();
+        let train = || {
+            TermSample::of(terms.iter().map(String::as_str))
+                .train()
+                .unwrap()
+        };
+        let (whole_compressor, compressor) = (train(), train());
+        let (_, whole) = peak_growth(|| {
+            let column = VarBinViewArray::from_iter_str(&terms).into_array();
+            whole_compressor
+                .compress(&column, &mut VORTEX_SESSION.create_execution_ctx())
+                .unwrap()
+        });
+        let (_, streamed) = peak_growth(|| {
+            let mut builder =
+                WindowBuilder::new(compressor, DICT_CHUNK_ROWS, ResidentWindows::new());
+            for term in &terms {
+                builder.push(term).unwrap();
+            }
+            builder.finish().unwrap()
+        });
+        assert!(
+            streamed <= whole + (64 << 10),
+            "streamed, the window peaked at {streamed} B; compressed whole, at {whole} B"
         );
     }
 }
