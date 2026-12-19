@@ -1067,6 +1067,54 @@ fn served_view_kept_pass_window(bencher: divan::Bencher, residency: &DictResiden
     });
 }
 
+/// A range of the subjects' codes admitting fewer rows of `view` than a
+/// `LIMIT 10` window: five of its subjects, from the middle of their codes.
+fn five_subjects(view: &VortexRdfStore) -> vortex_rdf_core::Keep {
+    use vortex_rdf_core::{Keep, TermCode};
+    rt().block_on(async {
+        let columns = view.code_columns_gathered().await.expect("gather");
+        let mut subjects: Vec<TermCode> = columns[0].iter().copied().collect();
+        subjects.sort_unstable();
+        subjects.dedup();
+        let at = subjects.len() / 2;
+        let keep = Keep::range(subjects[at]..subjects[at + 5]);
+        let kept = view.keep(QuadColumn::S, &keep).await.expect("keep");
+        let kept = kept.size().await.expect("the kept rows");
+        assert!(
+            0 < kept && kept < 10,
+            "the keep holds some rows, fewer than the window: {kept}"
+        );
+        keep
+    })
+}
+
+/// [`served_view_kept_pass_window`] kept by [`five_subjects`]: the keep
+/// admits fewer rows than the window, so the window runs its pass over
+/// every row of the run, as a keep run whole does.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn served_view_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictResidency) {
+    let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());
+    let store = rt().block_on(residency.open(&path));
+    let (_, p, ..) = terms_for(Pattern::P);
+    let p = p.unwrap();
+    let view = rt().block_on(store.match_pattern(None, Some(&p), None, None));
+    let keeps = [(QuadColumn::S, five_subjects(&view.expect("match P")))];
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .expect("match P")
+                .keep_many(&keeps)
+                .await
+                .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
 /// Nodes of the by-reference tree ([`tree_file`]).
 const TREE_NODES: usize = 20_000;
 
