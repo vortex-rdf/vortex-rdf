@@ -365,9 +365,9 @@ async fn windows_over_zoned_keeps_are_slices_of_the_whole_match() {
 
 /// A keep of every code its column holds keeps the view as it is, no row
 /// read, with zones on, in every residency: a set of every object and a
-/// range from the first object past the last, alone and as a probe's keep
-/// under a window. With zones off no bounds settle a keep whole, and the
-/// pass keeps every row.
+/// range from the first object past the last, alone and as a probe's keep,
+/// read whole and under a window. With zones off no bounds settle a keep
+/// whole, and the pass keeps every row.
 #[tokio::test]
 async fn a_keep_of_every_code_in_its_column_keeps_the_view() {
     let (_dir, stores) = zoned_stores().await;
@@ -397,10 +397,11 @@ async fn a_keep_of_every_code_in_its_column_keeps_the_view() {
             assert_eq!(kept_rows(store, &keeps).await, all, "{what}: rows");
             assert_eq!(keeps_settled(&rec), [false], "{what}: settled");
             assert!(keep_zones(&rec).is_empty(), "{what}: no pass");
-            let ten = pattern
-                .clone()
-                .keep(QuadColumn::O, keep)
-                .window(0, Some(10));
+            let whole = pattern.clone().keep(QuadColumn::O, keep);
+            let rec = Recorder::start();
+            assert_eq!(probe_rows(store, &whole).await, p0_rows, "{what}: whole");
+            assert_eq!(keeps_settled(&rec), [false], "{what}: whole settled");
+            let ten = whole.window(0, Some(10));
             let rec = Recorder::start();
             assert_eq!(probe_rows(store, &ten).await, p0_rows[..10], "{what}: ten");
             assert_eq!(keeps_settled(&rec), [false], "{what}: ten settled");
@@ -410,7 +411,8 @@ async fn a_keep_of_every_code_in_its_column_keeps_the_view() {
 
 /// A keep of no code its column holds empties the view, no row read, zones
 /// on and off, in every residency: a set of a subject's code, which sorts
-/// past every object, and a range below the first object.
+/// past every object, and a range below the first object, alone and as a
+/// probe's keep, read whole and under a window.
 #[tokio::test]
 async fn a_keep_of_no_code_in_its_column_empties_the_view() {
     let (_dir, stores) = zoned_stores().await;
@@ -418,8 +420,10 @@ async fn a_keep_of_no_code_in_its_column_empties_the_view() {
         let all = row_list(store).await;
         let first = object(store, 0).await;
         assert!(first > 0, "{residency}: a code below the objects");
+        let pattern = Probe::from(CodePattern::new(None, Some(all[0][1]), None, None));
         for keep in [Keep::set([all[0][0]]), Keep::range(0..first)] {
             let keeps = [(QuadColumn::O, keep.clone())];
+            let whole = pattern.clone().keep(QuadColumn::O, keep.clone());
             for zones in [false, true] {
                 let what = format!("{residency}: {keep:?}, zones {zones}");
                 let _zones = ForcedZones::set(zones);
@@ -427,6 +431,15 @@ async fn a_keep_of_no_code_in_its_column_empties_the_view() {
                 assert!(kept_rows(store, &keeps).await.is_empty(), "{what}: rows");
                 assert_eq!(keeps_settled(&rec), [true], "{what}: settled");
                 assert!(keep_zones(&rec).is_empty(), "{what}: no pass");
+                for probe in [whole.clone(), whole.clone().window(0, Some(10))] {
+                    let rec = Recorder::start();
+                    assert!(
+                        probe_rows(store, &probe).await.is_empty(),
+                        "{what}: {probe:?}"
+                    );
+                    assert_eq!(keeps_settled(&rec), [true], "{what}: {probe:?} settled");
+                    assert!(keep_zones(&rec).is_empty(), "{what}: {probe:?} no pass");
+                }
             }
         }
     }
