@@ -303,7 +303,14 @@ impl LocatedRun {
                             }
                         }
                         ZoneClass::Mixed { unsettled } => {
-                            rows.extend(self.checked_rows(part, unsettled).await?);
+                            let checked = self.checked_rows(part, unsettled).await?;
+                            // The first rows found are kept as they are,
+                            // not copied.
+                            if rows.is_empty() {
+                                rows = checked;
+                            } else {
+                                rows.extend(checked);
+                            }
                         }
                     }
                 }
