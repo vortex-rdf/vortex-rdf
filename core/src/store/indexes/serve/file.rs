@@ -378,7 +378,9 @@ impl FileServePlan {
     /// ([`rows_holding`](Self::rows_holding)), stopping at the piece that
     /// brings the count to `limit`. Pieces that reach the bound's end have
     /// counted the run: the count is kept as [`count`](Self::count) keeps
-    /// it. `None` where `count` is.
+    /// it. A limit of at least the bound's rows, which no piece meets before
+    /// its end, is the run counted whole, as `count` counts it. `None` where
+    /// `count` is.
     pub(crate) async fn count_capped(&self, limit: usize) -> Result<Option<usize>> {
         if limit == 0 {
             return Ok(Some(0));
@@ -389,6 +391,9 @@ impl FileServePlan {
         let Some(bound) = &self.bound else {
             return Ok(None);
         };
+        if bound.rows.end - bound.rows.start <= limit as u64 {
+            return self.count().await;
+        }
         let mut rows = 0;
         for (_, piece) in growing_pieces([bound.rows.clone()], FIRST_PIECE_ROWS as u64) {
             let end = piece.end;

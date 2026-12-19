@@ -404,6 +404,34 @@ async fn capped_counts_that_reach_the_end_keep_the_count() {
     );
 }
 
+/// A cap of at least the run's rows cannot stop at a piece: the capped
+/// count reads the run once, as a count does, and keeps the count.
+#[tokio::test]
+async fn caps_past_the_run_read_it_once() {
+    let (_dir, [_, (_, file)]) = served_stores().await;
+    let n = RUN.div_ceil(17);
+    for cap in [RUN, RUN + 1, usize::MAX] {
+        let view = graph_view(&file, 1).await;
+        let mut rec = Recorder::start();
+        assert_eq!(view.size_capped(cap).await.unwrap(), n, "cap {cap}");
+        let reads = counted(&rec);
+        assert_eq!(reads.len(), 1, "cap {cap}: one read: {reads:?}");
+        assert_eq!(
+            reads[0].end - reads[0].start,
+            RUN as u64,
+            "cap {cap}: the run"
+        );
+        assert_eq!(
+            rec.count_where(reads_ids_or_base),
+            0,
+            "cap {cap}: no row id"
+        );
+        rec.take();
+        assert_eq!(view.size().await.unwrap(), n, "cap {cap}: the count");
+        assert!(counted(&rec).is_empty(), "cap {cap}: the count kept");
+    }
+}
+
 /// A served run of at most 256 rows has its row ids read by the match, which
 /// checks the graph at them and leaves no filter pending: the view's rows
 /// are known, so its counts, capped or not, read nothing, as before the plan
