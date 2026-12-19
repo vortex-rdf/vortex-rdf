@@ -20,7 +20,7 @@ use crate::observe::observe;
 use crate::store::indexes::ResolvedRowIds;
 use crate::store::layouts::{OwnedQuadPattern, Prepared, QuadPattern, TermRef};
 use crate::store::query::served::Served;
-use crate::store::schema::PRIMARY_COLUMNS;
+use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
 use crate::zone_stats::zone_map::eq_on_bounds;
@@ -142,7 +142,7 @@ impl VortexRdfStore {
         // either way the view loses the index's serve plan.
         let mut base_pattern = pattern;
         if let Some(graph) = pattern.graph
-            && let Some((min, max)) = self.quads.backend.column_bounds(PRIMARY_COLUMNS[3])
+            && let Some((min, max)) = self.quads.backend.column_bounds(QuadColumn::G)
             && let Some(code) = codes.probe_code(TermRef::Graph(graph))?
             && eq_on_bounds(min, max, code) == Some(true)
         {

@@ -28,7 +28,7 @@ async fn run_chunk_boundary_builder(
     )
     .await
     .unwrap_or_else(|e| panic!("sorted_stream: {e}"));
-    let dict = built.dict.clone();
+    let dict = built.dict.clone().map(|dict| dict.into_resident().unwrap());
     let chunks: Vec<_> = built
         .chunks
         .collect::<Vec<_>>()

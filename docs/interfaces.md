@@ -121,9 +121,10 @@ An engine also builds two encodings *from* codes:
   buffer reinterprets as an Arrow `Int64` column without a copy
   (`into_byte_buffer().into_arrow_buffer()`, from vortex-buffer's `arrow`
   feature, as a `ScalarBuffer<i64>`), bit-identical to the codes below
-  2^63. `Int32` ids cost a narrowing copy, valid while the dictionary holds
-  at most `i32::MAX` terms (`DictReader::len`), which the build guarantees
-  but the format does not.
+  2^63. `Int32` ids cost a narrowing copy, valid only while the dictionary
+  holds at most `i32::MAX` terms: neither the format nor the out-of-core
+  build caps a dictionary's terms (the in-memory build does), so an engine
+  that narrows checks `DictReader::len` first and keeps `Int64` past it.
 - **Terms.** `DictReader::decode_many(codes)` decodes a batch's distinct
   codes once; the engine builds a dictionary-encoded Arrow array (keys = the
   batch's code ranks, values = the decoded spellings) or a plain string
@@ -336,9 +337,14 @@ it skips the zones that cannot hold its codes, takes the zones that hold
 only them, and compares the rest; a count takes a mixed zone from its
 recorded graphs or the column's encoding, and a window skips the zones
 before it by their counts, then reads the rest in growing runs of zones.
+A `keep`, on either backend, asks its column's whole bounds before anything
+else, which answer the empty view where they hold none of its codes and the
+view as it is where they hold only them; its pass over more rows than a
+zone's then skips the zones holding none of its codes and takes, untested,
+those holding only them.
 `VORTEX_RDF_ZONES=0` (read once)
-checks every row instead, and leaves the general match's zone pruning to the
-bounds, without the recorded graphs.
+checks every row instead, and leaves the general match's zone pruning, and a
+keep's, to the bounds, without the recorded graphs.
 With `VORTEX_RDF_COUNTERS=1` the engine counters count a located run's
 decisions, not the general match's or the residual compare's: the slots the
 whole-column bounds settle (`zone_column`: a file's footer, an in-memory

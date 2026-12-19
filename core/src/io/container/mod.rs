@@ -9,10 +9,12 @@
 //!
 //! [`wire`] is the persisted metadata codec (component descriptors and their
 //! JSON stamp), [`layout`] the root layout vtable and its read-side
-//! inspection, [`sources`] the component producers builders construct, and
-//! [`write`](mod@write) the container's write strategy, which
-//! `crate::io::write` drives.
+//! inspection, [`sources`] the component producers builders construct and
+//! the column strategies, [`write`](mod@write) the container's write
+//! strategy, which `crate::io::write` drives, and [`gate`] the bound on the
+//! quad chunks a build's write lets out ahead of the quad table.
 
+pub(crate) mod gate;
 pub(crate) mod layout;
 pub(crate) mod sources;
 pub(crate) mod wire;
@@ -64,7 +66,8 @@ pub(crate) use layout::{
 #[cfg(test)]
 pub(crate) use sources::default_child_strategy;
 pub(crate) use sources::{
-    BufferedComponentSource, NativeComponentWrite, child_strategy, dict_child_strategy,
+    BufferedComponentSource, NativeComponentSource, NativeComponentWrite, child_strategy,
+    dict_child_strategy,
 };
 #[cfg(test)]
 pub(crate) use sources::{ONE_MEG, child_strategy_with, id_fields};

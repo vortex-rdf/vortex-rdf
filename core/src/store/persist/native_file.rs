@@ -1,10 +1,11 @@
 //! The opened native store file: the runtime handle the store's file-backed
 //! query paths drive. It holds what is fixed per file (the component roster
-//! classified at open, the quad table's split ranges, one chunk-probe handle
-//! per column), the reader tree every scan and probe reads through, and two
-//! bounded memos: pruning envelopes per filter shape, and bound filter trees.
-//! Vortex keys its reader caches by the identity of the bound trees, so the
-//! reader tree is retired whenever the bound-tree memo clears.
+//! classified at open, the quad table's split ranges and its code columns'
+//! footer bounds, one chunk-probe handle per column), the reader tree every
+//! scan and probe reads through, and two bounded memos: pruning envelopes per
+//! filter shape, and bound filter trees. Vortex keys its reader caches by the
+//! identity of the bound trees, so the reader tree is retired whenever the
+//! bound-tree memo clears.
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,8 +22,9 @@ use crate::io::container::{self, RdfStoreLayoutVTable};
 use crate::io::file::OpenedFile;
 use crate::store::persist::open::{ComponentRoster, IndexChild};
 use crate::store::query::located::LocatedTables;
-use crate::store::schema;
+use crate::store::schema::{self, QuadColumn};
 use crate::zone_stats::file_maps::{TABLES, TableColumns, ZoneMaps};
+use crate::zone_stats::zone_map::footer_bounds;
 
 /// An opened native store file: the [`vortex_file::VortexFile`] plus its
 /// classified component roster and reader tree.
@@ -75,6 +77,10 @@ pub(crate) struct NativeStoreFile {
     /// wait for its one build (`OnceLock`), where the memo builds outside its
     /// lock and keeps the first insert.
     code_column_chunks: [OnceLock<ColumnHandle>; 4],
+    /// The footer's exact bounds of the quad table's `s`, `p`, `o` and `g`
+    /// columns, one slot each, converted from its statistics on first use:
+    /// every keep on the file asks its column's.
+    code_bounds: [OnceLock<Option<(u64, u64)>>; 4],
     /// The index components' chunk-probe handles, by component name and
     /// column, held and bounded as the quad table's are.
     component_chunks: ChunkMemo<String>,
@@ -235,6 +241,7 @@ impl NativeStoreFile {
             zone_maps: OnceLock::new(),
             quad_chunks: ChunkMemo::default(),
             code_column_chunks: Default::default(),
+            code_bounds: Default::default(),
             component_chunks: ChunkMemo::default(),
             located: LocatedTables::default(),
             bound_exprs: Arc::new(BoundExprMemo::new()),
@@ -300,6 +307,13 @@ impl NativeStoreFile {
             _ => return self.quad_chunks.get_or_build(&(), column, build),
         };
         self.code_column_chunks[slot].get_or_init(build).clone()
+    }
+
+    /// The exact `(min, max)` of the quad table's column `column` as the
+    /// footer keeps them ([`footer_bounds`]), memoized for the handle's
+    /// lifetime; `None` where the footer keeps none.
+    pub(crate) fn column_bounds(&self, column: QuadColumn) -> Option<(u64, u64)> {
+        *self.code_bounds[column.index()].get_or_init(|| footer_bounds(&self.file, column.name()))
     }
 
     /// An index component column's chunk-probe handle, the auxiliary-child

@@ -8,9 +8,10 @@
 //! [`dict_reader`](VortexRdfStore::dict_reader).
 //!
 //! The values a test forces on production code (a code or row-id base, a
-//! term cap, a spilled rank's width, a split limit, an in-memory chunk size,
-//! a failing cut) are here too, each a guard of [`Override`]. Which points production code reached
-//! is recorded as events instead ([`crate::observe`]).
+//! batch's term share, a spilled rank's width, a split limit, an in-memory
+//! chunk size, a failing cut) are here too, each a guard of
+//! [`Override`]. Which points production code reached is recorded as events
+//! instead ([`crate::observe`]).
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -127,12 +128,11 @@ override_hook! {
     /// the same one, as a file of 2^32 more terms would be.
     CODE_BASE: TermCode, code_base, CodeBase;
 
-    /// While alive, every out-of-core build on this thread refuses its term
-    /// past `cap` instead of past `i32::MAX`, so a few terms reach the
-    /// refusal a dictionary of two billion terms would. Read by the build's
-    /// term interner at every new term. Not built for wasm32-unknown-unknown,
-    /// which has no out-of-core build.
-    TERM_CAP: usize, term_cap, TermCap, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+    /// While alive, this thread's FSST training samples hold at most
+    /// `(terms, bytes)` in place of `SAMPLE_TERMS` and `SAMPLE_BYTES`
+    /// (`TermSample`), so a handful of terms makes a sample smaller than its
+    /// dictionary.
+    SAMPLE_SIZE: (usize, usize), sample_size, SampleSize;
 
     /// While alive, every out-of-core build on this thread spills its term
     /// ranks at `width` instead of the width its term count picks
@@ -140,6 +140,27 @@ override_hook! {
     /// terms writes the eight-byte records of a build past 2^32 terms. Not
     /// built for wasm32-unknown-unknown, which has no out-of-core build.
     RANK_WIDTH: RankWidth, forced_rank_width, ForcedRankWidth, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every out-of-core build on this thread gives a batch of
+    /// terms `bytes` in place of the term share its memory budget leaves
+    /// (`MemoryPlan::term_share`), so a handful of terms fills the batches a
+    /// build past its budget fills. Not built for wasm32-unknown-unknown,
+    /// which has no out-of-core build.
+    TERM_SHARE: u64, forced_term_share, ForcedTermShare, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every block store a build on this thread writes caches
+    /// `bytes` of blocks in place of `BLOCK_CACHE_BYTES`, so a handful of
+    /// terms meets the cache misses of a string-layout build whose blocks
+    /// outnumber its cache. Not built for wasm32-unknown-unknown, which has
+    /// no out-of-core build.
+    BLOCK_CACHE: usize, forced_block_cache, ForcedBlockCache, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every out-of-core build on this thread sizes its store
+    /// writer's concurrency for `cores` cores in place of the machine's
+    /// (`MemoryPlan::write_concurrency`), so a test on four cores sees the
+    /// concurrency a 64-core machine writes at. Not built for
+    /// wasm32-unknown-unknown, which has no out-of-core build.
+    CORES: usize, forced_cores, ForcedCores, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
     /// While alive, every indexed build on this thread numbers its rows from
     /// `base` instead of 0 (row id = `base` + row) and every reader on this

@@ -316,6 +316,22 @@ pub(crate) fn trusted_str(buf: &[u8]) -> &str {
     unsafe { std::str::from_utf8_unchecked(buf) }
 }
 
+/// `array` as Vortex serializes it, unpadded: what a test compares to say
+/// two arrays are the same, encoding for encoding and byte for byte.
+#[cfg(test)]
+pub(crate) fn serialized_bytes(array: &ArrayRef) -> Vec<u8> {
+    use vortex_array::serde::SerializeOptions;
+    let ctx = vortex_array::ArrayContext::new(Vec::new());
+    let options = SerializeOptions {
+        offset: 0,
+        include_padding: false,
+    };
+    let buffers = array
+        .serialize(&ctx, &VORTEX_SESSION, &options)
+        .expect("a built array serializes");
+    buffers.iter().flat_map(|b| b.as_slice()).copied().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::unsigned_value;

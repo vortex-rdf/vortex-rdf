@@ -87,9 +87,10 @@ pub fn vortex_session() -> &'static vortex_session::VortexSession {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use store::SortedStreamBuilder;
 
-#[cfg(all(feature = "mimalloc", not(target_arch = "wasm32")))]
+// A test build meters this allocator instead (`tests::heap`).
+#[cfg(all(feature = "mimalloc", not(target_arch = "wasm32"), not(test)))]
 use mimalloc::MiMalloc;
-#[cfg(all(feature = "mimalloc", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "mimalloc", not(target_arch = "wasm32"), not(test)))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 

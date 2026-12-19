@@ -7,6 +7,7 @@
 //! how one read returns at once.
 use super::*;
 use crate::store::query::located::locate_enabled;
+use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::zone_map::ColumnZones;
 
 mod reference;
@@ -40,7 +41,9 @@ async fn column_zones_read_from_a_written_column() {
         .expect("a written code column is zoned with exact bounds");
     assert_eq!((zones.zones(), zones.zone_len()), (3, 8_192));
     assert_eq!(
-        (0..3).map(|z| zones.eq_holds(z, g1)).collect::<Vec<_>>(),
+        (0..3)
+            .map(|z| zones.holds(z, &ZoneCodes::One(g1)))
+            .collect::<Vec<_>>(),
         [Some(true), None, Some(false)]
     );
 }
@@ -93,13 +96,13 @@ async fn column_zones_read_recorded_counts() {
             for &g in &graphs {
                 let want = rows.iter().filter(|row| row[3] == g).count() as u64;
                 assert_eq!(
-                    zones.recorded_count(zone, g),
+                    zones.recorded_rows(zone, &ZoneCodes::One(g)),
                     recorded.then_some(want),
                     "recorded {recorded}: zone {zone}, graph {g}"
                 );
             }
             assert_eq!(
-                zones.recorded_count(zone, held_by_none),
+                zones.recorded_rows(zone, &ZoneCodes::One(held_by_none)),
                 recorded.then_some(0),
                 "recorded {recorded}: zone {zone}, a code no row holds"
             );
@@ -404,7 +407,7 @@ async fn zones_past_max_values_count_their_encoding() {
         .unwrap();
     let g1 = code_of(store, "<http://example.org/g1>").await;
     assert!(
-        (0..zones.zones()).all(|zone| zones.recorded_count(zone, g1).is_none()),
+        (0..zones.zones()).all(|zone| zones.recorded_rows(zone, &ZoneCodes::One(g1)).is_none()),
         "no zone recorded"
     );
     let taxa = zone_patterns(store, 1).await[0];
@@ -475,7 +478,7 @@ async fn recorded_and_unrecorded_zones_by_turns() {
             let held = chunk.iter().filter(|row| row[3] == g).count() as u64;
             let want = (graphs.len() <= 16).then_some(held);
             assert_eq!(
-                zones.recorded_count(zone, g),
+                zones.recorded_rows(zone, &ZoneCodes::One(g)),
                 want,
                 "zone {zone}, graph {g}"
             );

@@ -20,10 +20,14 @@ pub(crate) mod file_backed;
 mod handles;
 pub(crate) mod ingest;
 pub mod predicates;
+pub(crate) mod sample;
 mod sharing;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod spilled;
 pub(crate) mod storage;
 pub(crate) mod term_dict;
 mod window_search;
+pub(crate) mod windows;
 
 pub(crate) use self::codec::{
     DecodeRows, QuadCodes, build_code_chunk, decode_resident, decode_resident_codes, encode_quads,

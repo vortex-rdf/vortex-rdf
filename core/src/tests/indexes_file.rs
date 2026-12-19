@@ -1050,14 +1050,25 @@ async fn test_a_reference_run_leaves_its_ids_to_the_first_read() {
         }
 
         // What reads the view takes the ids it needs, and leaves none
-        // pending behind.
+        // pending behind: a keep of `"o0"` to `"o2"`, which the objects'
+        // bounds (`"o0"` to `"o6"`) leave to the rows.
         let window = rows.window(3, 10).await.unwrap();
         assert_eq!(view_strings(&window).await, by_p[3..13], "{residency}");
-        let admit_all = Keep::range(0..TermCode::MAX);
-        let kept = rows.keep(QuadColumn::O, &admit_all).await.unwrap();
+        let (o0, _) = store
+            .dict_reader()
+            .unwrap()
+            .prefix_range("\"o")
+            .await
+            .unwrap();
+        let kept = rows
+            .keep(QuadColumn::O, &Keep::range(o0..o0 + 3))
+            .await
+            .unwrap();
         // The keep waits for the view's first read, which runs it.
-        assert_eq!(view_strings(&kept).await, by_p, "{residency}");
+        let by_p_and_o = expected_strings(&quads, |i| i % 3 == 1 && i % 7 < 3);
+        assert_eq!(view_strings(&kept).await, by_p_and_o, "{residency}");
         assert!(!kept.debug_pending_without_plan(), "{residency}");
+        let admit_all = Keep::range(0..TermCode::MAX);
 
         let probe = Probe::new(None, Some(p1.clone()), None, None);
         let probes = [

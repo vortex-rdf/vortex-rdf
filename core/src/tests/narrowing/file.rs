@@ -411,7 +411,6 @@ impl RunStore {
                 true,
                 true,
             ),
-            ("absent", Keep::set([0, 1, hi + 1]), true, true),
             // 1,200 codes: more than one per sixteen rows of any view.
             ("many", Keep::set((lo..hi).step_by(2)), false, false),
             // Consecutive, but still past it.
@@ -482,6 +481,7 @@ async fn test_s_range_keeps_are_located() {
         let base = row_list(view).await;
         let mut partial = 0;
         for (name, keep) in fx.range_keeps() {
+            let rec = Recorder::start();
             let narrowed = view.keep(QuadColumn::S, &keep).await.unwrap();
             let want = brute_keep(&base, QuadColumn::S, &keep);
             partial += usize::from(!want.is_empty() && want.len() < base.len());
@@ -491,7 +491,15 @@ async fn test_s_range_keeps_are_located() {
                 want.len(),
                 "{tag}: {name}: size"
             );
-            if !want.is_empty() {
+            if rec.count(&Event::KeepSettled { none: false }) == 1 {
+                // The column's bounds hold only the keep's codes: the view
+                // as it was.
+                assert_eq!(
+                    narrowed.debug_selection_range(),
+                    view.debug_selection_range(),
+                    "{tag}: {name}: the view unchanged"
+                );
+            } else if !want.is_empty() {
                 assert_eq!(
                     narrowed.debug_selection_range().is_some(),
                     *sel != Sel::Ids,
@@ -520,14 +528,15 @@ async fn test_s_range_keeps_are_located() {
         "no range keep streamed a column"
     );
 
-    // On the whole store the located run is the selection itself.
+    // On the whole store the located run is the selection itself (every
+    // subject but the first, which the column's bounds leave open).
     let Range { start: lo, end: hi } = fx.subjects.clone();
     let whole = fx
         .store
-        .keep(QuadColumn::S, &Keep::range(lo..hi))
+        .keep(QuadColumn::S, &Keep::range(lo + 1..hi))
         .await
         .unwrap();
-    assert_eq!(whole.debug_selection_range(), Some(0..fx.rows.len() as u64));
+    assert_eq!(whole.debug_selection_range(), Some(fx.run(lo + 1, hi)));
     let half = fx
         .store
         .keep(QuadColumn::S, &Keep::range(lo..(lo + hi) / 2))
@@ -543,13 +552,27 @@ async fn test_s_range_keeps_are_located() {
 /// the column's own search of its chunks, while the set is small relative
 /// to its selection, and streamed past that: both agree with brute force in
 /// file order, and the admitted rows stay one range whenever they form one
-/// run.
+/// run. A set of codes outside the subject block is settled by the
+/// column's bounds: neither looked up nor streamed.
 #[tokio::test]
 async fn test_s_set_keeps_are_located_up_to_a_bound() {
     let fx = RunStore::open().await;
     let views = fx.views().await;
+    let hi = fx.subjects.end;
     for View { tag, view, sel } in &views {
         let base = row_list(view).await;
+        let before = fx.store.debug_column_streams().unwrap();
+        let rec = Recorder::start();
+        let absent = view.keep(QuadColumn::S, &Keep::set([0, 1, hi + 1])).await;
+        assert!(row_list(&absent.unwrap()).await.is_empty(), "{tag}: absent");
+        assert_eq!(
+            (
+                rec.count(&Event::WholeColumnSearched),
+                fx.store.debug_column_streams().unwrap() - before,
+            ),
+            (0, 0),
+            "{tag}: absent: settled"
+        );
         for (name, keep, located, contiguous) in fx.set_keeps() {
             let before = fx.store.debug_column_streams().unwrap();
             let rec = Recorder::start();
@@ -655,16 +678,13 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
     let bound = store.debug_bound_exprs().unwrap();
     let streams = store.debug_column_streams().unwrap();
 
-    let whole = store
-        .keep(QuadColumn::S, &Keep::range(lo..hi))
-        .await
-        .unwrap();
-    assert_eq!(whole.debug_selection_range(), Some(0..quads.len() as u64));
-    assert_eq!(whole.size().await.unwrap(), quads.len());
-    let kept = pending
-        .keep(QuadColumn::S, &Keep::range(lo..hi))
-        .await
-        .unwrap();
+    // Every subject but the first (`s0000`, a `p0` row): a keep the
+    // column's bounds leave to the located run.
+    let but_first = Keep::range(lo + 1..hi);
+    let whole = store.keep(QuadColumn::S, &but_first).await.unwrap();
+    assert_eq!(whole.debug_selection_range(), Some(1..quads.len() as u64));
+    assert_eq!(whole.size().await.unwrap(), quads.len() - 1);
+    let kept = pending.keep(QuadColumn::S, &but_first).await.unwrap();
     assert_eq!(kept.size().await.unwrap(), warm);
 
     for i in 0..32u64 {
@@ -699,8 +719,9 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
 /// A keep on another column reads the column in one pass and binds no
 /// expression of its own: past a first round, however many distinct object
 /// and predicate ranges and sets are kept, over the whole store or a pending
-/// filter, the file handle binds nothing new, each keep reads the column
-/// once, and every result agrees with brute force.
+/// filter, the file handle binds nothing new, each keep the column's bounds
+/// leave open reads the column once, and every result agrees with brute
+/// force.
 #[tokio::test]
 async fn test_other_column_keeps_bind_nothing_per_keep() {
     let quads = fixture_quads();
@@ -749,10 +770,13 @@ async fn test_other_column_keeps_bind_nothing_per_keep() {
     round(0, &columns, &views).await;
     let bound = store.debug_bound_exprs().unwrap();
     let streams = store.debug_column_streams().unwrap();
+    let rec = Recorder::start();
     let mut kept = 0;
     for i in 1..16 {
         kept += round(i, &columns, &views).await;
     }
+    // A range reaching every code of its column is settled unread.
+    let settled = rec.count_where(|e| matches!(e, Event::KeepSettled { .. }));
     assert_eq!(
         store.debug_bound_exprs().unwrap(),
         bound,
@@ -760,8 +784,8 @@ async fn test_other_column_keeps_bind_nothing_per_keep() {
     );
     assert_eq!(
         store.debug_column_streams().unwrap(),
-        streams + kept,
-        "each keep reads its column once"
+        streams + kept - settled,
+        "each keep the column's bounds leave open reads its column once"
     );
 }
 

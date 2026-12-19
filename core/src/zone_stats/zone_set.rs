@@ -1,13 +1,14 @@
 //! The zone checks of one table ([`ZoneSet`]): how each zone stands against
-//! a set of `x = c` checks, read off their columns' zone maps
-//! ([`ColumnZones::eq_holds`]). Every zone walk asks it: a file's located
-//! runs, the in-memory residual, an index component's graph check and the
-//! file filter's every-row step.
+//! a set of `x ∈ codes` checks, read off their columns' zone maps
+//! ([`ColumnZones::holds`]). Every zone walk asks it: a file's located
+//! runs, the in-memory residual, an index component's graph check, the file
+//! filter's every-row step and the keep passes.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::zone_stats::zone_map::{ColumnZones, eq_on_bounds};
+use crate::zone_stats::codes::ZoneCodes;
+use crate::zone_stats::zone_map::ColumnZones;
 
 /// How a zone stands against a set's checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,14 +23,35 @@ pub(crate) enum ZoneClass {
     Mixed { unsettled: u32 },
 }
 
-/// A check of `x = code` against a column's zone map, named by `bit` in a
+/// A check of `x ∈ codes` against a column's zone map, named by `bit` in a
 /// class's `unsettled` bits: a located run's slot, a residual equality's
-/// place.
+/// place, a keep's.
 #[derive(Clone)]
 pub(crate) struct ZoneCheck {
     pub(crate) bit: u32,
-    pub(crate) code: u64,
+    pub(crate) codes: ZoneCodes,
     pub(crate) zones: Arc<ColumnZones>,
+}
+
+impl ZoneCheck {
+    /// The check of `x = code`.
+    pub(crate) fn eq(bit: u32, code: u64, zones: Arc<ColumnZones>) -> Self {
+        Self {
+            bit,
+            codes: ZoneCodes::One(code),
+            zones,
+        }
+    }
+}
+
+/// A range of a table's rows cut by the classes of the zones it touches
+/// ([`ZoneSet::class_runs`]): each class's runs, in order, adjacent parts
+/// of one class joined.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClassRuns {
+    pub(crate) none: Vec<Range<u64>>,
+    pub(crate) all: Vec<Range<u64>>,
+    pub(crate) mixed: Vec<Range<u64>>,
 }
 
 /// A table's rows within one zone: zone `zone`'s rows of a range.
@@ -80,7 +102,7 @@ impl ZoneSet {
     }
 
     /// This set classing by the bounds alone: [`ZoneClass::None`] where a
-    /// check's bounds rule its code out, else [`ZoneClass::Mixed`] on every
+    /// check's bounds rule its codes out, else [`ZoneClass::Mixed`] on every
     /// check, so no zone is taken whole and no record is read. The route
     /// with zones off (`VORTEX_RDF_ZONES=0`).
     pub(crate) fn bounds_only(self) -> Self {
@@ -107,15 +129,15 @@ impl ZoneSet {
     }
 
     /// The class of zone `zone` against every check
-    /// ([`ColumnZones::eq_holds`]): [`ZoneClass::None`] where any check's
-    /// zone holds its code in no row, [`ZoneClass::All`] where every check's
-    /// holds it in every row and no check is unzoned, [`ZoneClass::Mixed`]
+    /// ([`ColumnZones::holds`]): [`ZoneClass::None`] where any check's zone
+    /// holds its codes in no row, [`ZoneClass::All`] where every check's
+    /// holds them in every row and no check is unzoned, [`ZoneClass::Mixed`]
     /// otherwise.
     pub(crate) fn class(&self, zone: u64) -> ZoneClass {
         if self.bounds_only {
             let ruled_out = self.checks.iter().any(|check| {
                 let (min, max) = check.zones.zone_bounds(zone);
-                eq_on_bounds(min, max, check.code) == Some(false)
+                check.codes.on_bounds(min, max) == Some(false)
             });
             let every = self
                 .checks
@@ -128,7 +150,7 @@ impl ZoneSet {
         }
         let mut unsettled = self.unzoned;
         for check in &self.checks {
-            match check.zones.eq_holds(zone, check.code) {
+            match check.zones.holds(zone, &check.codes) {
                 Some(false) => return ZoneClass::None,
                 Some(true) => {}
                 None => unsettled |= 1 << check.bit,
@@ -158,7 +180,7 @@ impl ZoneSet {
         })
     }
 
-    /// The rows of `part` holding the code of the check `bit`, as its
+    /// The rows of `part` holding the codes of the check `bit`, as its
     /// column's zone recorded them: only for a part that is its whole zone,
     /// as a record counts the zone's every row; `None` too where the zone
     /// records none, or no check has the bit.
@@ -167,7 +189,26 @@ impl ZoneSet {
             return None;
         }
         let check = self.checks.iter().find(|check| check.bit == bit)?;
-        check.zones.recorded_count(part.zone, check.code)
+        check.zones.recorded_rows(part.zone, &check.codes)
+    }
+
+    /// The parts of `rows` ([`parts`](Self::parts)) by their zones'
+    /// classes ([`class`](Self::class)), a part joined to the run before it
+    /// where that run is of its class and ends where the part starts.
+    pub(crate) fn class_runs(&self, rows: Range<u64>) -> ClassRuns {
+        let mut runs = ClassRuns::default();
+        for part in self.parts(rows) {
+            let class = match self.class(part.zone) {
+                ZoneClass::None => &mut runs.none,
+                ZoneClass::All => &mut runs.all,
+                ZoneClass::Mixed { .. } => &mut runs.mixed,
+            };
+            match class.last_mut() {
+                Some(run) if run.end == part.rows.start => run.end = part.rows.end,
+                _ => class.push(part.rows),
+            }
+        }
+        runs
     }
 }
 
@@ -192,11 +233,7 @@ mod tests {
 
     /// A check of `code` under bit `bit` over zones of these bounds, full.
     fn check(bit: u32, code: u64, bounds: &[(u64, u64)]) -> ZoneCheck {
-        ZoneCheck {
-            bit,
-            code,
-            zones: zones(bounds, Z * bounds.len() as u64),
-        }
+        ZoneCheck::eq(bit, code, zones(bounds, Z * bounds.len() as u64))
     }
 
     /// One check: all where its bounds are the code alone, none where they
@@ -282,15 +319,7 @@ mod tests {
             Some(vec![(4, 8_000), (6, 192)].into()),
         ])
         .unwrap();
-        let set = ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 3,
-                code: 5,
-                zones: Arc::new(recorded),
-            }],
-            0,
-        )
-        .unwrap();
+        let set = ZoneSet::new(vec![ZoneCheck::eq(3, 5, Arc::new(recorded))], 0).unwrap();
         assert_eq!(
             [set.class(0), set.class(1)],
             [ZoneClass::All, ZoneClass::None]
@@ -315,16 +344,9 @@ mod tests {
             Some(vec![(4, 8_000), (6, 192)].into()),
         ])
         .unwrap();
-        let set = ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 1,
-                code: 5,
-                zones: Arc::new(recorded),
-            }],
-            1 << 4,
-        )
-        .unwrap()
-        .bounds_only();
+        let set = ZoneSet::new(vec![ZoneCheck::eq(1, 5, Arc::new(recorded))], 1 << 4)
+            .unwrap()
+            .bounds_only();
         let every = ZoneClass::Mixed {
             unsettled: 1 << 1 | 1 << 4,
         };
@@ -338,16 +360,12 @@ mod tests {
     /// or row counts, or with a bit past `u32`'s.
     #[test]
     fn geometry_is_checked_once() {
-        let five = |rows: u64| ZoneCheck {
-            bit: 0,
-            code: 5,
-            zones: zones(&[(5, 5), (5, 5), (5, 5)], rows),
-        };
+        let five = |rows: u64| ZoneCheck::eq(0, 5, zones(&[(5, 5), (5, 5), (5, 5)], rows));
         assert!(ZoneSet::new(Vec::new(), 0).is_none());
-        let half = ZoneCheck {
-            bit: 1,
-            code: 5,
-            zones: Arc::new(
+        let half = ZoneCheck::eq(
+            1,
+            5,
+            Arc::new(
                 ColumnZones::from_bounds(
                     vortex_buffer::buffer![5u64; 6],
                     vortex_buffer::buffer![5u64; 6],
@@ -356,7 +374,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
-        };
+        );
         assert!(
             ZoneSet::new(vec![five(3 * Z), half], 0).is_none(),
             "zone length"
@@ -395,11 +413,11 @@ mod tests {
     #[test]
     fn parts_clip_rows_to_zones() {
         let set = ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 0,
-                code: 5,
-                zones: zones(&[(5, 5), (5, 5), (5, 5)], 20_000),
-            }],
+            vec![ZoneCheck::eq(
+                0,
+                5,
+                zones(&[(5, 5), (5, 5), (5, 5)], 20_000),
+            )],
             0,
         )
         .unwrap();
@@ -434,20 +452,77 @@ mod tests {
             Some(vec![(6, 3_616)].into()),
         ])
         .unwrap();
-        let set = ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 2,
-                code: 5,
-                zones: Arc::new(recorded),
-            }],
-            0,
-        )
-        .unwrap();
+        let set = ZoneSet::new(vec![ZoneCheck::eq(2, 5, Arc::new(recorded))], 0).unwrap();
         let part = |zone: u64, rows: std::ops::Range<u64>| ZonePart { zone, rows };
         assert_eq!(set.recorded_in(2, &part(0, 0..Z)), Some(8_192));
         assert_eq!(set.recorded_in(2, &part(0, 5..Z)), None, "part of a zone");
         assert_eq!(set.recorded_in(2, &part(1, Z..2 * Z)), Some(100));
         assert_eq!(set.recorded_in(2, &part(2, 2 * Z..2 * Z + 3_616)), Some(0));
         assert_eq!(set.recorded_in(1, &part(0, 0..Z)), None, "no such check");
+    }
+
+    /// A set check: none where the bounds hold none of its codes, all where
+    /// every code of the bounds is one of them, mixed where they hold some;
+    /// by the bounds alone, the all zone is mixed too.
+    #[test]
+    fn a_set_check_classes_zones() {
+        let bounds = [(0, 1), (2, 3), (4, 5)];
+        let set = |only: bool| {
+            let check = ZoneCheck {
+                codes: ZoneCodes::Set([2u64, 3, 4].into_iter().collect()),
+                ..check(0, 0, &bounds)
+            };
+            let set = ZoneSet::new(vec![check], 0).unwrap();
+            match only {
+                true => set.bounds_only(),
+                false => set,
+            }
+        };
+        let classes = |set: ZoneSet| (0..3).map(|zone| set.class(zone)).collect::<Vec<_>>();
+        let mixed = ZoneClass::Mixed { unsettled: 1 };
+        assert_eq!(
+            classes(set(false)),
+            [ZoneClass::None, ZoneClass::All, mixed]
+        );
+        assert_eq!(classes(set(true)), [ZoneClass::None, mixed, mixed]);
+    }
+
+    /// A range check: none where the bounds miss it, all where they are
+    /// within it, mixed where they cross an end.
+    #[test]
+    fn a_range_check_classes_zones() {
+        let check = ZoneCheck {
+            codes: ZoneCodes::Range(2..5),
+            ..check(0, 0, &[(0, 1), (2, 3), (4, 5)])
+        };
+        let set = ZoneSet::new(vec![check], 0).unwrap();
+        assert_eq!(
+            (0..3).map(|zone| set.class(zone)).collect::<Vec<_>>(),
+            [
+                ZoneClass::None,
+                ZoneClass::All,
+                ZoneClass::Mixed { unsettled: 1 }
+            ]
+        );
+    }
+
+    /// A range of rows cut by class: adjacent zones of one class make one
+    /// run, the first and last clipped to the range.
+    #[test]
+    fn class_runs_join_adjacent_zones_of_a_class() {
+        let check = ZoneCheck {
+            codes: ZoneCodes::Set([1u64].into_iter().collect()),
+            ..check(0, 0, &[(0, 0), (1, 1), (1, 1), (9, 9), (1, 1)])
+        };
+        let set = ZoneSet::new(vec![check], 0).unwrap();
+        assert_eq!(
+            set.class_runs(100..5 * Z - 7),
+            ClassRuns {
+                none: vec![100..Z, 3 * Z..4 * Z],
+                all: vec![Z..3 * Z, 4 * Z..5 * Z - 7],
+                mixed: vec![],
+            }
+        );
+        assert_eq!(set.class_runs(7..7), ClassRuns::default());
     }
 }

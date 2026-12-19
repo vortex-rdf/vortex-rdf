@@ -30,7 +30,7 @@ use crate::store::scan::read_plan::ids_by_split;
 use crate::store::schema::{COL_G, COL_O, COL_O_VALUE, COL_P, COL_S, RowId};
 use crate::store::view::selection::RowSelection;
 use crate::zone_stats::file_maps::ZoneMaps;
-use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
+use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
 
 /// Split a file view's [`RowSelection`] into the two knobs the per-split filter
 /// loop understands: a [`Selection`] narrowing the mask (an id list, e.g. from a
@@ -197,11 +197,7 @@ impl EveryRow {
                     let Some(zones) = self.maps.get(StoreTable::Quads, slot).await? else {
                         return Ok(None);
                     };
-                    checks.push(ZoneCheck {
-                        bit: bit as u32,
-                        code,
-                        zones,
-                    });
+                    checks.push(ZoneCheck::eq(bit as u32, code, zones));
                 }
                 Result::Ok(ZoneSet::new(checks, 0))
             })
@@ -253,20 +249,9 @@ async fn every_row_zones(
     let Some(set) = every_row.zone_set().await? else {
         return Ok((None, start));
     };
-    let mut slices: Vec<(usize, usize)> = Vec::new();
-    for ZonePart { zone, rows } in set.parts(range.clone()) {
-        // Every row holds every code only where each zone's bounds are its
-        // code alone: a class of all reads no record.
-        if set.class(zone) != ZoneClass::All {
-            continue;
-        }
-        let from = (rows.start - range.start) as usize;
-        let to = (rows.end - range.start) as usize;
-        match slices.last_mut() {
-            Some(last) if last.1 == from => last.1 = to,
-            _ => slices.push((from, to)),
-        }
-    }
+    // Every row holds every code only where each zone's bounds are its code
+    // alone: a class of all reads no record.
+    let slices = split_slices(&set.class_runs(range.clone()).all, range);
     if slices.is_empty() {
         return Ok((None, start));
     }
@@ -277,6 +262,19 @@ async fn every_row_zones(
     observe!(SplitAllRows(all.true_count() as u64));
     let rest = start.bitand(&!&all);
     Ok((Some(all), rest))
+}
+
+/// `runs`, rows of the table inside split `range` and ascending, as slices
+/// of the split's rows.
+fn split_slices(runs: &[Range<u64>], range: &Range<u64>) -> Vec<(usize, usize)> {
+    runs.iter()
+        .map(|run| {
+            (
+                (run.start - range.start) as usize,
+                (run.end - range.start) as usize,
+            )
+        })
+        .collect()
 }
 
 /// A filter evaluated over one file split, a narrowing mask threaded through
@@ -435,6 +433,15 @@ fn selection_split_ranges(
 pub(crate) type ChunkTest =
     Arc<dyn Fn(ArrayRef, &mut ExecutionCtx) -> Result<Mask> + Send + Sync + 'static>;
 
+/// A column a file pass tests ([`kept_file_rows`]): its name, the test of
+/// its values, and the zone checks of the codes the test admits over the
+/// quad table's zones, `None` where none is asked.
+pub(crate) struct KeptColumn {
+    pub(crate) column: &'static str,
+    pub(crate) test: ChunkTest,
+    pub(crate) zones: Option<ZoneSet>,
+}
+
 /// The rows of `selection` (exact) that `filter` keeps, every one of them
 /// when there is none, whose value in each column of `tests` passes its
 /// test, as ascending row ids: the first `reach` of them, every one for
@@ -443,24 +450,25 @@ pub(crate) type ChunkTest =
 /// each tested column in turn at the rows left so far and tests them,
 /// mapping the result back onto the split by rank, so a column is read only
 /// where the filter and the tests before it kept rows, and no id list of
-/// the filter's own matches is built. The tests run on the values, never as
-/// expressions bound into the file's readers. The splits answer in file
-/// order, their evaluations spawned onto the runtime's workers from two up,
-/// as [`map_filter_splits`] spawns its own, [`split_window`] in flight.
-/// Without a reach every split is evaluated. With one, the pass stops at
-/// the split that brings the kept rows to `reach`, as the early-exit fold
+/// the filter's own matches is built. A column with zone checks reads no row
+/// of a zone they settle ([`kept_in_split`]). The tests run on the values,
+/// never as expressions bound into the file's readers. The splits answer in
+/// file order, their evaluations spawned onto the runtime's workers from two
+/// up, as [`map_filter_splits`] spawns its own, [`split_window`] in flight.
+/// Without a reach every split is evaluated. With one, the pass stops at the
+/// split that brings the kept rows to `reach`, as the early-exit fold
 /// [`fold_filter_splits_ordered`] does, evaluated in [`growing_pieces`]
 /// where the first piece alone could hold them ([`cut_into_pieces`]); it
-/// starts with as many in flight as the workers run at once and doubles
-/// them after each split that leaves it short, up to the whole pass's
-/// window ([`ramped_splits`]), so it reads little past the split it stops
-/// at, and a pass its rows never fill runs as fast as the whole pass. A
-/// reach of no row reads nothing.
+/// starts with as many in flight as the workers run at once and doubles them
+/// after each split that leaves it short, up to the whole pass's window
+/// ([`ramped_splits`]), so it reads little past the split it stops at, and a
+/// pass its rows never fill runs as fast as the whole pass. A reach of no
+/// row reads nothing.
 pub(crate) async fn kept_file_rows(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
     selection: &RowSelection,
-    tests: &[(&'static str, ChunkTest)],
+    tests: &[KeptColumn],
     reach: usize,
 ) -> Result<Vec<RowId>> {
     if reach == 0 {
@@ -489,11 +497,13 @@ pub(crate) async fn kept_file_rows(
     // Each tested column's projection, bound once for every split.
     let projections = tests
         .iter()
-        .map(|(column, test)| {
-            let projection =
-                file.bound_exprs()
-                    .bind(QUAD_SCOPE, &get_item(*column, root()), reader.dtype())?;
-            Ok((projection, Arc::clone(test)))
+        .map(|kept| {
+            let projection = file.bound_exprs().bind(
+                QUAD_SCOPE,
+                &get_item(kept.column, root()),
+                reader.dtype(),
+            )?;
+            Ok((projection, Arc::clone(&kept.test), kept.zones.clone()))
         })
         .collect::<Result<Vec<_>>>()?;
     let projections = Arc::new(projections);
@@ -505,15 +515,14 @@ pub(crate) async fn kept_file_rows(
             async move {
                 let (mut mask, range) = task.await?;
                 let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-                for (projection, test) in projections.iter() {
+                for (projection, test, zones) in projections.iter() {
                     if mask.all_false() {
                         break;
                     }
-                    let values = reader
-                        .projection_evaluation(&range, projection, MaskFuture::ready(mask.clone()))?
+                    let zones = zones.as_ref();
+                    let reader = reader.as_ref();
+                    mask = kept_in_split(reader, projection, test, zones, &range, mask, &mut ctx)
                         .await?;
-                    let admitted = test(values, &mut ctx)?;
-                    mask = mask.intersect_by_rank(&admitted);
                 }
                 Ok((mask, range))
             }
@@ -542,6 +551,51 @@ pub(crate) async fn kept_file_rows(
     }
     ids.truncate(reach);
     Ok(ids)
+}
+
+/// The rows of `mask`, over split `range`, whose value in the column
+/// `projection` reads passes `test`. Where `zones` settles a zone of the
+/// split, the rows in zones holding none of the admitted codes are dropped
+/// and those in zones holding only admitted codes kept, both unread, and
+/// the column is read and tested at the rest; else at every row of `mask`.
+async fn kept_in_split(
+    reader: &dyn LayoutReader,
+    projection: &BoundExpression,
+    test: &ChunkTest,
+    zones: Option<&ZoneSet>,
+    range: &Range<u64>,
+    mask: Mask,
+    ctx: &mut ExecutionCtx,
+) -> Result<Mask> {
+    let runs = zones.map(|zones| zones.class_runs(range.clone()));
+    let (taken, rest) = match runs {
+        Some(runs) if !runs.none.is_empty() || !runs.all.is_empty() => {
+            let of = |runs: &[Range<u64>]| {
+                (&mask).bitand(&Mask::from_slices(mask.len(), split_slices(runs, range)))
+            };
+            let (taken, rest) = (of(&runs.all), of(&runs.mixed));
+            observe!(KeepZones {
+                skipped: (mask.true_count() - taken.true_count() - rest.true_count()) as u64,
+                taken: taken.true_count() as u64,
+                tested: rest.true_count() as u64,
+            });
+            (Some(taken), rest)
+        }
+        _ => (None, mask),
+    };
+    let tested = match rest.all_false() {
+        true => rest,
+        false => {
+            let values = reader
+                .projection_evaluation(range, projection, MaskFuture::ready(rest.clone()))?
+                .await?;
+            rest.intersect_by_rank(&test(values, ctx)?)
+        }
+    };
+    Ok(match taken {
+        Some(taken) => tested.bitor(&taken),
+        None => tested,
+    })
 }
 
 /// `filter` evaluated over every natural file split the selection touches,
