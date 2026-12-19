@@ -30,7 +30,7 @@ use crate::store::scan::file_reads::{component_point_rows, component_point_value
 use crate::store::scan::file_scans::read_all_rows;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::residual::mask_for;
-use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
 
 /// An index's serving plan for a file-backed view: the matched rows are those
 /// where every `(column, value)` term equality holds, a contiguous run of
@@ -159,6 +159,70 @@ fn run_span(positions: &[u64], rids: &[u64]) -> ServedSpan {
                 .zip(rids.iter().map(|&rid| base_row(rid)));
             ServedSpan::Kept(Arc::new(ServedRows::collect(rows, positions.len(), Some)))
         }
+    }
+}
+
+/// A keep pass over a file plan's rows that stops once `reach` are kept
+/// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching)): the rows
+/// it kept so far, in the child's order, and how many it tested.
+struct ReachingRows<A> {
+    /// Whether a code is admitted: the column's index among the keeps', the
+    /// code.
+    admits: A,
+    /// How many kept rows the pass stops at.
+    reach: usize,
+    /// The kept rows' positions in the child, in order.
+    positions: Vec<u64>,
+    /// The kept rows' base row ids.
+    rids: Vec<RowId>,
+    /// How many rows were tested.
+    tested: usize,
+}
+
+impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
+    /// A pass keeping the rows whose codes are admitted, which stops once
+    /// `reach` are kept.
+    fn new(admits: A, reach: usize) -> Self {
+        Self {
+            admits,
+            reach,
+            positions: Vec::new(),
+            rids: Vec::new(),
+            tested: 0,
+        }
+    }
+
+    /// Tests a piece's `rows`, each one's position beside its base row id,
+    /// keeping those whose code in every one of `codes` (the keeps' columns
+    /// read at the rows, in the keeps' order) is admitted.
+    fn take(&mut self, rows: impl Iterator<Item = (u64, RowId)>, codes: &[Buffer<TermCode>]) {
+        for (k, (position, rid)) in rows.enumerate() {
+            self.tested += 1;
+            if codes
+                .iter()
+                .enumerate()
+                .all(|(i, column)| (self.admits)(i, column[k]))
+            {
+                self.positions.push(position);
+                self.rids.push(rid);
+            }
+        }
+    }
+
+    /// Whether `reach` rows are kept.
+    fn reached(&self) -> bool {
+        self.positions.len() >= self.reach
+    }
+
+    /// The first `reach` rows kept, beside how many rows were tested.
+    fn kept(mut self) -> (ServedRows, usize) {
+        self.positions.truncate(self.reach);
+        self.rids.truncate(self.reach);
+        let rows = ServedRows {
+            positions: Buffer::from(self.positions),
+            rids: Buffer::from(self.rids),
+        };
+        (rows, self.tested)
     }
 }
 
@@ -645,34 +709,19 @@ impl FileServePlan {
                 .await;
         }
         let span = self.located_span().await?;
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
-        let mut tested = 0;
+        let mut pass = ReachingRows::new(admits, reach);
         for (_, piece) in growing_pieces(
             std::iter::once(0..span.len() as u64),
             FIRST_PIECE_ROWS as u64,
         ) {
             let piece = span.slice(piece.start as usize..piece.end as usize);
             let (rows, read) = self.span_columns(file, &piece, columns).await?;
-            let codes = extract_codes(read, columns)?;
-            tested += rows.len();
-            for (k, (position, rid)) in rows.positions_and_rids().enumerate() {
-                if codes
-                    .iter()
-                    .enumerate()
-                    .all(|(i, column)| admits(i, column[k]))
-                {
-                    positions.push(position);
-                    rids.push(rid);
-                }
-            }
-            if positions.len() >= reach {
+            pass.take(rows.positions_and_rids(), &extract_codes(read, columns)?);
+            if pass.reached() {
                 break;
             }
         }
-        positions.truncate(reach);
-        rids.truncate(reach);
-        let (positions, rids) = (Buffer::from(positions), Buffer::from(rids));
-        Ok((ServedRows { positions, rids }, tested))
+        Ok(pass.kept())
     }
 
     /// [`kept_rows_reaching`](Self::kept_rows_reaching) of an unlocated
@@ -691,24 +740,14 @@ impl FileServePlan {
     ) -> Result<(ServedRows, usize)> {
         let bound = self.run_bound();
         let (mut run_positions, mut run_rids) = (Vec::new(), Vec::new());
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
-        let mut tested = 0;
+        let mut pass = ReachingRows::new(admits, reach);
         for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
             observe!(ServedRunPiece(piece.clone()));
             let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
             if !found.is_empty() {
                 let codes = extract_codes(self.columns_at(file, columns, &found).await?, columns)?;
-                tested += found.len();
-                for (k, (&position, &rid)) in found.iter().zip(found_rids.iter()).enumerate() {
-                    if codes
-                        .iter()
-                        .enumerate()
-                        .all(|(i, column)| admits(i, column[k]))
-                    {
-                        positions.push(position);
-                        rids.push(base_row(rid));
-                    }
-                }
+                let rows = found.iter().zip(found_rids.iter());
+                pass.take(rows.map(|(&p, &rid)| (p, base_row(rid))), &codes);
             }
             run_positions.extend_from_slice(&found);
             run_rids.extend_from_slice(&found_rids);
@@ -719,14 +758,11 @@ impl FileServePlan {
                     .get_or_init(|| run_span(&run_positions, &run_rids));
                 break;
             }
-            if positions.len() >= reach {
+            if pass.reached() {
                 break;
             }
         }
-        positions.truncate(reach);
-        rids.truncate(reach);
-        let (positions, rids) = (Buffer::from(positions), Buffer::from(rids));
-        Ok((ServedRows { positions, rids }, tested))
+        Ok(pass.kept())
     }
 
     /// The view's rows where `holds` holds, in the child's order: what a
