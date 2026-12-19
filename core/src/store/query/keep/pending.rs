@@ -188,7 +188,8 @@ impl VortexRdfStore {
     }
 
     /// This view's waiting keeps run over its every row, in order: the view
-    /// they leave, in base order, with no keep waiting.
+    /// they leave, with no keep waiting, in base order or, served, in its
+    /// index's order.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
         let Some(pending) = &self.pending_keeps else {
             return Ok(self.clone());

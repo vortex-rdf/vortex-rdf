@@ -208,9 +208,9 @@ impl<'a> Served<'a> {
     /// `columns` is admitted (`admits` takes the column's index among them
     /// and the code), in the index's order, beside how many rows were
     /// tested: in memory a piece of the rows at a time through the
-    /// component's probes
-    /// ([`rows_admitted_reaching`](InMemoryServePlan::rows_admitted_reaching)),
-    /// on file the run's rows in growing pieces
+    /// component's probes, as
+    /// [`rows_admitted_reaching`](InMemoryServePlan::rows_admitted_reaching)
+    /// tests them; on file the run's rows in growing pieces
     /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching)). `None`
     /// for an in-memory column no probe reads.
     async fn admitted_reaching(

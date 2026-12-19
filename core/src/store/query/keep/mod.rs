@@ -419,16 +419,19 @@ impl VortexRdfStore {
     /// [`keep_many`](Self::keep_many) for a probe's read that takes only the
     /// kept view's first `reach` rows (a window's `offset + limit`, a capped
     /// count's cap; `usize::MAX`: every row): the view it returns holds those
-    /// rows, the kept view's first, and none past them. A read of every row
-    /// runs the keeps when called ([`keep_many_now`](Self::keep_many_now)).
-    /// Any other takes first the keeps answered without a pass over the
-    /// view's rows, in order ([`keep_without_pass`](Self::keep_without_pass);
-    /// a served view's subjects located only while no pass keep is before
-    /// them), then every other keep in one pass over its rows, which stops
-    /// once `reach` rows are kept ([`passed`](Self::passed)); a reach of no
-    /// row reads nothing. The pass runs in the order of the view the lookups
-    /// leave (base order, or a served view's index's order), so its first
-    /// `reach` rows are those the pass stops at.
+    /// rows, the kept view's first, and none past them, but where a served
+    /// view's in-memory column has no probe for the pass: every kept row
+    /// then ([`passed`](Self::passed)), for the reader to cut. A read of
+    /// every row runs the keeps when called
+    /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
+    /// keeps answered without a pass over the view's rows, in order
+    /// ([`keep_without_pass`](Self::keep_without_pass); a served view's
+    /// subjects located only while no pass keep is before them), then every
+    /// other keep in one pass over its rows, which stops once `reach` rows
+    /// are kept ([`passed`](Self::passed)); a reach of no row reads nothing.
+    /// The pass runs in the order of the view the lookups leave (base order,
+    /// or a served view's index's order), so its first `reach` rows are
+    /// those the pass stops at.
     pub(in crate::store::query) async fn keep_reaching(
         &self,
         keeps: &[(QuadColumn, Keep)],
