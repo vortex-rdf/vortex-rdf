@@ -112,7 +112,8 @@ struct PlanCells {
     /// for every narrowing after.
     located: OnceLock<ServedSpan>,
     /// An unlocated run's rows as a count found them inside its bound
-    /// ([`count`](FileServePlan::count)), for every count after.
+    /// ([`count`](FileServePlan::count), or a capped count whose pieces
+    /// reached its end), for every count after.
     count: OnceLock<usize>,
 }
 
@@ -358,8 +359,8 @@ impl FileServePlan {
     /// they are known ([`known_count`](Self::known_count)), else, for an
     /// unlocated run within a [`RunBound`], inside the keys' run, in one
     /// read ([`rows_holding`](Self::rows_holding)), and the count kept for
-    /// every count after. `None` for an unlocated run with no bound, which
-    /// the general count answers.
+    /// every count after. `None` for an unlocated run with no bound that no
+    /// narrowing has located, which the general count answers.
     pub(crate) async fn count(&self) -> Result<Option<usize>> {
         if let Some(rows) = self.known_count() {
             return Ok(Some(rows));

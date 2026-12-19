@@ -6,7 +6,9 @@
 //! run's first pieces. Windows and partitions answer as slices of the whole
 //! view, in both residencies. On file a count reads the run's graph inside
 //! its keys' run, and no row id: once, kept for every count after, or not
-//! at all once a narrowing located the run.
+//! at all once a narrowing located the run; a capped count reads it in the
+//! growing pieces a window of its first rows reads, up to the piece that
+//! meets the cap. Narrowings count their own rows.
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -315,9 +317,54 @@ async fn file_counts_reuse_what_the_plan_found() {
     assert!(counted(&rec).is_empty(), "the count kept");
 }
 
+/// Narrowings of a counted match count their own rows, not the count the
+/// match kept on the plan they share: a window of its first rows, a window
+/// past its rows, and its partitions. The match's count still answers it,
+/// unread.
+#[tokio::test]
+async fn narrowings_of_a_counted_match_count_their_own_rows() {
+    let (_dir, [_, (_, file)]) = served_stores().await;
+    let view = graph_view(&file, 1).await;
+    let n = view.size().await.unwrap();
+    assert_eq!(n, RUN.div_ceil(17));
+
+    let first = view.window(0, 10).await.unwrap();
+    let rec = Recorder::start();
+    assert_eq!(
+        first.size_capped(100).await.unwrap(),
+        10,
+        "first rows, capped"
+    );
+    assert_eq!(first.size().await.unwrap(), 10, "first rows");
+    assert!(first.exists().await.unwrap(), "first rows exist");
+    assert!(counted(&rec).is_empty(), "the window's rows answer");
+
+    let past = view.window(n, 10).await.unwrap();
+    assert!(!past.exists().await.unwrap(), "past the rows");
+    assert_eq!(past.size().await.unwrap(), 0, "past the rows");
+
+    let parts = view
+        .partitions(NonZeroUsize::new(3).unwrap())
+        .await
+        .unwrap();
+    assert!(parts.len() > 1, "{} partitions", parts.len());
+    let mut total = 0;
+    for part in &parts {
+        let count = part.size().await.unwrap();
+        assert_eq!(count, quads_of(part).await.len(), "a part counts its rows");
+        total += count;
+    }
+    assert_eq!(total, n, "the parts hold the rows");
+
+    let rec = Recorder::start();
+    assert_eq!(view.size().await.unwrap(), n, "the match's count");
+    assert!(counted(&rec).is_empty(), "kept");
+}
+
 /// A served run its index did not locate (a string layout's, whose child
 /// has no chunk probes) has no keys' run to count in: its counts, capped or
-/// not, take the general path, and are the rows it reads.
+/// not, each of a view matched afresh, take the general path, which reads
+/// the run's row ids or evaluates the base, and are the rows it reads.
 #[tokio::test]
 async fn string_layout_counts_take_the_general_count() {
     let (_dir, path) = write_store_file(
@@ -331,12 +378,24 @@ async fn string_layout_counts_take_the_general_count() {
     assert_eq!(rows, RUN.div_ceil(17));
     let view = graph_view(&file, 1).await;
     assert_eq!(served_component(&view), Some("index:posg"), "served");
-    let rec = Recorder::start();
-    assert_eq!(view.size().await.unwrap(), rows);
-    let capped = graph_view(&file, 1).await;
-    assert_eq!(capped.size_capped(5).await.unwrap(), rows.min(5));
-    assert!(graph_view(&file, 1).await.exists().await.unwrap());
-    assert!(counted(&rec).is_empty(), "no keys' run to count in");
+    for count in ["size", "size_capped(5)", "exists"] {
+        let view = graph_view(&file, 1).await;
+        let rec = Recorder::start();
+        match count {
+            "size" => assert_eq!(view.size().await.unwrap(), rows),
+            "size_capped(5)" => assert_eq!(view.size_capped(5).await.unwrap(), rows.min(5)),
+            _ => assert!(view.exists().await.unwrap()),
+        }
+        assert!(
+            counted(&rec).is_empty(),
+            "{count}: no keys' run to count in"
+        );
+        assert!(
+            rec.count_where(reads_ids_or_base) > 0,
+            "{count}: the general count: {:?}",
+            rec.events()
+        );
+    }
 }
 
 /// On file, a capped count of a served run bound to a graph reads the run's
@@ -430,6 +489,56 @@ async fn caps_past_the_run_read_it_once() {
         assert_eq!(view.size().await.unwrap(), n, "cap {cap}: the count");
         assert!(counted(&rec).is_empty(), "cap {cap}: the count kept");
     }
+}
+
+/// A cap the first piece does not hold stops at the later piece that meets
+/// it: of a 60,000-row run whose graph holds every seventeenth row, a cap
+/// of 1,000 reads the first two pieces (8,192 and 32,768 rows), not the
+/// run's last rows. A count stopped short is not kept: a count after it
+/// reads the run.
+#[tokio::test]
+async fn capped_counts_stop_at_a_later_piece() {
+    const LONG_RUN: usize = 60_000;
+    let mut quads: Vec<_> = (0..LONG_RUN)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:05}"),
+                "http://example.org/type",
+                "Taxon",
+                numbered_graph(1 + i % 17),
+            )
+        })
+        .collect();
+    quads.push(make_quad(
+        "http://example.org/other",
+        "http://example.org/other",
+        "elsewhere",
+        numbered_graph(NO_RUN_GRAPH),
+    ));
+    let (_dir, path) =
+        write_store_file(quads, LayoutStrategy::Dictionary, IndexConfig::Copy.types()).await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let view = graph_view(&file, 1).await;
+    assert_eq!(served_component(&view), Some("index:posg"), "served");
+
+    let mut rec = Recorder::start();
+    assert_eq!(view.size_capped(1000).await.unwrap(), 1000);
+    let pieces = counted(&rec);
+    let first = FIRST_PIECE_ROWS as u64;
+    let widths: Vec<u64> = pieces.iter().map(|p| p.end - p.start).collect();
+    assert_eq!(widths, [first, 4 * first], "two pieces: {pieces:?}");
+    assert_eq!(pieces[1].start, pieces[0].end, "in run order: {pieces:?}");
+    assert_eq!(rec.count_where(reads_ids_or_base), 0, "no row id read");
+
+    rec.take();
+    assert_eq!(view.size().await.unwrap(), LONG_RUN.div_ceil(17));
+    let reads = counted(&rec);
+    assert_eq!(reads.len(), 1, "the run read once: {reads:?}");
+    assert_eq!(
+        reads[0].end - reads[0].start,
+        LONG_RUN as u64,
+        "the whole run"
+    );
 }
 
 /// A served run of at most 256 rows has its row ids read by the match, which
