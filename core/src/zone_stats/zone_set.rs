@@ -2,7 +2,9 @@
 //! a set of `x ∈ codes` checks, read off their columns' zone maps
 //! ([`ColumnZones::holds`]). Every zone walk asks it: a file's located
 //! runs, the in-memory residual, an index component's graph check, the file
-//! filter's every-row step and the keep passes.
+//! filter's every-row step and the keep passes. Another set may veto a
+//! set's zones ([`ZoneSet::vetoed_by`]): a keep's checks rule zones out of
+//! the residual compare it narrows.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -75,6 +77,8 @@ pub(crate) struct ZoneSet {
     unzoned: u32,
     /// Whether classes read the bounds alone ([`bounds_only`](Self::bounds_only)).
     bounds_only: bool,
+    /// Sets that only rule zones out ([`vetoed_by`](Self::vetoed_by)).
+    vetoes: Vec<ZoneSet>,
 }
 
 impl ZoneSet {
@@ -82,23 +86,32 @@ impl ZoneSet {
     /// `None` without checks, for maps of different zone lengths, zone
     /// counts or row counts, or for a bit of 32 or more.
     pub(crate) fn new(checks: Vec<ZoneCheck>, unzoned: u32) -> Option<Self> {
-        let first = &checks.first()?.zones;
-        let geometry = (first.zone_len(), first.zones(), first.row_count());
+        let own = geometry(&checks.first()?.zones);
         checks
             .iter()
-            .all(|check| {
-                check.bit < u32::BITS
-                    && (
-                        check.zones.zone_len(),
-                        check.zones.zones(),
-                        check.zones.row_count(),
-                    ) == geometry
-            })
+            .all(|check| check.bit < u32::BITS && geometry(&check.zones) == own)
             .then_some(Self {
                 checks,
                 unzoned,
                 bounds_only: false,
+                vetoes: Vec::new(),
             })
+    }
+
+    /// This set with `vetoes` ruling zones out beside its checks: a zone any
+    /// of them classes [`ZoneClass::None`] is none, and every other zone is
+    /// classed by this set's checks alone, so a veto takes no zone whole and
+    /// leaves no check unsettled. A veto over zones of another geometry is
+    /// dropped. A keep's checks veto the zones of a compare left pending,
+    /// which then compares only the zones they leave.
+    pub(crate) fn vetoed_by(mut self, vetoes: impl IntoIterator<Item = ZoneSet>) -> Self {
+        let own = geometry(&self.checks[0].zones);
+        self.vetoes.extend(
+            vetoes
+                .into_iter()
+                .filter(|veto| geometry(&veto.checks[0].zones) == own),
+        );
+        self
     }
 
     /// This set classing by the bounds alone: [`ZoneClass::None`] where a
@@ -130,10 +143,17 @@ impl ZoneSet {
 
     /// The class of zone `zone` against every check
     /// ([`ColumnZones::holds`]): [`ZoneClass::None`] where any check's zone
-    /// holds its codes in no row, [`ZoneClass::All`] where every check's
-    /// holds them in every row and no check is unzoned, [`ZoneClass::Mixed`]
-    /// otherwise.
+    /// holds its codes in no row, or a veto classes it none,
+    /// [`ZoneClass::All`] where every check's holds them in every row and no
+    /// check is unzoned, [`ZoneClass::Mixed`] otherwise.
     pub(crate) fn class(&self, zone: u64) -> ZoneClass {
+        if self
+            .vetoes
+            .iter()
+            .any(|veto| veto.class(zone) == ZoneClass::None)
+        {
+            return ZoneClass::None;
+        }
         if self.bounds_only {
             let ruled_out = self.checks.iter().any(|check| {
                 let (min, max) = check.zones.zone_bounds(zone);
@@ -210,6 +230,38 @@ impl ZoneSet {
         }
         runs
     }
+
+    /// Whether this set rules out a zone `rows` touches: one of class
+    /// [`ZoneClass::None`], however few of its rows `rows` holds.
+    pub(crate) fn rules_out(&self, rows: Range<u64>) -> bool {
+        self.parts(rows)
+            .any(|part| self.class(part.zone) == ZoneClass::None)
+    }
+
+    /// The first row of `rows` in a zone no set of `sets` rules out (of
+    /// class [`ZoneClass::None`]), found zone by zone from the first, so no
+    /// zone past it is classed: `None` where the sets rule out every zone
+    /// `rows` touches.
+    pub(crate) fn first_left(sets: &[ZoneSet], rows: Range<u64>) -> Option<u64> {
+        let mut at = rows.start;
+        loop {
+            let from = at;
+            for set in sets {
+                let left = set
+                    .parts(at..rows.end)
+                    .find(|part| set.class(part.zone) != ZoneClass::None)?;
+                at = left.rows.start;
+            }
+            if at == from {
+                return (at < rows.end).then_some(at);
+            }
+        }
+    }
+}
+
+/// The zone geometry a set's checks share: rows per zone, zones and rows.
+fn geometry(zones: &ColumnZones) -> (u64, u64, u64) {
+    (zones.zone_len(), zones.zones(), zones.row_count())
 }
 
 #[cfg(test)]
@@ -524,5 +576,84 @@ mod tests {
             }
         );
         assert_eq!(set.class_runs(7..7), ClassRuns::default());
+    }
+
+    /// Whether a set rules out a zone of a range of rows: a zone of class
+    /// none the range touches, however few of its rows.
+    #[test]
+    fn a_set_rules_out_the_zones_its_codes_miss() {
+        // Rules out zones 1 and 4.
+        let set = check(0, 5, &[(5, 5), (1, 4), (4, 6), (5, 6), (6, 9), (3, 7)]);
+        let set = ZoneSet::new(vec![set], 0).unwrap();
+        assert!(set.rules_out(0..6 * Z));
+        assert!(set.rules_out(2 * Z - 1..2 * Z));
+        assert!(set.rules_out(4 * Z..4 * Z + 1));
+        assert!(!set.rules_out(2 * Z..4 * Z));
+        assert!(!set.rules_out(5 * Z..6 * Z));
+        assert!(!set.rules_out(Z + 7..Z + 7));
+    }
+
+    /// The first row of a range in a zone no set rules out, found zone by
+    /// zone: the range's own first row where its zone is left, else the
+    /// first row of the first zone every set leaves; `None` where the sets
+    /// rule out every zone the range touches.
+    #[test]
+    fn the_first_row_left_is_in_a_zone_every_set_leaves() {
+        // `a` rules out zones 1 and 2, `b` zones 0, 2 and 4.
+        let a = check(0, 5, &[(5, 5), (1, 4), (6, 9), (5, 6), (4, 5), (5, 5)]);
+        let b = check(0, 7, &[(1, 2), (7, 8), (1, 2), (6, 9), (8, 9), (0, 9)]);
+        let (a, b) = (
+            ZoneSet::new(vec![a], 0).unwrap(),
+            ZoneSet::new(vec![b], 0).unwrap(),
+        );
+        let one = std::slice::from_ref;
+        assert_eq!(ZoneSet::first_left(one(&a), 100..6 * Z), Some(100));
+        assert_eq!(ZoneSet::first_left(one(&b), 100..6 * Z), Some(Z));
+        assert_eq!(
+            ZoneSet::first_left(&[a.clone(), b.clone()], 100..6 * Z),
+            Some(3 * Z)
+        );
+        assert_eq!(
+            ZoneSet::first_left(&[b.clone(), a.clone()], 100..6 * Z),
+            Some(3 * Z)
+        );
+        assert_eq!(
+            ZoneSet::first_left(&[a.clone(), b.clone()], 3 * Z + 5..6 * Z),
+            Some(3 * Z + 5)
+        );
+        assert_eq!(ZoneSet::first_left(&[a.clone(), b.clone()], 0..3 * Z), None);
+        assert_eq!(ZoneSet::first_left(&[a, b], 4 * Z + 1..5 * Z), None);
+        assert_eq!(ZoneSet::first_left(&[], 100..6 * Z), Some(100));
+    }
+
+    /// A set vetoed by another classes each zone the other rules out as
+    /// none and every other zone by its own checks alone, and so does its
+    /// bounds-only twin: the veto takes no zone whole and leaves no check
+    /// unsettled. A veto over zones of another geometry is dropped.
+    #[test]
+    fn a_veto_rules_out_zones_and_settles_nothing_else() {
+        // The set's own check: all, none, mixed, mixed, all, mixed.
+        let own = check(2, 5, &[(5, 5), (1, 4), (4, 6), (5, 6), (5, 5), (3, 7)]);
+        // The veto's: all, mixed, none, mixed, none, mixed.
+        let veto = check(0, 7, &[(7, 7), (6, 8), (1, 2), (7, 9), (8, 9), (0, 9)]);
+        let set = ZoneSet::new(vec![own], 0).unwrap();
+        let veto = ZoneSet::new(vec![veto], 0).unwrap();
+        let classes = |set: &ZoneSet| (0..6).map(|zone| set.class(zone)).collect::<Vec<_>>();
+        let (none, all) = (ZoneClass::None, ZoneClass::All);
+        let mixed = ZoneClass::Mixed { unsettled: 1 << 2 };
+        assert_eq!(
+            classes(&set.clone().vetoed_by([veto.clone()])),
+            [all, none, none, mixed, none, mixed]
+        );
+        assert_eq!(
+            classes(
+                &set.clone()
+                    .bounds_only()
+                    .vetoed_by([veto.clone().bounds_only()])
+            ),
+            [mixed, none, none, mixed, none, mixed]
+        );
+        let other = ZoneSet::new(vec![check(0, 7, &[(1, 2), (1, 2)])], 0).unwrap();
+        assert_eq!(classes(&set.clone().vetoed_by([other])), classes(&set));
     }
 }

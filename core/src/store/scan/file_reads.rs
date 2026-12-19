@@ -246,7 +246,7 @@ async fn eqs_at_points(
 
 /// The ids of `ids` (ascending) whose `column` value `admits`, after the
 /// pending `filter`, every one read point by point through the file's chunk
-/// probes: what [`kept_file_rows`](file_filter::kept_file_rows) answers by
+/// probes: what [`kept_file_rows`](super::file_keeps::kept_file_rows) answers by
 /// evaluating each split that holds them, without building a split task,
 /// mask and decode per split; the caller bounds how many. `None` declines
 /// (ids denser than one per [`POINT_READ_ROWS`] rows of their splits, a

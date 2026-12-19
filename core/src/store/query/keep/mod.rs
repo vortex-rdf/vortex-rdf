@@ -52,7 +52,7 @@ use crate::store::Backend;
 use crate::store::VortexRdfStore;
 use crate::store::query::served::Served;
 #[cfg(feature = "file-io")]
-use crate::store::scan::file_filter::ChunkTest;
+use crate::store::scan::file_keeps::ChunkTest;
 use crate::store::schema::{QuadColumn, TermCode};
 
 /// Which term codes a [`keep`](VortexRdfStore::keep) admits in a column.
