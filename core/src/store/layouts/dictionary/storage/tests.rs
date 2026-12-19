@@ -294,6 +294,53 @@ fn windowed_compress_probe_parity() {
     assert_eq!(windowed.decode(1_000), None);
 }
 
+/// A dictionary within the FSST sample's limits is its own sample, in byte
+/// order, so its windows are the ones the whole column trained before the
+/// sample (#224): the same symbol table and the same bytes, window for
+/// window. Training on the terms in any other order picks other lines.
+#[test]
+fn a_dictionary_within_the_sample_compresses_as_before() {
+    use vortex_fsst::{fsst_compress, fsst_train_compressor};
+
+    use crate::store::array::serialized_bytes;
+
+    let terms: Vec<String> = (0..1_000)
+        .map(|i| format!("<http://example.org/term/{i:05}>"))
+        .collect();
+    let plain = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str));
+    let built = TermDictionary::compress_windowed(plain.clone(), 64).unwrap();
+
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let column = plain.into_array();
+    let whole = fsst_train_compressor(&column, &mut ctx).unwrap();
+    let before: Vec<Vec<u8>> = (0..1_000)
+        .step_by(64)
+        .map(|at| {
+            let window = column
+                .slice(at..(at + 64).min(1_000))
+                .unwrap()
+                .execute::<VarBinViewArray>(&mut ctx)
+                .unwrap()
+                .into_array();
+            serialized_bytes(
+                &fsst_compress(&window, &whole, &mut ctx)
+                    .unwrap()
+                    .into_array(),
+            )
+        })
+        .collect();
+    let after: Vec<Vec<u8>> = built
+        .terms
+        .chunks
+        .iter()
+        .map(|chunk| match chunk {
+            TermChunk::Fsst(fsst) => serialized_bytes(&fsst.array.clone().into_array()),
+            TermChunk::Canonical(_) => panic!("a built window is FSST"),
+        })
+        .collect();
+    assert_eq!(after, before);
+}
+
 /// A term column a producer wrote in plaintext is adopted canonical —
 /// as one chunk, and chunk by chunk when it arrives chunked — and
 /// answers exactly like a compressed dictionary would.
@@ -468,6 +515,21 @@ async fn unzoned_dict_child_point_reads_file_backed() {
     for (code, term) in codes.iter().zip(&decoded) {
         assert_eq!(term.as_ref(), terms[*code as usize]);
     }
+}
+
+/// A dictionary past 2^32 terms (#224) finds each index's window by the
+/// same arithmetic: by a shift for uniform power-of-two windows, by a search
+/// of the starts for uneven ones.
+#[test]
+fn chunk_starts_find_indices_past_u32_max() {
+    let uniform = ChunkStarts::new(vec![65_536; 70_000]);
+    assert_eq!(uniform.len(), 65_536 * 70_000);
+    assert_eq!(uniform.chunk_of((1 << 32) + 5), (65_536, 5));
+    assert_eq!(uniform.span(65_536), (1 << 32)..(1 << 32) + 65_536);
+    let uneven = ChunkStarts::new([3, 1 << 32, 2]);
+    assert_eq!(uneven.chunk_of((1 << 32) + 3), (2, 0));
+    assert_eq!(uneven.chunk_of((1 << 32) + 2), (1, (1 << 32) - 1));
+    assert_eq!(uneven.chunk_of(2), (0, 2));
 }
 
 /// A build records whether every IRI is spelled `<`, its text, `>`: any

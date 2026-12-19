@@ -224,7 +224,7 @@ impl IndexComponent {
     /// the tests that assemble store files by hand.
     #[cfg(test)]
     pub(crate) fn to_write(&self) -> Result<NativeComponentWrite> {
-        self.to_stream()?.into_write()
+        self.to_stream()?.into_write(None)
     }
 
     /// The inverse of [`to_stream`](Self::to_stream): the child's streamed
@@ -452,12 +452,14 @@ impl ChildStream {
     /// component and its slug, says `sorted: true` (an index child is in its
     /// key order by definition; the term resolvers of 0.14 and earlier search
     /// a child only when its descriptor says so) and carries the source's
-    /// dtype, and
-    /// the child is written through [`child_strategy`]. The one spelling of
-    /// an index child's descriptor.
-    pub(crate) fn into_write(self) -> Result<NativeComponentWrite> {
+    /// dtype, and the child is written through [`child_strategy`] at
+    /// `concurrency`. The one spelling of an index child's descriptor.
+    pub(crate) fn into_write(
+        self,
+        concurrency: Option<std::num::NonZeroUsize>,
+    ) -> Result<NativeComponentWrite> {
         let dtype = self.source.dtype().clone();
-        let strategy = child_strategy(&dtype);
+        let strategy = child_strategy(&dtype, concurrency);
         Ok(NativeComponentWrite::new(
             StoreComponentDescriptor {
                 name: self.identity.name.into(),

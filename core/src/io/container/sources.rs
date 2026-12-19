@@ -2,6 +2,7 @@
 //! descriptor-source-strategy triple ([`NativeComponentWrite`]) a write
 //! consumes, and the per-child write strategies.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
@@ -128,30 +129,47 @@ fn store_compressor() -> vortex_btrblocks::BtrBlocksCompressorBuilder {
         .exclude_schemes([DeltaScheme::new(1.25).id()])
 }
 
-/// The stock write strategy (`write_options()`'s) with the
-/// [`store_compressor`]: what a store child's columns are written with, except
-/// its id columns ([`child_strategy`]) and the dictionary child's
-/// pre-compressed chunks (`dict_child_strategy`).
-pub(crate) fn default_child_strategy() -> Arc<dyn vortex_layout::LayoutStrategy> {
+/// The stock write strategy's builder (`write_options()`'s) with the
+/// [`store_compressor`]: what every store child's strategy is built from but
+/// the dictionary child's (`dict_child_strategy`, its pre-compressed chunks
+/// written verbatim).
+fn stock_builder() -> vortex_file::WriteStrategyBuilder {
     vortex_file::WriteStrategyBuilder::from_session(&crate::session::VORTEX_SESSION)
         .with_btrblocks_builder(store_compressor())
-        .build()
+}
+
+/// The stock write strategy with the [`store_compressor`], no column
+/// overridden: the strategy the tests compare [`child_strategy`]'s columns
+/// against, and write the hand-assembled stores of their fixtures with.
+#[cfg(test)]
+pub(crate) fn default_child_strategy() -> Arc<dyn vortex_layout::LayoutStrategy> {
+    stock_builder().build()
 }
 
 /// The write strategy for a store child whose columns are `dtype`'s fields:
-/// [`default_child_strategy`], with each id column
+/// the stock strategy ([`stock_builder`]), with each id column
 /// ([`is_id_field`](crate::store::schema::is_id_field): a `u64` term-code
 /// `s`, `p`, `o`, `g` or `val`, or a `u64` row-id `rid`) written by
 /// [`id_column_strategy`] instead, through the writer's per-field override
-/// (`WriteStrategyBuilder::with_field_writer`). Every other column (the
-/// Default and TypedObject layouts' strings) keeps the stock strategy.
+/// (`WriteStrategyBuilder::with_field_writer`).
 ///
 /// The override cuts a plain id column into leaves of 262,144 rows (2 MiB
 /// uncompressed, where the stock 1 MiB holds 131,072 `u64` values) and a
 /// dictionary-encoded column's codes into leaves of 1 MiB: fewer leaves for
 /// every probe that walks or rebuilds them.
-pub(crate) fn child_strategy(dtype: &DType) -> Arc<dyn vortex_layout::LayoutStrategy> {
-    child_strategy_with(dtype, ONE_MEG, 2 * ONE_MEG)
+///
+/// `concurrency` is how many chunks each column's pipeline compresses, and
+/// aggregates zone statistics for, at once. `None` leaves Vortex's default,
+/// a chunk a core, and every other column (the Default and TypedObject
+/// layouts' strings, the typed object's kind) on the stock strategy. A
+/// build sizes it to its memory budget (`MemoryPlan::write_concurrency`),
+/// and every other column then takes [`string_column_strategy`], the stock
+/// pipeline at that concurrency: the bytes are the same either way.
+pub(crate) fn child_strategy(
+    dtype: &DType,
+    concurrency: Option<NonZeroUsize>,
+) -> Arc<dyn vortex_layout::LayoutStrategy> {
+    child_strategy_with(dtype, ONE_MEG, 2 * ONE_MEG, concurrency)
 }
 
 /// The fields of `dtype` that are id columns
@@ -173,47 +191,163 @@ pub(crate) fn id_fields(dtype: &DType) -> Vec<vortex_array::dtype::FieldName> {
 
 /// [`child_strategy`] with explicit [`id_column_strategy`] targets: the
 /// tests' handle on the override, which at 1 MiB and 1 MiB must write exactly
-/// what [`default_child_strategy`] writes for every column but a graph
-/// column, whose zones also record its graphs ([`graph_column_aggregates`]).
+/// what the stock strategy writes for every column but a graph column, whose
+/// zones also record its graphs ([`graph_column_aggregates`]).
 pub(crate) fn child_strategy_with(
     dtype: &DType,
     codes_target: u64,
     fallback_target: u64,
+    concurrency: Option<NonZeroUsize>,
 ) -> Arc<dyn vortex_layout::LayoutStrategy> {
     use vortex_array::dtype::FieldPath;
 
     let id_fields = id_fields(dtype);
-    if id_fields.is_empty() {
-        return default_child_strategy();
+    let mut builder = stock_builder();
+    if !id_fields.is_empty() {
+        let id = id_column_strategy(codes_target, fallback_target, None, concurrency);
+        let graph = records_value_counts().then(|| {
+            id_column_strategy(
+                codes_target,
+                fallback_target,
+                Some(graph_column_aggregates()),
+                concurrency,
+            )
+        });
+        for name in &id_fields {
+            let strategy = match &graph {
+                Some(graph) if name.as_ref() == crate::store::schema::COL_G => graph,
+                _ => &id,
+            };
+            builder =
+                builder.with_field_writer(FieldPath::from_name(name.clone()), Arc::clone(strategy));
+        }
     }
-    let id = id_column_strategy(codes_target, fallback_target, None);
-    let graph = records_value_counts().then(|| {
-        id_column_strategy(
-            codes_target,
-            fallback_target,
-            Some(graph_column_aggregates()),
-        )
-    });
-    let mut builder =
-        vortex_file::WriteStrategyBuilder::from_session(&crate::session::VORTEX_SESSION)
-            .with_btrblocks_builder(store_compressor());
-    for name in id_fields {
-        let strategy = match &graph {
-            Some(graph) if name.as_ref() == crate::store::schema::COL_G => Arc::clone(graph),
-            _ => Arc::clone(&id),
-        };
-        builder = builder.with_field_writer(FieldPath::from_name(name), strategy);
+    if let Some(concurrency) = concurrency
+        && let Some(fields) = dtype.as_struct_fields_opt()
+    {
+        let strings = string_column_strategy(concurrency);
+        for name in fields
+            .names()
+            .iter()
+            .filter(|name| !id_fields.contains(name))
+        {
+            builder =
+                builder.with_field_writer(FieldPath::from_name(name.clone()), Arc::clone(&strings));
+        }
     }
     builder.build()
 }
 
-/// An id column's leaf pipeline: the per-column pipeline
+/// What a leaf pipeline compresses a column the dictionary step turns down
+/// with.
+#[derive(Clone, Copy)]
+enum Fallback {
+    /// Every scheme of the [`store_compressor`], as the stock pipeline does.
+    Stock,
+    /// The schemes a dictionary's codes compress with: integer dictionaries
+    /// left out.
+    AsCodes,
+}
+
+/// A column's leaf pipeline: the per-column pipeline
 /// `WriteStrategyBuilder::build` assembles (vortex-file 0.97, `strategy.rs`)
-/// step for step (repartition into 8 Ki-row blocks, zone statistics per block,
-/// dictionary encoding or its fallback, coalescing, compression, buffering,
-/// one flat leaf per chunk), with the coalescing target split in two:
-/// `codes_target` for the codes of a column that dictionary-encodes,
-/// `fallback_target` for a column that does not.
+/// step for step, all but the constant step it starts with: repartition into
+/// 8 Ki-row blocks, zone statistics per block, dictionary encoding or its
+/// `fallback`, coalescing into whole blocks of `codes_target` bytes (a
+/// dictionary's codes) or `fallback_target` (a column the dictionary step
+/// turns down), compression, buffering, one flat leaf per chunk. Every
+/// compression and the zone statistics take `concurrency` chunks at once,
+/// `None` Vortex's default of a chunk a core.
+fn leaf_pipeline(
+    codes_target: u64,
+    fallback_target: u64,
+    fallback: Fallback,
+    aggregate_fns: Option<Arc<[vortex_array::aggregate_fn::AggregateFnRef]>>,
+    concurrency: Option<NonZeroUsize>,
+) -> vortex_layout::layouts::repartition::RepartitionStrategy {
+    use vortex_btrblocks::SchemeExt as _;
+    use vortex_btrblocks::schemes::integer::IntDictScheme;
+    use vortex_layout::layouts::buffered::BufferedStrategy;
+    use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use vortex_layout::layouts::compressed::{CompressingStrategy, CompressorPlugin};
+    use vortex_layout::layouts::dict::writer::{DictLayoutOptions, DictStrategy};
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex_layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+    use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+    let compressor = store_compressor();
+    let flat = FlatLayoutStrategy::default();
+    // A dictionary's codes compress without integer dictionaries, left to
+    // the dictionary step, as the stock builder's do; zone tables and
+    // dictionary values with every scheme.
+    let codes_compressor: Arc<dyn CompressorPlugin> = Arc::new(
+        compressor
+            .clone()
+            .exclude_schemes([IntDictScheme.id()])
+            .build(),
+    );
+    let full_compressor: Arc<dyn CompressorPlugin> = Arc::new(compressor.build());
+    let fallback_compressor = match fallback {
+        Fallback::Stock => &full_compressor,
+        Fallback::AsCodes => &codes_compressor,
+    };
+    let at_concurrency = |strategy: CompressingStrategy| match concurrency {
+        Some(concurrency) => strategy.with_concurrency(concurrency.get()),
+        None => strategy,
+    };
+    // Coalesce to `target` bytes in whole blocks, then compress, buffer and
+    // write one flat leaf per chunk.
+    let coalescing = |target: u64, compressor: &Arc<dyn CompressorPlugin>| {
+        let chunked = ChunkedLayoutStrategy::new(flat.clone());
+        let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG);
+        RepartitionStrategy::new(
+            at_concurrency(CompressingStrategy::new(buffered, Arc::clone(compressor))),
+            RepartitionWriterOptions {
+                block_size_minimum: target,
+                block_len_multiple: ZONE_ROWS,
+                block_size_target: Some(target),
+                canonicalize: true,
+            },
+        )
+    };
+    // Zone tables and dictionary values, compressed whole.
+    let compress_then_flat = at_concurrency(CompressingStrategy::new(
+        flat.clone(),
+        Arc::clone(&full_compressor),
+    ));
+    let dict = DictStrategy::new(
+        coalescing(codes_target, &codes_compressor),
+        compress_then_flat.clone(),
+        coalescing(fallback_target, fallback_compressor),
+        // The stock builder probes a block's rows for the dictionary.
+        DictLayoutOptions {
+            probe_len: ZONE_ROWS,
+            ..Default::default()
+        },
+        full_compressor,
+    );
+    let mut zones = ZonedLayoutOptions {
+        block_size: NonZeroUsize::new(ZONE_ROWS).expect("a zone is not empty"),
+        aggregate_fns,
+        ..Default::default()
+    };
+    if let Some(concurrency) = concurrency {
+        zones.concurrency = concurrency;
+    }
+    RepartitionStrategy::new(
+        ZonedStrategy::new(dict, compress_then_flat, zones),
+        RepartitionWriterOptions {
+            block_size_minimum: 0,
+            block_len_multiple: ZONE_ROWS,
+            block_size_target: None,
+            canonicalize: false,
+        },
+    )
+}
+
+/// An id column's pipeline: the [`leaf_pipeline`], its coalescing target
+/// split in two, `codes_target` for the codes of a column that
+/// dictionary-encodes, `fallback_target` for a column that does not.
 ///
 /// Two stock steps are left out on purpose. A column with one value in every
 /// row (a triples-only store's graph column) is written as any other, not as
@@ -236,75 +370,30 @@ fn id_column_strategy(
     codes_target: u64,
     fallback_target: u64,
     aggregate_fns: Option<Arc<[vortex_array::aggregate_fn::AggregateFnRef]>>,
+    concurrency: Option<NonZeroUsize>,
 ) -> Arc<dyn vortex_layout::LayoutStrategy> {
-    use std::num::NonZeroUsize;
+    Arc::new(leaf_pipeline(
+        codes_target,
+        fallback_target,
+        Fallback::AsCodes,
+        aggregate_fns,
+        concurrency,
+    ))
+}
 
-    use vortex_btrblocks::SchemeExt as _;
-    use vortex_btrblocks::schemes::integer::IntDictScheme;
-    use vortex_layout::layouts::buffered::BufferedStrategy;
-    use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use vortex_layout::layouts::compressed::{CompressingStrategy, CompressorPlugin};
-    use vortex_layout::layouts::dict::writer::{DictLayoutOptions, DictStrategy};
+/// The pipeline of a column that is not an id column under a build's
+/// [`child_strategy`]: the stock one, a column of one value written as one
+/// constant leaf and every other through the [`leaf_pipeline`] at 1 MiB,
+/// `concurrency` chunks at once. Tests pin it to the stock pipeline's bytes,
+/// so a Vortex upgrade that changes that pipeline fails them.
+fn string_column_strategy(concurrency: NonZeroUsize) -> Arc<dyn vortex_layout::LayoutStrategy> {
+    use vortex_layout::layouts::constant::ConstantStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex_layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 
-    let compressor = store_compressor();
-    let flat = FlatLayoutStrategy::default();
-    // The data compressor leaves integer dictionaries to the dictionary
-    // step, as the stock builder's does.
-    let data_compressor: Arc<dyn CompressorPlugin> = Arc::new(
-        compressor
-            .clone()
-            .exclude_schemes([IntDictScheme.id()])
-            .build(),
-    );
-    // Coalesce to `target` bytes in whole blocks, then compress, buffer and
-    // write one flat leaf per chunk.
-    let coalescing = |target: u64| {
-        let chunked = ChunkedLayoutStrategy::new(flat.clone());
-        let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG);
-        RepartitionStrategy::new(
-            CompressingStrategy::new(buffered, Arc::clone(&data_compressor)),
-            RepartitionWriterOptions {
-                block_size_minimum: target,
-                block_len_multiple: ZONE_ROWS,
-                block_size_target: Some(target),
-                canonicalize: true,
-            },
-        )
-    };
-    // Zone tables and dictionary values, compressed whole.
-    let stats_compressor: Arc<dyn CompressorPlugin> = Arc::new(compressor.build());
-    let compress_then_flat = CompressingStrategy::new(flat.clone(), Arc::clone(&stats_compressor));
-    let dict = DictStrategy::new(
-        coalescing(codes_target),
-        compress_then_flat.clone(),
-        coalescing(fallback_target),
-        // The stock builder probes a block's rows for the dictionary.
-        DictLayoutOptions {
-            probe_len: ZONE_ROWS,
-            ..Default::default()
-        },
-        stats_compressor,
-    );
-    let zoned = ZonedStrategy::new(
-        dict,
-        compress_then_flat,
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(ZONE_ROWS).expect("a zone is not empty"),
-            aggregate_fns,
-            ..Default::default()
-        },
-    );
-    Arc::new(RepartitionStrategy::new(
-        zoned,
-        RepartitionWriterOptions {
-            block_size_minimum: 0,
-            block_len_multiple: ZONE_ROWS,
-            block_size_target: None,
-            canonicalize: false,
-        },
+    let pipeline = leaf_pipeline(ONE_MEG, ONE_MEG, Fallback::Stock, None, Some(concurrency));
+    Arc::new(ConstantStrategy::new(
+        pipeline,
+        FlatLayoutStrategy::default(),
     ))
 }
 
