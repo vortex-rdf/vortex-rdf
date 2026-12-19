@@ -23,9 +23,9 @@ fn keep_rows_tested(rec: &Recorder) -> u64 {
     keep_rows_read(rec) + zone_recorded(rec).iter().sum::<u64>()
 }
 
-/// The long graphs' stores by copy and by reference, on file and read into
-/// memory, beside their names. Keep the `TempDir`s alive for the stores'
-/// lifetime.
+/// The long graphs' stores of `indexes`, on file, read into memory and
+/// built in memory, beside their names. Keep the `TempDir`s alive for the
+/// stores' lifetime.
 async fn long_stores(
     indexes: &[IndexConfig],
 ) -> (Vec<tempfile::TempDir>, Vec<(String, VortexRdfStore)>) {
@@ -40,9 +40,26 @@ async fn long_stores(
             format!("{}/in memory", index.name()),
             VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
         ));
+        let quads = zone_quads(Graphs::Long);
+        stores.push((
+            format!("{}/built in memory", index.name()),
+            built_store(quads, LayoutStrategy::Dictionary, index.types()).await,
+        ));
         dirs.push(dir);
     }
     (dirs, stores)
+}
+
+/// The rows of `probe` on `store` are the general match's, as a kept
+/// probe answers them with zones on and off alike ([`kept_answers`]), and
+/// they number `count`.
+async fn answers_as_rows_do(what: &str, store: &VortexRdfStore, probe: &Probe, count: usize) {
+    let (answers, _) = zones_agree(what, || kept_answers(store, probe)).await;
+    let mut rows = answers.windows[3].clone();
+    rows.sort_unstable();
+    let general = sorted_rows(&store.run_probe(probe).await.unwrap()).await;
+    assert_eq!(rows, general, "{what}: the general match's rows");
+    assert_eq!(answers.count, count, "{what}: the count");
 }
 
 /// `? type ? ?` on `store`, kept by `keeps`.
@@ -89,6 +106,139 @@ async fn a_graph_keep_reads_only_the_zones_it_leaves_mixed() {
         let rec = Recorder::start();
         count().await;
         assert_eq!(keep_rows_read(&rec), RUN as u64, "{tag}: zones off");
+    }
+}
+
+/// The type run by reference with its object set listed (the listing
+/// forced to cost nothing) and a graph keep beside it: the listed run's ids
+/// are the type run's, the quad table's rows 40,000..80,000, at which the
+/// quad table's zones class the graph keep, so it reads only the rows in
+/// zones 4 and 7, as on the run itself; with zones off, every listed row.
+#[tokio::test]
+async fn a_keep_beside_a_listed_set_reads_only_its_mixed_zones() {
+    use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+    let (_dirs, stores) = long_stores(&[IndexConfig::Reference]).await;
+    for (tag, store) in &stores {
+        let taxon = code_of(store, "\"Taxon\"").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let keeps = vec![
+            (QuadColumn::O, Keep::set([taxon])),
+            (QuadColumn::G, Keep::set([g1])),
+        ];
+        let probe = type_probe(store, keeps).await;
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (counted, rec) = zones_agree(tag, count).await;
+        assert_eq!(counted, RUN / 2, "{tag}: graph 1's rows");
+        let listed = rec.rows(|e| match e {
+            Event::LocatedKeepListed(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(listed, RUN as u64, "{tag}: the set's rows listed");
+        assert_eq!(keep_rows_read(&rec), mixed, "{tag}: the mixed zones' rows");
+        drop(rec);
+        answers_as_rows_do(tag, store, &probe, RUN / 2).await;
+        let _off = ForcedZones::set(false);
+        let rec = Recorder::start();
+        count().await;
+        assert_eq!(keep_rows_read(&rec), RUN as u64, "{tag}: zones off");
+    }
+}
+
+/// Two keeps on the type run by reference, each read only in the zones
+/// that leave it mixed, at the rows the keeps before it left: the graph
+/// keep, of graph 2, reads the run's rows in zones 4 and 7 and drops zone
+/// 4's, all graph 1's, so the object range after it, which zone 4 alone
+/// leaves mixed, reads none. With zones off each reads every row the one
+/// before it left.
+#[tokio::test]
+async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
+    use crate::store::test_hooks::ForcedZones;
+
+    if !locate_enabled() {
+        return;
+    }
+    let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+    let (_dirs, stores) = long_stores(&[IndexConfig::Reference]).await;
+    for (tag, store) in &stores {
+        let taxon = code_of(store, "\"Taxon\"").await;
+        let g2 = code_of(store, "<http://example.org/g2>").await;
+        let keeps = vec![
+            (QuadColumn::G, Keep::set([g2])),
+            (QuadColumn::O, Keep::range(taxon..taxon + 1)),
+        ];
+        let probe = type_probe(store, keeps).await;
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (counted, rec) = zones_agree(tag, count).await;
+        assert_eq!(counted, RUN / 2, "{tag}: graph 2's rows");
+        assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
+        assert_eq!(
+            keep_rows_read(&rec),
+            mixed,
+            "{tag}: the graph keep's zones alone"
+        );
+        drop(rec);
+        answers_as_rows_do(tag, store, &probe, RUN / 2).await;
+        let _off = ForcedZones::set(false);
+        let rec = Recorder::start();
+        count().await;
+        let read = (RUN + RUN / 2) as u64;
+        assert_eq!(keep_rows_read(&rec), read, "{tag}: zones off");
+    }
+}
+
+/// A probe with more keeps than a zone class has bits for, 28 past the
+/// checks': none is classed by zones, and each is tested at every row the
+/// keeps before it left, the last, which alone narrows the run, included.
+/// By copy the keeps are on subjects, which the run tests; by reference on
+/// objects, as a reference run leaves a subject range to the general match,
+/// which searches it.
+#[tokio::test]
+async fn keeps_past_a_class_bits_are_each_tested() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy, IndexConfig::Reference]).await;
+    for (tag, store) in &stores {
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        // A keep every row of the run passes, which the column's whole
+        // bounds leave unsettled.
+        let every = match tag.starts_with("copy") {
+            true => {
+                let first = code_of(store, "<http://example.org/s00000>").await;
+                let last = format!("<http://example.org/s{:05}>", RUN - 1);
+                let last = code_of(store, &last).await;
+                (QuadColumn::S, Keep::range(first..last + 1))
+            }
+            false => {
+                let taxon = code_of(store, "\"Taxon\"").await;
+                (QuadColumn::O, Keep::range(taxon..taxon + 1))
+            }
+        };
+        let mut keeps = vec![every; 29];
+        keeps.push((QuadColumn::G, Keep::set([g1])));
+        let probe = type_probe(store, keeps).await;
+        let what = format!("{tag}: 30 keeps");
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (counted, rec) = zones_agree(&what, count).await;
+        assert_eq!(counted, RUN / 2, "{what}");
+        assert_eq!(
+            rec.count(&Event::ProbeLocated),
+            1,
+            "{what}: the run answers"
+        );
+        assert_eq!(
+            keep_rows_read(&rec),
+            30 * RUN as u64,
+            "{what}: every keep at every row"
+        );
+        drop(rec);
+        answers_as_rows_do(&what, store, &probe, RUN / 2).await;
     }
 }
 
