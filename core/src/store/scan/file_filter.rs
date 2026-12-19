@@ -42,10 +42,18 @@ fn split_bounds(selection: &RowSelection, row_count: u64) -> (Selection, Range<u
     }
 }
 
-/// The starting mask for one file split: the rows `selection` covers within
-/// `range`, split-relative (one bit per row of `range`).
-pub(super) fn split_start_mask(mask_selection: &Selection, range: &Range<u64>) -> Mask {
-    mask_selection.row_mask(range).mask().clone()
+/// Each of `ranges` (inside the selection's split ranges,
+/// [`selection_split_ranges`]) beside its starting mask: the rows
+/// `mask_selection` covers within it, split-relative (one bit per row of
+/// the range).
+pub(super) fn split_starts(
+    mask_selection: &Selection,
+    ranges: Vec<Range<u64>>,
+) -> Vec<(Mask, Range<u64>)> {
+    ranges
+        .into_iter()
+        .map(|range| (mask_selection.row_mask(&range).mask().clone(), range))
+        .collect()
 }
 
 /// `filter`'s top-level ANDed conditions (the struct layout prunes one
@@ -336,13 +344,14 @@ pub(super) fn cut_into_pieces(want: usize) -> bool {
     want < FIRST_PIECE_ROWS
 }
 
-/// The filter tasks over `ranges` (each inside one of the selection's split
-/// ranges, [`selection_split_ranges`], whose `mask_selection` narrows them),
-/// in order: each evaluates `filter` over its range (zone-map pruning first,
-/// then the conjuncts) and answers the range-relative surviving mask with
-/// its range. The prelude of
-/// [`kept_file_rows`](super::file_keeps::kept_file_rows), [`map_filter_splits`] and
-/// [`fold_filter_splits_ordered`], which differ in how they drive the tasks.
+/// The filter tasks over `starts`, each a range (inside one of the
+/// selection's split ranges, [`selection_split_ranges`]) beside the rows of
+/// it to evaluate ([`split_starts`]), in order: each evaluates `filter` over
+/// those rows (zone-map pruning first, then the conjuncts) and answers the
+/// range-relative surviving mask with its range. The prelude of
+/// [`kept_file_rows`](super::file_keeps::kept_file_rows),
+/// [`map_filter_splits`] and [`fold_filter_splits_ordered`], which differ in
+/// how they drive the tasks.
 ///
 /// The ranges are owned before the task futures are built: an iterator
 /// borrowing the memoized splits across the awaits trips rustc's
@@ -350,8 +359,7 @@ pub(super) fn cut_into_pieces(want: usize) -> bool {
 pub(super) fn filter_split_tasks(
     file: &NativeStoreFile,
     filter: &PushedFilter,
-    mask_selection: &Selection,
-    ranges: Vec<Range<u64>>,
+    starts: Vec<(Mask, Range<u64>)>,
 ) -> Result<Vec<SplitTask>> {
     // The cached layout reader tree, shared by every split task, so the
     // zone-map stats are looked up once.
@@ -361,13 +369,12 @@ pub(super) fn filter_split_tasks(
         bound_conjuncts(file, reader.as_ref(), filter.expr()).collect::<Result<_>>()?,
     ));
     let every_row = Arc::new(every_row_step(file, filter));
-    Ok(ranges
+    Ok(starts
         .into_iter()
-        .map(|range| {
+        .map(|(start_mask, range)| {
             let reader = Arc::clone(&reader);
             let order = Arc::clone(&order);
             let every_row = Arc::clone(&every_row);
-            let start_mask = split_start_mask(mask_selection, &range);
             async move {
                 observe!(SplitEvaluated);
                 let mask = evaluate_filter_split(
@@ -397,7 +404,7 @@ pub(crate) fn split_filter_tasks(
     selection: &RowSelection,
 ) -> Result<Vec<SplitTask>> {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
-    filter_split_tasks(file, filter, &mask_selection, ranges)
+    filter_split_tasks(file, filter, split_starts(&mask_selection, ranges))
 }
 
 /// The natural file splits `selection` touches, each clamped to its bounds,
@@ -443,7 +450,7 @@ where
 {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
     let splits = ranges.len();
-    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges)?;
+    let tasks = filter_split_tasks(file, filter, split_starts(&mask_selection, ranges))?;
     let concurrency = split_window();
     let mut results = match ScanDriver::for_filter_evaluation(splits) {
         ScanDriver::Inline => stream::iter(tasks)
@@ -491,7 +498,7 @@ where
         ranges.into_iter().enumerate().collect()
     };
     let (split_of, ranges): (Vec<usize>, Vec<Range<u64>>) = pieces.into_iter().unzip();
-    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges)?;
+    let tasks = filter_split_tasks(file, filter, split_starts(&mask_selection, ranges))?;
     let lookahead = available_parallelism().max(2);
     let mut results = match ScanDriver::for_row_scan(splits) {
         ScanDriver::Inline => stream::iter(tasks).buffered(lookahead).left_stream(),

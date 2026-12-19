@@ -20,7 +20,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_filter::{
     SplitTask, cut_into_pieces, filter_split_tasks, push_kept_ids, selection_split_ranges,
-    split_slices, split_start_mask,
+    split_slices, split_starts,
 };
 use crate::store::scan::file_scans::{ScanDriver, split_window};
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
@@ -43,30 +43,31 @@ pub(crate) struct KeptColumn {
     pub(crate) zones: Option<ZoneSet>,
 }
 
-/// The rows of `selection` (exact) that `filter` keeps, every one of them
-/// when there is none, whose value in each column of `tests` passes its
-/// test, as ascending row ids: the first `reach` of them, every one for
-/// `usize::MAX`. One pass, split by split: each split evaluates the filter
-/// ([`evaluate_filter_split`](super::file_filter::evaluate_filter_split):
-/// zone pruning, then its conjuncts), then reads each tested column in turn
-/// at the rows left so far and tests them, mapping the result back onto the
-/// split by rank, so a column is read only where the filter and the tests
-/// before it kept rows, and no id list of the filter's own matches is built.
-/// A column with zone checks reads no row of a zone they settle
-/// ([`kept_in_split`]). The tests run on the values, never as expressions
-/// bound into the file's readers. The splits answer in file order, their
-/// evaluations spawned onto the runtime's workers from two up, as
-/// [`map_filter_splits`](super::file_filter::map_filter_splits) spawns its
-/// own, [`split_window`] in flight. Without a reach every split is
-/// evaluated. With one, the pass stops at the split that brings the kept
-/// rows to `reach`, as the early-exit fold
+/// The rows of `selection` (exact) that `filter` keeps, every one of them when
+/// there is none, whose value in each column of `tests` passes its test, as
+/// ascending row ids: the first `reach` of them, every one for `usize::MAX`.
+/// One pass, split by split: each split evaluates the filter
+/// ([`evaluate_filter_split`](super::file_filter::evaluate_filter_split): zone
+/// pruning, then its conjuncts) over the rows the tests' zone checks leave
+/// ([`left_by_zones`]), a split they leave none of not evaluated, then reads
+/// each tested column in turn at the rows left so far and tests them, mapping
+/// the result back onto the split by rank, so a column is read only where the
+/// filter and the tests before it kept rows, and no id list of the filter's own
+/// matches is built. A column with zone checks reads no row of a zone they
+/// settle ([`kept_in_split`]). The tests run on the values, never as
+/// expressions bound into the file's readers. The splits answer in file order,
+/// their evaluations spawned onto the runtime's workers from two up, as
+/// [`map_filter_splits`](super::file_filter::map_filter_splits) spawns its own,
+/// [`split_window`] in flight. Without a reach every split is evaluated. With
+/// one, the pass stops at the split that brings the kept rows to `reach`, as
+/// the early-exit fold
 /// [`fold_filter_splits_ordered`](super::file_filter::fold_filter_splits_ordered)
-/// does, evaluated in [`growing_pieces`] where the first piece alone could
-/// hold them ([`cut_into_pieces`]); it starts with as many in flight as the
-/// workers run at once and doubles them after each split that leaves it
-/// short, up to the whole pass's window ([`ramped_splits`]), so it reads
-/// little past the split it stops at, and a pass its rows never fill runs as
-/// fast as the whole pass. A reach of no row reads nothing.
+/// does, evaluated in [`growing_pieces`] where the first piece alone could hold
+/// them ([`cut_into_pieces`]); it starts with as many in flight as the workers
+/// run at once and doubles them after each split that leaves it short, up to
+/// the whole pass's window ([`ramped_splits`]), so it reads little past the
+/// split it stops at, and a pass its rows never fill runs as fast as the whole
+/// pass. A reach of no row reads nothing.
 pub(crate) async fn kept_file_rows(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
@@ -86,14 +87,12 @@ pub(crate) async fn kept_file_rows(
     } else {
         ranges
     };
+    let starts = split_starts(&mask_selection, ranges);
     let tasks = match filter {
-        Some(filter) => filter_split_tasks(file, filter, &mask_selection, ranges)?,
-        None => ranges
+        Some(filter) => filter_split_tasks(file, filter, left_by_zones(starts, tests))?,
+        None => starts
             .into_iter()
-            .map(|range| {
-                let mask = split_start_mask(&mask_selection, &range);
-                future::ready(Ok((mask, range))).boxed()
-            })
+            .map(|start| future::ready(Ok(start)).boxed())
             .collect(),
     };
     let reader = file.layout_reader()?;
@@ -154,6 +153,35 @@ pub(crate) async fn kept_file_rows(
     }
     ids.truncate(reach);
     Ok(ids)
+}
+
+/// `starts`, each a split's range beside the rows of it the pass reads,
+/// without the rows of the zones a column of `tests` rules out, holding
+/// none of the codes its test admits ([`ZoneSet::runs_left`]), and without
+/// the ranges left with none: a filter evaluated over them then reads no row
+/// a test would drop unread ([`kept_in_split`]).
+fn left_by_zones(starts: Vec<(Mask, Range<u64>)>, tests: &[KeptColumn]) -> Vec<(Mask, Range<u64>)> {
+    let sets: Vec<&ZoneSet> = tests
+        .iter()
+        .filter_map(|kept| kept.zones.as_ref())
+        .collect();
+    if sets.is_empty() {
+        return starts;
+    }
+    starts
+        .into_iter()
+        .filter_map(|(mask, range)| {
+            let Some(left) = ZoneSet::runs_left(sets.iter().copied(), range.clone()) else {
+                return Some((mask, range));
+            };
+            if left.is_empty() {
+                return None;
+            }
+            let left = Mask::from_slices(mask.len(), split_slices(&left, &range));
+            let mask = mask.bitand(&left);
+            (!mask.all_false()).then_some((mask, range))
+        })
+        .collect()
 }
 
 /// The rows of `mask`, over split `range`, whose value in the column

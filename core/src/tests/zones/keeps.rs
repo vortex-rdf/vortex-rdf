@@ -279,18 +279,26 @@ async fn a_file_without_zone_maps_tests_every_row() {
     }
 }
 
-/// A keep on a view whose compare is left pending drops the zones its codes
-/// rule out from the rows the compare still has to compare, before the
-/// compare runs, in memory: objects 2 and 3 fill zone 1, so the predicate's
-/// compare reads that zone alone, zones on and off (the bounds alone rule
-/// the other zones out), and the rows are those both admit.
+/// The rows a view's pending condition was read over, as `rec` saw them:
+/// those an in-memory compare compared, and those a file filter evaluated
+/// in each split, after pruning.
+fn condition_rows(rec: &Recorder) -> u64 {
+    rec.rows(|e| match e {
+        Event::ResidualCompared(rows) | Event::SplitFilterRows(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// A keep on a view whose condition is left pending drops the zones its
+/// codes rule out from the rows the condition still has to read, before it
+/// runs, in every residency: objects 2 and 3 fill zone 1, so the
+/// predicate's compare in memory, and its filter on file, read that zone
+/// alone, zones on and off (the bounds alone rule the other zones out), and
+/// the rows are those both admit.
 #[tokio::test]
-async fn a_keep_rules_out_zones_before_a_pending_compare() {
+async fn a_keep_rules_out_zones_before_a_pending_condition() {
     let (_dir, stores) = zoned_stores().await;
-    for (residency, store) in stores
-        .iter()
-        .filter(|(residency, _)| *residency != "on file")
-    {
+    for (residency, store) in &stores {
         let all = row_list(store).await;
         let keep = objects(store, &[2, 3]).await;
         let both = [
@@ -303,24 +311,22 @@ async fn a_keep_rules_out_zones_before_a_pending_compare() {
             let view = matched_view(store, None, Some(&iri("p0")), None, None).await;
             let rec = Recorder::start();
             let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
-            let compared: u64 = compared_rows(&rec).iter().sum();
-            assert_eq!(compared, ZONE_ROWS as u64, "{what}: zone 1 alone compared");
             assert_eq!(row_list(&kept).await, admitted(&all, &both), "{what}: rows");
+            let read = condition_rows(&rec);
+            assert_eq!(read, ZONE_ROWS as u64, "{what}: zone 1 alone read");
         }
     }
 }
 
-/// A window over a probe whose keep is passed over a compare left pending,
-/// and a capped count of it, walk only the rows the keep's zones leave, in
-/// memory: objects 2 and 3 fill zone 1, so ten rows compare that zone
-/// alone, zones on and off, and are the whole kept match's first ten.
+/// A window over a probe whose keep is passed over a condition left
+/// pending, and a capped count of it, read the condition only over the rows
+/// the keep's zones leave, in every residency: objects 2 and 3 fill zone 1,
+/// so ten rows read that zone alone, zones on and off, and are the whole
+/// kept match's first ten.
 #[tokio::test]
-async fn a_kept_window_compares_only_the_zones_its_keeps_leave() {
+async fn a_kept_window_reads_only_the_zones_its_keeps_leave() {
     let (_dir, stores) = zoned_stores().await;
-    for (residency, store) in stores
-        .iter()
-        .filter(|(residency, _)| *residency != "on file")
-    {
+    for (residency, store) in &stores {
         let all = row_list(store).await;
         let keep = objects(store, &[2, 3]).await;
         let whole = admitted(
@@ -338,12 +344,12 @@ async fn a_kept_window_compares_only_the_zones_its_keeps_leave() {
             let _zones = ForcedZones::set(zones);
             let rec = Recorder::start();
             assert_eq!(probe_rows(store, &ten).await, whole[..10], "{what}: rows");
-            let compared: u64 = compared_rows(&rec).iter().sum();
-            assert_eq!(compared, ZONE_ROWS as u64, "{what}: zone 1 alone compared");
+            let read = condition_rows(&rec);
+            assert_eq!(read, ZONE_ROWS as u64, "{what}: zone 1 alone read");
             let rec = Recorder::start();
             assert_eq!(store.count_probe(&ten).await.unwrap(), 10, "{what}: count");
-            let compared: u64 = compared_rows(&rec).iter().sum();
-            assert_eq!(compared, ZONE_ROWS as u64, "{what}: count compared");
+            let read = condition_rows(&rec);
+            assert_eq!(read, ZONE_ROWS as u64, "{what}: count read");
         }
     }
 }
