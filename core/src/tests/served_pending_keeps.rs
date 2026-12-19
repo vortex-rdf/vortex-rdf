@@ -5,8 +5,8 @@
 //! an unserved view's does (`pending_keeps.rs`), and a window or capped
 //! count runs it in the index's order only as far as it reaches; a lookup
 //! runs when called. Every read gives the rows the keeps admit, in the
-//! index's order, in every residency, over a whole run and over a run bound
-//! to a graph.
+//! index's order, in every residency, over runs of `index:posg` and
+//! `index:ospg`, whole and bound to a graph.
 
 use super::kept_passes::admitted;
 use super::*;
@@ -75,18 +75,54 @@ enum Run {
     /// `(? p0 ? g1)`: the run's rows in `g1`, its graph checked (in memory)
     /// or filtered (on file) only as a read needs.
     InG1,
+    /// `(? p0 "o0" ?)`: the run's rows of one object, which `index:posg`
+    /// sorts by subject.
+    P0O0,
+    /// `(? p0 "o0" g1)`: those rows in `g1`.
+    P0O0InG1,
+    /// `(? ? "o0" ?)`: every predicate's rows of one object, which
+    /// `index:ospg` serves sorted by subject.
+    O0,
+    /// `(? ? "o0" g1)`: those rows in `g1`.
+    O0InG1,
 }
 
 impl Run {
-    const ALL: [Run; 2] = [Run::Whole, Run::InG1];
+    /// The runs of `p0`, each longer than a pass's first piece.
+    const P0: [Run; 2] = [Run::Whole, Run::InG1];
+    /// Every run: those of `p0`, and of one object on either index, each
+    /// whole and in `g1`.
+    const ALL: [Run; 6] = [
+        Run::Whole,
+        Run::InG1,
+        Run::P0O0,
+        Run::P0O0InG1,
+        Run::O0,
+        Run::O0InG1,
+    ];
+
+    /// The index that serves this run.
+    fn component(self) -> &'static str {
+        match self {
+            Run::O0 | Run::O0InG1 => "index:ospg",
+            _ => "index:posg",
+        }
+    }
 
     /// This run of `store`, matched afresh.
     async fn view(self, store: &VortexRdfStore) -> VortexRdfStore {
-        let graph = match self {
-            Run::Whole => None,
-            Run::InG1 => Some(GraphName::NamedNode(iri("g1"))),
+        let p0 = iri("p0");
+        let o0 = plain_literal("o0");
+        let g1 = GraphName::NamedNode(iri("g1"));
+        let (predicate, object, graph) = match self {
+            Run::Whole => (Some(&p0), None, None),
+            Run::InG1 => (Some(&p0), None, Some(&g1)),
+            Run::P0O0 => (Some(&p0), Some(&o0), None),
+            Run::P0O0InG1 => (Some(&p0), Some(&o0), Some(&g1)),
+            Run::O0 => (None, Some(&o0), None),
+            Run::O0InG1 => (None, Some(&o0), Some(&g1)),
         };
-        matched_view(store, None, Some(&iri("p0")), None, graph.as_ref()).await
+        matched_view(store, None, predicate, object, graph).await
     }
 
     /// This run's rows in `store`, in the index's order: those of a view
@@ -103,10 +139,14 @@ fn subjects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
 }
 
 /// The keeps of `run`'s `rows` (in the index's order) that only a pass
-/// answers, each beside its name: on the whole run, two of its graphs; on
-/// either, a subject range, 200 subjects (more than a location of the run's
-/// rows costs less than the pass for: 200 × 256 > RUN + 8,192), and two
-/// passes.
+/// answers, each beside its name. A run of `p0` is sorted by object first:
+/// a subject range is passed on it, and on the whole run graphs, kept once
+/// or twice (two keeps waiting on one column). A run of one object is
+/// sorted by subject, which a range is searched on: graphs are passed on it
+/// while its graph is free, kept once or twice, and one predicate where
+/// `index:ospg` serves it. 200 subjects are passed on every run: more than
+/// a lookup of a run's rows costs less than the pass for
+/// (200 × 256 > RUN + 8,192).
 fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
     let subjects = subjects_of(rows);
     let range = (
@@ -123,20 +163,39 @@ fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadC
                 .copied(),
         ),
     );
+    let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
+    let other_graphs = (QuadColumn::G, Keep::set([rows[1][3], rows[2][3]]));
+    let predicate = (QuadColumn::P, Keep::set([rows[1][1]]));
     match run {
-        Run::Whole => {
-            let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
-            vec![
-                ("two graphs", vec![graphs.clone()]),
-                ("a subject range", vec![range.clone()]),
-                ("200 subjects", vec![many]),
-                ("two passes", vec![graphs, range]),
-            ]
-        }
+        Run::Whole => vec![
+            ("two graphs", vec![graphs.clone()]),
+            ("two graph keeps", vec![graphs.clone(), other_graphs]),
+            ("a subject range", vec![range.clone()]),
+            ("200 subjects", vec![many]),
+            ("two passes", vec![graphs, range]),
+        ],
         Run::InG1 => vec![
             ("a subject range", vec![range.clone()]),
             ("200 subjects", vec![many.clone()]),
             ("two passes", vec![range, many]),
+        ],
+        Run::P0O0 => vec![
+            ("two graphs", vec![graphs.clone()]),
+            ("two graph keeps", vec![graphs, other_graphs]),
+            ("200 subjects", vec![many]),
+        ],
+        Run::P0O0InG1 => vec![("200 subjects", vec![many])],
+        Run::O0 => vec![
+            ("two graphs", vec![graphs.clone()]),
+            ("two graph keeps", vec![graphs.clone(), other_graphs]),
+            ("one predicate", vec![predicate.clone()]),
+            ("200 subjects", vec![many]),
+            ("two passes", vec![graphs, predicate]),
+        ],
+        Run::O0InG1 => vec![
+            ("one predicate", vec![predicate.clone()]),
+            ("200 subjects", vec![many.clone()]),
+            ("two passes", vec![predicate, many]),
         ],
     }
 }
@@ -173,10 +232,12 @@ fn slice_of(rows: &[[TermCode; 4]], offset: usize, limit: usize) -> Vec<[TermCod
 
 /// A served view's keep that only a pass answers waits: none of the view's
 /// rows is tested, its graph checked or its run located, and the view
-/// stays served; its rows, once read, are those the keeps admit, in the
-/// index's order.
+/// stays served, by either index; its rows, once read, are those the keeps
+/// admit, in the index's order.
 #[tokio::test]
 async fn a_served_pass_keep_waits() {
+    // Zone maps on: an in-memory run bound to a graph is served only so.
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
     let (_dir, stores) = served_keep_stores().await;
     for (residency, store) in &stores {
         for run in Run::ALL {
@@ -184,11 +245,12 @@ async fn a_served_pass_keep_waits() {
             for (case, keeps) in pass_cases(run, &rows) {
                 let what = format!("{residency}, {run:?}, {case}");
                 let view = run.view(store).await;
+                assert_eq!(served_component(&view), Some(run.component()), "{what}");
                 let rec = Recorder::start();
                 let kept = view.keep_many(&keeps).await.unwrap();
                 assert_eq!(rec.count(&Event::KeepPending), keeps.len(), "{what}");
                 assert_eq!(rec.count_where(reads_rows), 0, "{what}: no row read");
-                assert_eq!(served_component(&kept), Some("index:posg"), "{what}");
+                assert_eq!(served_component(&kept), Some(run.component()), "{what}");
                 assert_eq!(row_list(&kept).await, admitted(&rows, &keeps), "{what}");
             }
         }
@@ -253,6 +315,40 @@ async fn served_lookups_run_when_called() {
             admitted(&base_rows, &few),
             "{residency}: located, in base order"
         );
+    }
+}
+
+/// On a run of one object, which either index sorts by subject, a keep a
+/// lookup answers runs when called, the view staying served: a subject
+/// range is searched, whole or in one graph, and the pinned object keeps
+/// the view as it is.
+#[tokio::test]
+async fn lookups_on_runs_of_one_object_run_when_called() {
+    // Zone maps on: an in-memory run bound to a graph is served only so.
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        for run in [Run::P0O0, Run::P0O0InG1, Run::O0, Run::O0InG1] {
+            let what = format!("{residency}, {run:?}");
+            let rows = run.rows(store).await;
+            let subjects = subjects_of(&rows);
+            let at = |eighths: usize| subjects[subjects.len() * eighths / 8];
+            let range = vec![(QuadColumn::S, Keep::range(at(1)..at(5)))];
+            let rec = Recorder::start();
+            let searched = run.view(store).await.keep_many(&range).await.unwrap();
+            let searches = rec.count_where(|e| matches!(e, Event::ServedKeepSearched(_)));
+            assert_eq!(searches, 1, "{what}: searched");
+            assert_eq!(rec.count(&Event::KeepPending), 0, "{what}");
+            assert_eq!(served_component(&searched), Some(run.component()), "{what}");
+            assert_eq!(row_list(&searched).await, admitted(&rows, &range), "{what}");
+
+            let object = vec![(QuadColumn::O, Keep::set([rows[0][2]]))];
+            let rec = Recorder::start();
+            let pinned = run.view(store).await.keep_many(&object).await.unwrap();
+            assert_eq!(rec.count(&Event::ServedKeepPinned), 1, "{what}: pinned");
+            assert_eq!(rec.count(&Event::KeepPending), 0, "{what}: pinned");
+            assert_eq!(row_list(&pinned).await, rows, "{what}: pinned");
+        }
     }
 }
 
@@ -614,9 +710,9 @@ async fn a_capped_count_of_a_kept_served_view_stops_at_its_cap() {
 
 /// Windows and capped counts of a served view pass keeps wait on answer as
 /// slices and counts of its kept rows, each read a fresh kept view's first:
-/// in every residency, over the whole run and over its rows in one graph
-/// (in memory its graph check's matches walked as far as a read reaches),
-/// for every pass case, with zone maps on and off.
+/// in every residency, over every run, whole and in one graph (in memory
+/// its graph check's matches walked as far as a read reaches), for every
+/// pass case, with zone maps on and off.
 #[tokio::test]
 async fn windows_and_counts_of_kept_served_views_answer_as_slices() {
     // With zone maps off an in-memory run bound to a graph is not served
@@ -762,10 +858,9 @@ impl Cut {
 
 /// Windows and capped counts of a served view cut before its pass keeps
 /// wait answer as slices and counts of its kept rows, and a window's base
-/// row ids name those rows: in every residency, over the whole run and its
-/// rows in one graph, a window, a kept window (its rows listed) and an
-/// object set's runs, each wider than a pass's first piece, with zone maps
-/// on and off.
+/// row ids name those rows: in every residency, over the runs of `p0`, a
+/// window, a kept window (its rows listed) and an object set's runs, each
+/// wider than a pass's first piece, with zone maps on and off.
 #[tokio::test]
 async fn windows_and_counts_of_cut_kept_served_views_answer_as_slices() {
     // With zone maps off an in-memory run bound to a graph is not served,
@@ -775,7 +870,7 @@ async fn windows_and_counts_of_cut_kept_served_views_answer_as_slices() {
         let (_dir, stores) = served_keep_stores().await;
         for (residency, store) in &stores {
             let residency = format!("{residency}, zones {zones}");
-            for run in Run::ALL {
+            for run in Run::P0 {
                 let rows = run.rows(store).await;
                 let served = served_component(&run.view(store).await);
                 for cut in Cut::ALL {
