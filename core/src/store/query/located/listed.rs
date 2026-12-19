@@ -69,6 +69,9 @@ impl LocatedRun {
         reach: usize,
     ) -> Result<Option<usize>> {
         let (rows, run) = (self.len(), self.positions());
+        // The rows the window's test reads at least, and a read of every
+        // row's.
+        let (first, every) = (self.first_block(reach), self.first_block(usize::MAX));
         let RunTable::Reference { rid, quads, table } = &self.table else {
             return Ok(None);
         };
@@ -76,10 +79,10 @@ impl LocatedRun {
             let Keep::Set(codes) = set else {
                 continue;
             };
-            let now = listing_pays(codes.len(), 0, 0, rows, reach);
+            let now = listing_pays(codes.len(), 0, 0, rows, reach, first);
             let later = reach != usize::MAX
                 && self.relisting.is_none()
-                && listing_pays(codes.len(), 0, 0, rows, usize::MAX);
+                && listing_pays(codes.len(), 0, 0, rows, usize::MAX, every);
             if !now && !later {
                 continue;
             }
@@ -89,7 +92,8 @@ impl LocatedRun {
             // Boxed: its searches and reads would otherwise enlarge every
             // keep's future, a sorted run's too.
             if now
-                && let Some((runs, listed)) = Box::pin(searched_runs(&listing, rows, reach)).await?
+                && let Some((runs, listed)) =
+                    Box::pin(searched_runs(&listing, rows, reach, first)).await?
             {
                 let ids = Box::pin(listed_ids(&listing.index[1], &runs, listed)).await?;
                 let reference = (rid, quads, *table);
@@ -125,6 +129,7 @@ impl LocatedRun {
     /// [`relisted`](Self::relisted) of a run with a set to list.
     async fn relist(&mut self, at: u64) -> Result<bool> {
         let (rows, run) = (self.len(), self.positions());
+        let every = self.first_block(usize::MAX);
         let (RunTable::Reference { rid, quads, table }, Some(listing)) =
             (&self.table, &mut self.relisting)
         else {
@@ -134,7 +139,7 @@ impl LocatedRun {
         let searched = match listing.searched.take() {
             Some(searched) => searched,
             None if !relisting_pays(codes, None, at, rows) => return Ok(false),
-            None => match searched_runs(listing, rows - at, usize::MAX).await? {
+            None => match searched_runs(listing, rows - at, usize::MAX, every).await? {
                 Some(searched) => searched,
                 None => {
                     self.relisting = None;
@@ -186,15 +191,16 @@ impl Relisting {
 
 /// The runs `listing`'s codes (ascending) hold in its index's `val`, each
 /// searched once, and the rows they list between them, for a run of `rows`
-/// rows and a window reaching `reach` of its matches: weighed after each
-/// search ([`listing_pays`]), so a long run ends the listing at its own
-/// search. `None` where the listing costs more than the run's test, lists
-/// more rows than a checked run reads ([`gap_rows`]), or a file chunk
-/// declines a search.
+/// rows whose test reads `first` rows at least and a window reaching
+/// `reach` of its matches: weighed after each search ([`listing_pays`]), so
+/// a long run ends the listing at its own search. `None` where the listing
+/// costs more than the run's test, lists more rows than a checked run reads
+/// ([`gap_rows`]), or a file chunk declines a search.
 async fn searched_runs(
     listing: &Relisting,
     rows: u64,
     reach: usize,
+    first: u64,
 ) -> Result<Option<(Vec<Range<u64>>, u64)>> {
     let (codes, [val, _]) = (&listing.codes, &listing.index);
     let mut runs = Vec::with_capacity(codes.len());
@@ -207,7 +213,7 @@ async fn searched_runs(
             return Ok(None);
         };
         listed += run.end - run.start;
-        if listed > gap_rows() || !listing_pays(codes.len(), searched, listed, rows, reach) {
+        if listed > gap_rows() || !listing_pays(codes.len(), searched, listed, rows, reach, first) {
             return Ok(None);
         }
         if !run.is_empty() {

@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L912) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L953) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -409,7 +409,7 @@ run it located when the probed component keeps a zone map of its graph
 column ([`graph_zones`](../core/src/store/indexes/components.rs#L316): the
 Dictionary layout's components, built or loaded). The run's rows are
 contiguous in the component, so the component's own `g` column decides them
-a zone at a time ([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L39))
+a zone at a time ([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L40))
 instead of stage 3 comparing the graph at the base rows the run lists:
 
 - a zone whose bounds or recorded graphs rule the graph out is skipped, and
@@ -422,8 +422,10 @@ instead of stage 3 comparing the graph at the base rows the run lists:
 The resolution marks the graph resolved with its keys (`ResolvedRoles`), so
 stage 3 has nothing left to compare it on, and the run's ids are its matching
 rows: a count adds the zones' counts and decodes no id; a window of a run
-whose ids ascend (by reference) counts the zones before it and reads only the
-zones it spans; a capped count (an ASK) stops at the zone that meets its cap.
+whose ids ascend (by reference) skips the zones before it by their counts and
+reads the rest in growing runs of zones until it fills, as a window of a
+compare left pending does ([§6.3](#63-residual-column-filtering)); a capped
+count (an ASK) stops at the zone that meets its cap.
 A run whose ids follow its copy's order (by copy) is checked only when the
 view reaches every match (a count, a read of every row, a window with no
 limit, keeps); a window with a limit or a capped count leaves the graph to
@@ -433,7 +435,7 @@ finding every match first. A view read row by row (`match_pattern`:
 serve plan over the run with its check still pending, shared with the view's
 pending ids, so the match tests no row. A count adds the zones' counts; a
 window, in the component's order, checks only the zones up to its last row
-([`window_span`](../core/src/store/indexes/graph_check.rs#L132)); the first
+([`window_span`](../core/src/store/indexes/graph_check.rs#L133)); the first
 partition, keep or read of every row finds the run's matching rows once, for
 the plan and the ids alike: their positions in the component beside their row
 ids (one range of the component when they are contiguous), read in the
@@ -480,7 +482,7 @@ keeps its exact smallest and largest code
 its column's bounds leaves the selection no row; bounds that are both the
 code drop the equality from the compare; with no equality left the
 selection is the answer, compared nowhere
-([`ask_statistics`](../core/src/store/scan/residual.rs#L86)). The rule for
+([`ask_statistics`](../core/src/store/scan/residual.rs#L88)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
 ([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L317)): it refutes where
@@ -501,7 +503,7 @@ that compresses a build's codes or read from the zone tables of the file a
 store is loaded from (`from_file_in_memory`, `from_bytes`), so no query pays
 for them. A base without them (the string layouts) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
-equalities left ([`Classes`](../core/src/store/scan/residual.rs#L153),
+equalities left ([`Classes`](../core/src/store/scan/residual.rs#L155),
 [`ColumnZones::eq_holds`](../core/src/zone_stats/zone_map.rs#L194)): "none"
 where a code lies outside a zone's bounds or the zone's recorded graphs lack
 it, "all" where every bound column's zone bounds are its code, mixed
@@ -509,7 +511,7 @@ otherwise (a test pins the classes to Vortex's falsifier on each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L510)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L549)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -521,7 +523,7 @@ residual over every row decodes them once for all its runs. A residual left
 pending (below) keeps its classes, and counts and windows by them.
 
 With zones off (`VORTEX_RDF_ZONES=0`) only the bounds are read
-([`unasked_classes`](../core/src/store/scan/residual.rs#L119)): past a zone's
+([`unasked_classes`](../core/src/store/scan/residual.rs#L121)): past a zone's
 rows, the zones whose bounds leave a code out are skipped and the rest
 compared, adjacent ones as one run, no zone taken whole and none counted
 from a record or an encoding. A code most zones may hold (a predicate or
@@ -561,11 +563,11 @@ struct canonicalization — are exactly the per-call cost the gate avoids.
 
 **Left pending until a read needs it.** A compare over more rows than one
 8,192-row piece holds is left pending
-([`PendingResidual`](../core/src/store/view/pending.rs#L69)) as the view's
+([`PendingResidual`](../core/src/store/view/pending.rs#L71)) as the view's
 selection (`ViewSelection::Residual`), whatever the caller does next, as a
 file view's filter is pushed down and left pending; a selection no wider
 than one piece is compared at once and its matches kept as the view's ids
-([`residual_selection`](../core/src/store/view/pending.rs#L38)). A keep a
+([`residual_selection`](../core/src/store/view/pending.rs#L40)). A keep a
 binary search locates in the rows still to compare
 ([§15.1](#151-keep--a-code-set-or-range-per-column)) narrows them and leaves
 the compare pending over them, compared at once where they fit a piece; any
@@ -583,15 +585,23 @@ offset and limit reach every selected row takes the compare whole, as a read
 does, and so does a count at such a cap without zone classes; with them it
 counts zone by zone, as a count without a limit does (below). A window of no
 rows reads nothing, wherever it starts. Short of every row, with zone classes,
-`size_capped` counts the zones in base order until the cap, and `window`
-counts each zone unread where it can be (below), skips the zones before the
-window and those counted empty, then reads the matches from the zone holding
-its first to its last
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L451)).
+`size_capped` counts the zones in base order until the cap, each unread where
+it can be (below). `window` skips the zones whose matches all lie before its
+offset, counting each unread while matches are left to skip, then reads the
+matches from the zone holding its first in runs of zones, until it fills
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L487)). The
+runs grow as the pieces below do, in the rows they read: a run takes zones
+while they fit in its size, a zone's rows first and four times as many each
+run after, a zone no row of which can match reading none and starting or
+ending no run. Each run is read as a read of rows reads a selection: "none"
+zones skipped, "all" zones taken and adjacent mixed zones compared as one.
+Nothing is counted first, as a compare finds a zone's matches, or none, for
+about a count's cost. A window its first zone fills stops in that zone, and
+one its matches never fill makes a handful of compares.
 Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the rows they
-need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L166)). The
+need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L168)). The
 bindings' ASK (`count_probe` at a limit of one, where no located run answers
 it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
 pattern every zone holds compares the first piece, not the store; the first
@@ -599,7 +609,7 @@ piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L371)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L406)): a
 "none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
 with one column left to compare counts from the zone's recorded graphs when
 the selection holds the whole zone, else on the column's encoding over
@@ -1277,7 +1287,7 @@ file run) and a rid-only scan of the index child otherwise.
 | `INDEX_ROUTING_MIN_ROWS` | 4096 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L259) | an already-narrowed view below this skips index routing |
 | `TYPED_EQ_MAX_ROWS` | 4096 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L216) | selection size above which the typed row loop declines to the vectorized mask scan for a lone residual equality |
 | `TYPED_PROBE_MAX_ROWS` | 256 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L225) | the same for any set that binds a column through an encoded-search probe, read a row at a time: the mask scan costs less from about 256 rows of a range and 512 of scattered ids |
-| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L15) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
+| `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L17) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L253) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§10](#10-chained-matches)) |
 
 The point-read thresholds (`LOCATED_POINT_READ_MAX_ROWS`,
@@ -1447,7 +1457,7 @@ row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, in memory and on file (a search over
 views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
 212,342 rows, its graph reads over graph-bound views of 20,096 and 200,096)
-([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L51)).
+([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L50)).
 
 | Keep on | How |
 |---|---|
@@ -1514,10 +1524,11 @@ flight as the workers run at once, then twice as many after each split or
 piece that leaves the window short, up to the whole pass's window, so a read
 its first rows fill reads little past them and one they never fill runs as
 fast as the whole pass. In memory the pass walks a compare left pending
-([§6.3](#63-residual-column-filtering)) as a window does, zone by zone or in
-growing pieces of its rows, comparing each part as it goes, and any other
-selection in growing pieces from a zone's rows, so it compares and tests
-rows only as far as the window reaches. A window of no row reads nothing,
+([§6.3](#63-residual-column-filtering)) as a window does, in growing runs of
+zones or growing pieces of its rows, comparing each part as it goes, or
+compares it whole where a window would, and any other selection in growing
+pieces from a zone's rows, so it compares and tests rows only as far as the
+window reaches. A window of no row reads nothing,
 whatever its offset. The kept rows are in base order whichever keeps answer
 them, so the window holds the rows of the whole kept match, and the match
 itself, its path included, never depends on the window. A read of every row,
@@ -1601,7 +1612,7 @@ stopped at the first split that fills `offset + limit` rows — so `LIMIT`
 over a filtered scan costs the matching prefix of the file, not all of it.
 A loop that stops at fewer matches than a zone has rows (8,192: an
 `exists`, a small `LIMIT`) evaluates the splits in pieces
-([`growing_pieces`](../core/src/store/scan/pieces.rs#L25)): the
+([`growing_pieces`](../core/src/store/scan/pieces.rs#L27)): the
 first zone, then pieces four times the one before inside a split, which
 reach whole splits within the first, so matches in the first rows end the
 loop there; a loop that runs to the end evaluates its first split in a few

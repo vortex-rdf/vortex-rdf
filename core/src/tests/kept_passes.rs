@@ -445,3 +445,60 @@ async fn a_kept_window_in_memory_compares_only_the_parts_up_to_its_last_row() {
         );
     }
 }
+
+/// The rows of each residual compare `rec` saw since its last take, and
+/// those of each part a probe's keep pass tested, in order.
+fn compares_and_parts(rec: &mut Recorder) -> (Vec<u64>, Vec<usize>) {
+    let events = rec.take();
+    (
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ResidualCompared(rows) => Some(*rows),
+                _ => None,
+            })
+            .collect(),
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::KeepPassPart(rows) => Some(*rows),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// In memory a pass over a base of four zones walks it as it walks a larger
+/// one: of `p0`'s rows kept to `"o7"`, whose tenth is row 1,407, ten rows or
+/// a count of ten compare the first zone alone, with zones on and off, and
+/// test only its rows of `p0`, a third of them. Each answer is the whole
+/// kept match's slice.
+#[tokio::test]
+async fn a_kept_window_over_a_small_base_compares_only_its_first_zone() {
+    use crate::store::test_hooks::ForcedZones;
+
+    let quads = graph_modular_quads(4 * ZONE_ROWS, 6, 3, 50, &[GraphName::DefaultGraph]);
+    let store = built_store(quads, LayoutStrategy::Dictionary, vec![]).await;
+    let all = row_list(&store).await;
+    let (_, pattern, keeps) = kept_cases(&all)
+        .into_iter()
+        .find(|(name, ..)| name.starts_with("a:"))
+        .unwrap();
+    let probe = kept(&pattern, keeps);
+    let whole = probe_rows(&store, &probe).await;
+    let ten = probe.window(0, Some(10));
+    let first_zone = (vec![ZONE_ROWS as u64], vec![ZONE_ROWS.div_ceil(3)]);
+    for zones in [true, false] {
+        let _zones = ForcedZones::set(zones);
+        let mut rec = Recorder::start();
+        let what = format!("zones {zones}");
+        assert_eq!(
+            probe_rows(&store, &ten).await,
+            &whole[..10],
+            "{what}: ten rows"
+        );
+        assert_eq!(compares_and_parts(&mut rec), first_zone, "{what}: ten rows");
+        assert_eq!(store.count_probe(&ten).await.unwrap(), 10, "{what}: count");
+        assert_eq!(compares_and_parts(&mut rec), first_zone, "{what}: count");
+    }
+}

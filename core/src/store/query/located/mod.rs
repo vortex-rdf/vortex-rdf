@@ -246,4 +246,3 @@ mod run;
 mod statistics;
 
 pub(crate) use plan::LocatedTables;
-pub(in crate::store::query) use run::FIRST_GAP_BLOCK;

@@ -6,13 +6,15 @@
 //! a window compares only as far as it reaches, as does a probe's keep pass
 //! under a window or a capped count, which tests each part as it is compared
 //! ([`walk`](PendingResidual::walk)). Where the base keeps zone maps, a count
-//! or a window goes zone by zone, from the zones' counts where they settle
-//! them; with zones off, or without zone maps, the selection is compared in
-//! pieces, a zone's rows first and four times as many each after. The
-//! bindings' ASK (`count_probe` at a limit of one) and `LIMIT` (`run_probe`
-//! with a limit) over a pattern no index serves stop at the first zone or
-//! piece that holds their rows, instead of comparing every row the pattern's
-//! other roles leave.
+//! goes zone by zone, from the zones' counts where they settle them, and a
+//! window or a pass reads the zones in runs that grow alike in the rows they
+//! read, past the zones a window's offset skips by their counts; with zones
+//! off, or without zone maps, the selection is compared in pieces, a zone's
+//! rows first and four times as many each after. The bindings' ASK
+//! (`count_probe` at a limit of one) and `LIMIT` (`run_probe` with a limit)
+//! over a pattern no index serves stop at the first zone, run or piece that
+//! holds their rows, instead of comparing every row the pattern's other
+//! roles leave.
 //!
 //! [`ViewSelection::Residual`]: super::selection::ViewSelection::Residual
 
