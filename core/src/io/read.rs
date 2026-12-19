@@ -101,17 +101,21 @@ where
 /// each spawned onto the session's runtime where `spawn` says so, as
 /// [`spawned_splits`] spawns them, else polled on the calling task. A fold
 /// that stops at its first results so reads little past them, and one that
-/// runs on soon keeps `most` in flight. Dropping the stream aborts the
-/// spawned splits it still holds. Spawning needs a tokio runtime on the
+/// runs on soon keeps `most` in flight. A future is taken from `tasks` only
+/// as room opens for it, so an iterator that builds each as it is taken
+/// builds none past the ones the stream reached. Dropping the stream aborts
+/// the spawned splits it still holds. Spawning needs a tokio runtime on the
 /// polling thread.
 #[cfg(feature = "file-io")]
-pub(crate) fn ramped_splits<F, T>(
-    tasks: Vec<F>,
+pub(crate) fn ramped_splits<I, F, T>(
+    tasks: I,
     spawn: bool,
     first: usize,
     most: usize,
 ) -> futures::stream::BoxStream<'static, T>
 where
+    I: IntoIterator<Item = F>,
+    I::IntoIter: Send + 'static,
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {

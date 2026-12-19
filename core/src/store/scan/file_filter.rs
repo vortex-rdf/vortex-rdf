@@ -7,21 +7,19 @@ use std::ops::{BitAnd, BitOr, Range};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use futures::{FutureExt as _, StreamExt, future, stream};
-use vortex_array::{ArrayRef, ExecutionCtx, MaskFuture, VortexSessionExecute as _};
+use futures::{FutureExt as _, StreamExt, stream};
+use vortex_array::MaskFuture;
 use vortex_buffer::Buffer;
 use vortex_expr::forms::conjuncts;
-use vortex_expr::{BoundExpression, Expression, get_item, root};
+use vortex_expr::{BoundExpression, Expression};
 use vortex_layout::LayoutReader;
 use vortex_mask::{AllOr, Mask};
 use vortex_scan::selection::Selection;
 
 use crate::error::{Result, VortexRdfError};
-use crate::io::read::{available_parallelism, ramped_splits, spawned_splits};
+use crate::io::read::{available_parallelism, spawned_splits};
 use crate::observe::observe;
 use crate::store::indexes::StoreTable;
-#[cfg(test)]
-use crate::store::persist::native_file::FileCounter;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_scans::{ScanDriver, split_window, strict_ids};
@@ -44,10 +42,18 @@ fn split_bounds(selection: &RowSelection, row_count: u64) -> (Selection, Range<u
     }
 }
 
-/// The starting mask for one file split: the rows `selection` covers within
-/// `range`, split-relative (one bit per row of `range`).
-fn split_start_mask(mask_selection: &Selection, range: &Range<u64>) -> Mask {
-    mask_selection.row_mask(range).mask().clone()
+/// Each of `ranges` (inside the selection's split ranges,
+/// [`selection_split_ranges`]) beside its starting mask: the rows
+/// `mask_selection` covers within it, split-relative (one bit per row of
+/// the range).
+pub(super) fn split_starts(
+    mask_selection: &Selection,
+    ranges: Vec<Range<u64>>,
+) -> Vec<(Mask, Range<u64>)> {
+    ranges
+        .into_iter()
+        .map(|range| (mask_selection.row_mask(&range).mask().clone(), range))
+        .collect()
 }
 
 /// `filter`'s top-level ANDed conditions (the struct layout prunes one
@@ -266,7 +272,7 @@ async fn every_row_zones(
 
 /// `runs`, rows of the table inside split `range` and ascending, as slices
 /// of the split's rows.
-fn split_slices(runs: &[Range<u64>], range: &Range<u64>) -> Vec<(usize, usize)> {
+pub(super) fn split_slices(runs: &[Range<u64>], range: &Range<u64>) -> Vec<(usize, usize)> {
     runs.iter()
         .map(|run| {
             (
@@ -334,16 +340,53 @@ async fn evaluate_conjuncts(
 /// [`growing_pieces`]: only when the first piece alone could hold them, so
 /// a fold whose cap the first piece cannot reach (a probing `LIMIT` past the
 /// rows) evaluates whole splits.
-fn cut_into_pieces(want: usize) -> bool {
+pub(super) fn cut_into_pieces(want: usize) -> bool {
     want < FIRST_PIECE_ROWS
 }
 
-/// The filter tasks over `ranges` (each inside one of the selection's split
-/// ranges, [`selection_split_ranges`], whose `mask_selection` narrows them),
-/// in order: each evaluates `filter` over its range (zone-map pruning first,
-/// then the conjuncts) and answers the range-relative surviving mask with
-/// its range. The prelude of [`kept_file_rows`], [`map_filter_splits`] and
-/// [`fold_filter_splits_ordered`], which differ in how they drive the tasks.
+/// A filter bound for evaluation over a file's splits, one split at a
+/// time ([`evaluate`](Self::evaluate)): the file's cached layout reader
+/// tree, shared by every split, so the zone-map stats are looked up once,
+/// the filter's conjuncts in the order the splits test them
+/// ([`ConjunctOrder`]), and its every-row zone step ([`every_row_step`]).
+pub(super) struct SplitFilter {
+    reader: Arc<dyn LayoutReader>,
+    order: ConjunctOrder,
+    every_row: Option<EveryRow>,
+}
+
+impl SplitFilter {
+    /// `filter` bound against `file`'s reader, for every split to share.
+    pub(super) fn new(file: &NativeStoreFile, filter: &PushedFilter) -> Result<Arc<Self>> {
+        let reader = file.layout_reader()?;
+        let order = ConjunctOrder::new(
+            filter,
+            bound_conjuncts(file, reader.as_ref(), filter.expr()).collect::<Result<_>>()?,
+        );
+        Ok(Arc::new(Self {
+            reader,
+            order,
+            every_row: every_row_step(file, filter),
+        }))
+    }
+
+    /// The rows of `start` (one bit per row of split `range`) the filter
+    /// matches: zone-map pruning first, then the conjuncts
+    /// ([`evaluate_filter_split`]).
+    pub(super) async fn evaluate(&self, range: &Range<u64>, start: Mask) -> Result<Mask> {
+        observe!(SplitEvaluated);
+        let reader = Arc::clone(&self.reader);
+        evaluate_filter_split(reader, &self.order, self.every_row.as_ref(), range, start).await
+    }
+}
+
+/// The filter tasks over `starts`, each a range (inside one of the
+/// selection's split ranges, [`selection_split_ranges`]) beside the rows of
+/// it to evaluate ([`split_starts`]), in order: each evaluates `filter` over
+/// those rows ([`SplitFilter::evaluate`]) and answers the range-relative
+/// surviving mask with its range. The prelude of [`map_filter_splits`] and
+/// [`fold_filter_splits_ordered`], which differ in how they drive the
+/// tasks.
 ///
 /// The ranges are owned before the task futures are built: an iterator
 /// borrowing the memoized splits across the awaits trips rustc's
@@ -351,34 +394,15 @@ fn cut_into_pieces(want: usize) -> bool {
 fn filter_split_tasks(
     file: &NativeStoreFile,
     filter: &PushedFilter,
-    mask_selection: &Selection,
-    ranges: Vec<Range<u64>>,
+    starts: Vec<(Mask, Range<u64>)>,
 ) -> Result<Vec<SplitTask>> {
-    // The cached layout reader tree, shared by every split task, so the
-    // zone-map stats are looked up once.
-    let reader = file.layout_reader()?;
-    let order = Arc::new(ConjunctOrder::new(
-        filter,
-        bound_conjuncts(file, reader.as_ref(), filter.expr()).collect::<Result<_>>()?,
-    ));
-    let every_row = Arc::new(every_row_step(file, filter));
-    Ok(ranges
+    let filter = SplitFilter::new(file, filter)?;
+    Ok(starts
         .into_iter()
-        .map(|range| {
-            let reader = Arc::clone(&reader);
-            let order = Arc::clone(&order);
-            let every_row = Arc::clone(&every_row);
-            let start_mask = split_start_mask(mask_selection, &range);
+        .map(|(start, range)| {
+            let filter = Arc::clone(&filter);
             async move {
-                observe!(SplitEvaluated);
-                let mask = evaluate_filter_split(
-                    reader,
-                    &order,
-                    every_row.as_ref().as_ref(),
-                    &range,
-                    start_mask,
-                )
-                .await?;
+                let mask = filter.evaluate(&range, start).await?;
                 Ok::<_, VortexRdfError>((mask, range))
             }
             .boxed()
@@ -398,14 +422,14 @@ pub(crate) fn split_filter_tasks(
     selection: &RowSelection,
 ) -> Result<Vec<SplitTask>> {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
-    filter_split_tasks(file, filter, &mask_selection, ranges)
+    filter_split_tasks(file, filter, split_starts(&mask_selection, ranges))
 }
 
 /// The natural file splits `selection` touches, each clamped to its bounds,
 /// in file order, beside the [`Selection`] that narrows each split's mask
 /// ([`split_bounds`]). An id selection touches only the splits holding its
 /// ids ([`ids_by_split`]).
-fn selection_split_ranges(
+pub(super) fn selection_split_ranges(
     file: &NativeStoreFile,
     selection: &RowSelection,
 ) -> Result<(Selection, Vec<Range<u64>>)> {
@@ -427,177 +451,6 @@ fn selection_split_ranges(
     Ok((mask_selection, ranges))
 }
 
-/// The rows of `selection` a test admits, chunk by chunk: given one column's
-/// values at a split's surviving rows, the mask of those it admits (one bit
-/// per value, in order).
-pub(crate) type ChunkTest =
-    Arc<dyn Fn(ArrayRef, &mut ExecutionCtx) -> Result<Mask> + Send + Sync + 'static>;
-
-/// A column a file pass tests ([`kept_file_rows`]): its name, the test of
-/// its values, and the zone checks of the codes the test admits over the
-/// quad table's zones, `None` where none is asked.
-pub(crate) struct KeptColumn {
-    pub(crate) column: &'static str,
-    pub(crate) test: ChunkTest,
-    pub(crate) zones: Option<ZoneSet>,
-}
-
-/// The rows of `selection` (exact) that `filter` keeps, every one of them
-/// when there is none, whose value in each column of `tests` passes its
-/// test, as ascending row ids: the first `reach` of them, every one for
-/// `usize::MAX`. One pass, split by split: each split evaluates the filter
-/// ([`evaluate_filter_split`]: zone pruning, then its conjuncts), then reads
-/// each tested column in turn at the rows left so far and tests them,
-/// mapping the result back onto the split by rank, so a column is read only
-/// where the filter and the tests before it kept rows, and no id list of
-/// the filter's own matches is built. A column with zone checks reads no row
-/// of a zone they settle ([`kept_in_split`]). The tests run on the values,
-/// never as expressions bound into the file's readers. The splits answer in
-/// file order, their evaluations spawned onto the runtime's workers from two
-/// up, as [`map_filter_splits`] spawns its own, [`split_window`] in flight.
-/// Without a reach every split is evaluated. With one, the pass stops at the
-/// split that brings the kept rows to `reach`, as the early-exit fold
-/// [`fold_filter_splits_ordered`] does, evaluated in [`growing_pieces`]
-/// where the first piece alone could hold them ([`cut_into_pieces`]); it
-/// starts with as many in flight as the workers run at once and doubles them
-/// after each split that leaves it short, up to the whole pass's window
-/// ([`ramped_splits`]), so it reads little past the split it stops at, and a
-/// pass its rows never fill runs as fast as the whole pass. A reach of no
-/// row reads nothing.
-pub(crate) async fn kept_file_rows(
-    file: &NativeStoreFile,
-    filter: Option<&PushedFilter>,
-    selection: &RowSelection,
-    tests: &[KeptColumn],
-    reach: usize,
-) -> Result<Vec<RowId>> {
-    if reach == 0 {
-        return Ok(Vec::new());
-    }
-    let bounded = reach != usize::MAX;
-    let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
-    let ranges: Vec<Range<u64>> = if bounded && cut_into_pieces(reach) {
-        growing_pieces(ranges, FIRST_PIECE_ROWS as u64)
-            .map(|(_, piece)| piece)
-            .collect()
-    } else {
-        ranges
-    };
-    let tasks = match filter {
-        Some(filter) => filter_split_tasks(file, filter, &mask_selection, ranges)?,
-        None => ranges
-            .into_iter()
-            .map(|range| {
-                let mask = split_start_mask(&mask_selection, &range);
-                future::ready(Ok((mask, range))).boxed()
-            })
-            .collect(),
-    };
-    let reader = file.layout_reader()?;
-    // Each tested column's projection, bound once for every split.
-    let projections = tests
-        .iter()
-        .map(|kept| {
-            let projection = file.bound_exprs().bind(
-                QUAD_SCOPE,
-                &get_item(kept.column, root()),
-                reader.dtype(),
-            )?;
-            Ok((projection, Arc::clone(&kept.test), kept.zones.clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let projections = Arc::new(projections);
-    let tasks: Vec<SplitTask> = tasks
-        .into_iter()
-        .map(|task| {
-            let reader = Arc::clone(&reader);
-            let projections = Arc::clone(&projections);
-            async move {
-                let (mut mask, range) = task.await?;
-                let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-                for (projection, test, zones) in projections.iter() {
-                    if mask.all_false() {
-                        break;
-                    }
-                    let zones = zones.as_ref();
-                    let reader = reader.as_ref();
-                    mask = kept_in_split(reader, projection, test, zones, &range, mask, &mut ctx)
-                        .await?;
-                }
-                Ok((mask, range))
-            }
-            .boxed()
-        })
-        .collect();
-    #[cfg(test)]
-    file.note(FileCounter::ColumnStreams, tests.len());
-    let spawn = ScanDriver::for_filter_evaluation(tasks.len()) == ScanDriver::Spawned;
-    let first = if bounded {
-        available_parallelism().max(2)
-    } else {
-        split_window()
-    };
-    let mut results = ramped_splits(tasks, spawn, first, split_window());
-    let mut ids = Vec::new();
-    while let Some(result) = results.next().await {
-        let (mask, range) = result?;
-        if bounded {
-            observe!(SplitConsumed(range.clone()));
-        }
-        push_kept_ids(&mut ids, &mask, &range);
-        if ids.len() >= reach {
-            break;
-        }
-    }
-    ids.truncate(reach);
-    Ok(ids)
-}
-
-/// The rows of `mask`, over split `range`, whose value in the column
-/// `projection` reads passes `test`. Where `zones` settles a zone of the
-/// split, the rows in zones holding none of the admitted codes are dropped
-/// and those in zones holding only admitted codes kept, both unread, and
-/// the column is read and tested at the rest; else at every row of `mask`.
-async fn kept_in_split(
-    reader: &dyn LayoutReader,
-    projection: &BoundExpression,
-    test: &ChunkTest,
-    zones: Option<&ZoneSet>,
-    range: &Range<u64>,
-    mask: Mask,
-    ctx: &mut ExecutionCtx,
-) -> Result<Mask> {
-    let runs = zones.map(|zones| zones.class_runs(range.clone()));
-    let (taken, rest) = match runs {
-        Some(runs) if !runs.none.is_empty() || !runs.all.is_empty() => {
-            let of = |runs: &[Range<u64>]| {
-                (&mask).bitand(&Mask::from_slices(mask.len(), split_slices(runs, range)))
-            };
-            let (taken, rest) = (of(&runs.all), of(&runs.mixed));
-            observe!(KeepZones {
-                skipped: (mask.true_count() - taken.true_count() - rest.true_count()) as u64,
-                taken: taken.true_count() as u64,
-                tested: rest.true_count() as u64,
-            });
-            (Some(taken), rest)
-        }
-        _ => (None, mask),
-    };
-    let tested = match rest.all_false() {
-        true => rest,
-        false => {
-            let values = reader
-                .projection_evaluation(range, projection, MaskFuture::ready(rest.clone()))?
-                .await?;
-            rest.intersect_by_rank(&test(values, ctx)?)
-        }
-    };
-    Ok(match taken {
-        Some(taken) => tested.bitor(&taken),
-        None => tested,
-    })
-}
-
 /// `filter` evaluated over every natural file split the selection touches,
 /// each split's surviving mask mapped through `map`: the split loop behind
 /// [`count_matching_rows`]. Up to [`split_window`]
@@ -615,7 +468,7 @@ where
 {
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
     let splits = ranges.len();
-    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges)?;
+    let tasks = filter_split_tasks(file, filter, split_starts(&mask_selection, ranges))?;
     let concurrency = split_window();
     let mut results = match ScanDriver::for_filter_evaluation(splits) {
         ScanDriver::Inline => stream::iter(tasks)
@@ -663,7 +516,7 @@ where
         ranges.into_iter().enumerate().collect()
     };
     let (split_of, ranges): (Vec<usize>, Vec<Range<u64>>) = pieces.into_iter().unzip();
-    let tasks = filter_split_tasks(file, filter, &mask_selection, ranges)?;
+    let tasks = filter_split_tasks(file, filter, split_starts(&mask_selection, ranges))?;
     let lookahead = available_parallelism().max(2);
     let mut results = match ScanDriver::for_row_scan(splits) {
         ScanDriver::Inline => stream::iter(tasks).buffered(lookahead).left_stream(),
