@@ -26,7 +26,7 @@ use crate::observe::observe;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::schema::RowId;
-use crate::store::view::selection::window_rows;
+use crate::store::view::selection::{RowSelection, window_rows};
 
 /// The exact base row ids of an index resolution whose consumer may not need
 /// them (a served one, or a located run that is only counted or windowed):
@@ -363,6 +363,18 @@ impl CheckedRun {
     /// ([`served_span`](Self::served_span)).
     pub(crate) fn found_span(&self) -> Option<&ServedSpan> {
         self.served.get()
+    }
+
+    /// The matches part by part, in the component's order, each handed to
+    /// `take` as component rows until it answers `false`, and none kept
+    /// ([`GraphCheck::walk`]): what a keep's pass that stops at a read's
+    /// reach walks, checking the run only as far as it reaches.
+    pub(crate) fn walk(
+        &self,
+        want: usize,
+        take: impl FnMut(RowSelection) -> Result<bool>,
+    ) -> Result<()> {
+        self.check.walk(want, take)
     }
 
     /// The matches `offset..offset + limit`, in the component's order, as

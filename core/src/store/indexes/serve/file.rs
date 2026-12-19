@@ -534,7 +534,9 @@ impl FileServePlan {
     /// The rows of the view's span ([`located_span`](Self::located_span))
     /// are read in pieces that grow from a zone's rows ([`growing_pieces`]),
     /// their columns read as [`span_columns`](Self::span_columns) reads
-    /// them, stopping at the piece that brings `reach`.
+    /// them, stopping at the piece that brings `reach`. An unlocated run's
+    /// rows are found as the pass reaches them
+    /// ([`unlocated_rows_reaching`](Self::unlocated_rows_reaching)).
     pub(crate) async fn kept_rows_reaching(
         &self,
         file: &NativeStoreFile,
@@ -542,6 +544,11 @@ impl FileServePlan {
         admits: impl Fn(usize, TermCode) -> bool,
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
+        if self.span().is_none() && self.cells.located.get().is_none() {
+            return self
+                .unlocated_rows_reaching(file, columns, admits, reach)
+                .await;
+        }
         let span = self.located_span().await?;
         let (mut positions, mut rids) = (Vec::new(), Vec::new());
         let mut tested = 0;
@@ -562,6 +569,60 @@ impl FileServePlan {
                     positions.push(position);
                     rids.push(rid);
                 }
+            }
+            if positions.len() >= reach {
+                break;
+            }
+        }
+        positions.truncate(reach);
+        rids.truncate(reach);
+        let (positions, rids) = (Buffer::from(positions), Buffer::from(rids));
+        Ok((ServedRows { positions, rids }, tested))
+    }
+
+    /// [`kept_rows_reaching`](Self::kept_rows_reaching) of an unlocated
+    /// run: its rows found as [`first_rows`](Self::first_rows) finds them,
+    /// in growing pieces of its bound, each piece's rows tested as found
+    /// (`columns` read at them, [`columns_at`](Self::columns_at)), stopping
+    /// at the piece that brings `reach`. Pieces that reach the bound's end
+    /// have located the run: it is kept as
+    /// [`located_span`](Self::located_span) keeps it.
+    async fn unlocated_rows_reaching(
+        &self,
+        file: &NativeStoreFile,
+        columns: &[&'static str],
+        admits: impl Fn(usize, TermCode) -> bool,
+        reach: usize,
+    ) -> Result<(ServedRows, usize)> {
+        let bound = self.run_bound();
+        let (mut run_positions, mut run_rids) = (Vec::new(), Vec::new());
+        let (mut positions, mut rids) = (Vec::new(), Vec::new());
+        let mut tested = 0;
+        for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
+            observe!(ServedRunPiece(piece.clone()));
+            let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
+            if !found.is_empty() {
+                let codes = extract_codes(self.columns_at(file, columns, &found).await?, columns)?;
+                tested += found.len();
+                for (k, (&position, &rid)) in found.iter().zip(found_rids.iter()).enumerate() {
+                    if codes
+                        .iter()
+                        .enumerate()
+                        .all(|(i, column)| admits(i, column[k]))
+                    {
+                        positions.push(position);
+                        rids.push(base_row(rid));
+                    }
+                }
+            }
+            run_positions.extend_from_slice(&found);
+            run_rids.extend_from_slice(&found_rids);
+            if piece.end == bound.end {
+                observe!(ServedRunLocated);
+                self.cells
+                    .located
+                    .get_or_init(|| run_span(&run_positions, &run_rids));
+                break;
             }
             if positions.len() >= reach {
                 break;

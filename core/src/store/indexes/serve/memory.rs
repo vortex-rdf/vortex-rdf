@@ -28,6 +28,7 @@ use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
+use crate::store::view::selection::{RowSelection, SelectedRows};
 use vortex_rdf_encoded_search::SortedProbe;
 
 /// How many of a view's rows a keep's pass over them in memory reads off
@@ -279,7 +280,9 @@ impl InMemoryServePlan {
     /// tested: what a window or capped count of a view keeps wait on keeps.
     /// The view's rows are tested in windows that grow from a zone's rows
     /// ([`growing_windows`]), stopping at the one that brings `reach`, each
-    /// read through the component's probes ([`kept_in_piece`]); the kept
+    /// read through the component's probes ([`ReachingKeep`]). A run whose
+    /// graph check has not run is checked only as far as the pass reaches:
+    /// its matches walked part by part ([`CheckedRun::walk`]). The kept
     /// rows' base row ids are read at those rows alone
     /// ([`ComponentRun::ids_at_positions`]), kept rows carrying theirs.
     /// `None` where no probe reads one of the columns.
@@ -296,39 +299,34 @@ impl InMemoryServePlan {
         else {
             return Ok(None);
         };
-        let span = self.span()?;
-        let listed = match span.rows() {
-            SpanRows::Listed(kept) => Some(&kept.rids),
-            SpanRows::Runs(_) => None,
-        };
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
-        let mut scratch = PieceScratch::default();
-        let mut tested = 0;
-        for window in growing_windows(span.len()) {
-            let rows = PointRows::of(&span.read(window.clone()));
-            tested += rows.len();
-            kept_in_piece(&rows, &probes, &admits, &mut scratch);
-            for &k in &scratch.kept {
-                positions.push(rows.position(k));
-                if let Some(listed) = listed {
-                    rids.push(listed[window.start + k]);
+        let mut pass = ReachingKeep::new(probes, admits, reach);
+        let listed = match &self.span {
+            PlanSpan::Checked(checked) if checked.found_span().is_none() => {
+                let len = self.array.len();
+                checked.walk(reach, |matched| Ok(pass.take_matches(&matched, len)))?;
+                false
+            }
+            _ => {
+                let span = self.span()?;
+                let listed = match span.rows() {
+                    SpanRows::Listed(kept) => Some(&kept.rids),
+                    SpanRows::Runs(_) => None,
+                };
+                for window in growing_windows(span.len()) {
+                    let rows = PointRows::of(&span.read(window.clone()));
+                    if !pass.take(&rows, listed.map(|rids| &rids[window])) {
+                        break;
+                    }
                 }
+                listed.is_some()
             }
-            if positions.len() >= reach {
-                break;
-            }
-        }
-        positions.truncate(reach);
-        let rids = match listed {
-            Some(_) => {
-                rids.truncate(reach);
-                Buffer::from(rids)
-            }
-            None => self.ids.ids_at_positions(
-                self.run.start,
-                self.component_probe(COL_RID),
-                &positions,
-            )?,
+        };
+        let (positions, rids, tested) = pass.kept();
+        let rids = if listed {
+            Buffer::from(rids)
+        } else {
+            self.ids
+                .ids_at_positions(self.run.start, self.component_probe(COL_RID), &positions)?
         };
         let positions = Buffer::from(positions);
         Ok(Some((ServedRows { positions, rids }, tested)))
@@ -658,6 +656,83 @@ fn growing_windows(len: usize) -> impl Iterator<Item = Range<usize>> {
         batch_ranges((piece.end - piece.start) as usize, PASS_PIECE_ROWS)
             .map(move |window| start + window.start..start + window.end)
     })
+}
+
+/// A keep's pass over a view's rows that stops once `reach` rows are kept
+/// ([`InMemoryServePlan::rows_admitted_reaching`]): each piece of the rows
+/// it takes is tested through the component's probes ([`kept_in_piece`]).
+struct ReachingKeep<'p, A> {
+    /// The probes of the keeps' columns, in their order.
+    probes: Vec<&'p SortedProbe<'p>>,
+    /// Whether a code is admitted: the column's index among the probes', the
+    /// code.
+    admits: A,
+    /// How many kept rows the pass stops at.
+    reach: usize,
+    scratch: PieceScratch,
+    /// The kept rows' positions in the component, in order.
+    positions: Vec<u64>,
+    /// The kept rows' base row ids, where the rows taken carry theirs.
+    rids: Vec<RowId>,
+    /// How many rows were tested.
+    tested: usize,
+}
+
+impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
+    /// A pass keeping the rows whose codes in the columns `probes` read
+    /// `admits`, which stops once `reach` are kept.
+    fn new(probes: Vec<&'p SortedProbe<'p>>, admits: A, reach: usize) -> Self {
+        Self {
+            probes,
+            admits,
+            reach,
+            scratch: PieceScratch::default(),
+            positions: Vec::new(),
+            rids: Vec::new(),
+            tested: 0,
+        }
+    }
+
+    /// Tests `rows`, keeping those whose codes are admitted, beside their
+    /// base row ids where `rids` lists them (one a row); whether the pass
+    /// reads on: fewer than `reach` rows kept.
+    fn take(&mut self, rows: &PointRows, rids: Option<&[RowId]>) -> bool {
+        self.tested += rows.len();
+        kept_in_piece(rows, &self.probes, &self.admits, &mut self.scratch);
+        for &k in &self.scratch.kept {
+            self.positions.push(rows.position(k));
+            if let Some(rids) = rids {
+                self.rids.push(rids[k]);
+            }
+        }
+        self.positions.len() < self.reach
+    }
+
+    /// Tests the component rows `matched` (of a component of `len` rows; a
+    /// part of a checked run's matches) in pieces of at most
+    /// [`PASS_PIECE_ROWS`]; whether the pass reads on.
+    fn take_matches(&mut self, matched: &RowSelection, len: usize) -> bool {
+        match matched.as_rows(len) {
+            SelectedRows::Run(run) => batch_ranges(run.len(), PASS_PIECE_ROWS).all(|piece| {
+                let rows = PointRows::Range(run.start + piece.start..run.start + piece.end);
+                self.take(&rows, None)
+            }),
+            SelectedRows::Ids(positions) => {
+                batch_ranges(positions.len(), PASS_PIECE_ROWS).all(|piece| {
+                    let at = positions[piece].iter().map(|&row| row as usize).collect();
+                    self.take(&PointRows::At(at), None)
+                })
+            }
+        }
+    }
+
+    /// The first `reach` rows kept: their positions, their base row ids
+    /// where the rows taken carried them, and how many rows were tested.
+    fn kept(mut self) -> (Vec<u64>, Vec<RowId>, usize) {
+        self.positions.truncate(self.reach);
+        self.rids.truncate(self.reach);
+        (self.positions, self.rids, self.tested)
+    }
 }
 
 /// The buffers a keep's pass reuses from piece to piece

@@ -108,6 +108,19 @@ impl GraphCheck {
         self.compare().count(Some(limit))
     }
 
+    /// The run's matches part by part, in run order, each handed to `take`
+    /// as component rows until it answers `false`: the zones in runs that
+    /// grow in the rows they read ([`ResidualCompare::walk`]), so a pass
+    /// that stops early checks only the zones it reached. `want` is how many
+    /// matches the walk is for.
+    pub(crate) fn walk(
+        &self,
+        want: usize,
+        take: impl FnMut(RowSelection) -> Result<bool>,
+    ) -> Result<()> {
+        self.compare().walk(want, take)
+    }
+
     /// The ids of the run's rows that hold the graph, in run order, `rids`
     /// being the run's slice of the rid column: the zones of the graph alone
     /// decoded whole, the mixed ones' matching rows picked, and a zone

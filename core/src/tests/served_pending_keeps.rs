@@ -510,6 +510,72 @@ async fn a_window_of_a_kept_served_view_tests_only_its_first_piece() {
     }
 }
 
+/// A window of a graph-bound served view a pass keep waits on (`p0` in
+/// `g1`, kept to a subject range) reads the run only as far as its rows
+/// reach: in memory the graph is checked over the run's first zone alone,
+/// the run never checked whole; on file the run's first pieces alone are
+/// read, the run never located. Its rows are the keeps' first, served.
+#[tokio::test]
+async fn a_window_of_a_kept_graph_bound_view_reads_only_its_first_rows() {
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::InG1.rows(store).await;
+        // A subject range: only a pass answers it.
+        let (_, keeps) = pass_cases(Run::InG1, &rows).remove(0);
+        let expected = admitted(&rows, &keeps);
+        let kept = Run::InG1.view(store).await.keep_many(&keeps).await.unwrap();
+        let rec = Recorder::start();
+        let window = kept.window(0, 10).await.unwrap();
+        let checked: u64 = rec
+            .picked(|e| match e {
+                Event::ComponentChecked(rows) => Some(*rows),
+                _ => None,
+            })
+            .iter()
+            .sum();
+        assert!(
+            checked <= FIRST_PIECE_ROWS as u64,
+            "{residency}: {checked} rows checked"
+        );
+        let pieces = rec.count_where(|e| matches!(e, Event::ServedRunPiece(_)));
+        assert!(pieces <= 2, "{residency}: {pieces} pieces read");
+        assert_eq!(rec.count(&Event::ServedRunLocated), 0, "{residency}");
+        let whole = rec.count_where(|e| matches!(e, Event::ServedKeepPass(_)));
+        assert_eq!(whole, 0, "{residency}: no whole pass");
+        assert_eq!(served_component(&window), Some("index:posg"), "{residency}");
+        assert_eq!(row_list(&window).await, expected[..10], "{residency}");
+    }
+}
+
+/// A window past the rows of a graph-bound served view a pass keep waits
+/// on reads its run on file to the end: every kept row, the run located
+/// once and kept for the plan, so a window of the view kept afresh reads
+/// none of the run's pieces again.
+#[tokio::test]
+async fn a_window_past_a_kept_graph_bound_view_locates_its_run_once() {
+    let (_dir, stores) = served_keep_stores().await;
+    let (_, store) = stores
+        .iter()
+        .find(|(residency, _)| *residency == "on file")
+        .unwrap();
+    let rows = Run::InG1.rows(store).await;
+    let (_, keeps) = pass_cases(Run::InG1, &rows).remove(0);
+    let expected = admitted(&rows, &keeps);
+    let view = Run::InG1.view(store).await;
+    let kept = view.keep_many(&keeps).await.unwrap();
+    let rec = Recorder::start();
+    let window = kept.window(0, expected.len() + 1).await.unwrap();
+    assert_eq!(row_list(&window).await, expected);
+    assert_eq!(rec.count(&Event::ServedRunLocated), 1, "located once");
+    let again = view.keep_many(&keeps).await.unwrap();
+    let rec = Recorder::start();
+    let first = again.window(0, 10).await.unwrap();
+    let pieces = rec.count_where(|e| matches!(e, Event::ServedRunPiece(_)));
+    assert_eq!(pieces, 0, "the located run kept");
+    assert_eq!(row_list(&first).await, expected[..10]);
+}
+
 /// A capped count of a served view a pass keep waits on tests its rows only
 /// until it reaches its cap; a cap past the kept rows counts them all.
 #[tokio::test]
@@ -544,10 +610,14 @@ async fn a_capped_count_of_a_kept_served_view_stops_at_its_cap() {
 
 /// Windows and capped counts of a served view pass keeps wait on answer as
 /// slices and counts of its kept rows, each read a fresh kept view's first:
-/// in every residency, over the whole run and over its rows in one graph,
+/// in every residency, over the whole run and over its rows in one graph
+/// (in memory its graph check's matches walked as far as a read reaches),
 /// for every pass case.
 #[tokio::test]
 async fn windows_and_counts_of_kept_served_views_answer_as_slices() {
+    // Zone maps on: an in-memory run in `g1` is checked by zones, so a
+    // bounded pass walks its matches only as far as it reaches.
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
     let (_dir, stores) = served_keep_stores().await;
     for (residency, store) in &stores {
         for run in Run::ALL {
