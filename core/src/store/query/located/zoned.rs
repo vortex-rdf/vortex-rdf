@@ -6,7 +6,7 @@
 //! only in the zones that leave it mixed.
 
 use super::keep::RunKeep;
-use super::run::{LocatedRun, Rows};
+use super::run::{Check, LocatedRun, Rows};
 use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
@@ -16,15 +16,15 @@ use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 impl LocatedRun {
     /// The zones that decide the run's every check and keep, where the
     /// statistics class them all: the run's matches are counted zone by
-    /// zone ([`zoned_window`](Self::zoned_window)), a keep the zones leave
-    /// out narrowing them only as its rows are read.
+    /// zone ([`zoned_window`](Self::zoned_window)). A run with a check by row
+    /// id has none, as a zone its positions' zones take whole may hold rows
+    /// that check fails, and is read a block at a time.
     pub(super) fn zoned(&self) -> Option<&ZoneSet> {
         let zones = self.zones()?;
         let bits = zones.bits();
-        self.keeps
-            .iter()
-            .all(|keep| keep.mask() & bits != 0)
-            .then_some(zones)
+        let decided = self.checks.iter().all(Check::is_positional)
+            && self.keeps.iter().all(|keep| keep.mask() & bits != 0);
+        decided.then_some(zones)
     }
 
     /// [`window_of_matches`](Self::window_of_matches) of a run decided by

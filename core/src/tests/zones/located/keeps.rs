@@ -23,33 +23,6 @@ fn keep_rows_tested(rec: &Recorder) -> u64 {
     keep_rows_read(rec) + zone_recorded(rec).iter().sum::<u64>()
 }
 
-/// The long graphs' stores of `indexes`, on file, read into memory and
-/// built in memory, beside their names. Keep the `TempDir`s alive for the
-/// stores' lifetime.
-async fn long_stores(
-    indexes: &[IndexConfig],
-) -> (Vec<tempfile::TempDir>, Vec<(String, VortexRdfStore)>) {
-    let (mut dirs, mut stores) = (Vec::new(), Vec::new());
-    for &index in indexes {
-        let (dir, path) = zone_file(ZoneFile::new(Graphs::Long, index)).await;
-        stores.push((
-            format!("{}/on file", index.name()),
-            VortexRdfStore::from_file(&path).await.unwrap(),
-        ));
-        stores.push((
-            format!("{}/in memory", index.name()),
-            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
-        ));
-        let quads = zone_quads(Graphs::Long);
-        stores.push((
-            format!("{}/built in memory", index.name()),
-            built_store(quads, LayoutStrategy::Dictionary, index.types()).await,
-        ));
-        dirs.push(dir);
-    }
-    (dirs, stores)
-}
-
 /// The rows of `probe` on `store` are the general match's, as a kept
 /// probe answers them with zones on and off alike ([`kept_answers`]), and
 /// they number `count`.

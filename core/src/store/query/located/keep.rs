@@ -121,7 +121,7 @@ impl LocatedRun {
     /// ([`relisted`](Self::relisted)). Every other keep is left to test on
     /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
     /// statistics, asked when a read first needs them, deciding the run's
-    /// checks and those keeps ([`arm_for_keeps`](Self::arm_for_keeps)).
+    /// checks and those keeps ([`arm`](Self::arm)).
     pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
         let view = self.positions();
         let mut tested = Vec::new();
@@ -178,7 +178,7 @@ impl LocatedRun {
             })
             .collect();
         if let Some(tables) = Tables::of(store) {
-            self.arm_for_keeps(&tables);
+            self.arm(&tables);
         }
         Ok(true)
     }

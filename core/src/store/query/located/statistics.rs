@@ -33,8 +33,8 @@ pub(super) enum Statistics {
     Zoned(RunZones),
     /// Nothing left to class: asked, with no zones left (the footer settled
     /// the checks and keeps, or no checked or kept column has a zone map),
-    /// or never to ask (a run with no check or one by row id and no keep
-    /// left to test, zones off, or fewer positions than a zone holds).
+    /// or never to ask (a run with no positional check and no keep left to
+    /// test, zones off, or fewer positions than a zone holds).
     Settled,
 }
 
@@ -69,8 +69,8 @@ pub(super) struct RunZones {
     /// The rows the run's keeps are read at, classed against the keeps
     /// `positions` leaves by the zones of the table those keeps read: the
     /// quad table's, at a reference or listed run's row ids; a sorted run's
-    /// own, for the keeps its positions' zones leave out (where a check
-    /// reads by row id or has no zone map).
+    /// own, for the keeps its positions' zones leave out (where a checked
+    /// column has no zone map).
     keeps: Option<ZoneSet>,
 }
 
@@ -128,26 +128,21 @@ impl StatisticsSource {
     }
 }
 
-/// `run`, if it answers its pattern, its statistics set. A run whose checks
-/// the zones may decide (at least one, and every one positional) of a
-/// zone's positions or more asks them with zones on: when a read needs them,
-/// so a first page its first block fills asks none, or at once when it is
-/// longer than [`gap_rows`], as whether it answers depends on what they
-/// decide. A shorter run reads its few rows faster than they answer (a
-/// join's one-row probe: 1 against 45 µs). A run answers with no check, its
-/// checks decided by zones, or within [`gap_rows`]; a longer one, still
-/// checked row by row, declines (`None`), as without zones.
+/// `run`, if it answers its pattern, its statistics set ([`arm`]): asked
+/// when a read needs them, so a first page its first block fills asks none,
+/// or at once when the run is longer than [`gap_rows`] and its zones may
+/// decide every check (each one positional), as whether it answers depends on
+/// what they decide. A shorter run reads its few rows faster than they answer
+/// (a join's one-row probe: 1 against 45 µs). A run answers with no check,
+/// its checks decided by zones, or within [`gap_rows`]; a longer one, still
+/// checked row by row (a check by row id among its checks), declines
+/// (`None`), as without zones.
+///
+/// [`arm`]: LocatedRun::arm
 pub(super) async fn admit(mut run: LocatedRun, tables: &Tables<'_>) -> Result<Option<LocatedRun>> {
-    let decidable = !run.checks.is_empty() && run.checks.iter().all(Check::is_positional);
-    if decidable
-        && zones_enabled()
-        && run.len() >= STATISTICS_ROWS
-        && let Some(table) = run.table.store_table()
-    {
-        run.statistics = Statistics::Unasked(tables.statistics(table));
-        if run.len() > gap_rows() {
-            run.ask_statistics().await?;
-        }
+    run.arm(tables);
+    if run.len() > gap_rows() && run.checks.iter().all(Check::is_positional) {
+        run.ask_statistics().await?;
     }
     let answers = run.checks.is_empty() || run.zones().is_some() || run.len() <= gap_rows();
     Ok(answers.then_some(run))
@@ -185,16 +180,18 @@ impl LocatedRun {
         }
     }
 
-    /// The run's statistics to ask for its keeps left to test, beside its
-    /// checks', on the first read that needs them: those of `tables`, where
-    /// zones are on and the run holds a zone's rows or more, as [`admit`]
-    /// asks a checked run's. Statistics asked for the checks alone (by
-    /// `admit`, or by a keep weighing its decline) are asked again, as a
-    /// sorted run's positions' zones class its checks and keeps as one set.
-    /// A shorter run arms none, and tests its keeps row by row unless
-    /// `admit` armed it before a search narrowed it.
-    pub(super) fn arm_for_keeps(&mut self, tables: &Tables<'_>) {
-        if !zones_enabled() || self.len() < STATISTICS_ROWS {
+    /// The run's statistics, those of `tables`, to ask on the first read
+    /// that needs them ([`ask_statistics`](Self::ask_statistics)): where
+    /// zones are on, the run holds a zone's rows or more, and a zone map may
+    /// class a check of it (a positional one) or a keep is left to test. A
+    /// run's positions' zones class its checks and a sorted run's keeps as
+    /// one set, so statistics asked before its keeps were set (by [`admit`],
+    /// or by a keep weighing its decline) are asked again. A shorter run arms
+    /// none, and tests its keeps row by row unless [`admit`] armed it before
+    /// a search narrowed it.
+    pub(super) fn arm(&mut self, tables: &Tables<'_>) {
+        let decidable = self.checks.iter().any(Check::is_positional) || !self.keeps.is_empty();
+        if !decidable || !zones_enabled() || self.len() < STATISTICS_ROWS {
             return;
         }
         let table = self.table.store_table().unwrap_or(StoreTable::Quads);
@@ -203,8 +200,8 @@ impl LocatedRun {
 }
 
 /// The statistics' decisions on `run` (a sorted table's gap run, a
-/// reference child's run checked against the graph, or a run with keeps
-/// left to test), in ladder order: the quad table's exact bounds of each
+/// reference child's run checked against the graph in place, or a run with
+/// keeps left to test), in ladder order: the quad table's exact bounds of each
 /// check's column (a file's footer, an in-memory base's zone map) settle it
 /// for the whole table ([`eq_on_bounds`]), leaving the run empty where no
 /// row holds the check's code and dropping a check every row holds, and so
@@ -308,9 +305,10 @@ pub(super) fn passing(zones: &ZoneSet, positions: Range<u64>) -> u64 {
 /// checks' columns' zone maps ([`StatisticsSource::zones`]), a file's read
 /// once per file, each check named by its slot, and on a sorted run, whose
 /// keeps read its own table, its keeps' ([`keep_checks`]), of `codes`, each
-/// keep's beside it. `None` when a check reads by row id, a checked column
-/// has no zone map, the run's positions are in no table (a listed run's), or
-/// neither a check nor a keep has one, for the run to check every row.
+/// keep's beside it; a check by row id, which reads the quad table, is left
+/// to the rows' reads. `None` when a positional check's column has no zone
+/// map, the run's positions are in no table (a listed run's), or neither a
+/// check nor a keep has one, for the run to check every row.
 pub(super) async fn run_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
@@ -320,10 +318,7 @@ pub(super) async fn run_zones(
         return Ok(None);
     };
     let mut checks = Vec::with_capacity(run.checks.len());
-    for check in &run.checks {
-        if !check.is_positional() {
-            return Ok(None);
-        }
+    for check in run.checks.iter().filter(|check| check.is_positional()) {
         let Some(zones) = source.zones(table, check.slot).await? else {
             return Ok(None);
         };
