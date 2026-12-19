@@ -65,7 +65,7 @@ async fn chunked_build(quads: Vec<Quad>) -> VortexRdfStore {
     VortexRdfStore::from_built(BuiltArray {
         array,
         components: Vec::new(),
-        dict: built.dict,
+        dict: built.dict.map(|dict| dict.into_resident().unwrap()),
     })
     .unwrap()
 }

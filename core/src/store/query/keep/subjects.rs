@@ -26,7 +26,7 @@ use super::cost::{CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, cheaper_than_pass};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::layouts::{Prepared, TermRef};
-use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
+use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
 use crate::zone_stats::zone_map::eq_on_bounds;
@@ -88,7 +88,7 @@ impl VortexRdfStore {
         // A graph every base quad is in, which the match dropped, pins
         // nothing.
         if let Some(graph) = pattern.graph
-            && let Some((min, max)) = self.quads.backend.column_bounds(PRIMARY_COLUMNS[3])
+            && let Some((min, max)) = self.quads.backend.column_bounds(QuadColumn::G)
             && let Some(code) = prepared.probe_code(TermRef::Graph(graph))?
             && eq_on_bounds(min, max, code) == Some(true)
         {

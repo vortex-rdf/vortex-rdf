@@ -49,6 +49,18 @@ pub(crate) enum Event {
     RechunkCut,
     /// An out-of-core build spilled its runs under this directory.
     Spilled(PathBuf),
+    /// An out-of-core build closed a batch of this many distinct terms
+    /// into its term and rank files (`builders::batches`).
+    BatchClosed { terms: usize },
+    /// A block of a build's terms read from its block store
+    /// (`builders::batches::blocks`).
+    BlockRead,
+    /// An FSST training sample drawn from terms by hash
+    /// (`layouts::dictionary::sample`).
+    SampleDrawn,
+    /// A root chunk let out of a build's gate, `out` chunks now out ahead
+    /// of the quad table (`io::container::gate`).
+    RootChunkOut { out: usize },
     /// A term copied into a build's interner, on its first sight.
     TermInterned,
     /// An untouched file-backed store's bytes copied as they are.
@@ -147,6 +159,11 @@ pub(crate) enum Event {
     /// A piece of a served file run its index did not locate, these child
     /// rows, read by row index for a window of its first rows.
     ServedRunPiece(Range<u64>),
+    /// A served file run its index did not locate counted inside its keys'
+    /// run, these child rows: their residual columns read by row range and
+    /// compared, no row id read. The whole run for a count, a piece of it
+    /// for a capped one.
+    ServedRunCounted(Range<u64>),
     /// A bound graph left out of a base match, as every quad of the base (a
     /// file's, or an in-memory one) is in it.
     GraphImplied,
@@ -168,6 +185,21 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// An in-memory keep's pass over this many selected rows, handed them as
+    /// an id list (`listed`) or as a run of rows.
+    KeepPassed { rows: usize, listed: bool },
+    /// An in-memory keep's pass classed its selected rows by its column's
+    /// zones: this many in zones holding none of its codes skipped, in zones
+    /// holding only its codes taken untested, and the rest tested.
+    KeepZones {
+        skipped: u64,
+        taken: u64,
+        tested: u64,
+    },
+    /// A keep settled by its column's bounds over the whole base, no row
+    /// read: the view emptied where they hold none of its codes (`none`),
+    /// kept as it is where they hold only its codes.
+    KeepSettled { none: bool },
     /// A probe's in-memory keep pass, stopped by its window or capped
     /// count, tested a part of this many rows: a pending compare's part's
     /// matches, or a piece of an exact selection.
@@ -288,6 +320,9 @@ pub(crate) enum Event {
     /// A column's zone map read from its file, for a located run's checks or
     /// a file filter's every-row zones.
     ZoneMapRead,
+    /// A file's footer statistics converted to the exact bounds of its quad
+    /// table's column, named.
+    FooterBounds(String),
     /// A located run's checked slots put to its file's statistics, footer
     /// and zone maps.
     StatisticsAsked,

@@ -13,11 +13,9 @@ use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::schema::GRAPH_SLOT;
 #[cfg(feature = "file-io")]
-use crate::store::schema::PRIMARY_COLUMNS;
+use crate::store::schema::QuadColumn;
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::rules::zones_enabled;
-#[cfg(feature = "file-io")]
-use crate::zone_stats::zone_map::footer_bounds;
 use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds};
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZoneSet};
 use std::ops::Range;
@@ -68,9 +66,9 @@ impl StatisticsSource {
     fn column_bounds(&self, slot: usize) -> Option<(u64, u64)> {
         match self {
             #[cfg(feature = "file-io")]
-            StatisticsSource::File(file) => {
-                footer_bounds(file, PRIMARY_COLUMNS[slot]).filter(|_| file.row_count() > 0)
-            }
+            StatisticsSource::File(file) => file
+                .column_bounds(QuadColumn::ALL[slot])
+                .filter(|_| file.row_count() > 0),
             StatisticsSource::Memory { quads, .. } => quads.get(slot)?.column_bounds(),
         }
     }
@@ -227,11 +225,7 @@ pub(super) async fn run_zones(
         let Some(zones) = source.zones(table, check.slot).await? else {
             return Ok(None);
         };
-        checks.push(ZoneCheck {
-            bit: check.slot as u32,
-            code: check.code,
-            zones,
-        });
+        checks.push(ZoneCheck::eq(check.slot as u32, check.code, zones));
     }
     Ok(ZoneSet::new(checks, 0))
 }

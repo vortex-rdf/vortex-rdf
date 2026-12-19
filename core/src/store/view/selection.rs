@@ -525,6 +525,18 @@ pub(crate) enum SelectedRows<'a> {
     Ids(&'a Buffer<RowId>),
 }
 
+impl SelectedRows<'_> {
+    /// The base rows from the first selected row to the last, `None` for
+    /// no row.
+    pub(crate) fn span(&self) -> Option<Range<u64>> {
+        match self {
+            SelectedRows::Run(run) if !run.is_empty() => Some(run.start as u64..run.end as u64),
+            SelectedRows::Ids(ids) => Some(*ids.first()?..*ids.last()? + 1),
+            SelectedRows::Run(_) => None,
+        }
+    }
+}
+
 /// A base row range as `usize` positions, clamped to `base_len` (an
 /// out-of-range end lands on the base's end; an inverted range is empty).
 fn clamped(range: &Range<u64>, base_len: usize) -> Range<usize> {

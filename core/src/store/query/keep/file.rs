@@ -5,11 +5,15 @@
 //! pending filter, then the column read at the rows it left and tested.
 
 use super::cost::{POINT_KEEP_MAX_ROWS, set_is_located};
+use super::zones::keep_zone_set;
 use super::{Keep, SortedColumn};
 use crate::debug;
 use crate::error::Result;
+use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::scan::{file_filter, file_reads, subject_runs};
+use crate::store::scan::file_keeps::KeptColumn;
+use crate::store::scan::residual::asks_statistics;
+use crate::store::scan::{file_keeps, file_reads, subject_runs};
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
@@ -99,10 +103,11 @@ impl VortexRdfStore {
 
     /// The rows of this file view, `base` its base, that every keep of
     /// `passes` admits, by one pass over the splits its rows touch
-    /// ([`kept_file_rows`](file_filter::kept_file_rows)), the pending filter
+    /// ([`kept_file_rows`](file_keeps::kept_file_rows)), the pending filter
     /// evaluated on the way and consumed: the first `reach` of them in file
     /// order, the pass stopping at the split that brings them, or every one
-    /// for `usize::MAX`.
+    /// for `usize::MAX`. Each keep's column reads no row of a zone its zone
+    /// checks settle ([`keep_zone_set`]).
     #[cfg(feature = "file-io")]
     pub(super) async fn passed_file(
         &self,
@@ -119,11 +124,24 @@ impl VortexRdfStore {
             return Ok(self.empty_view());
         }
         let selected = selection.len(row_count);
-        let tests: Vec<_> = passes
-            .iter()
-            .map(|(column, keep)| (column.name(), keep.chunk_test(selected)))
-            .collect();
-        let ids = file_filter::kept_file_rows(file, filter, &selection, &tests, reach).await?;
+        let mut tests = Vec::with_capacity(passes.len());
+        for (column, keep) in passes {
+            // A pass too short for zones to narrow reads no zone map.
+            let zones = match asks_statistics(selected) {
+                true => {
+                    file.zone_maps()
+                        .get(StoreTable::Quads, column.index())
+                        .await?
+                }
+                false => None,
+            };
+            tests.push(KeptColumn {
+                column: column.name(),
+                test: keep.chunk_test(selected),
+                zones: keep_zone_set(zones, keep, selected),
+            });
+        }
+        let ids = file_keeps::kept_file_rows(file, filter, &selection, &tests, reach).await?;
         debug::step!(
             t,
             "[keep] {:?} tested in one pass over {} file rows",

@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 
 mod adoption;
 mod atomic_write;
+mod batches;
+mod build_memory;
 mod builders;
 mod chained;
 mod chunk_reads;
@@ -24,6 +26,7 @@ mod dictionary_handle;
 // shared escaped-literal case list.
 pub(crate) mod escaping;
 mod file_backed;
+pub(crate) mod heap;
 mod index_order;
 mod indexes;
 mod indexes_file;
