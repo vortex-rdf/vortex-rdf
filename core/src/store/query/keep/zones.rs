@@ -8,6 +8,10 @@
 //! (`VORTEX_RDF_ZONES=0`) the bounds alone skip zones and none is taken.
 //! Before any of it, the column's bounds over the whole base may settle the
 //! keep for every view ([`settled_by_bounds`](VortexRdfStore::settled_by_bounds)).
+//! In memory, the zones holding none of the codes are dropped from the rows
+//! a compare left pending still has to compare, before it runs
+//! ([`compare_narrowed_by_zones`]), so neither the compare nor the pass reads
+//! them.
 
 use std::sync::Arc;
 
@@ -21,8 +25,9 @@ use crate::store::VortexRdfStore;
 use crate::store::probes::StructProbes;
 use crate::store::scan::residual::asks_statistics;
 use crate::store::schema::{QuadColumn, RowId};
-use crate::store::view::selection::{RowSelection, SelectedRows};
+use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
 use crate::zone_stats::codes::ZoneCodes;
+use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::rules::zones_enabled;
 use crate::zone_stats::zone_map::ColumnZones;
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
@@ -62,6 +67,46 @@ pub(super) fn keep_zone_set(
         true => set,
         false => set.bounds_only(),
     })
+}
+
+/// `selection`'s compare left pending, narrowed before it runs to the rows
+/// the zones of `keeps` (each a column and its keep) leave: the rows of
+/// every zone holding none of a keep's codes ([`ZoneSet::runs_left`])
+/// dropped from the rows the compare still has to compare, as
+/// [`keep_zone_set`] asks them of a pass over those rows. The compare stays
+/// pending over the rows left, or runs now where they fit its first piece
+/// ([`PendingResidual::narrowed`]). `None` where the selection has no
+/// compare pending or no keep rules out a row of it.
+///
+/// [`PendingResidual::narrowed`]: crate::store::view::pending::PendingResidual::narrowed
+pub(super) fn compare_narrowed_by_zones(
+    selection: &ViewSelection,
+    zones: &QuadZones,
+    keeps: &[(QuadColumn, &Keep)],
+    base_len: usize,
+) -> Result<Option<ViewSelection>> {
+    let ViewSelection::Residual(pending) = selection else {
+        return Ok(None);
+    };
+    let Some(rows) = pending.rows_to_compare() else {
+        return Ok(None);
+    };
+    let Some(span) = rows.as_rows(base_len).span() else {
+        return Ok(None);
+    };
+    let compared = rows.len(base_len);
+    let sets: Vec<ZoneSet> = keeps
+        .iter()
+        .filter_map(|(column, keep)| {
+            keep_zone_set(zones.of_column(column.name()).cloned(), keep, compared)
+        })
+        .collect();
+    let Some(left) = ZoneSet::runs_left(&sets, span) else {
+        return Ok(None);
+    };
+    pending
+        .narrowed(rows.clone().intersect_runs(&left))
+        .map(Some)
 }
 
 impl VortexRdfStore {

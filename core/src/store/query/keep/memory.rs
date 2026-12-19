@@ -4,8 +4,9 @@
 //! a canonical column, else a piece of a chunk at a time, decoded and
 //! compared where the selected rows are dense and read row by row through the
 //! column's probe where they are sparse or few. A compare left pending is
-//! narrowed by the binary search before it runs, and compared first for the
-//! pass, unless a probe's window or capped count stops the pass short
+//! narrowed before it runs, by the binary search, else to the zones the
+//! keeps' codes leave ([`compare_narrowed_by_zones`]), and compared first for
+//! the pass, unless a probe's window or capped count stops the pass short
 //! ([`passed_in_memory`](VortexRdfStore::passed_in_memory)): the pass then
 //! walks the compare part by part, comparing each as it tests it, and any
 //! other selection in growing pieces, until the window's rows are kept.
@@ -18,7 +19,7 @@ use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
 use super::cost::{Declined, KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
-use super::zones::keep_zone_set;
+use super::zones::{compare_narrowed_by_zones, keep_zone_set};
 use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
 use crate::error::Result;
@@ -65,11 +66,16 @@ impl VortexRdfStore {
         } = memory;
         let base_len = base.len();
         let struct_arr = into_struct_array(base.clone())?;
-        // A pending view's deferred ids (or its compare) are needed now: the
-        // keep narrows exact row ids, and a serve plan's run no longer
-        // describes its result.
+        // A pending view's deferred ids (or its compare, over the rows the
+        // keep's zones leave) are needed now: the keep narrows exact row ids,
+        // and a serve plan's run no longer describes its result.
         let compared = self.quads.selection.rows_to_compare().is_some();
-        let selection = self.quads.selection.materialized()?;
+        let narrowed =
+            compare_narrowed_by_zones(&self.quads.selection, zones, &[(column, keep)], base_len)?;
+        let selection = narrowed
+            .as_ref()
+            .unwrap_or(&self.quads.selection)
+            .materialized()?;
         if selection.is_empty(base_len) {
             return Ok(self.empty_view());
         }
@@ -206,7 +212,8 @@ impl VortexRdfStore {
     /// stops once `reach` are kept: the first `reach` of them. A compare left
     /// pending is walked part by part as a window of `reach` rows walks it
     /// ([`PendingResidual::walk`]), so its rows are compared only as far as
-    /// the pass goes; any other selection is materialized and passed in
+    /// the pass goes, and only where the keeps' zones leave them
+    /// ([`compare_narrowed_by_zones`]); any other selection is materialized and passed in
     /// growing pieces from a zone's rows ([`growing_pieces`]), whole where it
     /// holds no more than `reach` rows. Each part is narrowed by every keep
     /// in order ([`keep_by_pass`](Self::keep_by_pass)), each compiled once
@@ -267,7 +274,8 @@ impl VortexRdfStore {
             extend_rows(&mut ids, &kept, base_len);
             Ok(ids.len() < reach)
         };
-        match &self.quads.selection {
+        let narrowed = compare_narrowed_by_zones(&self.quads.selection, zones, passes, base_len)?;
+        match narrowed.as_ref().unwrap_or(&self.quads.selection) {
             ViewSelection::Residual(pending) if pending.rows_to_compare().is_some() => {
                 let rows = pending
                     .rows_to_compare()

@@ -210,6 +210,36 @@ impl ZoneSet {
         }
         runs
     }
+
+    /// The runs of `rows` that no set of `sets` rules out, ascending: every
+    /// set's zones of class none ([`class_runs`](Self::class_runs)) dropped.
+    /// `None` where no set rules out a row of `rows`, which are left as they
+    /// are.
+    pub(crate) fn runs_left<'a>(
+        sets: impl IntoIterator<Item = &'a ZoneSet>,
+        rows: Range<u64>,
+    ) -> Option<Vec<Range<u64>>> {
+        let mut ruled_out: Vec<Range<u64>> = sets
+            .into_iter()
+            .flat_map(|set| set.class_runs(rows.clone()).none)
+            .collect();
+        if ruled_out.is_empty() {
+            return None;
+        }
+        ruled_out.sort_unstable_by_key(|run| run.start);
+        let mut left = Vec::new();
+        let mut at = rows.start;
+        for run in ruled_out {
+            if at < run.start {
+                left.push(at..run.start);
+            }
+            at = at.max(run.end);
+        }
+        if at < rows.end {
+            left.push(at..rows.end);
+        }
+        Some(left)
+    }
 }
 
 #[cfg(test)]
@@ -524,5 +554,31 @@ mod tests {
             }
         );
         assert_eq!(set.class_runs(7..7), ClassRuns::default());
+    }
+
+    /// The rows no set rules out: every set's zones of class none dropped
+    /// from the range, the first and last clipped to it; `None` where no set
+    /// rules out a row of the range, and an empty list where they rule out
+    /// every row.
+    #[test]
+    fn runs_left_drop_every_sets_ruled_out_zones() {
+        // `a` rules out zones 1 and 2, `b` zones 2 and 4.
+        let a = check(0, 5, &[(5, 5), (1, 4), (6, 9), (5, 6), (4, 5), (5, 5)]);
+        let b = check(0, 7, &[(7, 7), (7, 8), (1, 2), (6, 9), (8, 9), (0, 9)]);
+        let (a, b) = (
+            ZoneSet::new(vec![a], 0).unwrap(),
+            ZoneSet::new(vec![b], 0).unwrap(),
+        );
+        assert_eq!(
+            ZoneSet::runs_left([&a, &b], 100..6 * Z - 7),
+            Some(vec![100..Z, 3 * Z..4 * Z, 5 * Z..6 * Z - 7])
+        );
+        assert_eq!(
+            ZoneSet::runs_left([&b, &a], 100..6 * Z - 7),
+            Some(vec![100..Z, 3 * Z..4 * Z, 5 * Z..6 * Z - 7])
+        );
+        assert_eq!(ZoneSet::runs_left([&a], 0..Z), None);
+        assert_eq!(ZoneSet::runs_left([&a, &b], Z + 1..3 * Z), Some(vec![]));
+        assert_eq!(ZoneSet::runs_left([], 0..6 * Z), None);
     }
 }
