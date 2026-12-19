@@ -65,14 +65,17 @@ impl VortexRdfStore {
     /// filter's evaluation, which is never run again.
     ///
     /// A window of a view whose keeps wait ([`keep`](Self::keep)) runs them
-    /// only as far as its last row: one pass over the view's rows in base
-    /// order that stops once `offset + limit` are kept, on file over the
-    /// splits in file order, in memory part by part, and is a position range
-    /// over the rows it kept. A window of no row reads nothing, one that
-    /// cannot cut a row (as above) is the view as it is, its keeps still
-    /// waiting, and one whose `offset + limit` saturates, or of a view whose
-    /// keeps a read has run, is a window of their run over every row, kept
-    /// for the view and its clones.
+    /// only as far as its last row: one pass over the view's rows that stops
+    /// once `offset + limit` are kept, and a window of the rows it kept. On
+    /// a view a by-copy index serves the pass runs in the index's order,
+    /// reading the run only as far as it reaches, and the window is served;
+    /// on any other it runs in base order, on file over the splits in file
+    /// order, in memory part by part, and the window is a position range. A
+    /// window of no row reads nothing, one that cannot cut a row (as above)
+    /// is the view as it is, its keeps still waiting, and one whose
+    /// `offset + limit` saturates, or of a view whose keeps a read has run,
+    /// is a window of their run over every row, kept for the view and its
+    /// clones.
     pub async fn window(&self, offset: usize, limit: usize) -> Result<Self> {
         Ok(self
             .window_cutting(offset, limit)

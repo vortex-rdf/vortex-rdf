@@ -13,19 +13,27 @@
 //!    by binary search ([`Served::searched`]).
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
-//!    which is sorted by subject, for a set kept of the view's whole run:
-//!    each kept subject's rows found by binary search and narrowed to the
-//!    view's pinned prefix the same way (`query/keep/subjects.rs`). A
-//!    column pinned past that prefix is read at those rows, which hold the
-//!    subjects' rows in every graph, so a graph-bound view is located only
-//!    while those reads cost less than the pass. The kept view is a view on
-//!    the base, read in base order, since finding those rows in the index
-//!    would cost a search a row. A narrowed view (a window, partition, keep
-//!    or chained match) passes (4), since the rows it covers are a part of
-//!    the run the base does not know.
+//!    which is sorted by subject, for a set kept of the view's whole run
+//!    while no keep of 4 waits before it: each kept subject's rows found by
+//!    binary search and narrowed to the view's pinned prefix the same way
+//!    (`query/keep/subjects.rs`). A column pinned past that prefix is read
+//!    at those rows, which hold the subjects' rows in every graph, so a
+//!    graph-bound view is located only while those reads cost less than the
+//!    pass. The kept view is a view on the base, read in base order, since
+//!    finding those rows in the index would cost a search a row. A narrowed
+//!    view (a window, partition, keep or chained match) passes (4), since
+//!    the rows it covers are a part of the run the base does not know.
 //! 4. Any other keep, and a set too large for its lookups to cost less than
-//!    the pass ([`cheaper_than_pass`]), tests every row the view covers
-//!    ([`Served::admitted`]).
+//!    the pass ([`cheaper_than_pass`]), tests the rows the view covers in
+//!    the index's order. It waits on the view (`query/keep/pending.rs`): a
+//!    window or capped count tests them only until it has kept the rows it
+//!    reaches ([`served_passed`](VortexRdfStore::served_passed)), a run
+//!    whose graph check has not run walked a part of its matches at a time
+//!    and a file run not yet located found in growing pieces of its bound;
+//!    any other read tests every row ([`Served::admitted`]). A subject set
+//!    kept behind it waits too (3 would read it in base order), and in
+//!    memory a column no probe of the component reads is kept when called,
+//!    as an unserved view's keep is.
 //!
 //! The rules that weigh a lookup against the pass are with every other
 //! keep's, in `query/keep/cost.rs`.
@@ -33,29 +41,65 @@
 use std::sync::Arc;
 
 use super::Served;
+use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::{KeyRole, ServedSpan};
-use crate::store::query::keep::Keep;
 use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
+use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
 
 impl VortexRdfStore {
-    /// [`keep`](Self::keep) of a served view: its rows whose `column` code
-    /// the keep admits, by the first access path that answers (see the
-    /// module docs): the pinned code, a search of the view's run, a location
-    /// of the kept subjects in the base, else a pass testing every row the
-    /// view covers. Each keeps the view served, its rows in the index's
-    /// order on the plan, row ids unsorted, but the location, which keeps
-    /// them as a view on the base, in base order. None kept is the empty
-    /// view. `None` for a view no plan serves, or an in-memory one whose
-    /// column no probe of its component reads: an in-memory pass reads the
-    /// column through it.
+    /// [`keep`](Self::keep) of a served view, run when called: its rows
+    /// whose `column` code the keep admits, by the first access path that
+    /// answers (see the module docs): a lookup
+    /// ([`served_keep_without_pass`](Self::served_keep_without_pass)), else
+    /// a pass testing every row the view covers. Each keeps the view
+    /// served, its rows in the index's order on the plan, row ids unsorted,
+    /// but the location, which keeps them as a view on the base, in base
+    /// order. None kept is the empty view. `None` for a view no plan serves,
+    /// or an in-memory one whose column no probe of its component reads: an
+    /// in-memory pass reads the column through it.
     pub(in crate::store::query) async fn served_keep(
         &self,
         column: QuadColumn,
         keep: &Keep,
+    ) -> Result<Option<Self>> {
+        let Some(served) = Served::of(&self.quads) else {
+            return Ok(None);
+        };
+        if let Some(kept) = self.served_keep_without_pass(column, keep, true).await? {
+            return Ok(Some(kept));
+        }
+        let span = served.span().await?;
+        if span.len() == 0 {
+            return Ok(Some(self.empty_view()));
+        }
+        let test = keep.test(span.len());
+        let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
+            return Ok(None);
+        };
+        observe!(ServedKeepPass(span.len()));
+        self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
+            .map(Some)
+    }
+
+    /// The keep of a served view a lookup answers, run when called (see
+    /// the module docs): the pinned code, a search of the view's run, or,
+    /// with `locate`, a location of the kept subjects in the base. Whether
+    /// a lookup may answer is weighed first against the most rows the view
+    /// may hold, so a keep only the pass answers finds none of its rows: an
+    /// unlocated run stays unlocated, and a pending graph check pending.
+    /// `locate` is false behind a keep that waits: run as called, that
+    /// keep's pass narrows the view first, and a narrowed view's subject
+    /// set is passed, its rows in the index's order. `None` where only a
+    /// pass answers, and for a view no plan serves.
+    pub(in crate::store::query) async fn served_keep_without_pass(
+        &self,
+        column: QuadColumn,
+        keep: &Keep,
+        locate: bool,
     ) -> Result<Option<Self>> {
         let Some(served) = Served::of(&self.quads) else {
             return Ok(None);
@@ -73,6 +117,25 @@ impl VortexRdfStore {
             KeyRole::Sorted => true,
             KeyRole::Behind => false,
         };
+        // A lookup weighed against the most rows the view may hold: one too
+        // costly over them is too costly over the rows it holds.
+        let at_most = served.rows_at_most();
+        let subjects = match (column, keep) {
+            (QuadColumn::S, Keep::Set(codes)) if !sorted => Some(codes),
+            _ => None,
+        };
+        let may_look_up = match (sorted, keep) {
+            (true, Keep::Set(codes)) => cheaper_than_pass(codes.len(), SEARCHED_CODE_ROWS, at_most),
+            (true, Keep::Range(..)) => true,
+            (false, _) => subjects.is_some_and(|codes| {
+                locate
+                    && !served.is_narrowed()
+                    && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, at_most)
+            }),
+        };
+        if !may_look_up {
+            return Ok(None);
+        }
         let span = served.span().await?;
         if span.len() == 0 {
             return Ok(Some(self.empty_view()));
@@ -82,8 +145,7 @@ impl VortexRdfStore {
                 observe!(ServedKeepSearched(kept.len()));
                 return self.served_kept(&served, kept).map(Some);
             }
-        } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
-            && !served.is_narrowed()
+        } else if let Some(codes) = subjects
             && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, span.len())
             && let Some(rows) = self
                 .quads
@@ -93,11 +155,48 @@ impl VortexRdfStore {
         {
             return Ok(Some(self.located_view(rows)));
         }
-        let test = keep.test(span.len());
-        let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
+        Ok(None)
+    }
+
+    /// The first `reach` rows the keeps of `passes` leave of this served
+    /// view, by one pass over its rows in the index's order that stops once
+    /// `reach` are kept ([`Served::admitted_reaching`]): the view narrowed
+    /// to them, served. Each keep is compiled once for the most rows the
+    /// view may hold. `None` for a view no plan serves, or an in-memory one
+    /// with a column no probe of its component reads.
+    pub(in crate::store::query) async fn served_passed(
+        &self,
+        passes: &[(QuadColumn, &Keep)],
+        reach: usize,
+    ) -> Result<Option<Self>> {
+        let Some(served) = Served::of(&self.quads) else {
             return Ok(None);
         };
-        observe!(ServedKeepPass(span.len()));
+        let t = debug::timer();
+        let rows = served.rows_at_most();
+        let mut tests: Vec<KeepTest> = passes.iter().map(|(_, keep)| keep.test(rows)).collect();
+        let columns: Vec<&'static str> = passes.iter().map(|(column, _)| column.name()).collect();
+        // The first keep's test is held in the closure itself, the others
+        // in the vector: the pass tests the first keep's column at every row
+        // it reads, in a loop that reads a test the closure holds once, and
+        // one behind the vector again at every row.
+        let first = (!tests.is_empty()).then(|| tests.remove(0));
+        let admits = move |i: usize, code| match &first {
+            Some(test) if i == 0 => test.admits(code),
+            _ => tests[i - 1].admits(code),
+        };
+        let Some((kept, tested)) = served.admitted_reaching(&columns, admits, reach).await? else {
+            return Ok(None);
+        };
+        debug::step!(
+            t,
+            "[keep] {columns:?} passed in the index's order until {} of {tested} rows were kept",
+            kept.len()
+        );
+        observe!(ServedKeepReached {
+            tested,
+            kept: kept.len()
+        });
         self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
             .map(Some)
     }

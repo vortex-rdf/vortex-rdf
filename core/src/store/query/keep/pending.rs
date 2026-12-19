@@ -1,15 +1,18 @@
-//! Keeps that wait on a view. An unserved view's keep that only a pass over
-//! its rows answers is not run when called: the view [`keep`] returns holds
-//! it, in order with every keep after it. A keep a lookup answers
+//! Keeps that wait on a view. A keep that only a pass over a view's rows
+//! answers is not run when called: the view [`keep`] returns holds it, in
+//! order with every keep after it. A keep a lookup answers
 //! (`keep_without_pass`) still runs at once, on the view without its waiting
-//! keeps, and the view it returns carries them on. A read runs the waiting
-//! keeps first ([`resolved`]): over every row, once for the view and its
-//! clones, which share the run in their [`PendingKeeps`]. Every view a read
-//! derives starts from that run, so no path below the public reads meets a
-//! waiting keep.
+//! keeps, and the view it returns carries them on; a served view's subject
+//! set behind a waiting keep waits too, since one located in the base comes
+//! back in base order. A read runs the waiting keeps first ([`resolved`]):
+//! over every row, once for the view and its clones, which share the run in
+//! their [`PendingKeeps`]; a window or capped count, only as far as it
+//! reaches ([`pending_reaching`]). Every view a read derives starts from
+//! that run, so no path below the public reads meets a waiting keep.
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
+//! [`pending_reaching`]: VortexRdfStore::pending_reaching
 
 use std::sync::Arc;
 
@@ -101,8 +104,9 @@ impl VortexRdfStore {
     }
 
     /// The first `reach` rows of the view this view's waiting keeps leave,
-    /// and none past them: one pass over its rows before the keeps, in base
-    /// order, that stops once `reach` are kept ([`passed`](Self::passed)).
+    /// and none past them: one pass over its rows before the keeps, in their
+    /// order (base order, or a served view's index's order), that stops once
+    /// `reach` are kept ([`passed`](Self::passed)).
     /// A pass that keeps fewer tested every row, so its rows are the keeps'
     /// run: it is cached for the view and its clones, as a read that runs
     /// them whole caches theirs. The empty view for no row, which reads
@@ -184,7 +188,8 @@ impl VortexRdfStore {
     }
 
     /// This view's waiting keeps run over its every row, in order: the view
-    /// they leave, in base order, with no keep waiting.
+    /// they leave, with no keep waiting, in base order or, served, in its
+    /// index's order.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
         let Some(pending) = &self.pending_keeps else {
             return Ok(self.clone());
