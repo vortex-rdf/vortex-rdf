@@ -107,7 +107,7 @@ pub(super) fn compare_narrowed_by_zones(
         return Ok(None);
     };
     let spanned = match (left.first(), left.last()) {
-        (Some(first), Some(last)) => rows.clone().intersect_runs(&[first.start..last.end]),
+        (Some(first), Some(last)) => rows.clone().intersect_range(first.start..last.end),
         _ => RowSelection::empty(),
     };
     pending.narrowed(spanned, &sets).map(Some)
