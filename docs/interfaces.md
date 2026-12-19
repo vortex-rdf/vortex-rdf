@@ -332,8 +332,9 @@ records each zone's graphs with their rows up to 16 of them (files written
 since the `vortexrdf 2026.11.0` edition); a zone of more, or a file written
 before, keeps its bounds alone. In memory the zone maps are those kept
 beside the base, of its quad columns, and beside each index component, of
-its graph column; a check of an index's other columns, or a keep on them,
-is made row by row. A run shorter than a zone checks and tests its few rows
+its code columns, as on file; a check of a column without one (a string
+column), or a keep on it, is made row by row. A run shorter than a zone
+checks and tests its few rows
 directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
 only when a read needs them: a first window of at most 4,096 rows, such as
@@ -392,13 +393,13 @@ opened.
   build, or opening the file again, gives a new one. Equal ids promise equal
   codes; different ids promise nothing, so an engine that interns codes
   re-encodes its constants when the id changes.
-- A store opened by [`from_file`](../core/src/store/persist/open.rs#L261)
+- A store opened by [`from_file`](../core/src/store/persist/open.rs#L256)
   reads its memory-mapped file in place, and so does every view, partition
   and stream derived from it: the file must not be truncated or rewritten
   while any of them lives. Replacing it by a rename
   (as the file writers do) is fine on Unix, where the mapping
   keeps the old file; Windows refuses to rename over a mapped file.
-  [`from_file_in_memory`](../core/src/store/persist/open.rs#L271) loads the
+  [`from_file_in_memory`](../core/src/store/persist/open.rs#L266) loads the
   file whole instead and never reads it again.
 
 ## 6. A store file through vortex's reader

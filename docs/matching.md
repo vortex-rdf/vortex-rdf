@@ -406,7 +406,7 @@ case the ids are materialized and intersected immediately.
 **A bound graph, checked inside the run.** With zones on (`VORTEX_RDF_ZONES`
 not `0`), the in-memory resolver checks a pattern's bound graph inside the
 run it located when the probed component keeps a zone map of its graph
-column ([`graph_zones`](../core/src/store/indexes/components.rs#L316): the
+column ([`graph_zones`](../core/src/store/indexes/components.rs#L327): the
 Dictionary layout's components, built or loaded). The run's rows are
 contiguous in the component, so the component's own `g` column decides them
 a zone at a time ([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L40))
@@ -498,7 +498,7 @@ indexes.
 Then the **zone classes** narrow the rows to compare. An in-memory base keeps
 a zone map of each code column's 8,192-row zones (their exact bounds, and
 for `g` the graphs each zone holds with their rows,
-[`QuadZones`](../core/src/zone_stats/quad_zones.rs#L25)), taken in the pass
+[`QuadZones`](../core/src/zone_stats/quad_zones.rs#L27)), taken in the pass
 that compresses a build's codes or read from the zone tables of the file a
 store is loaded from (`from_file_in_memory`, `from_bytes`), so no query pays
 for them. A base without them (the string layouts) skips this step. Over a
