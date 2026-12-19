@@ -616,52 +616,57 @@ async fn a_capped_count_of_a_kept_served_view_stops_at_its_cap() {
 /// slices and counts of its kept rows, each read a fresh kept view's first:
 /// in every residency, over the whole run and over its rows in one graph
 /// (in memory its graph check's matches walked as far as a read reaches),
-/// for every pass case.
+/// for every pass case, with zone maps on and off.
 #[tokio::test]
 async fn windows_and_counts_of_kept_served_views_answer_as_slices() {
-    // Zone maps on: an in-memory run in `g1` is checked by zones, so a
-    // bounded pass walks its matches only as far as it reaches.
-    let _zones = crate::store::test_hooks::ForcedZones::set(true);
-    let (_dir, stores) = served_keep_stores().await;
-    for (residency, store) in &stores {
-        for run in Run::ALL {
-            let rows = run.rows(store).await;
-            for (case, keeps) in pass_cases(run, &rows) {
-                let what = format!("{residency}, {run:?}, {case}");
-                let expected = admitted(&rows, &keeps);
-                let n = expected.len();
-                let windows = [
-                    (0, 10),
-                    (25, 40),
-                    (n.saturating_sub(3), 10),
-                    (0, usize::MAX),
-                ];
-                for (offset, limit) in windows {
-                    let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
-                    let window = kept.window(offset, limit).await.unwrap();
-                    let want = slice_of(&expected, offset, limit);
-                    let got = if window.size().await.unwrap() == 0 {
-                        vec![]
-                    } else {
+    // With zone maps off an in-memory run bound to a graph is not served
+    // (its graph check reads them): its windows and counts are the
+    // unserved pass's, over the same rows.
+    for zones in [true, false] {
+        let _zones = crate::store::test_hooks::ForcedZones::set(zones);
+        let (_dir, stores) = served_keep_stores().await;
+        for (residency, store) in &stores {
+            let residency = format!("{residency}, zones {zones}");
+            for run in Run::ALL {
+                let rows = run.rows(store).await;
+                let served = served_component(&run.view(store).await);
+                for (case, keeps) in pass_cases(run, &rows) {
+                    let what = format!("{residency}, {run:?}, {case}");
+                    let expected = admitted(&rows, &keeps);
+                    let n = expected.len();
+                    let windows = [
+                        (0, 10),
+                        (25, 40),
+                        (n.saturating_sub(3), 10),
+                        (0, usize::MAX),
+                    ];
+                    for (offset, limit) in windows {
+                        let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
+                        let window = kept.window(offset, limit).await.unwrap();
+                        let want = slice_of(&expected, offset, limit);
+                        let got = if window.size().await.unwrap() == 0 {
+                            vec![]
+                        } else {
+                            assert_eq!(
+                                served_component(&window),
+                                served,
+                                "{what}: window({offset}, {limit})"
+                            );
+                            row_list(&window).await
+                        };
+                        assert_eq!(got, want, "{what}: window({offset}, {limit})");
+                    }
+                    for (cap, want) in [(7, n.min(7)), (n + 1, n)] {
+                        let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
                         assert_eq!(
-                            served_component(&window),
-                            Some("index:posg"),
-                            "{what}: window({offset}, {limit})"
+                            kept.size_capped(cap).await.unwrap(),
+                            want,
+                            "{what}: size_capped({cap})"
                         );
-                        row_list(&window).await
-                    };
-                    assert_eq!(got, want, "{what}: window({offset}, {limit})");
-                }
-                for (cap, want) in [(7, n.min(7)), (n + 1, n)] {
+                    }
                     let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
-                    assert_eq!(
-                        kept.size_capped(cap).await.unwrap(),
-                        want,
-                        "{what}: size_capped({cap})"
-                    );
+                    assert_eq!(kept.size().await.unwrap(), n, "{what}: size");
                 }
-                let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
-                assert_eq!(kept.size().await.unwrap(), n, "{what}: size");
             }
         }
     }
@@ -759,49 +764,56 @@ impl Cut {
 /// wait answer as slices and counts of its kept rows, and a window's base
 /// row ids name those rows: in every residency, over the whole run and its
 /// rows in one graph, a window, a kept window (its rows listed) and an
-/// object set's runs, each wider than a pass's first piece.
+/// object set's runs, each wider than a pass's first piece, with zone maps
+/// on and off.
 #[tokio::test]
 async fn windows_and_counts_of_cut_kept_served_views_answer_as_slices() {
-    let _zones = crate::store::test_hooks::ForcedZones::set(true);
-    let (_dir, stores) = served_keep_stores().await;
-    for (residency, store) in &stores {
-        for run in Run::ALL {
-            let rows = run.rows(store).await;
-            for cut in Cut::ALL {
-                let cut_rows = cut.rows(&rows);
-                assert!(cut_rows.len() > FIRST_PIECE_ROWS, "{run:?}, {cut:?}");
-                for (case, keeps) in cut.cases(run, &cut_rows) {
-                    let what = format!("{residency}, {run:?}, {cut:?}, {case}");
-                    let expected = admitted(&cut_rows, &keeps);
-                    let n = expected.len();
-                    let windows = [
-                        (0, 10),
-                        (25, 40),
-                        (n.saturating_sub(3), 10),
-                        (0, usize::MAX),
-                    ];
-                    for (offset, limit) in windows {
-                        let view = cut.view(store, run, &rows).await;
-                        let kept = view.keep_many(&keeps).await.unwrap();
-                        let window = kept.window(offset, limit).await.unwrap();
-                        let mut want = slice_of(&expected, offset, limit);
-                        let what = format!("{what}: window({offset}, {limit})");
-                        if want.is_empty() {
-                            assert_eq!(window.size().await.unwrap(), 0, "{what}");
-                            continue;
+    // With zone maps off an in-memory run bound to a graph is not served,
+    // as in the sweep above.
+    for zones in [true, false] {
+        let _zones = crate::store::test_hooks::ForcedZones::set(zones);
+        let (_dir, stores) = served_keep_stores().await;
+        for (residency, store) in &stores {
+            let residency = format!("{residency}, zones {zones}");
+            for run in Run::ALL {
+                let rows = run.rows(store).await;
+                let served = served_component(&run.view(store).await);
+                for cut in Cut::ALL {
+                    let cut_rows = cut.rows(&rows);
+                    assert!(cut_rows.len() > FIRST_PIECE_ROWS, "{run:?}, {cut:?}");
+                    for (case, keeps) in cut.cases(run, &cut_rows) {
+                        let what = format!("{residency}, {run:?}, {cut:?}, {case}");
+                        let expected = admitted(&cut_rows, &keeps);
+                        let n = expected.len();
+                        let windows = [
+                            (0, 10),
+                            (25, 40),
+                            (n.saturating_sub(3), 10),
+                            (0, usize::MAX),
+                        ];
+                        for (offset, limit) in windows {
+                            let view = cut.view(store, run, &rows).await;
+                            let kept = view.keep_many(&keeps).await.unwrap();
+                            let window = kept.window(offset, limit).await.unwrap();
+                            let mut want = slice_of(&expected, offset, limit);
+                            let what = format!("{what}: window({offset}, {limit})");
+                            if want.is_empty() {
+                                assert_eq!(window.size().await.unwrap(), 0, "{what}");
+                                continue;
+                            }
+                            assert_eq!(served_component(&window), served, "{what}");
+                            assert_eq!(row_list(&window).await, want, "{what}");
+                            let mut named = base_ordered_codes(&window).await;
+                            named.sort_unstable();
+                            want.sort_unstable();
+                            assert_eq!(named, want, "{what}: the rows its ids name");
                         }
-                        assert_eq!(served_component(&window), Some("index:posg"), "{what}");
-                        assert_eq!(row_list(&window).await, want, "{what}");
-                        let mut named = base_ordered_codes(&window).await;
-                        named.sort_unstable();
-                        want.sort_unstable();
-                        assert_eq!(named, want, "{what}: the rows its ids name");
-                    }
-                    for (cap, want) in [(7, n.min(7)), (n + 1, n)] {
-                        let view = cut.view(store, run, &rows).await;
-                        let kept = view.keep_many(&keeps).await.unwrap();
-                        let got = kept.size_capped(cap).await.unwrap();
-                        assert_eq!(got, want, "{what}: size_capped({cap})");
+                        for (cap, want) in [(7, n.min(7)), (n + 1, n)] {
+                            let view = cut.view(store, run, &rows).await;
+                            let kept = view.keep_many(&keeps).await.unwrap();
+                            let got = kept.size_capped(cap).await.unwrap();
+                            assert_eq!(got, want, "{what}: size_capped({cap})");
+                        }
                     }
                 }
             }
