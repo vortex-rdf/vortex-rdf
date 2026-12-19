@@ -7,6 +7,7 @@
 //! the pushed-down filters, `file_scans` drives row scans and maps a
 //! [`RowSelection`] onto vortex's scan knobs, `file_filter` evaluates a
 //! filter split by split and computes statistics-only pruning envelopes,
+//! `file_keeps` passes keeps over the splits a filter leaves rows in,
 //! `subject_runs` locates runs of the sorted subject column, `read_plan`
 //! chooses how an exact selection's rows are read, and `file_reads` reads
 //! them by id through the file's cached chunk probes, and `column_reads` one
@@ -24,6 +25,8 @@ pub(crate) mod column_reads;
 pub(crate) mod file_exprs;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_filter;
+#[cfg(feature = "file-io")]
+pub(crate) mod file_keeps;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_reads;
 #[cfg(feature = "file-io")]

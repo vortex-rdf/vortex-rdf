@@ -11,9 +11,9 @@ use crate::debug;
 use crate::error::Result;
 use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::scan::file_filter::KeptColumn;
+use crate::store::scan::file_keeps::KeptColumn;
 use crate::store::scan::residual::asks_statistics;
-use crate::store::scan::{file_filter, file_reads, subject_runs};
+use crate::store::scan::{file_keeps, file_reads, subject_runs};
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
@@ -103,7 +103,7 @@ impl VortexRdfStore {
 
     /// The rows of this file view, `base` its base, that every keep of
     /// `passes` admits, by one pass over the splits its rows touch
-    /// ([`kept_file_rows`](file_filter::kept_file_rows)), the pending filter
+    /// ([`kept_file_rows`](file_keeps::kept_file_rows)), the pending filter
     /// evaluated on the way and consumed: the first `reach` of them in file
     /// order, the pass stopping at the split that brings them, or every one
     /// for `usize::MAX`. Each keep's column reads no row of a zone its zone
@@ -141,7 +141,7 @@ impl VortexRdfStore {
                 zones: keep_zone_set(zones, keep, selected),
             });
         }
-        let ids = file_filter::kept_file_rows(file, filter, &selection, &tests, reach).await?;
+        let ids = file_keeps::kept_file_rows(file, filter, &selection, &tests, reach).await?;
         debug::step!(
             t,
             "[keep] {:?} tested in one pass over {} file rows",
