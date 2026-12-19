@@ -87,16 +87,15 @@ pub(super) enum StatisticsSource {
     #[cfg(feature = "file-io")]
     File(Arc<NativeStoreFile>),
     /// An in-memory base: its quad code columns' zone maps
-    /// ([`QuadZones`]), whose whole bounds stand for a footer's, and the
-    /// zone map of the graph column of the index component holding the
-    /// run's table, where it is one and keeps it
-    /// ([`IndexComponent::graph_zones`]). A component's other columns have
-    /// none, so a check of them is made row by row.
+    /// ([`QuadZones`]), whose whole bounds stand for a footer's, and those of
+    /// the code columns of the index component holding the run's table,
+    /// where it is one ([`IndexComponent::zones`]). A column without a map
+    /// (a string column, a reference child's `val`) is checked row by row.
     ///
-    /// [`IndexComponent::graph_zones`]: crate::store::indexes::IndexComponent::graph_zones
+    /// [`IndexComponent::zones`]: crate::store::indexes::IndexComponent::zones
     Memory {
         quads: Arc<QuadZones>,
-        graph: Option<Arc<ColumnZones>>,
+        component: Option<Arc<QuadZones>>,
     },
 }
 
@@ -115,16 +114,17 @@ impl StatisticsSource {
     }
 
     /// The zone map of `table`'s column at `slot`: the file's, read on first
-    /// use; in memory the base's for the quad table, and the component's
-    /// graph zones for another table's `g`.
+    /// use; in memory the base's for the quad table, and the index
+    /// component's for another table.
     async fn zones(&self, table: StoreTable, slot: usize) -> Result<Option<Arc<ColumnZones>>> {
         match self {
             #[cfg(feature = "file-io")]
             StatisticsSource::File(file) => file.zone_maps().get(table, slot).await,
-            StatisticsSource::Memory { quads, graph } => Ok(match table {
+            StatisticsSource::Memory { quads, component } => Ok(match table {
                 StoreTable::Quads => quads.get(slot).cloned(),
-                _ if slot == GRAPH_SLOT => graph.clone(),
-                _ => None,
+                _ => component
+                    .as_ref()
+                    .and_then(|zones| zones.get(slot).cloned()),
             }),
         }
     }

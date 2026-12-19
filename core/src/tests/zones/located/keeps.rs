@@ -309,9 +309,10 @@ async fn keeps_past_a_class_bits_beside_a_graph_check_by_id() {
 }
 
 /// A subject range kept on `index:posg`'s type run, which sorts its rows by
-/// subject within the one object: on file the run's subject zones class
-/// it, so only its rows in the two zones that hold subjects on both sides
-/// of the range are read, and the zone of subjects within it is taken.
+/// subject within the one object: the run's subject zones class it, on
+/// file and in memory, so only its rows in the two zones that hold
+/// subjects on both sides of the range are read, and the zone of subjects
+/// within it is taken.
 #[tokio::test]
 async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
     if !locate_enabled() {
@@ -325,15 +326,44 @@ async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
         let count = || async { store.count_probe(&probe).await.unwrap() };
         let (counted, rec) = zones_agree(tag, count).await;
         assert_eq!(counted, 10_000, "{tag}: the subjects kept");
-        // An in-memory index component keeps no zone map of its subjects.
-        if tag.ends_with("on file") {
-            let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
-            assert_eq!(
-                keep_rows_tested(&rec),
-                mixed,
-                "{tag}: the mixed zones' rows"
-            );
-        }
+        let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+        assert_eq!(
+            keep_rows_tested(&rec),
+            mixed,
+            "{tag}: the mixed zones' rows"
+        );
+    }
+}
+
+/// `"Taxon"`'s run on `index:ospg`, its first 40,000 rows (`"Taxon"` sorts
+/// before every `"o…"` object), kept to predicate `link`, which none of its
+/// rows hold: the run's predicate zones class it, on file and in memory, so
+/// its zones 0 to 3, which hold `type` alone, are skipped unread, and only
+/// its rows in zone 4, which it shares with `link`'s rows, are tested.
+#[tokio::test]
+async fn a_predicate_keep_on_a_copy_run_reads_only_its_mixed_zones() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let taxon = code_of(store, "\"Taxon\"").await;
+        let first = code_of(store, "\"o00000\"").await;
+        assert!(taxon < first, "{tag}: Taxon sorts first");
+        let link = code_of(store, "<http://example.org/link>").await;
+        let probe = Probe::from(CodePattern::new(None, None, Some(taxon), None))
+            .keep(QuadColumn::P, Keep::set([link]));
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (counted, rec) = zones_agree(tag, count).await;
+        assert_eq!(counted, 0, "{tag}: no Taxon row is a link");
+        assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
+        assert_eq!(
+            keep_rows_tested(&rec),
+            (RUN - 4 * ZONE_ROWS) as u64,
+            "{tag}: the run's rows in zone 4"
+        );
+        drop(rec);
+        answers_as_rows_do(tag, store, &probe, 0).await;
     }
 }
 
