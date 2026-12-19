@@ -79,7 +79,11 @@ async fn a_graph_keep_reads_only_the_zones_it_leaves_mixed() {
         let (counted, rec) = zones_agree(tag, count).await;
         assert_eq!(counted, RUN / 2, "{tag}: graph 1's rows");
         assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
-        assert_eq!(keep_rows_tested(&rec), mixed, "{tag}: the mixed zones' rows");
+        assert_eq!(
+            keep_rows_tested(&rec),
+            mixed,
+            "{tag}: the mixed zones' rows"
+        );
         drop(rec);
         let _off = ForcedZones::set(false);
         let rec = Recorder::start();
@@ -108,7 +112,11 @@ async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
         // An in-memory index component keeps no zone map of its subjects.
         if tag.ends_with("on file") {
             let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
-            assert_eq!(keep_rows_tested(&rec), mixed, "{tag}: the mixed zones' rows");
+            assert_eq!(
+                keep_rows_tested(&rec),
+                mixed,
+                "{tag}: the mixed zones' rows"
+            );
         }
     }
 }

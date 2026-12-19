@@ -250,7 +250,11 @@ pub(super) async fn decide_by_statistics(
             Some(true) => {
                 note(counters::ZONE_COLUMN, rows);
                 observe!(KeepSettled { none: false });
-                if run.relisting.as_ref().is_some_and(|set| set.keep == keep.bit) {
+                if run
+                    .relisting
+                    .as_ref()
+                    .is_some_and(|set| set.keep == keep.bit)
+                {
                     run.relisting = None;
                 }
             }

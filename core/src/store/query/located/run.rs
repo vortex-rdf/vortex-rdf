@@ -421,11 +421,7 @@ impl LocatedRun {
     /// ([`ZoneSet::recorded_in`]), else, for a positional check, its rows
     /// counted on the check's column's encoding ([`Column::count_eq`]); any
     /// other mixed zone's matches are known by reading its rows.
-    async fn zone_matches(
-        &self,
-        zones: &ZoneSet,
-        part: &ZonePart,
-    ) -> Result<ZoneMatches> {
+    async fn zone_matches(&self, zones: &ZoneSet, part: &ZonePart) -> Result<ZoneMatches> {
         let rows = part.rows.clone();
         let unsettled = match zones.class(part.zone) {
             ZoneClass::None => {

@@ -32,6 +32,7 @@ use super::plan::{Tables, sorted_slot};
 use super::run::{LocatedRun, Rows, RunTable};
 use super::statistics::{gap_rows, passing};
 use crate::Probe;
+use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -40,11 +41,12 @@ use crate::store::query::keep::cost::{
     GAP_VIEW_ROWS_PER_TEST_ROW, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, SEARCHED_CODE_ROWS,
     SEARCHED_TEST_ROWS, cheaper_than_pass, lookups_cost_less,
 };
-use crate::counters::{self, note};
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
+use crate::store::schema::TermCode;
 use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::zone_set::{ZoneClass, ZoneSet};
+use vortex_buffer::Buffer;
 
 /// The general match's view of a located run's rows, as the run weighs
 /// declining a keep to it ([`declines`](LocatedRun::declines)): the rows it
@@ -219,14 +221,7 @@ impl LocatedRun {
                 Rows::Run(run) => column.read(run.clone()).await?,
                 Rows::Ids(ids) => column.take(ids).await?,
             };
-            let admitted = rows
-                .into_ids()
-                .into_iter()
-                .zip(codes.iter())
-                .filter(|&(_, &code)| keep.test.admits(code))
-                .map(|(row, _)| row)
-                .collect();
-            rows = Rows::Ids(admitted);
+            rows = Rows::Ids(admitted(rows.into_ids(), &codes, &keep.test));
         }
         Ok(rows)
     }
@@ -434,6 +429,21 @@ impl LocatedRun {
         };
         Ok(Some(from.start..if past_last { to.end } else { to.start }))
     }
+}
+
+/// The rows of `ids` whose `codes`, read at them in order, `test` admits,
+/// in order: narrowed in place by a plain loop, which a filtering
+/// iterator's collect is not always compiled to.
+fn admitted(mut ids: Vec<u64>, codes: &Buffer<TermCode>, test: &KeepTest) -> Vec<u64> {
+    let mut kept = 0;
+    for (at, &code) in codes.iter().enumerate().take(ids.len()) {
+        if test.admits(code) {
+            ids[kept] = ids[at];
+            kept += 1;
+        }
+    }
+    ids.truncate(kept);
+    ids
 }
 
 /// `ids`, ascending, by the zones of `zones` they fall in: the rows of the
