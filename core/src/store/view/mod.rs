@@ -264,6 +264,13 @@ impl QuadsSource {
         Some((&base.file, base.filter.to_evaluate()?))
     }
 
+    /// The plan serving this view off a file's index, when one does
+    /// ([`FileServePlan`]); `None` in memory.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn file_plan(&self) -> Option<&FileServePlan> {
+        self.file()?.serve.as_ref()
+    }
+
     /// Whether this source still covers every base row: no pushed-down
     /// filter and an all-rows selection.
     pub(crate) fn is_unrefined(&self) -> bool {

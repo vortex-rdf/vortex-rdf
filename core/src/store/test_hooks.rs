@@ -634,7 +634,7 @@ impl VortexRdfStore {
     pub(crate) fn debug_serve_row_range(&self) -> Option<Range<u64>> {
         use crate::store::indexes::ServedSpan;
         let view = self.debug_read_view();
-        match view.quads.file()?.serve.as_ref()?.span()? {
+        match view.quads.file_plan()?.span()? {
             ServedSpan::Range(range) => Some(range),
             ServedSpan::Runs(_) | ServedSpan::Kept(_) => None,
         }
