@@ -208,7 +208,9 @@ impl ComponentRoster {
 /// The zone maps of a store file's index children's code columns, by
 /// component name, as an in-memory component keeps them
 /// ([`QuadZones::read`] of each child's table): read concurrently, each from
-/// its columns' zone tables through `source`.
+/// its columns' zone tables through `source`. A column whose zone table is
+/// missing or shaped otherwise has no map; one that fails to decode fails
+/// the open, as the quad child's does.
 #[cfg(feature = "file-io")]
 async fn component_zones(
     file: &NativeStoreFile,
@@ -362,7 +364,7 @@ impl VortexRdfStore {
     /// into an in-memory base, the dictionary child is lifted resident, and
     /// the index children become in-memory components adopted *un-executed*
     /// (buffer-backed) and canonicalized on their first use, so a load pays
-    /// nothing for an index it never queries.
+    /// only its code columns' zone tables for an index it never queries.
     ///
     /// The subject binary-search stamp is restored from the file's own
     /// provenance, never assumed: only when the root metadata records a

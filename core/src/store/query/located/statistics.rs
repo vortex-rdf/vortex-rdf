@@ -90,7 +90,8 @@ pub(super) enum StatisticsSource {
     /// ([`QuadZones`]), whose whole bounds stand for a footer's, and those of
     /// the code columns of the index component holding the run's table,
     /// where it is one ([`IndexComponent::zones`]). A column without a map
-    /// (a string column, a reference child's `val`) is checked row by row.
+    /// (one its file wrote no zone table for, or zoned in zones of another
+    /// length) is checked row by row.
     ///
     /// [`IndexComponent::zones`]: crate::store::indexes::IndexComponent::zones
     Memory {
