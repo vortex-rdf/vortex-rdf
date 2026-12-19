@@ -73,6 +73,12 @@ impl<T: Copy> WindowCursor<T> {
         self.seen < self.offset
     }
 
+    /// Whether the window's first match is still to come: no more than its
+    /// offset counted so far, so a part may yet be skipped by its count.
+    pub(crate) fn before_window(&self) -> bool {
+        self.seen <= self.offset
+    }
+
     /// A part's matches, in order: those in the window kept, all counted.
     pub(crate) fn take(&mut self, matches: &[T]) {
         let from = self.offset.saturating_sub(self.seen).min(matches.len());

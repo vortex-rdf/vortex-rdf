@@ -389,6 +389,41 @@ async fn a_first_page_its_first_block_fills_asks_no_statistics() {
     }
 }
 
+/// A first page its first block leaves short goes on zone by zone from
+/// where that block ends, once the statistics it then asks class its keep:
+/// subjects `s05000` to `s05099` kept on the type run, whose first 4,096
+/// rows hold none of them, so the rows tested are that block's and the
+/// run's next 5,056 rows, the rest of zone 5, which holds the page, on file
+/// and in memory; the block is not tested again.
+#[tokio::test]
+async fn a_first_page_past_its_first_block_goes_on_zone_by_zone() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let from = code_of(store, "<http://example.org/s05000>").await;
+        let to = code_of(store, "<http://example.org/s05100>").await;
+        let probe = type_probe(store, vec![(QuadColumn::S, Keep::range(from..to))])
+            .await
+            .window(0, Some(10));
+        let page = || async { probe_rows(store, &probe).await };
+        let (rows, rec) = zones_agree(tag, page).await;
+        assert_eq!(rows.len(), 10, "{tag}");
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: asked past the first block"
+        );
+        let rest_of_zone_5 = (6 * ZONE_ROWS - RUN) as u64 - 4_096;
+        assert_eq!(
+            keep_rows_tested(&rec),
+            4_096 + rest_of_zone_5,
+            "{tag}: the first block, then the rest of zone 5"
+        );
+    }
+}
+
 /// A first page of a run checked by row id reads the small first piece it
 /// reads with no keep (64 rows for ten), each a read of the quad table at
 /// its id, its keep tested there row by row, before any statistics are
