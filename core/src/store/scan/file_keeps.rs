@@ -55,8 +55,9 @@ pub(crate) struct KeptColumn {
 /// split by rank, so a column is read only where the filter and the tests
 /// before it kept rows, and no id list of the filter's own matches is
 /// built. A column with zone checks reads no row of a zone they settle
-/// ([`kept_in_split`]). A split's zones are classed only once its task
-/// runs, so a pass that stops early classes no zone past its last split. The tests run on the values, never as
+/// ([`kept_in_split`]). A split's zones are classed only as the driver
+/// takes the split, so a pass that stops early classes none past the
+/// splits it took. The tests run on the values, never as
 /// expressions bound into the file's readers. The splits answer in file order,
 /// their evaluations spawned onto the runtime's workers from two up, as
 /// [`map_filter_splits`](super::file_filter::map_filter_splits) spawns its own,
@@ -106,45 +107,51 @@ pub(crate) async fn kept_file_rows(
         })
         .collect::<Result<Vec<_>>>()?;
     let projections = Arc::new(projections);
-    let tasks: Vec<SplitTask> = split_starts(&mask_selection, ranges)
-        .into_iter()
-        .map(|(start, range)| {
-            let filter = filter.clone();
-            let reader = Arc::clone(&reader);
-            let projections = Arc::clone(&projections);
-            async move {
-                let runs: Vec<Option<ClassRuns>> = projections
-                    .iter()
-                    .map(|(_, _, zones)| {
-                        zones.as_ref().map(|zones| zones.class_runs(range.clone()))
-                    })
-                    .collect();
-                let mut mask = start;
-                if let Some(filter) = filter {
-                    let ruled_out = runs.iter().flatten().map(|runs| runs.none.as_slice());
-                    mask = without_runs(mask, ruled_out, &range);
-                    if !mask.all_false() {
-                        mask = filter.evaluate(&range, mask).await?;
-                    }
-                }
-                let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-                for ((projection, test, _), runs) in projections.iter().zip(&runs) {
-                    if mask.all_false() {
-                        break;
-                    }
-                    let reader = reader.as_ref();
-                    let runs = runs.as_ref();
-                    mask = kept_in_split(reader, projection, test, runs, &range, mask, &mut ctx)
-                        .await?;
-                }
-                Ok((mask, range))
-            }
-            .boxed()
-        })
-        .collect();
+    let starts = split_starts(&mask_selection, ranges);
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, tests.len());
-    let spawn = ScanDriver::for_filter_evaluation(tasks.len()) == ScanDriver::Spawned;
+    let spawn = ScanDriver::for_filter_evaluation(starts.len()) == ScanDriver::Spawned;
+    // A split's zones are classed by each tested column's zone checks as
+    // the driver takes the split: with a filter, its rows in the zones they
+    // rule out are cleared, and a split left with none is dropped unspawned.
+    let tasks = starts.into_iter().filter_map(move |(start, range)| {
+        let runs: Vec<Option<ClassRuns>> = projections
+            .iter()
+            .map(|(_, _, zones)| zones.as_ref().map(|zones| zones.class_runs(range.clone())))
+            .collect();
+        let start = match &filter {
+            Some(_) => {
+                let ruled_out = runs.iter().flatten().map(|runs| runs.none.as_slice());
+                without_runs(start, ruled_out, &range)
+            }
+            None => start,
+        };
+        if start.all_false() {
+            return None;
+        }
+        let filter = filter.clone();
+        let reader = Arc::clone(&reader);
+        let projections = Arc::clone(&projections);
+        let task: SplitTask = async move {
+            let mut mask = match filter {
+                Some(filter) => filter.evaluate(&range, start).await?,
+                None => start,
+            };
+            let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
+            for ((projection, test, _), runs) in projections.iter().zip(&runs) {
+                if mask.all_false() {
+                    break;
+                }
+                let reader = reader.as_ref();
+                let runs = runs.as_ref();
+                mask =
+                    kept_in_split(reader, projection, test, runs, &range, mask, &mut ctx).await?;
+            }
+            Ok((mask, range))
+        }
+        .boxed();
+        Some(task)
+    });
     let first = if bounded {
         available_parallelism().max(2)
     } else {
