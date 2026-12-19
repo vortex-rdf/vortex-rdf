@@ -667,6 +667,148 @@ async fn windows_and_counts_of_kept_served_views_answer_as_slices() {
     }
 }
 
+/// How a narrowed case cuts its run's view before keeping it: not at all,
+/// by a window (a range of the run), or by a window of it kept by a pass
+/// (rows listed beside their ids), each cut wider than a pass's first
+/// piece, so a bounded pass over it reads past that piece.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Uncut,
+    Window,
+    KeptWindow,
+}
+
+impl Cut {
+    const ALL: [Cut; 3] = [Cut::Uncut, Cut::Window, Cut::KeptWindow];
+
+    /// The pass a kept window keeps before its window: every subject of
+    /// `rows` but the first and the last.
+    fn first_keep(rows: &[[TermCode; 4]]) -> Vec<(QuadColumn, Keep)> {
+        let subjects = subjects_of(rows);
+        let inner = subjects[1]..subjects[subjects.len() - 1];
+        vec![(QuadColumn::S, Keep::range(inner))]
+    }
+
+    /// `run`'s view of `store`, matched afresh and cut; `rows` its rows.
+    async fn view(
+        self,
+        store: &VortexRdfStore,
+        run: Run,
+        rows: &[[TermCode; 4]],
+    ) -> VortexRdfStore {
+        let view = run.view(store).await;
+        match self {
+            Cut::Uncut => view,
+            Cut::Window => view.window(7, 20_000).await.unwrap(),
+            Cut::KeptWindow => {
+                let kept = view.keep_many(&Self::first_keep(rows)).await.unwrap();
+                kept.window(5, 20_000).await.unwrap()
+            }
+        }
+    }
+
+    /// The cut view's rows, of its run's `rows`.
+    fn rows(self, rows: &[[TermCode; 4]]) -> Vec<[TermCode; 4]> {
+        match self {
+            Cut::Uncut => rows.to_vec(),
+            Cut::Window => slice_of(rows, 7, 20_000),
+            Cut::KeptWindow => slice_of(&admitted(rows, &Self::first_keep(rows)), 5, 20_000),
+        }
+    }
+
+    /// The keeps of a view so cut, of `rows` its rows, each beside its
+    /// name: on a cut view [`pass_cases`]; on an uncut one an object set
+    /// (the runs a search finds) under a subject range waiting, and an
+    /// object set searched behind one waiting and before another.
+    fn cases(
+        self,
+        run: Run,
+        rows: &[[TermCode; 4]],
+    ) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
+        if !matches!(self, Cut::Uncut) {
+            return pass_cases(run, rows);
+        }
+        let objects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[2]).collect();
+        let objects: Vec<TermCode> = objects.into_iter().collect();
+        let some_objects = (
+            QuadColumn::O,
+            Keep::set([
+                objects[0],
+                objects[objects.len() / 2],
+                objects[objects.len() - 1],
+            ]),
+        );
+        let subjects = subjects_of(rows);
+        let at = |eighths: usize| subjects[subjects.len() * eighths / 8];
+        let range = (QuadColumn::S, Keep::range(at(1)..at(5)));
+        let wider = (QuadColumn::S, Keep::range(at(0)..at(7)));
+        vec![
+            (
+                "an object set, a subject range",
+                vec![some_objects.clone(), range.clone()],
+            ),
+            (
+                "a subject range, an object set, a subject range",
+                vec![wider, some_objects, range],
+            ),
+        ]
+    }
+}
+
+/// Windows and capped counts of a served view cut before its pass keeps
+/// wait answer as slices and counts of its kept rows, and a window's base
+/// row ids name those rows: in every residency, over the whole run and its
+/// rows in one graph, a window, a kept window (its rows listed) and an
+/// object set's runs, each wider than a pass's first piece.
+#[tokio::test]
+async fn windows_and_counts_of_cut_kept_served_views_answer_as_slices() {
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        for run in Run::ALL {
+            let rows = run.rows(store).await;
+            for cut in Cut::ALL {
+                let cut_rows = cut.rows(&rows);
+                assert!(cut_rows.len() > FIRST_PIECE_ROWS, "{run:?}, {cut:?}");
+                for (case, keeps) in cut.cases(run, &cut_rows) {
+                    let what = format!("{residency}, {run:?}, {cut:?}, {case}");
+                    let expected = admitted(&cut_rows, &keeps);
+                    let n = expected.len();
+                    let windows = [
+                        (0, 10),
+                        (25, 40),
+                        (n.saturating_sub(3), 10),
+                        (0, usize::MAX),
+                    ];
+                    for (offset, limit) in windows {
+                        let view = cut.view(store, run, &rows).await;
+                        let kept = view.keep_many(&keeps).await.unwrap();
+                        let window = kept.window(offset, limit).await.unwrap();
+                        let mut want = slice_of(&expected, offset, limit);
+                        let what = format!("{what}: window({offset}, {limit})");
+                        if want.is_empty() {
+                            assert_eq!(window.size().await.unwrap(), 0, "{what}");
+                            continue;
+                        }
+                        assert_eq!(served_component(&window), Some("index:posg"), "{what}");
+                        assert_eq!(row_list(&window).await, want, "{what}");
+                        let mut named = base_ordered_codes(&window).await;
+                        named.sort_unstable();
+                        want.sort_unstable();
+                        assert_eq!(named, want, "{what}: the rows its ids name");
+                    }
+                    for (cap, want) in [(7, n.min(7)), (n + 1, n)] {
+                        let view = cut.view(store, run, &rows).await;
+                        let kept = view.keep_many(&keeps).await.unwrap();
+                        let got = kept.size_capped(cap).await.unwrap();
+                        assert_eq!(got, want, "{what}: size_capped({cap})");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A probe over a served view whose keeps only a pass answers tests the
 /// view's rows only up to its window's last row, as a window of the kept
 /// view does.
