@@ -21,12 +21,13 @@
 //! kept on the store between calls: a window checks its run again, where a
 //! stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in six modules: [`plan`] chooses the run that
+//! The run itself lives in seven modules: [`plan`] chooses the run that
 //! answers a pattern, [`keep`] applies a probe's keeps to it, [`listed`]
 //! reads a reference run's set keep from its codes' own runs, [`run`] reads
-//! it, [`column`] searches and reads its tables' columns, a file's or an
-//! in-memory base's alike, and [`statistics`] asks the base's whole-column
-//! bounds and zone maps which of its rows its checks keep. Only their file
+//! it, [`zoned`] by the zones its statistics class, [`column`] searches and
+//! reads its tables' columns, a file's or an in-memory base's alike, and
+//! [`statistics`] asks the base's whole-column bounds and zone maps which of
+//! its rows its checks and keeps leave. Only their file
 //! variants need the `file-io` feature: without it (wasm) an in-memory
 //! store locates runs as a native one does.
 
@@ -244,5 +245,6 @@ mod listed;
 mod plan;
 mod run;
 mod statistics;
+mod zoned;
 
 pub(crate) use plan::LocatedTables;

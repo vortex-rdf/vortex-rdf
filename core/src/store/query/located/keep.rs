@@ -32,7 +32,6 @@ use super::plan::{Tables, sorted_slot};
 use super::run::{LocatedRun, Rows, RunTable};
 use super::statistics::{gap_rows, passing};
 use crate::Probe;
-use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -45,7 +44,6 @@ use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
 use crate::store::schema::TermCode;
 use crate::zone_stats::codes::ZoneCodes;
-use crate::zone_stats::zone_set::{ZoneClass, ZoneSet};
 use vortex_buffer::Buffer;
 
 /// The general match's view of a located run's rows, as the run weighs
@@ -71,7 +69,8 @@ pub(super) struct RunKeep {
     /// The slot whose codes the keep tests, `(s, p, o, g)`: one the pattern
     /// leaves free.
     pub(super) slot: usize,
-    test: KeepTest,
+    /// What a code of the slot passes to be kept.
+    pub(super) test: KeepTest,
     /// The keep itself, whose codes the statistics check once the run asks
     /// them ([`codes`](Self::codes)).
     keep: Keep,
@@ -224,70 +223,6 @@ impl LocatedRun {
             rows = Rows::Ids(admitted(rows.into_ids(), &codes, &keep.test));
         }
         Ok(rows)
-    }
-
-    /// Of `rows`, those every keep of `keeps` admits, as `zones` (the keeps'
-    /// zone maps over the table `rows` are read from) class them: a row in a
-    /// zone of class none is dropped and one of class all kept unread; the
-    /// rows of the zones of class mixed are read once for each keep they
-    /// leave unsettled, in order, at the rows the keeps before it left, one
-    /// read a keep for every such zone of `rows`. The rows are narrowed in
-    /// place, so a keep every zone leaves unsettled costs the zones' classes
-    /// beside its test, and no copy of the rows.
-    async fn kept_by_zones<'a>(
-        &'a self,
-        zones: &ZoneSet,
-        rows: Rows,
-        keeps: impl Iterator<Item = &'a RunKeep>,
-    ) -> Result<Rows> {
-        let mut ids = rows.into_ids();
-        let mut runs = zone_runs(zones, &mut ids);
-        for keep in keeps {
-            if ids.is_empty() {
-                break;
-            }
-            let mask = keep.mask();
-            let unsettled = |bits: u32| bits & mask != 0;
-            let column = &self.table.columns()[keep.slot];
-            let codes = if runs.iter().all(|&(_, bits)| unsettled(bits)) {
-                observe!(LocatedKeepRead(ids.len() as u64));
-                column.take(&ids).await?
-            } else {
-                let (mut read, mut start) = (Vec::new(), 0);
-                for &(end, bits) in &runs {
-                    if unsettled(bits) {
-                        read.extend_from_slice(&ids[start..end]);
-                    }
-                    start = end;
-                }
-                if read.is_empty() {
-                    continue;
-                }
-                observe!(LocatedKeepRead(read.len() as u64));
-                column.take(&read).await?
-            };
-            let mut admits = codes.iter().map(|&code| keep.test.admits(code));
-            let (mut kept, mut start) = (0, 0);
-            for (end, bits) in &mut runs {
-                if unsettled(*bits) {
-                    for at in start..*end {
-                        if admits.next() == Some(true) {
-                            ids[kept] = ids[at];
-                            kept += 1;
-                        }
-                    }
-                } else {
-                    if kept != start {
-                        ids.copy_within(start..*end, kept);
-                    }
-                    kept += *end - start;
-                }
-                start = *end;
-                *end = kept;
-            }
-            ids.truncate(kept);
-        }
-        Ok(Rows::Ids(ids))
     }
 
     /// Whether the general match finds the rows `keep` on `slot` admits for
@@ -444,44 +379,4 @@ fn admitted(mut ids: Vec<u64>, codes: &Buffer<TermCode>, test: &KeepTest) -> Vec
     }
     ids.truncate(kept);
     ids
-}
-
-/// `ids`, ascending, by the zones of `zones` they fall in: the rows of the
-/// zones of class none dropped, in place, and the rest as runs of zones of
-/// one class, each the index of `ids` its rows end at beside the keeps that
-/// class leaves unsettled (none where every keep admits its rows). A zone's
-/// rows are found by binary search, so the runs cost a class a zone.
-fn zone_runs(zones: &ZoneSet, ids: &mut Vec<u64>) -> Vec<(usize, u32)> {
-    let zone_len = zones.zone_len();
-    let mut runs: Vec<(usize, u32)> = Vec::new();
-    let (mut kept, mut start) = (0, 0);
-    while let Some(&first) = ids.get(start) {
-        let zone = first / zone_len;
-        let zone_end = (zone + 1).saturating_mul(zone_len);
-        let end = start + ids[start..].partition_point(|&id| id < zone_end);
-        let rows = (end - start) as u64;
-        let unsettled = match zones.class(zone) {
-            ZoneClass::None => {
-                note(counters::ZONE_NONE, rows);
-                start = end;
-                continue;
-            }
-            ZoneClass::All => {
-                note(counters::ZONE_ALL, rows);
-                0
-            }
-            ZoneClass::Mixed { unsettled } => unsettled,
-        };
-        if kept != start {
-            ids.copy_within(start..end, kept);
-        }
-        kept += end - start;
-        match runs.last_mut() {
-            Some((run_end, bits)) if *bits == unsettled => *run_end = kept,
-            _ => runs.push((kept, unsettled)),
-        }
-        start = end;
-    }
-    ids.truncate(kept);
-    runs
 }

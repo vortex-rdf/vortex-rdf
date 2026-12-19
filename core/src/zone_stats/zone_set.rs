@@ -218,6 +218,26 @@ impl ZoneSet {
         check.zones.recorded_rows(part.zone, &check.codes)
     }
 
+    /// The parts of `rows` ([`parts`](Self::parts)) with their zones'
+    /// classes ([`class`](Self::class)), in order, a part joined to the one
+    /// before it where both are of one class, the checks a mixed zone leaves
+    /// unsettled included: each run of zones to read at once, where
+    /// [`class_runs`](Self::class_runs) joins mixed zones whatever they
+    /// leave unsettled.
+    pub(crate) fn runs_in_order(&self, rows: Range<u64>) -> Vec<(ZoneClass, Range<u64>)> {
+        let mut runs: Vec<(ZoneClass, Range<u64>)> = Vec::new();
+        for ZonePart { zone, rows } in self.parts(rows) {
+            let class = self.class(zone);
+            match runs.last_mut() {
+                Some((last, joined)) if *last == class && joined.end == rows.start => {
+                    joined.end = rows.end
+                }
+                _ => runs.push((class, rows)),
+            }
+        }
+        runs
+    }
+
     /// The parts of `rows` ([`parts`](Self::parts)) by their zones'
     /// classes ([`class`](Self::class)), a part joined to the run before it
     /// where that run is of its class and ends where the part starts.

@@ -17,7 +17,7 @@ use vortex_buffer::Buffer;
 
 use crate::counters::{self, note};
 use crate::store::read::window_cursor::WindowCursor;
-use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
+use crate::zone_stats::zone_set::{ZoneClass, ZoneSet};
 
 /// The run answering a pattern, as [`located_run`](VortexRdfStore::located_run)
 /// finds it: its positions in a table ([`RunTable`]) and the checks a
@@ -277,7 +277,7 @@ impl LocatedRun {
             None => self.checked_rows(span, self.positional_bits()).await?,
             Some(zones) => {
                 let mut rows = Vec::new();
-                for (class, part) in classed(zones, span) {
+                for (class, part) in zones.runs_in_order(span) {
                     match class {
                         ZoneClass::None => note(counters::ZONE_NONE, part.end - part.start),
                         ZoneClass::All => {
@@ -316,7 +316,7 @@ impl LocatedRun {
     /// [`mask`](RunKeep::mask)): the checks' rows
     /// ([`positions_checked`](Self::positions_checked)) that the keeps
     /// admit ([`tested`](Self::tested)).
-    async fn checked_rows(&self, span: Range<u64>, bits: u32) -> Result<Vec<u64>> {
+    pub(super) async fn checked_rows(&self, span: Range<u64>, bits: u32) -> Result<Vec<u64>> {
         let rows = self.positions_checked(span, bits).await?;
         let keeps = self.keeps.iter().filter(|keep| keep.mask() & bits != 0);
         Ok(self.tested(rows, keeps).await?.into_ids())
@@ -413,128 +413,12 @@ impl LocatedRun {
         self.holding(column, check, rows).await
     }
 
-    /// The matches of the run's positions `part` (a zone's, one of
-    /// `zones`'), as far as they are counted unread ([`ZoneMatches`]): none
-    /// for a zone of class none, its rows for one of class all, and for a
-    /// mixed zone with one check or keep unsettled there its recorded rows
-    /// of the codes when the part is the whole zone
-    /// ([`ZoneSet::recorded_in`]), else, for a positional check, its rows
-    /// counted on the check's column's encoding ([`Column::count_eq`]); any
-    /// other mixed zone's matches are known by reading its rows.
-    async fn zone_matches(&self, zones: &ZoneSet, part: &ZonePart) -> Result<ZoneMatches> {
-        let rows = part.rows.clone();
-        let unsettled = match zones.class(part.zone) {
-            ZoneClass::None => {
-                note(counters::ZONE_NONE, rows.end - rows.start);
-                return Ok(ZoneMatches::Counted(0));
-            }
-            ZoneClass::All => {
-                note(counters::ZONE_ALL, rows.end - rows.start);
-                return Ok(ZoneMatches::Counted(rows.end - rows.start));
-            }
-            ZoneClass::Mixed { unsettled } => unsettled,
-        };
-        if unsettled.count_ones() != 1 {
-            return Ok(ZoneMatches::Unsettled(unsettled));
-        }
-        let bit = unsettled.trailing_zeros();
-        if let Some(matches) = zones.recorded_in(bit, part) {
-            observe!(ZoneRecorded(rows.end - rows.start));
-            note(counters::ZONE_RECORDED, rows.end - rows.start);
-            return Ok(ZoneMatches::Counted(matches));
-        }
-        let Some((check, column)) = self.positional(bit as usize) else {
-            return Ok(ZoneMatches::Unsettled(unsettled));
-        };
-        observe!(ZoneCounted(rows.end - rows.start));
-        note(counters::ZONE_COUNTED, rows.end - rows.start);
-        Ok(ZoneMatches::Counted(
-            column.count_eq(rows, check.code).await?,
-        ))
-    }
-
-    /// The matches of the run's positions `part` (a zone's, one of
-    /// `zones`'), counted: unread where the zones count them
-    /// ([`zone_matches`](Self::zone_matches)), else read for the checks
-    /// and keeps the zone leaves unsettled.
-    async fn zone_count(&self, zones: &ZoneSet, part: &ZonePart) -> Result<u64> {
-        Ok(match self.zone_matches(zones, part).await? {
-            ZoneMatches::Counted(matches) => matches,
-            ZoneMatches::Unsettled(bits) => {
-                self.checked_rows(part.rows.clone(), bits).await?.len() as u64
-            }
-        })
-    }
-
     /// The positional check of `slot`, with its column.
-    fn positional(&self, slot: usize) -> Option<(&Check, &Column)> {
+    pub(super) fn positional(&self, slot: usize) -> Option<(&Check, &Column)> {
         self.checks.iter().find_map(|check| match &check.kind {
             CheckKind::Positional { column } if check.slot == slot => Some((check, column)),
             _ => None,
         })
-    }
-
-    /// The zones that decide the run's every check and keep, where the
-    /// statistics class them all: the run's matches are counted zone by
-    /// zone ([`zoned_window`](Self::zoned_window)), a keep the zones leave
-    /// out narrowing them only as its rows are read.
-    fn zoned(&self) -> Option<&ZoneSet> {
-        let zones = self.zones()?;
-        let bits = zones.bits();
-        self.keeps
-            .iter()
-            .all(|keep| keep.mask() & bits != 0)
-            .then_some(zones)
-    }
-
-    /// [`window_of_matches`](Self::window_of_matches) of a run decided by
-    /// zones: the zone holding the window's first match found by the zones'
-    /// counts ([`zone_matches`](Self::zone_matches)), the window read from
-    /// there a zone at a time, and the count, when `whole`, finished by the
-    /// counts of the zones past it ([`zone_count`](Self::zone_count)).
-    pub(super) async fn zoned_window(
-        &self,
-        zones: &ZoneSet,
-        offset: usize,
-        limit: Option<usize>,
-        whole: bool,
-    ) -> Result<(u64, Rows)> {
-        let run = &self.positions();
-        let parts: Vec<ZonePart> = zones.parts(run.clone()).collect();
-        let mut cursor = WindowCursor::new(offset, limit);
-        // Until the zone holding the window's first match, each zone is
-        // skipped by its count: unread where the zones count it, else read
-        // once, its matches taken where the window starts in it.
-        let mut before = true;
-        let mut at = 0;
-        while at < parts.len() && !cursor.is_full() {
-            let part = &parts[at];
-            at += 1;
-            if before
-                && let ZoneMatches::Counted(n) = self.zone_matches(zones, part).await?
-                && cursor.skips(n as usize)
-            {
-                continue;
-            }
-            let rows = &part.rows;
-            let kept = self
-                .block(rows.start - run.start..rows.end - run.start)
-                .await?
-                .into_ids();
-            if before && cursor.skips(kept.len()) {
-                continue;
-            }
-            before = false;
-            cursor.take(&kept);
-        }
-        let (window, counted) = cursor.finish(at == parts.len());
-        let mut total = counted.at_least() as u64;
-        if whole {
-            for part in &parts[at..] {
-                total += self.zone_count(zones, part).await?;
-            }
-        }
-        Ok((total, Rows::Ids(window)))
     }
 
     /// Of `rows` (ascending), those holding `check`'s code in `column`, read
@@ -808,32 +692,6 @@ impl LocatedRun {
 /// A listed run's rows at its positions `at`, shared with its list.
 fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
     ids.slice(at.start as usize..at.end as usize)
-}
-
-/// What a run's zones tell of the matches at a zone's positions, unread
-/// ([`zone_matches`](LocatedRun::zone_matches)).
-enum ZoneMatches {
-    /// So many, by the zone's class, a record or a column's encoding.
-    Counted(u64),
-    /// Known by reading the rows for the checks and keeps these bits name.
-    Unsettled(u32),
-}
-
-/// The parts of `span` ([`ZoneSet::parts`]) with their zones' classes, a
-/// part joined to the one before it where both are of one class, unsettled
-/// checks and keeps included, so each such run of zones is read at once.
-fn classed(zones: &ZoneSet, span: Range<u64>) -> Vec<(ZoneClass, Range<u64>)> {
-    let mut classed: Vec<(ZoneClass, Range<u64>)> = Vec::new();
-    for ZonePart { zone, rows } in zones.parts(span) {
-        let class = zones.class(zone);
-        match classed.last_mut() {
-            Some((last, joined)) if *last == class && joined.end == rows.start => {
-                joined.end = rows.end
-            }
-            _ => classed.push((class, rows)),
-        }
-    }
-    classed
 }
 
 /// Rows of a checked run a window reads in its first block: at most, for a
