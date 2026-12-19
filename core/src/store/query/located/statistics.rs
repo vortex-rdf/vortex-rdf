@@ -16,6 +16,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::schema::GRAPH_SLOT;
 #[cfg(feature = "file-io")]
 use crate::store::schema::QuadColumn;
+use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::rules::zones_enabled;
 use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds};
@@ -203,8 +204,6 @@ impl LocatedRun {
 /// the run's zones against the checks and keeps left ([`run_zones`],
 /// [`keep_zones`]). The quad table's bounds speak for an index child's
 /// columns, which hold its values.
-///
-/// [`ZoneCodes::on_bounds`]: crate::zone_stats::codes::ZoneCodes::on_bounds
 pub(super) async fn decide_by_statistics(
     source: &StatisticsSource,
     run: &mut LocatedRun,
@@ -232,10 +231,13 @@ pub(super) async fn decide_by_statistics(
     for at in settled.into_iter().rev() {
         run.checks.remove(at);
     }
+    // The codes of each keep left, beside it in `run.keeps`.
+    let mut codes = Vec::with_capacity(run.keeps.len());
     for keep in std::mem::take(&mut run.keeps) {
+        let keep_codes = keep.codes();
         let whole = source
             .column_bounds(keep.slot)
-            .and_then(|(min, max)| keep.codes.on_bounds(min, max));
+            .and_then(|(min, max)| keep_codes.on_bounds(min, max));
         match whole {
             Some(false) => {
                 note(counters::ZONE_COLUMN, rows);
@@ -252,12 +254,15 @@ pub(super) async fn decide_by_statistics(
                     run.relisting = None;
                 }
             }
-            None => run.keeps.push(keep),
+            None => {
+                run.keeps.push(keep);
+                codes.push(keep_codes);
+            }
         }
     }
-    let positions = run_zones(source, run).await?;
+    let positions = run_zones(source, run, &codes).await?;
     let covered = positions.as_ref().map_or(0, ZoneSet::bits);
-    let keeps = keep_zones(source, run, covered).await?;
+    let keeps = keep_zones(source, run, &codes, covered).await?;
     if positions.is_some() || keeps.is_some() {
         run.statistics = Statistics::Zoned(RunZones { positions, keeps });
     }
@@ -290,13 +295,14 @@ pub(super) fn passing(zones: &ZoneSet, positions: Range<u64>) -> u64 {
 /// The zone checks of `run`'s positions over its table ([`ZoneSet`]): its
 /// checks' columns' zone maps ([`StatisticsSource::zones`]), a file's read
 /// once per file, each check named by its slot, and on a sorted run, whose
-/// keeps read its own table, its keeps' ([`keep_checks`]). `None` when a
-/// check reads by row id, a checked column has no zone map, the run's
-/// positions are in no table (a listed run's), or neither a check nor a
-/// keep has one, for the run to check every row.
+/// keeps read its own table, its keeps' ([`keep_checks`]), of `codes`, each
+/// keep's beside it. `None` when a check reads by row id, a checked column
+/// has no zone map, the run's positions are in no table (a listed run's), or
+/// neither a check nor a keep has one, for the run to check every row.
 pub(super) async fn run_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
+    codes: &[ZoneCodes],
 ) -> Result<Option<ZoneSet>> {
     let Some(table) = run.table.store_table() else {
         return Ok(None);
@@ -311,8 +317,8 @@ pub(super) async fn run_zones(
         };
         checks.push(ZoneCheck::eq(check.slot as u32, check.code, zones));
     }
-    let keeps: Vec<&RunKeep> = match run.table {
-        RunTable::Sorted { .. } => run.keeps.iter().collect(),
+    let keeps: Vec<(&RunKeep, &ZoneCodes)> = match run.table {
+        RunTable::Sorted { .. } => run.keeps.iter().zip(codes).collect(),
         RunTable::Reference { .. } | RunTable::Listed { .. } => Vec::new(),
     };
     let (kept, unzoned) = keep_checks(source, table, &keeps).await?;
@@ -323,16 +329,19 @@ pub(super) async fn run_zones(
 /// The zone checks of `run`'s keeps left to test that `covered` (the bits
 /// its positions' zones class) leaves, over the table those keeps read: a
 /// sorted run's own, the quad table at a reference or listed run's row ids
-/// ([`keep_checks`]). `None` with no such keep, or none with a zone map.
+/// ([`keep_checks`]), of `codes`, each keep's beside it. `None` with no such
+/// keep, or none with a zone map.
 pub(super) async fn keep_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
+    codes: &[ZoneCodes],
     covered: u32,
 ) -> Result<Option<ZoneSet>> {
-    let keeps: Vec<&RunKeep> = run
+    let keeps: Vec<(&RunKeep, &ZoneCodes)> = run
         .keeps
         .iter()
-        .filter(|keep| keep.mask() & covered == 0)
+        .zip(codes)
+        .filter(|(keep, _)| keep.mask() & covered == 0)
         .collect();
     if keeps.is_empty() {
         return Ok(None);
@@ -345,25 +354,25 @@ pub(super) async fn keep_zones(
     Ok(ZoneSet::new(checks, unzoned))
 }
 
-/// The zone checks of `keeps` over `table`'s columns, each named by the
-/// keep's bit: those of the keeps whose column has a zone map, beside the
-/// bits of those without, which every zone leaves unsettled. None where a
-/// keep's bit is past a class's (`u32`'s), so every keep is tested row by
-/// row.
+/// The zone checks of `keeps`, each beside its codes, over `table`'s
+/// columns, each named by the keep's bit: those of the keeps whose column
+/// has a zone map, beside the bits of those without, which every zone
+/// leaves unsettled. None where a keep's bit is past a class's (`u32`'s), so
+/// every keep is tested row by row.
 async fn keep_checks(
     source: &StatisticsSource,
     table: StoreTable,
-    keeps: &[&RunKeep],
+    keeps: &[(&RunKeep, &ZoneCodes)],
 ) -> Result<(Vec<ZoneCheck>, u32)> {
-    if keeps.iter().any(|keep| keep.mask() == 0) {
+    if keeps.iter().any(|(keep, _)| keep.mask() == 0) {
         return Ok((Vec::new(), 0));
     }
     let (mut checks, mut unzoned) = (Vec::with_capacity(keeps.len()), 0);
-    for keep in keeps {
+    for &(keep, codes) in keeps {
         match source.zones(table, keep.slot).await? {
             Some(zones) => checks.push(ZoneCheck {
                 bit: keep.bit,
-                codes: keep.codes.clone(),
+                codes: codes.clone(),
                 zones,
             }),
             None => unzoned |= keep.mask(),
