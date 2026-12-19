@@ -392,6 +392,10 @@ impl VortexRdfStore {
 
         let col = struct_arr.unmasked_field_by_name(column.name())?;
         let base_len = base.len();
+        observe!(KeepPassed {
+            rows: selection.len(base_len),
+            listed: matches!(selection, RowSelection::Ids(_)),
+        });
         if let Some(prim) = cached_code_primitive(col) {
             let codes = prim.as_slice::<TermCode>();
             let kept = selection.filter_rows(base_len, |row| test.admits(codes[row]));

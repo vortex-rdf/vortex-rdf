@@ -14,7 +14,7 @@ use std::sync::Arc;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 
-use super::{Keep, KeepTest};
+use super::{Keep, KeepTest, ascending_unique};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -28,10 +28,12 @@ use crate::zone_stats::zone_map::ColumnZones;
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
 
 impl Keep {
-    /// The codes this keep admits, as a zone check reads them.
+    /// The codes this keep admits, as a zone check reads them: a set's
+    /// ascending and unique, as the check counts them, whatever order and
+    /// repeats a set built by hand holds them in.
     pub(super) fn zone_codes(&self) -> ZoneCodes {
         match self {
-            Keep::Set(codes) => ZoneCodes::Set(codes.clone()),
+            Keep::Set(codes) => ZoneCodes::Set(ascending_unique(codes.clone())),
             Keep::Range(lo, hi) => ZoneCodes::Range(*lo..*hi),
         }
     }
@@ -83,9 +85,11 @@ impl VortexRdfStore {
     /// admits, its zones classed first where `zones` has the keep's checks
     /// ([`keep_zone_set`]): the selected rows in zones holding none of its
     /// codes skipped, those in zones holding only its codes taken, and the
-    /// rest passed at once ([`keep_by_pass`](Self::keep_by_pass)), the kept
-    /// rows in base order. A selection whose zones are all mixed is passed
-    /// as it is.
+    /// rest passed ([`keep_by_pass`](Self::keep_by_pass)), the kept rows in
+    /// base order. A run of rows (every row, or a range) is passed a run of
+    /// mixed zones at a time, so no row of it is listed to be tested; an id
+    /// list at once, its ids in mixed zones. A selection whose zones are all
+    /// mixed is passed as it is.
     pub(super) fn keep_by_zones(
         struct_arr: &StructArray,
         base: &ArrayRef,
@@ -96,25 +100,55 @@ impl VortexRdfStore {
         zones: Option<&ZoneSet>,
     ) -> Result<RowSelection> {
         let base_len = base.len();
+        let pass =
+            |part: &RowSelection| Self::keep_by_pass(struct_arr, base, probes, part, column, test);
         let runs = zones
             .zip(selection.as_rows(base_len).span())
             .map(|(zones, span)| zones.class_runs(span));
         let Some(runs) = runs.filter(|runs| !runs.none.is_empty() || !runs.all.is_empty()) else {
-            return Self::keep_by_pass(struct_arr, base, probes, selection, column, test);
+            return pass(selection);
         };
         let taken = selection.clone().intersect_runs(&runs.all);
-        let mixed = selection.clone().intersect_runs(&runs.mixed);
-        observe!(KeepZones {
-            skipped: (selection.len(base_len) - taken.len(base_len) - mixed.len(base_len)) as u64,
-            taken: taken.len(base_len) as u64,
-            tested: mixed.len(base_len) as u64,
-        });
-        let tested = match mixed.is_empty(base_len) {
-            true => mixed,
-            false => Self::keep_by_pass(struct_arr, base, probes, &mixed, column, test)?,
+        let mixed: Vec<RowSelection> = match selection.clip_runs(&runs.mixed) {
+            Some(runs) => runs.into_iter().map(RowSelection::Range).collect(),
+            None => vec![selection.clone().intersect_runs(&runs.mixed)],
         };
-        Ok(merged(taken, tested, base_len))
+        observe!(KeepZones {
+            skipped: (selection.len(base_len) - taken.len(base_len)) as u64
+                - mixed
+                    .iter()
+                    .map(|part| part.len(base_len) as u64)
+                    .sum::<u64>(),
+            taken: taken.len(base_len) as u64,
+            tested: mixed.iter().map(|part| part.len(base_len) as u64).sum(),
+        });
+        let tested = mixed
+            .iter()
+            .filter(|part| !part.is_empty(base_len))
+            .map(pass)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(merged(taken, concatenated(tested, base_len), base_len))
     }
+}
+
+/// `parts`, disjoint selections of a base of `base_len` rows in base order,
+/// as one selection: a lone part as it is, else their ids one part after
+/// another.
+fn concatenated(parts: Vec<RowSelection>, base_len: usize) -> RowSelection {
+    let mut parts = parts.into_iter().filter(|part| !part.is_empty(base_len));
+    let Some(first) = parts.next() else {
+        return RowSelection::empty();
+    };
+    let Some(second) = parts.next() else {
+        return first;
+    };
+    let mut ids: Vec<RowId> = rows(&first, base_len)
+        .chain(rows(&second, base_len))
+        .collect();
+    for part in parts {
+        ids.extend(rows(&part, base_len));
+    }
+    RowSelection::from_ids(ids.into())
 }
 
 /// The rows of `a` and `b`, disjoint selections of a base of `base_len`
@@ -172,5 +206,27 @@ mod tests {
             merged(RowSelection::empty(), ids(&[4]), 100),
             RowSelection::Ids(ids) if ids.as_slice() == [4]
         ));
+    }
+
+    /// Selections in base order concatenate into their rows one after
+    /// another, empty ones dropped; a lone one stays as it is.
+    #[test]
+    fn concatenated_selections_follow_each_other() {
+        let ids = |ids: &[RowId]| RowSelection::from_ids(ids.iter().copied().collect());
+        let parts = vec![
+            ids(&[1, 4]),
+            RowSelection::empty(),
+            RowSelection::Range(10..12),
+            ids(&[30]),
+        ];
+        assert_eq!(
+            rows(&concatenated(parts, 100), 100).collect::<Vec<_>>(),
+            [1, 4, 10, 11, 30]
+        );
+        assert!(matches!(
+            concatenated(vec![RowSelection::empty(), RowSelection::Range(3..9)], 100),
+            RowSelection::Range(range) if range == (3..9)
+        ));
+        assert!(concatenated(vec![RowSelection::empty()], 100).is_empty(100));
     }
 }

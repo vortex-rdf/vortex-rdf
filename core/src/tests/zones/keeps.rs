@@ -120,6 +120,15 @@ fn keep_zone_rows(rec: &Recorder) -> (u64, u64, u64) {
     })
 }
 
+/// Each in-memory keep pass `rec` saw: the rows it was handed, and whether
+/// as an id list, in order.
+fn keep_passes(rec: &Recorder) -> Vec<(usize, bool)> {
+    rec.picked(|e| match e {
+        Event::KeepPassed { rows, listed } => Some((*rows, *listed)),
+        _ => None,
+    })
+}
+
 /// Whether each keep `rec` saw settled by its column's whole bounds held
 /// none of the column's codes, in order.
 fn keeps_settled(rec: &Recorder) -> Vec<bool> {
@@ -158,6 +167,30 @@ async fn zoned_keeps_answer_as_rows_do() {
     }
 }
 
+/// A set keep naming a code twice, as a [`Keep::Set`] built by hand may,
+/// keeps that code's rows once, zones on and off, in every residency: on
+/// the object column, whose zone 1 holds objects 2 and 3, codes next to
+/// each other, and on the predicate column, whose two codes are next to
+/// each other over the whole base.
+#[tokio::test]
+async fn a_set_keep_naming_a_code_twice_keeps_its_rows_once() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let (o2, p0) = (object(store, 2).await, all[0][1]);
+        assert_eq!(object(store, 3).await, o2 + 1, "{residency}: o02, o03");
+        assert_eq!(all[1][1], p0 + 1, "{residency}: p0, p1");
+        for (column, code) in [(QuadColumn::O, o2), (QuadColumn::P, p0)] {
+            let twice = Keep::Set(vortex_buffer::Buffer::from(vec![code, code]));
+            let what = format!("{residency}: {column:?} {twice:?}");
+            let keeps = [(column, twice)];
+            let (rows, _) = zones_agree(&what, || kept_rows(store, &keeps)).await;
+            let once = [(column, Keep::set([code]))];
+            assert_eq!(rows, admitted(&all, &once), "{what}");
+        }
+    }
+}
+
 /// A keep over every row skips the zones whose bounds hold none of its
 /// codes, takes the zone holding only its codes whole, and tests the zone
 /// holding some, in memory and on file, where it reads no row of a zone it
@@ -183,6 +216,43 @@ async fn a_keep_skips_zones_it_rules_out_and_takes_zones_it_holds() {
             keep_zone_rows(&rec),
             (skipped, zone, zone),
             "{residency}: zones on"
+        );
+    }
+}
+
+/// An in-memory keep passes the runs of zones its codes leave mixed apart,
+/// each as a run of rows where it keeps a run, so it lists no row it tests;
+/// and at once, as one list, where it keeps a list. Objects 0 and 4 leave
+/// zones 0 and 2 mixed, zone 1 between them skipped: over every row two
+/// passes of a zone each; after the predicate's keep, one pass of the half
+/// of the two zones that keep left.
+#[tokio::test]
+async fn an_in_memory_keep_passes_its_mixed_runs_without_listing_a_run() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in stores
+        .iter()
+        .filter(|(residency, _)| *residency != "on file")
+    {
+        let all = row_list(store).await;
+        let objects = (QuadColumn::O, objects(store, &[0, 4]).await);
+        let zone = ZONE_ROWS as u64;
+        let skipped = (ROWS - 2 * ZONE_ROWS) as u64;
+        let keeps = [objects.clone()];
+        let (rows, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(rows, admitted(&all, &keeps), "{residency}: rows");
+        assert_eq!(keep_zones(&rec), [(skipped, 0, 2 * zone)], "{residency}");
+        assert_eq!(
+            keep_passes(&rec),
+            [(ZONE_ROWS, false), (ZONE_ROWS, false)],
+            "{residency}: a zone a pass, as runs"
+        );
+        let keeps = [(QuadColumn::P, Keep::set([all[0][1]])), objects];
+        let (rows, rec) = zones_agree(residency, || kept_rows(store, &keeps)).await;
+        assert_eq!(rows, admitted(&all, &keeps), "{residency}: rows after p");
+        assert_eq!(
+            keep_passes(&rec).last(),
+            Some(&(ZONE_ROWS, true)),
+            "{residency}: one pass of a list after p"
         );
     }
 }
