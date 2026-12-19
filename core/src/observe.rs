@@ -197,8 +197,9 @@ pub(crate) enum Event {
         tested: u64,
     },
     /// A keep settled by its column's bounds over the whole base, no row
-    /// read: the view emptied where they hold none of its codes (`none`),
-    /// kept as it is where they hold only its codes.
+    /// read: the view, or a probe's located run, emptied where they hold
+    /// none of its codes (`none`), kept as it is where they hold only its
+    /// codes.
     KeepSettled { none: bool },
     /// A probe's in-memory keep pass, stopped by its window or capped
     /// count, tested a part of this many rows: a pending compare's part's
@@ -283,8 +284,9 @@ pub(crate) enum Event {
     /// run costs, or would test a keep on more rows than a checked run is
     /// read row by row.
     LocatedKeepDeclined,
-    /// A probe's located run left keeps to test on its rows, row by row as
-    /// its blocks are read: a run of this many positions.
+    /// A probe's located run left keeps to test on its rows as its blocks
+    /// are read, zone by zone where its statistics class them: a run of
+    /// this many positions.
     LocatedKeepTested(u64),
     /// A located run read a keep's column at this many rows to test it.
     LocatedKeepRead(u64),

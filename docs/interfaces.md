@@ -282,7 +282,7 @@ row. Any other keep is tested on the run's rows as they are read, after
 its checks, as far as the statistics (below) leave it to: the column's
 whole bounds empty the run where no row can admit the keep and drop the
 keep where every row does, and the zone maps of the table the rows are read
-from (a sorted table's own, the quad table's at a reference run's row ids)
+from (a sorted table's own, the quad table's at a reference or listed run's row ids)
 class those rows' zones against it, as they class a check's. The general
 match takes the probe instead, before any set is listed, where it looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
@@ -332,8 +332,10 @@ its graph column; a check of an index's other columns, or a keep on them,
 is made row by row. A run shorter than a zone checks and tests its few rows
 directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
-only when a read needs them: a first window that the run's first 4,096 rows
-fill, such as a 64-row first page, is read from those rows without them.
+only when a read needs them: a first window of at most 4,096 rows, such as
+a 64-row first page, is read from the run's first rows without them, and
+asks them only once its walk has read 4,096 rows (5,440 on a run checked
+by row id, which it reads in growing pieces).
 The general match, which no located run answers, uses the same statistics.
 On file, a filter of code equalities takes the zones where every row holds
 every code without evaluating itself, and prunes the rest by the zones'

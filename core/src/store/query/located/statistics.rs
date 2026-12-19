@@ -42,7 +42,9 @@ impl Statistics {
     /// What a run listed from this one's rows (`located/listed.rs`) keeps
     /// of these statistics: the zones of the quad table its keeps are read
     /// from, or the base to ask them of; never its positions' zones, which
-    /// class another table's rows.
+    /// class another table's rows. The zones it keeps still class the keep
+    /// the listing applied, which every listed row admits, so they drop no
+    /// listed row for it and test it on none.
     pub(super) fn listed(self) -> Statistics {
         match self {
             Statistics::Unasked(source) => Statistics::Unasked(source),
@@ -66,7 +68,9 @@ pub(super) struct RunZones {
     positions: Option<ZoneSet>,
     /// The rows the run's keeps are read at, classed against the keeps
     /// `positions` leaves by the zones of the table those keeps read: the
-    /// quad table's, at a reference or listed run's row ids.
+    /// quad table's, at a reference or listed run's row ids; a sorted run's
+    /// own, for the keeps its positions' zones leave out (where a check
+    /// reads by row id or has no zone map).
     keeps: Option<ZoneSet>,
 }
 
@@ -184,7 +188,11 @@ impl LocatedRun {
     /// The run's statistics to ask for its keeps left to test, beside its
     /// checks', on the first read that needs them: those of `tables`, where
     /// zones are on and the run holds a zone's rows or more, as [`admit`]
-    /// asks a checked run's. A shorter run tests its keeps row by row.
+    /// asks a checked run's. Statistics asked for the checks alone (by
+    /// `admit`, or by a keep weighing its decline) are asked again, as a
+    /// sorted run's positions' zones class its checks and keeps as one set.
+    /// A shorter run arms none, and tests its keeps row by row unless
+    /// `admit` armed it before a search narrowed it.
     pub(super) fn arm_for_keeps(&mut self, tables: &Tables<'_>) {
         if !zones_enabled() || self.len() < STATISTICS_ROWS {
             return;

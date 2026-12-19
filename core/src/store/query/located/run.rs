@@ -538,10 +538,11 @@ impl LocatedRun {
     /// The rows of the window `offset..offset + limit` of the run's matches,
     /// beside the number of matches the reads counted: all of them, with no
     /// slot checked or with `whole`; otherwise those up to the window's last
-    /// row, where the checks stop. A run the statistics decide, with no keep
-    /// left to test, goes zone by zone ([`zoned_window`](Self::zoned_window)),
-    /// skipping the zones before the window by their counts, from their
-    /// classes and recorded values, unread; any other checked or kept run is
+    /// row, where the checks stop. A run whose every check and keep the
+    /// statistics' zones class ([`zoned`](Self::zoned)) goes zone by zone
+    /// ([`zoned_window`](Self::zoned_window)), skipping the zones before the
+    /// window by their counts, unread where the zones' classes, records or
+    /// the column's encoding count them; any other checked or kept run is
     /// read a block at a time, from its first block
     /// ([`first_block`](Self::first_block)) each next one four times as many
     /// rows up to [`FIRST_GAP_BLOCK`], then twice as many up to [`GAP_BLOCK`]

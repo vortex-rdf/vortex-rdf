@@ -135,7 +135,8 @@ impl LocatedRun {
     /// zone of class none is dropped and one of class all kept unread; the
     /// rows of the zones of class mixed are read once for each keep they
     /// leave unsettled, in order, at the rows the keeps before it left, one
-    /// read a keep for every such zone of `rows`. The rows are narrowed in
+    /// read a keep across all the zones of `rows` that leave it unsettled.
+    /// The rows are narrowed in
     /// place, so a keep every zone leaves unsettled costs the zones' classes
     /// beside its test, and no copy of the rows.
     pub(super) async fn kept_by_zones<'a>(
