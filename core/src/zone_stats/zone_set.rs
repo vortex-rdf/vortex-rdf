@@ -3,8 +3,8 @@
 //! ([`ColumnZones::holds`]). Every zone walk asks it: a file's located
 //! runs, the in-memory residual, an index component's graph check, the file
 //! filter's every-row step and the keep passes. Another set may veto a
-//! set's zones ([`ZoneSet::vetoed_by`]): a keep's rules zones out of the
-//! residual compare it narrows.
+//! set's zones ([`ZoneSet::vetoed_by`]): a keep's checks rule zones out of
+//! the residual compare it narrows.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -231,34 +231,31 @@ impl ZoneSet {
         runs
     }
 
-    /// The runs of `rows` that no set of `sets` rules out, ascending: every
-    /// set's zones of class none ([`class_runs`](Self::class_runs)) dropped.
-    /// `None` where no set rules out a row of `rows`, which are left as they
-    /// are.
-    pub(crate) fn runs_left<'a>(
-        sets: impl IntoIterator<Item = &'a ZoneSet>,
-        rows: Range<u64>,
-    ) -> Option<Vec<Range<u64>>> {
-        let mut ruled_out: Vec<Range<u64>> = sets
-            .into_iter()
-            .flat_map(|set| set.class_runs(rows.clone()).none)
-            .collect();
-        if ruled_out.is_empty() {
-            return None;
-        }
-        ruled_out.sort_unstable_by_key(|run| run.start);
-        let mut left = Vec::new();
+    /// Whether this set rules out a zone `rows` touches: one of class
+    /// [`ZoneClass::None`], however few of its rows `rows` holds.
+    pub(crate) fn rules_out(&self, rows: Range<u64>) -> bool {
+        self.parts(rows)
+            .any(|part| self.class(part.zone) == ZoneClass::None)
+    }
+
+    /// The first row of `rows` in a zone no set of `sets` rules out (of
+    /// class [`ZoneClass::None`]), found zone by zone from the first, so no
+    /// zone past it is classed: `None` where the sets rule out every zone
+    /// `rows` touches.
+    pub(crate) fn first_left(sets: &[ZoneSet], rows: Range<u64>) -> Option<u64> {
         let mut at = rows.start;
-        for run in ruled_out {
-            if at < run.start {
-                left.push(at..run.start);
+        loop {
+            let from = at;
+            for set in sets {
+                let left = set
+                    .parts(at..rows.end)
+                    .find(|part| set.class(part.zone) != ZoneClass::None)?;
+                at = left.rows.start;
             }
-            at = at.max(run.end);
+            if at == from {
+                return (at < rows.end).then_some(at);
+            }
         }
-        if at < rows.end {
-            left.push(at..rows.end);
-        }
-        Some(left)
     }
 }
 
@@ -581,30 +578,52 @@ mod tests {
         assert_eq!(set.class_runs(7..7), ClassRuns::default());
     }
 
-    /// The rows no set rules out: every set's zones of class none dropped
-    /// from the range, the first and last clipped to it; `None` where no set
-    /// rules out a row of the range, and an empty list where they rule out
-    /// every row.
+    /// Whether a set rules out a zone of a range of rows: a zone of class
+    /// none the range touches, however few of its rows.
     #[test]
-    fn runs_left_drop_every_sets_ruled_out_zones() {
-        // `a` rules out zones 1 and 2, `b` zones 2 and 4.
+    fn a_set_rules_out_the_zones_its_codes_miss() {
+        // Rules out zones 1 and 4.
+        let set = check(0, 5, &[(5, 5), (1, 4), (4, 6), (5, 6), (6, 9), (3, 7)]);
+        let set = ZoneSet::new(vec![set], 0).unwrap();
+        assert!(set.rules_out(0..6 * Z));
+        assert!(set.rules_out(2 * Z - 1..2 * Z));
+        assert!(set.rules_out(4 * Z..4 * Z + 1));
+        assert!(!set.rules_out(2 * Z..4 * Z));
+        assert!(!set.rules_out(5 * Z..6 * Z));
+        assert!(!set.rules_out(Z + 7..Z + 7));
+    }
+
+    /// The first row of a range in a zone no set rules out, found zone by
+    /// zone: the range's own first row where its zone is left, else the
+    /// first row of the first zone every set leaves; `None` where the sets
+    /// rule out every zone the range touches.
+    #[test]
+    fn the_first_row_left_is_in_a_zone_every_set_leaves() {
+        // `a` rules out zones 1 and 2, `b` zones 0, 2 and 4.
         let a = check(0, 5, &[(5, 5), (1, 4), (6, 9), (5, 6), (4, 5), (5, 5)]);
-        let b = check(0, 7, &[(7, 7), (7, 8), (1, 2), (6, 9), (8, 9), (0, 9)]);
+        let b = check(0, 7, &[(1, 2), (7, 8), (1, 2), (6, 9), (8, 9), (0, 9)]);
         let (a, b) = (
             ZoneSet::new(vec![a], 0).unwrap(),
             ZoneSet::new(vec![b], 0).unwrap(),
         );
+        let one = std::slice::from_ref;
+        assert_eq!(ZoneSet::first_left(one(&a), 100..6 * Z), Some(100));
+        assert_eq!(ZoneSet::first_left(one(&b), 100..6 * Z), Some(Z));
         assert_eq!(
-            ZoneSet::runs_left([&a, &b], 100..6 * Z - 7),
-            Some(vec![100..Z, 3 * Z..4 * Z, 5 * Z..6 * Z - 7])
+            ZoneSet::first_left(&[a.clone(), b.clone()], 100..6 * Z),
+            Some(3 * Z)
         );
         assert_eq!(
-            ZoneSet::runs_left([&b, &a], 100..6 * Z - 7),
-            Some(vec![100..Z, 3 * Z..4 * Z, 5 * Z..6 * Z - 7])
+            ZoneSet::first_left(&[b.clone(), a.clone()], 100..6 * Z),
+            Some(3 * Z)
         );
-        assert_eq!(ZoneSet::runs_left([&a], 0..Z), None);
-        assert_eq!(ZoneSet::runs_left([&a, &b], Z + 1..3 * Z), Some(vec![]));
-        assert_eq!(ZoneSet::runs_left([], 0..6 * Z), None);
+        assert_eq!(
+            ZoneSet::first_left(&[a.clone(), b.clone()], 3 * Z + 5..6 * Z),
+            Some(3 * Z + 5)
+        );
+        assert_eq!(ZoneSet::first_left(&[a.clone(), b.clone()], 0..3 * Z), None);
+        assert_eq!(ZoneSet::first_left(&[a, b], 4 * Z + 1..5 * Z), None);
+        assert_eq!(ZoneSet::first_left(&[], 100..6 * Z), Some(100));
     }
 
     /// A set vetoed by another classes each zone the other rules out as

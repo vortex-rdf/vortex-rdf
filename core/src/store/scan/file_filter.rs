@@ -344,47 +344,65 @@ pub(super) fn cut_into_pieces(want: usize) -> bool {
     want < FIRST_PIECE_ROWS
 }
 
+/// A filter bound for evaluation over a file's splits, one split at a
+/// time ([`evaluate`](Self::evaluate)): the file's cached layout reader
+/// tree, shared by every split, so the zone-map stats are looked up once,
+/// the filter's conjuncts in the order the splits test them
+/// ([`ConjunctOrder`]), and its every-row zone step ([`every_row_step`]).
+pub(super) struct SplitFilter {
+    reader: Arc<dyn LayoutReader>,
+    order: ConjunctOrder,
+    every_row: Option<EveryRow>,
+}
+
+impl SplitFilter {
+    /// `filter` bound against `file`'s reader, for every split to share.
+    pub(super) fn new(file: &NativeStoreFile, filter: &PushedFilter) -> Result<Arc<Self>> {
+        let reader = file.layout_reader()?;
+        let order = ConjunctOrder::new(
+            filter,
+            bound_conjuncts(file, reader.as_ref(), filter.expr()).collect::<Result<_>>()?,
+        );
+        Ok(Arc::new(Self {
+            reader,
+            order,
+            every_row: every_row_step(file, filter),
+        }))
+    }
+
+    /// The rows of `start` (one bit per row of split `range`) the filter
+    /// matches: zone-map pruning first, then the conjuncts
+    /// ([`evaluate_filter_split`]).
+    pub(super) async fn evaluate(&self, range: &Range<u64>, start: Mask) -> Result<Mask> {
+        observe!(SplitEvaluated);
+        let reader = Arc::clone(&self.reader);
+        evaluate_filter_split(reader, &self.order, self.every_row.as_ref(), range, start).await
+    }
+}
+
 /// The filter tasks over `starts`, each a range (inside one of the
 /// selection's split ranges, [`selection_split_ranges`]) beside the rows of
 /// it to evaluate ([`split_starts`]), in order: each evaluates `filter` over
-/// those rows (zone-map pruning first, then the conjuncts) and answers the
-/// range-relative surviving mask with its range. The prelude of
-/// [`kept_file_rows`](super::file_keeps::kept_file_rows),
-/// [`map_filter_splits`] and [`fold_filter_splits_ordered`], which differ in
-/// how they drive the tasks.
+/// those rows ([`SplitFilter::evaluate`]) and answers the range-relative
+/// surviving mask with its range. The prelude of [`map_filter_splits`] and
+/// [`fold_filter_splits_ordered`], which differ in how they drive the
+/// tasks.
 ///
 /// The ranges are owned before the task futures are built: an iterator
 /// borrowing the memoized splits across the awaits trips rustc's
 /// higher-ranked lifetime inference when a caller spawns the future.
-pub(super) fn filter_split_tasks(
+fn filter_split_tasks(
     file: &NativeStoreFile,
     filter: &PushedFilter,
     starts: Vec<(Mask, Range<u64>)>,
 ) -> Result<Vec<SplitTask>> {
-    // The cached layout reader tree, shared by every split task, so the
-    // zone-map stats are looked up once.
-    let reader = file.layout_reader()?;
-    let order = Arc::new(ConjunctOrder::new(
-        filter,
-        bound_conjuncts(file, reader.as_ref(), filter.expr()).collect::<Result<_>>()?,
-    ));
-    let every_row = Arc::new(every_row_step(file, filter));
+    let filter = SplitFilter::new(file, filter)?;
     Ok(starts
         .into_iter()
-        .map(|(start_mask, range)| {
-            let reader = Arc::clone(&reader);
-            let order = Arc::clone(&order);
-            let every_row = Arc::clone(&every_row);
+        .map(|(start, range)| {
+            let filter = Arc::clone(&filter);
             async move {
-                observe!(SplitEvaluated);
-                let mask = evaluate_filter_split(
-                    reader,
-                    &order,
-                    every_row.as_ref().as_ref(),
-                    &range,
-                    start_mask,
-                )
-                .await?;
+                let mask = filter.evaluate(&range, start).await?;
                 Ok::<_, VortexRdfError>((mask, range))
             }
             .boxed()

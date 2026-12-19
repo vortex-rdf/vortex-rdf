@@ -163,10 +163,13 @@ impl PendingResidual {
     }
 
     /// This compare over `rows`, part of the rows it still has to compare
-    /// (those a keep located, or the span of the zones a keep's left), the
-    /// zones `vetoes` rule out skipped as well ([`Classes::vetoed_by`]):
-    /// left pending again, or compared now where they fit the first piece
-    /// ([`residual_selection`]).
+    /// (those a keep located, or those from the first zone a keep's zone
+    /// checks leave), the zones `vetoes` rule out skipped as well where it
+    /// goes zone by zone ([`Classes::vetoed_by`]): left pending again, or
+    /// compared now where they fit the first piece
+    /// ([`residual_selection`]). Its matches lack those in the zones the
+    /// vetoes rule out, so they stand for this compare's only once the keeps
+    /// whose checks the vetoes are have narrowed them.
     pub(crate) fn narrowed(&self, rows: RowSelection, vetoes: &[ZoneSet]) -> Result<ViewSelection> {
         residual_selection(
             &self.memory,

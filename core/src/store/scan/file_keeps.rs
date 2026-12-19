@@ -5,7 +5,7 @@
 use std::ops::{BitAnd, BitOr, Range};
 use std::sync::Arc;
 
-use futures::{FutureExt as _, StreamExt, future};
+use futures::{FutureExt as _, StreamExt};
 use vortex_array::{ArrayRef, ExecutionCtx, MaskFuture, VortexSessionExecute as _};
 use vortex_expr::{BoundExpression, get_item, root};
 use vortex_layout::LayoutReader;
@@ -19,14 +19,14 @@ use crate::store::persist::native_file::FileCounter;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_filter::{
-    SplitTask, cut_into_pieces, filter_split_tasks, push_kept_ids, selection_split_ranges,
-    split_slices, split_starts,
+    SplitFilter, SplitTask, cut_into_pieces, push_kept_ids, selection_split_ranges, split_slices,
+    split_starts,
 };
 use crate::store::scan::file_scans::{ScanDriver, split_window};
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::schema::RowId;
 use crate::store::view::selection::RowSelection;
-use crate::zone_stats::zone_set::ZoneSet;
+use crate::zone_stats::zone_set::{ClassRuns, ZoneSet};
 
 /// The rows of `selection` a test admits, chunk by chunk: given one column's
 /// values at a split's surviving rows, the mask of those it admits (one bit
@@ -46,15 +46,17 @@ pub(crate) struct KeptColumn {
 /// The rows of `selection` (exact) that `filter` keeps, every one of them when
 /// there is none, whose value in each column of `tests` passes its test, as
 /// ascending row ids: the first `reach` of them, every one for `usize::MAX`.
-/// One pass, split by split: each split evaluates the filter
-/// ([`evaluate_filter_split`](super::file_filter::evaluate_filter_split): zone
-/// pruning, then its conjuncts) over the rows the tests' zone checks leave
-/// ([`left_by_zones`]), a split they leave none of not evaluated, then reads
-/// each tested column in turn at the rows left so far and tests them, mapping
-/// the result back onto the split by rank, so a column is read only where the
-/// filter and the tests before it kept rows, and no id list of the filter's own
-/// matches is built. A column with zone checks reads no row of a zone they
-/// settle ([`kept_in_split`]). The tests run on the values, never as
+/// One pass, split by split: each split classes its zones by each tested
+/// column's zone checks, then evaluates the filter
+/// ([`SplitFilter::evaluate`]: zone pruning, then its conjuncts) over the
+/// rows of the zones none of them rules out ([`without_runs`]), a split
+/// they leave none of not evaluated, then reads each tested column in turn
+/// at the rows left so far and tests them, mapping the result back onto the
+/// split by rank, so a column is read only where the filter and the tests
+/// before it kept rows, and no id list of the filter's own matches is
+/// built. A column with zone checks reads no row of a zone they settle
+/// ([`kept_in_split`]). A split's zones are classed only once its task
+/// runs, so a pass that stops early classes no zone past its last split. The tests run on the values, never as
 /// expressions bound into the file's readers. The splits answer in file order,
 /// their evaluations spawned onto the runtime's workers from two up, as
 /// [`map_filter_splits`](super::file_filter::map_filter_splits) spawns its own,
@@ -87,14 +89,9 @@ pub(crate) async fn kept_file_rows(
     } else {
         ranges
     };
-    let starts = split_starts(&mask_selection, ranges);
-    let tasks = match filter {
-        Some(filter) => filter_split_tasks(file, filter, left_by_zones(starts, tests))?,
-        None => starts
-            .into_iter()
-            .map(|start| future::ready(Ok(start)).boxed())
-            .collect(),
-    };
+    let filter = filter
+        .map(|filter| SplitFilter::new(file, filter))
+        .transpose()?;
     let reader = file.layout_reader()?;
     // Each tested column's projection, bound once for every split.
     let projections = tests
@@ -109,21 +106,35 @@ pub(crate) async fn kept_file_rows(
         })
         .collect::<Result<Vec<_>>>()?;
     let projections = Arc::new(projections);
-    let tasks: Vec<SplitTask> = tasks
+    let tasks: Vec<SplitTask> = split_starts(&mask_selection, ranges)
         .into_iter()
-        .map(|task| {
+        .map(|(start, range)| {
+            let filter = filter.clone();
             let reader = Arc::clone(&reader);
             let projections = Arc::clone(&projections);
             async move {
-                let (mut mask, range) = task.await?;
+                let runs: Vec<Option<ClassRuns>> = projections
+                    .iter()
+                    .map(|(_, _, zones)| {
+                        zones.as_ref().map(|zones| zones.class_runs(range.clone()))
+                    })
+                    .collect();
+                let mut mask = start;
+                if let Some(filter) = filter {
+                    let ruled_out = runs.iter().flatten().map(|runs| runs.none.as_slice());
+                    mask = without_runs(mask, ruled_out, &range);
+                    if !mask.all_false() {
+                        mask = filter.evaluate(&range, mask).await?;
+                    }
+                }
                 let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-                for (projection, test, zones) in projections.iter() {
+                for ((projection, test, _), runs) in projections.iter().zip(&runs) {
                     if mask.all_false() {
                         break;
                     }
-                    let zones = zones.as_ref();
                     let reader = reader.as_ref();
-                    mask = kept_in_split(reader, projection, test, zones, &range, mask, &mut ctx)
+                    let runs = runs.as_ref();
+                    mask = kept_in_split(reader, projection, test, runs, &range, mask, &mut ctx)
                         .await?;
                 }
                 Ok((mask, range))
@@ -155,50 +166,40 @@ pub(crate) async fn kept_file_rows(
     Ok(ids)
 }
 
-/// `starts`, each a split's range beside the rows of it the pass reads,
-/// without the rows of the zones a column of `tests` rules out, holding
-/// none of the codes its test admits ([`ZoneSet::runs_left`]), and without
-/// the ranges left with none: a filter evaluated over them then reads no row
-/// a test would drop unread ([`kept_in_split`]).
-fn left_by_zones(starts: Vec<(Mask, Range<u64>)>, tests: &[KeptColumn]) -> Vec<(Mask, Range<u64>)> {
-    let sets: Vec<&ZoneSet> = tests
-        .iter()
-        .filter_map(|kept| kept.zones.as_ref())
-        .collect();
-    if sets.is_empty() {
-        return starts;
-    }
-    starts
+/// `mask`, over split `range` (one bit per row of it), without the rows of
+/// any of the runs of `ruled_out`, each a list of ascending runs of the
+/// table's rows inside the split: those of the zones a test's zone checks
+/// rule out, holding none of the codes it admits, which a filter evaluated
+/// over the rest reads none of.
+fn without_runs<'a>(
+    mask: Mask,
+    ruled_out: impl IntoIterator<Item = &'a [Range<u64>]>,
+    range: &Range<u64>,
+) -> Mask {
+    ruled_out
         .into_iter()
-        .filter_map(|(mask, range)| {
-            let Some(left) = ZoneSet::runs_left(sets.iter().copied(), range.clone()) else {
-                return Some((mask, range));
-            };
-            if left.is_empty() {
-                return None;
-            }
-            let left = Mask::from_slices(mask.len(), split_slices(&left, &range));
-            let mask = mask.bitand(&left);
-            (!mask.all_false()).then_some((mask, range))
+        .filter(|runs| !runs.is_empty())
+        .fold(mask, |mask, runs| {
+            let runs = Mask::from_slices(mask.len(), split_slices(runs, range));
+            mask.bitand(&!&runs)
         })
-        .collect()
 }
 
 /// The rows of `mask`, over split `range`, whose value in the column
-/// `projection` reads passes `test`. Where `zones` settles a zone of the
-/// split, the rows in zones holding none of the admitted codes are dropped
-/// and those in zones holding only admitted codes kept, both unread, and
-/// the column is read and tested at the rest; else at every row of `mask`.
+/// `projection` reads passes `test`. Where `runs`, the split's zones as the
+/// column's zone checks class them, settles a zone, the rows in zones
+/// holding none of the admitted codes are dropped and those in zones
+/// holding only admitted codes kept, both unread, and the column is read
+/// and tested at the rest; else at every row of `mask`.
 async fn kept_in_split(
     reader: &dyn LayoutReader,
     projection: &BoundExpression,
     test: &ChunkTest,
-    zones: Option<&ZoneSet>,
+    runs: Option<&ClassRuns>,
     range: &Range<u64>,
     mask: Mask,
     ctx: &mut ExecutionCtx,
 ) -> Result<Mask> {
-    let runs = zones.map(|zones| zones.class_runs(range.clone()));
     let (taken, rest) = match runs {
         Some(runs) if !runs.none.is_empty() || !runs.all.is_empty() => {
             let of = |runs: &[Range<u64>]| {

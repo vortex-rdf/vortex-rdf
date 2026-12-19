@@ -318,6 +318,69 @@ async fn a_keep_rules_out_zones_before_a_pending_condition() {
     }
 }
 
+/// A keep that rules out only the base's last zone leaves a pending
+/// condition over every row to compare the whole base once in memory, as
+/// Vortex compares the whole base on its encodings but decodes the
+/// bit-packed chunks of a run, a slice of it, before comparing them; on
+/// file the condition's filter reads the zones the keep leaves: objects 0
+/// to 11 fill zones 0 to 5, and object 12 alone the last, zones on and off.
+#[tokio::test]
+async fn a_keep_ruling_out_the_last_zone_compares_the_whole_base() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let keep = objects(store, &(0..12).collect::<Vec<_>>()).await;
+        let both = [
+            (QuadColumn::P, Keep::set([all[0][1]])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        let read_rows = match *residency {
+            "on file" => 6 * ZONE_ROWS,
+            _ => ROWS,
+        };
+        for zones in [false, true] {
+            let what = format!("{residency}: zones {zones}");
+            let _zones = ForcedZones::set(zones);
+            let view = matched_view(store, None, Some(&iri("p0")), None, None).await;
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+            assert_eq!(row_list(&kept).await, admitted(&all, &both), "{what}: rows");
+            assert_eq!(condition_rows(&rec), read_rows as u64, "{what}: rows read");
+        }
+    }
+}
+
+/// A keep whose codes fill the base's first and last zones leaves a pending
+/// condition the zones between to skip, in every residency: objects 1 and
+/// 12 lie in zones 0 and 6, so the condition reads those two zones alone,
+/// zones on and off, and the rows are those both admit.
+#[tokio::test]
+async fn a_keep_rules_out_the_zones_between_those_it_leaves() {
+    let (_dir, stores) = zoned_stores().await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let keep = objects(store, &[1, 12]).await;
+        let both = [
+            (QuadColumn::P, Keep::set([all[0][1]])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        for zones in [false, true] {
+            let what = format!("{residency}: zones {zones}");
+            let _zones = ForcedZones::set(zones);
+            let view = matched_view(store, None, Some(&iri("p0")), None, None).await;
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+            assert_eq!(row_list(&kept).await, admitted(&all, &both), "{what}: rows");
+            let read = condition_rows(&rec);
+            assert_eq!(
+                read,
+                (ZONE_ROWS + 1_000) as u64,
+                "{what}: zones 0 and 6 read"
+            );
+        }
+    }
+}
+
 /// A window over a probe whose keep is passed over a condition left
 /// pending, and a capped count of it, read the condition only over the rows
 /// the keep's zones leave, in every residency: objects 2 and 3 fill zone 1,

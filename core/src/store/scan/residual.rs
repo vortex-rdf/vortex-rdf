@@ -165,7 +165,8 @@ pub(crate) enum Classes {
     /// compared on every equality, none counted unread: zones off, or no
     /// equality's column with a zone map. Where `bounds` holds the
     /// equalities' checks by their bounds alone, a piece past a zone's rows
-    /// skips the zones they rule out.
+    /// skips the zones they rule out, or a keep's checks veto
+    /// ([`Classes::vetoed_by`]).
     Pieces { bounds: Option<ZoneSet> },
 }
 
