@@ -14,6 +14,48 @@ mod keeps;
 mod reference;
 mod statistics;
 
+/// The reads `rec` saw a reference run make of graphs: its child's own
+/// (`ReferenceGraphRead`), and the quad table's at its rows (`CheckTaken` of
+/// slot 3).
+fn reference_graph_reads(rec: &Recorder) -> (u64, u64) {
+    let own = rec.rows(|e| match e {
+        Event::ReferenceGraphRead(rows) => Some(*rows),
+        _ => None,
+    });
+    let taken = rec.rows(|e| match e {
+        Event::CheckTaken { slot: 3, rows } => Some(*rows),
+        _ => None,
+    });
+    (own, taken)
+}
+
+/// The long graphs' stores of `indexes`, on file, read into memory and
+/// built in memory, beside their names. Keep the `TempDir`s alive for the
+/// stores' lifetime.
+async fn long_stores(
+    indexes: &[IndexConfig],
+) -> (Vec<tempfile::TempDir>, Vec<(String, VortexRdfStore)>) {
+    let (mut dirs, mut stores) = (Vec::new(), Vec::new());
+    for &index in indexes {
+        let (dir, path) = zone_file(ZoneFile::new(Graphs::Long, index)).await;
+        stores.push((
+            format!("{}/on file", index.name()),
+            VortexRdfStore::from_file(&path).await.unwrap(),
+        ));
+        stores.push((
+            format!("{}/in memory", index.name()),
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ));
+        let quads = zone_quads(Graphs::Long);
+        stores.push((
+            format!("{}/built in memory", index.name()),
+            built_store(quads, LayoutStrategy::Dictionary, index.types()).await,
+        ));
+        dirs.push(dir);
+    }
+    (dirs, stores)
+}
+
 /// A store file's `g` column read as a zone map: 20,000 rows of `g1` then
 /// `g2` make three zones, and `g = g1` holds on every row of the first, on
 /// some of the second and on none of the last.

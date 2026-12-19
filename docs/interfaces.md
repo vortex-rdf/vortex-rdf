@@ -246,15 +246,19 @@ reference index, a bound `p` or `o` is a run of `index:ref-p` or
 `index:ref-o` listing quad-table rows: the shorter one answers, in
 quad-table order, and any other bound slot is checked at its rows. A bound
 graph is checked on the reference child's own rows, where the child holds
-each row's graph (`g`, in files written from this version on): as the run's
-only check, it is decided a zone at a time from those rows' zone maps and
-recorded graphs, as below, at any length. Otherwise, and in files written
-before, the run is checked row by row, for runs of at most 8,388,608 rows
-(`GAP_ROWS`). A window with a limit reads a run checked row by row, or at
-its other bound slot, a block at a time: first the rows it reaches rounded
-up to a power of two, 64 at least, then four times as many each block up to
-4,096 rows, and twice as many after, so a count capped at one row reads 64
-rows of a run whose first rows match. With a free predicate, a bound
+each row's graph (`g`, in files written from this version on), a zone at a
+time from those rows' zone maps and recorded graphs, as below; in files
+written before, at the quad table's rows, whose own zones decide it there:
+the rows in a zone holding none of the graph are dropped, those in a zone
+holding only it taken unread, and only the rest read. A predicate or object
+checked at the quad table's rows is read at each. A run whose only check is
+its child's own graph answers at any length; one checked at the quad
+table's rows answers up to 8,388,608 rows (`GAP_ROWS`). A window with a
+limit reads a run checked at the quad table's rows a block at a time: first
+the rows it reaches rounded up to a power of two, 64 at least, then four
+times as many each block up to 4,096 rows, and twice as many after, so a
+count capped at one row reads 64 rows of a run whose first rows match.
+With a free predicate, a bound
 subject's run of a subject-sorted quad table (below) is read instead unless
 a shorter reference run answers in its place, so `s?o` reads the subject's
 few rows rather than a common object's many, and a rare object's few rather

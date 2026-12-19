@@ -2,11 +2,11 @@
 //! (`located/statistics.rs`): where the zones of its table class every check
 //! and keep of the run, its windows are found and its matches counted zone by
 //! zone, a zone of class none skipped and one of class all taken unread; and
-//! a keep the zones of the table its codes are read from class is tested
-//! only in the zones that leave it mixed.
+//! a check by row id or a keep the zones of the table its codes are read from
+//! class is read only in the zones that leave it mixed.
 
-use super::keep::RunKeep;
-use super::run::{LocatedRun, Rows};
+use super::keep::RowTest;
+use super::run::{Check, LocatedRun, Rows, checked_at};
 use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
@@ -16,15 +16,15 @@ use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 impl LocatedRun {
     /// The zones that decide the run's every check and keep, where the
     /// statistics class them all: the run's matches are counted zone by
-    /// zone ([`zoned_window`](Self::zoned_window)), a keep the zones leave
-    /// out narrowing them only as its rows are read.
+    /// zone ([`zoned_window`](Self::zoned_window)). A run with a check by row
+    /// id has none, as a zone its positions' zones take whole may hold rows
+    /// that check fails, and is read a block at a time.
     pub(super) fn zoned(&self) -> Option<&ZoneSet> {
         let zones = self.zones()?;
         let bits = zones.bits();
-        self.keeps
-            .iter()
-            .all(|keep| keep.mask() & bits != 0)
-            .then_some(zones)
+        let decided = self.checks.iter().all(Check::is_positional)
+            && self.keeps.iter().all(|keep| keep.mask() & bits != 0);
+        decided.then_some(zones)
     }
 
     /// [`window_of_matches`](Self::window_of_matches) of a run decided by
@@ -130,67 +130,68 @@ impl LocatedRun {
         })
     }
 
-    /// Of `rows`, those every keep of `keeps` admits, as `zones` (the keeps'
-    /// zone maps over the table `rows` are read from) class them: a row in a
-    /// zone of class none is dropped and one of class all kept unread; the
-    /// rows of the zones of class mixed are read once for each keep they
-    /// leave unsettled, in order, at the rows the keeps before it left, one
-    /// read a keep across all the zones of `rows` that leave it unsettled.
-    /// The rows are narrowed in
-    /// place, so a keep every zone leaves unsettled costs the zones' classes
-    /// beside its test, and no copy of the rows.
-    pub(super) async fn kept_by_zones<'a>(
-        &'a self,
+    /// Of `rows`, those every test of `tests` passes, in order, as `zones`
+    /// (the zone maps of the table `rows` are read from) class them: a row
+    /// in a zone of class none is dropped and one of class all passes every
+    /// test the zones class unread; each test is read at the rows the tests
+    /// before it left in the zones that leave it unsettled, one read a test
+    /// across all of them, and at every row where the zones do not class it.
+    /// The rows are narrowed in place, so a test every zone leaves unsettled
+    /// costs the zones' classes beside its read, and no copy of the rows.
+    pub(super) async fn kept_by_zones(
+        &self,
         zones: &ZoneSet,
         rows: Rows,
-        keeps: impl Iterator<Item = &'a RunKeep>,
+        tests: &[RowTest<'_>],
     ) -> Result<Rows> {
         let mut ids = rows.into_ids();
         let mut runs = zone_runs(zones, &mut ids);
-        for keep in keeps {
+        let classed = zones.bits();
+        for &test in tests {
             if ids.is_empty() {
                 break;
             }
-            let mask = keep.mask();
-            let unsettled = |bits: u32| bits & mask != 0;
-            let column = &self.table.columns()[keep.slot];
-            let codes = if runs.iter().all(|&(_, bits)| unsettled(bits)) {
-                observe!(LocatedKeepRead(ids.len() as u64));
-                column.take(&ids).await?
-            } else {
-                let (mut read, mut start) = (Vec::new(), 0);
-                for &(end, bits) in &runs {
-                    if unsettled(bits) {
-                        read.extend_from_slice(&ids[start..end]);
-                    }
-                    start = end;
+            // A test the zones do not class, a check of a slot other than
+            // the graph by row id or every keep beside one past a class's
+            // bits, is unsettled in every zone.
+            let mask = test.mask();
+            let unsettled = |bits: u32| classed & mask == 0 || bits & mask != 0;
+            let gathered;
+            let read: &[u64] = match runs.iter().all(|&(_, bits)| unsettled(bits)) {
+                true => &ids,
+                false => {
+                    gathered = unsettled_rows(&ids, &runs, unsettled);
+                    &gathered
                 }
-                if read.is_empty() {
-                    continue;
-                }
-                observe!(LocatedKeepRead(read.len() as u64));
-                column.take(&read).await?
             };
-            let mut admits = codes.iter().map(|&code| keep.test.admits(code));
-            let (mut kept, mut start) = (0, 0);
-            for (end, bits) in &mut runs {
-                if unsettled(*bits) {
-                    for at in start..*end {
-                        if admits.next() == Some(true) {
-                            ids[kept] = ids[at];
-                            kept += 1;
-                        }
-                    }
-                } else {
-                    if kept != start {
-                        ids.copy_within(start..*end, kept);
-                    }
-                    kept += *end - start;
-                }
-                start = *end;
-                *end = kept;
+            if read.is_empty() {
+                continue;
             }
-            ids.truncate(kept);
+            match test {
+                RowTest::ById(check, other) => {
+                    if let Some(listed) = self.listed_by(check, other, read).await? {
+                        let mut listed = listed.into_iter().peekable();
+                        narrow(&mut ids, &mut runs, unsettled, |row| {
+                            listed.next_if_eq(&row).is_some()
+                        });
+                        continue;
+                    }
+                    let column = &self.table.columns()[check.slot];
+                    let values = checked_at(column, check, read).await?;
+                    let mut holds = values.iter().map(|&value| value == check.code);
+                    narrow(&mut ids, &mut runs, unsettled, |_| {
+                        holds.next() == Some(true)
+                    });
+                }
+                RowTest::Keep(keep) => {
+                    observe!(LocatedKeepRead(read.len() as u64));
+                    let codes = self.table.columns()[keep.slot].take(read).await?;
+                    let mut admits = codes.iter().map(|&code| keep.test.admits(code));
+                    narrow(&mut ids, &mut runs, unsettled, |_| {
+                        admits.next() == Some(true)
+                    });
+                }
+            }
         }
         Ok(Rows::Ids(ids))
     }
@@ -207,8 +208,8 @@ enum ZoneMatches {
 
 /// `ids`, ascending, by the zones of `zones` they fall in: the rows of the
 /// zones of class none dropped, in place, and the rest as runs of zones of
-/// one class, each the index of `ids` its rows end at beside the keeps that
-/// class leaves unsettled (none where every keep admits its rows). A zone's
+/// one class, each the index of `ids` its rows end at beside the checks that
+/// class leaves unsettled (none where every check passes its rows). A zone's
 /// rows are found by binary search, so the runs cost a class a zone.
 fn zone_runs(zones: &ZoneSet, ids: &mut Vec<u64>) -> Vec<(usize, u32)> {
     let zone_len = zones.zone_len();
@@ -243,4 +244,49 @@ fn zone_runs(zones: &ZoneSet, ids: &mut Vec<u64>) -> Vec<(usize, u32)> {
     }
     ids.truncate(kept);
     runs
+}
+
+/// The rows of `ids` in the runs of `runs` ([`zone_runs`]) whose bits
+/// `unsettled` holds for, in order.
+fn unsettled_rows(ids: &[u64], runs: &[(usize, u32)], unsettled: impl Fn(u32) -> bool) -> Vec<u64> {
+    let (mut rows, mut start) = (Vec::new(), 0);
+    for &(end, bits) in runs {
+        if unsettled(bits) {
+            rows.extend_from_slice(&ids[start..end]);
+        }
+        start = end;
+    }
+    rows
+}
+
+/// `ids` narrowed in place, as `runs` ([`zone_runs`]) cut them: of each run
+/// whose bits `unsettled` holds for, the rows `passes` passes, asked of each
+/// row in order, and every row of the others, each run's end moved with its
+/// rows.
+fn narrow(
+    ids: &mut Vec<u64>,
+    runs: &mut [(usize, u32)],
+    unsettled: impl Fn(u32) -> bool,
+    mut passes: impl FnMut(u64) -> bool,
+) {
+    let (mut kept, mut start) = (0, 0);
+    for (end, bits) in runs.iter_mut() {
+        if unsettled(*bits) {
+            for at in start..*end {
+                let row = ids[at];
+                if passes(row) {
+                    ids[kept] = row;
+                    kept += 1;
+                }
+            }
+        } else {
+            if kept != start {
+                ids.copy_within(start..*end, kept);
+            }
+            kept += *end - start;
+        }
+        start = *end;
+        *end = kept;
+    }
+    ids.truncate(kept);
 }

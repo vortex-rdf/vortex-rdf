@@ -417,8 +417,8 @@ Shared rules:
   by-reference run checked against a graph reads these contiguous rows
   instead of the quad table's `g` at scattered row ids. Readers find the
   column by name; a child without it holds `{val, rid}`, and a run of it
-  checks a bound graph at the quad table's rows. The string layouts' children
-  hold `{val, rid}`.
+  checks a bound graph at the quad table's rows, by the quad table's own
+  zones there. The string layouts' children hold `{val, rid}`.
 
 Both copy families keep the same column names; the child's *identity* says
 which order its rows are in. Inside a lead-column run the next key is itself
