@@ -1,4 +1,6 @@
 //! The store's zone statistics, each part of them owned here:
+//! - [`codes`]: the codes a zone check admits, and the rules that settle
+//!   them on exact bounds and recorded values;
 //! - [`value_counts`]: the `vortexrdf.value_counts` zone aggregate, each
 //!   zone's distinct values with their row counts, and its state's format;
 //! - [`zone_map`]: the exact zone maps a store file carries, written beside
@@ -14,6 +16,7 @@
 //!   values, and the switch that turns the store's zone decisions off
 //!   (`VORTEX_RDF_ZONES=0`).
 
+pub(crate) mod codes;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_maps;
 pub(crate) mod quad_zones;

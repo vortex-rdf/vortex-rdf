@@ -28,6 +28,7 @@ mod file;
 mod memory;
 mod sorted;
 mod subjects;
+mod zones;
 
 pub(in crate::store::query) use sorted::SortedColumn;
 
@@ -166,13 +167,23 @@ impl Keep {
 impl From<Buffer<TermCode>> for Keep {
     /// The keep admitting exactly `codes`: a buffer that is already ascending
     /// and unique becomes the set as it stands, shared rather than copied;
-    /// any other goes through [`Keep::set`].
+    /// any other is sorted with its repeats folded ([`ascending_unique`]).
     fn from(codes: Buffer<TermCode>) -> Self {
-        if codes.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Keep::Set(codes);
-        }
-        Keep::set(codes.iter().copied())
+        Keep::Set(ascending_unique(codes))
     }
+}
+
+/// `codes` ascending and unique, as [`Keep::set`] leaves a set's codes: the
+/// buffer as it stands, shared rather than copied, where it already is;
+/// else its codes sorted with repeats folded.
+fn ascending_unique(codes: Buffer<TermCode>) -> Buffer<TermCode> {
+    if codes.windows(2).all(|pair| pair[0] < pair[1]) {
+        return codes;
+    }
+    let mut codes = codes.as_slice().to_vec();
+    codes.sort_unstable();
+    codes.dedup();
+    Buffer::from(codes)
 }
 
 /// The widest code span a set's test takes as a bitmap whatever the set's
@@ -292,6 +303,9 @@ impl VortexRdfStore {
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
+        if let Some(all) = self.settled_by_bounds(column, keep) {
+            return Ok(if all { self.clone() } else { self.empty_view() });
+        }
         // A served view's keep: served too, in the index's order, or a
         // subject set located in the base, in base order.
         if let Some(kept) = self.served_keep(column, keep).await? {
@@ -347,6 +361,11 @@ impl VortexRdfStore {
         for (column, keep) in keeps {
             if keep.is_empty() {
                 return Ok(self.empty_view());
+            }
+            match view.settled_by_bounds(*column, keep) {
+                Some(true) => continue,
+                Some(false) => return Ok(self.empty_view()),
+                None => {}
             }
             match view.keep_without_pass(*column, keep).await? {
                 Some(kept) => view = kept,

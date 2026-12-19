@@ -180,6 +180,21 @@ pub(crate) enum Event {
     KeepPieceDecoded,
     /// An in-memory keep probed this many rows.
     KeepRowsProbed(usize),
+    /// An in-memory keep's pass over this many selected rows, handed them as
+    /// an id list (`listed`) or as a run of rows.
+    KeepPassed { rows: usize, listed: bool },
+    /// An in-memory keep's pass classed its selected rows by its column's
+    /// zones: this many in zones holding none of its codes skipped, in zones
+    /// holding only its codes taken untested, and the rest tested.
+    KeepZones {
+        skipped: u64,
+        taken: u64,
+        tested: u64,
+    },
+    /// A keep settled by its column's bounds over the whole base, no row
+    /// read: the view emptied where they hold none of its codes (`none`),
+    /// kept as it is where they hold only its codes.
+    KeepSettled { none: bool },
     /// A probe's in-memory keep pass, stopped by its window or capped
     /// count, tested a part of this many rows: a pending compare's part's
     /// matches, or a piece of an exact selection.
@@ -290,6 +305,9 @@ pub(crate) enum Event {
     /// A column's zone map read from its file, for a located run's checks or
     /// a file filter's every-row zones.
     ZoneMapRead,
+    /// A file's footer statistics converted to the exact bounds of its quad
+    /// table's column, named.
+    FooterBounds(String),
     /// A located run's checked slots put to its file's statistics, footer
     /// and zone maps.
     StatisticsAsked,

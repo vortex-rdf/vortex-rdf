@@ -263,7 +263,7 @@ What the store reads from this structure:
   checks, taken only as the store writes them: as many counts as graphs, the
   graphs strictly ascending, the counts summing to the block's rows. A block
   whose record is otherwise is read as recording none
-  ([`decode_states`](../core/src/zone_stats/zone_map.rs#L366));
+  ([`decode_states`](../core/src/zone_stats/zone_map.rs#L379));
 - the **chunk leaves** of the `u64` code and row-id columns as *chunk probes*
   ([`ColumnChunks`](../encoded-search/src/layout.rs)): a leaf's segment is
   fetched and its array rebuilt in the wire encoding — not decompressed — and
@@ -537,14 +537,14 @@ a call is working on and the bounded structures below. Residency is the
 kernel's decision; no segment cache sits in between.
 
 What a file store keeps for its lifetime, and what bounds it. The opened handle
-([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L38)) and the file-backed
+([`NativeStoreFile`](../core/src/store/persist/native_file.rs#L40)) and the file-backed
 dictionary handle
 ([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L181))
 keep:
 
 | Kept | Bound |
 |---|---|
-| the reader tree (the quad table's reader and one reader per component), the quad table's split ranges | the file's layout; the reader tree is replaced whenever the bound filter trees below are cleared |
+| the reader tree (the quad table's reader and one reader per component), the quad table's split ranges, its four code columns' exact bounds as the footer keeps them | the file's layout; the reader tree is replaced whenever the bound filter trees below are cleared |
 | per-column chunk-probe handles with the probes of the leaves they fetched, so a repeated location skips the layout walk and the leaf rebuilds | one handle per column; per fetched leaf, a probe over mapped bytes |
 | pruning envelopes per filter shape | 512 entries, cleared wholesale at the cap |
 | the zone maps of the columns located runs check and a file filter's every-row step reads (each zone's `max` and `min`) and, for a graph column (a reference child's `g` among them), each zone's recorded graphs with their rows (`vortexrdf.value_counts`, decoded once), read on first use | two `u64` per 8,192-row zone of each column read; for a graph column, up to 16 `(code, rows)` pairs of 16 bytes per zone and a 16-byte slot per zone, about 270 bytes a zone at most |
@@ -634,7 +634,7 @@ mapping.
 
 A store in memory holds the same three pieces the file does, in the forms the
 read paths are written against: its source (the selection and the in-memory
-backend, [`MemoryBase`](../core/src/store/view/mod.rs#L77)) and
+backend, [`MemoryBase`](../core/src/store/view/mod.rs#L78)) and
 its layout:
 
 | In the file | In memory |
@@ -648,7 +648,7 @@ its layout:
 | — | the source's `selection` and the base's `serve` — a view's restrictions ([matching.md §1](matching.md#1-what-a-match-produces)) |
 
 A file-backed store (its source's `Backend::File`, a
-[`FileBase`](../core/src/store/view/mod.rs#L115)) holds none of the rows: the
+[`FileBase`](../core/src/store/view/mod.rs#L116)) holds none of the rows: the
 file handle, a pushed-down filter and an optional serve plan, beside the
 source's selection. Its index data stays in the index children
 and is reached by chunk probes and pushed-down scans; a `FileBase`
@@ -715,16 +715,16 @@ open rather than being read around.
 |---|---|---|
 | `STORE_LAYOUT_ID` | `vortex-rdf.store.v2` | [`container/mod.rs`](../core/src/io/container/mod.rs#L30) |
 | `STORE_METADATA_VERSION` | 1 | [`wire.rs`](../core/src/io/container/wire.rs#L16) |
-| row block / zone size | 8,192 rows — the block a written column is repartitioned into, and its zone-map granularity (Vortex's default write strategy, kept) | [`ZONE_ROWS`](../core/src/zone_stats/zone_map.rs#L24) |
+| row block / zone size | 8,192 rows — the block a written column is repartitioned into, and its zone-map granularity (Vortex's default write strategy, kept) | [`ZONE_ROWS`](../core/src/zone_stats/zone_map.rs#L25) |
 | data block target | ~1 MiB (Vortex's default); ~2 MiB for an id column (a term code or a row id) that does not dictionary-encode | [`ONE_MEG`](../core/src/io/container/sources.rs#L113), [`child_strategy`](../core/src/io/container/sources.rs#L168) |
 | `DICT_CHUNK_ROWS` | 65,536 terms per FSST window and leaf | [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs#L42) |
 | `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L17) |
 | `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L23) |
 | `DICT_VERSION` | 2 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L53) |
-| `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows — rows already located at most this many, on either backend, are read point by point through the cached probes rather than sliced, taken or scanned when a consumer asks for them, each run of consecutive rows in one pass: a served view's run, a located run's row ids and codes. On file a located run's consecutive rows are read through the probes at any length, since the alternative there is a take that decodes each chunk into scratch first | [`selection.rs`](../core/src/store/view/selection.rs#L595) |
+| `LOCATED_POINT_READ_MAX_ROWS` | 1,024 rows — rows already located at most this many, on either backend, are read point by point through the cached probes rather than sliced, taken or scanned when a consumer asks for them, each run of consecutive rows in one pass: a served view's run, a located run's row ids and codes. On file a located run's consecutive rows are read through the probes at any length, since the alternative there is a take that decodes each chunk into scratch first | [`selection.rs`](../core/src/store/view/selection.rs#L607) |
 | `EAGER_RID_READ_MAX_ROWS` | 256 rows — a file match of a by-copy index reads a located run's row ids at once, by point reads, only up to this many; it reads them whether or not a consumer needs them (a served read, a window or a count reads none), and a wider run's ids stay deferred ([matching.md §8.2](matching.md#82-secondarybycopy--two-sorted-quad-copies)) | [`indexes/file.rs`](../core/src/store/indexes/file.rs#L27) |
-| `SCATTERED_POINT_READ_MAX_ROWS` | 256 rows — rows that may lie anywhere in a base, or that a probe reads one value a call, are read point by point only up to this many, else by one Vortex take, decode or scan: a base gather's selection (`gather_by_point_reads`), whose probes may be resolved for that read alone (a served chunk's, or a store's on its first read after adopting bytes); a file's exact ids, or a range of at most this many rows, more only when few to a split (`POINT_IDS_PER_SPLIT`) ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)); and an in-memory keep's row tests ([matching.md §15](matching.md#15-narrowing-beyond-a-pattern)) | [`selection.rs`](../core/src/store/view/selection.rs#L606) |
+| `SCATTERED_POINT_READ_MAX_ROWS` | 256 rows — rows that may lie anywhere in a base, or that a probe reads one value a call, are read point by point only up to this many, else by one Vortex take, decode or scan: a base gather's selection (`gather_by_point_reads`), whose probes may be resolved for that read alone (a served chunk's, or a store's on its first read after adopting bytes); a file's exact ids, or a range of at most this many rows, more only when few to a split (`POINT_IDS_PER_SPLIT`) ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)); and an in-memory keep's row tests ([matching.md §15](matching.md#15-narrowing-beyond-a-pattern)) | [`selection.rs`](../core/src/store/view/selection.rs#L618) |
 | `POINT_READ_ROWS` | 256 rows — exact row ids at most one per this many rows of the splits holding them check a pending filter by point reads, which cost about what a filtered scan spends on that many rows ([matching.md §7](matching.md#7-the-file-path)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L23) |
 | `POINT_KEEP_MAX_ROWS` | 4,096 rows — a keep tests a selection at most this wide, and sparse as `POINT_READ_ROWS` asks, by point reads at its rows rather than a pass over the splits they touch ([matching.md §15](matching.md#15-narrowing-beyond-a-pattern)) | [`cost.rs`](../core/src/store/query/keep/cost.rs#L147) |
 | `POINT_IDS_PER_SPLIT` | 16 ids — exact ids at most this many per split they touch are read point by point, where a take through the chunk probes pays a fixed cost per leaf ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L34) |

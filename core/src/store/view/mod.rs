@@ -19,6 +19,7 @@ use crate::store::indexes::{InMemoryServePlan, IndexComponent};
 use crate::store::probes::StructProbes;
 use crate::store::query::located::LocatedTables;
 use crate::store::resident::CodeAccess;
+use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::zone_stats::quad_zones::QuadZones;
 
@@ -59,14 +60,14 @@ impl Backend {
     /// The exact `(min, max)` of the base's whole code column `column`: an
     /// in-memory base's zone map keeps them, as a file's footer does. `None`
     /// for a column without them (a string layout's).
-    pub(crate) fn column_bounds(&self, column: &str) -> Option<(u64, u64)> {
+    pub(crate) fn column_bounds(&self, column: QuadColumn) -> Option<(u64, u64)> {
         match self {
             Backend::InMemory(memory) => memory
                 .zones
-                .of_column(column)
+                .of_column(column.name())
                 .and_then(|zones| zones.column_bounds()),
             #[cfg(feature = "file-io")]
-            Backend::File(base) => crate::zone_stats::zone_map::footer_bounds(&base.file, column),
+            Backend::File(base) => base.file.column_bounds(column),
         }
     }
 }
