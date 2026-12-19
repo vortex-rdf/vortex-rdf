@@ -386,17 +386,20 @@ impl VortexRdfStore {
             .map(IndexComponent::probes_resolved)
     }
 
-    /// The named in-memory component's graph-column zone bounds, `(min,
-    /// max)` per zone ([`IndexComponent::graph_zones`]); `None` when this
-    /// store holds no such component or it keeps no zone map.
+    /// The named in-memory component's zone bounds of its column `column`
+    /// (`s`, `p`, `o` or `g`), `(min, max)` per zone
+    /// ([`IndexComponent::zones`]); `None` when this store holds no such
+    /// component or that column keeps no zone map.
     pub(crate) fn debug_component_zone_bounds(
         &self,
         name: &str,
+        column: &str,
     ) -> Option<Vec<(TermCode, TermCode)>> {
         self.in_memory_components()?
             .iter()
             .find(|c| c.identity.name == name)?
-            .graph_zones()
+            .zones()
+            .of_column(column)
             .map(|zones| zones.zone_bounds_list())
     }
 

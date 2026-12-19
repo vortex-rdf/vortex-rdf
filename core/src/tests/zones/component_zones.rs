@@ -1,9 +1,10 @@
-//! In-memory index components' zone maps: a component's graph column keeps
-//! a zone map with its zones' recorded graphs, as a file's index child
-//! does, taken while a build compresses the component or read from the
-//! child's zone table at load.
+//! In-memory index components' zone maps: each code column of a
+//! component keeps a zone map, its graph column's with its zones' recorded
+//! graphs, as a file's index child does, taken while a build compresses
+//! the component or read from the child's zone tables at load.
 
 use super::*;
+use crate::store::schema::{GRAPH_SLOT, PRIMARY_COLUMNS};
 
 /// The components of an index configuration.
 fn zone_components(index: IndexConfig) -> &'static [&'static str] {
@@ -14,10 +15,20 @@ fn zone_components(index: IndexConfig) -> &'static [&'static str] {
     }
 }
 
-/// Component `name`'s graph column in the component's row order, from the
-/// base rows `rows` in base order (row `i` holding row id `i`): a copy
-/// child's rows sorted by its keys, a reference child's by `(val, rid)`.
-fn component_graphs(name: &str, rows: &[[TermCode; 4]]) -> Vec<TermCode> {
+/// The code columns of component `name` that keep a zone map, by `(s, p,
+/// o, g)` slot: a copy child's four, a reference child's graph.
+fn zoned_slots(name: &str) -> &'static [usize] {
+    match name {
+        "index:posg" | "index:ospg" => &[0, 1, 2, 3],
+        _ => &[3],
+    }
+}
+
+/// Component `name`'s column at `slot` of `(s, p, o, g)` in the
+/// component's row order, from the base rows `rows` in base order (row `i`
+/// holding row id `i`): a copy child's rows sorted by its keys, a reference
+/// child's by `(val, rid)`.
+fn component_column(name: &str, rows: &[[TermCode; 4]], slot: usize) -> Vec<TermCode> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
     match name {
         "index:posg" => order.sort_by_key(|&i| (rows[i][1], rows[i][2], rows[i][0], rows[i][3])),
@@ -26,16 +37,16 @@ fn component_graphs(name: &str, rows: &[[TermCode; 4]]) -> Vec<TermCode> {
         "index:ref-o" => order.sort_by_key(|&i| (rows[i][2], i)),
         other => panic!("no component {other}"),
     }
-    order.into_iter().map(|i| rows[i][3]).collect()
+    order.into_iter().map(|i| rows[i][slot]).collect()
 }
 
-/// Each in-memory component's graph column carries its file's zone map: the
-/// bounds of the component's own rows zone by zone, and each zone's recorded
-/// graphs, the same whether the store is built from the quads, loaded from
-/// the file in memory, or adopted from its bytes. A zone past 16 graphs
-/// records none.
+/// Each in-memory component's code columns carry its file's zone maps: the
+/// bounds of the component's own rows zone by zone, and the graph column's
+/// recorded graphs per zone, the same whether the store is built from the
+/// quads, loaded from the file in memory, or adopted from its bytes. A zone
+/// past 16 graphs records none.
 #[tokio::test]
-async fn component_graph_zones_match_the_files() {
+async fn component_zones_match_the_files() {
     for graphs in [Graphs::Stretches, Graphs::RecordedByTurns] {
         for index in [IndexConfig::Copy, IndexConfig::Reference] {
             let built = built_store(
@@ -50,16 +61,27 @@ async fn component_graph_zones_match_the_files() {
             let adopted = VortexRdfStore::from_bytes(&bytes).await.unwrap();
             let rows = row_list(&built).await;
             for &name in zone_components(index) {
+                for &slot in zoned_slots(name) {
+                    let column = PRIMARY_COLUMNS[slot];
+                    let tag = format!("{graphs:?} {name} {column}");
+                    let want: Vec<(TermCode, TermCode)> = component_column(name, &rows, slot)
+                        .chunks(ZONE_ROWS)
+                        .map(|zone| (*zone.iter().min().unwrap(), *zone.iter().max().unwrap()))
+                        .collect();
+                    let bounds = built
+                        .debug_component_zone_bounds(name, column)
+                        .unwrap_or_else(|| panic!("{tag}: built zones"));
+                    assert_eq!(bounds, want, "{tag}: the component's rows' bounds");
+                    for (label, store) in [("loaded", &loaded), ("adopted", &adopted)] {
+                        assert_eq!(
+                            store.debug_component_zone_bounds(name, column).as_ref(),
+                            Some(&bounds),
+                            "{tag} {label}: bounds"
+                        );
+                    }
+                }
                 let tag = format!("{graphs:?} {name}");
-                let column = component_graphs(name, &rows);
-                let want: Vec<(TermCode, TermCode)> = column
-                    .chunks(ZONE_ROWS)
-                    .map(|zone| (*zone.iter().min().unwrap(), *zone.iter().max().unwrap()))
-                    .collect();
-                let bounds = built
-                    .debug_component_zone_bounds(name)
-                    .unwrap_or_else(|| panic!("{tag}: built zones"));
-                assert_eq!(bounds, want, "{tag}: the component's rows' bounds");
+                let column = component_column(name, &rows, GRAPH_SLOT);
                 let records = built
                     .debug_component_zone_records(name)
                     .unwrap_or_else(|| panic!("{tag}: built records"));
@@ -76,11 +98,6 @@ async fn component_graph_zones_match_the_files() {
                     );
                 }
                 for (label, store) in [("loaded", &loaded), ("adopted", &adopted)] {
-                    assert_eq!(
-                        store.debug_component_zone_bounds(name).as_ref(),
-                        Some(&bounds),
-                        "{tag} {label}: bounds"
-                    );
                     assert_eq!(
                         store.debug_component_zone_records(name).as_ref(),
                         Some(&records),
@@ -102,9 +119,9 @@ async fn component_graph_zones_match_the_files() {
     }
 }
 
-/// A `from_bytes` store adopts its components unread: each carries its graph
-/// column's zone map, read from the child's zone table at adoption, while its
-/// rows wait for their first use.
+/// A `from_bytes` store adopts its components unread: each carries its code
+/// columns' zone maps, read from the child's zone tables at adoption, while
+/// its rows wait for their first use.
 #[tokio::test]
 async fn adopted_components_stay_deferred() {
     for index in [IndexConfig::Copy, IndexConfig::Reference] {
@@ -112,10 +129,13 @@ async fn adopted_components_stay_deferred() {
         let bytes = std::fs::read(&path).unwrap();
         let adopted = VortexRdfStore::from_bytes(&bytes).await.unwrap();
         for &name in zone_components(index) {
-            assert!(
-                adopted.debug_component_zone_bounds(name).is_some(),
-                "{name}: a zone map at adoption"
-            );
+            for &slot in zoned_slots(name) {
+                let column = PRIMARY_COLUMNS[slot];
+                assert!(
+                    adopted.debug_component_zone_bounds(name, column).is_some(),
+                    "{name} {column}: a zone map at adoption"
+                );
+            }
             assert_eq!(
                 adopted.debug_index_component_materialized(name),
                 Some(false),
@@ -167,10 +187,12 @@ async fn string_components_have_no_zone_maps() {
                     store.debug_index_component_materialized(name).is_some(),
                     "{label} {name}: the component exists"
                 );
-                assert!(
-                    store.debug_component_zone_bounds(name).is_none(),
-                    "{label} {name}: no zone map"
-                );
+                for column in PRIMARY_COLUMNS {
+                    assert!(
+                        store.debug_component_zone_bounds(name, column).is_none(),
+                        "{label} {name} {column}: no zone map"
+                    );
+                }
             }
         }
     }

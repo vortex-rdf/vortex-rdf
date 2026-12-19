@@ -37,7 +37,8 @@ use crate::session::VORTEX_SESSION;
 use crate::store::array::{into_struct_array, make_string_array, named_struct};
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, ROW_ID_PTYPE, RowId, TermCode};
-use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS};
+use crate::zone_stats::quad_zones::QuadZones;
+use crate::zone_stats::zone_map::ColumnZones;
 
 use super::{ALL_INDEX_TYPES, IndexType, Indexes};
 
@@ -105,7 +106,7 @@ pub(crate) fn adopt_component(
             quads: OnceLock::new(),
         }),
         probes: StructProbes::new(),
-        graph_zones: None,
+        zones: Arc::default(),
     }
 }
 
@@ -136,15 +137,19 @@ pub(crate) struct IndexComponent {
     /// guard holds for the component's lifetime; [`rebuilt`](Self::rebuilt)
     /// takes a fresh cache.
     probes: Arc<StructProbes>,
-    /// The zone map of the component's graph column (`g`), with each zone's
-    /// recorded graphs, when that column is a code column zoned in
-    /// [`ZONE_ROWS`]-row zones covering the component's rows: taken while a
-    /// build compresses the component, or read from its child's zone table
-    /// at load. A run bound to a graph checks it inside the component, zone
-    /// by zone. `None` for a string column, a reference child written
-    /// without a graph column, and parts that carry none. Every rebuild of
-    /// the same rows keeps it.
-    graph_zones: Option<Arc<ColumnZones>>,
+    /// The zone maps of the component's code columns ([`QuadZones`]): `s`,
+    /// `p`, `o` and `g` of a copy child, `g` of a reference child that holds
+    /// one, each zoned in [`ZONE_ROWS`]-row zones covering the component's
+    /// rows, the graph column's with each zone's recorded graphs: taken while
+    /// a build compresses the component, or read from its child's zone tables
+    /// at load. A located run of the component classes its checks and keeps
+    /// against them zone by zone, and a run bound to a graph checks it inside
+    /// the component ([`graph_zones`](Self::graph_zones)). None for string
+    /// columns and parts that carry none. Every rebuild of the same rows
+    /// keeps them.
+    ///
+    /// [`ZONE_ROWS`]: crate::zone_stats::zone_map::ZONE_ROWS
+    zones: Arc<QuadZones>,
 }
 
 /// An [`IndexComponent`]'s rows: `cell` holds them as one struct in child
@@ -170,7 +175,7 @@ impl IndexComponent {
                 quads: OnceLock::new(),
             }),
             probes: StructProbes::new(),
-            graph_zones: None,
+            zones: Arc::default(),
         }
     }
 
@@ -296,42 +301,43 @@ impl IndexComponent {
     ///
     /// [`resident::with_compressed_int_children`]: crate::store::resident::with_compressed_int_children
     ///
-    /// The pass that compresses the graph column takes its zone map, with
-    /// each zone's recorded graphs ([`graph_zones`](Self::graph_zones)).
+    /// The pass that compresses the code columns takes their zone maps, the
+    /// graph column's with each zone's recorded graphs
+    /// ([`zones`](Self::zones)).
     pub(crate) fn into_compressed(self) -> Result<Self> {
-        let mut graph = None;
+        let mut zones = QuadZones::default();
         let component = self.rebuilt(|rows| {
-            let (rows, zones) = crate::store::resident::with_compressed_int_children(
+            let (rows, built) = crate::store::resident::with_compressed_int_children(
                 rows,
                 crate::store::resident::CodeTable::Component,
             )?;
-            graph = zones.of_column(crate::store::schema::COL_G).cloned();
+            zones = built;
             Ok(rows)
         })?;
-        Ok(component.with_graph_zones(graph))
+        Ok(component.with_zones(zones))
+    }
+
+    /// The zone maps of the component's code columns, those it keeps.
+    pub(crate) fn zones(&self) -> &Arc<QuadZones> {
+        &self.zones
     }
 
     /// The zone map of the component's graph column, with each zone's
     /// recorded graphs, if it keeps one.
     pub(crate) fn graph_zones(&self) -> Option<&Arc<ColumnZones>> {
-        self.graph_zones.as_ref()
+        self.zones.get(crate::store::schema::GRAPH_SLOT)
     }
 
-    /// This component keeping `zones` as its graph column's zone map, or none
-    /// when they do not cover its rows in [`ZONE_ROWS`]-row zones: a map of
-    /// other zones or rows would not line up with them. Reads no row, a
-    /// deferred adoption's count coming from its reader.
-    pub(crate) fn with_graph_zones(self, zones: Option<Arc<ColumnZones>>) -> Self {
-        let rows = self.row_count();
-        let graph_zones = zones.filter(|zones| {
-            zones.zone_len() == ZONE_ROWS as u64
-                && zones.zones() == rows.div_ceil(ZONE_ROWS as u64)
-                && zones.row_count() == rows
-        });
-        Self {
-            graph_zones,
-            ..self
-        }
+    /// This component keeping `zones` as its code columns' zone maps, each
+    /// only where it covers the component's rows in [`ZONE_ROWS`]-row zones
+    /// ([`QuadZones::covering`]): a map of other zones or rows would not line
+    /// up with them. Reads no row, a deferred adoption's count coming from
+    /// its reader.
+    ///
+    /// [`ZONE_ROWS`]: crate::zone_stats::zone_map::ZONE_ROWS
+    pub(crate) fn with_zones(self, zones: QuadZones) -> Self {
+        let zones = Arc::new(zones.covering(self.row_count()));
+        Self { zones, ..self }
     }
 
     /// How many rows the component holds: its rows' length, or a deferred

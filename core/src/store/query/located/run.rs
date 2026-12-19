@@ -303,7 +303,14 @@ impl LocatedRun {
                             }
                         }
                         ZoneClass::Mixed { unsettled } => {
-                            rows.extend(self.checked_rows(part, unsettled).await?);
+                            let checked = self.checked_rows(part, unsettled).await?;
+                            // The first rows found are kept as they are,
+                            // not copied.
+                            if rows.is_empty() {
+                                rows = checked;
+                            } else {
+                                rows.extend(checked);
+                            }
                         }
                     }
                 }
@@ -566,9 +573,9 @@ impl LocatedRun {
     /// rest of the run listed ([`relisted`](Self::relisted)). A walk that
     /// starts before the statistics are asked, a first window's
     /// ([`window_ids`](Self::window_ids)), asks them once it has read
-    /// [`FIRST_GAP_BLOCK`] rows, then starts over where they decide the run
-    /// (its window cut from its positions, or found zone by zone) and goes
-    /// on otherwise.
+    /// [`FIRST_GAP_BLOCK`] rows, then starts over where they cut the run
+    /// from its positions, goes on zone by zone from the rows it has read
+    /// where they class it, and goes on a block at a time otherwise.
     pub(super) async fn window_of_matches(
         &mut self,
         offset: usize,
@@ -576,7 +583,8 @@ impl LocatedRun {
         whole: bool,
     ) -> Result<(u64, Rows)> {
         if let Some(zones) = self.zoned() {
-            return self.zoned_window(zones, offset, limit, whole).await;
+            let cursor = WindowCursor::new(offset, limit);
+            return self.zoned_window(zones, cursor, 0, whole).await;
         }
         if self.exact() {
             let len = self.len();
@@ -601,10 +609,14 @@ impl LocatedRun {
             }
             if at >= FIRST_GAP_BLOCK && matches!(self.statistics, Statistics::Unasked(_)) {
                 self.ask_statistics().await?;
-                // Where they now decide the run, the window is found from
-                // its start without reading the rows before it.
-                if self.exact() || self.zoned().is_some() {
+                // Where they now cut the run from its positions, its window
+                // is cut there; where they class it, the walk goes on zone by
+                // zone from the rows it has read, which it does not read again.
+                if self.exact() {
                     return Box::pin(self.window_of_matches(offset, limit, whole)).await;
+                }
+                if let Some(zones) = self.zoned() {
+                    return self.zoned_window(zones, cursor, at, whole).await;
                 }
                 continue;
             }

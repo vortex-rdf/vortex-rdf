@@ -327,11 +327,11 @@ async fn recorded_graphs_settle_zones_without_the_code() {
 
 /// A first page whose graph's rows lie past the run's first block, on a
 /// file written without the statistic (every zone of the run mixed,
-/// [`Graphs::Gapped`]), counts the run's zones on their encoding up to its
-/// graph's, skipping those counted empty unread, and reads that zone alone
-/// after the first block: by copy (the `index:posg` run) and by reference
-/// (`index:ref-p`'s, checked against its own graphs). Its rows are as with
-/// zones off.
+/// [`Graphs::Gapped`]), counts the run's zones on their encoding from that
+/// block's end up to its graph's, skipping those counted empty unread, and
+/// reads that zone alone after the first block: by copy (the `index:posg`
+/// run) and by reference (`index:ref-p`'s, checked against its own graphs).
+/// Its rows are as with zones off.
 #[tokio::test]
 async fn first_pages_count_the_zones_before_their_first_match() {
     use crate::CodePattern;
@@ -370,8 +370,8 @@ async fn first_pages_count_the_zones_before_their_first_match() {
         );
         assert_eq!(
             counted,
-            (first_match_zone + ZONE_ROWS - RUN) as u64,
-            "{tag}: the zones up to graph 2's counted on their encoding"
+            (first_match_zone + ZONE_ROWS - RUN - 4_096) as u64,
+            "{tag}: the zones past the first block up to graph 2's counted on their encoding"
         );
     }
 }

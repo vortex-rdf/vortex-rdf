@@ -309,9 +309,10 @@ async fn keeps_past_a_class_bits_beside_a_graph_check_by_id() {
 }
 
 /// A subject range kept on `index:posg`'s type run, which sorts its rows by
-/// subject within the one object: on file the run's subject zones class
-/// it, so only its rows in the two zones that hold subjects on both sides
-/// of the range are read, and the zone of subjects within it is taken.
+/// subject within the one object: the run's subject zones class it, on
+/// file and in memory, so only its rows in the two zones that hold
+/// subjects on both sides of the range are read, and the zone of subjects
+/// within it is taken.
 #[tokio::test]
 async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
     if !locate_enabled() {
@@ -325,15 +326,44 @@ async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
         let count = || async { store.count_probe(&probe).await.unwrap() };
         let (counted, rec) = zones_agree(tag, count).await;
         assert_eq!(counted, 10_000, "{tag}: the subjects kept");
-        // An in-memory index component keeps no zone map of its subjects.
-        if tag.ends_with("on file") {
-            let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
-            assert_eq!(
-                keep_rows_tested(&rec),
-                mixed,
-                "{tag}: the mixed zones' rows"
-            );
-        }
+        let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+        assert_eq!(
+            keep_rows_tested(&rec),
+            mixed,
+            "{tag}: the mixed zones' rows"
+        );
+    }
+}
+
+/// `"Taxon"`'s run on `index:ospg`, its first 40,000 rows (`"Taxon"` sorts
+/// before every `"o…"` object), kept to predicate `link`, which none of its
+/// rows hold: the run's predicate zones class it, on file and in memory, so
+/// its zones 0 to 3, which hold `type` alone, are skipped unread, and only
+/// its rows in zone 4, which it shares with `link`'s rows, are tested.
+#[tokio::test]
+async fn a_predicate_keep_on_a_copy_run_reads_only_its_mixed_zones() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let taxon = code_of(store, "\"Taxon\"").await;
+        let first = code_of(store, "\"o00000\"").await;
+        assert!(taxon < first, "{tag}: Taxon sorts first");
+        let link = code_of(store, "<http://example.org/link>").await;
+        let probe = Probe::from(CodePattern::new(None, None, Some(taxon), None))
+            .keep(QuadColumn::P, Keep::set([link]));
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (counted, rec) = zones_agree(tag, count).await;
+        assert_eq!(counted, 0, "{tag}: no Taxon row is a link");
+        assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
+        assert_eq!(
+            keep_rows_tested(&rec),
+            (RUN - 4 * ZONE_ROWS) as u64,
+            "{tag}: the run's rows in zone 4"
+        );
+        drop(rec);
+        answers_as_rows_do(tag, store, &probe, 0).await;
     }
 }
 
@@ -356,6 +386,80 @@ async fn a_first_page_its_first_block_fills_asks_no_statistics() {
         assert_eq!(rows.len(), 10, "{tag}");
         assert_eq!(statistics_asked(&rec), 0, "{tag}: no statistics asked");
         assert_eq!(keep_rows_read(&rec), 4_096, "{tag}: the first block");
+    }
+}
+
+/// A first page its first block leaves short goes on zone by zone from
+/// where that block ends, once the statistics it then asks class its keep:
+/// subjects `s05000` to `s05099` kept on the type run, whose first 4,096
+/// rows hold none of them, so the rows tested are that block's and the
+/// run's next 5,056 rows, the rest of zone 5, which holds the page, on file
+/// and in memory; the block is not tested again.
+#[tokio::test]
+async fn a_first_page_past_its_first_block_goes_on_zone_by_zone() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let from = code_of(store, "<http://example.org/s05000>").await;
+        let to = code_of(store, "<http://example.org/s05100>").await;
+        let probe = type_probe(store, vec![(QuadColumn::S, Keep::range(from..to))])
+            .await
+            .window(0, Some(10));
+        let page = || async { probe_rows(store, &probe).await };
+        let (rows, rec) = zones_agree(tag, page).await;
+        assert_eq!(rows.len(), 10, "{tag}");
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: asked past the first block"
+        );
+        let rest_of_zone_5 = (6 * ZONE_ROWS - RUN) as u64 - 4_096;
+        assert_eq!(
+            keep_rows_tested(&rec),
+            4_096 + rest_of_zone_5,
+            "{tag}: the first block, then the rest of zone 5"
+        );
+    }
+}
+
+/// A first page going on zone by zone keeps the matches its first block
+/// found: subjects `s04090` to `s04199` kept on the type run, whose first
+/// 4,096 rows hold six of them, so the page is `s04090` to `s04099`, those
+/// six and the first four of the rest of zone 5, the one part tested after
+/// the block, on file and in memory.
+#[tokio::test]
+async fn a_first_page_going_on_zone_by_zone_keeps_its_first_blocks_matches() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let mut subjects = Vec::new();
+        for n in 4_090..4_100 {
+            subjects.push(code_of(store, &format!("<http://example.org/s{n:05}>")).await);
+        }
+        let from = code_of(store, "<http://example.org/s04090>").await;
+        let to = code_of(store, "<http://example.org/s04200>").await;
+        let probe = type_probe(store, vec![(QuadColumn::S, Keep::range(from..to))])
+            .await
+            .window(0, Some(10));
+        let page = || async { probe_rows(store, &probe).await };
+        let (rows, rec) = zones_agree(tag, page).await;
+        let page_subjects: Vec<_> = rows.iter().map(|row| row[0]).collect();
+        assert_eq!(page_subjects, subjects, "{tag}: the block's six, then four");
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: asked past the first block"
+        );
+        let rest_of_zone_5 = (6 * ZONE_ROWS - RUN) as u64 - 4_096;
+        assert_eq!(
+            keep_rows_tested(&rec),
+            4_096 + rest_of_zone_5,
+            "{tag}: the first block, then the rest of zone 5"
+        );
     }
 }
 

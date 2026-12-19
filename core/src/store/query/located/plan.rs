@@ -131,17 +131,17 @@ impl<'a> Tables<'a> {
 
     /// The statistics that answer for a run in `table`
     /// ([`StatisticsSource`]): the file's, or the in-memory base's zone maps
-    /// with those of `table`'s index component's graph column.
+    /// with those of `table`'s index component.
     pub(super) fn statistics(&self, table: StoreTable) -> StatisticsSource {
         match self.base {
             #[cfg(feature = "file-io")]
             Base::File(file) => StatisticsSource::File(Arc::clone(file)),
             Base::Memory(memory) => StatisticsSource::Memory {
                 quads: Arc::clone(&memory.zones),
-                graph: table
+                component: table
                     .component()
                     .and_then(|name| IndexComponent::find(&memory.components, name))
-                    .and_then(|component| component.graph_zones().cloned()),
+                    .map(|component| Arc::clone(component.zones())),
             },
         }
     }

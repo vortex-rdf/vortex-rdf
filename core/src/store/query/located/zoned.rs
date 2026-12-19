@@ -28,29 +28,29 @@ impl LocatedRun {
     }
 
     /// [`window_of_matches`](Self::window_of_matches) of a run decided by
-    /// zones: the zone holding the window's first match found by the zones'
-    /// counts ([`zone_matches`](Self::zone_matches)), the window read from
-    /// there a zone at a time, and the count, when `whole`, finished by the
-    /// counts of the zones past it ([`zone_count`](Self::zone_count)).
+    /// zones, from its row `from` on, `cursor` holding the matches a walk a
+    /// block at a time met before it (none from the run's first row): the
+    /// zone holding the window's first match found by the zones' counts
+    /// ([`zone_matches`](Self::zone_matches)), the window read from there a
+    /// zone at a time, and the count, when `whole`, finished by the counts of
+    /// the zones past it ([`zone_count`](Self::zone_count)).
     pub(super) async fn zoned_window(
         &self,
         zones: &ZoneSet,
-        offset: usize,
-        limit: Option<usize>,
+        mut cursor: WindowCursor<u64>,
+        from: u64,
         whole: bool,
     ) -> Result<(u64, Rows)> {
         let run = &self.positions();
-        let parts: Vec<ZonePart> = zones.parts(run.clone()).collect();
-        let mut cursor = WindowCursor::new(offset, limit);
-        // Until the zone holding the window's first match, each zone is
-        // skipped by its count: unread where the zones count it, else read
-        // once, its matches taken where the window starts in it.
-        let mut before = true;
+        let parts: Vec<ZonePart> = zones.parts(run.start + from..run.end).collect();
         let mut at = 0;
         while at < parts.len() && !cursor.is_full() {
             let part = &parts[at];
             at += 1;
-            if before
+            // Until the zone holding the window's first match, each zone is
+            // skipped by its count, unread where the zones count it; a zone
+            // read has its matches taken where the window starts in it.
+            if cursor.before_window()
                 && let ZoneMatches::Counted(n) = self.zone_matches(zones, part).await?
                 && cursor.skips(n as usize)
             {
@@ -61,10 +61,6 @@ impl LocatedRun {
                 .block(rows.start - run.start..rows.end - run.start)
                 .await?
                 .into_ids();
-            if before && cursor.skips(kept.len()) {
-                continue;
-            }
-            before = false;
             cursor.take(&kept);
         }
         let (window, counted) = cursor.finish(at == parts.len());

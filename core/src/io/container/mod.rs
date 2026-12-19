@@ -57,11 +57,13 @@ pub(crate) use layout::newer_root_id_at;
 pub(crate) use layout::quad_source;
 #[cfg(test)]
 pub(crate) use layout::store_metadata_of_bytes;
+#[cfg(feature = "file-io")]
+pub(crate) use layout::struct_field;
 #[cfg(test)]
 pub(crate) use layout::subtree_bytes;
 pub(crate) use layout::{
     RdfStoreLayoutVTable, component_child, component_reader, is_native_file, newer_root_id,
-    register, struct_field,
+    register,
 };
 #[cfg(test)]
 pub(crate) use sources::default_child_strategy;
