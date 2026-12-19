@@ -66,7 +66,7 @@ pub(crate) enum CopyFamily {
 /// (the child's identity says which sort order the rows are in). A serve
 /// read takes the four quad columns only; the row id is read where a view
 /// needs its base row ids.
-pub(super) const CHILD_COLUMNS: [&str; 5] = [COL_S, COL_P, COL_O, COL_G, COL_RID];
+pub(crate) const CHILD_COLUMNS: [&str; 5] = [COL_S, COL_P, COL_O, COL_G, COL_RID];
 
 /// This index's persisted-child identity table, one differently sorted quad
 /// table per family in [`CopyFamily`] order, for the hub's generic loops

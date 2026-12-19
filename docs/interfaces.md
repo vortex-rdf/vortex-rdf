@@ -85,7 +85,7 @@ A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
 [`Probe::from_slots`](../core/src/store/query/batch.rs#L108) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L371):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L381):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -95,7 +95,7 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L416) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L431) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -121,9 +121,10 @@ An engine also builds two encodings *from* codes:
   buffer reinterprets as an Arrow `Int64` column without a copy
   (`into_byte_buffer().into_arrow_buffer()`, from vortex-buffer's `arrow`
   feature, as a `ScalarBuffer<i64>`), bit-identical to the codes below
-  2^63. `Int32` ids cost a narrowing copy, valid while the dictionary holds
-  at most `i32::MAX` terms (`DictReader::len`), which the build guarantees
-  but the format does not.
+  2^63. `Int32` ids cost a narrowing copy, valid only while the dictionary
+  holds at most `i32::MAX` terms: neither the format nor the out-of-core
+  build caps a dictionary's terms (the in-memory build does), so an engine
+  that narrows checks `DictReader::len` first and keeps `Int64` past it.
 - **Terms.** `DictReader::decode_many(codes)` decodes a batch's distinct
   codes once; the engine builds a dictionary-encoded Arrow array (keys = the
   batch's code ranks, values = the decoded spellings) or a plain string

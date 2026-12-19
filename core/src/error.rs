@@ -85,17 +85,27 @@ impl From<VortexRdfError> for VortexError {
 /// and message, an I/O error's kind); any other is
 /// [`Vortex`](VortexRdfError::Vortex).
 impl From<VortexError> for VortexRdfError {
+    // Inlined, so that a `?` on a vortex error wraps it in place, as a
+    // derived conversion does, and calls out only to look for a carried
+    // crate error. Called whole, the conversion made the located column's
+    // read on file move its codes through the stack: up to 66 instructions,
+    // 0.8% of a small search through the Java binding (callgrind).
+    #[inline]
     fn from(e: VortexError) -> Self {
-        let carried =
-            std::iter::successors(Some(&e as &(dyn std::error::Error + 'static)), |error| {
-                error.source()
-            })
-            .find_map(|error| error.downcast_ref::<Carried>());
-        match carried {
-            Some(Carried(own)) => own.copied(),
+        match carried(&e) {
+            Some(own) => own.copied(),
             None => VortexRdfError::Vortex(e),
         }
     }
+}
+
+/// The crate error `e` carries, context Vortex added on the way or not.
+fn carried(e: &VortexError) -> Option<&VortexRdfError> {
+    std::iter::successors(Some(e as &(dyn std::error::Error + 'static)), |error| {
+        error.source()
+    })
+    .find_map(|error| error.downcast_ref::<Carried>())
+    .map(|Carried(own)| own)
 }
 
 /// A crate error inside a [`VortexError`], shown with the crate's name.

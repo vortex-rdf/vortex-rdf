@@ -123,7 +123,7 @@ async fn written(
 async fn id_columns_keep_their_u32_rows_per_leaf() {
     let rows = 600_000;
     let wide = table(rows);
-    let leaves = store_leaves(written(wide.clone(), child_strategy(wide.dtype())).await);
+    let leaves = store_leaves(written(wide.clone(), child_strategy(wide.dtype(), None)).await);
     assert_eq!(
         leaves,
         vec![
@@ -151,7 +151,7 @@ async fn id_column_override_at_one_mebibyte_is_the_stock_pipeline() {
     let stock = written(wide.clone(), container::default_child_strategy()).await;
     let overridden = written(
         wide.clone(),
-        child_strategy_with(wide.dtype(), ONE_MEG, ONE_MEG),
+        child_strategy_with(wide.dtype(), ONE_MEG, ONE_MEG, None),
     )
     .await;
     assert_eq!(overridden.len(), stock.len());
@@ -249,7 +249,7 @@ async fn id_column_override_leaves_out_the_constant_step_and_fallback_dictionari
     let stock = written(table.clone(), container::default_child_strategy()).await;
     let overridden = written(
         table.clone(),
-        child_strategy_with(table.dtype(), ONE_MEG, ONE_MEG),
+        child_strategy_with(table.dtype(), ONE_MEG, ONE_MEG, None),
     )
     .await;
 
@@ -290,6 +290,91 @@ async fn id_column_override_leaves_out_the_constant_step_and_fallback_dictionari
         0,
         "the override's fallback leaves integer dictionaries out:\n{overridden_o:#?}"
     );
+}
+
+/// A table of `rows` rows whose columns reach every step of the stock leaf
+/// pipeline: `s` distinct strings, which the dictionary step turns down for
+/// its fallback; `p` twelve strings, dictionary-encoded; `g` one string in
+/// every row, the constant step's; `o_lang` a nullable string, a tag every
+/// third row; and `o_kind` a `u8`.
+fn string_table(rows: u64) -> vortex_array::ArrayRef {
+    use vortex_array::arrays::VarBinViewArray;
+
+    let s = (0..rows).map(|i| format!("<http://example.org/s/{i:08}>"));
+    let p = (0..rows).map(|i| format!("<http://example.org/p/{}>", i % 12));
+    let g = (0..rows).map(|_| "<http://example.org/g>");
+    let lang = (0..rows).map(|i| {
+        i.is_multiple_of(3)
+            .then_some(["en", "fr", "de"][(i % 9 / 3) as usize])
+    });
+    let kind: Buffer<u8> = (0..rows).map(|i| (i % 4) as u8).collect();
+    StructArray::try_new(
+        FieldNames::from(["s", "p", "g", "o_lang", "o_kind"]),
+        vec![
+            VarBinViewArray::from_iter_str(s).into_array(),
+            VarBinViewArray::from_iter_str(p).into_array(),
+            VarBinViewArray::from_iter_str(g).into_array(),
+            VarBinViewArray::from_iter_nullable_str(lang).into_array(),
+            kind.into_array(),
+        ],
+        rows as usize,
+        Validity::NonNullable,
+    )
+    .unwrap()
+    .into_array()
+}
+
+/// The string columns' pipeline a build writes with (`child_strategy` with
+/// a concurrency) is the stock one, byte for byte, one chunk in compression
+/// at a time or four: over a table whose columns reach the dictionary step,
+/// its fallback and the constant step across several 1 MiB leaves, and over
+/// a small build's Default and TypedObject quad tables and their
+/// `index:posg` children (strings beside the `rid` id column).
+#[tokio::test]
+async fn string_columns_write_what_the_stock_pipeline_writes() {
+    use crate::store::builders::{BuildSizes, sorted_stream};
+    use crate::store::indexes::IndexType;
+
+    let mut tables = vec![("synthetic".to_string(), string_table(200_000))];
+    for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
+        let built = sorted_stream::build_array(
+            Box::new(quad_stream(super::spill_runs::spill_quads())),
+            layout,
+            vec![IndexType::SecondaryByCopy],
+            BuildSizes::DEFAULT,
+        )
+        .await
+        .unwrap();
+        tables.push((format!("{layout:?} quads"), built.array.clone()));
+        let posg = (built.components.iter())
+            .find(|child| child.identity.name == "index:posg")
+            .unwrap();
+        tables.push((
+            format!("{layout:?} posg"),
+            posg.rows().unwrap().clone().into_array(),
+        ));
+    }
+    assert!(
+        store_leaves(
+            written(
+                tables[0].1.clone(),
+                child_strategy(tables[0].1.dtype(), None)
+            )
+            .await
+        )
+        .iter()
+        .any(|(_, leaves)| leaves.len() > 2),
+        "the synthetic table spans several leaves"
+    );
+    for (name, rows) in tables {
+        let stock = written(rows.clone(), child_strategy(rows.dtype(), None)).await;
+        for c in [1, 4] {
+            let concurrency = std::num::NonZeroUsize::new(c);
+            let got = written(rows.clone(), child_strategy(rows.dtype(), concurrency)).await;
+            assert_eq!(got.len(), stock.len(), "{name} at {c}");
+            assert!(got == stock, "{name} at {c}: the stock bytes");
+        }
+    }
 }
 
 /// Only the id fields take the override: non-nullable u64 columns named

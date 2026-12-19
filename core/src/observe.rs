@@ -49,6 +49,18 @@ pub(crate) enum Event {
     RechunkCut,
     /// An out-of-core build spilled its runs under this directory.
     Spilled(PathBuf),
+    /// An out-of-core build closed a batch of this many distinct terms
+    /// into its term and rank files (`builders::batches`).
+    BatchClosed { terms: usize },
+    /// A block of a build's terms read from its block store
+    /// (`builders::batches::blocks`).
+    BlockRead,
+    /// An FSST training sample drawn from terms by hash
+    /// (`layouts::dictionary::sample`).
+    SampleDrawn,
+    /// A root chunk let out of a build's gate, `out` chunks now out ahead
+    /// of the quad table (`io::container::gate`).
+    RootChunkOut { out: usize },
     /// A term copied into a build's interner, on its first sight.
     TermInterned,
     /// An untouched file-backed store's bytes copied as they are.

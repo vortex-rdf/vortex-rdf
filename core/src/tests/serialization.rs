@@ -187,7 +187,7 @@ async fn index_children_are_read_sorted_whatever_their_descriptor_says() {
                     dtype: dtype.clone(),
                 },
                 vec![rows],
-                container::child_strategy(&dtype),
+                container::child_strategy(&dtype, None),
             ));
         }
         let bytes = unstamped_store_bytes(vec![built.array.clone()], components).await;

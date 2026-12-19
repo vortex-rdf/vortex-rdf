@@ -280,7 +280,12 @@ impl VortexRdfStore {
     /// one, the whole run less the offset. Any other is counted through the
     /// general match ([`matched_count`](Self::matched_count)).
     pub async fn count_probe(&self, probe: &Probe) -> Result<usize> {
-        let Some(coded) = self.coded(probe).await? else {
+        // Asked first: a probe taken as given builds no lookup future.
+        let coded = match self.coded_as_given(probe) {
+            Some(given) => Some(given),
+            None => self.coded(probe).await?,
+        };
+        let Some(coded) = coded else {
             return Ok(0);
         };
         let probe: &Probe = &coded;
@@ -349,7 +354,12 @@ impl VortexRdfStore {
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_codes(&self, probe: &Probe) -> Result<[Buffer<TermCode>; 4]> {
         self.ensure_code_view("probe_codes")?;
-        let Some(coded) = self.coded(probe).await? else {
+        // Asked first: a probe taken as given builds no lookup future.
+        let coded = match self.coded_as_given(probe) {
+            Some(given) => Some(given),
+            None => self.coded(probe).await?,
+        };
+        let Some(coded) = coded else {
             return Ok(std::array::from_fn(|_| Buffer::empty()));
         };
         let probe: &Probe = &coded;
@@ -377,7 +387,12 @@ impl VortexRdfStore {
         check_batch(batch_rows)?;
         check_columns(columns)?;
         self.ensure_code_view("probe_code_chunks")?;
-        let Some(coded) = self.coded(probe).await? else {
+        // Asked first: a probe taken as given builds no lookup future.
+        let coded = match self.coded_as_given(probe) {
+            Some(given) => Some(given),
+            None => self.coded(probe).await?,
+        };
+        let Some(coded) = coded else {
             return Ok(stream::empty().boxed());
         };
         let probe: &Probe = &coded;
@@ -451,12 +466,12 @@ impl VortexRdfStore {
     /// without looking the terms up again; `None` when the dictionary lacks
     /// a term, so no row matches. Any other probe comes back as it is, and
     /// its match looks its terms up itself: one of codes alone, or one on a
-    /// view no run reads. On a pending view, so, a probe that
-    /// binds the view's role to the same term is one match of both patterns,
-    /// as the pending pattern spells it.
+    /// view no run reads ([`coded_as_given`](Self::coded_as_given)). On a
+    /// pending view, so, a probe that binds the view's role to the same term
+    /// is one match of both patterns, as the pending pattern spells it.
     async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Coded<'p>>> {
-        if probe.code_pattern().is_some() || !self.can_locate() {
-            return Ok(Some(Coded::Given(probe)));
+        if let Some(given) = self.coded_as_given(probe) {
+            return Ok(Some(given));
         }
         let pattern = probe.pattern();
         let Prepared::Codes(codes) = self.layout.prepare_pattern(pattern).await? else {
@@ -479,6 +494,18 @@ impl VortexRdfStore {
         }
         .window(probe.offset, probe.limit);
         Ok(Some(Coded::Codes(Box::new(coded))))
+    }
+
+    /// The probe as the reads take it when [`coded`](Self::coded) has nothing
+    /// to look up: one binding codes alone, or one on a view no located run
+    /// reads ([`can_locate`](Self::can_locate)). The reads ask it first, and
+    /// inline it, so such a probe (every search by codes is one) builds and
+    /// polls no lookup future: awaited for every probe, that future cost a
+    /// search through the Java binding 64 to 80 instructions, up to 0.8%
+    /// (callgrind).
+    #[inline]
+    fn coded_as_given<'p>(&self, probe: &'p Probe) -> Option<Coded<'p>> {
+        (probe.code_pattern().is_some() || !self.can_locate()).then_some(Coded::Given(probe))
     }
 
     /// One probe's view before its window: the pattern and the keeps. A
