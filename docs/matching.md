@@ -1568,8 +1568,9 @@ that holds its last row. Any other narrowing reads it whole, once, as do
 pieces that reach its end, kept on the plan for every narrowing of the view:
 a run whose rows are contiguous in the child is then a located range, a
 residual-filtered one kept rows. The order is the same on every call, so
-paging by repeated windows reads each row once. A count of the run (`size`)
-reads the same rows without their row ids: within the keys' run, its
+paging by repeated windows reads each row once. While the view's filter is
+pending, a count of the run (`size`) reads the same rows without their row
+ids: within the keys' run, its
 residual columns by row range, the rows that hold the residual terms counted
 ([`FileServePlan::count`](../core/src/store/indexes/serve/file.rs#L363)),
 and the count kept on the plan for every count after; a run a narrowing
@@ -1578,7 +1579,10 @@ at one) reads the growing pieces a window of the run's first rows reads, in
 the same way
 ([`FileServePlan::count_capped`](../core/src/store/indexes/serve/file.rs#L382)),
 and stops at the piece that brings its count to the cap; pieces that reach
-the run's end have counted it, and keep the count as `size` does.
+the run's end have counted it, and keep the count as `size` does. A view
+with no filter pending counts its selection instead, as any view does (a
+match that read a short run's ids checks the graph at them, and leaves
+none).
 
 Any other window is a position range over base order, in read order — base
 rows in base row order — with no serve plan. In

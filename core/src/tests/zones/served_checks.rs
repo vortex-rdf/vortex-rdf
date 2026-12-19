@@ -403,3 +403,53 @@ async fn capped_counts_that_reach_the_end_keep_the_count() {
         "a capped count after a count reads nothing"
     );
 }
+
+/// A served run of at most 256 rows has its row ids read by the match, which
+/// checks the graph at them and leaves no filter pending: the view's rows
+/// are known, so its counts, capped or not, read nothing, as before the plan
+/// counted. The `type` run's 40 rows hold four graphs, ten rows each.
+#[tokio::test]
+async fn small_runs_count_the_rows_their_match_read() {
+    let mut quads: Vec<_> = (0..RUN)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:05}"),
+                "http://example.org/link",
+                "linked",
+                numbered_graph(1),
+            )
+        })
+        .collect();
+    quads.extend((0..40).map(|i| {
+        make_quad(
+            &format!("http://example.org/t{i:02}"),
+            "http://example.org/type",
+            "Taxon",
+            numbered_graph(1 + i % 4),
+        )
+    }));
+    let (_dir, path) =
+        write_store_file(quads, LayoutStrategy::Dictionary, IndexConfig::Copy.types()).await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let view = graph_view(&file, 1).await;
+    assert_eq!(served_component(&view), Some("index:posg"), "served");
+    assert_eq!(
+        view.view_statistics().rows,
+        RowCountHint::exact(10),
+        "the match knows the rows"
+    );
+    let rec = Recorder::start();
+    assert!(view.exists().await.unwrap());
+    assert_eq!(view.size_capped(5).await.unwrap(), 5);
+    assert_eq!(view.size().await.unwrap(), 10);
+    assert!(
+        counted(&rec).is_empty(),
+        "no run counted: {:?}",
+        rec.events()
+    );
+    assert_eq!(
+        rec.count_where(|e| matches!(e, Event::RowScan)),
+        0,
+        "nothing read"
+    );
+}
