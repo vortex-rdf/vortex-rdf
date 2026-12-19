@@ -339,8 +339,9 @@ directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
 only when a read needs them: a first window of at most 4,096 rows, such as
 a 64-row first page, is read from the run's first rows without them, and
-asks them only once its walk has read 4,096 rows (5,440 on a run checked
-by row id, which it reads in growing pieces), going on from those rows,
+asks them only once its walk has read 4,096 rows (on a run checked by row
+id, which it reads in growing pieces, up to 6,784: 5,440 for that page),
+going on from those rows,
 zone by zone where the statistics class the run.
 The general match, which no located run answers, uses the same statistics.
 On file, a filter of code equalities takes the zones where every row holds

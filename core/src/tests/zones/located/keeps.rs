@@ -424,6 +424,45 @@ async fn a_first_page_past_its_first_block_goes_on_zone_by_zone() {
     }
 }
 
+/// A first page going on zone by zone keeps the matches its first block
+/// found: subjects `s04090` to `s04199` kept on the type run, whose first
+/// 4,096 rows hold six of them, so the page is `s04090` to `s04099`, those
+/// six and the first four of the rest of zone 5, the one part tested after
+/// the block, on file and in memory.
+#[tokio::test]
+async fn a_first_page_going_on_zone_by_zone_keeps_its_first_blocks_matches() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let mut subjects = Vec::new();
+        for n in 4_090..4_100 {
+            subjects.push(code_of(store, &format!("<http://example.org/s{n:05}>")).await);
+        }
+        let from = code_of(store, "<http://example.org/s04090>").await;
+        let to = code_of(store, "<http://example.org/s04200>").await;
+        let probe = type_probe(store, vec![(QuadColumn::S, Keep::range(from..to))])
+            .await
+            .window(0, Some(10));
+        let page = || async { probe_rows(store, &probe).await };
+        let (rows, rec) = zones_agree(tag, page).await;
+        let page_subjects: Vec<_> = rows.iter().map(|row| row[0]).collect();
+        assert_eq!(page_subjects, subjects, "{tag}: the block's six, then four");
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: asked past the first block"
+        );
+        let rest_of_zone_5 = (6 * ZONE_ROWS - RUN) as u64 - 4_096;
+        assert_eq!(
+            keep_rows_tested(&rec),
+            4_096 + rest_of_zone_5,
+            "{tag}: the first block, then the rest of zone 5"
+        );
+    }
+}
+
 /// A first page of a run checked by row id reads the small first piece it
 /// reads with no keep (64 rows for ten), each a read of the quad table at
 /// its id, its keep tested there row by row, before any statistics are

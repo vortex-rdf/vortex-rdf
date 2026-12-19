@@ -56,8 +56,9 @@ impl<T: Copy> WindowCursor<T> {
 
     /// Whether a part of `count` matches ends before the window's first
     /// match, so the walk skips it unread; its matches are then counted. A
-    /// part of no matches ends there too until a part has been taken. False
-    /// for any other part, whose matches are taken instead.
+    /// part of no matches ends there too while that match is still to come
+    /// ([`before_window`](Self::before_window)). False for any other part,
+    /// whose matches are taken instead.
     pub(crate) fn skips(&mut self, count: usize) -> bool {
         if self.seen.saturating_add(count) <= self.offset {
             self.seen += count;
@@ -68,13 +69,17 @@ impl<T: Copy> WindowCursor<T> {
     }
 
     /// Whether matches before the window's first are left to skip: fewer
-    /// than its offset counted so far.
+    /// than its offset counted so far. False once the offset's matches are
+    /// all counted, though the window's first match may still be to come
+    /// ([`before_window`](Self::before_window)).
     pub(crate) fn skipping(&self) -> bool {
         self.seen < self.offset
     }
 
     /// Whether the window's first match is still to come: no more than its
-    /// offset counted so far, so a part may yet be skipped by its count.
+    /// offset counted so far, so a part may yet be skipped by its count (one
+    /// of no matches, once the offset's matches are all counted and the
+    /// cursor is no longer [`skipping`](Self::skipping)).
     pub(crate) fn before_window(&self) -> bool {
         self.seen <= self.offset
     }
@@ -137,6 +142,32 @@ mod tests {
         assert_eq!(Total::Exact(8).at_least(), 8);
         assert_eq!(Total::AtLeast(8).exact(), None);
         assert_eq!(Total::Exact(8).exact(), Some(8));
+    }
+
+    /// Window `2..4`: skipping and before the window while fewer than two
+    /// matches are counted; once both are, no longer skipping but still
+    /// before the window, so a part of no matches is skipped by its count
+    /// and an empty part changes nothing; neither once a match of the
+    /// window is taken.
+    #[test]
+    fn cursor_is_before_its_window_until_it_takes_a_match_of_it() {
+        let mut cursor = WindowCursor::<u64>::new(2, Some(2));
+        assert!(cursor.skipping() && cursor.before_window());
+        assert!(cursor.skips(1));
+        assert!(cursor.skipping() && cursor.before_window());
+        assert!(cursor.skips(1));
+        assert!(!cursor.skipping(), "the offset's matches are counted");
+        assert!(
+            cursor.before_window(),
+            "the window's first match is to come"
+        );
+        assert!(cursor.skips(0), "a part of no matches is skipped");
+        cursor.take(&[]);
+        assert!(cursor.before_window(), "an empty part takes nothing");
+        cursor.take(&[7]);
+        assert!(!cursor.before_window(), "the window's first match is taken");
+        assert!(!cursor.skips(0));
+        assert_eq!(cursor.into_rows(), vec![7]);
     }
 
     /// A window of no rows is full from the start: a walk reads nothing and

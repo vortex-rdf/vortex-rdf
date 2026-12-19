@@ -89,9 +89,10 @@ pub(super) enum StatisticsSource {
     /// An in-memory base: its quad code columns' zone maps
     /// ([`QuadZones`]), whose whole bounds stand for a footer's, and those of
     /// the code columns of the index component holding the run's table,
-    /// where it is one ([`IndexComponent::zones`]). A column without a map
-    /// (one its file wrote no zone table for, or zoned in zones of another
-    /// length) is checked row by row.
+    /// where it is one ([`IndexComponent::zones`]). A keep on a column
+    /// without a map (one its file wrote no zone table for, or zoned in
+    /// zones of another length) is tested row by row, and a positional
+    /// check on one leaves its run with no zones.
     ///
     /// [`IndexComponent::zones`]: crate::store::indexes::IndexComponent::zones
     Memory {
