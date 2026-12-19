@@ -420,6 +420,11 @@ impl NativeStoreFile {
         self.slot_reader(child.slot)
     }
 
+    /// The layout of a known index child: the struct of its columns.
+    pub(super) fn index_child_layout(&self, child: &IndexChild) -> VortexResult<LayoutRef> {
+        self.slot_layout(child.slot)
+    }
+
     /// The known index child under the registry name `name` as a
     /// [`ChildReader`]: its reader from the current tree and the handle's
     /// bind memo. `None` when the

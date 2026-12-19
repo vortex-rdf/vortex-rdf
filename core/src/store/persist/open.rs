@@ -28,8 +28,8 @@ use vortex_array::{IntoArray, VortexSessionExecute};
 use crate::store::VortexRdfStore;
 use crate::store::construct::resolved_layout;
 use crate::store::indexes::COL_RID;
-use crate::store::schema::{CODE_PTYPE, COL_G, ROW_ID_PTYPE, is_code_column_name};
-use crate::zone_stats::quad_zones::{QuadZones, read_graph_zones};
+use crate::store::schema::{CODE_PTYPE, ROW_ID_PTYPE, is_code_column_name};
+use crate::zone_stats::quad_zones::QuadZones;
 
 /// Refuse a table whose id columns are integers of another width than this
 /// version reads: an integer `s`, `p`, `o`, `g` (the quad table and the copy
@@ -205,23 +205,18 @@ impl ComponentRoster {
     }
 }
 
-/// The zone maps of a store file's index children's graph columns, by
+/// The zone maps of a store file's index children's code columns, by
 /// component name, as an in-memory component keeps them
-/// ([`read_graph_zones`]): read concurrently, each from its column's zone
-/// table through `source`.
+/// ([`QuadZones::read`] of each child's table): read concurrently, each from
+/// its columns' zone tables through `source`.
 #[cfg(feature = "file-io")]
-async fn component_graph_zones(
+async fn component_zones(
     file: &NativeStoreFile,
     source: &Arc<dyn vortex_layout::segments::SegmentSource>,
-) -> Result<
-    Vec<(
-        &'static str,
-        Option<Arc<crate::zone_stats::zone_map::ColumnZones>>,
-    )>,
-> {
-    let reads = file.index_children().iter().map(|child| {
-        let column = file.table_column_layout(Some(child.identity.name), COL_G);
-        async move { Result::Ok((child.identity.name, read_graph_zones(column, source).await?)) }
+) -> Result<Vec<(&'static str, QuadZones)>> {
+    let reads = file.index_children().iter().map(|child| async move {
+        let table = file.index_child_layout(child)?;
+        Result::Ok((child.identity.name, QuadZones::read(&table, source).await?))
     });
     futures::future::try_join_all(reads).await
 }
@@ -279,21 +274,22 @@ impl VortexRdfStore {
             .expect("a store opened from a file reads that file")
             .file;
         let (quads, source) = (file.quad_layout()?, file.segment_source());
-        let (mut parts, zones, graphs) = futures::try_join!(
+        let (mut parts, zones, mut children) = futures::try_join!(
             opened.to_serializable_parts(),
             QuadZones::read(&quads, &source),
-            component_graph_zones(file, &source),
+            component_zones(file, &source),
         )?;
-        // Each index component keeps its child's graph-column zone map.
+        // Each index component keeps its child's zone maps.
         parts.components = parts
             .components
             .into_iter()
             .map(|component| {
-                let zones = graphs
-                    .iter()
+                let zones = children
+                    .iter_mut()
                     .find(|(name, _)| *name == component.identity.name)
-                    .and_then(|(_, zones)| zones.clone());
-                component.with_graph_zones(zones)
+                    .map(|(_, zones)| std::mem::take(zones))
+                    .unwrap_or_default();
+                component.with_zones(zones)
             })
             .collect();
         Self::from_parts(parts, zones)
@@ -412,7 +408,7 @@ impl VortexRdfStore {
             ))),
             None => None,
         };
-        // Adopted by reader, nothing read but the graph column's zone table:
+        // Adopted by reader, nothing read but the code columns' zone tables:
         // the child's scan and canonicalization wait for the component's
         // first use (an index probe, serialization). Sound because each
         // reader sits over the buffer the file was opened from (see
@@ -420,10 +416,9 @@ impl VortexRdfStore {
         let source = file.segment_source();
         let mut components = Vec::with_capacity(roster.index_children.len());
         for child in &roster.index_children {
-            let graph = container::component_child(typed, child.slot)?;
-            let graph = read_graph_zones(container::struct_field(&graph, COL_G), &source).await?;
-            components
-                .push(adopt_component(child.identity, reader(child.slot)?).with_graph_zones(graph));
+            let table = container::component_child(typed, child.slot)?;
+            let zones = QuadZones::read(&table, &source).await?;
+            components.push(adopt_component(child.identity, reader(child.slot)?).with_zones(zones));
         }
         let layout = resolved_layout(dict, quads.dtype())?;
         Self::assemble_resident(quads, components, layout, zones)
