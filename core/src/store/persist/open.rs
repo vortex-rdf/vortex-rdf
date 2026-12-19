@@ -351,6 +351,7 @@ impl VortexRdfStore {
         Ok(Self {
             layout,
             indexes,
+            pending_keeps: None,
             generation: crate::store::next_generation(),
             quads: QuadsSource::new(Backend::File(FileBase {
                 file,

@@ -665,6 +665,8 @@ async fn test_whole_file_filter_evaluations_spawn_their_splits() {
         let objects = object_keep(&file).await;
         rec.take();
         let kept = view.keep(QuadColumn::O, &objects).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        kept.size().await.unwrap();
         assert!(
             rec.take_count(&Event::SplitSpawned) > 1,
             "{shape}: keep spawns"

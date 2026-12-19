@@ -21,15 +21,26 @@
 //! A [`Probe`](crate::Probe)'s keeps are applied to the located run of its
 //! pattern where one answers it (`query/located/keep.rs`), through the
 //! run's own columns.
+//!
+//! On a view no index serves, a keep only a pass over its rows answers waits
+//! on the view (`pending.rs`), no row tested, while one a search, a location
+//! or point reads answer narrows its rows at once, beneath any keep waiting.
+//! A window of the view runs the waiting keeps only as far as its last row,
+//! a capped count only until it reaches its cap, in one pass that stops
+//! there, as a probe's keeps are passed; any other read runs them over every
+//! row first, once for the view and its clones, as does a window's or
+//! count's pass that keeps fewer rows than it reaches for.
 
 pub(crate) mod cost;
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
+mod pending;
 mod sorted;
 mod subjects;
 mod zones;
 
+pub(in crate::store) use pending::PendingKeeps;
 pub(in crate::store::query) use sorted::SortedColumn;
 
 use std::ops::Range;
@@ -255,6 +266,23 @@ impl VortexRdfStore {
     /// then, as for [`dict_reader`](Self::dict_reader)); anything else is an
     /// `InvalidOperation` error.
     ///
+    /// On a view no index serves, a keep that only a pass over the view's
+    /// rows answers waits on the view, none of its rows tested (a pending
+    /// view's deferred row ids still materialize first, as below): the view
+    /// `keep` returns holds it, and a later keep that a binary search, a
+    /// location or point reads answer narrows the rows beneath it at once, so
+    /// the kept rows, in base order, are those the keeps leave run when
+    /// called. A [`window`](Self::window) of the view runs the waiting keeps
+    /// only as far as its last row, and a [`size_capped`](Self::size_capped)
+    /// count only until it reaches its cap, in one pass over the rows in base
+    /// order that stops there; any other read, and a partition into more than
+    /// one view, runs them over every row first, in the order given, once for
+    /// the view and its clones, as does a window's or count's pass that keeps
+    /// fewer rows than it reaches for. Until then
+    /// [`view_statistics`](Self::view_statistics) bounds the rows by those
+    /// before the keeps, with `pending_filter` set. A served view's keep runs
+    /// when called. The paths below are those a keep takes when it runs.
+    ///
     /// In memory the keep is a binary search when the selected rows are a
     /// run of the sorted base that `column` orders (a bound prefix of the
     /// `(s, p, o, g)` order, as a subject-bound match leaves, or every row of
@@ -306,6 +334,52 @@ impl VortexRdfStore {
         if let Some(all) = self.settled_by_bounds(column, keep) {
             return Ok(if all { self.clone() } else { self.empty_view() });
         }
+        // A served view's keep is resolved when called.
+        if Served::of(&self.quads).is_some() {
+            return self.keep_now(column, keep).await;
+        }
+        // Waiting keeps a read has run over every row: keep their run.
+        if let Some(run) = self.resolved_if_run() {
+            return Box::pin(run.keep(column, keep)).await;
+        }
+        // A keep no pass answers runs now, on the rows before the waiting
+        // keeps, and its view carries them; any other keep waits with them.
+        let unkept = self.without_pending_keeps();
+        // A subject set of a run whose ids are unread, located in the base.
+        if let Some(kept) = unkept.located_keep(column, keep).await? {
+            return Ok(self.carrying_pending_keeps(kept));
+        }
+        match unkept.keep_without_pass(column, keep).await? {
+            Some(kept) => Ok(self.carrying_pending_keeps(kept)),
+            None => Ok(self.with_pending_keep(column, keep)),
+        }
+    }
+
+    /// [`keep`](Self::keep) for several columns at once, applied in the order
+    /// given (each over the previous one's result). On a view no index
+    /// serves, the keeps only a pass answers wait together, and a window or
+    /// capped count of the view tests them all in one pass that stops at its
+    /// last row.
+    pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
+        let mut view = self.clone();
+        for (column, keep) in keeps {
+            view = view.keep(*column, keep).await?;
+        }
+        Ok(view)
+    }
+
+    /// The keep of this view, which no keep waits on, run when called: a
+    /// served view's served too, in the index's order, or a subject set
+    /// located in the base, in base order; any other view's searched, located
+    /// or passed over its rows, in base order.
+    async fn keep_now(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
+        self.ensure_code_view("keep")?;
+        if keep.is_empty() {
+            return Ok(self.empty_view());
+        }
+        if let Some(all) = self.settled_by_bounds(column, keep) {
+            return Ok(if all { self.clone() } else { self.empty_view() });
+        }
         // A served view's keep: served too, in the index's order, or a
         // subject set located in the base, in base order.
         if let Some(kept) = self.served_keep(column, keep).await? {
@@ -322,12 +396,12 @@ impl VortexRdfStore {
         }
     }
 
-    /// [`keep`](Self::keep) for several columns at once, applied in the order
-    /// given (each over the previous one's result).
-    pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
+    /// [`keep_now`](Self::keep_now) for several columns at once, applied in
+    /// the order given (each over the previous one's result).
+    async fn keep_many_now(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
         let mut view = self.clone();
         for (column, keep) in keeps {
-            view = view.keep(*column, keep).await?;
+            view = view.keep_now(*column, keep).await?;
         }
         Ok(view)
     }
@@ -349,7 +423,7 @@ impl VortexRdfStore {
         reach: usize,
     ) -> Result<Self> {
         if reach == usize::MAX || Served::of(&self.quads).is_some() {
-            return self.keep_many(keeps).await;
+            return self.keep_many_now(keeps).await;
         }
         self.ensure_code_view("keep")?;
         // A read of no row keeps none, so it reads nothing.

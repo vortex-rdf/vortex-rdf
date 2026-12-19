@@ -213,6 +213,9 @@ impl VortexRdfStore {
     /// The bindings' code-column reads go through here.
     pub async fn code_columns_gathered(&self) -> Result<[Buffer<TermCode>; 4]> {
         self.ensure_code_view("code_columns_gathered")?;
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.code_columns_gathered()).await;
+        }
         if let Some(columns) = self.code_columns()? {
             return Ok(columns);
         }

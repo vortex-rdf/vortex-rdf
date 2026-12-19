@@ -25,8 +25,9 @@ pub enum SortOrder {
 }
 
 /// How many rows a view holds: exactly, or at most while a pushed-down file
-/// filter has rows still to test, or while a file view's index run has row
-/// ids unread that its width cannot count (the run is not located).
+/// filter, an in-memory compare or keeps waiting on the view have rows still
+/// to test, or while a file view's index run has row ids unread that its
+/// width cannot count (the run is not located).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowCountHint {
     /// The row count, when it is known without reading.
@@ -106,12 +107,15 @@ pub struct ViewStatistics {
     /// run and located in the base, which reads off the base
     /// ([`keep`](VortexRdfStore::keep)).
     pub served_component: Option<&'static str>,
-    /// Whether a pushed-down file filter is still to be evaluated, or an
-    /// in-memory compare still to run: then the row count is a bound, and
-    /// every read runs the filter (the compare runs once, on first need, and
-    /// keeps its matches). A filter a window has evaluated over every row,
-    /// finding it cuts none, is not pending: its matches are counted exactly
-    /// and read without running it again.
+    /// Whether a pushed-down file filter is still to be evaluated, an
+    /// in-memory compare still to run, or keeps wait on the view
+    /// ([`keep`](VortexRdfStore::keep)): then the row count is a bound. Every
+    /// read runs the filter; the compare runs once, on first need, and keeps
+    /// its matches, as the waiting keeps run once for the view and its
+    /// clones, a window or capped count running them only as far as it
+    /// reaches. A filter a window has evaluated over every row, finding it
+    /// cuts none, is not pending: its matches are counted exactly and read
+    /// without running it again.
     pub pending_filter: bool,
     /// Whether the base is read from a file.
     pub file_backed: bool,
@@ -151,14 +155,23 @@ impl VortexRdfStore {
     /// What this view promises about its rows before they are read (see
     /// [`ViewStatistics`]), without I/O: a count that would need a scan is a
     /// bound, a code range that would need a read is `None`, and an in-memory
-    /// compare left pending is not run, its rows bounding the count.
+    /// compare left pending is not run, its rows bounding the count, nor are
+    /// keeps waiting on the view ([`keep`](Self::keep)): until a read runs
+    /// them, the rows before them stand for the view's, bounding its count,
+    /// with [`pending_filter`](ViewStatistics::pending_filter) set.
     pub fn view_statistics(&self) -> ViewStatistics {
+        // Keeps waiting on the view that a read has run: their run's rows.
+        if let Some(run) = self.resolved_if_run() {
+            return run.view_statistics();
+        }
         // A filter whose masks a window kept is evaluated: the masks count
         // the base's rows, an explicit set of them.
         let evaluated = self.quads.evaluated_len();
-        // An in-memory compare not yet run stands as a pending filter does.
+        // An in-memory compare not yet run, and keeps waiting on the view,
+        // stand as a pending filter does.
         let filtered = (self.quads.has_filter() && evaluated.is_none())
-            || self.quads.selection.rows_to_compare().is_some();
+            || self.quads.selection.rows_to_compare().is_some()
+            || self.has_pending_keeps();
         let selection = &self.quads.selection;
         // The base's rows when known without I/O; else at most the
         // selection's rows (a pending run's width), or the base's.

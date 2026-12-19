@@ -610,7 +610,7 @@ the rows they keep. A split's
 task decodes its chunk, except under a file-backed dictionary: there a scan's
 chunks leave their split tasks undecoded, as their code columns, and decode
 as the stream reaches them, each decode spawned onto the runtime,
-[`STREAM_DECODE_AHEAD`](../core/src/store/read/quads.rs#L555) (2) of them in
+[`STREAM_DECODE_AHEAD`](../core/src/store/read/quads.rs#L568) (2) of them in
 flight ahead of the consumer, or on the stream itself without a runtime. The
 splits ahead of the consumer hold codes, so a scan holds at most two chunks of
 decoded terms beyond the one the consumer holds, whatever the core count.

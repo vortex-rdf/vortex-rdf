@@ -227,6 +227,10 @@ impl VortexRdfStore {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Option<LocatedCodes>> {
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.locate_codes(pattern, offset, limit)).await;
+        }
         match self.located_run(pattern).await? {
             Some(mut run) => run.window(offset, limit).await.map(Some),
             None => Ok(None),

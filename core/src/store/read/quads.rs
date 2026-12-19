@@ -133,6 +133,9 @@ impl VortexRdfStore {
     /// taken as it decodes, with no chunk stream around it; a file view's
     /// chunks are read as a one-shot read reads them (see `file_chunks`).
     async fn decoded_vec<T: ChunkDecode>(&self) -> Result<Vec<T>> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.decoded_vec::<T>()).await;
+        }
         match &self.quads.backend {
             Backend::InMemory(memory) => {
                 let chunk = self.in_memory_chunk::<T>(memory)?;
@@ -153,10 +156,20 @@ impl VortexRdfStore {
     /// ([`in_memory_chunks`](Self::in_memory_chunks)), each decoded when
     /// pulled, without suspending; on file the chunks of `file_chunks`, read
     /// as `mode` asks.
-    fn chunk_stream<T: ChunkDecode>(
-        &self,
-        #[cfg_attr(not(feature = "file-io"), allow(unused_variables))] mode: QuadRead,
-    ) -> BoxStream<'_, Vec<Result<T>>> {
+    #[cfg_attr(
+        not(feature = "file-io"),
+        allow(
+            clippy::only_used_in_recursion,
+            reason = "without file-io every read is in memory, which takes no mode"
+        )
+    )]
+    fn chunk_stream<T: ChunkDecode>(&self, mode: QuadRead) -> BoxStream<'_, Vec<Result<T>>> {
+        if self.has_pending_keeps() {
+            return deferred(
+                async move { Ok(self.resolved().await?.chunk_stream::<T>(mode)) },
+                |e| vec![Err(e)],
+            );
+        }
         observe!(ChunkStream);
         match &self.quads.backend {
             Backend::InMemory(memory) => deferred(

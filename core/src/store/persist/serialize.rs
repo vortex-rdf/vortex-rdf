@@ -108,6 +108,9 @@ impl VortexRdfStore {
     /// A store opened from a file it has not narrowed is that file: its
     /// mapped bytes are copied as they are, with no row read or written.
     pub async fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.to_bytes()).await;
+        }
         #[cfg(feature = "file-io")]
         if let Some(bytes) = self.untouched_file_bytes() {
             observe!(BytesCopied);

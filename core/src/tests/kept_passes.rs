@@ -9,17 +9,17 @@ use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::{CodePattern, Keep, Probe, QuadColumn};
 
 /// The rows of [`kept_quads`]: five zones and a thousand rows more.
-const ROWS: usize = 5 * ZONE_ROWS + 1_000;
+pub(super) const ROWS: usize = 5 * ZONE_ROWS + 1_000;
 
 /// The rows of each leaf, and so of each split, of [`kept_stores`]' file:
 /// two zones.
-const SPLIT_ROWS: usize = 2 * ZONE_ROWS;
+pub(super) const SPLIT_ROWS: usize = 2 * ZONE_ROWS;
 
 /// [`ROWS`] quads, one per subject `s{i:06}`, so in row order, with the
 /// predicate `p{i % 3}`, the object `"o{i % 50}"` and the default graph:
 /// `p0` holds every third row, `"o7"` every fiftieth, both every 150th from
 /// row 57.
-fn kept_quads() -> Vec<Quad> {
+pub(super) fn kept_quads() -> Vec<Quad> {
     graph_modular_quads(ROWS, 6, 3, 50, &[GraphName::DefaultGraph])
 }
 
@@ -28,7 +28,7 @@ fn kept_quads() -> Vec<Quad> {
 /// file, beside their names. The file is written once per process (see
 /// [`cached_store_bytes`]). Keep the `TempDir` alive for the stores'
 /// lifetime.
-async fn kept_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
+pub(super) async fn kept_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     let bytes = cached_store_bytes(&BYTES, || async {
         let (_dir, path) = write_chunked_store_file(&kept_quads(), SPLIT_ROWS).await;
@@ -65,7 +65,7 @@ fn kept(probe: &Probe, keeps: Vec<(QuadColumn, Keep)>) -> Probe {
 }
 
 /// `rows`, those every one of `keeps` admits, in order.
-fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
+pub(super) fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
     rows.iter()
         .filter(|row| {
             keeps
@@ -175,7 +175,7 @@ async fn windows_and_capped_counts_of_kept_passes_are_slices_of_the_whole_match(
 
 /// The ranges of the split masks the in-order folds handed on that `rec`
 /// saw since its last take, in order.
-fn consumed_ranges(rec: &mut Recorder) -> Vec<std::ops::Range<u64>> {
+pub(super) fn consumed_ranges(rec: &mut Recorder) -> Vec<std::ops::Range<u64>> {
     rec.take_picked(|e| match e {
         Event::SplitConsumed(range) => Some(range.clone()),
         _ => None,
@@ -331,7 +331,7 @@ async fn a_kept_window_on_file_widens_its_evaluations_in_flight_until_it_fills()
 
 /// The rows of each residual piece `rec` saw compared since its last take,
 /// and those of each part a probe's keep pass tested, in order.
-fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
+pub(super) fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
     let events = rec.take();
     let picked = |pick: fn(&Event) -> Option<usize>| events.iter().filter_map(pick).collect();
     (

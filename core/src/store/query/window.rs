@@ -6,7 +6,9 @@
 //! `quads`). A window that cannot cut a row is the view as it is; any other
 //! over a file view with a pending filter evaluates its splits in file order
 //! and stops at the first split that fills it, and one that finds it cuts no
-//! row keeps the view, the filter's evaluation with it.
+//! row keeps the view, the filter's evaluation with it. A window over a view
+//! whose keeps wait ([`keep`](VortexRdfStore::keep)) runs them only as far
+//! as its last row.
 
 #[cfg(feature = "file-io")]
 use std::sync::Arc;
@@ -61,6 +63,16 @@ impl VortexRdfStore {
     /// than its limit finds that it cuts no row: the view keeps its rows,
     /// known exactly from then on, its reads and counts taking them from the
     /// filter's evaluation, which is never run again.
+    ///
+    /// A window of a view whose keeps wait ([`keep`](Self::keep)) runs them
+    /// only as far as its last row: one pass over the view's rows in base
+    /// order that stops once `offset + limit` are kept, on file over the
+    /// splits in file order, in memory part by part, and is a position range
+    /// over the rows it kept. A window of no row reads nothing, one that
+    /// cannot cut a row (as above) is the view as it is, its keeps still
+    /// waiting, and one whose `offset + limit` saturates, or of a view whose
+    /// keeps a read has run, is a window of their run over every row, kept
+    /// for the view and its clones.
     pub async fn window(&self, offset: usize, limit: usize) -> Result<Self> {
         Ok(self
             .window_cutting(offset, limit)
@@ -82,6 +94,11 @@ impl VortexRdfStore {
             return Ok(None);
         }
         observe!(Window);
+        // Keeps that wait on the view run only as far as the window reaches.
+        if let Some(windowed) = self.pending_window(offset, limit).await? {
+            debug::step!(t, "[window] offset {offset} limit {limit} of waiting keeps");
+            return Ok(Some(windowed));
+        }
         // A served view's window is served too, in its index's order.
         if let Some(windowed) = self.served_window_in_memory(offset, limit)? {
             debug::step!(t, "[window] offset {offset} limit {limit} of a served run");

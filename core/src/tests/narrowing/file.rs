@@ -323,6 +323,8 @@ impl RunStore {
             .keep(QuadColumn::O, &Keep::set([o_lo + 1, o_lo + 5]))
             .await
             .unwrap();
+        // Read once, so its keep has run: the id list a keep of it meets.
+        ids.size().await.unwrap();
         vec![
             View {
                 tag: "whole",
@@ -575,6 +577,8 @@ async fn test_s_set_keeps_are_located_up_to_a_bound() {
             let before = fx.store.debug_column_streams().unwrap();
             let rec = Recorder::start();
             let narrowed = view.keep(QuadColumn::S, &keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert_eq!(
                 fx.store.debug_column_streams().unwrap() - before,
                 usize::from(!located),
@@ -636,6 +640,7 @@ async fn test_s_set_keep_dense_in_its_selection_streams() {
         .keep(QuadColumn::S, &Keep::set(own[..10].iter().copied()))
         .await
         .unwrap();
+    ten.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams);
     assert_eq!(row_list(&ten).await, rows[100..110]);
 
@@ -643,6 +648,8 @@ async fn test_s_set_keep_dense_in_its_selection_streams() {
         .keep(QuadColumn::S, &Keep::set(own.iter().copied()))
         .await
         .unwrap();
+    // The keep waits for the view's first read, which runs it.
+    eleven.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams + 1);
     assert_eq!(row_list(&eleven).await, rows[100..111]);
 }
@@ -700,10 +707,12 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
         .prefix_range("\"o")
         .await
         .unwrap();
-    pending
+    let objects = pending
         .keep(QuadColumn::O, &Keep::set([o_lo]))
         .await
         .unwrap();
+    // The keep waits for the view's first read, which runs it.
+    objects.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams + 1);
 }
 
@@ -822,6 +831,8 @@ async fn test_s_keeps_on_an_unsorted_file_stream() {
         for (name, keep) in &keeps {
             let before = store.debug_column_streams().unwrap();
             let narrowed = view.keep(QuadColumn::S, keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert_eq!(
                 store.debug_column_streams().unwrap(),
                 before + 1,
@@ -839,6 +850,7 @@ async fn test_s_keeps_on_an_unsorted_file_stream() {
         .keep(QuadColumn::S, &Keep::range(lo + 10..mid))
         .await
         .unwrap();
+    run.size().await.unwrap();
     assert!(run.debug_selection_range().is_some());
 }
 
@@ -876,6 +888,8 @@ async fn s_keeps_match_brute_force(store: &VortexRdfStore, views: &[(&str, Vorte
         for (name, keep, located) in &keeps {
             let before = store.debug_column_streams().unwrap();
             let narrowed = view.keep(QuadColumn::S, keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert_eq!(
                 store.debug_column_streams().unwrap() - before,
                 usize::from(!located),

@@ -72,6 +72,10 @@ impl VortexRdfStore {
         object: Option<&Term>,
         graph: Option<&GraphName>,
     ) -> Result<Self> {
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.match_pattern(subject, predicate, object, graph)).await;
+        }
         self.match_pattern_for(subject, predicate, object, graph, IdsNeed::Rows)
             .await
     }

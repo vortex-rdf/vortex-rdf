@@ -266,6 +266,18 @@ impl FailingCut {
 use oxrdf::NamedOrBlankNode;
 
 impl VortexRdfStore {
+    /// The view whose rows this view's reads read: the view itself, or the
+    /// run of the keeps waiting on it. A hook on a view whose waiting keeps
+    /// no read has run panics: it would describe rows no read reads, so the
+    /// test reads the view first.
+    fn debug_read_view(&self) -> &Self {
+        if !self.has_pending_keeps() {
+            return self;
+        }
+        self.resolved_if_run()
+            .expect("a view's state asked before a read ran its waiting keeps")
+    }
+
     /// The in-memory base; `None` for a file-backed store.
     fn in_memory_base(&self) -> Option<&ArrayRef> {
         self.quads.in_memory().map(|memory| &memory.base)
@@ -280,7 +292,7 @@ impl VortexRdfStore {
     /// a still-deferred resolution, `None` when the selection is not pending
     /// at all.
     pub(crate) fn debug_row_ids_materialized(&self) -> Option<bool> {
-        match &self.quads.selection {
+        match &self.debug_read_view().quads.selection {
             ViewSelection::Exact(_) => None,
             ViewSelection::Pending { ids, .. } => Some(ids.debug_materialized()),
             ViewSelection::Residual(residual) => Some(residual.debug_materialized()),
@@ -291,15 +303,16 @@ impl VortexRdfStore {
     /// serve plan: what an unserved view of the same rows reads, a served
     /// view's base-order expectation.
     pub(crate) async fn debug_unserved(&self) -> Result<VortexRdfStore> {
-        let selection = self.quads.materialized_selection().await?;
-        let quads = self.quads.with_selection(ViewSelection::Exact(selection));
-        Ok(self.derived(quads))
+        let view = self.resolved().await?;
+        let selection = view.quads.materialized_selection().await?;
+        let quads = view.quads.with_selection(ViewSelection::Exact(selection));
+        Ok(view.derived(quads))
     }
 
     /// The exact row range this view's base selection is, when it is one
     /// (what the prefix probe leaves behind); `None` for every other shape.
     pub(crate) fn debug_selection_range(&self) -> Option<Range<u64>> {
-        match &self.quads.selection {
+        match &self.debug_read_view().quads.selection {
             ViewSelection::Exact(RowSelection::Range(range)) => Some(range.clone()),
             _ => None,
         }
@@ -310,7 +323,7 @@ impl VortexRdfStore {
     /// already read): `Some(None)` for a file run whose ids are unread and
     /// whose width is unknown, `None` for an exact selection.
     pub(crate) fn debug_pending_len(&self) -> Option<Option<usize>> {
-        match &self.quads.selection {
+        match &self.debug_read_view().quads.selection {
             ViewSelection::Pending { ids, .. } => Some(ids.len_if_known()),
             ViewSelection::Residual(residual) => Some(residual.len_if_known()),
             ViewSelection::Exact(_) => None,
@@ -327,7 +340,7 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<vortex_buffer::Buffer<crate::store::schema::RowId>>> {
-        match &self.quads.selection {
+        match &self.resolved().await?.quads.selection {
             ViewSelection::Pending { ids, .. } => ids.window(offset, limit).await,
             ViewSelection::Residual(_) | ViewSelection::Exact(_) => Ok(None),
         }
@@ -459,8 +472,9 @@ impl VortexRdfStore {
     /// read through: a by-reference index's run, whose first read that
     /// needs its ids computes them.
     pub(crate) fn debug_pending_without_plan(&self) -> bool {
-        matches!(self.quads.selection, ViewSelection::Pending { .. })
-            && self.quads.served_component().is_none()
+        let view = self.debug_read_view();
+        matches!(view.quads.selection, ViewSelection::Pending { .. })
+            && view.quads.served_component().is_none()
     }
 
     /// The base columns with zone bounds, of an in-memory view; none for any
@@ -522,13 +536,13 @@ impl VortexRdfStore {
     /// The base rows the filter masks a window kept on this view hold
     /// (see `FileFilter::Kept`); `None` on a view without them.
     pub(crate) fn debug_evaluated_len(&self) -> Option<usize> {
-        self.quads.evaluated_len()
+        self.debug_read_view().quads.evaluated_len()
     }
 
     /// The ranges of the filter masks a window kept on this view, in file
     /// order (see `FileFilter::Kept`); `None` on a view without them.
     pub(crate) fn debug_evaluated_ranges(&self) -> Option<Vec<std::ops::Range<u64>>> {
-        let masks = self.quads.file()?.filter.kept_masks()?;
+        let masks = self.debug_read_view().quads.file()?.filter.kept_masks()?;
         Some(masks.iter().map(|(_, range)| range.clone()).collect())
     }
 
@@ -536,7 +550,8 @@ impl VortexRdfStore {
     /// masks first, which makes its window evaluate the filter whatever the
     /// bound (see `reads_masks_first`).
     pub(crate) fn debug_reads_masks_first(&self) -> bool {
-        self.reads_masks_first()
+        self.debug_read_view()
+            .reads_masks_first()
             .expect("the read choice needs only the file's splits")
     }
 
@@ -618,7 +633,8 @@ impl VortexRdfStore {
     /// run. `None` without a plan, or when the plan's run is unlocated.
     pub(crate) fn debug_serve_row_range(&self) -> Option<Range<u64>> {
         use crate::store::indexes::ServedSpan;
-        match self.quads.file_plan()?.span()? {
+        let view = self.debug_read_view();
+        match view.quads.file_plan()?.span()? {
             ServedSpan::Range(range) => Some(range),
             ServedSpan::Runs(_) | ServedSpan::Kept(_) => None,
         }
