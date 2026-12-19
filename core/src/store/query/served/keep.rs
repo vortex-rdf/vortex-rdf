@@ -174,9 +174,17 @@ impl VortexRdfStore {
         };
         let t = debug::timer();
         let rows = served.rows_at_most();
-        let tests: Vec<KeepTest> = passes.iter().map(|(_, keep)| keep.test(rows)).collect();
+        let mut tests: Vec<KeepTest> = passes.iter().map(|(_, keep)| keep.test(rows)).collect();
         let columns: Vec<&'static str> = passes.iter().map(|(column, _)| column.name()).collect();
-        let admits = |i: usize, code| tests[i].admits(code);
+        // The first keep's test is held in the closure itself, the others
+        // in the vector: the pass tests the first keep's column at every row
+        // it reads, in a loop that reads a test the closure holds once, and
+        // one behind the vector again at every row.
+        let first = (!tests.is_empty()).then(|| tests.remove(0));
+        let admits = move |i: usize, code| match &first {
+            Some(test) if i == 0 => test.admits(code),
+            _ => tests[i - 1].admits(code),
+        };
         let Some((kept, tested)) = served.admitted_reaching(&columns, admits, reach).await? else {
             return Ok(None);
         };

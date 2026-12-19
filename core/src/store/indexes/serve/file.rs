@@ -171,6 +171,8 @@ struct ReachingRows<A> {
     admits: A,
     /// How many kept rows the pass stops at.
     reach: usize,
+    /// A piece's rows kept, as indices among its rows, in order.
+    kept: Vec<usize>,
     /// The kept rows' positions in the child, in order.
     positions: Vec<u64>,
     /// The kept rows' base row ids.
@@ -186,26 +188,43 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
         Self {
             admits,
             reach,
+            kept: Vec::new(),
             positions: Vec::new(),
             rids: Vec::new(),
             tested: 0,
         }
     }
 
-    /// Tests a piece's `rows`, each one's position beside its base row id,
-    /// keeping those whose code in every one of `codes` (the keeps' columns
-    /// read at the rows, in the keeps' order) is admitted.
-    fn take(&mut self, rows: impl Iterator<Item = (u64, RowId)>, codes: &[Buffer<TermCode>]) {
-        for (k, (position, rid)) in rows.enumerate() {
-            self.tested += 1;
-            if codes
-                .iter()
-                .enumerate()
-                .all(|(i, column)| (self.admits)(i, column[k]))
-            {
-                self.positions.push(position);
-                self.rids.push(rid);
+    /// Tests a piece of `len` rows, keeping those whose code in every one
+    /// of `codes` (the keeps' columns read at the rows, in the keeps' order)
+    /// is admitted, each beside its position and base row id (`row` of its
+    /// index among the piece's rows). The first column is tested at every
+    /// row in one loop, each later one at the rows still kept.
+    fn take(
+        &mut self,
+        len: usize,
+        codes: &[Buffer<TermCode>],
+        row: impl Fn(usize) -> (u64, RowId),
+    ) {
+        self.tested += len;
+        self.kept.clear();
+        match codes.split_first() {
+            None => self.kept.extend(0..len),
+            Some((first, rest)) => {
+                for (k, &code) in first.iter().enumerate() {
+                    if (self.admits)(0, code) {
+                        self.kept.push(k);
+                    }
+                }
+                for (i, column) in rest.iter().enumerate() {
+                    self.kept.retain(|&k| (self.admits)(i + 1, column[k]));
+                }
             }
+        }
+        for &k in &self.kept {
+            let (position, rid) = row(k);
+            self.positions.push(position);
+            self.rids.push(rid);
         }
     }
 
@@ -716,7 +735,8 @@ impl FileServePlan {
         ) {
             let piece = span.slice(piece.start as usize..piece.end as usize);
             let (rows, read) = self.span_columns(file, &piece, columns).await?;
-            pass.take(rows.positions_and_rids(), &extract_codes(read, columns)?);
+            let codes = extract_codes(read, columns)?;
+            pass.take(rows.len(), &codes, |k| (rows.positions[k], rows.rids[k]));
             if pass.reached() {
                 break;
             }
@@ -746,8 +766,7 @@ impl FileServePlan {
             let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
             if !found.is_empty() {
                 let codes = extract_codes(self.columns_at(file, columns, &found).await?, columns)?;
-                let rows = found.iter().zip(found_rids.iter());
-                pass.take(rows.map(|(&p, &rid)| (p, base_row(rid))), &codes);
+                pass.take(found.len(), &codes, |k| (found[k], base_row(found_rids[k])));
             }
             run_positions.extend_from_slice(&found);
             run_rids.extend_from_slice(&found_rids);

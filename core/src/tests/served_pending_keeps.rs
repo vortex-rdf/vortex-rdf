@@ -139,14 +139,14 @@ fn subjects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
 }
 
 /// The keeps of `run`'s `rows` (in the index's order) that only a pass
-/// answers, each beside its name. A run of `p0` is sorted by object first:
-/// a subject range is passed on it, and on the whole run graphs, kept once
-/// or twice (two keeps waiting on one column). A run of one object is
-/// sorted by subject, which a range is searched on: graphs are passed on it
-/// while its graph is free, kept once or twice, and one predicate where
-/// `index:ospg` serves it. 200 subjects are passed on every run: more than
-/// a lookup of a run's rows costs less than the pass for
-/// (200 × 256 > RUN + 8,192).
+/// answers, each beside its name. A run of `p0` is sorted by object first: a
+/// subject range is passed on it, and on the whole run graphs, kept once or
+/// twice (two keeps waiting on one column), and graphs, a range and 200
+/// subjects together (three passes). A run of one object is sorted by
+/// subject, which a range is searched on: graphs are passed on it while its
+/// graph is free, kept once or twice, and one predicate where `index:ospg`
+/// serves it. 200 subjects are passed on every run: more than a lookup of a
+/// run's rows costs less than the pass for (200 × 256 > RUN + 8,192).
 fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
     let subjects = subjects_of(rows);
     let range = (
@@ -171,8 +171,9 @@ fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadC
             ("two graphs", vec![graphs.clone()]),
             ("two graph keeps", vec![graphs.clone(), other_graphs]),
             ("a subject range", vec![range.clone()]),
-            ("200 subjects", vec![many]),
-            ("two passes", vec![graphs, range]),
+            ("200 subjects", vec![many.clone()]),
+            ("two passes", vec![graphs.clone(), range.clone()]),
+            ("three passes", vec![graphs, range, many]),
         ],
         Run::InG1 => vec![
             ("a subject range", vec![range.clone()]),
