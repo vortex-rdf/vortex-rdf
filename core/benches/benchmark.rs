@@ -683,8 +683,9 @@ fn dict_decode_matched(bencher: divan::Bencher, residency: &DictResidency) {
 // an `ASK` over the same filtered view, a subject's probe kept to two of its
 // objects, a predicate-bound probe kept by a pass under `LIMIT 10` and a
 // count capped at ten, the predicate-bound view kept the same way under
-// `LIMIT 10`, a term predicate partitioning the dictionary, and a batch of
-// subject probes.
+// `LIMIT 10`, and that view of the Group 2 by-copy store, which an index
+// serves, kept by a pass on its graph under `LIMIT 10`, a term predicate
+// partitioning the dictionary, and a batch of subject probes.
 // ══════════════════════════════════════════════════════════════════════════
 
 /// A predicate-bound file view narrowed by a `keep` on its subject column:
@@ -995,6 +996,61 @@ fn view_kept_pass_window(bencher: divan::Bencher, residency: &DictResidency) {
     let keeps = [(QuadColumn::O, spread_objects(&store, &probe))];
     let (_, p, ..) = terms_for(Pattern::P);
     let p = p.unwrap();
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .expect("match P")
+                .keep_many(&keeps)
+                .await
+                .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// A range of the graphs' codes admitting about half the rows of `view`:
+/// the first half of its distinct graphs, each of which holds as many of
+/// its rows here, more rows than a `LIMIT 10` window.
+fn half_the_graphs(view: &VortexRdfStore) -> vortex_rdf_core::Keep {
+    use vortex_rdf_core::{Keep, TermCode};
+    rt().block_on(async {
+        let columns = view.code_columns_gathered().await.expect("gather");
+        let mut graphs: Vec<TermCode> = columns[3].iter().copied().collect();
+        graphs.sort_unstable();
+        graphs.dedup();
+        assert!(graphs.len() > 1, "the view's rows are in several graphs");
+        let keep = Keep::range(graphs[0]..graphs[graphs.len() / 2]);
+        let kept = view.keep(QuadColumn::G, &keep).await.expect("keep");
+        let kept = kept.size().await.expect("the kept rows");
+        let rows = view.size().await.expect("the view's rows");
+        assert!(
+            10 < kept && kept < rows,
+            "the keep holds more rows than the window, not every row: {kept} of {rows}"
+        );
+        keep
+    })
+}
+
+/// [`view_kept_pass_window`] over a view an index serves: the
+/// predicate-bound view of the Group 2 by-copy Dictionary store, one run of
+/// `index:posg`, opened under `residency` and kept by [`half_the_graphs`],
+/// read as rdf-fusion's first poll reads it, run afresh each iteration. The
+/// run is sorted on the object, so no lookup answers the graph: the keep
+/// waits on the view, and the window runs its pass in the index's order
+/// only as far as the piece of the run that holds the tenth kept row, where
+/// the keep once tested every row of the run.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn served_view_kept_pass_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());
+    let store = rt().block_on(residency.open(&path));
+    let (_, p, ..) = terms_for(Pattern::P);
+    let p = p.unwrap();
+    let view = rt().block_on(store.match_pattern(None, Some(&p), None, None));
+    let keeps = [(QuadColumn::G, half_the_graphs(&view.expect("match P")))];
     bencher.bench(|| {
         rt().block_on(async {
             let kept = store

@@ -13,19 +13,27 @@
 //!    by binary search ([`Served::searched`]).
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
-//!    which is sorted by subject, for a set kept of the view's whole run:
-//!    each kept subject's rows found by binary search and narrowed to the
-//!    view's pinned prefix the same way (`query/keep/subjects.rs`). A
-//!    column pinned past that prefix is read at those rows, which hold the
-//!    subjects' rows in every graph, so a graph-bound view is located only
-//!    while those reads cost less than the pass. The kept view is a view on
-//!    the base, read in base order, since finding those rows in the index
-//!    would cost a search a row. A narrowed view (a window, partition, keep
-//!    or chained match) passes (4), since the rows it covers are a part of
-//!    the run the base does not know.
+//!    which is sorted by subject, for a set kept of the view's whole run
+//!    while no keep of 4 waits before it: each kept subject's rows found by
+//!    binary search and narrowed to the view's pinned prefix the same way
+//!    (`query/keep/subjects.rs`). A column pinned past that prefix is read
+//!    at those rows, which hold the subjects' rows in every graph, so a
+//!    graph-bound view is located only while those reads cost less than the
+//!    pass. The kept view is a view on the base, read in base order, since
+//!    finding those rows in the index would cost a search a row. A narrowed
+//!    view (a window, partition, keep or chained match) passes (4), since
+//!    the rows it covers are a part of the run the base does not know.
 //! 4. Any other keep, and a set too large for its lookups to cost less than
-//!    the pass ([`cheaper_than_pass`]), tests every row the view covers
-//!    ([`Served::admitted`]).
+//!    the pass ([`cheaper_than_pass`]), tests the rows the view covers in
+//!    the index's order. It waits on the view (`query/keep/pending.rs`): a
+//!    window or capped count tests them only until it has kept the rows it
+//!    reaches ([`served_passed`](VortexRdfStore::served_passed)), a run
+//!    whose graph check has not run walked a part of its matches at a time
+//!    and a file run not yet located found in growing pieces of its bound;
+//!    any other read tests every row ([`Served::admitted`]). A subject set
+//!    kept behind it waits too (3 would read it in base order), and in
+//!    memory a column no probe of the component reads is kept when called,
+//!    as an unserved view's keep is.
 //!
 //! The rules that weigh a lookup against the pass are with every other
 //! keep's, in `query/keep/cost.rs`.
