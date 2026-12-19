@@ -356,11 +356,10 @@ impl FileServePlan {
 
     /// How many rows the view holds, when the plan counts them: unread where
     /// they are known ([`known_count`](Self::known_count)), else, for an
-    /// unlocated run within a [`RunBound`], inside the keys' run: its rows'
-    /// residual columns read by row range and compared, no row id read
-    /// ([`residual_read`](Self::residual_read)), and the count kept for every
-    /// count after. `None` for an unlocated run with no bound, which the
-    /// general count answers.
+    /// unlocated run within a [`RunBound`], inside the keys' run, in one
+    /// read ([`rows_holding`](Self::rows_holding)), and the count kept for
+    /// every count after. `None` for an unlocated run with no bound, which
+    /// the general count answers.
     pub(crate) async fn count(&self) -> Result<Option<usize>> {
         if let Some(rows) = self.known_count() {
             return Ok(Some(rows));
@@ -368,11 +367,46 @@ impl FileServePlan {
         let Some(bound) = &self.bound else {
             return Ok(None);
         };
-        observe!(ServedRunCounted(bound.rows.clone()));
-        let (_, holds) = self
-            .residual_read(self.tested(), &[], bound.rows.clone())
-            .await?;
-        Ok(Some(*self.cells.count.get_or_init(|| holds.true_count())))
+        let rows = self.rows_holding(bound.rows.clone()).await?;
+        Ok(Some(*self.cells.count.get_or_init(|| rows)))
+    }
+
+    /// `min(rows, limit)` exactly, when the plan counts the view: a count
+    /// known unread, capped; else, for an unlocated run within a
+    /// [`RunBound`], the growing pieces of the keys' run a window of its
+    /// first rows reads ([`growing_pieces`]) counted in order
+    /// ([`rows_holding`](Self::rows_holding)), stopping at the piece that
+    /// brings the count to `limit`. Pieces that reach the bound's end have
+    /// counted the run: the count is kept as [`count`](Self::count) keeps
+    /// it. `None` where `count` is.
+    pub(crate) async fn count_capped(&self, limit: usize) -> Result<Option<usize>> {
+        if limit == 0 {
+            return Ok(Some(0));
+        }
+        if let Some(rows) = self.known_count() {
+            return Ok(Some(rows.min(limit)));
+        }
+        let Some(bound) = &self.bound else {
+            return Ok(None);
+        };
+        let mut rows = 0;
+        for (_, piece) in growing_pieces([bound.rows.clone()], FIRST_PIECE_ROWS as u64) {
+            let end = piece.end;
+            rows += self.rows_holding(piece).await?;
+            if rows >= limit && end < bound.rows.end {
+                return Ok(Some(limit));
+            }
+        }
+        Ok(Some((*self.cells.count.get_or_init(|| rows)).min(limit)))
+    }
+
+    /// How many of the child rows `rows`, inside the plan's keys' run, hold
+    /// its residual terms: their residual columns read by row range and
+    /// compared ([`residual_read`](Self::residual_read)), no row id read.
+    async fn rows_holding(&self, rows: Range<u64>) -> Result<usize> {
+        observe!(ServedRunCounted(rows.clone()));
+        let (_, holds) = self.residual_read(self.tested(), &[], rows).await?;
+        Ok(holds.true_count())
     }
 
     /// The view's rows when known without reading: what a narrowing left of

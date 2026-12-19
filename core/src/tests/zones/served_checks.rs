@@ -316,8 +316,8 @@ async fn file_counts_reuse_what_the_plan_found() {
 }
 
 /// A served run its index did not locate (a string layout's, whose child
-/// has no chunk probes) has no keys' run to count in: its count takes the
-/// general path, and is the rows it reads.
+/// has no chunk probes) has no keys' run to count in: its counts, capped or
+/// not, take the general path, and are the rows it reads.
 #[tokio::test]
 async fn string_layout_counts_take_the_general_count() {
     let (_dir, path) = write_store_file(
@@ -333,5 +333,73 @@ async fn string_layout_counts_take_the_general_count() {
     assert_eq!(served_component(&view), Some("index:posg"), "served");
     let rec = Recorder::start();
     assert_eq!(view.size().await.unwrap(), rows);
+    let capped = graph_view(&file, 1).await;
+    assert_eq!(capped.size_capped(5).await.unwrap(), rows.min(5));
+    assert!(graph_view(&file, 1).await.exists().await.unwrap());
     assert!(counted(&rec).is_empty(), "no keys' run to count in");
+}
+
+/// On file, a capped count of a served run bound to a graph reads the run's
+/// graph column in the growing pieces a window of its first rows reads,
+/// stopping at the piece that meets the cap, and no row id: a cap the first
+/// piece holds reads that piece alone; one past the matches reads to the
+/// run's end. `exists` is the count capped at one.
+#[tokio::test]
+async fn file_capped_counts_stop_at_their_cap() {
+    let (_dir, [_, (_, file)]) = served_stores().await;
+    for k in [1, 5, NO_RUN_GRAPH] {
+        let n = quads_of(&graph_view(&file, k).await).await.len();
+        for cap in [1, 10, n.saturating_sub(1), n, n + 1, RUN, usize::MAX] {
+            let tag = format!("g{k}, cap {cap}");
+            let view = graph_view(&file, k).await;
+            let rec = Recorder::start();
+            assert_eq!(view.size_capped(cap).await.unwrap(), n.min(cap), "{tag}");
+            assert_eq!(
+                rec.count_where(reads_ids_or_base),
+                0,
+                "{tag}: no row id read, no base filter"
+            );
+            if k != NO_RUN_GRAPH && (1..=10).contains(&cap) {
+                let pieces = counted(&rec);
+                assert_eq!(pieces.len(), 1, "{tag}: the first piece holds them");
+                assert!(
+                    pieces[0].end - pieces[0].start <= FIRST_PIECE_ROWS as u64,
+                    "{tag}: a first piece: {pieces:?}"
+                );
+            }
+        }
+        let view = graph_view(&file, k).await;
+        let rec = Recorder::start();
+        assert_eq!(view.exists().await.unwrap(), n > 0, "g{k}: exists");
+        assert_eq!(
+            rec.count_where(reads_ids_or_base),
+            0,
+            "g{k}: exists reads no id"
+        );
+    }
+}
+
+/// A capped count whose pieces reach the run's end has counted the run:
+/// the count is kept, so a count after it reads nothing; and a capped count
+/// after a count answers from the count kept.
+#[tokio::test]
+async fn capped_counts_that_reach_the_end_keep_the_count() {
+    let (_dir, [_, (_, file)]) = served_stores().await;
+    let view = graph_view(&file, NO_RUN_GRAPH).await;
+    let mut rec = Recorder::start();
+    assert!(!view.exists().await.unwrap());
+    let read: u64 = counted(&rec).iter().map(|p| p.end - p.start).sum();
+    assert_eq!(read, RUN as u64, "every piece of the run");
+    rec.take();
+    assert_eq!(view.size().await.unwrap(), 0);
+    assert!(counted(&rec).is_empty(), "the count kept");
+
+    let counted_first = graph_view(&file, 1).await;
+    let n = counted_first.size().await.unwrap();
+    let rec = Recorder::start();
+    assert_eq!(counted_first.size_capped(5).await.unwrap(), n.min(5));
+    assert!(
+        counted(&rec).is_empty(),
+        "a capped count after a count reads nothing"
+    );
 }

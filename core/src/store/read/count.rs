@@ -36,7 +36,9 @@ impl VortexRdfStore {
             return Ok(count);
         }
         #[cfg(feature = "file-io")]
-        if let Some(count) = self.quads.served_count().await? {
+        if let Some(plan) = self.quads.file_plan()
+            && let Some(count) = plan.count().await?
+        {
             return Ok(count);
         }
         let selection = self.quads.materialized_selection().await?;
@@ -48,16 +50,20 @@ impl VortexRdfStore {
     }
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
-    /// window's kept masks answer first; a pending file filter evaluates its
-    /// splits in file order and stops at the first that reaches the cap; a
-    /// selection that counts only as far as its limit
-    /// ([`ViewSelection::count_capped`]: an in-memory residual compare not
-    /// yet run, which walks its zones, or without zone classes its pieces, in
-    /// base row order, or a checked run) stops at the first that does; any
-    /// other view is counted whole ([`size`](Self::size)). Available on every
-    /// layout.
+    /// window's kept masks answer first; a view a file plan serves is
+    /// counted by its plan ([`FileServePlan::count_capped`]), a run its
+    /// residual terms filter in the growing pieces of its keys' run, in run
+    /// order, stopping at the piece that meets the cap, no row id read; any
+    /// other pending file filter evaluates its splits in file order and stops
+    /// at the first that reaches the cap; a selection that counts only as far
+    /// as its limit ([`ViewSelection::count_capped`]: an in-memory residual
+    /// compare not yet run, which walks its zones, or without zone classes
+    /// its pieces, in base row order, or a checked run) stops at the first
+    /// that does; any other view is counted whole ([`size`](Self::size)).
+    /// Available on every layout.
     ///
     /// [`ViewSelection::count_capped`]: crate::store::view::selection::ViewSelection::count_capped
+    /// [`FileServePlan::count_capped`]: crate::store::indexes::FileServePlan::count_capped
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
@@ -67,6 +73,12 @@ impl VortexRdfStore {
         }
         if !self.quads.has_filter()
             && let Some(counted) = self.quads.selection.count_capped(limit)?
+        {
+            return Ok(counted);
+        }
+        #[cfg(feature = "file-io")]
+        if let Some(plan) = self.quads.file_plan()
+            && let Some(counted) = plan.count_capped(limit).await?
         {
             return Ok(counted);
         }
@@ -95,19 +107,6 @@ impl QuadsSource {
     /// [`ViewSelection::count`]: crate::store::view::selection::ViewSelection::count
     pub(crate) fn selection_count(&self) -> Result<Option<usize>> {
         self.selection.count(self.base_len())
-    }
-
-    /// The rows the file plan serving this view counts
-    /// ([`FileServePlan::count`]): `None` in memory, with no plan, and for a
-    /// run its plan leaves to the general count.
-    ///
-    /// [`FileServePlan::count`]: crate::store::indexes::FileServePlan::count
-    #[cfg(feature = "file-io")]
-    async fn served_count(&self) -> Result<Option<usize>> {
-        match self.file().and_then(|base| base.serve.as_ref()) {
-            Some(plan) => plan.count().await,
-            None => Ok(None),
-        }
     }
 
     /// The base's rows as far as they are known without I/O ([`BaseRows`]):
