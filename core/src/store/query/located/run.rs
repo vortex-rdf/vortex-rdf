@@ -37,8 +37,9 @@ pub(super) struct LocatedRun {
     /// column of the run's own table first, then those by row id.
     pub(super) checks: Vec<Check>,
     /// The probe's keeps left to test on the rows its checks keep
-    /// ([`kept`](Self::kept)). A run with any counts the rows it reads, the
-    /// statistics deciding its checks alone
+    /// ([`kept`](Self::kept)), each named by its bit beside the checks'
+    /// ([`RunKeep::mask`]). A run counts the rows it reads where its
+    /// positions' zones leave a keep unclassed
     /// ([`window_of_matches`](Self::window_of_matches)).
     pub(super) keeps: Vec<RunKeep>,
     /// A set among the keeps left to test that a window may still list
@@ -46,10 +47,13 @@ pub(super) struct LocatedRun {
     /// was estimated to reach.
     pub(super) relisting: Option<Box<Relisting>>,
     /// What the run knows of its base's statistics: to ask, until a read
-    /// needs them ([`ask_statistics`](Self::ask_statistics)); the zones of
-    /// its positional checks over its table once asked, where zone maps
-    /// decide them ([`run_zones`]); or nothing left to class, and every row
-    /// checked.
+    /// needs them ([`ask_statistics`](Self::ask_statistics)); once asked,
+    /// the zones of its positional checks and keeps over its table, and of
+    /// its other keeps over the table they are read from, where zone maps
+    /// class them ([`run_zones`], [`keep_zones`]); or nothing left to
+    /// class, and every row checked and tested.
+    ///
+    /// [`keep_zones`]: super::statistics::keep_zones
     pub(super) statistics: Statistics,
 }
 
@@ -207,6 +211,15 @@ impl LocatedRun {
         self.positions = self.positions.start..self.positions.start;
     }
 
+    /// The run, emptied, with nothing left to check, test or list: the
+    /// statistics leave no row of it.
+    pub(super) fn clear(&mut self) {
+        self.clear_rows();
+        self.checks.clear();
+        self.keeps.clear();
+        self.relisting = None;
+    }
+
     /// The run narrowed to `positions`, within its own: the rows a keep's
     /// search leaves it (`located/keep.rs`).
     pub(super) fn narrow(&mut self, positions: Range<u64>) {
@@ -234,35 +247,38 @@ impl LocatedRun {
     }
 
     /// The rows at positions `at` of the run (not empty, within its
-    /// [`len`](Self::len)) that match, in the run's order: those its checks
-    /// keep (with no check, a sorted run's own positions, unread; otherwise
-    /// [`passing_checks`](Self::passing_checks)) that its keeps left to test
-    /// admit ([`kept`](Self::kept)).
+    /// [`len`](Self::len)) that match, in the run's order: those its checks,
+    /// and the keeps its positions' zones class, keep (with neither, a
+    /// sorted run's own positions, unread; otherwise
+    /// [`passing_checks`](Self::passing_checks)) that its other keeps left
+    /// to test admit ([`kept`](Self::kept)).
     pub(super) async fn block(&self, at: Range<u64>) -> Result<Rows> {
         observe!(LocatedBlock(at.end - at.start));
         let span = self.positions.start + at.start..self.positions.start + at.end;
-        let rows = match (&self.table, self.checks.is_empty()) {
+        let zoned = self.zones().map_or(0, ZoneSet::bits);
+        let rows = match (&self.table, self.checks.is_empty() && zoned == 0) {
             (RunTable::Sorted { .. }, true) => Rows::Run(span),
             _ => Rows::Ids(self.passing_checks(span).await?),
         };
         if self.keeps.is_empty() {
             return Ok(rows);
         }
-        self.kept(rows).await
+        self.kept(rows, zoned).await
     }
 
     /// The row ids at positions `span` of the run's table that the checks
-    /// keep, in the run's order: the positional checks zone by zone where
-    /// zones class them (none keeps nothing, all keeps every row unread, a
-    /// mixed zone checks the slots it leaves unsettled), then the checks by
-    /// row id.
+    /// keep, in the run's order: the positional checks, and a sorted run's
+    /// keeps, zone by zone where zones class them (none keeps nothing, all
+    /// keeps every row unread, a mixed zone checks the slots and tests the
+    /// keeps it leaves unsettled, each run of zones of one class at once),
+    /// then the checks by row id.
     async fn passing_checks(&self, span: Range<u64>) -> Result<Vec<u64>> {
         let mut rows = match self.zones() {
             None => self.checked_rows(span, self.positional_bits()).await?,
             Some(zones) => {
                 let mut rows = Vec::new();
-                for ZonePart { zone, rows: part } in zones.parts(span) {
-                    match zones.class(zone) {
+                for (class, part) in classed(zones, span) {
+                    match class {
                         ZoneClass::None => note(counters::ZONE_NONE, part.end - part.start),
                         ZoneClass::All => {
                             note(counters::ZONE_ALL, part.end - part.start);
@@ -296,18 +312,30 @@ impl LocatedRun {
     }
 
     /// The rows at the positions of `span` (contiguous) that pass every
-    /// positional check in `slots` (bits `1 << slot`), in check order: the
-    /// first read over the span, still contiguous, each other one at the
+    /// positional check and keep in `bits` (a check's `1 << slot`, a keep's
+    /// [`mask`](RunKeep::mask)): the checks' rows
+    /// ([`positions_checked`](Self::positions_checked)) that the keeps
+    /// admit ([`tested`](Self::tested)).
+    async fn checked_rows(&self, span: Range<u64>, bits: u32) -> Result<Vec<u64>> {
+        let rows = self.positions_checked(span, bits).await?;
+        let keeps = self.keeps.iter().filter(|keep| keep.mask() & bits != 0);
+        Ok(self.tested(rows, keeps).await?.into_ids())
+    }
+
+    /// The rows at the positions of `span` (contiguous) that pass every
+    /// positional check in `bits` (`1 << slot`), in check order: the first
+    /// read over the span, still contiguous, each other one at the
     /// positions the checks before it kept. A sorted run's rows are those
-    /// positions; a reference run's, the row ids `rid` lists there, read
-    /// over the span beside its check (its child's own `g`, the one column it
-    /// holds) and picked in the same pass; a listed run's, its ids there.
-    async fn checked_rows(&self, span: Range<u64>, slots: u32) -> Result<Vec<u64>> {
+    /// positions, the span itself where no check is read; a reference
+    /// run's, the row ids `rid` lists there, read over the span beside its
+    /// check (its child's own `g`, the one column it holds) and picked in
+    /// the same pass; a listed run's, its ids there.
+    async fn positions_checked(&self, span: Range<u64>, bits: u32) -> Result<Rows> {
         let checks: Vec<(&Check, &Column)> = self
             .checks
             .iter()
             .filter_map(|check| match &check.kind {
-                CheckKind::Positional { column } if slots & 1 << check.slot != 0 => {
+                CheckKind::Positional { column } if bits & 1 << check.slot != 0 => {
                     Some((check, column))
                 }
                 _ => None,
@@ -320,8 +348,8 @@ impl LocatedRun {
         };
         let Some(&(first, column)) = checks.first() else {
             return Ok(match ids {
-                Some(ids) => ids.to_vec(),
-                None => span.collect(),
+                Some(ids) => Rows::Ids(ids.to_vec()),
+                None => Rows::Run(span),
             });
         };
         if ids.is_some() {
@@ -332,12 +360,13 @@ impl LocatedRun {
         let values = column.read(span.clone()).await?;
         let start = span.start;
         if let (Some(ids), [_]) = (&ids, checks.as_slice()) {
-            return Ok(ids
-                .iter()
-                .zip(values.iter())
-                .filter(|&(_, &value)| value == first.code)
-                .map(|(&id, _)| id)
-                .collect());
+            return Ok(Rows::Ids(
+                ids.iter()
+                    .zip(values.iter())
+                    .filter(|&(_, &value)| value == first.code)
+                    .map(|(&id, _)| id)
+                    .collect(),
+            ));
         }
         let mut kept: Vec<u64> = span
             .zip(values.iter())
@@ -350,13 +379,13 @@ impl LocatedRun {
             }
             kept = self.holding(column, check, kept).await?;
         }
-        Ok(match ids {
+        Ok(Rows::Ids(match ids {
             None => kept,
             Some(ids) => kept
                 .iter()
                 .map(|&position| ids[(position - start) as usize])
                 .collect(),
-        })
+        }))
     }
 
     /// Of a reference run's row ids `rows` (ascending), those holding
@@ -385,39 +414,60 @@ impl LocatedRun {
     }
 
     /// The matches of the run's positions `part` (a zone's, one of
-    /// `zones`'): none for a zone of class none, its rows for one of class
-    /// all, and for a mixed zone with one positional check unsettled there
-    /// its recorded count of the check's code when the part is the whole
-    /// zone ([`ZoneSet::recorded_in`]), else its rows counted on the
-    /// check's column's encoding ([`Column::count_eq`]); a mixed zone with
-    /// more checks unsettled is checked.
-    pub(super) async fn zone_count(&self, zones: &ZoneSet, part: &ZonePart) -> Result<u64> {
+    /// `zones`'), as far as they are counted unread ([`ZoneMatches`]): none
+    /// for a zone of class none, its rows for one of class all, and for a
+    /// mixed zone with one check or keep unsettled there its recorded rows
+    /// of the codes when the part is the whole zone
+    /// ([`ZoneSet::recorded_in`]), else, for a positional check, its rows
+    /// counted on the check's column's encoding ([`Column::count_eq`]); any
+    /// other mixed zone's matches are known by reading its rows.
+    async fn zone_matches(
+        &self,
+        zones: &ZoneSet,
+        part: &ZonePart,
+    ) -> Result<ZoneMatches> {
         let rows = part.rows.clone();
         let unsettled = match zones.class(part.zone) {
             ZoneClass::None => {
                 note(counters::ZONE_NONE, rows.end - rows.start);
-                return Ok(0);
+                return Ok(ZoneMatches::Counted(0));
             }
             ZoneClass::All => {
                 note(counters::ZONE_ALL, rows.end - rows.start);
-                return Ok(rows.end - rows.start);
+                return Ok(ZoneMatches::Counted(rows.end - rows.start));
             }
             ZoneClass::Mixed { unsettled } => unsettled,
         };
-        let single = (unsettled.count_ones() == 1)
-            .then(|| self.positional(unsettled.trailing_zeros() as usize))
-            .flatten();
-        if let Some((check, column)) = single {
-            if let Some(matches) = zones.recorded_in(unsettled.trailing_zeros(), part) {
-                observe!(ZoneRecorded(rows.end - rows.start));
-                note(counters::ZONE_RECORDED, rows.end - rows.start);
-                return Ok(matches);
-            }
-            observe!(ZoneCounted(rows.end - rows.start));
-            note(counters::ZONE_COUNTED, rows.end - rows.start);
-            return column.count_eq(rows, check.code).await;
+        if unsettled.count_ones() != 1 {
+            return Ok(ZoneMatches::Unsettled(unsettled));
         }
-        Ok(self.checked_rows(rows, unsettled).await?.len() as u64)
+        let bit = unsettled.trailing_zeros();
+        if let Some(matches) = zones.recorded_in(bit, part) {
+            observe!(ZoneRecorded(rows.end - rows.start));
+            note(counters::ZONE_RECORDED, rows.end - rows.start);
+            return Ok(ZoneMatches::Counted(matches));
+        }
+        let Some((check, column)) = self.positional(bit as usize) else {
+            return Ok(ZoneMatches::Unsettled(unsettled));
+        };
+        observe!(ZoneCounted(rows.end - rows.start));
+        note(counters::ZONE_COUNTED, rows.end - rows.start);
+        Ok(ZoneMatches::Counted(
+            column.count_eq(rows, check.code).await?,
+        ))
+    }
+
+    /// The matches of the run's positions `part` (a zone's, one of
+    /// `zones`'), counted: unread where the zones count them
+    /// ([`zone_matches`](Self::zone_matches)), else read for the checks
+    /// and keeps the zone leaves unsettled.
+    async fn zone_count(&self, zones: &ZoneSet, part: &ZonePart) -> Result<u64> {
+        Ok(match self.zone_matches(zones, part).await? {
+            ZoneMatches::Counted(matches) => matches,
+            ZoneMatches::Unsettled(bits) => {
+                self.checked_rows(part.rows.clone(), bits).await?.len() as u64
+            }
+        })
     }
 
     /// The positional check of `slot`, with its column.
@@ -428,11 +478,24 @@ impl LocatedRun {
         })
     }
 
+    /// The zones that decide the run's every check and keep, where the
+    /// statistics class them all: the run's matches are counted zone by
+    /// zone ([`zoned_window`](Self::zoned_window)), a keep the zones leave
+    /// out narrowing them only as its rows are read.
+    fn zoned(&self) -> Option<&ZoneSet> {
+        let zones = self.zones()?;
+        let bits = zones.bits();
+        self.keeps
+            .iter()
+            .all(|keep| keep.mask() & bits != 0)
+            .then_some(zones)
+    }
+
     /// [`window_of_matches`](Self::window_of_matches) of a run decided by
     /// zones: the zone holding the window's first match found by the zones'
-    /// counts ([`zone_count`](Self::zone_count)), the window read from there
-    /// a zone at a time, and the count, when `whole`, finished by the
-    /// counts of the zones past it.
+    /// counts ([`zone_matches`](Self::zone_matches)), the window read from
+    /// there a zone at a time, and the count, when `whole`, finished by the
+    /// counts of the zones past it ([`zone_count`](Self::zone_count)).
     pub(super) async fn zoned_window(
         &self,
         zones: &ZoneSet,
@@ -444,26 +507,29 @@ impl LocatedRun {
         let parts: Vec<ZonePart> = zones.parts(run.clone()).collect();
         let mut cursor = WindowCursor::new(offset, limit);
         // Until the zone holding the window's first match, each zone is
-        // counted and skipped by its count, unread: those before the window,
-        // and at its start those counted empty.
-        let mut counting = true;
+        // skipped by its count: unread where the zones count it, else read
+        // once, its matches taken where the window starts in it.
+        let mut before = true;
         let mut at = 0;
         while at < parts.len() && !cursor.is_full() {
-            let rows = &parts[at].rows;
-            if counting {
-                let n = self.zone_count(zones, &parts[at]).await?;
-                if cursor.skips(n as usize) {
-                    at += 1;
-                    continue;
-                }
-                counting = false;
+            let part = &parts[at];
+            at += 1;
+            if before
+                && let ZoneMatches::Counted(n) = self.zone_matches(zones, part).await?
+                && cursor.skips(n as usize)
+            {
+                continue;
             }
+            let rows = &part.rows;
             let kept = self
                 .block(rows.start - run.start..rows.end - run.start)
                 .await?
                 .into_ids();
+            if before && cursor.skips(kept.len()) {
+                continue;
+            }
+            before = false;
             cursor.take(&kept);
-            at += 1;
         }
         let (window, counted) = cursor.finish(at == parts.len());
         let mut total = counted.at_least() as u64;
@@ -570,29 +636,21 @@ impl LocatedRun {
 
     /// The rows of [`window`](Self::window), without its count: the run
     /// checked from its start only as far as the window's last row. A first
-    /// window that the run's first block ([`FIRST_GAP_BLOCK`] rows) fills is
-    /// taken from that block, row by row, before the base's statistics are
-    /// asked, which on file cost more than the block (70 against 15 µs); a
-    /// window the block leaves short asks them. A window taking no row
-    /// reads none and asks nothing.
+    /// window, of at most [`FIRST_GAP_BLOCK`] rows from the run's first
+    /// match, is walked before the base's statistics are asked, which on
+    /// file cost more than a first block (70 against 15 µs): a window the
+    /// run's first rows fill reads them row by row and asks nothing, and
+    /// one they leave short asks them once its walk has read
+    /// [`FIRST_GAP_BLOCK`] rows ([`window_of_matches`](Self::window_of_matches)).
+    /// A window taking no row reads none and asks nothing.
     async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
         if limit == Some(0) {
             return Ok(Rows::Ids(Vec::new()));
         }
-        if matches!(self.statistics, Statistics::Unasked(_))
-            && offset == 0
-            && let Some(limit) = limit.filter(|&limit| limit as u64 <= FIRST_GAP_BLOCK)
-        {
-            let mut kept = self
-                .block(0..FIRST_GAP_BLOCK.min(self.len()))
-                .await?
-                .into_ids();
-            if kept.len() >= limit {
-                kept.truncate(limit);
-                return Ok(Rows::Ids(kept));
-            }
+        let first = offset == 0 && limit.is_some_and(|limit| limit as u64 <= FIRST_GAP_BLOCK);
+        if !first {
+            self.ask_statistics().await?;
         }
-        self.ask_statistics().await?;
         let (_, rows) = self.window_of_matches(offset, limit, false).await?;
         Ok(rows)
     }
@@ -610,17 +668,19 @@ impl LocatedRun {
     /// ([`next_block`]), its checks still decided zone by zone where the
     /// statistics class them: a window near the run's start reads little of
     /// it, and one whose test has cost more than its set's listing reads the
-    /// rest of the run listed ([`relisted`](Self::relisted)).
+    /// rest of the run listed ([`relisted`](Self::relisted)). A walk that
+    /// starts before the statistics are asked, a first window's
+    /// ([`window_ids`](Self::window_ids)), asks them once it has read
+    /// [`FIRST_GAP_BLOCK`] rows, then starts over where they decide the run
+    /// (its window cut from its positions, or found zone by zone) and goes
+    /// on otherwise.
     pub(super) async fn window_of_matches(
         &mut self,
         offset: usize,
         limit: Option<usize>,
         whole: bool,
     ) -> Result<(u64, Rows)> {
-        // A zone's count is of the checks alone, which a keep narrows.
-        if self.keeps.is_empty()
-            && let Some(zones) = self.zones()
-        {
+        if let Some(zones) = self.zoned() {
             return self.zoned_window(zones, offset, limit, whole).await;
         }
         if self.exact() {
@@ -643,6 +703,15 @@ impl LocatedRun {
         while at < self.len() {
             if !whole && cursor.is_full() {
                 break;
+            }
+            if at >= FIRST_GAP_BLOCK && matches!(self.statistics, Statistics::Unasked(_)) {
+                self.ask_statistics().await?;
+                // Where they now decide the run, the window is found from
+                // its start without reading the rows before it.
+                if self.exact() || self.zoned().is_some() {
+                    return Box::pin(self.window_of_matches(offset, limit, whole)).await;
+                }
+                continue;
             }
             if self.relisting.is_some() && self.relisted(at).await? {
                 at = 0;
@@ -745,9 +814,37 @@ fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
     ids.slice(at.start as usize..at.end as usize)
 }
 
+/// What a run's zones tell of the matches at a zone's positions, unread
+/// ([`zone_matches`](LocatedRun::zone_matches)).
+enum ZoneMatches {
+    /// So many, by the zone's class, a record or a column's encoding.
+    Counted(u64),
+    /// Known by reading the rows for the checks and keeps these bits name.
+    Unsettled(u32),
+}
+
+/// The parts of `span` ([`ZoneSet::parts`]) with their zones' classes, a
+/// part joined to the one before it where both are of one class, unsettled
+/// checks and keeps included, so each such run of zones is read at once.
+fn classed(zones: &ZoneSet, span: Range<u64>) -> Vec<(ZoneClass, Range<u64>)> {
+    let mut classed: Vec<(ZoneClass, Range<u64>)> = Vec::new();
+    for ZonePart { zone, rows } in zones.parts(span) {
+        let class = zones.class(zone);
+        match classed.last_mut() {
+            Some((last, joined)) if *last == class && joined.end == rows.start => {
+                joined.end = rows.end
+            }
+            _ => classed.push((class, rows)),
+        }
+    }
+    classed
+}
+
 /// Rows of a checked run a window reads in its first block: at most, for a
 /// window with a limit over a run checked by row id
-/// ([`first_block`](LocatedRun::first_block)).
+/// ([`first_block`](LocatedRun::first_block)). A first window's walk reads
+/// as many before it asks the base's statistics
+/// ([`window_ids`](LocatedRun::window_ids)).
 const FIRST_GAP_BLOCK: u64 = 1 << 12;
 
 /// Rows a window with a limit over a run checked by row id reads in its

@@ -125,6 +125,14 @@ impl ZoneSet {
         }
     }
 
+    /// The bits of every check the set classes, those of the checks no zone
+    /// map speaks for included.
+    pub(crate) fn bits(&self) -> u32 {
+        self.checks
+            .iter()
+            .fold(self.unzoned, |bits, check| bits | 1 << check.bit)
+    }
+
     /// Rows per zone, the last zone's excepted.
     pub(crate) fn zone_len(&self) -> u64 {
         self.checks[0].zones.zone_len()
@@ -159,13 +167,11 @@ impl ZoneSet {
                 let (min, max) = check.zones.zone_bounds(zone);
                 check.codes.on_bounds(min, max) == Some(false)
             });
-            let every = self
-                .checks
-                .iter()
-                .fold(self.unzoned, |bits, check| bits | 1 << check.bit);
             return match ruled_out {
                 true => ZoneClass::None,
-                false => ZoneClass::Mixed { unsettled: every },
+                false => ZoneClass::Mixed {
+                    unsettled: self.bits(),
+                },
             };
         }
         let mut unsettled = self.unzoned;

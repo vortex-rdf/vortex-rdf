@@ -1,10 +1,12 @@
 //! A located run's statistics: the quad table's whole-column bounds (a
-//! file's footer, an in-memory base's zone maps) settle a checked slot for
-//! the whole table, then the zone maps class the run's zones against the
-//! slots left, asked once, when a read first needs them.
+//! file's footer, an in-memory base's zone maps) settle a checked slot, or
+//! a keep left to test, for the whole table, then the zone maps class the
+//! run's zones against the slots and keeps left, asked once, when a read
+//! first needs them.
 
+use super::keep::RunKeep;
 use super::plan::Tables;
-use super::run::{Check, LocatedRun};
+use super::run::{Check, LocatedRun, RunTable};
 use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
@@ -26,13 +28,45 @@ pub(super) enum Statistics {
     /// To ask, on the first read that needs them, of the base whose
     /// statistics answer for the run's table.
     Unasked(StatisticsSource),
-    /// Asked: the zones class the run's positional checks.
-    Zoned(ZoneSet),
+    /// Asked: the zones that class the run's rows ([`RunZones`]).
+    Zoned(RunZones),
     /// Nothing left to class: asked, with no zones left (the footer settled
-    /// the checks, or a checked column has no zone map), or never to ask (a
-    /// run with no check or one by row id, zones off, or fewer positions
-    /// than a zone holds).
+    /// the checks and keeps, or no checked or kept column has a zone map),
+    /// or never to ask (a run with no check or one by row id and no keep
+    /// left to test, zones off, or fewer positions than a zone holds).
     Settled,
+}
+
+impl Statistics {
+    /// What a run listed from this one's rows (`located/listed.rs`) keeps
+    /// of these statistics: the zones of the quad table its keeps are read
+    /// from, or the base to ask them of; never its positions' zones, which
+    /// class another table's rows.
+    pub(super) fn listed(self) -> Statistics {
+        match self {
+            Statistics::Unasked(source) => Statistics::Unasked(source),
+            Statistics::Zoned(RunZones {
+                keeps: Some(keeps), ..
+            }) => Statistics::Zoned(RunZones {
+                positions: None,
+                keeps: Some(keeps),
+            }),
+            Statistics::Zoned(_) | Statistics::Settled => Statistics::Settled,
+        }
+    }
+}
+
+/// The zones that class a located run's rows, once its statistics are
+/// asked: one of the two at least.
+pub(super) struct RunZones {
+    /// The run's positions in its table, classed against its positional
+    /// checks and, on a sorted run, whose keeps read that table too, its
+    /// keeps left to test.
+    positions: Option<ZoneSet>,
+    /// The rows the run's keeps are read at, classed against the keeps
+    /// `positions` leaves by the zones of the table those keeps read: the
+    /// quad table's, at a reference or listed run's row ids.
+    keeps: Option<ZoneSet>,
 }
 
 /// The base whose statistics answer for a located run's table, until they
@@ -128,29 +162,55 @@ impl LocatedRun {
         Box::pin(decide_by_statistics(&source, self)).await
     }
 
-    /// The zones that class the run's positional checks, once asked.
+    /// The zones that class the run's positions against its positional
+    /// checks and a sorted run's keeps, once asked.
     pub(super) fn zones(&self) -> Option<&ZoneSet> {
         match &self.statistics {
-            Statistics::Zoned(zones) => Some(zones),
+            Statistics::Zoned(zones) => zones.positions.as_ref(),
             Statistics::Unasked(_) | Statistics::Settled => None,
         }
     }
+
+    /// The zones that class the rows the run's keeps are read at against
+    /// the keeps [`zones`](Self::zones) leaves, once asked.
+    pub(super) fn keep_zones(&self) -> Option<&ZoneSet> {
+        match &self.statistics {
+            Statistics::Zoned(zones) => zones.keeps.as_ref(),
+            Statistics::Unasked(_) | Statistics::Settled => None,
+        }
+    }
+
+    /// The run's statistics to ask for its keeps left to test, beside its
+    /// checks', on the first read that needs them: those of `tables`, where
+    /// zones are on and the run holds a zone's rows or more, as [`admit`]
+    /// asks a checked run's. A shorter run tests its keeps row by row.
+    pub(super) fn arm_for_keeps(&mut self, tables: &Tables<'_>) {
+        if !zones_enabled() || self.len() < STATISTICS_ROWS {
+            return;
+        }
+        let table = self.table.store_table().unwrap_or(StoreTable::Quads);
+        self.statistics = Statistics::Unasked(tables.statistics(table));
+    }
 }
 
-/// The statistics' decisions on `run` (a sorted table's gap run, or a
-/// reference child's run checked against the graph), in ladder order: the
-/// quad table's exact bounds of each check's column (a file's footer, an
-/// in-memory base's zone map) settle it for the whole table
-/// ([`eq_on_bounds`]), leaving the run empty where no row holds the check's
-/// code and dropping a check every row holds; the zone maps then class the
-/// run's zones against the checks left ([`run_zones`]). The quad table's
-/// bounds speak for an index child's columns, which hold its values.
+/// The statistics' decisions on `run` (a sorted table's gap run, a
+/// reference child's run checked against the graph, or a run with keeps
+/// left to test), in ladder order: the quad table's exact bounds of each
+/// check's column (a file's footer, an in-memory base's zone map) settle it
+/// for the whole table ([`eq_on_bounds`]), leaving the run empty where no
+/// row holds the check's code and dropping a check every row holds, and so
+/// do they each keep's ([`ZoneCodes::on_bounds`]); the zone maps then class
+/// the run's zones against the checks and keeps left ([`run_zones`],
+/// [`keep_zones`]). The quad table's bounds speak for an index child's
+/// columns, which hold its values.
+///
+/// [`ZoneCodes::on_bounds`]: crate::zone_stats::codes::ZoneCodes::on_bounds
 pub(super) async fn decide_by_statistics(
     source: &StatisticsSource,
     run: &mut LocatedRun,
 ) -> Result<()> {
     observe!(StatisticsAsked);
-    let rows = run.positions();
+    let rows = run.len();
     let mut settled = Vec::new();
     for (at, check) in run.checks.iter().enumerate() {
         let whole = source
@@ -158,13 +218,12 @@ pub(super) async fn decide_by_statistics(
             .and_then(|(min, max)| eq_on_bounds(min, max, check.code));
         match whole {
             Some(false) => {
-                note(counters::ZONE_COLUMN, rows.end - rows.start);
-                run.clear_rows();
-                run.checks.clear();
+                note(counters::ZONE_COLUMN, rows);
+                run.clear();
                 return Ok(());
             }
             Some(true) => {
-                note(counters::ZONE_COLUMN, rows.end - rows.start);
+                note(counters::ZONE_COLUMN, rows);
                 settled.push(at);
             }
             None => {}
@@ -173,10 +232,34 @@ pub(super) async fn decide_by_statistics(
     for at in settled.into_iter().rev() {
         run.checks.remove(at);
     }
-    if !run.checks.is_empty()
-        && let Some(zones) = run_zones(source, run).await?
-    {
-        run.statistics = Statistics::Zoned(zones);
+    for keep in std::mem::take(&mut run.keeps) {
+        let whole = source
+            .column_bounds(keep.slot)
+            .and_then(|(min, max)| keep.codes.on_bounds(min, max));
+        match whole {
+            Some(false) => {
+                note(counters::ZONE_COLUMN, rows);
+                observe!(KeepSettled { none: true });
+                run.clear();
+                return Ok(());
+            }
+            // Every row admits it, so a set the run would list for it lists
+            // every row.
+            Some(true) => {
+                note(counters::ZONE_COLUMN, rows);
+                observe!(KeepSettled { none: false });
+                if run.relisting.as_ref().is_some_and(|set| set.keep == keep.bit) {
+                    run.relisting = None;
+                }
+            }
+            None => run.keeps.push(keep),
+        }
+    }
+    let positions = run_zones(source, run).await?;
+    let covered = positions.as_ref().map_or(0, ZoneSet::bits);
+    let keeps = keep_zones(source, run, covered).await?;
+    if positions.is_some() || keeps.is_some() {
+        run.statistics = Statistics::Zoned(RunZones { positions, keeps });
     }
     Ok(())
 }
@@ -204,12 +287,13 @@ pub(super) fn passing(zones: &ZoneSet, positions: Range<u64>) -> u64 {
         .sum()
 }
 
-/// The zone checks of `run`'s checks, each named by its slot, over the
-/// run's table ([`ZoneSet`]): its positional checks' columns' zone maps
-/// ([`StatisticsSource::zones`]), a file's read once per file. `None` when a
-/// check reads by row id, a checked column has no zone map, or the run's
-/// positions are in no table (a listed run's), for the run to check every
-/// row.
+/// The zone checks of `run`'s positions over its table ([`ZoneSet`]): its
+/// checks' columns' zone maps ([`StatisticsSource::zones`]), a file's read
+/// once per file, each check named by its slot, and on a sorted run, whose
+/// keeps read its own table, its keeps' ([`keep_checks`]). `None` when a
+/// check reads by row id, a checked column has no zone map, the run's
+/// positions are in no table (a listed run's), or neither a check nor a
+/// keep has one, for the run to check every row.
 pub(super) async fn run_zones(
     source: &StatisticsSource,
     run: &LocatedRun,
@@ -227,7 +311,65 @@ pub(super) async fn run_zones(
         };
         checks.push(ZoneCheck::eq(check.slot as u32, check.code, zones));
     }
-    Ok(ZoneSet::new(checks, 0))
+    let keeps: Vec<&RunKeep> = match run.table {
+        RunTable::Sorted { .. } => run.keeps.iter().collect(),
+        RunTable::Reference { .. } | RunTable::Listed { .. } => Vec::new(),
+    };
+    let (kept, unzoned) = keep_checks(source, table, &keeps).await?;
+    checks.extend(kept);
+    Ok(ZoneSet::new(checks, unzoned))
+}
+
+/// The zone checks of `run`'s keeps left to test that `covered` (the bits
+/// its positions' zones class) leaves, over the table those keeps read: a
+/// sorted run's own, the quad table at a reference or listed run's row ids
+/// ([`keep_checks`]). `None` with no such keep, or none with a zone map.
+pub(super) async fn keep_zones(
+    source: &StatisticsSource,
+    run: &LocatedRun,
+    covered: u32,
+) -> Result<Option<ZoneSet>> {
+    let keeps: Vec<&RunKeep> = run
+        .keeps
+        .iter()
+        .filter(|keep| keep.mask() & covered == 0)
+        .collect();
+    if keeps.is_empty() {
+        return Ok(None);
+    }
+    let table = match run.table {
+        RunTable::Sorted { table, .. } => table,
+        RunTable::Reference { .. } | RunTable::Listed { .. } => StoreTable::Quads,
+    };
+    let (checks, unzoned) = keep_checks(source, table, &keeps).await?;
+    Ok(ZoneSet::new(checks, unzoned))
+}
+
+/// The zone checks of `keeps` over `table`'s columns, each named by the
+/// keep's bit: those of the keeps whose column has a zone map, beside the
+/// bits of those without, which every zone leaves unsettled. None where a
+/// keep's bit is past a class's (`u32`'s), so every keep is tested row by
+/// row.
+async fn keep_checks(
+    source: &StatisticsSource,
+    table: StoreTable,
+    keeps: &[&RunKeep],
+) -> Result<(Vec<ZoneCheck>, u32)> {
+    if keeps.iter().any(|keep| keep.mask() == 0) {
+        return Ok((Vec::new(), 0));
+    }
+    let (mut checks, mut unzoned) = (Vec::with_capacity(keeps.len()), 0);
+    for keep in keeps {
+        match source.zones(table, keep.slot).await? {
+            Some(zones) => checks.push(ZoneCheck {
+                bit: keep.bit,
+                codes: keep.codes.clone(),
+                zones,
+            }),
+            None => unzoned |= keep.mask(),
+        }
+    }
+    Ok((checks, unzoned))
 }
 
 /// The longest gap run checked row by row: [`GAP_ROWS`], or what a test
