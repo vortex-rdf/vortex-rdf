@@ -1,15 +1,16 @@
 //! Located runs decided zone by zone: a column's zone map read back with
 //! its exact bounds and recorded graphs, and the runs of the sorted tables
 //! (the quad table's and the copy index's) checked against a bound graph.
-//! The reference index's runs are in `reference`, and what the runs ask of
-//! the file's statistics, and when, in `statistics`. With
-//! `VORTEX_RDF_LOCATE=0` no located run answers, so each test that asserts
-//! how one read returns at once.
+//! The reference index's runs are in `reference`, a probe's keeps tested on
+//! a run in `keeps`, and what the runs ask of the file's statistics, and
+//! when, in `statistics`. With `VORTEX_RDF_LOCATE=0` no located run
+//! answers, so each test that asserts how one read returns at once.
 use super::*;
 use crate::store::query::located::locate_enabled;
 use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::zone_map::ColumnZones;
 
+mod keeps;
 mod reference;
 mod statistics;
 

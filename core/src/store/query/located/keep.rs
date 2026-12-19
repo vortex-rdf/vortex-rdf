@@ -9,7 +9,9 @@
 //! ends at its last row ([`listed`](LocatedRun::listed)), or by a window
 //! from where its test has cost more ([`relisted`](LocatedRun::relisted));
 //! any other keep is tested on the run's rows as its blocks are read
-//! ([`kept`](LocatedRun::kept)). Before any set is listed, the run
+//! ([`kept`](LocatedRun::kept)), where the zone maps of the table it is
+//! read from class those rows, only in the zones they leave unsettled.
+//! Before any set is listed, the run
 //! declines, for the general match, a keep that match looks up for less
 //! than the test costs: one on the slot the run sorts, which it searches,
 //! or a set of subjects, which it locates in the base, sorted by subject
@@ -18,14 +20,15 @@
 //! ([`cheaper_than_pass`]), its read of a gap run's checks counted in
 //! ([`still_declines`](LocatedRun::still_declines)). So does a run longer
 //! than a checked run is read row by row ([`GAP_ROWS`]). A run whose keeps
-//! are tested still has its checks decided by its base's statistics, but
-//! counts the rows it reads: a zone's count is of the checks alone.
+//! are tested asks its base's statistics for them beside its checks: their
+//! whole columns' bounds settle a keep for every row, and the zone maps
+//! class the run's rows against the keeps left (`located/statistics.rs`).
 //!
 //! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
 use std::ops::Range;
 
-use super::plan::sorted_slot;
+use super::plan::{Tables, sorted_slot};
 use super::run::{LocatedRun, Rows, RunTable};
 use super::statistics::{gap_rows, passing};
 use crate::Probe;
@@ -39,6 +42,9 @@ use crate::store::query::keep::cost::{
 };
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::schema::QuadColumn;
+use crate::store::schema::TermCode;
+use crate::zone_stats::codes::ZoneCodes;
+use vortex_buffer::Buffer;
 
 /// The general match's view of a located run's rows, as the run weighs
 /// declining a keep to it ([`declines`](LocatedRun::declines)): the rows it
@@ -62,8 +68,37 @@ impl GeneralView {
 pub(super) struct RunKeep {
     /// The slot whose codes the keep tests, `(s, p, o, g)`: one the pattern
     /// leaves free.
-    slot: usize,
-    test: KeepTest,
+    pub(super) slot: usize,
+    /// What a code of the slot passes to be kept.
+    pub(super) test: KeepTest,
+    /// The keep itself, whose codes the statistics check once the run asks
+    /// them ([`codes`](Self::codes)).
+    keep: Keep,
+    /// The keep's bit in a zone's unsettled checks ([`keep_bit`]), which
+    /// names it while the run lives, other keeps dropped or not.
+    pub(super) bit: u32,
+}
+
+impl RunKeep {
+    /// The keep's bit as a class's unsettled bits hold it (`1 << bit`): 0
+    /// for a bit past them, which no zone classes.
+    pub(super) fn mask(&self) -> u32 {
+        1u32.checked_shl(self.bit).unwrap_or(0)
+    }
+
+    /// The keep's codes, as the zone maps check them: worked out when the
+    /// run asks its statistics, so a run that never does costs no pass over
+    /// a set's codes.
+    pub(super) fn codes(&self) -> ZoneCodes {
+        self.keep.zone_codes()
+    }
+}
+
+/// The bit of the `at`th keep a run tests, in a zone's unsettled checks:
+/// past the bits of the run's checks, which are their slots'.
+pub(super) fn keep_bit(at: usize) -> u32 {
+    let at = u32::try_from(at).unwrap_or(u32::MAX);
+    (QuadColumn::ALL.len() as u32).saturating_add(at)
 }
 
 impl LocatedRun {
@@ -85,7 +120,8 @@ impl LocatedRun {
     /// for the window to list once its test costs more
     /// ([`relisted`](Self::relisted)). Every other keep is left to test on
     /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
-    /// statistics still deciding the run's checks.
+    /// statistics, asked when a read first needs them, deciding the run's
+    /// checks and those keeps ([`arm_for_keeps`](Self::arm_for_keeps)).
     pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
         let view = self.positions();
         let mut tested = Vec::new();
@@ -133,20 +169,44 @@ impl LocatedRun {
         let rows = usize::try_from(rows).unwrap_or(usize::MAX);
         self.keeps = tested
             .into_iter()
-            .map(|(slot, keep)| RunKeep {
+            .enumerate()
+            .map(|(at, (slot, keep))| RunKeep {
                 slot,
                 test: keep.test(rows),
+                keep: keep.clone(),
+                bit: keep_bit(at),
             })
             .collect();
+        if let Some(tables) = Tables::of(store) {
+            self.arm_for_keeps(&tables);
+        }
         Ok(true)
     }
 
-    /// Of a block's `rows`, which passed the run's checks, those every keep
-    /// left to test admits ([`keep`](Self::keep)), in order: each keep's
-    /// slot read at the rows the keeps before it left. With no keep to test,
-    /// `rows` as they are.
-    pub(super) async fn kept(&self, mut rows: Rows) -> Result<Rows> {
-        for keep in &self.keeps {
+    /// Of a block's `rows`, which passed the run's checks and the keeps its
+    /// positions' zones class (`zoned`, their bits), those every other keep
+    /// left to test admits ([`keep`](Self::keep)), in order: by the zones
+    /// of the rows they are read at where the statistics class them
+    /// ([`kept_by_zones`](Self::kept_by_zones)), else each keep's slot read
+    /// at the rows the keeps before it left ([`tested`](Self::tested)).
+    /// With no keep to test, `rows` as they are.
+    pub(super) async fn kept(&self, rows: Rows, zoned: u32) -> Result<Rows> {
+        let keeps = self.keeps.iter().filter(|keep| keep.mask() & zoned == 0);
+        match self.keep_zones() {
+            // Boxed: its state would otherwise enlarge every read's future.
+            Some(zones) => Box::pin(self.kept_by_zones(zones, rows, keeps)).await,
+            None => self.tested(rows, keeps).await,
+        }
+    }
+
+    /// Of `rows`, those every keep of `keeps` admits, in order: each keep's
+    /// slot read at the rows the keeps before it left.
+    pub(super) async fn tested<'a>(
+        &'a self,
+        mut rows: Rows,
+        keeps: impl Iterator<Item = &'a RunKeep>,
+    ) -> Result<Rows> {
+        for keep in keeps {
             if rows.is_empty() {
                 break;
             }
@@ -155,18 +215,12 @@ impl LocatedRun {
             // `column`: every read of a run calls that, and a third caller
             // would have it called out of line on all of them.
             let column = &self.table.columns()[keep.slot];
+            observe!(LocatedKeepRead(rows.len()));
             let codes = match &rows {
                 Rows::Run(run) => column.read(run.clone()).await?,
                 Rows::Ids(ids) => column.take(ids).await?,
             };
-            let admitted = rows
-                .into_ids()
-                .into_iter()
-                .zip(codes.iter())
-                .filter(|&(_, &code)| keep.test.admits(code))
-                .map(|(row, _)| row)
-                .collect();
-            rows = Rows::Ids(admitted);
+            rows = Rows::Ids(admitted(rows.into_ids(), &codes, &keep.test));
         }
         Ok(rows)
     }
@@ -310,4 +364,19 @@ impl LocatedRun {
         };
         Ok(Some(from.start..if past_last { to.end } else { to.start }))
     }
+}
+
+/// The rows of `ids` whose `codes`, read at them in order, `test` admits,
+/// in order: narrowed in place by a plain loop, which a filtering
+/// iterator's collect is not always compiled to.
+fn admitted(mut ids: Vec<u64>, codes: &Buffer<TermCode>, test: &KeepTest) -> Vec<u64> {
+    let mut kept = 0;
+    for (at, &code) in codes.iter().enumerate().take(ids.len()) {
+        if test.admits(code) {
+            ids[kept] = ids[at];
+            kept += 1;
+        }
+    }
+    ids.truncate(kept);
+    ids
 }

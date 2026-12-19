@@ -279,8 +279,12 @@ listing costs, having searched the codes once it read more than their
 searches cost (`relisting_pays`), so a set whose rows the run seldom holds
 costs a window about twice the cheaper way at most, not a read of every
 row. Any other keep is tested on the run's rows as they are read, after
-its checks. The general match takes
-the probe instead, before any set is listed, where it looks a keep's rows
+its checks, as far as the statistics (below) leave it to: the column's
+whole bounds empty the run where no row can admit the keep and drop the
+keep where every row does, and the zone maps of the table the rows are read
+from (a sorted table's own, the quad table's at a reference or listed run's row ids)
+class those rows' zones against it, as they class a check's. The general
+match takes the probe instead, before any set is listed, where it looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
 sorted by, or on the subject of a reference run, whose rows come in the
 quad table's order, which it searches (a set code by code, a range by its
@@ -315,19 +319,23 @@ checked code is
 skipped, a zone where every row holds it is taken whole without reading
 the column, and only the zones holding it among other codes are read. A
 count takes such a zone's count from the graphs it records when the graph is
-the one checked slot left in it and the zone lies whole within the run,
-counts it on the column's encoding otherwise when one checked slot is left,
-reading no rows either way, and checks its rows when two are; a window finds
+the one slot left in it, checked or, on a sorted table's run, kept, and the
+zone lies whole within the run, counts it on the column's encoding otherwise
+when one checked slot is left, reading no rows either way, and reads its
+rows otherwise; a window finds
 its first zone from those counts and reads from there. A graph column
 records each zone's graphs with their rows up to 16 of them (files written
 since the `vortexrdf 2026.11.0` edition); a zone of more, or a file written
 before, keeps its bounds alone. In memory the zone maps are those kept
 beside the base, of its quad columns, and beside each index component, of
-its graph column; a check of an index's other columns is made row by row.
-A run shorter than a zone checks its few rows directly, as a join's probe of
+its graph column; a check of an index's other columns, or a keep on them,
+is made row by row. A run shorter than a zone checks and tests its few rows
+directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
-only when a read needs them: a first window that the run's first 4,096 rows
-fill, such as a 64-row first page, is read from those rows without them.
+only when a read needs them: a first window of at most 4,096 rows, such as
+a 64-row first page, is read from the run's first rows without them, and
+asks them only once its walk has read 4,096 rows (5,440 on a run checked
+by row id, which it reads in growing pieces).
 The general match, which no located run answers, uses the same statistics.
 On file, a filter of code equalities takes the zones where every row holds
 every code without evaluating itself, and prunes the rest by the zones'

@@ -125,6 +125,14 @@ impl ZoneSet {
         }
     }
 
+    /// The bits of every check the set classes, those of the checks no zone
+    /// map speaks for included.
+    pub(crate) fn bits(&self) -> u32 {
+        self.checks
+            .iter()
+            .fold(self.unzoned, |bits, check| bits | 1 << check.bit)
+    }
+
     /// Rows per zone, the last zone's excepted.
     pub(crate) fn zone_len(&self) -> u64 {
         self.checks[0].zones.zone_len()
@@ -159,13 +167,11 @@ impl ZoneSet {
                 let (min, max) = check.zones.zone_bounds(zone);
                 check.codes.on_bounds(min, max) == Some(false)
             });
-            let every = self
-                .checks
-                .iter()
-                .fold(self.unzoned, |bits, check| bits | 1 << check.bit);
             return match ruled_out {
                 true => ZoneClass::None,
-                false => ZoneClass::Mixed { unsettled: every },
+                false => ZoneClass::Mixed {
+                    unsettled: self.bits(),
+                },
             };
         }
         let mut unsettled = self.unzoned;
@@ -210,6 +216,26 @@ impl ZoneSet {
         }
         let check = self.checks.iter().find(|check| check.bit == bit)?;
         check.zones.recorded_rows(part.zone, &check.codes)
+    }
+
+    /// The parts of `rows` ([`parts`](Self::parts)) with their zones'
+    /// classes ([`class`](Self::class)), in order, a part joined to the one
+    /// before it where both are of one class, the checks a mixed zone leaves
+    /// unsettled included: each run of zones to read at once, where
+    /// [`class_runs`](Self::class_runs) joins mixed zones whatever they
+    /// leave unsettled.
+    pub(crate) fn runs_in_order(&self, rows: Range<u64>) -> Vec<(ZoneClass, Range<u64>)> {
+        let mut runs: Vec<(ZoneClass, Range<u64>)> = Vec::new();
+        for ZonePart { zone, rows } in self.parts(rows) {
+            let class = self.class(zone);
+            match runs.last_mut() {
+                Some((last, joined)) if *last == class && joined.end == rows.start => {
+                    joined.end = rows.end
+                }
+                _ => runs.push((class, rows)),
+            }
+        }
+        runs
     }
 
     /// The parts of `rows` ([`parts`](Self::parts)) by their zones'
