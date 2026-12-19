@@ -26,6 +26,7 @@ use crate::store::indexes::lazy_ids::NarrowedRun;
 use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
+use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
 use vortex_rdf_encoded_search::SortedProbe;
 
@@ -134,6 +135,17 @@ impl InMemoryServePlan {
         match &self.span {
             PlanSpan::Known(span) => Ok(span),
             PlanSpan::Checked(checked) => checked.served_span(),
+        }
+    }
+
+    /// The most rows the view may hold, known without reading: its span's,
+    /// or, while the run's graph check is pending, the run's width.
+    pub(crate) fn rows_at_most(&self) -> usize {
+        match &self.span {
+            PlanSpan::Known(span) => span.len(),
+            PlanSpan::Checked(checked) => checked
+                .found_span()
+                .map_or((self.run.end - self.run.start) as usize, ServedSpan::len),
         }
     }
 
@@ -259,6 +271,67 @@ impl InMemoryServePlan {
             positions: kept_buffer(positions, offered),
             rids,
         }))
+    }
+
+    /// The first `reach` of the view's rows whose code in every one of
+    /// `columns` is admitted (`admits` takes the column's index among them
+    /// and the code), in the component's order, beside how many rows were
+    /// tested: what a window or capped count of a view keeps wait on keeps.
+    /// The view's rows are tested in windows that grow from a zone's rows
+    /// ([`growing_windows`]), stopping at the one that brings `reach`, each
+    /// read through the component's probes ([`kept_in_piece`]); the kept
+    /// rows' base row ids are read at those rows alone
+    /// ([`ComponentRun::ids_at_positions`]), kept rows carrying theirs.
+    /// `None` where no probe reads one of the columns.
+    pub(crate) fn rows_admitted_reaching(
+        &self,
+        columns: &[&str],
+        admits: impl Fn(usize, TermCode) -> bool,
+        reach: usize,
+    ) -> Result<Option<(ServedRows, usize)>> {
+        let Some(probes) = columns
+            .iter()
+            .map(|&column| self.component_probe(column))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let span = self.span()?;
+        let listed = match span.rows() {
+            SpanRows::Listed(kept) => Some(&kept.rids),
+            SpanRows::Runs(_) => None,
+        };
+        let (mut positions, mut rids) = (Vec::new(), Vec::new());
+        let mut scratch = PieceScratch::default();
+        let mut tested = 0;
+        for window in growing_windows(span.len()) {
+            let rows = PointRows::of(&span.read(window.clone()));
+            tested += rows.len();
+            kept_in_piece(&rows, &probes, &admits, &mut scratch);
+            for &k in &scratch.kept {
+                positions.push(rows.position(k));
+                if let Some(listed) = listed {
+                    rids.push(listed[window.start + k]);
+                }
+            }
+            if positions.len() >= reach {
+                break;
+            }
+        }
+        positions.truncate(reach);
+        let rids = match listed {
+            Some(_) => {
+                rids.truncate(reach);
+                Buffer::from(rids)
+            }
+            None => self.ids.ids_at_positions(
+                self.run.start,
+                self.component_probe(COL_RID),
+                &positions,
+            )?,
+        };
+        let positions = Buffer::from(positions);
+        Ok(Some((ServedRows { positions, rids }, tested)))
     }
 
     /// The view's rows where `holds` holds, in the component's order: what a
@@ -571,6 +644,65 @@ fn codes_in_pieces(
         for (k, &code) in codes.iter().enumerate() {
             each(window.start + k, rows.position(k), code);
         }
+    }
+}
+
+/// Rows `0..len` of a view in windows that grow from a zone's rows
+/// ([`growing_pieces`]), each at most [`PASS_PIECE_ROWS`]: a pass that stops
+/// at a read's reach reads about as many rows as it keeps, and a long one
+/// reads its codes in bounded buffers.
+fn growing_windows(len: usize) -> impl Iterator<Item = Range<usize>> {
+    let whole = std::iter::once(0..len as u64);
+    growing_pieces(whole, FIRST_PIECE_ROWS as u64).flat_map(|(_, piece)| {
+        let start = piece.start as usize;
+        batch_ranges((piece.end - piece.start) as usize, PASS_PIECE_ROWS)
+            .map(move |window| start + window.start..start + window.end)
+    })
+}
+
+/// The buffers a keep's pass reuses from piece to piece
+/// ([`kept_in_piece`]).
+#[derive(Default)]
+struct PieceScratch {
+    /// A column's codes at the rows read.
+    codes: Vec<u64>,
+    /// The piece's rows kept, as indices among its rows, in order.
+    kept: Vec<usize>,
+    /// The kept rows' positions in the component.
+    at: Vec<usize>,
+}
+
+/// The rows of `rows` (a piece of a view's) whose code in the column of
+/// every one of `probes` `admits` (the column's index, the code), into
+/// `scratch.kept` as indices among `rows`, in order: the first column read
+/// at every row ([`PointRows::read`]), each later one at the rows still
+/// kept, in one batched read.
+fn kept_in_piece(
+    rows: &PointRows,
+    probes: &[&SortedProbe<'_>],
+    admits: &impl Fn(usize, TermCode) -> bool,
+    scratch: &mut PieceScratch,
+) {
+    let PieceScratch { codes, kept, at } = scratch;
+    kept.clear();
+    let Some((first, rest)) = probes.split_first() else {
+        kept.extend(0..rows.len());
+        return;
+    };
+    codes.resize(rows.len(), 0);
+    rows.read(first, codes);
+    observe!(ServedPassRead(codes.len()));
+    kept.extend((0..rows.len()).filter(|&k| admits(0, codes[k])));
+    for (i, probe) in rest.iter().enumerate() {
+        if kept.is_empty() {
+            break;
+        }
+        at.clear();
+        at.extend(kept.iter().map(|&k| rows.position(k) as usize));
+        codes.resize(at.len(), 0);
+        probe.read_at(at, codes);
+        let mut codes = codes.iter();
+        kept.retain(|_| codes.next().is_some_and(|&code| admits(i + 1, code)));
     }
 }
 

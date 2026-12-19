@@ -1,0 +1,617 @@
+//! A served view's keep that only a pass over its rows answers: on a view a
+//! by-copy index serves, a keep on a column its run sorts behind another
+//! (the graph or the subject of `?p??` on `index:posg`), or a set too large
+//! for a lookup to cost less than the pass. The keep waits on the view, as
+//! an unserved view's does (`pending_keeps.rs`), and a window or capped
+//! count runs it in the index's order only as far as it reaches; a lookup
+//! runs when called. Every read gives the rows the keeps admit, in the
+//! index's order, in every residency, over a whole run and over a run bound
+//! to a graph.
+
+use super::kept_passes::admitted;
+use super::*;
+use crate::store::scan::pieces::FIRST_PIECE_ROWS;
+use crate::zone_stats::zone_map::ZONE_ROWS;
+use crate::{Keep, Probe, QuadColumn};
+
+/// The rows of the `p0` run: four zones and a half.
+const RUN: usize = 4 * ZONE_ROWS + ZONE_ROWS / 2;
+
+/// The graphs the quads cycle through: the default graph and `g1` to `g3`.
+fn graphs() -> Vec<GraphName> {
+    let mut graphs = vec![GraphName::DefaultGraph];
+    graphs.extend((1..=3).map(|k| GraphName::NamedNode(iri(&format!("g{k}")))));
+    graphs
+}
+
+/// `3 * RUN` quads `s{i:06} p{i % 3} "o{i % 11}"` cycling through
+/// [`graphs`]: `p0` holds every third row, in all four graphs, its eleven
+/// objects in turn, so `index:posg` orders its run by object first, not by
+/// subject as the base does.
+fn served_quads() -> Vec<Quad> {
+    graph_modular_quads(3 * RUN, 6, 3, 11, &graphs())
+}
+
+/// [`served_quads`]' by-copy Dictionary stores, beside their names: built
+/// in memory, and its file read into memory and read off the file. The file
+/// is written once per process. Keep the `TempDir` alive while the stores
+/// are used.
+async fn served_keep_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRdfStore)>) {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = cached_store_bytes(&BYTES, || async {
+        let (_dir, path) = write_store_file(
+            served_quads(),
+            LayoutStrategy::Dictionary,
+            IndexConfig::Copy.types(),
+        )
+        .await;
+        std::fs::read(&path).unwrap()
+    })
+    .await;
+    let (dir, path) = temp_store_file(bytes);
+    let built = built_store(
+        served_quads(),
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let stores = vec![
+        ("built in memory", built),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    (dir, stores)
+}
+
+/// The views the cases keep, each matched afresh so nothing is checked,
+/// located or read before it.
+#[derive(Clone, Copy, Debug)]
+enum Run {
+    /// `(? p0 ? ?)`: the whole run.
+    Whole,
+    /// `(? p0 ? g1)`: the run's rows in `g1`, its graph checked (in memory)
+    /// or filtered (on file) only as a read needs.
+    InG1,
+}
+
+impl Run {
+    const ALL: [Run; 2] = [Run::Whole, Run::InG1];
+
+    /// This run of `store`, matched afresh.
+    async fn view(self, store: &VortexRdfStore) -> VortexRdfStore {
+        let graph = match self {
+            Run::Whole => None,
+            Run::InG1 => Some(GraphName::NamedNode(iri("g1"))),
+        };
+        matched_view(store, None, Some(&iri("p0")), None, graph.as_ref()).await
+    }
+
+    /// This run's rows in `store`, in the index's order: those of a view
+    /// matched for them alone.
+    async fn rows(self, store: &VortexRdfStore) -> Vec<[TermCode; 4]> {
+        row_list(&self.view(store).await).await
+    }
+}
+
+/// The subjects of `rows`, each once, ascending.
+fn subjects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
+    let subjects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[0]).collect();
+    subjects.into_iter().collect()
+}
+
+/// The keeps of `run`'s `rows` (in the index's order) that only a pass
+/// answers, each beside its name: on the whole run, two of its graphs; on
+/// either, a subject range, 200 subjects (more than a location of the run's
+/// rows costs less than the pass for: 200 × 256 > RUN + 8,192), and two
+/// passes.
+fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
+    let subjects = subjects_of(rows);
+    let range = (
+        QuadColumn::S,
+        Keep::range(subjects[subjects.len() / 8]..subjects[subjects.len() * 5 / 8]),
+    );
+    let many = (
+        QuadColumn::S,
+        Keep::set(
+            subjects
+                .iter()
+                .step_by(subjects.len() / 200)
+                .take(200)
+                .copied(),
+        ),
+    );
+    match run {
+        Run::Whole => {
+            let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
+            vec![
+                ("two graphs", vec![graphs.clone()]),
+                ("a subject range", vec![range.clone()]),
+                ("200 subjects", vec![many]),
+                ("two passes", vec![graphs, range]),
+            ]
+        }
+        Run::InG1 => vec![
+            ("a subject range", vec![range.clone()]),
+            ("200 subjects", vec![many.clone()]),
+            ("two passes", vec![range, many]),
+        ],
+    }
+}
+
+/// Whether `event` is work on a view's rows: a keep's pass, whole or
+/// bounded, a waiting keep run, an unlocated file run located or read, or
+/// an in-memory run's graph checked.
+fn reads_rows(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ServedKeepPass(_)
+            | Event::ServedKeepReached { .. }
+            | Event::ServedPassRead(_)
+            | Event::PendingKeepsRun(_)
+            | Event::ServedRunLocated
+            | Event::ServedRunPiece(_)
+            | Event::ComponentChecked(_)
+    )
+}
+
+/// The bounded keep passes `rec` saw: each one's rows tested and kept.
+fn reached(rec: &Recorder) -> Vec<(usize, usize)> {
+    rec.picked(|e| match e {
+        Event::ServedKeepReached { tested, kept } => Some((*tested, *kept)),
+        _ => None,
+    })
+}
+
+/// Rows `offset..offset + limit` of `rows`, clamped to them.
+fn slice_of(rows: &[[TermCode; 4]], offset: usize, limit: usize) -> Vec<[TermCode; 4]> {
+    let start = offset.min(rows.len());
+    rows[start..offset.saturating_add(limit).min(rows.len())].to_vec()
+}
+
+/// A served view's keep that only a pass answers waits: none of the view's
+/// rows is tested, its graph checked or its run located, and the view
+/// stays served; its rows, once read, are those the keeps admit, in the
+/// index's order.
+#[tokio::test]
+async fn a_served_pass_keep_waits() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        for run in Run::ALL {
+            let rows = run.rows(store).await;
+            for (case, keeps) in pass_cases(run, &rows) {
+                let what = format!("{residency}, {run:?}, {case}");
+                let view = run.view(store).await;
+                let rec = Recorder::start();
+                let kept = view.keep_many(&keeps).await.unwrap();
+                assert_eq!(rec.count(&Event::KeepPending), keeps.len(), "{what}");
+                assert_eq!(rec.count_where(reads_rows), 0, "{what}: no row read");
+                assert_eq!(served_component(&kept), Some("index:posg"), "{what}");
+                assert_eq!(row_list(&kept).await, admitted(&rows, &keeps), "{what}");
+            }
+        }
+    }
+}
+
+/// A served view's keep a lookup answers runs when called: a pinned code,
+/// a search of the column the run is sorted by, and a few subjects located
+/// in the base, which reads them in base order.
+#[tokio::test]
+async fn served_lookups_run_when_called() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+
+        let rec = Recorder::start();
+        let pinned = Run::Whole
+            .view(store)
+            .await
+            .keep(QuadColumn::P, &Keep::set([rows[0][1]]))
+            .await
+            .unwrap();
+        assert_eq!(rec.count(&Event::ServedKeepPinned), 1, "{residency}");
+        assert_eq!(rec.count(&Event::KeepPending), 0, "{residency}");
+        assert_eq!(row_list(&pinned).await, rows, "{residency}: pinned");
+
+        let objects = vec![(
+            QuadColumn::O,
+            Keep::set([rows[0][2], rows[rows.len() - 1][2]]),
+        )];
+        let rec = Recorder::start();
+        let searched = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&objects)
+            .await
+            .unwrap();
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::ServedKeepSearched(_))),
+            1,
+            "{residency}"
+        );
+        assert_eq!(rec.count(&Event::KeepPending), 0, "{residency}");
+        assert_eq!(
+            row_list(&searched).await,
+            admitted(&rows, &objects),
+            "{residency}: searched"
+        );
+
+        let subjects = subjects_of(&rows);
+        let few = vec![(
+            QuadColumn::S,
+            Keep::set([subjects[3], subjects[500], subjects[9_000]]),
+        )];
+        let rec = Recorder::start();
+        let located = Run::Whole.view(store).await.keep_many(&few).await.unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), 0, "{residency}");
+        assert_eq!(served_component(&located), None, "{residency}: located");
+        assert_eq!(
+            row_list(&located).await,
+            admitted(&base_rows, &few),
+            "{residency}: located, in base order"
+        );
+    }
+}
+
+/// A subject set kept behind a waiting pass waits too, though it would be
+/// located in the base were it first: run as called, the pass narrows the
+/// view first, and a narrowed view's subject set is passed, so its rows
+/// stay in the index's order.
+#[tokio::test]
+async fn a_subject_set_kept_behind_a_waiting_pass_waits_too() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+        // The first object's first and last rows and the last object's first:
+        // in the index's order not by subject.
+        let last_object = rows[rows.len() - 1][2];
+        let first_of_last = rows.iter().position(|r| r[2] == last_object).unwrap();
+        let first_object_end = rows.iter().position(|r| r[2] != rows[0][2]).unwrap();
+        let three = Keep::set([
+            rows[0][0],
+            rows[first_object_end - 1][0],
+            rows[first_of_last][0],
+        ]);
+        let keeps = vec![
+            (QuadColumn::G, Keep::range(0..TermCode::MAX)),
+            (QuadColumn::S, three),
+        ];
+        let want = admitted(&rows, &keeps);
+        assert_ne!(
+            want,
+            admitted(&base_rows, &keeps),
+            "{residency}: the index's order is not base order"
+        );
+        let rec = Recorder::start();
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), 2, "{residency}");
+        assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
+        assert_eq!(row_list(&kept).await, want, "{residency}");
+    }
+}
+
+/// A search kept behind a waiting pass runs when called, over the view's
+/// whole run, and the pass waits on over the rows it kept: a read tests
+/// those alone, and gives the rows the keeps admit, in the index's order.
+#[tokio::test]
+async fn a_search_kept_behind_a_waiting_pass_runs_when_called() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let object = rows[0][2];
+        let keeps = vec![
+            (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]])),
+            (QuadColumn::O, Keep::set([object])),
+        ];
+        let searched = rows.iter().filter(|r| r[2] == object).count();
+        assert!(searched < rows.len(), "{residency}: one object's rows");
+        let rec = Recorder::start();
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let searches = rec.picked(|e| match e {
+            Event::ServedKeepSearched(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(searches, vec![searched], "{residency}: searched the run");
+        assert_eq!(rec.count(&Event::KeepPending), 1, "{residency}");
+        assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
+        let rec = Recorder::start();
+        assert_eq!(
+            row_list(&kept).await,
+            admitted(&rows, &keeps),
+            "{residency}"
+        );
+        let passes = rec.picked(|e| match e {
+            Event::ServedKeepPass(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(passes, vec![searched], "{residency}: the searched rows");
+    }
+}
+
+/// `6,000` quads of [`served_quads`]' shape built in memory by copy, the
+/// graphs of `index:posg` recoded in an encoding no probe reads (pcodec),
+/// as [`pco_coded_build`] recodes a base column: a pass over the `p0` run's
+/// graphs has no probe to read them through.
+async fn unprobed_graph_store() -> VortexRdfStore {
+    use crate::store::indexes::IndexComponent;
+    use vortex::encodings::pco::Pco;
+    use vortex_array::arrays::struct_::StructArrayExt as _;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::{IntoArray as _, VortexSessionExecute as _};
+
+    let mut built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(graph_modular_quads(6_000, 6, 3, 11, &graphs())),
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await
+    .unwrap();
+    let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
+    for component in &mut built.components {
+        if component.identity.name != "index:posg" {
+            continue;
+        }
+        let rows = component.rows().unwrap();
+        let names = rows.names().clone();
+        let children: Vec<vortex_array::ArrayRef> = names
+            .iter()
+            .map(|name| {
+                let child = rows.unmasked_field_by_name(name.as_ref()).unwrap().clone();
+                if name.as_ref() != QuadColumn::G.name() {
+                    return child;
+                }
+                let codes = child.execute::<PrimitiveArray>(&mut ctx).unwrap();
+                Pco::from_primitive(codes.as_view(), 3, 0, &mut ctx)
+                    .unwrap()
+                    .into_array()
+            })
+            .collect();
+        let recoded = StructArray::try_new(
+            names,
+            children,
+            rows.len(),
+            vortex_array::validity::Validity::NonNullable,
+        )
+        .unwrap();
+        *component = IndexComponent::built(component.identity, recoded);
+    }
+    VortexRdfStore::from_built(built).unwrap()
+}
+
+/// A keep on a column no probe of the serving component reads (the graphs
+/// of [`unprobed_graph_store`]'s `index:posg`) runs when called, the keeps
+/// waiting before it with it: no pass could read that column, so it is kept
+/// as an unserved view's keep is, in base order. A keep on another column
+/// still waits, and a probe's window over the view keeps the graphs the
+/// same way.
+#[tokio::test]
+async fn a_keep_on_a_column_no_probe_reads_runs_when_called() {
+    let store = unprobed_graph_store().await;
+    let view = Run::Whole.view(&store).await;
+    assert_eq!(served_component(&view), Some("index:posg"));
+    let rows = row_list(&view).await;
+    let base_rows = base_ordered_codes(&view).await;
+    let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
+    let subjects = subjects_of(&rows);
+    let range = (QuadColumn::S, Keep::range(subjects[10]..subjects[1_000]));
+    for (shape, keeps) in [
+        ("the graphs", vec![graphs.clone()]),
+        (
+            "the graphs behind a waiting range",
+            vec![range.clone(), graphs.clone()],
+        ),
+    ] {
+        let rec = Recorder::start();
+        let kept = Run::Whole
+            .view(&store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), keeps.len() - 1, "{shape}");
+        assert_eq!(served_component(&kept), None, "{shape}: unserved");
+        let rec = Recorder::start();
+        assert_eq!(
+            row_list(&kept).await,
+            admitted(&base_rows, &keeps),
+            "{shape}"
+        );
+        let runs = rec.count_where(|e| matches!(e, Event::PendingKeepsRun(_)));
+        assert_eq!(runs, 0, "{shape}: none waits");
+    }
+    let rec = Recorder::start();
+    let range = vec![range];
+    let waiting = view.keep_many(&range).await.unwrap();
+    assert_eq!(rec.count(&Event::KeepPending), 1, "a subject range waits");
+    assert_eq!(row_list(&waiting).await, admitted(&rows, &range));
+    let probe = Probe::new(None, None, None, None)
+        .keep(graphs.0, graphs.1.clone())
+        .window(0, Some(10));
+    let expected = admitted(&base_rows, &[graphs]);
+    assert_eq!(probe_rows(&view, &probe).await, expected[..10], "a probe");
+}
+
+/// A window of a served view a pass keep waits on tests the view's rows in
+/// the index's order only up to its last row: ten rows, in its first piece.
+/// A window past the kept rows tests every row, and its rows are the keeps'
+/// run, which no later read runs again.
+#[tokio::test]
+async fn a_window_of_a_kept_served_view_tests_only_its_first_piece() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let keeps = vec![(QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]))];
+        let expected = admitted(&rows, &keeps);
+        let n = expected.len();
+        assert!(n > FIRST_PIECE_ROWS, "{residency}: {n} kept rows");
+
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let rec = Recorder::start();
+        let window = kept.window(0, 10).await.unwrap();
+        let passes = reached(&rec);
+        assert_eq!(passes.len(), 1, "{residency}: {passes:?}");
+        let (tested, kept_rows) = passes[0];
+        assert!(
+            tested <= FIRST_PIECE_ROWS,
+            "{residency}: {tested} rows tested"
+        );
+        assert_eq!(kept_rows, 10, "{residency}");
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::PendingKeepsRun(_) | Event::ServedKeepPass(_))),
+            0,
+            "{residency}: the keeps not run whole"
+        );
+        assert_eq!(served_component(&window), Some("index:posg"), "{residency}");
+        assert_eq!(row_list(&window).await, expected[..10], "{residency}");
+
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let window = kept.window(30, 10).await.unwrap();
+        assert_eq!(row_list(&window).await, expected[30..40], "{residency}");
+
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let window = kept.window(n - 5, 10).await.unwrap();
+        assert_eq!(row_list(&window).await, expected[n - 5..], "{residency}");
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), n, "{residency}");
+        assert_eq!(
+            rec.count_where(reads_rows),
+            0,
+            "{residency}: the pass that tested every row is the keeps' run"
+        );
+    }
+}
+
+/// A capped count of a served view a pass keep waits on tests its rows only
+/// until it reaches its cap; a cap past the kept rows counts them all.
+#[tokio::test]
+async fn a_capped_count_of_a_kept_served_view_stops_at_its_cap() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let keeps = vec![(QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]))];
+        let n = admitted(&rows, &keeps).len();
+
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let rec = Recorder::start();
+        assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{residency}");
+        let passes = reached(&rec);
+        assert_eq!(passes.len(), 1, "{residency}: {passes:?}");
+        assert!(passes[0].0 <= FIRST_PIECE_ROWS, "{residency}: {passes:?}");
+
+        let kept = Run::Whole
+            .view(store)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        assert_eq!(kept.size_capped(n + 1).await.unwrap(), n, "{residency}");
+    }
+}
+
+/// Windows and capped counts of a served view pass keeps wait on answer as
+/// slices and counts of its kept rows, each read a fresh kept view's first:
+/// in every residency, over the whole run and over its rows in one graph,
+/// for every pass case.
+#[tokio::test]
+async fn windows_and_counts_of_kept_served_views_answer_as_slices() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        for run in Run::ALL {
+            let rows = run.rows(store).await;
+            for (case, keeps) in pass_cases(run, &rows) {
+                let what = format!("{residency}, {run:?}, {case}");
+                let expected = admitted(&rows, &keeps);
+                let n = expected.len();
+                let windows = [
+                    (0, 10),
+                    (25, 40),
+                    (n.saturating_sub(3), 10),
+                    (0, usize::MAX),
+                ];
+                for (offset, limit) in windows {
+                    let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
+                    let window = kept.window(offset, limit).await.unwrap();
+                    let want = slice_of(&expected, offset, limit);
+                    let got = if window.size().await.unwrap() == 0 {
+                        vec![]
+                    } else {
+                        assert_eq!(
+                            served_component(&window),
+                            Some("index:posg"),
+                            "{what}: window({offset}, {limit})"
+                        );
+                        row_list(&window).await
+                    };
+                    assert_eq!(got, want, "{what}: window({offset}, {limit})");
+                }
+                for (cap, want) in [(7, n.min(7)), (n + 1, n)] {
+                    let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
+                    assert_eq!(
+                        kept.size_capped(cap).await.unwrap(),
+                        want,
+                        "{what}: size_capped({cap})"
+                    );
+                }
+                let kept = run.view(store).await.keep_many(&keeps).await.unwrap();
+                assert_eq!(kept.size().await.unwrap(), n, "{what}: size");
+            }
+        }
+    }
+}
+
+/// A probe over a served view whose keeps only a pass answers tests the
+/// view's rows only up to its window's last row, as a window of the kept
+/// view does.
+#[tokio::test]
+async fn a_probe_over_a_served_view_stops_its_keep_pass() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let graphs = Keep::set([rows[0][3], rows[1][3]]);
+        let expected = admitted(&rows, &[(QuadColumn::G, graphs.clone())]);
+        let probe = Probe::new(None, None, None, None)
+            .keep(QuadColumn::G, graphs)
+            .window(0, Some(10));
+        let view = Run::Whole.view(store).await;
+        let rec = Recorder::start();
+        let got = probe_rows(&view, &probe).await;
+        let passes = reached(&rec);
+        assert_eq!(passes.len(), 1, "{residency}: {passes:?}");
+        assert!(passes[0].0 <= FIRST_PIECE_ROWS, "{residency}: {passes:?}");
+        assert_eq!(got, expected[..10], "{residency}");
+    }
+}

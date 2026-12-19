@@ -316,6 +316,22 @@ impl FileServePlan {
             .or_else(|| self.run.clone().map(ServedSpan::Range))
     }
 
+    /// The most rows the view may hold, known without reading: its
+    /// [`span`](Self::span)'s, an unlocated run's once a narrowing located
+    /// it, else its bound's ([`run_bound`](Self::run_bound)).
+    pub(crate) fn rows_at_most(&self) -> usize {
+        match self.span() {
+            Some(span) => span.len(),
+            None => match self.cells.located.get() {
+                Some(located) => located.len(),
+                None => {
+                    let bound = self.run_bound();
+                    (bound.end - bound.start) as usize
+                }
+            },
+        }
+    }
+
     /// What a narrowing cuts: [`span`](Self::span), or an unlocated run
     /// located on the first call and kept for every clone of the plan. The
     /// run's rows are read once by row index, over its bound
@@ -509,6 +525,52 @@ impl FileServePlan {
         Ok(ServedRows::collect(tested, rows.len(), |(row, &code)| {
             admits(code).then_some(row)
         }))
+    }
+
+    /// The first `reach` of the view's rows whose code in every one of
+    /// `columns` is admitted (`admits` takes the column's index among them
+    /// and the code), in the child's order, beside how many rows were
+    /// tested: what a window or capped count of a view keeps wait on keeps.
+    /// The rows of the view's span ([`located_span`](Self::located_span))
+    /// are read in pieces that grow from a zone's rows ([`growing_pieces`]),
+    /// their columns read as [`span_columns`](Self::span_columns) reads
+    /// them, stopping at the piece that brings `reach`.
+    pub(crate) async fn kept_rows_reaching(
+        &self,
+        file: &NativeStoreFile,
+        columns: &[&'static str],
+        admits: impl Fn(usize, TermCode) -> bool,
+        reach: usize,
+    ) -> Result<(ServedRows, usize)> {
+        let span = self.located_span().await?;
+        let (mut positions, mut rids) = (Vec::new(), Vec::new());
+        let mut tested = 0;
+        for (_, piece) in growing_pieces(
+            std::iter::once(0..span.len() as u64),
+            FIRST_PIECE_ROWS as u64,
+        ) {
+            let piece = span.slice(piece.start as usize..piece.end as usize);
+            let (rows, read) = self.span_columns(file, &piece, columns).await?;
+            let codes = extract_codes(read, columns)?;
+            tested += rows.len();
+            for (k, (position, rid)) in rows.positions_and_rids().enumerate() {
+                if codes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, column)| admits(i, column[k]))
+                {
+                    positions.push(position);
+                    rids.push(rid);
+                }
+            }
+            if positions.len() >= reach {
+                break;
+            }
+        }
+        positions.truncate(reach);
+        rids.truncate(reach);
+        let (positions, rids) = (Buffer::from(positions), Buffer::from(rids));
+        Ok((ServedRows { positions, rids }, tested))
     }
 
     /// The view's rows where `holds` holds, in the child's order: what a

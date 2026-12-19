@@ -320,10 +320,6 @@ impl VortexRdfStore {
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
-        // A served view's keep is resolved when called.
-        if Served::of(&self.quads).is_some() {
-            return self.keep_now(column, keep).await;
-        }
         // Waiting keeps a read has run over every row: keep their run.
         if let Some(run) = self.resolved_if_run() {
             return Box::pin(run.keep(column, keep)).await;
@@ -335,10 +331,16 @@ impl VortexRdfStore {
         if let Some(kept) = unkept.located_keep(column, keep).await? {
             return Ok(self.carrying_pending_keeps(kept));
         }
-        match unkept.keep_without_pass(column, keep).await? {
-            Some(kept) => Ok(self.carrying_pending_keeps(kept)),
-            None => Ok(self.with_pending_keep(column, keep)),
+        let first = !self.has_pending_keeps();
+        if let Some(kept) = unkept.keep_without_pass(column, keep, first).await? {
+            return Ok(self.carrying_pending_keeps(kept));
         }
+        // A served pass in memory reads the column through a probe of the
+        // component: a column none reads is kept now, on the keeps' run.
+        if Served::of(&self.quads).is_some_and(|served| !served.passes(column)) {
+            return self.resolved().await?.keep_now(column, keep).await;
+        }
+        Ok(self.with_pending_keep(column, keep))
     }
 
     /// [`keep`](Self::keep) for several columns at once, applied in the order
@@ -405,7 +407,7 @@ impl VortexRdfStore {
         keeps: &[(QuadColumn, Keep)],
         reach: usize,
     ) -> Result<Self> {
-        if reach == usize::MAX || Served::of(&self.quads).is_some() {
+        if reach == usize::MAX {
             return self.keep_many_now(keeps).await;
         }
         self.ensure_code_view("keep")?;
@@ -419,7 +421,10 @@ impl VortexRdfStore {
             if keep.is_empty() {
                 return Ok(self.empty_view());
             }
-            match view.keep_without_pass(*column, keep).await? {
+            match view
+                .keep_without_pass(*column, keep, passes.is_empty())
+                .await?
+            {
                 Some(kept) => view = kept,
                 None => passes.push((*column, keep)),
             }
@@ -430,10 +435,22 @@ impl VortexRdfStore {
         view.passed(&passes, reach).await
     }
 
-    /// The keep of this unserved view where no pass over its rows answers it:
-    /// searched or located in the sorted base, or on file read point by
-    /// point at a small selection. `None` where only a pass answers it.
-    async fn keep_without_pass(&self, column: QuadColumn, keep: &Keep) -> Result<Option<Self>> {
+    /// The keep of this view where no pass over its rows answers it: a
+    /// served view's pinned code, a search of its run, or, `first` (no keep
+    /// a pass answers before it), its subjects located in the base
+    /// ([`served_keep_without_pass`](Self::served_keep_without_pass)); an
+    /// unserved view's searched or located in the sorted base, or on file
+    /// read point by point at a small selection. `None` where only a pass
+    /// answers it.
+    async fn keep_without_pass(
+        &self,
+        column: QuadColumn,
+        keep: &Keep,
+        first: bool,
+    ) -> Result<Option<Self>> {
+        if Served::of(&self.quads).is_some() {
+            return self.served_keep_without_pass(column, keep, first).await;
+        }
         match &self.quads.backend {
             Backend::InMemory(memory) => {
                 self.keep_without_pass_in_memory(memory, column, keep).await
@@ -443,10 +460,25 @@ impl VortexRdfStore {
         }
     }
 
-    /// The rows of this unserved view that every keep of `passes` admits, by
-    /// one pass over them in base order that stops once `reach` are kept:
-    /// the first `reach` of them, every one for `usize::MAX`.
+    /// The rows of this view that every keep of `passes` admits, by one pass
+    /// over them that stops once `reach` are kept: the first `reach` of
+    /// them, every one for `usize::MAX`. A served view's are passed in the
+    /// index's order and stay served
+    /// ([`served_passed`](Self::served_passed)); where an in-memory column
+    /// has no probe for that pass, its keeps run over every row, in order,
+    /// as [`keep_now`](Self::keep_now) runs them. Any other view's are
+    /// passed in base order.
     async fn passed(&self, passes: &[(QuadColumn, &Keep)], reach: usize) -> Result<Self> {
+        if Served::of(&self.quads).is_some() {
+            if let Some(kept) = self.served_passed(passes, reach).await? {
+                return Ok(kept);
+            }
+            let mut view = self.clone();
+            for (column, keep) in passes {
+                view = view.keep_now(*column, keep).await?;
+            }
+            return Ok(view);
+        }
         match &self.quads.backend {
             Backend::InMemory(memory) => self.passed_in_memory(memory, passes, reach),
             #[cfg(feature = "file-io")]

@@ -191,6 +191,10 @@ pub(crate) enum Event {
     /// codes at once off the index component, through the kept column's
     /// probe: one piece of the rows it tests.
     ServedPassRead(usize),
+    /// A served view's keep pass stopped by a window or capped count: it
+    /// tested this many of the view's rows, in the index's order, and kept
+    /// this many, at most the read's reach.
+    ServedKeepReached { tested: usize, kept: usize },
     /// An unserved view's keep that only a pass over its rows answers, left
     /// waiting on the view for its first read.
     KeepPending,

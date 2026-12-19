@@ -359,6 +359,12 @@ impl CheckedRun {
         Ok(self.served.get_or_init(|| span))
     }
 
+    /// The matches' served span, once a read has found it
+    /// ([`served_span`](Self::served_span)).
+    pub(crate) fn found_span(&self) -> Option<&ServedSpan> {
+        self.served.get()
+    }
+
     /// The matches `offset..offset + limit`, in the component's order, as
     /// the span a served window covers: cut from the served span when it is
     /// found, else read from the zones the window spans

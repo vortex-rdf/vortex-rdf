@@ -115,6 +115,27 @@ impl<'a> Served<'a> {
         }
     }
 
+    /// The most rows the view may hold, known without reading (the plans'
+    /// `rows_at_most`): what a lookup's cost is weighed against before the
+    /// view's rows are found.
+    fn rows_at_most(&self) -> usize {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.rows_at_most(),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.rows_at_most(),
+        }
+    }
+
+    /// Whether a pass over the view's rows reads `column`: on file always,
+    /// in memory where a probe of the component reads it.
+    pub(in crate::store::query) fn passes(&self, column: QuadColumn) -> bool {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.component_probe(column.name()).is_some(),
+            #[cfg(feature = "file-io")]
+            Backend::File { .. } => true,
+        }
+    }
+
     /// The rows of the index the view covers: in memory, a run's pending
     /// graph check run first ([`InMemoryServePlan::span`]); on file, an
     /// unlocated run located first, read once by row index
@@ -178,6 +199,31 @@ impl<'a> Served<'a> {
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => plan
                 .kept_rows(&base.file, column.name(), admits)
+                .await
+                .map(Some),
+        }
+    }
+
+    /// The first `reach` of the view's rows whose code in every one of
+    /// `columns` is admitted (`admits` takes the column's index among them
+    /// and the code), in the index's order, beside how many rows were
+    /// tested: in memory a piece of the rows at a time through the
+    /// component's probes
+    /// ([`rows_admitted_reaching`](InMemoryServePlan::rows_admitted_reaching)),
+    /// on file the run's rows in growing pieces
+    /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching)). `None`
+    /// for an in-memory column no probe reads.
+    async fn admitted_reaching(
+        &self,
+        columns: &[&'static str],
+        admits: impl Fn(usize, TermCode) -> bool,
+        reach: usize,
+    ) -> Result<Option<(ServedRows, usize)>> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.rows_admitted_reaching(columns, admits, reach),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => plan
+                .kept_rows_reaching(&base.file, columns, admits, reach)
                 .await
                 .map(Some),
         }
