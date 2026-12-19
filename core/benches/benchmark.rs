@@ -1704,9 +1704,10 @@ served_reads!(
 // One parameterized group, its cells listed and documented in `located/`: a
 // checked run's code reads (`countCodes`, `matchCodes`, `matchCodeChunks`),
 // by copy or by reference, which a located run answers on a mapped file and
-// on the file loaded in memory alike; and a graph-bound general match's
-// counts, rows and middle page over zones that each hold a few graphs, or one
-// graph whole.
+// on the file loaded in memory alike; the count of a by-copy run's view, its
+// graph left to the serve plan, on a mapped file; and a graph-bound general
+// match's counts, rows and middle page over zones that each hold a few
+// graphs, or one graph whole.
 // ══════════════════════════════════════════════════════════════════════════
 
 #[divan::bench(args = located::cells(), sample_count = QUERY_SAMPLES)]

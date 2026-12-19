@@ -618,7 +618,7 @@ impl VortexRdfStore {
     /// run. `None` without a plan, or when the plan's run is unlocated.
     pub(crate) fn debug_serve_row_range(&self) -> Option<Range<u64>> {
         use crate::store::indexes::ServedSpan;
-        match self.quads.file()?.serve.as_ref()?.span()? {
+        match self.quads.file_plan()?.span()? {
             ServedSpan::Range(range) => Some(range),
             ServedSpan::Runs(_) | ServedSpan::Kept(_) => None,
         }

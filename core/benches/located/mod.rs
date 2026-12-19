@@ -33,7 +33,10 @@
 //!
 //! Their reads are an engine's, paging through a match: the count, the first
 //! page, a page from the middle of the matches, and every match streamed a
-//! page at a time.
+//! page at a time. `copy_pg` is also counted on the mapped file through
+//! `match_pattern` (`size`): the view `index:posg` serves, its graph left to
+//! the plan, which counts the graph column inside the `type` run and reads no
+//! row id.
 //!
 //! **Graph-bound general matches** (`scattered_*`, `whole_*`) are read
 //! through `match_pattern`: no index serves them, so on a file the general
@@ -418,8 +421,8 @@ impl fmt::Debug for Cell {
 }
 
 /// The located cells: each checked run's four code reads, mapped by copy
-/// and by reference and loaded in memory, and the general matches' counts,
-/// rows and middle page.
+/// and by reference and loaded in memory, the served count of `copy_pg` on
+/// the mapped file, and the general matches' counts, rows and middle page.
 pub(crate) fn cells() -> Vec<Cell> {
     use DictResidency::{FileBacked, Resident};
     const CODE_READS: [Read; 4] = [Read::Count, Read::FirstPage, Read::MiddlePage, Read::Stream];
@@ -437,6 +440,7 @@ pub(crate) fn cells() -> Vec<Cell> {
     for run in [Run::CopyPog, Run::CopyPg, Run::RefPg, Run::RefOg] {
         add(run, Resident, &CODE_READS);
     }
+    add(Run::CopyPg, FileBacked, &[Read::MatchCount]);
     add(
         Run::ScatteredG,
         FileBacked,

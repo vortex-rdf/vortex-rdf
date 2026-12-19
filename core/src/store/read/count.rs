@@ -16,10 +16,17 @@ impl VortexRdfStore {
     /// selection's count without I/O
     /// ([`selection_count`](QuadsSource::selection_count)) does: a pending
     /// residual's or a checked run's by their zones, never materializing
-    /// their ids. Otherwise the selection materializes (a file run's ids,
-    /// read once and cached on the view) and a pending filter is counted from
-    /// its masks alone: only the columns it references are read, and no row
-    /// is projected or decoded to a quad.
+    /// their ids. A pending file filter is counted by the plan serving the
+    /// view, where one does ([`FileServePlan::count`]): rows a narrowing
+    /// located answer unread, and a run its residual terms filter is counted
+    /// inside its keys' run, those rows' residual columns read by row range
+    /// and compared, no row id read, the count kept on the plan. Otherwise
+    /// the selection materializes (a file run's ids, read once and cached on
+    /// the view) and a pending filter is counted from its masks alone: only
+    /// the columns it references are read, and no row is projected or
+    /// decoded to a quad.
+    ///
+    /// [`FileServePlan::count`]: crate::store::indexes::FileServePlan::count
     pub async fn size(&self) -> Result<usize> {
         if let Some(rows) = self.quads.evaluated_len() {
             return Ok(rows);
@@ -29,18 +36,28 @@ impl VortexRdfStore {
         {
             return Ok(count);
         }
-        let selection = self.quads.materialized_selection().await?;
         #[cfg(feature = "file-io")]
         if let Some((file, filter)) = self.quads.pending_filter() {
+            if let Some(plan) = self.quads.file_plan()
+                && let Some(count) = plan.count().await?
+            {
+                return Ok(count);
+            }
+            let selection = self.quads.materialized_selection().await?;
             return file_filter::count_matching_rows(file, filter, &selection).await;
         }
+        let selection = self.quads.materialized_selection().await?;
         Ok(selection.len(self.quads.base_len()))
     }
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist: a
-    /// window's kept masks answer first; a pending file filter evaluates its
-    /// splits in file order and stops at the first that reaches the cap; a
-    /// selection that counts only as far as its limit
+    /// window's kept masks answer first; a pending file filter is counted by
+    /// the plan serving the view, where one does
+    /// ([`FileServePlan::count_capped`]: a run its residual terms filter, in
+    /// the growing pieces of its keys' run, in run order, stopping at the
+    /// piece that meets the cap, no row id read), else its splits are
+    /// evaluated in file order, stopping at the first that reaches the cap;
+    /// a selection that counts only as far as its limit
     /// ([`ViewSelection::count_capped`]: an in-memory residual compare not
     /// yet run, which walks its zones, or without zone classes its pieces, in
     /// base row order, or a checked run) stops at the first that does; any
@@ -48,6 +65,7 @@ impl VortexRdfStore {
     /// layout.
     ///
     /// [`ViewSelection::count_capped`]: crate::store::view::selection::ViewSelection::count_capped
+    /// [`FileServePlan::count_capped`]: crate::store::indexes::FileServePlan::count_capped
     pub async fn size_capped(&self, limit: usize) -> Result<usize> {
         if limit == 0 {
             return Ok(0);
@@ -62,6 +80,11 @@ impl VortexRdfStore {
         }
         #[cfg(feature = "file-io")]
         if let Some((file, filter)) = self.quads.pending_filter() {
+            if let Some(plan) = self.quads.file_plan()
+                && let Some(counted) = plan.count_capped(limit).await?
+            {
+                return Ok(counted);
+            }
             // The selection resolves first (a served view's ids come from its
             // index child); the filter then counts within it.
             let selection = self.quads.materialized_selection().await?;
