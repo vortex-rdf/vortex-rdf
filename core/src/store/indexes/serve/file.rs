@@ -111,6 +111,9 @@ struct PlanCells {
     /// ([`window_span`](FileServePlan::window_span)), read once by row index
     /// for every narrowing after.
     located: OnceLock<ServedSpan>,
+    /// An unlocated run's rows as a count found them inside its bound
+    /// ([`count`](FileServePlan::count)), for every count after.
+    count: OnceLock<usize>,
 }
 
 /// The child rows an unlocated run lies in: the run of the plan's keys,
@@ -239,20 +242,17 @@ impl FileServePlan {
 
     /// The child rows among `rows` holding every `residual` equality, each
     /// beside its rid: the residual columns and the rid column read over
-    /// `rows` by row range, the equalities compared in them ([`mask_for`]),
-    /// and the rids of the rows holding them taken off the read.
+    /// `rows` by row range, the equalities compared in them
+    /// ([`residual_read`](Self::residual_read)), and the rids of the rows
+    /// holding them taken off the read.
     async fn residual_rows_in(
         &self,
         residual: &[(&'static str, Scalar)],
         rows: Range<u64>,
     ) -> Result<(Buffer<u64>, Buffer<u64>)> {
-        let columns: Vec<&'static str> = residual
-            .iter()
-            .map(|&(column, _)| column)
-            .chain([COL_RID])
-            .collect();
-        let read = read_all_rows(self.child.scan(&columns)?.with_row_range(rows.clone())).await?;
-        let holds = bool_array_to_mask(mask_for(&read, residual)?)?;
+        let (read, holds) = self
+            .residual_read(residual, &[COL_RID], rows.clone())
+            .await?;
         let positions = match holds.indices() {
             AllOr::All => rows.collect(),
             AllOr::None => Buffer::empty(),
@@ -260,6 +260,25 @@ impl FileServePlan {
         };
         let rids = extract_codes(read.filter(holds)?, &[COL_RID])?.remove(0);
         Ok((positions, rids))
+    }
+
+    /// The child's `residual` columns, then its `also` columns, over the
+    /// child rows `rows`, read by row range, beside which of those rows hold
+    /// every `residual` equality, compared in the read ([`mask_for`]).
+    async fn residual_read(
+        &self,
+        residual: &[(&'static str, Scalar)],
+        also: &[&'static str],
+        rows: Range<u64>,
+    ) -> Result<(ArrayRef, Mask)> {
+        let columns: Vec<&'static str> = residual
+            .iter()
+            .map(|&(column, _)| column)
+            .chain(also.iter().copied())
+            .collect();
+        let read = read_all_rows(self.child.scan(&columns)?.with_row_range(rows)).await?;
+        let holds = bool_array_to_mask(mask_for(&read, residual)?)?;
+        Ok((read, holds))
     }
 
     /// The first `limit` rows of an unlocated run: its rows read as
@@ -333,6 +352,42 @@ impl FileServePlan {
             .located
             .get_or_init(|| run_span(&positions, &rids))
             .clone())
+    }
+
+    /// How many rows the view holds, when the plan counts them: unread where
+    /// they are known ([`known_count`](Self::known_count)), else, for an
+    /// unlocated run within a [`RunBound`], inside the keys' run: its rows'
+    /// residual columns read by row range and compared, no row id read
+    /// ([`residual_read`](Self::residual_read)), and the count kept for every
+    /// count after. `None` for an unlocated run with no bound, which the
+    /// general count answers.
+    pub(crate) async fn count(&self) -> Result<Option<usize>> {
+        if let Some(rows) = self.known_count() {
+            return Ok(Some(rows));
+        }
+        let Some(bound) = &self.bound else {
+            return Ok(None);
+        };
+        observe!(ServedRunCounted(bound.rows.clone()));
+        let (_, holds) = self
+            .residual_read(self.tested(), &[], bound.rows.clone())
+            .await?;
+        Ok(Some(*self.cells.count.get_or_init(|| holds.true_count())))
+    }
+
+    /// The view's rows when known without reading: what a narrowing left of
+    /// the run (whose plan shares its cells with the match's, so they never
+    /// answer for it), the run the resolution located, an unlocated run's
+    /// rows a narrowing located, or a count kept.
+    fn known_count(&self) -> Option<usize> {
+        if let Some(span) = &self.narrowed {
+            return Some(span.len());
+        }
+        if let Some(run) = &self.run {
+            return Some((run.end - run.start) as usize);
+        }
+        let located = self.cells.located.get().map(ServedSpan::len);
+        located.or_else(|| self.cells.count.get().copied())
     }
 
     /// Rows `offset..offset + limit` of the view in the index's order, `None`

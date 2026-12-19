@@ -4,9 +4,12 @@
 //! match tests no row of the run, and a window tests it only up to its last
 //! row: in memory the run's zones in run order, on file, with no offset, the
 //! run's first pieces. Windows and partitions answer as slices of the whole
-//! view, in both residencies.
+//! view, in both residencies. On file a count reads the run's graph inside
+//! its keys' run, and no row id: once, kept for every count after, or not
+//! at all once a narrowing located the run.
 
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
@@ -202,4 +205,133 @@ async fn windows_and_partitions_answer_as_slices() {
             }
         }
     }
+}
+
+/// What a count of a served file view must not show: the keys' run's row
+/// ids read (scanned off the child, sorted, or read at rows), the base
+/// filter evaluated, or the run located or read for a window.
+fn reads_ids_or_base(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::RidScan
+            | Event::IdsSorted(_)
+            | Event::RidsRead(_)
+            | Event::SplitEvaluated
+            | Event::ServedRunLocated
+            | Event::ServedRunPiece(_)
+    )
+}
+
+/// The child rows each count of a served file run read, in order.
+fn counted(rec: &Recorder) -> Vec<Range<u64>> {
+    rec.picked(|e| match e {
+        Event::ServedRunCounted(rows) => Some(rows.clone()),
+        _ => None,
+    })
+}
+
+/// On file, the count of a served run bound to a graph reads the run's
+/// graph column inside its keys' run, once, and no row id, nor the base:
+/// the rows the view reads, as in memory, for two graphs and a graph of no
+/// row of the run, zones off and on.
+#[tokio::test]
+async fn file_counts_read_no_row_id() {
+    let (_dir, [(_, memory), (_, file)]) = served_stores().await;
+    for zones in [false, true] {
+        let _zones = ForcedZones::set(zones);
+        for k in [1, 5, NO_RUN_GRAPH] {
+            let tag = format!("zones {zones}, g{k}");
+            let rows = quads_of(&graph_view(&file, k).await).await.len();
+            let view = graph_view(&file, k).await;
+            let rec = Recorder::start();
+            assert_eq!(view.size().await.unwrap(), rows, "{tag}");
+            let reads = counted(&rec);
+            assert_eq!(reads.len(), 1, "{tag}: one read: {reads:?}");
+            assert_eq!(
+                reads[0].end - reads[0].start,
+                RUN as u64,
+                "{tag}: the keys' run"
+            );
+            assert_eq!(
+                rec.count_where(reads_ids_or_base),
+                0,
+                "{tag}: no row id read, no base filter"
+            );
+            assert_eq!(
+                graph_view(&memory, k).await.size().await.unwrap(),
+                rows,
+                "{tag}: in memory"
+            );
+        }
+    }
+}
+
+/// On file, a served run bound to the default graph counts as one bound to
+/// a named graph does: [`Graphs::DefaultAndThree`]'s `type` run holds the
+/// default graph on even rows and graph 3 on odd ones.
+#[tokio::test]
+async fn file_counts_the_default_graph() {
+    let (_dir, path) = write_store_file(
+        zone_quads(Graphs::DefaultAndThree),
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    for k in [0, 3] {
+        assert_eq!(quads_of(&graph_view(&file, k).await).await.len(), RUN / 2);
+        let view = graph_view(&file, k).await;
+        assert_eq!(served_component(&view), Some("index:posg"), "g{k}: served");
+        let rec = Recorder::start();
+        assert_eq!(view.size().await.unwrap(), RUN / 2, "g{k}");
+        assert_eq!(counted(&rec).len(), 1, "g{k}: one read of the run");
+        assert_eq!(rec.count_where(reads_ids_or_base), 0, "g{k}: no row id");
+    }
+}
+
+/// On file, a count reuses what the plan found: a run a window with an
+/// offset located counts its rows unread; a window of the run's first rows
+/// locates nothing, so the count after it reads the run once, and keeps
+/// what it counted for the count after that.
+#[tokio::test]
+async fn file_counts_reuse_what_the_plan_found() {
+    let (_dir, [_, (_, file)]) = served_stores().await;
+    let n = quads_of(&graph_view(&file, 1).await).await.len();
+
+    let located = graph_view(&file, 1).await;
+    located.window(10, 10).await.unwrap();
+    let rec = Recorder::start();
+    assert_eq!(located.size().await.unwrap(), n);
+    assert!(counted(&rec).is_empty(), "the located rows answer");
+    assert_eq!(rec.count_where(reads_ids_or_base), 0, "nothing read");
+
+    let first = graph_view(&file, 1).await;
+    first.window(0, 10).await.unwrap();
+    let mut rec = Recorder::start();
+    assert_eq!(first.size().await.unwrap(), n);
+    assert_eq!(counted(&rec).len(), 1, "the run read once");
+    rec.take();
+    assert_eq!(first.size().await.unwrap(), n);
+    assert!(counted(&rec).is_empty(), "the count kept");
+}
+
+/// A served run its index did not locate (a string layout's, whose child
+/// has no chunk probes) has no keys' run to count in: its count takes the
+/// general path, and is the rows it reads.
+#[tokio::test]
+async fn string_layout_counts_take_the_general_count() {
+    let (_dir, path) = write_store_file(
+        zone_quads(Graphs::Seventeen),
+        LayoutStrategy::Default,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let rows = quads_of(&graph_view(&file, 1).await).await.len();
+    assert_eq!(rows, RUN.div_ceil(17));
+    let view = graph_view(&file, 1).await;
+    assert_eq!(served_component(&view), Some("index:posg"), "served");
+    let rec = Recorder::start();
+    assert_eq!(view.size().await.unwrap(), rows);
+    assert!(counted(&rec).is_empty(), "no keys' run to count in");
 }

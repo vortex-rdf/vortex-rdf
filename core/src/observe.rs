@@ -159,6 +159,11 @@ pub(crate) enum Event {
     /// A piece of a served file run its index did not locate, these child
     /// rows, read by row index for a window of its first rows.
     ServedRunPiece(Range<u64>),
+    /// A served file run its index did not locate counted inside its keys'
+    /// run, these child rows: their residual columns read by row range and
+    /// compared, no row id read. The whole run for a count, a piece of it
+    /// for a capped one.
+    ServedRunCounted(Range<u64>),
     /// A bound graph left out of a base match, as every quad of the base (a
     /// file's, or an in-memory one) is in it.
     GraphImplied,

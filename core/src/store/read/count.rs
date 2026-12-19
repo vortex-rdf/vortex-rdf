@@ -16,10 +16,16 @@ impl VortexRdfStore {
     /// selection's count without I/O
     /// ([`selection_count`](QuadsSource::selection_count)) does: a pending
     /// residual's or a checked run's by their zones, never materializing
-    /// their ids. Otherwise the selection materializes (a file run's ids,
-    /// read once and cached on the view) and a pending filter is counted from
-    /// its masks alone: only the columns it references are read, and no row
-    /// is projected or decoded to a quad.
+    /// their ids. A view a file plan serves is counted by its plan
+    /// ([`FileServePlan::count`]): rows a narrowing located answer unread,
+    /// and a run its residual terms filter is counted inside its keys' run,
+    /// those rows' residual columns read by row range and compared, no row
+    /// id read, the count kept on the plan. Otherwise the selection
+    /// materializes (a file run's ids, read once and cached on the view) and
+    /// a pending filter is counted from its masks alone: only the columns it
+    /// references are read, and no row is projected or decoded to a quad.
+    ///
+    /// [`FileServePlan::count`]: crate::store::indexes::FileServePlan::count
     pub async fn size(&self) -> Result<usize> {
         if let Some(rows) = self.quads.evaluated_len() {
             return Ok(rows);
@@ -27,6 +33,10 @@ impl VortexRdfStore {
         if !self.quads.has_filter()
             && let Some(count) = self.quads.selection_count()?
         {
+            return Ok(count);
+        }
+        #[cfg(feature = "file-io")]
+        if let Some(count) = self.quads.served_count().await? {
             return Ok(count);
         }
         let selection = self.quads.materialized_selection().await?;
@@ -85,6 +95,19 @@ impl QuadsSource {
     /// [`ViewSelection::count`]: crate::store::view::selection::ViewSelection::count
     pub(crate) fn selection_count(&self) -> Result<Option<usize>> {
         self.selection.count(self.base_len())
+    }
+
+    /// The rows the file plan serving this view counts
+    /// ([`FileServePlan::count`]): `None` in memory, with no plan, and for a
+    /// run its plan leaves to the general count.
+    ///
+    /// [`FileServePlan::count`]: crate::store::indexes::FileServePlan::count
+    #[cfg(feature = "file-io")]
+    async fn served_count(&self) -> Result<Option<usize>> {
+        match self.file().and_then(|base| base.serve.as_ref()) {
+            Some(plan) => plan.count().await,
+            None => Ok(None),
+        }
     }
 
     /// The base's rows as far as they are known without I/O ([`BaseRows`]):
