@@ -214,15 +214,23 @@ fn keep_paths(rec: &Recorder) -> KeepPaths {
     }
 }
 
-/// `view` kept to the codes of `column` that `keep` admits, beside how the
-/// keep answered ([`keep_paths`]).
+/// `view` kept to the codes of `column` that `keep` admits, the keep run: a
+/// pass keep waits for a read, and the kept view's count runs it.
+async fn kept_now(view: &VortexRdfStore, column: QuadColumn, keep: &Keep) -> VortexRdfStore {
+    let kept = view.keep(column, keep).await.unwrap();
+    kept.size().await.unwrap();
+    kept
+}
+
+/// `view` kept to the codes of `column` that `keep` admits and the keep run
+/// ([`kept_now`]), beside how the keep answered ([`keep_paths`]).
 async fn keep_recorded(
     view: &VortexRdfStore,
     column: QuadColumn,
     keep: &Keep,
 ) -> (VortexRdfStore, KeepPaths) {
     let rec = Recorder::start();
-    let kept = view.keep(column, keep).await.unwrap();
+    let kept = kept_now(view, column, keep).await;
     (kept, keep_paths(&rec))
 }
 
@@ -324,7 +332,7 @@ async fn object_keeps_search_the_predicate_run() {
             ),
             (
                 "subject-kept",
-                p.keep(QuadColumn::S, &subjects).await.unwrap(),
+                kept_now(&p, QuadColumn::S, &subjects).await,
                 kept_of(&want, QuadColumn::S, &subjects),
             ),
         ];
@@ -890,7 +898,7 @@ async fn an_in_memory_pass_reads_its_column_in_pieces_and_its_kept_rows_ids() {
             let (view, rows) = match narrowing {
                 None => (p, want.clone()),
                 Some((column, keep)) => (
-                    p.keep(column, keep).await.unwrap(),
+                    kept_now(&p, column, keep).await,
                     kept_of(&want, column, keep),
                 ),
             };
