@@ -266,20 +266,24 @@ async fn a_subject_set_kept_behind_a_waiting_pass_waits_too() {
     for (residency, store) in &stores {
         let rows = Run::Whole.rows(store).await;
         let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
-        // The first object's first and last rows and the last object's first:
-        // in the index's order not by subject.
-        let last_object = rows[rows.len() - 1][2];
-        let first_of_last = rows.iter().position(|r| r[2] == last_object).unwrap();
-        let first_object_end = rows.iter().position(|r| r[2] != rows[0][2]).unwrap();
+        // Two of the four graphs, so the graph keep is passed: one of every
+        // graph would be settled by the column's bounds, no pass waiting.
+        let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
+        let in_graphs = admitted(&rows, std::slice::from_ref(&graphs));
+        // The first object's first and last rows in those graphs and the last
+        // object's first: in the index's order not by subject.
+        let last_object = in_graphs[in_graphs.len() - 1][2];
+        let first_of_last = in_graphs.iter().position(|r| r[2] == last_object).unwrap();
+        let first_object_end = in_graphs
+            .iter()
+            .position(|r| r[2] != in_graphs[0][2])
+            .unwrap();
         let three = Keep::set([
-            rows[0][0],
-            rows[first_object_end - 1][0],
-            rows[first_of_last][0],
+            in_graphs[0][0],
+            in_graphs[first_object_end - 1][0],
+            in_graphs[first_of_last][0],
         ]);
-        let keeps = vec![
-            (QuadColumn::G, Keep::range(0..TermCode::MAX)),
-            (QuadColumn::S, three),
-        ];
+        let keeps = vec![graphs, (QuadColumn::S, three)];
         let want = admitted(&rows, &keeps);
         assert_ne!(
             want,
