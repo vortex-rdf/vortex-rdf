@@ -8,9 +8,10 @@
 //! its codes' own runs where those cost less than the test, which a window
 //! ends at its last row ([`listed`](LocatedRun::listed)), or by a window
 //! from where its test has cost more ([`relisted`](LocatedRun::relisted));
-//! any other keep is tested on the run's rows as its blocks are read
-//! ([`kept`](LocatedRun::kept)), where the zone maps of the table it is
-//! read from class those rows, only in the zones they leave unsettled.
+//! any other keep is tested on the run's rows as its blocks are read, after
+//! the run's checks by row id ([`kept`](LocatedRun::kept)), where the zone
+//! maps of the table it is read from class those rows, only in the zones
+//! they leave unsettled.
 //! Before any set is listed, the run
 //! declines, for the general match, a keep that match looks up for less
 //! than the test costs: one on the slot the run sorts, which it searches,
@@ -29,7 +30,7 @@
 use std::ops::Range;
 
 use super::plan::{Tables, sorted_slot};
-use super::run::{LocatedRun, Rows, RunTable};
+use super::run::{Check, CheckKind, LocatedRun, OtherReference, Rows, RunTable};
 use super::statistics::{gap_rows, passing};
 use crate::Probe;
 use crate::error::Result;
@@ -99,6 +100,28 @@ impl RunKeep {
 pub(super) fn keep_bit(at: usize) -> u32 {
     let at = u32::try_from(at).unwrap_or(u32::MAX);
     (QuadColumn::ALL.len() as u32).saturating_add(at)
+}
+
+/// What a block's rows are tested for at their row ids once the run's
+/// positional checks kept them ([`kept`](LocatedRun::kept)), each read at
+/// the rows the tests before it left: a check by row id, of the quad
+/// table's column or listed by the other reference's run of its code, or a
+/// keep left to test.
+#[derive(Clone, Copy)]
+pub(super) enum RowTest<'a> {
+    ById(&'a Check, Option<&'a OtherReference>),
+    Keep(&'a RunKeep),
+}
+
+impl RowTest<'_> {
+    /// The test's bit as a class's unsettled bits hold it: a check's slot's,
+    /// a keep's own ([`RunKeep::mask`]).
+    pub(super) fn mask(self) -> u32 {
+        match self {
+            RowTest::ById(check, _) => 1 << check.slot,
+            RowTest::Keep(keep) => keep.mask(),
+        }
+    }
 }
 
 impl LocatedRun {
@@ -183,44 +206,57 @@ impl LocatedRun {
         Ok(true)
     }
 
-    /// Of a block's `rows`, which passed the run's checks and the keeps its
-    /// positions' zones class (`zoned`, their bits), those every other keep
-    /// left to test admits ([`keep`](Self::keep)), in order: by the zones
-    /// of the rows they are read at where the statistics class them
-    /// ([`kept_by_zones`](Self::kept_by_zones)), else each keep's slot read
-    /// at the rows the keeps before it left ([`tested`](Self::tested)).
-    /// With no keep to test, `rows` as they are.
+    /// Of a block's `rows`, which passed the run's positional checks and the
+    /// keeps its positions' zones class (`zoned`, their bits), those its
+    /// checks by row id and every other keep left to test
+    /// ([`keep`](Self::keep)) pass, in order ([`RowTest`]): by the zones of
+    /// the rows they are read at where the statistics class them
+    /// ([`kept_by_zones`](Self::kept_by_zones)), else each test's slot read
+    /// at the rows the tests before it left ([`tested`](Self::tested)).
+    /// With no test left, `rows` as they are.
     pub(super) async fn kept(&self, rows: Rows, zoned: u32) -> Result<Rows> {
+        let checks = self.checks.iter().filter_map(|check| match &check.kind {
+            CheckKind::ById { other } => Some(RowTest::ById(check, other.as_ref())),
+            CheckKind::Positional { .. } => None,
+        });
         let keeps = self.keeps.iter().filter(|keep| keep.mask() & zoned == 0);
-        match self.keep_zones() {
+        // Collected: an iterator of them held across the reads would leave
+        // the read's future short of `Send`.
+        let tests: Vec<RowTest> = checks.chain(keeps.map(RowTest::Keep)).collect();
+        if tests.is_empty() {
+            return Ok(rows);
+        }
+        match self.row_zones() {
             // Boxed: its state would otherwise enlarge every read's future.
-            Some(zones) => Box::pin(self.kept_by_zones(zones, rows, keeps)).await,
-            None => self.tested(rows, keeps).await,
+            Some(zones) => Box::pin(self.kept_by_zones(zones, rows, &tests)).await,
+            None => self.tested(rows, &tests).await,
         }
     }
 
-    /// Of `rows`, those every keep of `keeps` admits, in order: each keep's
-    /// slot read at the rows the keeps before it left.
-    pub(super) async fn tested<'a>(
-        &'a self,
-        mut rows: Rows,
-        keeps: impl Iterator<Item = &'a RunKeep>,
-    ) -> Result<Rows> {
-        for keep in keeps {
+    /// Of `rows`, those every test of `tests` passes, in order: each test's
+    /// slot read at the rows the tests before it left.
+    pub(super) async fn tested(&self, mut rows: Rows, tests: &[RowTest<'_>]) -> Result<Rows> {
+        for &test in tests {
             if rows.is_empty() {
                 break;
             }
-            // A keep's slot is free (`keep` applies one on a bound slot), so
-            // its codes are read from the table's column, not through
-            // `column`: every read of a run calls that, and a third caller
-            // would have it called out of line on all of them.
-            let column = &self.table.columns()[keep.slot];
-            observe!(LocatedKeepRead(rows.len()));
-            let codes = match &rows {
-                Rows::Run(run) => column.read(run.clone()).await?,
-                Rows::Ids(ids) => column.take(ids).await?,
-            };
-            rows = Rows::Ids(admitted(rows.into_ids(), &codes, &keep.test));
+            rows = Rows::Ids(match test {
+                RowTest::ById(check, other) => self.by_id(check, other, rows.into_ids()).await?,
+                RowTest::Keep(keep) => {
+                    // A keep's slot is free (`keep` applies one on a bound
+                    // slot), so its codes are read from the table's column,
+                    // not through `column`: every read of a run calls that,
+                    // and a third caller would have it called out of line on
+                    // all of them.
+                    let column = &self.table.columns()[keep.slot];
+                    observe!(LocatedKeepRead(rows.len()));
+                    let codes = match &rows {
+                        Rows::Run(run) => column.read(run.clone()).await?,
+                        Rows::Ids(ids) => column.take(ids).await?,
+                    };
+                    admitted(rows.into_ids(), &codes, &keep.test)
+                }
+            });
         }
         Ok(rows)
     }

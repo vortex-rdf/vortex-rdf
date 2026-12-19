@@ -14,6 +14,21 @@ mod keeps;
 mod reference;
 mod statistics;
 
+/// The reads `rec` saw a reference run make of graphs: its child's own
+/// (`ReferenceGraphRead`), and the quad table's at its rows (`CheckTaken` of
+/// slot 3).
+fn reference_graph_reads(rec: &Recorder) -> (u64, u64) {
+    let own = rec.rows(|e| match e {
+        Event::ReferenceGraphRead(rows) => Some(*rows),
+        _ => None,
+    });
+    let taken = rec.rows(|e| match e {
+        Event::CheckTaken { slot: 3, rows } => Some(*rows),
+        _ => None,
+    });
+    (own, taken)
+}
+
 /// The long graphs' stores of `indexes`, on file, read into memory and
 /// built in memory, beside their names. Keep the `TempDir`s alive for the
 /// stores' lifetime.

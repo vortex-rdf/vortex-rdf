@@ -2,21 +2,6 @@
 //! graph on the child's own `g` column, zone by zone.
 use super::*;
 
-/// The reads `rec` saw a reference run make of graphs: its child's own
-/// (`ReferenceGraphRead`), and the quad table's at its rows (`CheckTaken` of
-/// slot 3).
-fn reference_graph_reads(rec: &Recorder) -> (u64, u64) {
-    let own = rec.rows(|e| match e {
-        Event::ReferenceGraphRead(rows) => Some(*rows),
-        _ => None,
-    });
-    let taken = rec.rows(|e| match e {
-        Event::CheckTaken { slot: 3, rows } => Some(*rows),
-        _ => None,
-    });
-    (own, taken)
-}
-
 /// A by-reference run checked against the graph alone is decided zone by
 /// zone from its child's own `g`, as a table run is: a count reads no graph
 /// (the child's or the quad table's) and no checked row. On long stretches
@@ -187,6 +172,55 @@ async fn reference_cap_only_where_zones_cannot_decide() {
                 "{tag}"
             );
         }
+    }
+}
+
+/// A reference child written without `g` checks the graph by row id, in
+/// the quad table, whose zones class it at the run's rows: by reference,
+/// `(? type ? g1)` on long graphs reads the quad table's `g` only at the
+/// type run's rows in zones 4 and 7, which hold both graphs, those of graph
+/// 1 alone taken unread and those of graph 2 alone skipped; with zones off
+/// at every row. The count is graph 1's rows, and every answer agrees, on
+/// file and in memory.
+#[tokio::test]
+async fn a_graph_check_by_id_reads_only_its_mixed_zones() {
+    use crate::CodePattern;
+    use crate::store::test_hooks::ForcedZones;
+
+    if !locate_enabled() {
+        return;
+    }
+    // The run's rows in zone 4 (40,000..40,960) and zone 7.
+    let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+    let (_dir, path) =
+        zone_file(ZoneFile::new(Graphs::Long, IndexConfig::Reference).reference_graphs(false))
+            .await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "in memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    for (tag, store) in &stores {
+        let ty = code_of(store, "<http://example.org/type>").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let pattern = CodePattern::new(None, Some(ty), None, Some(g1));
+        let count = || async { store.count_probe(&Probe::from(pattern)).await.unwrap() };
+        let (counted, rec) = zones_agree(tag, count).await;
+        assert_eq!(counted, RUN / 2, "{tag}: graph 1's rows");
+        assert_eq!(
+            reference_graph_reads(&rec),
+            (0, mixed),
+            "{tag}: the mixed zones' graphs, by id"
+        );
+        drop(rec);
+        zones_agree(tag, || code_answers(store, pattern)).await;
+        let _off = ForcedZones::set(false);
+        let rec = Recorder::start();
+        count().await;
+        let taken = reference_graph_reads(&rec).1;
+        assert_eq!(taken, RUN as u64, "{tag}: zones off");
     }
 }
 

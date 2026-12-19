@@ -215,6 +215,55 @@ async fn keeps_past_a_class_bits_are_each_tested() {
     }
 }
 
+/// Keeps past a class's bits beside a graph checked by row id: by
+/// reference, a child written without `g` checks `(? type ? g1)`'s graph in
+/// the quad table, whose zones class it, so it is read only at the type
+/// run's rows in zones 4 and 7; the 29 object keeps, none classed (the last
+/// past a class's bits), are each tested at every row the graph check left,
+/// graph 1's.
+#[tokio::test]
+async fn keeps_past_a_class_bits_beside_a_graph_check_by_id() {
+    if !locate_enabled() {
+        return;
+    }
+    let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+    let (_dir, path) =
+        zone_file(ZoneFile::new(Graphs::Long, IndexConfig::Reference).reference_graphs(false))
+            .await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "in memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    for (tag, store) in &stores {
+        let ty = code_of(store, "<http://example.org/type>").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let taxon = code_of(store, "\"Taxon\"").await;
+        let mut probe = Probe::from(CodePattern::new(None, Some(ty), None, Some(g1)));
+        for _ in 0..29 {
+            probe = probe.keep(QuadColumn::O, Keep::range(taxon..taxon + 1));
+        }
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (counted, rec) = zones_agree(tag, count).await;
+        assert_eq!(counted, RUN / 2, "{tag}: graph 1's rows");
+        assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
+        assert_eq!(
+            reference_graph_reads(&rec).1,
+            mixed,
+            "{tag}: the graph's mixed zones"
+        );
+        assert_eq!(
+            keep_rows_read(&rec),
+            29 * (RUN / 2) as u64,
+            "{tag}: every keep at graph 1's rows"
+        );
+        drop(rec);
+        answers_as_rows_do(tag, store, &probe, RUN / 2).await;
+    }
+}
+
 /// A subject range kept on `index:posg`'s type run, which sorts its rows by
 /// subject within the one object: on file the run's subject zones class
 /// it, so only its rows in the two zones that hold subjects on both sides
