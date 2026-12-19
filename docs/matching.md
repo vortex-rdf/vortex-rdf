@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L228) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L950) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L964) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -511,7 +511,7 @@ otherwise (a test pins the classes to Vortex's falsifier on each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L550)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L564)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -563,11 +563,11 @@ struct canonicalization — are exactly the per-call cost the gate avoids.
 
 **Left pending until a read needs it.** A compare over more rows than one
 8,192-row piece holds is left pending
-([`PendingResidual`](../core/src/store/view/pending.rs#L71)) as the view's
+([`PendingResidual`](../core/src/store/view/pending.rs#L72)) as the view's
 selection (`ViewSelection::Residual`), whatever the caller does next, as a
 file view's filter is pushed down and left pending; a selection no wider
 than one piece is compared at once and its matches kept as the view's ids
-([`residual_selection`](../core/src/store/view/pending.rs#L40)). A keep a
+([`residual_selection`](../core/src/store/view/pending.rs#L41)). A keep a
 binary search locates in the rows still to compare
 ([§15.1](#151-keep--a-code-set-or-range-per-column)) narrows them and leaves
 the compare pending over them, compared at once where they fit a piece; any
@@ -589,7 +589,7 @@ rows reads nothing, wherever it starts. Short of every row, with zone classes,
 it can be (below). `window` skips the zones whose matches all lie before its
 offset, counting each unread while matches are left to skip, then reads the
 matches from the zone holding its first in runs of zones, until it fills
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L487)). The
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L502)). The
 runs grow as the pieces below do, in the rows they read: a run takes zones
 while they fit in its size, a zone's rows first and four times as many each
 run after, a zone no row of which can match reading none and starting or
@@ -609,7 +609,7 @@ piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L407)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L421)): a
 "none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
 with one column left to compare counts from the zone's recorded graphs when
 the selection holds the whole zone, else on the column's encoding over
@@ -1462,7 +1462,7 @@ views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
 Before any of the ways below, served or not, the keep asks its column's
 **whole bounds**, the exact smallest and largest code a file's footer or an
 in-memory base's zone maps keep
-([`settled_by_bounds`](../core/src/store/query/keep/zones.rs#L74)). Bounds
+([`settled_by_bounds`](../core/src/store/query/keep/zones.rs#L123)). Bounds
 holding none of its codes (a range that misses them, a set whose every code
 lies outside them) answer the empty view; bounds holding only its codes (a
 range that covers them, a set holding every code from the smallest to the
@@ -1488,7 +1488,7 @@ Any other view is narrowed in the first way that applies:
 | memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first |
 | memory | the selection is a run of the sorted base that `column` orders — every earlier column of the `(s, p, o, g)` order is constant over it, as a subject-bound match leaves; every row of a base sorted by subject is one such run for a keep on `s` | binary search inside the run through the base's cached probe: two lower bounds for a range, one bounded sub-run per code for a set whose searches cost less than the pass below, counted in probe reads (⌊log2 rows⌋ + 1 a code). A run of every row is searched by the column's encoding instead, at the same price: its pass costs less a row than an id list's |
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column by its encoding, a set's searches priced at 8 probe reads a code against the pass below, the admitted runs then intersected with the ids: no selected row is read |
-| memory | anything else | one pass over the selected rows of the column, its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L93)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
+| memory | anything else | one pass over the selected rows of the column, its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L142)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
 | file | `s` of a file sorted by it: a range, or a set of at most one code per 16 selected rows | located: the admitted rows are runs of the sorted column, found by binary search over its chunks' last values and then in a chunk through its probe, and intersected with the selection — no column is read, and a pending filter stays pending |
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L255)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | any other keep | one pass over the splits the view's rows touch, spawned onto the runtime's workers from two splits up: each split evaluates the view's pending filter (zone pruning, then its conjuncts), reads the column at the rows it left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. Past a zone's rows, the column's zone map classes each split's rows first, as in memory: those of a zone holding none of the keep's codes are dropped and those of a zone holding only them kept, both unread, and the column is read and tested at the rest ([`kept_in_split`](../core/src/store/scan/file_keeps.rs#L164)); a file whose code columns have no zone map (one written as flat leaves) tests every row. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |

@@ -31,6 +31,7 @@ use crate::store::indexes::get_or_try_init;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
 use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::zone_stats::zone_set::ZoneSet;
 
 /// `rows` (of `memory`'s base) narrowed to the rows where every equality of
 /// `eqs` holds, walked as `classes` say: compared now when the rows fit the
@@ -162,14 +163,16 @@ impl PendingResidual {
     }
 
     /// This compare over `rows`, part of the rows it still has to compare
-    /// (those a keep located): left pending again, or compared now where
-    /// they fit the first piece ([`residual_selection`]).
-    pub(crate) fn narrowed(&self, rows: RowSelection) -> Result<ViewSelection> {
+    /// (those a keep located, or the span of the zones a keep's left), the
+    /// zones `vetoes` rule out skipped as well ([`Classes::vetoed_by`]):
+    /// left pending again, or compared now where they fit the first piece
+    /// ([`residual_selection`]).
+    pub(crate) fn narrowed(&self, rows: RowSelection, vetoes: &[ZoneSet]) -> Result<ViewSelection> {
         residual_selection(
             &self.memory,
             rows,
             self.eqs.clone(),
-            self.classes.clone(),
+            self.classes.vetoed_by(vetoes),
             None,
         )
     }

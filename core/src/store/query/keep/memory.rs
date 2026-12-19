@@ -170,7 +170,7 @@ impl VortexRdfStore {
                 "[keep] {:?} located by binary search before a pending compare",
                 column
             );
-            let selection = pending.narrowed(located)?;
+            let selection = pending.narrowed(located, &[])?;
             if selection.len_if_known(base_len) == Some(0) {
                 return Ok(Some(self.empty_view()));
             }

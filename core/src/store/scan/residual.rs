@@ -170,6 +170,20 @@ pub(crate) enum Classes {
 }
 
 impl Classes {
+    /// These classes with the zones `vetoes` rule out skipped as well
+    /// ([`ZoneSet::vetoed_by`]): zone by zone, or by the bounds a piece past
+    /// a zone's rows reads; pieces whose equalities' columns have no zone
+    /// map read no veto.
+    pub(crate) fn vetoed_by(&self, vetoes: &[ZoneSet]) -> Self {
+        let vetoed = |set: &ZoneSet| set.clone().vetoed_by(vetoes.iter().cloned());
+        match self {
+            Classes::Zoned(set) => Classes::Zoned(vetoed(set)),
+            Classes::Pieces { bounds } => Classes::Pieces {
+                bounds: bounds.as_ref().map(vetoed),
+            },
+        }
+    }
+
     /// The checks `zoned` of a residual's `eqs` equalities, over the zones
     /// `selection` (of a base of `base_len` rows) touches. `None` without a
     /// zoned equality, for zone maps of different geometries, for a

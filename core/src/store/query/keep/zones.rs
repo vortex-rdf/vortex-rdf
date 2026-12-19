@@ -70,12 +70,14 @@ pub(super) fn keep_zone_set(
 }
 
 /// `selection`'s compare left pending, narrowed before it runs to the rows
-/// the zones of `keeps` (each a column and its keep) leave: the rows of
-/// every zone holding none of a keep's codes ([`ZoneSet::runs_left`])
-/// dropped from the rows the compare still has to compare, as
-/// [`keep_zone_set`] asks them of a pass over those rows. The compare stays
-/// pending over the rows left, or runs now where they fit its first piece
-/// ([`PendingResidual::narrowed`]). `None` where the selection has no
+/// the zones of `keeps` (each a column and its keep) leave, as
+/// [`keep_zone_set`] asks them of a pass over the rows it still has to
+/// compare: those rows cut to the span from the first zone no keep rules
+/// out to the last ([`ZoneSet::runs_left`]), and the zones between that a
+/// keep rules out, holding none of its codes, vetoed from the compare's own
+/// zone walk ([`PendingResidual::narrowed`]), so no row of either is
+/// compared and the rows stay a run. The compare stays pending, or runs now
+/// where the span fits its first piece. `None` where the selection has no
 /// compare pending or no keep rules out a row of it.
 ///
 /// [`PendingResidual::narrowed`]: crate::store::view::pending::PendingResidual::narrowed
@@ -104,9 +106,11 @@ pub(super) fn compare_narrowed_by_zones(
     let Some(left) = ZoneSet::runs_left(&sets, span) else {
         return Ok(None);
     };
-    pending
-        .narrowed(rows.clone().intersect_runs(&left))
-        .map(Some)
+    let spanned = match (left.first(), left.last()) {
+        (Some(first), Some(last)) => rows.clone().intersect_runs(&[first.start..last.end]),
+        _ => RowSelection::empty(),
+    };
+    pending.narrowed(spanned, &sets).map(Some)
 }
 
 impl VortexRdfStore {
