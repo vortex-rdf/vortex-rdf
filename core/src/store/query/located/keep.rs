@@ -144,7 +144,8 @@ impl LocatedRun {
     /// ([`relisted`](Self::relisted)). Every other keep is left to test on
     /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
     /// statistics, asked when a read first needs them, deciding the run's
-    /// checks and those keeps ([`arm`](Self::arm)).
+    /// checks and those keeps ([`arm`](Self::arm)), as they decide a listed
+    /// run's.
     pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
         let view = self.positions();
         let mut tested = Vec::new();
@@ -185,21 +186,22 @@ impl LocatedRun {
             tested.remove(at);
         }
         let rows = self.len();
-        if tested.is_empty() || rows == 0 {
-            return Ok(true);
+        if !tested.is_empty() && rows > 0 {
+            observe!(LocatedKeepTested(rows));
+            let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+            self.keeps = tested
+                .into_iter()
+                .enumerate()
+                .map(|(at, (slot, keep))| RunKeep {
+                    slot,
+                    test: keep.test(rows),
+                    keep: keep.clone(),
+                    bit: keep_bit(at),
+                })
+                .collect();
         }
-        observe!(LocatedKeepTested(rows));
-        let rows = usize::try_from(rows).unwrap_or(usize::MAX);
-        self.keeps = tested
-            .into_iter()
-            .enumerate()
-            .map(|(at, (slot, keep))| RunKeep {
-                slot,
-                test: keep.test(rows),
-                keep: keep.clone(),
-                bit: keep_bit(at),
-            })
-            .collect();
+        // Armed for its keeps, or, listed, as the run of another table it
+        // now is, whose graph it checks by row id.
         if let Some(tables) = Tables::of(store) {
             self.arm(&tables);
         }
