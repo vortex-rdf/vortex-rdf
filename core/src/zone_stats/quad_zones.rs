@@ -1,76 +1,147 @@
-//! The zone maps of an in-memory table's code columns ([`QuadZones`]), the
-//! base's quad table's and each index component's: one [`ColumnZones`] per
-//! code column, each 8,192-row zone's exact bounds, and for `g` the graphs
-//! each zone holds (`vortexrdf.value_counts`). A build takes them in the
-//! pass that compresses the code columns, which reads every code anyway
-//! ([`ZoneBuilder`]); a store loaded from a file or from bytes reads them
-//! from the file's zone tables ([`QuadZones::read`]). The residual compare
-//! asks a column's whole bounds first ([`ColumnZones::column_bounds`]), then
-//! classes the zones a selection touches against them
+//! The zone maps of an in-memory table ([`QuadZones`]), the base's quad
+//! table's and each index component's: one [`ColumnZones`] per code column,
+//! each 8,192-row zone's exact bounds, and for `g` the graphs each zone
+//! holds (`vortexrdf.value_counts`); and beside them a map of each string
+//! column of the `Default` and `TypedObject` layouts and of the typed
+//! object's kind ([`zones_other_column`]), each zone's bounds as Vortex's
+//! writer records them. A build takes the code columns' in the pass that
+//! compresses them, which reads every code anyway ([`ZoneBuilder`]), and
+//! the others from the zone tables the writer would record
+//! ([`column_map_of`]); a store loaded from a file or from bytes reads them
+//! from the file's zone tables ([`QuadZones::read`]). A residual's
+//! equality takes its check from the map of the column it names
+//! ([`QuadZones::eq_check`]) and asks the column's whole bounds first, then
+//! classes the zones a selection touches
 //! ([`ResidualCompare`](crate::store::scan::residual::ResidualCompare)); a
 //! base without them compares every row. A located run of an index
 //! component classes its checks and keeps against the component's.
 
 use std::sync::Arc;
 
+use vortex_array::ArrayRef;
+use vortex_array::dtype::{DType, FieldName};
+use vortex_array::scalar::Scalar;
+use vortex_layout::LayoutRef;
+use vortex_layout::segments::SegmentSource;
+
 use crate::error::Result;
+use crate::session::VORTEX_SESSION;
+use crate::store::array::unsigned_value;
+use crate::store::resident::CodeTable;
 #[cfg(test)]
 use crate::store::schema::PRIMARY_COLUMNS;
-use crate::store::schema::{CODE_DTYPE, TermCode, primary_slot};
+use crate::store::schema::{CODE_DTYPE, COL_G, COL_O_KIND, TermCode, primary_slot};
+use crate::zone_stats::strings::StringZones;
 use crate::zone_stats::value_counts::{Counts, MAX_VALUES};
-use crate::zone_stats::zone_map::{ColumnZones, ExactZoneMap, RecordedZones, ZONE_ROWS};
+use crate::zone_stats::zone_map::{
+    ColumnZones, ExactZoneMap, RecordedZones, ZONE_ROWS, is_unsigned_column,
+};
+use crate::zone_stats::zone_set::{ColumnMap, ZoneCheck};
 
-/// A table's code columns' zone maps, the base's quad table's or an index
-/// component's, in `(s, p, o, g)` slot order; a column without one is
-/// `None`.
+/// A table's zone maps, the base's quad table's or an index component's:
+/// its code columns', in `(s, p, o, g)` slot order (a column without one is
+/// `None`), and its other columns' that have one ([`zones_other_column`]),
+/// by name in the table's column order.
 #[derive(Default)]
-pub(crate) struct QuadZones([Option<Arc<ColumnZones>>; 4]);
+pub(crate) struct QuadZones {
+    codes: [Option<Arc<ColumnZones>>; 4],
+    others: Vec<(FieldName, ColumnMap)>,
+}
 
 impl QuadZones {
-    /// Slot `slot`'s zone map, if it has one.
+    /// Slot `slot`'s zone map, if its code column has one.
     pub(crate) fn get(&self, slot: usize) -> Option<&Arc<ColumnZones>> {
-        self.0.get(slot).and_then(Option::as_ref)
+        self.codes.get(slot).and_then(Option::as_ref)
     }
 
-    /// Column `name`'s zone map (`s`, `p`, `o` or `g`), if it has one.
+    /// Code column `name`'s zone map (`s`, `p`, `o` or `g`), if it has one.
     pub(crate) fn of_column(&self, name: &str) -> Option<&Arc<ColumnZones>> {
         self.get(primary_slot(name)?)
     }
 
     /// Record `zones` as slot `slot`'s.
     pub(crate) fn set(&mut self, slot: usize, zones: ColumnZones) {
-        self.0[slot] = Some(Arc::new(zones));
+        self.codes[slot] = Some(Arc::new(zones));
     }
 
-    /// The columns whose zones cover exactly `rows` rows in zones of
-    /// [`ZONE_ROWS`]: a column of other zones or rows is dropped, since its
+    /// Record `map` as column `name`'s, a column beside the code columns
+    /// ([`zones_other_column`]).
+    pub(crate) fn set_other(&mut self, name: FieldName, map: ColumnMap) {
+        self.others.push((name, map));
+    }
+
+    /// The maps of the columns beside the code columns, by name.
+    #[cfg(test)]
+    pub(crate) fn others(&self) -> &[(FieldName, ColumnMap)] {
+        &self.others
+    }
+
+    /// The check of `field = value` against `field`'s zone map, named by
+    /// `bit`: a code column's for an unsigned value, another column's by
+    /// its map's kind ([`ColumnMap::eq_check`]). `None` where the column
+    /// keeps no map, or `value` is of the other kind (a string against a
+    /// code column, a code against a string column) or null.
+    pub(crate) fn eq_check(&self, bit: u32, field: &str, value: &Scalar) -> Option<ZoneCheck> {
+        if let Some(zones) = self.of_column(field) {
+            return Some(ZoneCheck::eq(
+                bit,
+                unsigned_value(value)?,
+                Arc::clone(zones),
+            ));
+        }
+        let (_, map) = self
+            .others
+            .iter()
+            .find(|(name, _)| name.as_ref() == field)?;
+        map.eq_check(bit, value)
+    }
+
+    /// The maps whose zones cover exactly `rows` rows in zones of
+    /// [`ZONE_ROWS`]: a map of other zones or rows is dropped, since its
     /// zones do not line up with a table of `rows` rows.
     pub(crate) fn covering(mut self, rows: u64) -> Self {
-        for column in &mut self.0 {
-            if column.as_ref().is_some_and(|zones| {
-                zones.zone_len() != ZONE_ROWS as u64
-                    || zones.zones() != rows.div_ceil(ZONE_ROWS as u64)
-                    || zones.row_count() != rows
-            }) {
+        let lines_up = |zone_len: u64, zones: u64, row_count: u64| {
+            zone_len == ZONE_ROWS as u64
+                && zones == rows.div_ceil(ZONE_ROWS as u64)
+                && row_count == rows
+        };
+        for column in &mut self.codes {
+            if column
+                .as_ref()
+                .is_some_and(|zones| !lines_up(zones.zone_len(), zones.zones(), zones.row_count()))
+            {
                 *column = None;
             }
         }
+        self.others.retain(|(_, map)| match map {
+            ColumnMap::Codes(zones) => lines_up(zones.zone_len(), zones.zones(), zones.row_count()),
+            ColumnMap::Terms(zones) => lines_up(zones.zone_len(), zones.zones(), zones.row_count()),
+        });
         self
     }
 
-    /// The zone maps of a store file's table's code columns, the quad
-    /// child's or an index child's, read from their zone tables with `g`'s
-    /// recorded graphs ([`ColumnZones::read`]): each of `s`, `p`, `o` and `g`
-    /// that is a non-nullable `u64` column zoned in [`ZONE_ROWS`]-row zones
-    /// with exact bounds. `table` is the child's struct layout, its segments
-    /// read from `source`; a column without such a map has none (a string
-    /// column, a reference child's `val`). The columns' tables are read
-    /// concurrently: over a file read through I/O, each read waits.
+    /// The zone maps of a store file's table, the quad child's or an index
+    /// child's (`kind`), read from their zone tables: each of `s`, `p`, `o`
+    /// and `g` that is a non-nullable `u64` column zoned in [`ZONE_ROWS`]-row
+    /// zones with exact bounds, with `g`'s recorded graphs
+    /// ([`ColumnZones::read`]); and each other column `kind` keeps a map of
+    /// ([`zones_other_column`]), from its zone table or its constant
+    /// ([`read_column_map`]). `table` is the child's struct layout, its
+    /// segments read from `source`; a column without such a map has none (a
+    /// reference child's `val`, a column zoned otherwise). The columns are
+    /// read concurrently: over a file read through I/O, each read waits.
     pub(crate) async fn read(
-        table: &vortex_layout::LayoutRef,
-        source: &Arc<dyn vortex_layout::segments::SegmentSource>,
+        table: &LayoutRef,
+        source: &Arc<dyn SegmentSource>,
+        kind: CodeTable,
     ) -> Result<Self> {
         use vortex_layout::LayoutChildType;
+
+        /// A column's map, read for a code slot or by name.
+        enum Read {
+            Code(usize, Option<ColumnZones>),
+            Other(FieldName, Option<ColumnMap>),
+        }
 
         if table
             .as_opt::<vortex_layout::layouts::struct_::Struct>()
@@ -83,38 +154,126 @@ impl QuadZones {
             let Some(LayoutChildType::Field(name)) = table.slot_type(slot) else {
                 continue;
             };
-            let Some(quad_slot) = primary_slot(name.as_ref()) else {
-                continue;
-            };
             let Some(column) = table.slot(slot)? else {
                 continue;
             };
-            if zoned_code_column(&column) {
-                columns.push((quad_slot, column));
+            let code_slot = primary_slot(name.as_ref()).filter(|_| zoned_code_column(&column));
+            if code_slot.is_some() || zones_other_column(kind, name.as_ref(), column.dtype()) {
+                columns.push((code_slot, name, column));
             }
         }
-        let read = columns.into_iter().map(|(slot, column)| async move {
-            Result::Ok((slot, ColumnZones::read(&column, source).await?))
-        });
+        let read = columns
+            .into_iter()
+            .map(|(code_slot, name, column)| async move {
+                Result::Ok(match code_slot {
+                    Some(slot) => Read::Code(slot, ColumnZones::read(&column, source).await?),
+                    None => Read::Other(name, read_column_map(&column, source).await?),
+                })
+            });
         let mut zones = Self::default();
-        for (slot, column) in futures::future::try_join_all(read).await? {
-            if let Some(column) = column {
-                zones.0[slot] = Some(Arc::new(column));
+        for read in futures::future::try_join_all(read).await? {
+            match read {
+                Read::Code(slot, Some(column)) => zones.codes[slot] = Some(Arc::new(column)),
+                Read::Other(name, Some(map)) => zones.others.push((name, map)),
+                Read::Code(_, None) | Read::Other(_, None) => {}
             }
         }
         Ok(zones)
     }
 
-    /// The columns that have zones, in `(s, p, o, g)` order.
+    /// The code columns that have zones, in `(s, p, o, g)` order.
     #[cfg(test)]
     pub(crate) fn columns(&self) -> Vec<String> {
         PRIMARY_COLUMNS
             .iter()
-            .zip(&self.0)
+            .zip(&self.codes)
             .filter(|(_, zones)| zones.is_some())
             .map(|(name, _)| name.to_string())
             .collect()
     }
+}
+
+/// Whether a `kind` table keeps a map of its column `name`, of dtype
+/// `dtype`, beside its code columns': each string column of the base and
+/// the typed object's kind (a non-nullable unsigned column), which a
+/// residual's equalities name; of a component, a string graph column alone,
+/// the one column a component's graph check asks.
+pub(crate) fn zones_other_column(kind: CodeTable, name: &str, dtype: &DType) -> bool {
+    let string = matches!(dtype, DType::Utf8(_));
+    match kind {
+        CodeTable::Base => string || (name == COL_O_KIND && is_unsigned_column(dtype)),
+        CodeTable::Component => string && name == COL_G,
+    }
+}
+
+/// The map of `column`, a column beside the code columns, as a build takes
+/// it from the rows: a string column's [`StringZones`], an unsigned one's
+/// [`ColumnZones`] (the typed object's kind), each decoded from the zone
+/// table Vortex's writer records for it. `None` for a column of no rows or
+/// of another dtype.
+pub(crate) fn column_map_of(column: &ArrayRef) -> Result<Option<ColumnMap>> {
+    if column.is_empty() {
+        return Ok(None);
+    }
+    Ok(match column.dtype() {
+        DType::Utf8(_) => Some(ColumnMap::Terms(Arc::new(StringZones::of_column(column)?))),
+        dtype if is_unsigned_column(dtype) => {
+            ColumnZones::of_column(column)?.map(|zones| ColumnMap::Codes(Arc::new(zones)))
+        }
+        _ => None,
+    })
+}
+
+/// The map of `column`, a column beside the code columns, as a load reads
+/// it through `source`: from its zone table (a string column's
+/// [`StringZones::read`], an unsigned one's [`ColumnZones::read`]); or,
+/// where Vortex wrote the column as one constant, which it zones not, from
+/// the constant as a build takes it from the rows ([`column_map_of`]).
+/// `None` for a column of no rows, or one zoned otherwise.
+pub(crate) async fn read_column_map(
+    column: &LayoutRef,
+    source: &Arc<dyn SegmentSource>,
+) -> Result<Option<ColumnMap>> {
+    if column.row_count() == 0 {
+        return Ok(None);
+    }
+    if let Some(constant) = constant_column(column, source).await? {
+        return column_map_of(&constant);
+    }
+    Ok(match column.dtype() {
+        DType::Utf8(_) => StringZones::read(column, source)
+            .await?
+            .map(|zones| ColumnMap::Terms(Arc::new(zones))),
+        _ => ColumnZones::read(column, source)
+            .await?
+            .map(|zones| ColumnMap::Codes(Arc::new(zones))),
+    })
+}
+
+/// `column`'s rows, read through `source`, where Vortex's writer wrote them
+/// as one constant: a flat layout of a constant array, which its constant
+/// step writes for a column of one value. `None` for any other layout.
+async fn constant_column(
+    column: &LayoutRef,
+    source: &Arc<dyn SegmentSource>,
+) -> Result<Option<ArrayRef>> {
+    if column
+        .as_opt::<vortex_layout::layouts::flat::Flat>()
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let reader = column.new_reader(
+        "constant-column".into(),
+        Arc::clone(source),
+        &VORTEX_SESSION,
+        &Default::default(),
+    )?;
+    let chunks = crate::io::read::scan_reader_chunks(reader).await?;
+    Ok(match chunks.as_slice() {
+        [array] if array.as_constant().is_some() => Some(array.clone()),
+        _ => None,
+    })
 }
 
 /// A column's zone map gathered in row order, a run of rows at a time, each

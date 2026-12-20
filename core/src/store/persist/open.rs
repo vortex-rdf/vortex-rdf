@@ -28,6 +28,7 @@ use vortex_array::{IntoArray, VortexSessionExecute};
 use crate::store::VortexRdfStore;
 use crate::store::construct::resolved_layout;
 use crate::store::indexes::COL_RID;
+use crate::store::resident::CodeTable;
 use crate::store::schema::{CODE_PTYPE, ROW_ID_PTYPE, is_code_column_name};
 use crate::zone_stats::quad_zones::QuadZones;
 
@@ -218,7 +219,8 @@ async fn component_zones(
 ) -> Result<Vec<(&'static str, QuadZones)>> {
     let reads = file.index_children().iter().map(|child| async move {
         let table = file.index_child_layout(child)?;
-        Result::Ok((child.identity.name, QuadZones::read(&table, source).await?))
+        let zones = QuadZones::read(&table, source, CodeTable::Component).await?;
+        Result::Ok((child.identity.name, zones))
     });
     futures::future::try_join_all(reads).await
 }
@@ -278,7 +280,7 @@ impl VortexRdfStore {
         let (quads, source) = (file.quad_layout()?, file.segment_source());
         let (mut parts, zones, mut children) = futures::try_join!(
             opened.to_serializable_parts(),
-            QuadZones::read(&quads, &source),
+            QuadZones::read(&quads, &source, CodeTable::Base),
             component_zones(file, &source),
         )?;
         // Each index component keeps its child's zone maps.
@@ -393,8 +395,12 @@ impl VortexRdfStore {
         let root = file.footer().layout();
         let typed = root.as_::<container::RdfStoreLayoutVTable>();
         // The base's zone bounds, from the quad child's zone maps.
-        let zones =
-            QuadZones::read(&container::quad_source(typed)?, &file.segment_source()).await?;
+        let zones = QuadZones::read(
+            &container::quad_source(typed)?,
+            &file.segment_source(),
+            CodeTable::Base,
+        )
+        .await?;
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let quads = quads.execute::<StructArray>(&mut ctx)?.into_array();
         // Restore the subject stamp from the file's recorded provenance,
@@ -419,7 +425,7 @@ impl VortexRdfStore {
         let mut components = Vec::with_capacity(roster.index_children.len());
         for child in &roster.index_children {
             let table = container::component_child(typed, child.slot)?;
-            let zones = QuadZones::read(&table, &source).await?;
+            let zones = QuadZones::read(&table, &source, CodeTable::Component).await?;
             components.push(adopt_component(child.identity, reader(child.slot)?).with_zones(zones));
         }
         let layout = resolved_layout(dict, quads.dtype())?;

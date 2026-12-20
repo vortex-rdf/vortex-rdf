@@ -2,7 +2,9 @@
 //! whose zone table records each zone's exact bounds
 //! ([`exact_bound_aggregates`]), and for a graph column the values each zone
 //! holds (`vortexrdf.value_counts`). A quad child's code columns are zoned
-//! every [`ZONE_ROWS`] rows, a dictionary's term column once per window.
+//! every [`ZONE_ROWS`] rows, a dictionary's term column once per window. A
+//! build computes the zone table the writer records for a column
+//! ([`zone_table`]), so one decoder reads a built and a read map.
 
 use std::sync::Arc;
 
@@ -50,39 +52,14 @@ impl ExactZoneMap {
     /// `column`'s zone map, when `column` is zoned with every aggregate of
     /// [`exact_bound_aggregates`].
     pub(crate) fn of(column: &LayoutRef) -> Option<Self> {
-        let zoned = column.as_opt::<Zoned>()?;
-        let wanted = exact_bound_aggregates();
-        // A zoned layout holds one zone map or more (a store file, written
-        // under the core edition, one), each with its own zone length and
-        // aggregates; the table of zone map `i` is the layout's child `i + 1`.
-        // A zone map whose zones are empty (some old files) bounds nothing.
-        let (index, spec) = zoned.zone_maps().iter().enumerate().find(|(_, spec)| {
-            let present: Vec<String> = spec.aggregate_fns().iter().map(|a| a.to_string()).collect();
-            spec.zone_len() > 0
-                && wanted
-                    .iter()
-                    .all(|aggregate| present.contains(&aggregate.to_string()))
-        })?;
-        let table = column.slot(index + 1).ok().flatten()?;
-        Some(Self {
-            table,
-            zone_len: spec.zone_len(),
-        })
+        let (table, zone_len) = zone_table_layout(column, &exact_bound_aggregates())?;
+        Some(Self { table, zone_len })
     }
 
     /// The zone table, read through `source`: one row per zone, a column
     /// per aggregate.
     pub(crate) async fn read_table(&self, source: &Arc<dyn SegmentSource>) -> Result<StructArray> {
-        let reader = self.table.new_reader(
-            "zone-table".into(),
-            Arc::clone(source),
-            &VORTEX_SESSION,
-            &Default::default(),
-        )?;
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        Ok(crate::io::read::scan_all_reader(reader)
-            .await?
-            .execute::<StructArray>(&mut ctx)?)
+        read_zone_table(&self.table, source).await
     }
 
     #[cfg(feature = "file-io")]
@@ -97,8 +74,96 @@ impl ExactZoneMap {
     }
 }
 
-/// A non-nullable `u64` column's zone map: each zone's exact bounds (the
-/// zone table's [`exact_bound_aggregates`]); and beside them, where the
+/// The zone map of `column` that records every aggregate of `wanted`
+/// (named as each prints) in zones that are not empty: its zone table's
+/// layout and its rows per zone, the last zone's excepted. `None` when
+/// `column` is not zoned, or none of its zone maps records them.
+pub(crate) fn zone_table_layout(
+    column: &LayoutRef,
+    wanted: &[AggregateFnRef],
+) -> Option<(LayoutRef, usize)> {
+    let zoned = column.as_opt::<Zoned>()?;
+    // A zoned layout holds one zone map or more (a store file, written
+    // under the core edition, one), each with its own zone length and
+    // aggregates; the table of zone map `i` is the layout's child `i + 1`.
+    // A zone map whose zones are empty (some old files) bounds nothing.
+    let (index, spec) = zoned.zone_maps().iter().enumerate().find(|(_, spec)| {
+        let present: Vec<String> = spec.aggregate_fns().iter().map(|a| a.to_string()).collect();
+        spec.zone_len() > 0
+            && wanted
+                .iter()
+                .all(|aggregate| present.contains(&aggregate.to_string()))
+    })?;
+    let table = column.slot(index + 1).ok().flatten()?;
+    Some((table, spec.zone_len()))
+}
+
+/// The zone table whose layout is `table`, read through `source`: one row
+/// per zone, a column per aggregate.
+pub(crate) async fn read_zone_table(
+    table: &LayoutRef,
+    source: &Arc<dyn SegmentSource>,
+) -> Result<StructArray> {
+    let reader = table.new_reader(
+        "zone-table".into(),
+        Arc::clone(source),
+        &VORTEX_SESSION,
+        &Default::default(),
+    )?;
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    Ok(crate::io::read::scan_all_reader(reader)
+        .await?
+        .execute::<StructArray>(&mut ctx)?)
+}
+
+/// The zone table Vortex's zoned writer records for `column` with
+/// `aggregates`, zoned every [`ZONE_ROWS`] rows: a row per zone, a column
+/// per aggregate (named as it prints), each zone's partial state
+/// accumulated over the zone's rows as one array, as the writer
+/// accumulates a block. A build takes a column's zone map from it, so a
+/// built store's zones are those its file records.
+pub(crate) fn zone_table(column: &ArrayRef, aggregates: &[AggregateFnRef]) -> Result<StructArray> {
+    use vortex_array::builders::builder_with_capacity_in;
+    use vortex_array::dtype::FieldName;
+    use vortex_array::memory::BufferAllocatorRef;
+    use vortex_array::validity::Validity;
+
+    let (dtype, len) = (column.dtype(), column.len());
+    let zones = len.div_ceil(ZONE_ROWS);
+    let slices = (0..zones)
+        .map(|zone| column.slice(zone * ZONE_ROWS..((zone + 1) * ZONE_ROWS).min(len)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let (mut names, mut states) = (Vec::new(), Vec::new());
+    for aggregate in aggregates {
+        let state = aggregate
+            .state_dtype(dtype)
+            .ok_or_else(|| {
+                crate::error::VortexRdfError::InvalidInput(format!(
+                    "no {aggregate} zone state of {dtype}"
+                ))
+            })?
+            .as_nullable();
+        let mut builder = builder_with_capacity_in(&state, zones, BufferAllocatorRef::static_ref());
+        for slice in &slices {
+            let mut accumulator = aggregate.accumulator(dtype)?;
+            accumulator.accumulate(slice, &mut ctx)?;
+            builder.append_scalar(&accumulator.partial_scalar()?.cast(&state)?)?;
+        }
+        names.push(FieldName::from(aggregate.to_string()));
+        states.push(builder.finish());
+    }
+    Ok(StructArray::try_new(
+        names.into(),
+        states,
+        zones,
+        Validity::NonNullable,
+    )?)
+}
+
+/// A non-nullable unsigned column's zone map, a code column's or the typed
+/// object's kind's: each zone's exact bounds (the zone table's
+/// [`exact_bound_aggregates`]), widened to `u64`; and beside them, where the
 /// column records them (`vortexrdf.value_counts`, a graph column of a file
 /// written since the `vortexrdf 2026.11.0` edition), the values each zone
 /// holds with their rows, decoded once. How a zone stands against a check's
@@ -227,29 +292,54 @@ impl ColumnZones {
     }
 
     /// `column`'s zone map, read through `source`: `None` when `column` is
-    /// not a non-nullable `u64` column zoned with exact bounds
+    /// not a non-nullable unsigned column zoned with exact bounds
     /// ([`ExactZoneMap`]), or a bound is null. The values each zone holds
     /// come with it where the zone table records them.
     pub(crate) async fn read(
         column: &LayoutRef,
         source: &Arc<dyn SegmentSource>,
     ) -> Result<Option<Self>> {
-        use crate::zone_stats::value_counts::{state_dtype, value_counts};
-        use vortex_array::arrays::PrimitiveArray;
-        use vortex_array::dtype::{DType, Nullability, PType};
-
-        if column.dtype() != &DType::Primitive(PType::U64, Nullability::NonNullable) {
+        if !is_unsigned_column(column.dtype()) {
             return Ok(None);
         }
         let Some(map) = ExactZoneMap::of(column) else {
             return Ok(None);
         };
         let table = map.read_table(source).await?;
+        Self::of_table(&table, map.zone_len as u64, column.row_count())
+    }
+
+    /// The zone map of `column`, a non-nullable unsigned column zoned every
+    /// [`ZONE_ROWS`] rows, as a build takes it: the zone table Vortex's
+    /// writer records for it ([`zone_table`] of [`exact_bound_aggregates`]),
+    /// decoded. `None` for a column of no rows.
+    pub(crate) fn of_column(column: &ArrayRef) -> Result<Option<Self>> {
+        if column.is_empty() {
+            return Ok(None);
+        }
+        let table = zone_table(column, &exact_bound_aggregates())?;
+        Self::of_table(&table, ZONE_ROWS as u64, column.len() as u64)
+    }
+
+    /// The zone map whose zone table is `table`, `zone_len` rows a zone but
+    /// the last and `row_count` rows in all: each zone's exact bounds,
+    /// unsigned and widened to `u64`, with the values each zone holds where
+    /// the table records them. `None` when the table lacks a bound, holds a
+    /// null one or bounds of another type; an error when its zones do not
+    /// cover `row_count` rows in zones of `zone_len`.
+    pub(crate) fn of_table(
+        table: &StructArray,
+        zone_len: u64,
+        row_count: u64,
+    ) -> Result<Option<Self>> {
+        use crate::zone_stats::value_counts::{state_dtype, value_counts};
+        use vortex_array::arrays::PrimitiveArray;
+
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let Some((maxes, mins)) = bounds_of::<PrimitiveArray>(&table, &mut ctx)? else {
+        let Some((maxes, mins)) = bounds_of::<PrimitiveArray>(table, &mut ctx)? else {
             return Ok(None);
         };
-        if maxes.ptype() != PType::U64 || mins.ptype() != PType::U64 {
+        if !maxes.ptype().is_unsigned_int() || !mins.ptype().is_unsigned_int() {
             return Ok(None);
         }
         // A column of another dtype under the statistic's name is not one
@@ -259,10 +349,10 @@ impl ColumnZones {
             .filter(|states| states.dtype() == &state_dtype())
             .cloned();
         let zones = Self::from_bounds(
-            mins.into_buffer::<u64>(),
-            maxes.into_buffer::<u64>(),
-            map.zone_len as u64,
-            column.row_count(),
+            widened(mins, &mut ctx)?,
+            widened(maxes, &mut ctx)?,
+            zone_len,
+            row_count,
         )?;
         match states {
             Some(states) => zones.with_recorded(states).map(Some),
@@ -355,6 +445,33 @@ pub(crate) fn footer_bounds(file: &vortex_file::VortexFile, column: &str) -> Opt
     let min = set.get_as::<u64>(Stat::Min, dtype).as_exact()?;
     let max = set.get_as::<u64>(Stat::Max, dtype).as_exact()?;
     Some((min, max))
+}
+
+/// Whether `dtype` is a non-nullable unsigned integer: a code column's, or
+/// the typed object's kind's.
+pub(crate) fn is_unsigned_column(dtype: &vortex_array::dtype::DType) -> bool {
+    use vortex_array::dtype::{DType, Nullability};
+    matches!(dtype, DType::Primitive(ptype, Nullability::NonNullable) if ptype.is_unsigned_int())
+}
+
+/// `bounds`, an unsigned zone table column, widened to `u64`.
+fn widened(
+    bounds: vortex_array::arrays::PrimitiveArray,
+    ctx: &mut ExecutionCtx,
+) -> Result<vortex_buffer::Buffer<u64>> {
+    use vortex_array::IntoArray as _;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::builtins::ArrayBuiltins as _;
+    use vortex_array::dtype::{DType, Nullability, PType};
+
+    if bounds.ptype() == PType::U64 {
+        return Ok(bounds.into_buffer::<u64>());
+    }
+    Ok(bounds
+        .into_array()
+        .cast(DType::Primitive(PType::U64, Nullability::Nullable))?
+        .execute::<PrimitiveArray>(ctx)?
+        .into_buffer::<u64>())
 }
 
 /// A zone table's exact `(max, min)` columns executed to `A`: `None` when

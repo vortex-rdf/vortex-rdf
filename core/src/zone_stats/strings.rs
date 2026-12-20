@@ -17,14 +17,14 @@ use std::sync::Arc;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::arrays::struct_::StructArrayExt as _;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinViewArray};
-use vortex_array::dtype::FieldName;
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute as _};
+use vortex_layout::LayoutRef;
+use vortex_layout::segments::SegmentSource;
 
 use crate::error::{Result, VortexRdfError};
 use crate::session::VORTEX_SESSION;
 use crate::store::array::StrColReader;
-use crate::zone_stats::zone_map::ZONE_ROWS;
+use crate::zone_stats::zone_map::{ZONE_ROWS, read_zone_table, zone_table, zone_table_layout};
 
 /// The bytes a string zone bound keeps: Vortex's default for the bounded
 /// zone aggregates (`default_bounded_stat_max_bytes`, which vortex-layout
@@ -50,45 +50,11 @@ pub(crate) fn string_zone_aggregates() -> Arc<[AggregateFnRef]> {
 }
 
 /// The zone table Vortex's zoned writer records for `column`, a Utf8
-/// column zoned every [`ZONE_ROWS`] rows: a row per zone, a column per
-/// aggregate of [`string_zone_aggregates`] (named as the aggregate prints),
-/// each zone's partial state accumulated over the zone's rows as one
-/// array, as the writer accumulates a block. Each zone's bounded maximum
-/// and minimum share one pass over its strings, cached on its slice.
+/// column zoned every [`ZONE_ROWS`] rows: [`zone_table`] of
+/// [`string_zone_aggregates`]. Each zone's bounded maximum and minimum
+/// share one pass over its strings, cached on its slice.
 pub(crate) fn string_zone_table(column: &ArrayRef) -> Result<StructArray> {
-    use vortex_array::builders::builder_with_capacity_in;
-    use vortex_array::memory::BufferAllocatorRef;
-
-    let (dtype, len) = (column.dtype(), column.len());
-    let zones = len.div_ceil(ZONE_ROWS);
-    let slices = (0..zones)
-        .map(|zone| column.slice(zone * ZONE_ROWS..((zone + 1) * ZONE_ROWS).min(len)))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    let aggregates = string_zone_aggregates();
-    let (mut names, mut states) = (Vec::new(), Vec::new());
-    for aggregate in aggregates.iter() {
-        let state = aggregate
-            .state_dtype(dtype)
-            .ok_or_else(|| {
-                VortexRdfError::InvalidInput(format!("no {aggregate} zone state of {dtype}"))
-            })?
-            .as_nullable();
-        let mut builder = builder_with_capacity_in(&state, zones, BufferAllocatorRef::static_ref());
-        for slice in &slices {
-            let mut accumulator = aggregate.accumulator(dtype)?;
-            accumulator.accumulate(slice, &mut ctx)?;
-            builder.append_scalar(&accumulator.partial_scalar()?.cast(&state)?)?;
-        }
-        names.push(FieldName::from(aggregate.to_string()));
-        states.push(builder.finish());
-    }
-    Ok(StructArray::try_new(
-        names.into(),
-        states,
-        zones,
-        Validity::NonNullable,
-    )?)
+    zone_table(column, &string_zone_aggregates())
 }
 
 /// A zone's upper bound ([`StringZones`]).
@@ -175,6 +141,29 @@ impl StringZones {
         Self::of_table(&table, ZONE_ROWS as u64, column.len() as u64)?.ok_or_else(|| {
             VortexRdfError::InvalidInput("a built zone table is not a string zone map".into())
         })
+    }
+
+    /// `column`'s zone map as its file carries it: a Utf8 column zoned with
+    /// every aggregate of [`string_zone_aggregates`] in [`ZONE_ROWS`]-row
+    /// zones, its zone table read through `source` and decoded
+    /// ([`of_table`](Self::of_table)). `None` for any other column, one
+    /// zoned in zones of another length included: those would not line up
+    /// with an in-memory copy of its rows.
+    pub(crate) async fn read(
+        column: &LayoutRef,
+        source: &Arc<dyn SegmentSource>,
+    ) -> Result<Option<Self>> {
+        if !matches!(column.dtype(), vortex_array::dtype::DType::Utf8(_)) {
+            return Ok(None);
+        }
+        let Some((table, zone_len)) = zone_table_layout(column, &string_zone_aggregates()) else {
+            return Ok(None);
+        };
+        if zone_len != ZONE_ROWS {
+            return Ok(None);
+        }
+        let table = read_zone_table(&table, source).await?;
+        Self::of_table(&table, zone_len as u64, column.row_count())
     }
 
     /// How zone `zone` stands against `x = value`, by Vortex's own rule:
