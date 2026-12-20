@@ -131,13 +131,19 @@ impl InMemoryServePlan {
                     SpanRows::Runs(_) => None,
                 };
                 let (zones, mut tally) = (LazyCell::new(zones), ZoneTally::default());
+                let rids = listed.map(|rids| &rids[..]);
                 for (n, window) in growing_windows(span.len()).enumerate() {
                     // The first window is tested whole: a read its rows
-                    // hold builds no zone check.
+                    // hold builds no zone check and cuts no parts.
                     let zones = if n == 0 { None } else { zones.as_ref() };
-                    let parts = span.zone_parts(window, zones);
-                    let counted = zones.map(|_| &mut tally);
-                    if !pass.take_parts(span, &parts, listed.map(|rids| &rids[..]), counted) {
+                    let reads_on = match zones {
+                        Some(zones) => {
+                            let parts = span.zone_parts(window, Some(zones));
+                            pass.take_parts(span, &parts, rids, &mut tally)
+                        }
+                        None => pass.take_rows(span, window, rids),
+                    };
+                    if !reads_on {
                         break;
                     }
                 }
@@ -285,19 +291,28 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
         self.positions.len() < self.reach
     }
 
+    /// Tests rows `rows` of `span`'s rows (indices among them) as
+    /// [`take`](Self::take) tests them, beside their base row ids where
+    /// `rids` lists the span's rows' (one a row); whether the pass reads on.
+    fn take_rows(&mut self, span: &ServedSpan, rows: Range<usize>, rids: Option<&[RowId]>) -> bool {
+        let read = PointRows::of(&span.read(rows.clone()));
+        self.take(&read, rids.map(|rids| &rids[rows]))
+    }
+
     /// Takes `parts` of `span`'s rows (in order, as
     /// [`ServedSpan::zone_parts`] cuts them; `rids` the span's rows' base
     /// row ids where it lists them) until the pass reaches: a skipped part
     /// neither read nor tested, a taken one's rows kept untested as far as
     /// the pass still reaches ([`take_untested`](Self::take_untested)) and
-    /// a tested one's as [`take`](Self::take) tests them; each part counted
-    /// in `tally` as far as the pass went. Whether the pass reads on.
+    /// a tested one's as [`take_rows`](Self::take_rows) tests them; each
+    /// part counted in `tally` as far as the pass went. Whether the pass
+    /// reads on.
     fn take_parts(
         &mut self,
         span: &ServedSpan,
         parts: &Parts,
         rids: Option<&[RowId]>,
-        mut tally: Option<&mut ZoneTally>,
+        tally: &mut ZoneTally,
     ) -> bool {
         for (pass, part) in parts {
             let handled = match pass {
@@ -310,14 +325,11 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
                     rows.len()
                 }
                 PartPass::Test => {
-                    let rows = PointRows::of(&span.read(part.clone()));
-                    self.take(&rows, rids.map(|rids| &rids[part.clone()]));
+                    self.take_rows(span, part.clone(), rids);
                     part.len()
                 }
             };
-            if let Some(tally) = tally.as_deref_mut() {
-                tally.add(*pass, handled);
-            }
+            tally.add(*pass, handled);
             if self.positions.len() >= self.reach {
                 return false;
             }
