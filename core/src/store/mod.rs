@@ -7,6 +7,7 @@ mod construct;
 pub(crate) mod indexes;
 pub(crate) mod layouts;
 pub(crate) mod persist;
+pub(crate) mod predicate_counts;
 pub(crate) mod probes;
 pub(crate) mod query;
 pub(crate) mod read;
