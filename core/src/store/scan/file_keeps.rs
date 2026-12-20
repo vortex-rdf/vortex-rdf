@@ -91,7 +91,7 @@ pub(crate) async fn kept_file_rows(
         ranges
     };
     let filter = filter
-        .map(|filter| SplitFilter::new(file, filter))
+        .map(|filter| SplitFilter::new(file, filter, selection))
         .transpose()?;
     let reader = file.layout_reader()?;
     // Each tested column's projection, bound once for every split.

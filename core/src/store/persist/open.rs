@@ -28,6 +28,7 @@ use vortex_array::{IntoArray, VortexSessionExecute};
 use crate::store::VortexRdfStore;
 use crate::store::construct::resolved_layout;
 use crate::store::indexes::COL_RID;
+use crate::store::resident::CodeTable;
 use crate::store::schema::{CODE_PTYPE, ROW_ID_PTYPE, is_code_column_name};
 use crate::zone_stats::quad_zones::QuadZones;
 
@@ -205,12 +206,13 @@ impl ComponentRoster {
     }
 }
 
-/// The zone maps of a store file's index children's code columns, by
-/// component name, as an in-memory component keeps them
-/// ([`QuadZones::read`] of each child's table): read concurrently, each from
-/// its columns' zone tables through `source`. A column whose zone table is
-/// missing or shaped otherwise has no map; one that fails to decode fails
-/// the open, as the quad child's does.
+/// The zone maps of a store file's index children, by component name, as
+/// an in-memory component keeps them ([`QuadZones::read`] of each child's
+/// table): its code columns' and, under a string layout, its graph
+/// column's, read concurrently, each from its columns' zone tables through
+/// `source`. A column whose zone table is missing or shaped otherwise has
+/// no map; one that fails to decode fails the open, as the quad child's
+/// does.
 #[cfg(feature = "file-io")]
 async fn component_zones(
     file: &NativeStoreFile,
@@ -218,7 +220,8 @@ async fn component_zones(
 ) -> Result<Vec<(&'static str, QuadZones)>> {
     let reads = file.index_children().iter().map(|child| async move {
         let table = file.index_child_layout(child)?;
-        Result::Ok((child.identity.name, QuadZones::read(&table, source).await?))
+        let zones = QuadZones::read(&table, source, CodeTable::Component).await?;
+        Result::Ok((child.identity.name, zones))
     });
     futures::future::try_join_all(reads).await
 }
@@ -278,7 +281,7 @@ impl VortexRdfStore {
         let (quads, source) = (file.quad_layout()?, file.segment_source());
         let (mut parts, zones, mut children) = futures::try_join!(
             opened.to_serializable_parts(),
-            QuadZones::read(&quads, &source),
+            QuadZones::read(&quads, &source, CodeTable::Base),
             component_zones(file, &source),
         )?;
         // Each index component keeps its child's zone maps.
@@ -364,7 +367,7 @@ impl VortexRdfStore {
     /// into an in-memory base, the dictionary child is lifted resident, and
     /// the index children become in-memory components adopted *un-executed*
     /// (buffer-backed) and canonicalized on their first use, so a load pays
-    /// only its code columns' zone tables for an index it never queries.
+    /// only an index's zone tables for an index it never queries.
     ///
     /// The subject binary-search stamp is restored from the file's own
     /// provenance, never assumed: only when the root metadata records a
@@ -393,8 +396,12 @@ impl VortexRdfStore {
         let root = file.footer().layout();
         let typed = root.as_::<container::RdfStoreLayoutVTable>();
         // The base's zone bounds, from the quad child's zone maps.
-        let zones =
-            QuadZones::read(&container::quad_source(typed)?, &file.segment_source()).await?;
+        let zones = QuadZones::read(
+            &container::quad_source(typed)?,
+            &file.segment_source(),
+            CodeTable::Base,
+        )
+        .await?;
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let quads = quads.execute::<StructArray>(&mut ctx)?.into_array();
         // Restore the subject stamp from the file's recorded provenance,
@@ -410,16 +417,17 @@ impl VortexRdfStore {
             ))),
             None => None,
         };
-        // Adopted by reader, nothing read but the code columns' zone tables:
-        // the child's scan and canonicalization wait for the component's
-        // first use (an index probe, serialization). Sound because each
-        // reader sits over the buffer the file was opened from (see
+        // Adopted by reader, nothing read but the zone tables of its code
+        // columns and, under a string layout, of its graph column: the
+        // child's scan and canonicalization wait for the component's first
+        // use (an index probe, serialization). Sound because each reader
+        // sits over the buffer the file was opened from (see
         // `adopt_component`).
         let source = file.segment_source();
         let mut components = Vec::with_capacity(roster.index_children.len());
         for child in &roster.index_children {
             let table = container::component_child(typed, child.slot)?;
-            let zones = QuadZones::read(&table, &source).await?;
+            let zones = QuadZones::read(&table, &source, CodeTable::Component).await?;
             components.push(adopt_component(child.identity, reader(child.slot)?).with_zones(zones));
         }
         let layout = resolved_layout(dict, quads.dtype())?;

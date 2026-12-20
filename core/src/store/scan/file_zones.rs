@@ -1,30 +1,33 @@
-//! The zone steps of a file filter of code equalities over the quad table
-//! (`file_filter`): the rows of a split it takes unread, in zones where
-//! every row holds every code ([`every_row_zones`]) or, for a count, also in
-//! mixed zones a record counts ([`unread_zones`]); and the ranges a count
-//! evaluates, cut at zone starts so that no zone a record could count lies
-//! in two of them ([`FilterZones::count_ranges`]).
+//! The zone steps of a file filter of equalities over the quad table
+//! (`file_filter`), each a code or a string layout's term: the rows of a
+//! split it takes unread, in zones where every row holds every value
+//! ([`every_row_zones`]) or, for a count, also in mixed zones a record
+//! counts ([`unread_zones`]); and the ranges a count evaluates, cut at zone
+//! starts so that no zone a record could count lies in two of them
+//! ([`FilterZones::count_ranges`]).
 
 use std::ops::{BitAnd, Range};
 
+use vortex_array::dtype::FieldName;
+use vortex_array::scalar::Scalar;
 use vortex_mask::Mask;
 
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::PushedFilter;
 use crate::store::scan::file_filter::split_slices;
+use crate::store::scan::residual::asks_statistics;
 use crate::zone_stats::file_maps::ZoneMaps;
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
 
-/// The zone step of a filter of code equalities over a file: each
-/// equality's quad slot and code, the file's quad zone maps ([`ZoneMaps`])
-/// that decide it, and the equalities' zone checks over the quad table,
-/// built from the maps once, by the first split that asks
+/// The zone step of a filter of equalities over a file: each equality's
+/// column and value (a code, or a string layout's term), the file's zone
+/// maps ([`ZoneMaps`]) that decide it, and the equalities' zone checks over
+/// the quad table, built from the maps once, by the first split that asks
 /// ([`checks`](Self::checks)).
 pub(super) struct FilterZones {
-    columns: Vec<(usize, u64)>,
+    eqs: Vec<(FieldName, Scalar)>,
     maps: ZoneMaps,
     checks: tokio::sync::OnceCell<Option<ZoneChecks>>,
 }
@@ -38,45 +41,50 @@ struct ZoneChecks {
 }
 
 impl FilterZones {
-    /// The zone step `filter` takes over `file`, decided once per
-    /// evaluation on the calling thread: none with zones off
-    /// (`VORTEX_RDF_ZONES=0`) or for a filter of any other shape than code
-    /// equalities on the quad table's code columns.
-    pub(super) fn of(file: &NativeStoreFile, filter: &PushedFilter) -> Option<Self> {
-        use crate::store::schema::primary_slot;
-
+    /// The zone step `filter` takes over `file` for a selection of `rows`
+    /// rows, decided once per evaluation on the calling thread: none with
+    /// zones off (`VORTEX_RDF_ZONES=0`), for a filter of any other shape
+    /// than equalities, or past 32 of them. A filter of a string layout's
+    /// terms takes none over a selection of one zone's rows or fewer either,
+    /// as an in-memory residual asks no zone ([`asks_statistics`]): a
+    /// string column records nothing, so such a selection could take only a
+    /// zone one value fills, where a code column's record counts a zone the
+    /// selection holds whole.
+    pub(super) fn of(file: &NativeStoreFile, filter: &PushedFilter, rows: usize) -> Option<Self> {
         if !crate::zone_stats::rules::zones_enabled() {
             return None;
         }
-        let columns = filter
-            .eqs()?
-            .iter()
-            .map(|(column, code)| Some((primary_slot(column.as_ref())?, code)))
-            .collect::<Option<Vec<_>>>()?;
-        (!columns.is_empty()).then(|| Self {
-            columns,
+        if filter.eqs().is_none() && !asks_statistics(rows) {
+            return None;
+        }
+        let eqs = filter.terms()?;
+        (!eqs.is_empty() && eqs.len() <= u32::BITS as usize).then(|| Self {
+            eqs: eqs.to_vec(),
             maps: file.zone_maps(),
             checks: tokio::sync::OnceCell::new(),
         })
     }
 
-    /// The equalities' zone checks over the quad table: `None` where an
-    /// equality's column has no zone map, as a filter over such a column
-    /// takes no zone unread. Built once; a failed read is tried again by the
-    /// next split.
+    /// The equalities' zone checks over the quad table
+    /// ([`ZoneMaps::quad_check`]): `None` where an equality's column has no
+    /// zone map, as a filter over such a column takes no zone unread. Built
+    /// once; a failed read is tried again by the next split.
     async fn checks(&self) -> Result<Option<&ZoneChecks>> {
         let checks = self
             .checks
             .get_or_try_init(|| async {
-                let mut checks = Vec::with_capacity(self.columns.len());
-                let mut recorded = false;
-                for (bit, &(slot, code)) in self.columns.iter().enumerate() {
-                    let Some(zones) = self.maps.get(StoreTable::Quads, slot).await? else {
+                let mut checks = Vec::with_capacity(self.eqs.len());
+                for (bit, (column, value)) in self.eqs.iter().enumerate() {
+                    let check = self
+                        .maps
+                        .quad_check(bit as u32, column.as_ref(), value)
+                        .await?;
+                    let Some(check) = check else {
                         return Ok(None);
                     };
-                    recorded |= zones.recorded().is_some();
-                    checks.push(ZoneCheck::eq(bit as u32, code, zones));
+                    checks.push(check);
                 }
+                let recorded = checks.iter().any(ZoneCheck::records);
                 Result::Ok(ZoneSet::new(checks, 0).map(|set| ZoneChecks { set, recorded }))
             })
             .await?;
@@ -116,12 +124,13 @@ async fn split_checks<'a>(
 }
 
 /// The rows of `start` (over split `range`) in zones where every row holds
-/// every code of a filter of code equalities, `None` for none, beside the
-/// rest of `start` for the filter to evaluate; without zones, `None` and
+/// every value of a filter of equalities, `None` for none, beside the rest
+/// of `start` for the filter to evaluate; without zones, `None` and
 /// `start`. A zone qualifies where each equality's column has a zone map
-/// whose bounds there are both its code, the class all of the equalities'
-/// zone checks ([`FilterZones::checks`]): the rule Vortex's pruning of
-/// `col != c` applies, read for the split's own zones.
+/// whose bounds there are both its value (and, for a string column, no
+/// null), the class all of the equalities' zone checks
+/// ([`FilterZones::checks`]): the rule Vortex's pruning of `col != c`
+/// applies, read for the split's own zones.
 pub(super) async fn every_row_zones(
     zones: Option<&FilterZones>,
     range: &Range<u64>,
@@ -130,8 +139,8 @@ pub(super) async fn every_row_zones(
     let Some(checks) = split_checks(zones, range, &start).await? else {
         return Ok((None, start));
     };
-    // Every row holds every code only where each zone's bounds are its code
-    // alone: a class of all reads no record.
+    // Every row holds every value only where each zone's bounds are its
+    // value alone: a class of all reads no record.
     let slices = split_slices(&checks.set.class_runs(range.clone()).all, range);
     if slices.is_empty() {
         return Ok((None, start));
@@ -148,9 +157,9 @@ pub(super) async fn every_row_zones(
 /// How many of the rows of `start` (over split `range`) a count takes
 /// unread match, beside the rest of `start` for the filter to evaluate;
 /// without zones, `0` and `start`. A count takes a zone where every row
-/// holds every code by the rows of it `start` holds, as a read does
+/// holds every value by the rows of it `start` holds, as a read does
 /// ([`every_row_zones`]), and a mixed zone by its record
-/// ([`ZoneChecks::unread`]).
+/// ([`ZoneChecks::unread`]), a code column's alone.
 pub(super) async fn unread_zones(
     zones: Option<&FilterZones>,
     range: &Range<u64>,
@@ -392,7 +401,7 @@ mod tests {
         );
         let zones = |column| {
             let filter = PushedFilter::new(eq(get_item(column, root()), lit(0u64)));
-            FilterZones::of(&file, &filter).unwrap()
+            FilterZones::of(&file, &filter, 15 * ZONE_ROWS).unwrap()
         };
 
         let g = zones("g");

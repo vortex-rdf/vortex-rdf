@@ -579,18 +579,27 @@ async fn copy_pg_answers_in_base_order() {
     }
 }
 
-/// Components without a graph zone map (a Default-layout store's), and
-/// zones off, leave the graph to the residual, compared at base rows as
-/// before, with no check inside the component.
+/// Components without a graph zone map (a Default-layout store's
+/// by-reference children, which hold no graph column), and zones off in
+/// either layout, leave the graph to the residual, compared at base rows as
+/// before, with no check inside the component. A Default-layout copy child
+/// checks it in place with zones on (`string_index_runs_check_their_graph`).
 #[tokio::test]
 async fn unzoned_components_keep_the_residual() {
     let probe = Probe::new(None, Some(iri("type")), None, Some(numbered_graph(1)));
+    let both = [IndexConfig::Copy, IndexConfig::Reference];
     let cases = [
-        ("default layout", LayoutStrategy::Default, true),
-        ("zones off", LayoutStrategy::Dictionary, false),
+        ("default layout", LayoutStrategy::Default, true, &both[1..]),
+        (
+            "default layout, zones off",
+            LayoutStrategy::Default,
+            false,
+            &both[..],
+        ),
+        ("zones off", LayoutStrategy::Dictionary, false, &both[..]),
     ];
-    for (case, layout, zones) in cases {
-        for index in [IndexConfig::Copy, IndexConfig::Reference] {
+    for (case, layout, zones, indexes) in cases {
+        for index in indexes {
             let tag = format!("{case} {}", index.name());
             let store = built_store(zone_quads(Graphs::Stretches), layout, index.types()).await;
             let _zones = ForcedZones::set(zones);

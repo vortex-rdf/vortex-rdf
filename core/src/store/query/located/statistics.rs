@@ -393,11 +393,7 @@ async fn keep_checks(
     let (mut checks, mut unzoned) = (Vec::with_capacity(keeps.len()), 0);
     for &(keep, codes) in keeps {
         match source.zones(table, keep.slot).await? {
-            Some(zones) => checks.push(ZoneCheck {
-                bit: keep.bit,
-                codes: codes.clone(),
-                zones,
-            }),
+            Some(zones) => checks.push(ZoneCheck::codes(keep.bit, codes.clone(), zones)),
             None => unzoned |= keep.mask(),
         }
     }

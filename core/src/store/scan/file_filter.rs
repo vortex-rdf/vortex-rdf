@@ -190,8 +190,8 @@ pub(super) fn split_slices(runs: &[Range<u64>], range: &Range<u64>) -> Vec<(usiz
 }
 
 /// A filter evaluated over one file split, a narrowing mask threaded through
-/// the layout reader's phases: for a filter of code equalities, the zones
-/// where every row holds every code taken unevaluated ([`every_row_zones`]);
+/// the layout reader's phases: for a filter of equalities, the zones where
+/// every row holds every value taken unevaluated ([`every_row_zones`]);
 /// then statistics-only pruning, then each conjunct's evaluation over what
 /// survives, in the order `order` gives. Answers the split-relative mask of
 /// the rows that match, exactly; mirrors the filter phase of vortex's
@@ -279,8 +279,13 @@ pub(super) struct SplitFilter {
 }
 
 impl SplitFilter {
-    /// `filter` bound against `file`'s reader, for every split to share.
-    pub(super) fn new(file: &NativeStoreFile, filter: &PushedFilter) -> Result<Arc<Self>> {
+    /// `filter` bound against `file`'s reader, for every split of
+    /// `selection` to share.
+    pub(super) fn new(
+        file: &NativeStoreFile,
+        filter: &PushedFilter,
+        selection: &RowSelection,
+    ) -> Result<Arc<Self>> {
         let reader = file.layout_reader()?;
         let order = ConjunctOrder::new(
             filter,
@@ -289,7 +294,7 @@ impl SplitFilter {
         Ok(Arc::new(Self {
             reader,
             order,
-            zones: FilterZones::of(file, filter),
+            zones: FilterZones::of(file, filter, selection.len(file.row_count() as usize)),
         }))
     }
 
@@ -389,7 +394,7 @@ pub(crate) fn split_filter_tasks(
     filter: &PushedFilter,
     selection: &RowSelection,
 ) -> Result<Vec<SplitTask>> {
-    let filter = SplitFilter::new(file, filter)?;
+    let filter = SplitFilter::new(file, filter, selection)?;
     let (mask_selection, ranges) = selection_split_ranges(file, selection)?;
     Ok(filter_split_tasks(
         &filter,
@@ -559,7 +564,7 @@ pub(crate) async fn split_masks_until(
     }
     let mut found = 0usize;
     let mut last_split = None;
-    let filter = SplitFilter::new(file, filter)?;
+    let filter = SplitFilter::new(file, filter, selection)?;
     let ranges = selection_split_ranges(file, selection)?;
     fold_filter_splits_ordered(&filter, ranges, want, split_mask, |mask, range, split| {
         found = found.saturating_add(mask.true_count());
@@ -605,7 +610,7 @@ pub(crate) async fn first_matching_rows(
     if want == 0 {
         return Ok(Buffer::from(ids));
     }
-    let filter = SplitFilter::new(file, filter)?;
+    let filter = SplitFilter::new(file, filter, selection)?;
     let ranges = selection_split_ranges(file, selection)?;
     fold_filter_splits_ordered(&filter, ranges, want, split_mask, |mask, range, _| {
         push_kept_ids(&mut ids, &mask, range);
@@ -628,7 +633,7 @@ pub(crate) async fn count_matching_rows_capped(
     if cap == 0 {
         return Ok(0);
     }
-    let filter = SplitFilter::new(file, filter)?;
+    let filter = SplitFilter::new(file, filter, selection)?;
     let ranges = filter.count_ranges(file, selection).await?;
     fold_filter_splits_ordered(&filter, ranges, cap, split_count, |matched, _, _| {
         count += matched;
@@ -652,7 +657,7 @@ pub(crate) async fn count_matching_rows(
     filter: &PushedFilter,
     selection: &RowSelection,
 ) -> Result<usize> {
-    let filter = SplitFilter::new(file, filter)?;
+    let filter = SplitFilter::new(file, filter, selection)?;
     let (mask_selection, ranges) = filter.count_ranges(file, selection).await?;
     let splits = ranges.len();
     let starts = split_starts(&mask_selection, ranges);
