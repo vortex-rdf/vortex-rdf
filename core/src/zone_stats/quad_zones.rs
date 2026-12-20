@@ -278,7 +278,7 @@ async fn constant_column(
         &VORTEX_SESSION,
         &Default::default(),
     )?;
-    let chunks = crate::io::read::scan_reader_chunks(reader).await?;
+    let chunks = crate::io::read::scan_reader_layout_chunks(reader).await?;
     Ok(match chunks.as_slice() {
         [array] if array.as_constant().is_some() => Some(array.clone()),
         _ => None,

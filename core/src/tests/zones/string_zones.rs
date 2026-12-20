@@ -396,6 +396,46 @@ async fn constant_string_columns_take_every_zone() {
     assert_eq!(taken, (2 * RUN) as u64, "every zone whole");
 }
 
+/// A store of more quads than one scan split holds (100,000 rows), all in
+/// the default graph, writes its graph column as one constant, and under
+/// `TypedObject` its kind, datatype and language too: a load maps each
+/// from its constant all the same, as a build does from the rows, and a
+/// file view's `(? ? ? default)` count takes every zone whole.
+async fn long_constant_columns_keep_their_maps(layout: LayoutStrategy) {
+    const QUADS: usize = 120_000;
+    let quads = || crate::tests::modular_quads(QUADS, 3, 4);
+    let built = built_store(quads(), layout, vec![]).await;
+    let (_dir, path) = write_store_file(quads(), layout, vec![]).await;
+    let read = VortexRdfStore::from_bytes(&std::fs::read(&path).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        shown(read.debug_base_zones().expect("an in-memory base")),
+        shown(built.debug_base_zones().expect("an in-memory base")),
+        "{layout:?}: a load keeps a build's maps"
+    );
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let probe = Probe::new(None, None, None, Some(GraphName::DefaultGraph));
+    let count = || async { file.count_probe(&probe).await.unwrap() };
+    let (rows, rec) = zones_agree(&format!("{layout:?}: (? ? ? default)"), count).await;
+    assert_eq!(rows, QUADS, "{layout:?}: every row");
+    let taken = rec.rows(|e| match e {
+        Event::SplitAllRows(rows) => Some(*rows),
+        _ => None,
+    });
+    assert_eq!(taken, QUADS as u64, "{layout:?}: every zone whole");
+}
+
+#[tokio::test]
+async fn long_constant_columns_keep_their_maps_default() {
+    long_constant_columns_keep_their_maps(LayoutStrategy::Default).await;
+}
+
+#[tokio::test]
+async fn long_constant_columns_keep_their_maps_typed_object() {
+    long_constant_columns_keep_their_maps(LayoutStrategy::TypedObject).await;
+}
+
 /// A file whose string columns are written flat (a foreign writer's, with
 /// no zone tables) leaves out every column whose one segment is too long to
 /// be a constant's, unread: a count reads no zone map, and answers as with
