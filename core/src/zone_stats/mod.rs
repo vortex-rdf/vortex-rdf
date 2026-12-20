@@ -6,6 +6,8 @@
 //! - [`zone_map`]: the exact zone maps a store file carries, written beside
 //!   its code columns and read back ([`ColumnZones`](zone_map::ColumnZones)),
 //!   and the footer's whole-column bounds;
+//! - [`strings`]: a string column's zone map, the bounds Vortex's writer
+//!   records for it, and the rule that settles `x = v` on them;
 //! - [`zone_set`]: one table's zone checks against those maps, which every
 //!   zone walk asks;
 //! - [`quad_zones`]: an in-memory base's zone maps, built in the pass that
@@ -21,6 +23,7 @@ pub(crate) mod codes;
 pub(crate) mod file_maps;
 pub(crate) mod quad_zones;
 pub(crate) mod rules;
+pub(crate) mod strings;
 pub(crate) mod value_counts;
 pub(crate) mod zone_map;
 pub(crate) mod zone_set;
