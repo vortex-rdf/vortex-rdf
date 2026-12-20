@@ -15,6 +15,7 @@
 //! | `idx_o_run_N.bin`, `idx_p_run_N.bin` | the run's first row id, `u64` | value rank and graph rank, W bytes each, row offset `u32`: 12 bytes (W = 4) or 20 (W = 8) |
 //! | `idx_posg_run_N.bin`, `idx_ospg_run_N.bin` | the run's first row id, `u64` | four ranks in key order, W bytes each, row offset `u32`: 20 bytes (W = 4) or 36 (W = 8) |
 //! | `idx_…_merged_N.bin` | none | the family's ranks as in its runs, then the row id, `u64`: 16 or 24 bytes (W = 4), 24 or 40 (W = 8) |
+//! | `pairs_run_N.bin`, `pairs_merged_N.bin` | none | a quad's predicate and object ranks, W bytes each: 8 bytes (W = 4) or 16 (W = 8) |
 //!
 //! A build whose terms close in batches ([`batches`](super::batches))
 //! spills each batch's terms and rank table beside its id runs, then, once
@@ -53,10 +54,16 @@
 //! holds at most `u32::MAX` entries numbered consecutively (one per quad, in
 //! row order).
 //!
+//! A Dictionary build counts each predicate's distinct objects off the
+//! quads its chunk pass merges: their `(p, o)` pairs are spilled sorted,
+//! each once a run, and merged back once, each distinct pair once
+//! ([`PairSpiller`](pairs::PairSpiller)). A full buffer of pairs drops its
+//! repeats first and spills only when that leaves it more than half full.
+//!
 //! This module holds what every run shares: the rank width, the record
 //! reader and writer, the merge and the pre-merge passes. The quad runs are
-//! in `quads.rs`, the index-entry runs in `entries.rs`, and the runs' tests
-//! in `tests.rs`.
+//! in `quads.rs`, the index-entry runs in `entries.rs`, the pair runs in
+//! `pairs.rs`, and the runs' tests in `tests.rs`.
 
 use std::collections::BinaryHeap;
 use std::fs::File;
@@ -68,6 +75,7 @@ use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 
 mod entries;
+mod pairs;
 mod quads;
 
 pub(crate) use entries::{
