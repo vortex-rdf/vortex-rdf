@@ -94,16 +94,21 @@ pub(crate) enum LazyRowIds {
         ascending: bool,
         sorted: Arc<OnceLock<Buffer<RowId>>>,
     },
-    /// File-backed: runs of an index child's rows a narrowing of a served
-    /// view kept (several, or one past the point-read cap), their rids read
-    /// on first need at those rows alone ([`read_located_runs_rids`]) and
-    /// kept in `sorted` for every clone; their count is known up front, so
-    /// a count reads none of them.
+    /// File-backed: two or more runs of an index child's rows, ascending,
+    /// that a narrowing of a served view kept or that a reference child's
+    /// own `g` narrowed a located run to; their rids read on first need in
+    /// one pass ([`read_located_runs_rids`]: the runs' span a piece at a
+    /// time, or their rows alone where they are sparse in it), and kept in
+    /// `sorted` for every clone; their count is known up front, so a count
+    /// reads none of them. `ascending` when the rids are in row order across
+    /// the runs (the runs of one value of a reference child), which a window
+    /// of them reads by position.
     #[cfg(feature = "file-io")]
     LocatedRuns {
         file: Arc<NativeStoreFile>,
         child: ChildReader,
         runs: Arc<[Range<u64>]>,
+        ascending: bool,
         sorted: Arc<OnceLock<Buffer<RowId>>>,
     },
 }
@@ -473,18 +478,22 @@ impl LazyRowIds {
         }
     }
 
-    /// Lazy ids over `runs` (ascending runs, several or one past the
-    /// point-read cap) of a file index `child`, read on first need.
+    /// Lazy ids over `runs` (two or more, ascending) of a file index
+    /// `child`, read on first need; `ascending` when their rids are in row
+    /// order across the runs, as a [`window`](Self::window) of them
+    /// requires.
     #[cfg(feature = "file-io")]
     pub(crate) fn from_located_runs(
         file: Arc<NativeStoreFile>,
         child: ChildReader,
         runs: &[Range<u64>],
+        ascending: bool,
     ) -> Self {
         LazyRowIds::LocatedRuns {
             file,
             child,
             runs: runs.into(),
+            ascending,
             sorted: Arc::default(),
         }
     }
@@ -492,14 +501,14 @@ impl LazyRowIds {
     /// The ids of rows `offset..offset + limit` of a run whose rids ascend,
     /// in base row order, read from the window's own rows and no others: an
     /// in-memory run's cut out of its rid column before they are decoded, a
-    /// located file run's read from those rows of its child. A reference
-    /// child's rows are ordered by `(val, rid)` (the order this crate's
-    /// writers emit, docs/file-format.md §6), so within one value the rids
-    /// ascend: row `k` of the run holds the run's `k`-th smallest rid, and a
-    /// window of the run's rows is the same window of its ids in base order.
-    /// A deep page costs its limit, and an empty window (no limit, or an
-    /// offset at or past the run's end) reads nothing. `None` for any other
-    /// source.
+    /// located file run's, or the runs a bound graph narrowed one to, read
+    /// from those rows of its child. A reference child's rows are ordered by
+    /// `(val, rid)` (the order this crate's writers emit, docs/file-format.md
+    /// §6), so within one value the rids ascend: row `k` of the run holds the
+    /// run's `k`-th smallest rid, and a window of the run's rows is the same
+    /// window of its ids in base order. A deep page costs its limit, and an
+    /// empty window (no limit, or an offset at or past the run's end) reads
+    /// nothing. `None` for any other source.
     pub(crate) async fn window(
         &self,
         offset: usize,
@@ -532,6 +541,24 @@ impl LazyRowIds {
                 }
                 None => Buffer::empty(),
             },
+            // Runs whose rids ascend across them, as one run's do: the
+            // window's rows are taken from the runs one after another.
+            #[cfg(feature = "file-io")]
+            LazyRowIds::LocatedRuns {
+                file,
+                child,
+                runs,
+                ascending: true,
+                ..
+            } => {
+                let width = runs.iter().map(|run| run.end - run.start).sum();
+                match window_rows(offset, limit, width) {
+                    Some(rows) => {
+                        read_located_runs_rids(file, child, &runs_window(runs, rows)).await?
+                    }
+                    None => Buffer::empty(),
+                }
+            }
             _ => return Ok(None),
         };
         Ok(Some(ids))
@@ -689,4 +716,24 @@ impl LazyRowIds {
             Ok(ids)
         })
     }
+}
+
+/// The child rows at positions `rows` (not empty, within the runs' rows) of
+/// `runs` taken one after another: the runs a window of them reads.
+#[cfg(feature = "file-io")]
+fn runs_window(runs: &[Range<u64>], rows: Range<u64>) -> Vec<Range<u64>> {
+    let mut window = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let next = at + (run.end - run.start);
+        let (from, to) = (rows.start.max(at), rows.end.min(next));
+        if from < to {
+            window.push(run.start + (from - at)..run.start + (to - at));
+        }
+        if next >= rows.end {
+            break;
+        }
+        at = next;
+    }
+    window
 }

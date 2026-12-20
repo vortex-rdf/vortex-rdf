@@ -605,6 +605,14 @@ impl VortexRdfStore {
             .map(|base| base.file.count(FileCounter::LocatedRidScans))
     }
 
+    /// How many passes those reads took, one for a run read alone or for
+    /// runs read together, on this file handle; `None` off-file.
+    pub(crate) fn debug_located_rid_passes(&self) -> Option<usize> {
+        self.quads
+            .file()
+            .map(|base| base.file.count(FileCounter::LocatedRidPasses))
+    }
+
     /// The exact row range the located-run kernel computes for the subject
     /// codes `range` (`lo <= s < hi`); `None` when it declines — off-file, a
     /// file not sorted by subject, a column without a probeable chunk.

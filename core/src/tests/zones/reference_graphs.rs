@@ -260,6 +260,202 @@ async fn stream_written_children_follow_the_hook() {
     }
 }
 
+/// The general match's answers to a graph-bound by-reference pattern on a
+/// file: its rows (in the match's order), its count and its windows' rows.
+/// What reading them asked of the file is kept beside them ([`RidReads`]).
+#[derive(Debug, PartialEq, Eq)]
+struct MatchedAnswers {
+    rows: Vec<[TermCode; 4]>,
+    count: usize,
+    windows: Vec<Vec<[TermCode; 4]>>,
+}
+
+/// The row ids a general match on a file read, as [`matched_answers`]
+/// takes them: its count's, its rows' and the passes those took, and each
+/// window's beside the rows it holds.
+struct RidReads {
+    counted: usize,
+    rows: usize,
+    row_passes: usize,
+    /// `(rids read, rows held)` of each window.
+    windows: Vec<(usize, usize)>,
+}
+
+/// What `(p, o, g)` answers through `store`'s general match on its file
+/// ([`MatchedAnswers`]), beside the row ids its match, count, rows and
+/// windows read ([`RidReads`]) and the rows of a reference child's own `g`
+/// its match and count read; the count checked against `want`.
+async fn matched_answers(
+    store: &VortexRdfStore,
+    pattern: (Option<&NamedNode>, Option<&Term>, &GraphName),
+    want: usize,
+) -> (MatchedAnswers, RidReads, u64) {
+    let (p, o, g) = pattern;
+    let probe = Probe::new(None, p.cloned(), o.cloned(), Some(g.clone()));
+    let rid_reads = || store.debug_located_rid_reads().unwrap();
+    let rid_passes = || store.debug_located_rid_passes().unwrap();
+    let before = rid_reads();
+    let rec = Recorder::start();
+    let counted = store.matched_count(&probe).await.unwrap();
+    let own: u64 = rec.rows(|e| match e {
+        Event::ReferenceGraphRead(rows) => Some(*rows),
+        _ => None,
+    });
+    drop(rec);
+    let counted_reads = rid_reads() - before;
+    assert_eq!(counted, want);
+    let (before, passes) = (rid_reads(), rid_passes());
+    let view = matched_view(store, None, p, o, Some(g)).await;
+    let rows = row_list(&view).await;
+    let (read_reads, read_passes) = (rid_reads() - before, rid_passes() - passes);
+    let mut windows = Vec::new();
+    let mut window_reads = Vec::new();
+    for (offset, limit) in [(0, 3), (1, 64), (want / 2, 5), (want.saturating_sub(2), 9)] {
+        let before = rid_reads();
+        let window = store
+            .run_probe(&probe.clone().window(offset, Some(limit)))
+            .await
+            .unwrap();
+        let window = row_list(&window).await;
+        window_reads.push((rid_reads() - before, window.len()));
+        windows.push(window);
+    }
+    let answers = MatchedAnswers {
+        rows,
+        count: counted,
+        windows,
+    };
+    let reads = RidReads {
+        counted: counted_reads,
+        rows: read_reads,
+        row_passes: read_passes,
+        windows: window_reads,
+    };
+    (answers, reads, own)
+}
+
+/// A graph-bound match on a file through a reference index (`(? type ? g)`
+/// and `(? ? Taxon g)`, and `(? type Taxon g)` with the predicate left to
+/// check) checks the graph on the run's child's own `g`, contiguous with
+/// the run, and never at the base rows the run lists: the runs of the
+/// child's rows holding the graph are the match's ids, pending, so its count
+/// reads no row id, its rows read those runs' ids alone, in one pass
+/// however many the runs, and a window reads only its own rows' ids. A
+/// predicate left to check reads the ids of those runs, not of the whole
+/// run. With zones on, a run longer than a zone reads the child's `g` only
+/// in the zones the child's zone map leaves mixed. A store written without
+/// the child's `g` checks the graph at the base rows, every row id of the
+/// run read, and answers alike, as the rows say. A graph every quad is in
+/// (`Graphs::One`) is checked nowhere. One test per layout.
+mod graph_bound_matches_read_their_own_graphs {
+    use super::*;
+    use crate::store::test_hooks::ForcedZones;
+
+    async fn on(graphs: Graphs) {
+        let (ty, taxon) = (iri("type"), plain_literal("Taxon"));
+        let mut answers = Vec::new();
+        for own in [true, false] {
+            let (_dir, path) =
+                zone_file(ZoneFile::new(graphs, IndexConfig::Reference).reference_graphs(own))
+                    .await;
+            let store = &VortexRdfStore::from_file(&path).await.unwrap();
+            let all = row_list(store).await;
+            let (ty_code, taxon_code) = (
+                code_of(store, "<http://example.org/type>").await,
+                code_of(store, "\"Taxon\"").await,
+            );
+            let mut store_answers = Vec::new();
+            for k in 1..=graphs.last() {
+                let g = numbered_graph(k);
+                let g_code = code_of(store, &format!("<http://example.org/g{k}>")).await;
+                for (p, o) in [
+                    (Some(&ty), None),
+                    (None, Some(&taxon)),
+                    (Some(&ty), Some(&taxon)),
+                ] {
+                    let tag = format!("{graphs:?} own {own} g{k} p {p:?} o {o:?}");
+                    let want: Vec<[TermCode; 4]> = all
+                        .iter()
+                        .filter(|row| {
+                            row[3] == g_code
+                                && p.is_none_or(|_| row[1] == ty_code)
+                                && o.is_none_or(|_| row[2] == taxon_code)
+                        })
+                        .copied()
+                        .collect();
+                    let implied = graphs == Graphs::One;
+                    let residual = p.is_some() && o.is_some();
+                    for zones in [false, true] {
+                        let tag = format!("{tag} zones {zones}");
+                        let _zones = ForcedZones::set(zones);
+                        let (got, reads, own_g) =
+                            matched_answers(store, (p, o, &g), want.len()).await;
+                        let RidReads {
+                            counted,
+                            rows: read,
+                            row_passes,
+                            windows,
+                        } = reads;
+                        let mut rows = got.rows.clone();
+                        rows.sort_unstable();
+                        let mut sorted = want.clone();
+                        sorted.sort_unstable();
+                        assert_eq!(rows, sorted, "{tag}: rows");
+                        // A graph every quad is in leaves the match: the
+                        // run's width counts it, or the predicate is checked
+                        // at the run's every id.
+                        let counted_want = match (implied, own, residual) {
+                            (true, _, false) | (false, true, false) => 0,
+                            (false, true, true) => want.len(),
+                            (true, _, true) | (false, false, _) => RUN,
+                        };
+                        assert_eq!(counted, counted_want, "{tag}: row ids the count read");
+                        if !implied && own && !residual {
+                            assert_eq!(read, want.len(), "{tag}: row ids the rows read");
+                            assert_eq!(row_passes, 1, "{tag}: the runs' ids read in one pass");
+                        }
+                        // Ids left pending (a run, or the runs of its rows
+                        // in the graph): a window reads its own rows' ids.
+                        if !residual && (implied || own) {
+                            for (window_reads, window_rows) in windows {
+                                assert_eq!(window_reads, window_rows, "{tag}: a window's ids");
+                            }
+                        }
+                        match (implied, own, zones) {
+                            (true, _, _) | (false, false, _) => {
+                                assert_eq!(own_g, 0, "{tag}: no child g read")
+                            }
+                            (false, true, false) => {
+                                assert_eq!(own_g, RUN as u64, "{tag}: the run's every g")
+                            }
+                            (false, true, true) if graphs == Graphs::Long => {
+                                assert!(own_g < RUN as u64, "{tag}: the mixed zones' g")
+                            }
+                            (false, true, true) => assert!(own_g <= RUN as u64, "{tag}"),
+                        }
+                        store_answers.push(got);
+                    }
+                }
+            }
+            answers.push(store_answers);
+        }
+        assert!(
+            answers[0] == answers[1],
+            "{graphs:?}: the child's g and the quad table's answer alike"
+        );
+    }
+
+    layout_tests!(all: on);
+
+    /// Seventeen graphs in turn leave each graph a run's every seventeenth
+    /// row, fewer than one per 16 rows of its runs' span: their ids are read
+    /// at their own rows alone rather than over the span, in one pass still.
+    #[tokio::test]
+    async fn seventeen() {
+        on(Graphs::Seventeen).await;
+    }
+}
+
 /// A by-reference run checked against the graph reads its child's own `g`
 /// rows, contiguous, and never the quad table's `g` at its scattered rows:
 /// `(? type ? g1)`, `(? ? Taxon g1)` and `(? type Taxon g1)` on alternating

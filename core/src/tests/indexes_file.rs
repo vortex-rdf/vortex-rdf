@@ -1226,10 +1226,11 @@ async fn test_reference_index_runs_at_the_children_edges() {
 /// With named graphs the graph term is the one a reference index's keys do
 /// not cover: a predicate-only or object-only count through the general
 /// match is the located run's width while the graph is free. Once the
-/// pattern binds one, a file count goes through the run's ids, and an
-/// in-memory one (zones on) checks the graph inside the run's component, its
-/// ids still pending. The counts and windows are the row path's either way,
-/// on both backends, a probe's included.
+/// pattern binds one, a file count takes the runs of the run's child rows
+/// whose own `g` holds the graph, reading no row id, and an in-memory one
+/// (zones on) checks the graph inside the run's component; the ids stay
+/// pending either way. The counts and windows are the row path's either
+/// way, on both backends, a probe's included.
 #[tokio::test]
 async fn test_reference_index_counts_with_named_graphs() {
     use crate::store::{IdsNeed, Probe};
@@ -1257,8 +1258,8 @@ async fn test_reference_index_counts_with_named_graphs() {
             VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
         ),
     ] {
-        let checks_graphs = in_memory && crate::zone_stats::rules::zones_enabled();
-        for (p, o, run) in [(Some(&p1), None, 300usize), (None, Some(&o2), 129)] {
+        let checks_graphs = !in_memory || crate::zone_stats::rules::zones_enabled();
+        for (p, o) in [(Some(&p1), None), (None, Some(&o2))] {
             for graph in [None, Some(&graphs[0]), Some(&graphs[1]), Some(&graphs[3])] {
                 let label = format!("p {p:?} o {o:?} graph {graph:?}");
                 let want = quads
@@ -1277,9 +1278,9 @@ async fn test_reference_index_counts_with_named_graphs() {
                 let all = rows.code_columns_gathered().await.unwrap();
 
                 // Counted: the run's width while the graph is free; once the
-                // graph is bound, on file the run's ids (a residual the child
-                // does not cover), in memory the run checked against the graph
-                // inside its component, still pending.
+                // graph is bound, on file the runs of the child's rows holding
+                // it, in memory the run checked against the graph inside its
+                // component, still pending.
                 let counted = store
                     .match_pattern_for(
                         None,
@@ -1304,7 +1305,7 @@ async fn test_reference_index_counts_with_named_graphs() {
                 assert_eq!(store.matched_count(&probe).await.unwrap(), want, "{label}");
                 if let Some(before) = before {
                     let read = store.debug_located_rid_reads().unwrap() - before;
-                    assert_eq!(read, if graph.is_none() { 0 } else { run }, "{label}");
+                    assert_eq!(read, 0, "{label}: a count reads no row id");
                 }
                 let capped = [
                     probe.clone().window(3, Some(20)),

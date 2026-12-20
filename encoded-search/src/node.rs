@@ -352,10 +352,10 @@ impl Node<'_> {
     /// [`Self::value_at`] reads at each, with the work the indices share done
     /// once. A run-end node finds the first run once and walks the runs, a
     /// bit-packed node searches its patches once, a delta node copies from
-    /// its decoded blocks, a chunked node finds each chunk once, and the
-    /// nodes over a child (frame of reference, slice, dictionary codes) read
-    /// the child's range whole. Requires `start + out.len() <= self.len()`
-    /// but no sortedness.
+    /// its decoded blocks, a sequence computes its values in one loop, a
+    /// chunked node finds each chunk once, and the nodes over a child (frame
+    /// of reference, slice, dictionary codes) read the child's range whole.
+    /// Requires `start + out.len() <= self.len()` but no sortedness.
     pub(crate) fn read_into(&self, start: usize, out: &mut [u64]) {
         if out.is_empty() {
             return;
@@ -395,7 +395,15 @@ impl Node<'_> {
                 out.fill(*fill);
                 patches.overwrite(start, out);
             }
-            Node::Sequence { .. } | Node::Rle { .. } => {
+            // `value_at`'s sum, taken mod 2^64 as its truncation takes it.
+            Node::Sequence {
+                base, multiplier, ..
+            } => {
+                for (i, o) in (start as u64..).zip(out.iter_mut()) {
+                    *o = base.wrapping_add(i.wrapping_mul(*multiplier));
+                }
+            }
+            Node::Rle { .. } => {
                 for (k, o) in out.iter_mut().enumerate() {
                     *o = self.value_at(start + k);
                 }

@@ -13,10 +13,17 @@ use vortex_array::scalar::Scalar;
 use super::resolve::IndexProbe;
 use super::rid_reads::{rid_point_reads, scan_index_row_ids};
 use super::serve::FileServePlan;
-use super::{IndexResolution, LazyRowIds, ResolvedRoles, ResolvedRowIds};
+use super::{IndexResolution, LazyRowIds, ResolvedRoles, ResolvedRowIds, StoreTable};
 use crate::error::{Result, VortexRdfError};
-use crate::store::layouts::PatternCodes;
+use crate::observe::observe;
+use crate::store::array::unsigned_value;
+use crate::store::layouts::{PatternCodes, TermRef};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
+use crate::store::scan::column_reads::read_code_pieces;
+use crate::store::scan::residual::asks_statistics;
+use crate::store::schema::{COL_G, GRAPH_SLOT, TermCode};
+use crate::zone_stats::rules::zones_enabled;
+use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZoneSet};
 
 /// Rows up to which a match reads a located run's row ids at once, by rid
 /// point reads, instead of deferring them. Every match of the run pays this
@@ -92,8 +99,9 @@ async fn resolve_eager_from_scan(
 ///   [`FileServePlan`] reads the matched quads from the child: the located
 ///   run, or the rows its keys and residual terms filter.
 /// - A non-serving probe whose rids ascend keeps a located run's ids deferred
-///   ([`LazyRowIds::from_located_run`]), so that a count takes the run's
-///   width and a window reads only its own rows.
+///   ([`resolve_located_run`]), so that a count takes the run's width and a
+///   window reads only its own rows; a bound graph narrows the run first to
+///   its rows whose own `g` holds it.
 /// - Any other non-serving resolution answers eager ids off the pushed-down
 ///   scan ([`resolve_eager_from_scan`]).
 ///
@@ -118,16 +126,9 @@ pub(super) async fn resolve_file(
         return match located {
             // The located range is exactly the keys' rows. Its ids are read
             // only when a consumer needs them.
-            Some(range) if probe.rids_ascend => Ok(IndexResolution::Resolved {
-                row_ids: ResolvedRowIds::Lazy(LazyRowIds::from_located_run(
-                    Arc::clone(file),
-                    child,
-                    range,
-                    true,
-                )),
-                resolves: probe.resolves,
-                serve: None,
-            }),
+            Some(range) if probe.rids_ascend => {
+                resolve_located_run(file, child, range, probe.graph, probe.resolves, codes).await
+            }
             _ => resolve_eager_from_scan(&child, &keys, probe.resolves).await,
         };
     };
@@ -178,6 +179,139 @@ pub(super) async fn resolve_file(
             located,
         )),
     })
+}
+
+/// A non-serving probe's located `range` of `child` (not empty), whose rids
+/// ascend, resolved with its ids deferred: one run's
+/// ([`LazyRowIds::from_located_run`]) or several runs' as one
+/// ([`LazyRowIds::from_located_runs`]), whose rids ascend across them too.
+/// Either way a count takes their widths and a window reads only its own
+/// rows.
+///
+/// A bound `graph` is checked here, on the child's own `g`, where the child
+/// holds one: the range narrows to the runs of its rows holding the graph
+/// ([`graph_runs`]), which are then the pattern's matches, so the graph
+/// leaves the match and no base row's graph is compared; no run left proves
+/// the pattern matches nothing, as a graph absent from the dictionary does.
+/// A child without `g` (a file written before reference children held each
+/// row's graph), or a graph whose code is not an integer, leaves the graph
+/// to the match, as a residual term.
+async fn resolve_located_run(
+    file: &Arc<NativeStoreFile>,
+    child: ChildReader,
+    range: Range<u64>,
+    graph: Option<TermRef<'_>>,
+    resolves: ResolvedRoles,
+    codes: &mut PatternCodes,
+) -> Result<IndexResolution<FileServePlan>> {
+    let pending = |runs: &[Range<u64>], resolves| {
+        let ids = match runs {
+            [run] => {
+                LazyRowIds::from_located_run(Arc::clone(file), child.clone(), run.clone(), true)
+            }
+            runs => LazyRowIds::from_located_runs(Arc::clone(file), child.clone(), runs, true),
+        };
+        IndexResolution::Resolved {
+            row_ids: ResolvedRowIds::Lazy(ids),
+            resolves,
+            serve: None,
+        }
+    };
+    let Some(graph) = graph else {
+        return Ok(pending(&[range], resolves));
+    };
+    let Some(native) = codes.probe_scalar(graph)? else {
+        return Ok(IndexResolution::Empty);
+    };
+    let runs = match unsigned_value(&native) {
+        Some(code) => graph_runs(file, &child, range.clone(), code).await?,
+        None => None,
+    };
+    Ok(match runs {
+        Some(runs) if runs.is_empty() => IndexResolution::Empty,
+        Some(runs) => pending(&runs, resolves.with_graph()),
+        None => pending(&[range], resolves),
+    })
+}
+
+/// The runs of `range` (a located run of a reference `child`, not empty)
+/// whose rows' own `g` holds `code`, ascending, disjoint, none empty and
+/// none adjacent: the child's `g` read over the range a piece at a time
+/// ([`read_code_pieces`]), or, over a range longer than a zone with zones
+/// on, zone by zone off the child's zone map of its `g` ([`graph_zones`]),
+/// a zone holding none of the graph skipped and one holding only the graph
+/// taken unread. `None` when the child holds no `g`.
+async fn graph_runs(
+    file: &NativeStoreFile,
+    child: &ChildReader,
+    range: Range<u64>,
+    code: TermCode,
+) -> Result<Option<Vec<Range<u64>>>> {
+    let Some(column) = file.component_column_chunks(child.name, COL_G) else {
+        return Ok(None);
+    };
+    let parts = match graph_zones(file, child, &range, code).await? {
+        Some(zones) => zones.runs_in_order(range),
+        None => vec![(ZoneClass::Mixed { unsettled: 1 }, range)],
+    };
+    let (source, session) = (file.segment_source(), file.session());
+    let mut runs = Vec::new();
+    for (class, part) in parts {
+        match class {
+            ZoneClass::None => {}
+            ZoneClass::All => push_run(&mut runs, part),
+            ZoneClass::Mixed { .. } => {
+                observe!(ReferenceGraphRead(part.end - part.start));
+                let mut from = None;
+                read_code_pieces(&column, part.clone(), &source, session, |first, graphs| {
+                    for (row, &graph) in (first..).zip(graphs) {
+                        match (graph == code, from) {
+                            (true, None) => from = Some(row),
+                            (false, Some(start)) => {
+                                push_run(&mut runs, start..row);
+                                from = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await?;
+                if let Some(start) = from {
+                    push_run(&mut runs, start..part.end);
+                }
+            }
+        }
+    }
+    Ok(Some(runs))
+}
+
+/// `run` (not empty) after `runs`, joined to the last of them where it
+/// starts at its end.
+fn push_run(runs: &mut Vec<Range<u64>>, run: Range<u64>) {
+    match runs.last_mut() {
+        Some(last) if last.end == run.start => last.end = run.end,
+        _ => runs.push(run),
+    }
+}
+
+/// The zones of a reference `child`'s `g` against `code` (its zone map, one
+/// check), asked for a `range` longer than a zone with zones on, as a
+/// located run asks its statistics: a shorter one is read whole for less
+/// than the map's read. `None` otherwise, or where the file has no such map.
+async fn graph_zones(
+    file: &NativeStoreFile,
+    child: &ChildReader,
+    range: &Range<u64>,
+    code: TermCode,
+) -> Result<Option<ZoneSet>> {
+    if !(zones_enabled() && asks_statistics((range.end - range.start) as usize)) {
+        return Ok(None);
+    }
+    let Some(table) = StoreTable::of_component(child.name) else {
+        return Ok(None);
+    };
+    let zones = file.zone_maps().get(table, GRAPH_SLOT).await?;
+    Ok(zones.and_then(|zones| ZoneSet::new(vec![ZoneCheck::eq(0, code, zones)], 0)))
 }
 
 /// The file resolver's front half: the probed child, the keys as its native

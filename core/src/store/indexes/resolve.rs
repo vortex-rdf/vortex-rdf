@@ -44,8 +44,8 @@ pub(super) struct IndexProbe<'a> {
     /// The pattern's bound graph, which the in-memory resolver checks inside
     /// the run where the probed component keeps its graph column's zone map
     /// ([`QuadZones::keeps`]). The file resolver reads a bound graph from
-    /// `residual` instead (a copy child's), or leaves it to its located runs
-    /// (a reference child's).
+    /// `residual` instead (a copy child's), or checks it on a reference
+    /// child's own `g`, narrowing the located run to its rows that hold it.
     ///
     /// [`QuadZones::keeps`]: crate::zone_stats::quad_zones::QuadZones::keeps
     pub(super) graph: Option<TermRef<'a>>,
