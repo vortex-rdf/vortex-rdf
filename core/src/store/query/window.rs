@@ -252,7 +252,7 @@ impl VortexRdfStore {
     /// the selection; or, under a file filter, the window of the first
     /// matches: a pending filter's evaluated only as far as the window
     /// reaches, a window's kept masks' read off their bits.
-    async fn base_window(
+    pub(in crate::store) async fn base_window(
         &self,
         selection: &RowSelection,
         offset: usize,

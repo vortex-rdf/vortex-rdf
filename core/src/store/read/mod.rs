@@ -1,4 +1,4 @@
-//! Reading a view out: counts, rows, code columns, decoded quads, chunk
+//! Reading a view out: counts, rows, row ids, code columns, decoded quads, chunk
 //! streams, and the metadata that describes a view before it is read.
 
 pub(crate) mod chunks;
@@ -7,6 +7,7 @@ pub(crate) mod count;
 pub(crate) mod file_plan;
 pub(crate) mod metadata;
 pub(crate) mod quads;
+pub(crate) mod row_ids;
 pub(crate) mod rows;
 pub(crate) mod served;
 pub(crate) mod window_cursor;

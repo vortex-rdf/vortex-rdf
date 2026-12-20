@@ -47,6 +47,7 @@ mod open_errors;
 mod pending_keeps;
 mod predicates;
 mod roundtrip;
+mod row_ids;
 mod row_limit;
 mod serialization;
 mod served_pending_keeps;
