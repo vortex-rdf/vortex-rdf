@@ -424,3 +424,30 @@ async fn long_flat_string_columns_are_left_unread() {
     assert_eq!(rows, RUN, "the taxa");
     assert_eq!(rec.count(&Event::ZoneMapRead), 0, "no zone map read");
 }
+
+/// A read whose rows to evaluate fit in one zone asks no zone, as an
+/// in-memory residual's selection does: `(s00007 ? ? ?)` on a Default and a
+/// Dictionary file, narrowed to the one zone the subject's statistics
+/// allow, reads no zone map and takes no zone whole.
+#[tokio::test]
+async fn point_reads_ask_no_every_row_zones() {
+    for layout in [LayoutStrategy::Default, LayoutStrategy::Dictionary] {
+        let key = ZoneFile::new(Graphs::Long, IndexConfig::NoIndex).layout(layout);
+        let (_dir, path) = zone_file(key).await;
+        let store = VortexRdfStore::from_file(&path).await.unwrap();
+        let probe = Probe::new(Some(iri_subject("s00007")), None, None, None);
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (rows, rec) = zones_agree(&format!("{layout:?}: (s00007 ? ? ?)"), count).await;
+        assert_eq!(rows, 1, "{layout:?}: s00007's one quad");
+        assert_eq!(
+            rec.count(&Event::ZoneMapRead),
+            0,
+            "{layout:?}: no zone map read"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::SplitAllRows(_))),
+            0,
+            "{layout:?}: no zone taken whole"
+        );
+    }
+}

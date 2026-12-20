@@ -26,6 +26,7 @@ use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_scans::{ScanDriver, split_window, strict_ids};
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::read_plan::ids_by_split;
+use crate::store::scan::residual::asks_statistics;
 use crate::store::schema::{COL_G, COL_O, COL_O_VALUE, COL_P, COL_S, RowId};
 use crate::store::view::selection::RowSelection;
 use crate::zone_stats::file_maps::ZoneMaps;
@@ -217,12 +218,13 @@ impl EveryRow {
     }
 }
 
-/// The every-row step `filter` takes over `file`, decided once per
-/// evaluation on the calling thread: none with zones off
-/// (`VORTEX_RDF_ZONES=0`), for a filter of any other shape than equalities,
-/// or past 32 of them.
-fn every_row_step(file: &NativeStoreFile, filter: &PushedFilter) -> Option<EveryRow> {
-    if !crate::zone_stats::rules::zones_enabled() {
+/// The every-row step `filter` takes over `file` for a selection of `rows`
+/// rows, decided once per evaluation on the calling thread: none with zones
+/// off (`VORTEX_RDF_ZONES=0`), for a filter of any other shape than
+/// equalities, past 32 of them, or for a selection of one zone's rows or
+/// fewer, as an in-memory residual asks no zone ([`asks_statistics`]).
+fn every_row_step(file: &NativeStoreFile, filter: &PushedFilter, rows: usize) -> Option<EveryRow> {
+    if !crate::zone_stats::rules::zones_enabled() || !asks_statistics(rows) {
         return None;
     }
     let eqs = filter.terms()?;
@@ -356,8 +358,13 @@ pub(super) struct SplitFilter {
 }
 
 impl SplitFilter {
-    /// `filter` bound against `file`'s reader, for every split to share.
-    pub(super) fn new(file: &NativeStoreFile, filter: &PushedFilter) -> Result<Arc<Self>> {
+    /// `filter` bound against `file`'s reader, for every split of a
+    /// selection of `rows` rows to share.
+    pub(super) fn new(
+        file: &NativeStoreFile,
+        filter: &PushedFilter,
+        rows: usize,
+    ) -> Result<Arc<Self>> {
         let reader = file.layout_reader()?;
         let order = ConjunctOrder::new(
             filter,
@@ -366,7 +373,7 @@ impl SplitFilter {
         Ok(Arc::new(Self {
             reader,
             order,
-            every_row: every_row_step(file, filter),
+            every_row: every_row_step(file, filter, rows),
         }))
     }
 
@@ -396,7 +403,8 @@ fn filter_split_tasks(
     filter: &PushedFilter,
     starts: Vec<(Mask, Range<u64>)>,
 ) -> Result<Vec<SplitTask>> {
-    let filter = SplitFilter::new(file, filter)?;
+    let rows = starts.iter().map(|(start, _)| start.true_count()).sum();
+    let filter = SplitFilter::new(file, filter, rows)?;
     Ok(starts
         .into_iter()
         .map(|(start, range)| {

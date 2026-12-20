@@ -90,8 +90,10 @@ pub(crate) async fn kept_file_rows(
     } else {
         ranges
     };
+    let starts = split_starts(&mask_selection, ranges);
+    let rows = starts.iter().map(|(start, _)| start.true_count()).sum();
     let filter = filter
-        .map(|filter| SplitFilter::new(file, filter))
+        .map(|filter| SplitFilter::new(file, filter, rows))
         .transpose()?;
     let reader = file.layout_reader()?;
     // Each tested column's projection, bound once for every split.
@@ -107,7 +109,6 @@ pub(crate) async fn kept_file_rows(
         })
         .collect::<Result<Vec<_>>>()?;
     let projections = Arc::new(projections);
-    let starts = split_starts(&mask_selection, ranges);
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, tests.len());
     let spawn = ScanDriver::for_filter_evaluation(starts.len()) == ScanDriver::Spawned;
