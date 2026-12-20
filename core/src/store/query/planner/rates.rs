@@ -6,12 +6,12 @@
 
 /// What testing every row a served view covers costs whatever its rows, in
 /// rows of the pass: setting up the column's read and building the test.
-pub(crate) const PASS_FIXED_ROWS: usize = 8192;
+pub(super) const PASS_FIXED_ROWS: usize = 8192;
 
 /// What one code of a set costs searched in the view's run, in rows of the
 /// pass: a binary search of the run for each of its bounds, through the
 /// copy's probes.
-pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
+pub(super) const SEARCHED_CODE_ROWS: usize = 512;
 
 /// What one subject costs located in the base, in rows of the pass: binary
 /// searches of the subject-sorted base for it and each column the view pins
@@ -21,7 +21,7 @@ pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
 /// (21,153 rows, one a subject) and `bsbm:productFeature` (212,342, about 21
 /// a subject), a subject cost 27 to 33 rows of the pass in memory and 49 to
 /// 122 on file, the most on the label run.
-pub(crate) const LOCATED_CODE_ROWS: usize = 256;
+pub(super) const LOCATED_CODE_ROWS: usize = 256;
 
 /// What one row of a located subject's run costs checked, in rows of the
 /// pass: the codes the view pins past the base's prefix (a bound graph)
@@ -31,7 +31,7 @@ pub(crate) const LOCATED_CODE_ROWS: usize = 256;
 /// the default graph, whose kept subjects held 17 to 32,784 rows of them in
 /// another graph too, a row read cost 1.1 to 1.6 rows of the pass on file
 /// and 0.3 to 0.6 in memory.
-pub(crate) const CHECKED_ROW_ROWS: usize = 3;
+pub(super) const CHECKED_ROW_ROWS: usize = 3;
 
 // ── A located run (`query/located/keep.rs`) ─────────────────────────────
 
@@ -45,7 +45,7 @@ pub(crate) const CHECKED_ROW_ROWS: usize = 3;
 /// times at 21,153, and a test of one subject on a reference run 6.4 times
 /// its search at 305 rows on file. At 64 rows a search, no measured keep
 /// the run tests costs more than the general match.
-pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
+pub(super) const SEARCHED_TEST_ROWS: u64 = 64;
 
 /// What the general match's location of a subject costs, in rows of a
 /// located run's test of it: its rows found in the subject-sorted base and
@@ -57,7 +57,7 @@ pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
 /// to 0.9 times the location at 41 and 52 rows a subject, and 1.02 to 2.2
 /// times at 165 and 207; at 64 rows a subject, no measured set the run
 /// tests costs more than the general match.
-pub(crate) const LOCATED_TEST_ROWS: u64 = 64;
+pub(super) const LOCATED_TEST_ROWS: u64 = 64;
 
 /// Rows of its view whose checks the general match reads for one row of a
 /// located run's test, on a gap run of a copy index (its graph checked row
@@ -71,7 +71,7 @@ pub(crate) const LOCATED_TEST_ROWS: u64 = 64;
 /// and its pass reads the rows the check passes as one range: there a set
 /// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
 /// the general match's on file, but a 64-row window half of it.
-pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
+pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
 
 // ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
 
@@ -89,7 +89,7 @@ pub(crate) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 /// subject cost 0.29 to 0.33 µs searched so, where a pass over the 209,207
 /// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
 /// the pass's [`KEEP_DECODE_ROWS_PER_ID`] rows a read.
-pub(crate) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
+pub(super) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
 
 // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
 
@@ -99,13 +99,13 @@ pub(crate) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
 /// selection, the stream a little per selected row plus a fixed scan, and the
 /// two meet near this many rows per code.
 #[cfg(feature = "file-io")]
-pub(crate) const LOCATED_SET_ROWS_PER_CODE: usize = 16;
+pub(super) const LOCATED_SET_ROWS_PER_CODE: usize = 16;
 
 /// The most selected rows a keep tests by point reads at the rows rather
 /// than a pass over the splits holding them
 /// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
 #[cfg(feature = "file-io")]
-pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;
+pub(super) const POINT_KEEP_MAX_ROWS: usize = 4096;
 
 // ── A reference run's set, listed (`query/located/listed.rs`) ───────────
 
@@ -116,14 +116,14 @@ pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;
 /// objects, a code cost 150 ns listed in memory and 245 ns on file, where
 /// the test cost 3.9 to 15 ns a row (4.3 at least on file): 39 and 57 rows
 /// of the cheapest test, 26 and 34 of the median one.
-pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 64;
+pub(super) const LISTED_CODE_TEST_ROWS: u64 = 64;
 
 /// What one row a code's run lists costs, in rows of the run's test: its
 /// row id merged with the other codes', and checked by id against the
 /// run's pattern. On the same runs a row listed cost 12 to 14 ns, 2 to 4
 /// rows of the cheapest test; rows a code lists one to a few, apart in the
 /// quad table, cost up to 55 ns, and one long run's as little as 5 ns.
-pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
+pub(super) const LISTED_ROW_TEST_ROWS: u64 = 8;
 
 /// The search from which a listing takes the codes not yet searched to list
 /// as many rows each as those searched did
@@ -131,4 +131,4 @@ pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
 /// first codes would end a listing the others make cheap; from it, a set of
 /// runs too long to list ends at that search rather than near its last,
 /// where the rows listed alone would show it.
-pub(crate) const PROJECTED_SEARCHES: usize = 16;
+pub(super) const PROJECTED_SEARCHES: usize = 16;
