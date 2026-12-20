@@ -7,7 +7,10 @@
 //! by the component's zone maps, on file by the child's. A pass of every
 //! row classes every zone; a window's pass tests its first rows as they
 //! are and classes the zones past them, so a first page reads no zone map.
-//! The rows are the view's own, in the index's order, zones on or off.
+//! The rows are the view's own, in the index's order, zones on or off, and
+//! carry their own base row ids. A keep searched into several runs of the
+//! index (two objects of `(? kind ? ?)`) is passed run by run, each run cut
+//! by the zones it lies in.
 
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
@@ -34,10 +37,14 @@ async fn type_view(store: &VortexRdfStore) -> VortexRdfStore {
     view
 }
 
+/// The code of subject `s{i}` (below 40,000).
+async fn subject_code(store: &VortexRdfStore, i: usize) -> TermCode {
+    code_of(store, &format!("<http://example.org/s{i:05}>")).await
+}
+
 /// The keep of subjects `s{lo}..s{hi}` (each below 40,000).
 async fn subjects(store: &VortexRdfStore, lo: usize, hi: usize) -> Keep {
-    let subject = |i: usize| format!("<http://example.org/s{i:05}>");
-    Keep::range(code_of(store, &subject(lo)).await..code_of(store, &subject(hi)).await)
+    Keep::range(subject_code(store, lo).await..subject_code(store, hi).await)
 }
 
 /// The keep of graph `g{k}`.
@@ -73,6 +80,81 @@ fn reached(rec: &Recorder) -> Vec<(usize, usize)> {
         Event::ServedKeepReached { tested, kept } => Some((*tested, *kept)),
         _ => None,
     })
+}
+
+/// `view`'s rows in its order beside its rows read at its base row ids,
+/// sorted: what its rows are, and whether the ids they carry are theirs.
+async fn rows_and_ids(view: &VortexRdfStore) -> (Vec<[TermCode; 4]>, Vec<[TermCode; 4]>) {
+    let mut by_id = base_ordered_codes(view).await;
+    by_id.sort_unstable();
+    (row_list(view).await, by_id)
+}
+
+/// `rows` beside themselves sorted: what [`rows_and_ids`] reads of a view
+/// whose rows they are.
+fn with_ids(rows: &[[TermCode; 4]]) -> (Vec<[TermCode; 4]>, Vec<[TermCode; 4]>) {
+    let mut sorted = rows.to_vec();
+    sorted.sort_unstable();
+    (rows.to_vec(), sorted)
+}
+
+/// [`RUN`] quads `(s{i}, kind, "k{i / 5,000}", g)`, graph 1 for the first
+/// half and graph 2 for the second ([`Graphs::Long`]), beside 1,000 quads
+/// of a predicate after `kind`: in `index:posg` object `k{j}`'s rows are
+/// its rows `5,000 j..5,000 (j + 1)`, so zones 0 and 1 (rows 0..16,384)
+/// hold graph 1 alone, zone 2 (16,384..24,576) both graphs and zone 3
+/// (24,576..32,768) graph 2 alone.
+fn kind_quads() -> Vec<Quad> {
+    let kinds = (0..RUN).map(|i| {
+        make_quad(
+            &format!("http://example.org/s{i:05}"),
+            "http://example.org/kind",
+            &format!("k{}", i / 5_000),
+            numbered_graph(Graphs::Long.of(i)),
+        )
+    });
+    let others = (0..1_000).map(|i| {
+        make_quad(
+            &format!("http://example.org/s{i:05}"),
+            "http://example.org/other",
+            "x",
+            numbered_graph(1),
+        )
+    });
+    kinds.chain(others).collect()
+}
+
+/// [`kind_quads`] by copy, read from one file into memory and from the
+/// file.
+async fn kind_stores() -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 2]) {
+    let (dir, path) = write_store_file(
+        kind_quads(),
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    (dir, [("memory", memory), ("file", file)])
+}
+
+/// `(? kind ? ?)` kept to objects `k1` and `k4`: searched in `index:posg`,
+/// whose rows it sorts by object, its rows 5,000..10,000 and
+/// 20,000..25,000, two runs.
+async fn two_kinds(store: &VortexRdfStore) -> VortexRdfStore {
+    let view = store
+        .match_pattern(None, Some(&iri("kind")), None, None)
+        .await
+        .unwrap();
+    assert_eq!(served_component(&view), Some("index:posg"));
+    let kinds = Keep::set([
+        code_of(store, "\"k1\"").await,
+        code_of(store, "\"k4\"").await,
+    ]);
+    let rec = Recorder::start();
+    let kept = view.keep(QuadColumn::O, &kinds).await.unwrap();
+    assert_eq!(rec.count(&Event::ServedKeepSearched(10_000)), 1, "searched");
+    kept
 }
 
 /// A pass of every row of a served view skips the zones holding none of
@@ -220,5 +302,78 @@ async fn two_keeps_class_their_zones_together() {
         assert_eq!(rows, want[..10], "{residency}");
         assert_eq!(keep_zones(&rec), [(9_152, 0, 8_192)], "{residency}");
         assert_eq!(reached(&rec), [(16_384, 10)], "{residency}");
+    }
+}
+
+/// A pass of every row of runs a keep searched cuts each run by the zones
+/// it lies in: graph 2 of objects `k1` and `k4` skips `k1`'s run, whose
+/// zones 0 and 1 hold graph 1 alone, tests the 4,576 rows of `k4`'s run in
+/// zone 2 and takes its 424 in zone 3, which holds graph 2 alone.
+#[tokio::test]
+async fn a_pass_over_searched_runs_cuts_each_by_its_zones() {
+    let (_dir, stores) = kind_stores().await;
+    for (residency, store) in &stores {
+        let view = two_kinds(store).await;
+        let g2 = graph(store, 2).await;
+        let keeps = [(QuadColumn::G, &g2)];
+        let want = admitted_rows(&view, &keeps).await;
+        assert_eq!(want.len(), 5_000);
+        let (rows, rec) = zones_agree(residency, || async {
+            rows_and_ids(&kept(&view, &keeps).await).await
+        })
+        .await;
+        assert_eq!(rows, with_ids(&want), "{residency}");
+        assert_eq!(keep_zones(&rec), [(5_000, 424, 4_576)], "{residency}");
+    }
+}
+
+/// A window's pass over runs a keep searched tests its first rows across
+/// the runs as they are, then cuts the rest by zone: 4,800 rows of graph 2
+/// of objects `k1` and `k4` test the first 8,192 of their 10,000 rows (all
+/// `k1`'s, then `k4`'s first 3,192), then the 1,384 of `k4`'s left in zone
+/// 2, and take 224 from zone 3, where the pass stops.
+#[tokio::test]
+async fn a_window_over_searched_runs_cuts_them_past_its_first_rows() {
+    let (_dir, stores) = kind_stores().await;
+    for (residency, store) in &stores {
+        let view = two_kinds(store).await;
+        let g2 = graph(store, 2).await;
+        let keeps = [(QuadColumn::G, &g2)];
+        let want = admitted_rows(&view, &keeps).await;
+        let (rows, rec) = zones_agree(residency, || async {
+            let window = kept(&view, &keeps).await.window(0, 4_800).await.unwrap();
+            rows_and_ids(&window).await
+        })
+        .await;
+        assert_eq!(rows, with_ids(&want[..4_800]), "{residency}");
+        assert_eq!(keep_zones(&rec), [(0, 224, 1_384)], "{residency}");
+        assert_eq!(reached(&rec), [(9_576, 4_800)], "{residency}");
+    }
+}
+
+/// A window's pass over the rows a keep kept takes a zone holding only its
+/// codes with the base row ids its rows carry: graph 2's rows of the run,
+/// kept by a count, are its rows 20,000..40,000; ten of subjects
+/// `s33728..=s39999` test the first 8,192 of them, skip the 5,536 left in
+/// zone 8 and take ten from zone 9, which holds those subjects alone.
+#[tokio::test]
+async fn a_window_over_kept_rows_takes_a_zone_with_their_row_ids() {
+    let (_dir, stores) = copy_stores(Graphs::Long).await;
+    for (residency, store) in &stores {
+        let view = type_view(store).await;
+        let g2 = graph(store, 2).await;
+        let by_graph = view.keep(QuadColumn::G, &g2).await.unwrap();
+        assert_eq!(by_graph.size().await.unwrap(), 20_000, "{residency}");
+        let last = subject_code(store, 39_999).await;
+        let tail = Keep::range(subject_code(store, 33_728).await..last + 1);
+        let want = admitted_rows(&view, &[(QuadColumn::G, &g2), (QuadColumn::S, &tail)]).await;
+        let (rows, rec) = zones_agree(residency, || async {
+            let kept = by_graph.keep(QuadColumn::S, &tail).await.unwrap();
+            rows_and_ids(&kept.window(0, 10).await.unwrap()).await
+        })
+        .await;
+        assert_eq!(rows, with_ids(&want[..10]), "{residency}");
+        assert_eq!(keep_zones(&rec), [(5_536, 10, 0)], "{residency}");
+        assert_eq!(reached(&rec), [(8_192, 10)], "{residency}");
     }
 }
