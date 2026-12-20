@@ -28,183 +28,29 @@ use std::convert::Infallible;
 use std::ops::Range;
 use std::sync::Arc;
 
-use vortex_array::arrays::constant::ConstantArray;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
-use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
 use web_time::Instant;
 
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
-use crate::session::VORTEX_SESSION;
 use crate::store::MemoryBase;
-use crate::store::array::{bool_array_to_mask, into_struct_array, unsigned_value};
+use crate::store::array::unsigned_value;
 use crate::store::probes::StructProbes;
 use crate::store::read::window_cursor::WindowCursor;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces, growing_runs};
-use crate::store::scan::typed_eq::typed_residual_ids_reading;
 use crate::store::schema::RowId;
 use crate::store::view::selection::{RowSelection, SelectedRows};
-use crate::zone_stats::quad_zones::QuadZones;
-use crate::zone_stats::zone_map::ZONE_ROWS;
-use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
+use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
+use compare::{compared, component_compared};
 
-/// Whether a residual over a selection of `rows` rows asks the statistics
-/// before it compares: past one zone's rows, as below them the compare
-/// costs less than the statistics' answer. A file filter of a string
-/// layout's terms takes the same gate.
-pub(crate) fn asks_statistics(rows: usize) -> bool {
-    rows > ZONE_ROWS
-}
+mod compare;
+mod statistics;
 
-/// What the statistics settle of a residual before its rows are compared
-/// ([`ask_statistics`]): the columns' whole bounds, then their zones.
-pub(crate) enum Asked {
-    /// No base row holds an equality's code: the columns' bounds.
-    Nothing,
-    /// Every equality holds on every base row: the columns' bounds.
-    Everything,
-    /// The equalities the columns' bounds leave, in order, and how the
-    /// zones the selection touches are classed against them ([`Classes`]).
-    Open {
-        eqs: Vec<(&'static str, Scalar)>,
-        classes: Classes,
-    },
-}
-
-/// The statistics a residual over `selection` (of `memory`'s base) asks
-/// once, each equality of `eqs` by its column's rule, the bounds' rule of
-/// `x = code` on a code column ([`ZoneCodes::on_bounds`]) or Vortex's rule
-/// of `x = v` on a string column ([`StringZones::holds`]): first against
-/// its column's whole bounds, which its zone map keeps
-/// ([`ZoneCheck::on_column_bounds`]), then the equalities left against
-/// their columns' zones and `g`'s recorded graphs ([`Classes::Zoned`]);
-/// where those decline, the pieces of a residual whose statistics are not
-/// asked ([`unasked_classes`]). A column without a zone map has neither
-/// level.
-///
-/// [`StringZones::holds`]: crate::zone_stats::strings::StringZones::holds
-/// [`ZoneCodes::on_bounds`]: crate::zone_stats::codes::ZoneCodes::on_bounds
-pub(crate) fn ask_statistics(
-    memory: &MemoryBase,
-    selection: &RowSelection,
-    eqs: Vec<(&'static str, Scalar)>,
-) -> Result<Asked> {
-    let mut open = Vec::with_capacity(eqs.len());
-    let mut zoned = Vec::new();
-    for (field, value) in eqs {
-        if let Some(check) = zone_check(&memory.zones, open.len(), field, &value) {
-            match check.on_column_bounds() {
-                Some(false) => return Ok(Asked::Nothing),
-                Some(true) => continue,
-                None => zoned.push(check),
-            }
-        }
-        open.push((field, value));
-    }
-    if open.is_empty() {
-        return Ok(Asked::Everything);
-    }
-    let classes = Classes::zoned(zoned, open.len(), selection, memory.base.len())
-        .unwrap_or_else(|| unasked_classes(memory, &open));
-    Ok(Asked::Open { eqs: open, classes })
-}
-
-/// The classes of a residual over `memory`'s base whose statistics are not
-/// asked (zones off, or a selection of no more than a zone's rows): growing
-/// pieces, whose compares skip the zones the bounds of `eqs`' columns rule
-/// out where the base keeps their zone maps ([`ZoneSet::bounds_only`]).
-pub(crate) fn unasked_classes(memory: &MemoryBase, eqs: &[(&'static str, Scalar)]) -> Classes {
-    let checks: Vec<ZoneCheck> = eqs
-        .iter()
-        .enumerate()
-        .filter_map(|(at, (field, value))| zone_check(&memory.zones, at, field, value))
-        .collect();
-    let unzoned = unzoned(eqs.len(), &checks);
-    Classes::Pieces {
-        bounds: ZoneSet::new(checks, unzoned).map(ZoneSet::bounds_only),
-    }
-}
-
-/// The zone check of the equality `field = value`, the `bit`th of a
-/// residual's, against the zone map `zones` keeps of its column, a code
-/// column's or a string column's ([`QuadZones::eq_check`]): `None` for a
-/// column without one, a value of the other kind, or a bit past a
-/// [`ZoneClass`]'s 32.
-fn zone_check(zones: &QuadZones, bit: usize, field: &str, value: &Scalar) -> Option<ZoneCheck> {
-    let bit = u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?;
-    zones.eq_check(bit, field, value)
-}
-
-/// The bits of the `eqs` equalities no check of `checks` speaks for.
-fn unzoned(eqs: usize, checks: &[ZoneCheck]) -> u32 {
-    checks
-        .iter()
-        .fold(every_eq(eqs), |bits, check| bits & !(1 << check.bit))
-}
-
-/// How a residual's selection is walked ([`ask_statistics`],
-/// [`unasked_classes`]).
-#[derive(Clone)]
-pub(crate) enum Classes {
-    /// Zone by zone: each equality whose column has a zone map is a check,
-    /// named by its place among the residual's equalities, the rest
-    /// unzoned, so a zone's class ([`ZoneClass`]) is how its selected rows
-    /// are read: skipped ("none", a column's zone cannot hold its code),
-    /// taken uncompared ("all", every column's zone holds only its code),
-    /// or compared on the equalities it leaves unsettled.
-    Zoned(ZoneSet),
-    /// In growing pieces of the selection ([`growing_pieces`]), each
-    /// compared on every equality, none counted unread: zones off, or no
-    /// equality's column with a zone map. Where `bounds` holds the
-    /// equalities' checks by their bounds alone, a piece past a zone's rows
-    /// skips the zones they rule out, or a keep's checks veto
-    /// ([`Classes::vetoed_by`]).
-    Pieces { bounds: Option<ZoneSet> },
-}
-
-impl Classes {
-    /// These classes with the zones `vetoes` rule out skipped as well
-    /// ([`ZoneSet::vetoed_by`]): zone by zone, or by the bounds a piece past
-    /// a zone's rows reads; pieces whose equalities' columns have no zone
-    /// map read no veto.
-    pub(crate) fn vetoed_by(&self, vetoes: &[ZoneSet]) -> Self {
-        let vetoed = |set: &ZoneSet| set.clone().vetoed_by(vetoes.iter().cloned());
-        match self {
-            Classes::Zoned(set) => Classes::Zoned(vetoed(set)),
-            Classes::Pieces { bounds } => Classes::Pieces {
-                bounds: bounds.as_ref().map(vetoed),
-            },
-        }
-    }
-
-    /// The checks `zoned` of a residual's `eqs` equalities, over the zones
-    /// `selection` (of a base of `base_len` rows) touches. `None` without a
-    /// zoned equality, for zone maps of different geometries, for a
-    /// selection of no row, or past 32 equalities.
-    fn zoned(
-        zoned: Vec<ZoneCheck>,
-        eqs: usize,
-        selection: &RowSelection,
-        base_len: usize,
-    ) -> Option<Self> {
-        let _span = span(&selection.as_rows(base_len))?;
-        if eqs > u32::BITS as usize {
-            return None;
-        }
-        let unzoned = unzoned(eqs, &zoned);
-        let set = ZoneSet::new(zoned, unzoned)?;
-        observe!(ZonesClassed(
-            _span.end.div_ceil(set.zone_len()).min(set.zones()) - _span.start / set.zone_len()
-        ));
-        Some(Self::Zoned(set))
-    }
-}
+pub(crate) use compare::mask_for;
+pub(crate) use statistics::{Asked, Classes, ask_statistics, asks_statistics, unasked_classes};
 
 /// The table a residual compares: its rows, a struct of columns (the
 /// base's, or an index component's), and the encoded-search probes over
@@ -305,6 +151,8 @@ impl ResidualCompare<'_> {
 
     /// How many rows the selection holds: the residual's work, which picks
     /// whether a compare decodes its columns ([`typed_residual_ids_reading`]).
+    ///
+    /// [`typed_residual_ids_reading`]: crate::store::scan::typed_eq::typed_residual_ids_reading
     fn work(&self) -> usize {
         self.selection.len(self.len())
     }
@@ -859,144 +707,4 @@ pub(crate) fn extend_rows(ids: &mut Vec<RowId>, selection: &RowSelection, base_l
         SelectedRows::Run(run) => ids.extend(run.start as RowId..run.end as RowId),
         SelectedRows::Ids(rows) => ids.extend_from_slice(rows),
     }
-}
-
-/// The rows of `selection` (of `table`'s base) where every equality of `eqs`
-/// holds, compared: the typed fast path, else the mask scan. `selection` is
-/// part of a residual reading `work` rows in all, which decides whether the
-/// compare decodes its columns ([`typed_residual_ids_reading`]).
-fn compared(
-    table: ResidualTable<'_>,
-    selection: RowSelection,
-    eqs: &[(&'static str, Scalar)],
-    work: usize,
-    t: Option<Instant>,
-) -> Result<RowSelection> {
-    observe!(ResidualCompared(selection.len(table.rows.len()) as u64));
-    compared_unobserved(table, selection, eqs, work, t)
-}
-
-/// [`compared`], observed by its caller: a component's run checked on its
-/// string graph column ([`component_compared`]) is observed as a
-/// component's check, not as the base's compare.
-fn compared_unobserved(
-    table: ResidualTable<'_>,
-    selection: RowSelection,
-    eqs: &[(&'static str, Scalar)],
-    work: usize,
-    t: Option<Instant>,
-) -> Result<RowSelection> {
-    let len = table.rows.len();
-    let struct_arr = into_struct_array(table.rows.clone())?;
-    // Typed fast path: residual equalities over canonical code columns
-    // (Dictionary layout) become slice loops yielding exact base ids,
-    // with no slice/compare/mask pipeline, and a probe-bound column reads
-    // through the store's own probe. Only the selection's rows are
-    // tested, so the ids are already the intersection.
-    Ok(
-        match typed_residual_ids_reading(
-            &struct_arr,
-            &selection,
-            len,
-            eqs,
-            Some((table.rows, table.probes)),
-            work,
-        ) {
-            Some(ids) => {
-                debug::step!(
-                    t,
-                    "[match_pattern] In-memory narrowed by typed residual scan"
-                );
-                RowSelection::Ids(ids)
-            }
-            None => {
-                let mask = mask_for(&selection.apply(table.rows)?, eqs)?;
-                let narrowed = selection.refine(&bool_array_to_mask(mask)?);
-                debug::step!(t, "[match_pattern] In-memory narrowed by mask scan");
-                narrowed
-            }
-        },
-    )
-}
-
-/// The rows of `selection` (of an index component's `table`) holding the one
-/// equality of `eqs`, ascending: found on its column's encoding through the
-/// component's probe (`eq_offsets`, a dictionary's codes against the code),
-/// or decoded and compared, a string graph column's compared as the base's
-/// are. A run bound to a graph checks its rows this way, contiguous inside
-/// the component; any other shape takes the base's compare.
-fn component_compared(
-    table: ResidualTable<'_>,
-    selection: RowSelection,
-    eqs: &[(&'static str, Scalar)],
-) -> Result<RowSelection> {
-    let len = table.rows.len();
-    let (SelectedRows::Run(run), [(field, value)]) = (selection.as_rows(len), eqs) else {
-        return compared(table, selection, eqs, len, None);
-    };
-    observe!(ComponentChecked(run.len() as u64));
-    let Some(code) = unsigned_value(value) else {
-        // A string graph column: the run's graphs compared, read in the
-        // component as a code column's are.
-        return compared_unobserved(table, selection, eqs, len, None);
-    };
-    let mut offsets = Vec::new();
-    match table.probes.by_name(table.rows, field).flatten() {
-        Some(probe) => probe
-            .probe()
-            .eq_offsets(run.start, run.len(), code, &mut offsets),
-        None => {
-            let mut ctx = VORTEX_SESSION.create_execution_ctx();
-            let values = into_struct_array(table.rows.clone())?
-                .unmasked_field_by_name(field)?
-                .slice(run.clone())?
-                .execute::<PrimitiveArray>(&mut ctx)?;
-            offsets.extend(
-                values
-                    .as_slice::<u64>()
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &value)| value == code)
-                    .map(|(at, _)| at),
-            );
-        }
-    }
-    Ok(RowSelection::from_ids(
-        offsets
-            .into_iter()
-            .map(|at| (run.start + at) as RowId)
-            .collect(),
-    ))
-}
-
-/// A boolean mask, one bit per row of `array` in its own order, of the
-/// rows that satisfy `eqs`: the per-column equalities a pattern compiled
-/// to under the layout of `array`'s rows. The mask is positional, so a
-/// caller holding a view maps it back to base row ids
-/// with [`RowSelection::refine`]. The fallback of the typed comparison
-/// paths: callers pass in the constraints they compiled to try those.
-pub(crate) fn mask_for(array: &ArrayRef, eqs: &[(&'static str, Scalar)]) -> Result<ArrayRef> {
-    let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    let struct_arr = array.clone().execute::<StructArray>(&mut ctx)?;
-
-    // One equality comparison per constrained column, ANDed.
-    let mut mask: Option<ArrayRef> = None;
-    for (field, value) in eqs {
-        let col = struct_arr.unmasked_field_by_name(field)?;
-        // Cast to the column's dtype, so a numeric column such as
-        // `o_kind` compares against a scalar of its type and nullability.
-        let scalar = value.cast(col.dtype())?;
-        let rhs = ConstantArray::new(scalar, col.len()).into_array();
-        let m = col.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-        mask = Some(match mask.take() {
-            Some(prev) => prev.boolean(m, BooleanOperator::And)?,
-            None => m,
-        });
-    }
-    Ok(match mask {
-        Some(mask) => mask,
-        // An unconstrained pattern matches every row. Both callers gate on
-        // a non-empty constraint set, so the fold always starts.
-        None => ConstantArray::new(Scalar::from(true), struct_arr.len()).into_array(),
-    })
 }
