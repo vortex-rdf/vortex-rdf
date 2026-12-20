@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L507), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L978) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual/compare.rs#L139) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -487,7 +487,7 @@ greatest of its zones' bounds,
 its column's bounds leaves the selection no row; bounds that are both the
 code drop the equality from the compare; with no equality left the
 selection is the answer, compared nowhere
-([`ask_statistics`](../core/src/store/scan/residual.rs#L93)). The rule for
+([`ask_statistics`](../core/src/store/scan/residual/statistics.rs#L54)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
 ([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)): it refutes where
@@ -512,7 +512,7 @@ and a store loaded from a file (`from_file_in_memory`, `from_bytes`) reads
 them from the file's zone tables, so no query pays for them. A base without
 them (one loaded from a file written in flat leaves) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
-equalities left ([`Classes`](../core/src/store/scan/residual.rs#L154),
+equalities left ([`Classes`](../core/src/store/scan/residual/statistics.rs#L117),
 [`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L262),
 [`StringZones::holds`](../core/src/zone_stats/strings.rs#L183)): "none"
 where a value lies outside a zone's bounds (a term below its smallest value
@@ -523,7 +523,7 @@ each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L563)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L411)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -535,7 +535,7 @@ residual over every row decodes them once for all its runs. A residual left
 pending (below) keeps its classes, and counts and windows by them.
 
 With zones off (`VORTEX_RDF_ZONES=0`) only the bounds are read
-([`unasked_classes`](../core/src/store/scan/residual.rs#L122)): past a zone's
+([`unasked_classes`](../core/src/store/scan/residual/statistics.rs#L83)): past a zone's
 rows, the zones whose bounds leave a code out are skipped and the rest
 compared, adjacent ones as one run, no zone taken whole and none counted
 from a record or an encoding. A code most zones may hold (a predicate or
@@ -602,7 +602,7 @@ rows reads nothing, wherever it starts. Short of every row, with zone classes,
 it can be (below). `window` skips the zones whose matches all lie before its
 offset, counting each unread while matches are left to skip, then reads the
 matches from the zone holding its first in runs of zones, until it fills
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L501)). The
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L349)). The
 runs grow as the pieces below do, in the rows they read: a run takes zones
 while they fit in its size, a zone's rows first and four times as many each
 run after, a zone no row of which can match reading none and starting or
@@ -614,7 +614,7 @@ one its matches never fill makes a handful of compares.
 Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the rows they
-need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L168)). The
+need ([`Classes::Pieces`](../core/src/store/scan/residual/statistics.rs#L135)). The
 bindings' ASK (`count_probe` at a limit of one, where no located run answers
 it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
 pattern every zone holds compares the first piece, not the store; the first
@@ -622,7 +622,7 @@ piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L420)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L268)): a
 "none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
 with one column left to compare counts from the zone's recorded graphs when
 the selection holds the whole zone, else on the column's encoding over
@@ -841,7 +841,7 @@ Counts and reads alike take them, but a string layout reads its rows by the
 restricted scan, which leaves the zones to Vortex's pruning: its counts and
 windows take them. A string layout's filter leaves the step out over a
 selection of one zone's rows or fewer, as an in-memory residual asks no zone
-below them ([`asks_statistics`](../core/src/store/scan/residual.rs#L61)): a
+below them ([`asks_statistics`](../core/src/store/scan/residual/statistics.rs#L22)): a
 string column records nothing, so such a selection could take only a zone
 one value fills, and a point read, which pruning narrows to the zone holding
 its subject, evaluates its filter at once. `VORTEX_RDF_ZONES=0` leaves the
@@ -1895,7 +1895,7 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | `match_pattern`, `match_base`, `match_both`, `fold_row_ids`, `contains` | [`core/src/store/query/matching/mod.rs`](../core/src/store/query/matching/mod.rs) |
 | The in-memory backend and its steps (`prefix_probe`, `residual_narrow`) | [`core/src/store/query/matching/memory.rs`](../core/src/store/query/matching/memory.rs) |
 | The file backend and its steps (`locate_subject`, `prune_by_filter`) | [`core/src/store/query/matching/file.rs`](../core/src/store/query/matching/file.rs) |
-| `ResidualCompare`, `mask_for` | [`core/src/store/scan/residual.rs`](../core/src/store/scan/residual.rs) |
+| `ResidualCompare`; its compares and `mask_for`; what the statistics settle first (`ask_statistics`, `Classes`) | [`core/src/store/scan/residual.rs`](../core/src/store/scan/residual.rs), [`residual/compare.rs`](../core/src/store/scan/residual/compare.rs), [`residual/statistics.rs`](../core/src/store/scan/residual/statistics.rs) |
 | Layouts | [`core/src/store/layouts/mod.rs`](../core/src/store/layouts/mod.rs) |
 | `QuadPattern`, `PatternCodes`, `Constraints`, `prepare_pattern` | [`core/src/store/layouts/pattern.rs`](../core/src/store/layouts/pattern.rs) |
 | Dictionary residency and the async prelude | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs) |
@@ -1930,4 +1930,4 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | `CodeGroups` (`build`, `count`, `join`): the right key column grouped by code once and probed by any number of left slices | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | `CodeGroups::gather`: the joined columns filled as the pairs are found, with no pair index columns built | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | View state (`QuadsSource`, its accessors, view constructors and `located_window`) | [`core/src/store/view/mod.rs`](../core/src/store/view/mod.rs) |
-| Read paths consuming the view | [`core/src/store/read/quads.rs`](../core/src/store/read/quads.rs), [`core/src/store/read/rows.rs`](../core/src/store/read/rows.rs), [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
+| Read paths consuming the view | [`core/src/store/read/quads.rs`](../core/src/store/read/quads.rs), [`quads/file.rs`](../core/src/store/read/quads/file.rs), [`core/src/store/read/rows.rs`](../core/src/store/read/rows.rs), [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
