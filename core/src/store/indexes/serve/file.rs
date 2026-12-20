@@ -493,7 +493,7 @@ impl FileServePlan {
                 run.clone(),
                 false,
             ),
-            _ => LazyRowIds::from_located_runs(Arc::clone(file), self.child.clone(), runs),
+            _ => LazyRowIds::from_located_runs(Arc::clone(file), self.child.clone(), runs, false),
         }
     }
 

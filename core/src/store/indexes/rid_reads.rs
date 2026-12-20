@@ -21,6 +21,7 @@ use crate::session::VORTEX_SESSION;
 #[cfg(test)]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
+use crate::store::scan::column_reads::read_code_pieces;
 use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::values_at;
 use crate::store::schema::RowId;
@@ -107,10 +108,13 @@ pub(crate) async fn read_located_rids(
         "an empty run or window reads nothing: its caller does not ask"
     );
     #[cfg(test)]
-    file.note(
-        FileCounter::LocatedRidReads,
-        (range.end - range.start) as usize,
-    );
+    {
+        file.note(
+            FileCounter::LocatedRidReads,
+            (range.end - range.start) as usize,
+        );
+        file.note(FileCounter::LocatedRidPasses, 1);
+    }
     if point_sized(range.end - range.start)
         && let Some(ids) = rid_point_reads(file, child, range.clone()).await?
     {
@@ -121,18 +125,78 @@ pub(crate) async fn read_located_rids(
     scan_located_row_ids(child, range).await
 }
 
+/// Rows of their span read, at most, per row of runs read together, for
+/// the runs to be read as their whole span, a piece at a time, rather
+/// than at their own rows alone: a row read in place costs a small part of
+/// what a point read costs, and the span's rows between the runs are read
+/// for nothing.
+const SPAN_ROWS_PER_RUN_ROW: u64 = 16;
+
 /// The row ids of located index-child runs (ascending, disjoint, none
-/// empty), in base row order: each run's read as one run's are
-/// ([`read_located_rids`]), merged.
+/// empty), in base row order: none for no run. One run's are read as one
+/// run's are ([`read_located_rids`]); several runs' in one pass through the
+/// rid column's chunk probes, however many the runs: the span from the
+/// first run's start to the last's end read a piece at a time
+/// ([`read_code_pieces`]) and the runs' rows copied out of each piece, where
+/// the runs hold at least one row per [`SPAN_ROWS_PER_RUN_ROW`] rows of it,
+/// else the runs' rows alone, each leaf found once ([`values_at`]). Where
+/// the rid column has no probes, or a leaf declines its probe for the runs'
+/// rows alone, each run is read as one run's are.
 pub(crate) async fn read_located_runs_rids(
     file: &NativeStoreFile,
     child: &ChildReader,
     runs: &[Range<u64>],
 ) -> Result<Buffer<RowId>> {
-    let mut ids = Vec::with_capacity(runs.iter().map(|run| (run.end - run.start) as usize).sum());
-    for run in runs {
-        ids.extend_from_slice(&read_located_rids(file, child, run.clone()).await?);
+    let (first, last) = match runs {
+        [] => return Ok(Buffer::empty()),
+        [run] => return read_located_rids(file, child, run.clone()).await,
+        [first, .., last] => (first, last),
+    };
+    let rows: u64 = runs.iter().map(|run| run.end - run.start).sum();
+    let span = first.start..last.end;
+    let values = match file.component_column_chunks(child.name, COL_RID) {
+        Some(rids) if rows.saturating_mul(SPAN_ROWS_PER_RUN_ROW) >= span.end - span.start => {
+            let (source, session) = (file.segment_source(), file.session());
+            let mut values = Vec::with_capacity(rows as usize);
+            let mut pending = runs;
+            read_code_pieces(&rids, span, &source, session, |first, piece| {
+                let end = first + piece.len() as u64;
+                while let Some((run, rest)) = pending.split_first() {
+                    if run.start >= end {
+                        break;
+                    }
+                    let at = run.start.max(first) - first..run.end.min(end) - first;
+                    values.extend_from_slice(&piece[at.start as usize..at.end as usize]);
+                    if run.end > end {
+                        break;
+                    }
+                    pending = rest;
+                }
+            })
+            .await?;
+            Some(values)
+        }
+        Some(rids) => {
+            let positions: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
+            values_at(file, &rids, &positions).await?
+        }
+        None => None,
+    };
+    let Some(values) = values else {
+        let mut ids = Vec::with_capacity(rows as usize);
+        for run in runs {
+            ids.extend_from_slice(&read_located_rids(file, child, run.clone()).await?);
+        }
+        sort_unique_ids(&mut ids);
+        check_addressable(&ids)?;
+        return Ok(Buffer::from(ids));
+    };
+    #[cfg(test)]
+    {
+        file.note(FileCounter::LocatedRidReads, rows as usize);
+        file.note(FileCounter::LocatedRidPasses, 1);
     }
+    let mut ids: Vec<RowId> = values.into_iter().map(super::base_row).collect();
     sort_unique_ids(&mut ids);
     check_addressable(&ids)?;
     Ok(Buffer::from(ids))
@@ -158,6 +222,29 @@ mod tests {
     use super::*;
     use crate::store::scan::file_scans::read_all_rows;
     use vortex_array::arrays::PrimitiveArray;
+
+    /// No run holds no row id: the ids of an empty list of runs are empty,
+    /// read from nowhere, as an empty narrowing's are.
+    #[tokio::test]
+    async fn located_runs_of_no_run_hold_no_row_id() {
+        use crate::{IndexType, LayoutStrategy};
+
+        let quads = crate::tests::modular_quads(50, 3, 4);
+        let (_dir, path) = crate::tests::write_store_file(
+            quads,
+            LayoutStrategy::Dictionary,
+            vec![IndexType::SecondaryByReference],
+        )
+        .await;
+        let file = crate::tests::open_mapped(&path).await;
+        let child = file
+            .child_reader("index:ref-p")
+            .unwrap()
+            .expect("the reference child of the predicate column");
+        let ids = read_located_runs_rids(&file, &child, &[]).await.unwrap();
+        assert!(ids.is_empty());
+        assert_eq!(file.count(FileCounter::LocatedRidPasses), 0, "nothing read");
+    }
 
     /// Both rid scans, the located run and the pushed-down equality, spawn
     /// nothing with the split limit at zero and bind through the file's memo,

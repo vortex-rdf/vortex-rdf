@@ -1,9 +1,10 @@
 //! One chunked column's codes at positions, read through its leaves' probes
-//! ([`ColumnChunks`]) wherever they answer: a range of positions
-//! ([`read_codes`]), ascending positions ([`take_codes`]), the leaves those
-//! span ([`leaves_holding`]), and which of a set of ids a sorted run of the
-//! column lists ([`listed_in`]). They know nothing of patterns: a located
-//! run reads its tables' columns through them.
+//! ([`ColumnChunks`]) wherever they answer: a range of positions, whole
+//! ([`read_codes`]) or a piece at a time ([`read_code_pieces`]), ascending
+//! positions ([`take_codes`]), the leaves those span ([`leaves_holding`]),
+//! and which of a set of ids a sorted run of the column lists
+//! ([`listed_in`]). They know nothing of patterns: a located run reads its
+//! tables' columns through them.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -99,6 +100,50 @@ pub(crate) async fn read_codes(
         from = to;
     }
     Ok(codes.freeze())
+}
+
+/// Rows of the codes [`read_code_pieces`] hands on at a time, at most: few
+/// enough that the buffer the pieces share stays in cache.
+const CODE_PIECE_ROWS: u64 = 8192;
+
+/// The codes of `column` at `rows`, a run of any length, handed to `piece`
+/// in order, each piece beside its first row: read as [`read_codes`] reads
+/// them, but at most [`CODE_PIECE_ROWS`] at a time into one small buffer
+/// the pieces share, and a leaf whose encoding declines its probe handed on
+/// whole, as it is taken. For a reader that keeps a part of a long run's
+/// codes, or none: the whole run's buffer would be allocated and filled
+/// only to be dropped.
+pub(crate) async fn read_code_pieces(
+    column: &ColumnChunks,
+    rows: Range<u64>,
+    source: &Source,
+    session: &VortexSession,
+    mut piece: impl FnMut(u64, &[TermCode]),
+) -> Result<()> {
+    let mut codes = Vec::new();
+    let mut from = rows.start;
+    while from < rows.end {
+        let leaf_end = column.leaf_end(from).min(rows.end);
+        match column.leaf_rows(from..leaf_end, source, session).await? {
+            Some(leaf) => {
+                while from < leaf_end {
+                    let to = leaf_end.min(from + CODE_PIECE_ROWS);
+                    codes.clear();
+                    codes.resize((to - from) as usize, 0);
+                    leaf.read_into(from, &mut codes);
+                    piece(from, &codes);
+                    from = to;
+                }
+            }
+            None => {
+                observe!(LocatedVortexRead(leaf_end - from));
+                let ids: Vec<u64> = (from..leaf_end).collect();
+                piece(from, &taken_codes(column, &ids, source, session).await?);
+                from = leaf_end;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The codes of `column` at `rows` (ascending): read leaf by leaf through
