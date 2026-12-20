@@ -201,6 +201,18 @@ pub(crate) async fn scan_reader_chunks(
         .await?)
 }
 
+/// [`scan_reader_chunks`] split where the reader's layout splits alone
+/// (`SplitBy::Layout`): a flat layout's rows come back as the one array it
+/// holds, where the default split cuts more than 100,000 rows into slices.
+pub(crate) async fn scan_reader_layout_chunks(
+    reader: vortex_layout::LayoutReaderRef,
+) -> Result<Vec<ArrayRef>> {
+    use futures::TryStreamExt as _;
+    use vortex_layout::scan::split_by::SplitBy;
+    let scan = reader_scan(reader).with_split_by(SplitBy::Layout);
+    Ok(kept(inline_splits(scan.build()?)).try_collect().await?)
+}
+
 /// A scan of every row and column of `reader`, on the crate's session.
 fn reader_scan(reader: vortex_layout::LayoutReaderRef) -> ScanBuilder<ArrayRef> {
     ScanBuilder::new(crate::session::VORTEX_SESSION.clone(), reader)

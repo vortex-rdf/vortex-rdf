@@ -283,6 +283,11 @@ impl VortexRdfStore {
         self.quads.in_memory().map(|memory| &memory.base)
     }
 
+    /// The in-memory base's zone maps; `None` for a file-backed store.
+    pub(crate) fn debug_base_zones(&self) -> Option<&crate::zone_stats::quad_zones::QuadZones> {
+        self.quads.in_memory().map(|memory| &*memory.zones)
+    }
+
     /// The in-memory index components; `None` for a file-backed store.
     fn in_memory_components(&self) -> Option<&[IndexComponent]> {
         self.quads.in_memory().map(|memory| &*memory.components)
@@ -412,7 +417,8 @@ impl VortexRdfStore {
             .in_memory_components()?
             .iter()
             .find(|c| c.identity.name == name)?
-            .graph_zones()?
+            .zones()
+            .get(crate::store::schema::GRAPH_SLOT)?
             .recorded()?;
         Some(
             records

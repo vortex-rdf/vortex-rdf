@@ -10,7 +10,9 @@
 //! map of its graph column, a one-check [`ZoneSet`]. A mixed zone is counted
 //! from its recorded graphs when the run holds the whole zone, else on the
 //! graph column's encoding (`count_eq`), else by comparing its graphs; its
-//! matching rows are found on the encoding (`eq_offsets`). A window of a run
+//! matching rows are found on the encoding (`eq_offsets`). A string graph
+//! column's (the `Default` and `TypedObject` layouts') zones are decided by
+//! its string zone map, and its mixed zones compared. A window of a run
 //! whose ids ascend, or of a served run, read in the component's order,
 //! skips the zones before it by their counts, then reads the zones from the
 //! one holding its first match in runs that grow in the rows they read,
@@ -31,12 +33,13 @@ use crate::store::probes::StructProbes;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
 use crate::store::schema::{COL_G, RowId};
 use crate::store::view::selection::{RowSelection, SelectedRows};
-use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS};
+use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
 
 /// A run's check of its bound graph inside its component: the residual
-/// compare of the component's graph column against the graph's code over
-/// the run's rows of the component.
+/// compare of the component's graph column against the graph (its code, or
+/// under a string layout its spelling) over the run's rows of the
+/// component.
 pub(crate) struct GraphCheck {
     /// The run's rows of the component.
     rows: Range<usize>,
@@ -46,30 +49,32 @@ pub(crate) struct GraphCheck {
     probes: Arc<StructProbes>,
     /// The run's rows, as the compare's selection.
     selection: RowSelection,
-    /// The one equality: the graph column against the bound graph's code.
+    /// The one equality: the graph column against the bound graph.
     eqs: [(&'static str, Scalar); 1],
     /// The graph checked against the zone map of the component's graph
-    /// column, with each zone's recorded graphs, as bit 0.
+    /// column (a code column's with each zone's recorded graphs, or a
+    /// string column's), as bit 0.
     classes: Classes,
 }
 
 impl GraphCheck {
-    /// The check of the graph `code` over `component`'s rows `rows` (a run,
-    /// not empty), whose graph column's zone map is `zones`.
+    /// The check of the graph `graph` (its native probe value: a code, or a
+    /// string layout's spelling) over `component`'s rows `rows` (a run, not
+    /// empty), `check` being the graph's check against the zone map of the
+    /// component's graph column ([`IndexComponent::zones`]), as bit 0.
     pub(crate) fn new(
         component: &IndexComponent,
         rows: Range<usize>,
-        code: u64,
-        zones: Arc<ColumnZones>,
+        graph: Scalar,
+        check: ZoneCheck,
     ) -> Result<Self> {
-        let set = ZoneSet::new(vec![ZoneCheck::eq(0, code, zones)], 0)
-            .expect("one check is of one geometry");
+        let set = ZoneSet::new(vec![check], 0).expect("one check is of one geometry");
         Ok(Self {
             selection: RowSelection::Range(rows.start as u64..rows.end as u64),
             rows,
             table: component.rows()?.as_ref().clone(),
             probes: component.probes_arc(),
-            eqs: [(COL_G, Scalar::from(code))],
+            eqs: [(COL_G, graph)],
             classes: Classes::Zoned(set),
         })
     }

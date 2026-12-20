@@ -76,11 +76,7 @@ pub(in crate::store::query) fn keeps_zone_set<'k>(
     for (i, (keep, zones)) in keeps.into_iter().enumerate() {
         let bit = u32::try_from(i).ok().filter(|&bit| bit < u32::BITS)?;
         match zones {
-            Some(zones) => checks.push(ZoneCheck {
-                bit,
-                codes: keep.zone_codes(),
-                zones,
-            }),
+            Some(zones) => checks.push(ZoneCheck::codes(bit, keep.zone_codes(), zones)),
             None => unzoned |= 1 << bit,
         }
     }

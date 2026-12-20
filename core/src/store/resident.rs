@@ -69,17 +69,32 @@ pub(crate) fn with_searchable_int_children(rows: ArrayRef) -> Result<ArrayRef> {
 /// compressed columns are wrapped. The pass that picks a code column's
 /// encoding reads all its codes, and takes the column's zone map on the way
 /// ([`ZoneBuilder`]): they come back beside the struct ([`QuadZones`]),
-/// `g`'s with its recorded graphs, counted in the same pass.
+/// `g`'s with its recorded graphs, counted in the same pass. So do the maps
+/// of the string columns and the typed object's kind `table` keeps
+/// ([`zones_other_column`]), each from the zone table the file writer
+/// records for it ([`column_map_of`]); those columns stay as they are.
+///
+/// [`zones_other_column`]: crate::zone_stats::quad_zones::zones_other_column
+/// [`column_map_of`]: crate::zone_stats::quad_zones::column_map_of
 pub(crate) fn with_compressed_int_children(
     rows: ArrayRef,
     table: CodeTable,
 ) -> Result<(ArrayRef, QuadZones)> {
     use crate::store::schema::{GRAPH_SLOT, primary_slot};
+    use crate::zone_stats::quad_zones::{column_map_of, zones_other_column};
     use vortex_array::arrays::Primitive;
     use vortex_layout::arrays::shared::Shared;
 
     let mut zones = QuadZones::default();
     let rows = map_struct_children(rows, |name, child, ctx| {
+        // A string column's map, or the typed object's kind's, from the zone
+        // table the file writer records for it; the column stays as it is.
+        if zones_other_column(table, name.as_ref(), child.dtype()) {
+            if let Some(map) = column_map_of(child)? {
+                zones.set_other(name.clone(), map);
+            }
+            return Ok(None);
+        }
         let slot = primary_slot(name.as_ref());
         let mut zones_of = match slot {
             Some(GRAPH_SLOT) => ZoneBuilder::recording(),

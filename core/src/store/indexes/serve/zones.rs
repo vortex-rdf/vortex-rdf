@@ -175,15 +175,7 @@ mod tests {
         let maxes = Buffer::from(vec![9, 19, 12, 25, 40, 13]);
         let zones = Arc::new(ColumnZones::from_bounds(mins, maxes, 4, 22).unwrap());
         let codes = ZoneCodes::Range(10..20);
-        ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 0,
-                codes,
-                zones,
-            }],
-            0,
-        )
-        .unwrap()
+        ZoneSet::new(vec![ZoneCheck::codes(0, codes, zones)], 0).unwrap()
     }
 
     use PartPass::{Skip, Take, Test};

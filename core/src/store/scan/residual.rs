@@ -13,10 +13,11 @@
 //!   are the zones a window skips; a window or a walk reads the zones in
 //!   runs that grow in the rows they read ([`growing_runs`]);
 //! - in growing pieces where they are not (zones off, or no zone map), each
-//!   piece compared, skipping the zones whose bounds rule a code out.
+//!   piece compared, skipping the zones whose bounds rule a value out.
 //!
 //! A compare is the typed fast path or the mask scan over the base, and the
-//! graph column's encoding over a component. Nothing here holds store state:
+//! graph column's encoding over a component (a string graph column compared
+//! as the base's). Nothing here holds store state:
 //! the match narrows a selection with these, and a residual left pending
 //! ([`PendingResidual`](crate::store::view::pending::PendingResidual)) and an
 //! index run's graph check
@@ -47,7 +48,7 @@ use crate::store::probes::StructProbes;
 use crate::store::read::window_cursor::WindowCursor;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces, growing_runs};
 use crate::store::scan::typed_eq::typed_residual_ids_reading;
-use crate::store::schema::{RowId, primary_slot};
+use crate::store::schema::RowId;
 use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::zone_map::ZONE_ROWS;
@@ -55,7 +56,8 @@ use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
 
 /// Whether a residual over a selection of `rows` rows asks the statistics
 /// before it compares: past one zone's rows, as below them the compare
-/// costs less than the statistics' answer.
+/// costs less than the statistics' answer. A file filter of a string
+/// layout's terms takes the same gate.
 pub(crate) fn asks_statistics(rows: usize) -> bool {
     rows > ZONE_ROWS
 }
@@ -76,15 +78,17 @@ pub(crate) enum Asked {
 }
 
 /// The statistics a residual over `selection` (of `memory`'s base) asks
-/// once, each equality of `eqs` by the bounds' rule of `x = code`
-/// ([`ZoneCodes::on_bounds`]): first against its column's whole bounds,
-/// which its zone map keeps ([`ColumnZones::column_bounds`]), then the
-/// equalities left against their columns' zones and `g`'s recorded graphs
-/// ([`Classes::Zoned`]); where those decline, the pieces of a residual whose
-/// statistics are not asked ([`unasked_classes`]). A column without a zone
-/// map has neither level.
+/// once, each equality of `eqs` by its column's rule, the bounds' rule of
+/// `x = code` on a code column ([`ZoneCodes::on_bounds`]) or Vortex's rule
+/// of `x = v` on a string column ([`StringZones::holds`]): first against
+/// its column's whole bounds, which its zone map keeps
+/// ([`ZoneCheck::on_column_bounds`]), then the equalities left against
+/// their columns' zones and `g`'s recorded graphs ([`Classes::Zoned`]);
+/// where those decline, the pieces of a residual whose statistics are not
+/// asked ([`unasked_classes`]). A column without a zone map has neither
+/// level.
 ///
-/// [`ColumnZones::column_bounds`]: crate::zone_stats::zone_map::ColumnZones::column_bounds
+/// [`StringZones::holds`]: crate::zone_stats::strings::StringZones::holds
 /// [`ZoneCodes::on_bounds`]: crate::zone_stats::codes::ZoneCodes::on_bounds
 pub(crate) fn ask_statistics(
     memory: &MemoryBase,
@@ -95,11 +99,7 @@ pub(crate) fn ask_statistics(
     let mut zoned = Vec::new();
     for (field, value) in eqs {
         if let Some(check) = zone_check(&memory.zones, open.len(), field, &value) {
-            let settled = check
-                .zones
-                .column_bounds()
-                .and_then(|(min, max)| check.codes.on_bounds(min, max));
-            match settled {
+            match check.on_column_bounds() {
                 Some(false) => return Ok(Asked::Nothing),
                 Some(true) => continue,
                 None => zoned.push(check),
@@ -132,15 +132,13 @@ pub(crate) fn unasked_classes(memory: &MemoryBase, eqs: &[(&'static str, Scalar)
 }
 
 /// The zone check of the equality `field = value`, the `bit`th of a
-/// residual's, against the zone map `zones` keeps of its column: `None` for
-/// a column without one, a value that is no code, or a bit past a
+/// residual's, against the zone map `zones` keeps of its column, a code
+/// column's or a string column's ([`QuadZones::eq_check`]): `None` for a
+/// column without one, a value of the other kind, or a bit past a
 /// [`ZoneClass`]'s 32.
 fn zone_check(zones: &QuadZones, bit: usize, field: &str, value: &Scalar) -> Option<ZoneCheck> {
-    Some(ZoneCheck::eq(
-        u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?,
-        unsigned_value(value)?,
-        Arc::clone(zones.get(primary_slot(field)?)?),
-    ))
+    let bit = u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?;
+    zones.eq_check(bit, field, value)
 }
 
 /// The bits of the `eqs` equalities no check of `checks` speaks for.
@@ -874,9 +872,22 @@ fn compared(
     work: usize,
     t: Option<Instant>,
 ) -> Result<RowSelection> {
+    observe!(ResidualCompared(selection.len(table.rows.len()) as u64));
+    compared_unobserved(table, selection, eqs, work, t)
+}
+
+/// [`compared`], observed by its caller: a component's run checked on its
+/// string graph column ([`component_compared`]) is observed as a
+/// component's check, not as the base's compare.
+fn compared_unobserved(
+    table: ResidualTable<'_>,
+    selection: RowSelection,
+    eqs: &[(&'static str, Scalar)],
+    work: usize,
+    t: Option<Instant>,
+) -> Result<RowSelection> {
     let len = table.rows.len();
     let struct_arr = into_struct_array(table.rows.clone())?;
-    observe!(ResidualCompared(selection.len(len) as u64));
     // Typed fast path: residual equalities over canonical code columns
     // (Dictionary layout) become slice loops yielding exact base ids,
     // with no slice/compare/mask pipeline, and a probe-bound column reads
@@ -911,9 +922,9 @@ fn compared(
 /// The rows of `selection` (of an index component's `table`) holding the one
 /// equality of `eqs`, ascending: found on its column's encoding through the
 /// component's probe (`eq_offsets`, a dictionary's codes against the code),
-/// or decoded and compared. A run bound to a graph checks its rows this way,
-/// contiguous inside the component; any other shape takes the base's
-/// compare.
+/// or decoded and compared, a string graph column's compared as the base's
+/// are. A run bound to a graph checks its rows this way, contiguous inside
+/// the component; any other shape takes the base's compare.
 fn component_compared(
     table: ResidualTable<'_>,
     selection: RowSelection,
@@ -923,10 +934,12 @@ fn component_compared(
     let (SelectedRows::Run(run), [(field, value)]) = (selection.as_rows(len), eqs) else {
         return compared(table, selection, eqs, len, None);
     };
-    let Some(code) = unsigned_value(value) else {
-        return compared(table, selection, eqs, len, None);
-    };
     observe!(ComponentChecked(run.len() as u64));
+    let Some(code) = unsigned_value(value) else {
+        // A string graph column: the run's graphs compared, read in the
+        // component as a code column's are.
+        return compared_unobserved(table, selection, eqs, len, None);
+    };
     let mut offsets = Vec::new();
     match table.probes.by_name(table.rows, field).flatten() {
         Some(probe) => probe
