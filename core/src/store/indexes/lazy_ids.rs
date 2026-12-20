@@ -94,15 +94,15 @@ pub(crate) enum LazyRowIds {
         ascending: bool,
         sorted: Arc<OnceLock<Buffer<RowId>>>,
     },
-    /// File-backed: runs of an index child's rows, ascending, that a
-    /// narrowing of a served view kept (several, or one past the point-read
-    /// cap) or that a reference child's own `g` narrowed a located run to
-    /// (several); their rids read on first need at those rows alone, in one
-    /// pass ([`read_located_runs_rids`]), and kept in `sorted` for every
-    /// clone; their count is known up front, so a count reads none of them.
-    /// `ascending` when the rids are in row order across the runs (the runs
-    /// of one value of a reference child), which a window of them reads by
-    /// position.
+    /// File-backed: two or more runs of an index child's rows, ascending,
+    /// that a narrowing of a served view kept or that a reference child's
+    /// own `g` narrowed a located run to; their rids read on first need in
+    /// one pass ([`read_located_runs_rids`]: the runs' span a piece at a
+    /// time, or their rows alone where they are sparse in it), and kept in
+    /// `sorted` for every clone; their count is known up front, so a count
+    /// reads none of them. `ascending` when the rids are in row order across
+    /// the runs (the runs of one value of a reference child), which a window
+    /// of them reads by position.
     #[cfg(feature = "file-io")]
     LocatedRuns {
         file: Arc<NativeStoreFile>,
@@ -478,10 +478,10 @@ impl LazyRowIds {
         }
     }
 
-    /// Lazy ids over `runs` (ascending runs, several or one past the
-    /// point-read cap) of a file index `child`, read on first need;
-    /// `ascending` when their rids are in row order across the runs, as a
-    /// [`window`](Self::window) of them requires.
+    /// Lazy ids over `runs` (two or more, ascending) of a file index
+    /// `child`, read on first need; `ascending` when their rids are in row
+    /// order across the runs, as a [`window`](Self::window) of them
+    /// requires.
     #[cfg(feature = "file-io")]
     pub(crate) fn from_located_runs(
         file: Arc<NativeStoreFile>,

@@ -107,11 +107,12 @@ pub(crate) async fn read_codes(
 const CODE_PIECE_ROWS: u64 = 8192;
 
 /// The codes of `column` at `rows`, a run of any length, handed to `piece`
-/// in order at most [`CODE_PIECE_ROWS`] at a time, each beside its first
-/// row: read as [`read_codes`] reads them, but into one small buffer the
-/// pieces share. For a reader that keeps a part of a long run's codes, or
-/// none: the whole run's buffer would be allocated and filled only to be
-/// dropped.
+/// in order, each piece beside its first row: read as [`read_codes`] reads
+/// them, but at most [`CODE_PIECE_ROWS`] at a time into one small buffer
+/// the pieces share, and a leaf whose encoding declines its probe handed on
+/// whole, as it is taken. For a reader that keeps a part of a long run's
+/// codes, or none: the whole run's buffer would be allocated and filled
+/// only to be dropped.
 pub(crate) async fn read_code_pieces(
     column: &ColumnChunks,
     rows: Range<u64>,

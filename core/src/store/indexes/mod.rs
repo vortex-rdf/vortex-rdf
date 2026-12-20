@@ -387,8 +387,9 @@ impl IndexType {
 pub(crate) struct ResolvedRoles {
     predicate: bool,
     object: bool,
-    /// The bound graph, checked inside the run on the component's own graph
-    /// column ([`GraphCheck`](graph_check::GraphCheck)).
+    /// The bound graph, decided on the index's own graph column: checked
+    /// inside the run in memory ([`GraphCheck`](graph_check::GraphCheck)),
+    /// and on file the located run narrowed to its rows of the graph.
     graph: bool,
 }
 

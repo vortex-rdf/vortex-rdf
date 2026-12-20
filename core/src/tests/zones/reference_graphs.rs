@@ -261,9 +261,8 @@ async fn stream_written_children_follow_the_hook() {
 }
 
 /// The general match's answers to a graph-bound by-reference pattern on a
-/// file, and what reading them asked of it: rows (in the match's order),
-/// count, windows; the row ids its count read; the row ids its rows read;
-/// and the rows of the child's own `g` the match and its count read.
+/// file: its rows (in the match's order), its count and its windows' rows.
+/// What reading them asked of the file is kept beside them ([`RidReads`]).
 #[derive(Debug, PartialEq, Eq)]
 struct MatchedAnswers {
     rows: Vec<[TermCode; 4]>,
@@ -343,11 +342,10 @@ async fn matched_answers(
 /// reads no row id, its rows read those runs' ids alone, in one pass
 /// however many the runs, and a window reads only its own rows' ids. A
 /// predicate left to check reads the ids of those runs, not of the whole
-/// run. With
-/// zones on, a run longer than a zone reads the child's `g` only in the
-/// zones the child's zone map leaves mixed. A store written without the
-/// child's `g` checks the graph at the base rows, every row id of the run
-/// read, and answers alike, as the rows say. A graph every quad is in
+/// run. With zones on, a run longer than a zone reads the child's `g` only
+/// in the zones the child's zone map leaves mixed. A store written without
+/// the child's `g` checks the graph at the base rows, every row id of the
+/// run read, and answers alike, as the rows say. A graph every quad is in
 /// (`Graphs::One`) is checked nowhere. One test per layout.
 mod graph_bound_matches_read_their_own_graphs {
     use super::*;
