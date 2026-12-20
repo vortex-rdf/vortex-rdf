@@ -60,7 +60,7 @@ pub(crate) struct KeptColumn {
 /// splits it took. The tests run on the values, never as
 /// expressions bound into the file's readers. The splits answer in file order,
 /// their evaluations spawned onto the runtime's workers from two up, as
-/// [`map_filter_splits`](super::file_filter::map_filter_splits) spawns its own,
+/// [`count_matching_rows`](super::file_filter::count_matching_rows) spawns its own,
 /// [`split_window`] in flight. Without a reach every split is evaluated. With
 /// one, the pass stops at the split that brings the kept rows to `reach`, as
 /// the early-exit fold

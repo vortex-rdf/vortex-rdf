@@ -22,9 +22,10 @@ impl VortexRdfStore {
     /// inside its keys' run, those rows' residual columns read by row range
     /// and compared, no row id read, the count kept on the plan. Otherwise
     /// the selection materializes (a file run's ids, read once and cached on
-    /// the view) and a pending filter is counted from its masks alone: only
-    /// the columns it references are read, and no row is projected or
-    /// decoded to a quad.
+    /// the view) and a pending filter is counted split by split, a zone its
+    /// size or its recorded graphs count taken unread and the other rows
+    /// counted off the filter's masks: only the columns it references are
+    /// read, and no row is projected or decoded to a quad.
     ///
     /// [`FileServePlan::count`]: crate::store::indexes::FileServePlan::count
     pub async fn size(&self) -> Result<usize> {
@@ -63,8 +64,9 @@ impl VortexRdfStore {
     /// the view, where one does ([`FileServePlan::count_capped`]: a run its
     /// residual terms filter, in the growing pieces of its keys' run, in run
     /// order, stopping at the piece that meets the cap, no row id read), else
-    /// its splits are evaluated in file order, stopping at the first that
-    /// reaches the cap; a selection that counts only as far as its limit
+    /// its splits are counted in file order, a zone its size or its recorded
+    /// graphs count taken unread, stopping at the first that reaches the
+    /// cap; a selection that counts only as far as its limit
     /// ([`ViewSelection::count_capped`]: an in-memory residual compare not
     /// yet run, which walks its zones, or without zone classes its pieces, in
     /// base row order, or a checked run) stops at the first that does; any
