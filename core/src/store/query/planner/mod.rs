@@ -1,10 +1,15 @@
-//! The keep planner: every choice core makes between looking up the rows a
+//! The keep planner: the choices core makes between looking up the rows a
 //! keep admits and passing over the rows a view or run selects to test
 //! them, asked as a [`Question`] of plain facts and answered by [`decide`]
 //! with a [`Pick`]. Each question is priced by its own rule, at rates
 //! measured for that choice alone ([`rates`]). The code that asks keeps its
 //! own checks of whether a question applies, in the order it makes them,
 //! and asks again where its facts change.
+//!
+//! Three other choices of how a read goes are made where they apply, not
+//! here: whether a probe's located run applies at all, the caps up to which
+//! a selection's rows are read one by one, and whether a pass in memory
+//! decodes a span of a column or reads its selected rows one by one.
 
 pub(crate) mod rates;
 #[cfg(test)]
