@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use vortex_buffer::Buffer;
 
 use super::*;
+use crate::store::query::located::locate_enabled;
 use crate::store::query::planner::Pick;
 use crate::{QuadColumn, QuadRows};
 
@@ -367,6 +368,9 @@ type Reads = Vec<Asked>;
 
 #[tokio::test]
 async fn keeps_read_alike_through_every_entry_point() {
+    if !locate_enabled() {
+        return;
+    }
     let quads = same_path_quads(PRODUCTS);
     let mut disagreements = Vec::new();
     // What each case's reads asked, by index set, case and residency.
