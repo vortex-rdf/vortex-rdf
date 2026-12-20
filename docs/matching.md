@@ -954,7 +954,7 @@ then a windowed second-key search), integers only. Then:
 | Located run | Row ids |
 |---|---|
 | empty | `IndexResolution::Empty` |
-| ≤ 256 rows (`EAGER_RID_READ_MAX_ROWS`) | **Eager**, via [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L35) |
+| ≤ 256 rows (`EAGER_RID_READ_MAX_ROWS`) | **Eager**, via [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L36) |
 | wider, or unlocated | **Lazy** — a deferred rid-only pushed-down scan |
 
 The match reads these ids whether or not a consumer then needs them (a
@@ -1010,26 +1010,28 @@ component is absent or probe-incompatible.
 **On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L46)
 binary-searches the value column's chunk probes (an integer probe required;
 every index child is sorted by its keys). A located run's ids are `Lazy`
-([`read_located_rids`](../core/src/store/indexes/rid_reads.rs#L100)): a count
+([`read_located_rids`](../core/src/store/indexes/rid_reads.rs#L101)): a count
 takes the run's width, a window reads only its own rows, and materialized, a
-run ≤ 1,024 rows uses [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L35)
+run ≤ 1,024 rows uses [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L36)
 and a wider one a rid-only scan restricted to the range — neither pays filter
 evaluation. Anything the probes decline falls back to
-[`scan_index_row_ids`](../core/src/store/indexes/rid_reads.rs#L66), an eager
+[`scan_index_row_ids`](../core/src/store/indexes/rid_reads.rs#L67), an eager
 pushed-down `val == probe` scan that answers whatever the order.
 
 A bound graph (`?P?G` or `??OG` over a file of several graphs) narrows the
 located run first, to the runs of its rows whose own `g` holds the graph
-([`resolve_located_run`](../core/src/store/indexes/file.rs#L198)): with zones
+([`resolve_located_run`](../core/src/store/indexes/file.rs#L199)): with zones
 on, over a run wider than a zone (8,192 rows), the child's zone map of `g`
 skips the zones that rule the graph out and takes those of it alone whole,
 and the rest of the run's `g` is read and compared. The graph is resolved
 with the key, so no base row's graph is compared, and the runs' ids stay
 `Lazy` as one run's do: a count adds their widths, a keep of a few subjects
 locates them in the base ([§15.1](#151-keep--a-code-set-or-range-per-column)),
-and a window reads only its own rows when one run is left, else every run's
-ids. No run left, or a graph the dictionary lacks, is `Empty`; a child
-written without `g` leaves the graph to stage 5.
+a window reads only its own rows' ids, and reading them all reads every
+run's in one pass (their span a piece at a time, or, where they hold fewer
+than one row in 16 of it, their rows alone). No run left, or a graph the
+dictionary lacks, is `Empty`; a child written without `g` leaves the graph
+to stage 5.
 
 **Example.** For the running example `index:ref-o` holds
 `(1→1) (2→3) (5→0) (5→2)` and `index:ref-p` `(4→0) (4→2) (6→3) (7→1)` —

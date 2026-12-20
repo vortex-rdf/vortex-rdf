@@ -19,7 +19,7 @@ use crate::observe::observe;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{PatternCodes, TermRef};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
-use crate::store::scan::column_reads::read_codes;
+use crate::store::scan::column_reads::read_code_pieces;
 use crate::store::scan::residual::asks_statistics;
 use crate::store::schema::{COL_G, GRAPH_SLOT, TermCode};
 use crate::zone_stats::rules::zones_enabled;
@@ -183,9 +183,10 @@ pub(super) async fn resolve_file(
 
 /// A non-serving probe's located `range` of `child` (not empty), whose rids
 /// ascend, resolved with its ids deferred: one run's
-/// ([`LazyRowIds::from_located_run`]), whose width a count takes and whose
-/// window reads only its own rows, or several runs' as one
-/// ([`LazyRowIds::from_located_runs`]), whose widths a count sums.
+/// ([`LazyRowIds::from_located_run`]) or several runs' as one
+/// ([`LazyRowIds::from_located_runs`]), whose rids ascend across them too.
+/// Either way a count takes their widths and a window reads only its own
+/// rows.
 ///
 /// A bound `graph` is checked here, on the child's own `g`, where the child
 /// holds one: the range narrows to the runs of its rows holding the graph
@@ -205,8 +206,10 @@ async fn resolve_located_run(
 ) -> Result<IndexResolution<FileServePlan>> {
     let pending = |runs: &[Range<u64>], resolves| {
         let ids = match runs {
-            [run] => LazyRowIds::from_located_run(Arc::clone(file), child.clone(), run.clone(), true),
-            runs => LazyRowIds::from_located_runs(Arc::clone(file), child.clone(), runs),
+            [run] => {
+                LazyRowIds::from_located_run(Arc::clone(file), child.clone(), run.clone(), true)
+            }
+            runs => LazyRowIds::from_located_runs(Arc::clone(file), child.clone(), runs, true),
         };
         IndexResolution::Resolved {
             row_ids: ResolvedRowIds::Lazy(ids),
@@ -233,11 +236,11 @@ async fn resolve_located_run(
 
 /// The runs of `range` (a located run of a reference `child`, not empty)
 /// whose rows' own `g` holds `code`, ascending, disjoint, none empty and
-/// none adjacent: the child's `g` read over the range, or, over a range
-/// longer than a zone with zones on, zone by zone off the child's zone map
-/// of its `g` ([`graph_zones`]), a zone holding none of the graph skipped
-/// and one holding only the graph taken unread. `None` when the child holds
-/// no `g`.
+/// none adjacent: the child's `g` read over the range a piece at a time
+/// ([`read_code_pieces`]), or, over a range longer than a zone with zones
+/// on, zone by zone off the child's zone map of its `g` ([`graph_zones`]),
+/// a zone holding none of the graph skipped and one holding only the graph
+/// taken unread. `None` when the child holds no `g`.
 async fn graph_runs(
     file: &NativeStoreFile,
     child: &ChildReader,
@@ -259,18 +262,20 @@ async fn graph_runs(
             ZoneClass::All => push_run(&mut runs, part),
             ZoneClass::Mixed { .. } => {
                 observe!(ReferenceGraphRead(part.end - part.start));
-                let graphs = read_codes(&column, part.clone(), &source, session).await?;
                 let mut from = None;
-                for (row, &graph) in part.clone().zip(graphs.iter()) {
-                    match (graph == code, from) {
-                        (true, None) => from = Some(row),
-                        (false, Some(start)) => {
-                            push_run(&mut runs, start..row);
-                            from = None;
+                read_code_pieces(&column, part.clone(), &source, session, |first, graphs| {
+                    for (row, &graph) in (first..).zip(graphs) {
+                        match (graph == code, from) {
+                            (true, None) => from = Some(row),
+                            (false, Some(start)) => {
+                                push_run(&mut runs, start..row);
+                                from = None;
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
+                })
+                .await?;
                 if let Some(start) = from {
                     push_run(&mut runs, start..part.end);
                 }
