@@ -253,6 +253,7 @@ pub(crate) fn component_child(root: &RdfStoreLayout, slot: usize) -> VortexResul
 /// The layout of field `name` of a table's struct layout (the quad table's,
 /// or an index child's): `None` when the table has no such field, or is not
 /// a struct.
+#[cfg(feature = "file-io")]
 pub(crate) fn struct_field(table: &LayoutRef, name: &str) -> Option<LayoutRef> {
     use vortex_layout::LayoutChildType;
 

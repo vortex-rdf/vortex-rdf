@@ -55,7 +55,7 @@ A builder hands these back in one of two shapes
 | Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write.rs#L160) / [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L54) | out-of-core | file / any `VortexWrite` |
 | Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L67), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L74) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L113) to name the builder | either | in-memory store |
 | Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L110) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
-| Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L271) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
+| Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L268) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
@@ -611,7 +611,7 @@ dictionary alone.
 
 Indexes never ride inside the quad rows: a builder emits primary-only rows plus
 one *component* per requested family, and that is the only form index data ever
-takes — in memory as an [`IndexComponent`](../core/src/store/indexes/components.rs#L122),
+takes — in memory as an [`IndexComponent`](../core/src/store/indexes/components.rs#L123),
 in a file as an auxiliary child.
 
 | Index | Children | Columns | Sorted by |
@@ -813,14 +813,16 @@ store's *compressed-resident* form (through
 - the smallest and largest code of each 8,192-row zone of every code column
   is taken in the pass that picks the column's encoding, which reads every
   code for the column's own bounds anyway
-  ([`ZoneBuilder`](../core/src/zone_stats/quad_zones.rs#L123)), and in the same pass the
+  ([`ZoneBuilder`](../core/src/zone_stats/quad_zones.rs#L127)), and in the same pass the
   graph column's graphs per zone, counted as the file writer's
   `vortexrdf.value_counts` counts them: the in-memory counterpart of a
   file's zone maps, so a match's residual equality compares only the zones
   that may hold its code
   ([matching.md §6.3](matching.md#63-residual-column-filtering)); each
-  component's graph column takes its zone map and graphs in the same pass,
-  so a run bound to a graph checks it inside the component
+  component's code columns take their zone maps in the same pass, the graph
+  column's with its graphs, so a located run of the component classes its
+  checks and keeps by them and a run bound to a graph checks it inside the
+  component
   ([matching.md §6.2](matching.md#62-secondary-index-routing));
 - each zone map keeps its column's smallest and largest code, its zones'
   folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L173)), the
@@ -831,10 +833,10 @@ The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L96)
 it keeps each integer child's existing encoding wherever a probe binds it and
 decodes only the ones that decline. Its zone maps are the file's own zone
 tables, the graph column's recorded graphs included, read at open
-([`QuadZones::read`](../core/src/zone_stats/quad_zones.rs#L65)), as `from_bytes` reads
-them, its components' the zone tables of their children's graph columns
-([`read_graph_zones`](../core/src/zone_stats/quad_zones.rs#L236)); each keeps its column's whole bounds, as a build's
-does. Opening serialized bytes in memory is
+([`QuadZones::read`](../core/src/zone_stats/quad_zones.rs#L69)), as `from_bytes` reads
+them, its components' the zone tables of their children's code columns,
+read the same way over each child's table; each keeps its column's whole
+bounds, as a build's does. Opening serialized bytes in memory is
 [file-format.md §8](file-format.md#8-reading-a-file). Either load,
 `from_file_in_memory` or `from_bytes`, holds a dictionary-encoded chunk's
 values as the file's dictionary reader hands them out, behind a

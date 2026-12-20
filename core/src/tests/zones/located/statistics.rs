@@ -465,17 +465,21 @@ async fn first_page_reads_the_first_block_before_statistics() {
     }
 }
 
-/// A run whose keeps are tested row by row has its checks decided by the
-/// statistics, as a run with none does, but counts the rows it reads: a
-/// zone's count is of the checks alone, which a keep narrows further.
-/// `(hub ? ? g1)`, a gap run of 40,000 rows checked on `g`, with a keep on
-/// its objects (not the `p` it sorts), a range the general match does not
-/// look up: its count is the general match's, and its pages and rows are
-/// the unkept run's that the keep admits, zones on and off. Where every row
-/// is in `g1` the footer settles the check, and no row is read for it;
-/// where `g1` holds the run's first half the zones settle all but the zones
-/// it shares, and fewer than half the rows are read; where the graphs
-/// alternate every zone is mixed, and every row is read.
+/// A run whose keeps are tested has its checks and its keeps decided by
+/// the statistics: the zones class its rows against both, and a zone's
+/// count is of the checks and keeps it leaves unsettled. `(hub ? ? g1)`, a
+/// gap run of 40,000 rows checked on `g`, with a keep on its objects (not
+/// the `p` it sorts), a range the general match does not look up: its
+/// count is the general match's, and its pages and rows are the unkept
+/// run's that the keep admits, zones on and off. Where every row is in
+/// `g1` the footer settles the check, and no row is read for it; where
+/// `g1` holds the run's first half the zones settle all but the zones it
+/// shares, and fewer than half the rows are read; where the graphs
+/// alternate every zone is mixed on `g`, but the keep's zones rule out
+/// those past its range and take whole those within it, counted from their
+/// records, so the check is read only in the two zones the keep leaves
+/// mixed: the one holding the range's end, and the run's last, which the
+/// quad table's next rows (`"Taxon"`'s) share.
 #[tokio::test]
 async fn tested_runs_decide_their_checks_by_statistics() {
     use crate::{CodePattern, Keep, QuadColumn};
@@ -532,7 +536,11 @@ async fn tested_runs_decide_their_checks_by_statistics() {
                 read < RUN as u64 / 2,
                 "{tag}: the zones settle most rows, {read} read"
             ),
-            _ => assert_eq!(read, RUN as u64, "{tag}: every zone mixed, every row read"),
+            _ => assert_eq!(
+                read,
+                (2 * ZONE_ROWS - (5 * ZONE_ROWS - RUN)) as u64,
+                "{tag}: the zones the keep leaves mixed"
+            ),
         }
         drop(rec);
         for offset in [0, 64, want.len() - 10] {

@@ -1,17 +1,60 @@
 //! Located runs decided zone by zone: a column's zone map read back with
 //! its exact bounds and recorded graphs, and the runs of the sorted tables
 //! (the quad table's and the copy index's) checked against a bound graph.
-//! The reference index's runs are in `reference`, and what the runs ask of
-//! the file's statistics, and when, in `statistics`. With
-//! `VORTEX_RDF_LOCATE=0` no located run answers, so each test that asserts
-//! how one read returns at once.
+//! The reference index's runs are in `reference`, a probe's keeps tested on
+//! a run in `keeps`, and what the runs ask of the file's statistics, and
+//! when, in `statistics`. With `VORTEX_RDF_LOCATE=0` no located run
+//! answers, so each test that asserts how one read returns at once.
 use super::*;
 use crate::store::query::located::locate_enabled;
 use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::zone_map::ColumnZones;
 
+mod keeps;
 mod reference;
 mod statistics;
+
+/// The reads `rec` saw a reference run make of graphs: its child's own
+/// (`ReferenceGraphRead`), and the quad table's at its rows (`CheckTaken` of
+/// slot 3).
+fn reference_graph_reads(rec: &Recorder) -> (u64, u64) {
+    let own = rec.rows(|e| match e {
+        Event::ReferenceGraphRead(rows) => Some(*rows),
+        _ => None,
+    });
+    let taken = rec.rows(|e| match e {
+        Event::CheckTaken { slot: 3, rows } => Some(*rows),
+        _ => None,
+    });
+    (own, taken)
+}
+
+/// The long graphs' stores of `indexes`, on file, read into memory and
+/// built in memory, beside their names. Keep the `TempDir`s alive for the
+/// stores' lifetime.
+async fn long_stores(
+    indexes: &[IndexConfig],
+) -> (Vec<tempfile::TempDir>, Vec<(String, VortexRdfStore)>) {
+    let (mut dirs, mut stores) = (Vec::new(), Vec::new());
+    for &index in indexes {
+        let (dir, path) = zone_file(ZoneFile::new(Graphs::Long, index)).await;
+        stores.push((
+            format!("{}/on file", index.name()),
+            VortexRdfStore::from_file(&path).await.unwrap(),
+        ));
+        stores.push((
+            format!("{}/in memory", index.name()),
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ));
+        let quads = zone_quads(Graphs::Long);
+        stores.push((
+            format!("{}/built in memory", index.name()),
+            built_store(quads, LayoutStrategy::Dictionary, index.types()).await,
+        ));
+        dirs.push(dir);
+    }
+    (dirs, stores)
+}
 
 /// A store file's `g` column read as a zone map: 20,000 rows of `g1` then
 /// `g2` make three zones, and `g = g1` holds on every row of the first, on
@@ -284,11 +327,11 @@ async fn recorded_graphs_settle_zones_without_the_code() {
 
 /// A first page whose graph's rows lie past the run's first block, on a
 /// file written without the statistic (every zone of the run mixed,
-/// [`Graphs::Gapped`]), counts the run's zones on their encoding up to its
-/// graph's, skipping those counted empty unread, and reads that zone alone
-/// after the first block: by copy (the `index:posg` run) and by reference
-/// (`index:ref-p`'s, checked against its own graphs). Its rows are as with
-/// zones off.
+/// [`Graphs::Gapped`]), counts the run's zones on their encoding from that
+/// block's end up to its graph's, skipping those counted empty unread, and
+/// reads that zone alone after the first block: by copy (the `index:posg`
+/// run) and by reference (`index:ref-p`'s, checked against its own graphs).
+/// Its rows are as with zones off.
 #[tokio::test]
 async fn first_pages_count_the_zones_before_their_first_match() {
     use crate::CodePattern;
@@ -327,8 +370,8 @@ async fn first_pages_count_the_zones_before_their_first_match() {
         );
         assert_eq!(
             counted,
-            (first_match_zone + ZONE_ROWS - RUN) as u64,
-            "{tag}: the zones up to graph 2's counted on their encoding"
+            (first_match_zone + ZONE_ROWS - RUN - 4_096) as u64,
+            "{tag}: the zones past the first block up to graph 2's counted on their encoding"
         );
     }
 }

@@ -740,15 +740,17 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             );
             assert_eq!(code_rows::<4>(&first), paged[..64], "the first page");
             drop(rec);
-            // A count of the copy index's run decides its zones, every one
-            // mixed here and, lying whole within the run, counted from the
-            // graphs it records; a reference run's rows are read and checked.
+            // A count decides the run's zones, every one mixed here and,
+            // lying whole within the run, counted from the graphs it
+            // records: the copy index's run, and the reference run, whose
+            // object check by id the file's footer settles (every row holds
+            // the one object).
             let rec = Recorder::start();
             assert_eq!(
                 store.count_probe(&Probe::from(pattern)).await.unwrap() as u64,
                 20_000
             );
-            if matches!(index, IndexConfig::Copy) && crate::zone_stats::rules::zones_enabled() {
+            if crate::zone_stats::rules::zones_enabled() {
                 let rows = |counted_from_records: bool| -> u64 {
                     rec.rows(|e| match (e, counted_from_records) {
                         (Event::ZoneRecorded(rows), true) | (Event::ZoneCounted(rows), false) => {

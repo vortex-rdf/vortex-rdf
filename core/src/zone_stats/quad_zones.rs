@@ -1,14 +1,15 @@
-//! The zone maps of an in-memory base's code columns ([`QuadZones`]): one
-//! [`ColumnZones`] per quad code column, each 8,192-row zone's exact bounds,
-//! and for `g` the graphs each zone holds (`vortexrdf.value_counts`). A build
-//! takes them in the pass that compresses the code columns, which reads
-//! every code anyway ([`ZoneBuilder`]); a store loaded from a file or from
-//! bytes reads them from the file's zone tables ([`QuadZones::read`]). The
-//! residual compare asks a column's whole bounds first
-//! ([`ColumnZones::column_bounds`]), then classes the zones a selection
-//! touches against them
+//! The zone maps of an in-memory table's code columns ([`QuadZones`]), the
+//! base's quad table's and each index component's: one [`ColumnZones`] per
+//! code column, each 8,192-row zone's exact bounds, and for `g` the graphs
+//! each zone holds (`vortexrdf.value_counts`). A build takes them in the
+//! pass that compresses the code columns, which reads every code anyway
+//! ([`ZoneBuilder`]); a store loaded from a file or from bytes reads them
+//! from the file's zone tables ([`QuadZones::read`]). The residual compare
+//! asks a column's whole bounds first ([`ColumnZones::column_bounds`]), then
+//! classes the zones a selection touches against them
 //! ([`ResidualCompare`](crate::store::scan::residual::ResidualCompare)); a
-//! base without them compares every row.
+//! base without them compares every row. A located run of an index
+//! component classes its checks and keeps against the component's.
 
 use std::sync::Arc;
 
@@ -19,8 +20,9 @@ use crate::store::schema::{CODE_DTYPE, TermCode, primary_slot};
 use crate::zone_stats::value_counts::{Counts, MAX_VALUES};
 use crate::zone_stats::zone_map::{ColumnZones, ExactZoneMap, RecordedZones, ZONE_ROWS};
 
-/// A base's quad code columns' zone maps, in `(s, p, o, g)` slot order; a
-/// column without one is `None`.
+/// A table's code columns' zone maps, the base's quad table's or an index
+/// component's, in `(s, p, o, g)` slot order; a column without one is
+/// `None`.
 #[derive(Default)]
 pub(crate) struct QuadZones([Option<Arc<ColumnZones>>; 4]);
 
@@ -40,14 +42,15 @@ impl QuadZones {
         self.0[slot] = Some(Arc::new(zones));
     }
 
-    /// The columns whose zones cover `rows` rows in zones of [`ZONE_ROWS`]: a
-    /// column with another number of zones is dropped, since its zones do
-    /// not line up with a base of `rows` rows.
-    pub(crate) fn covering(mut self, rows: usize) -> Self {
+    /// The columns whose zones cover exactly `rows` rows in zones of
+    /// [`ZONE_ROWS`]: a column of other zones or rows is dropped, since its
+    /// zones do not line up with a table of `rows` rows.
+    pub(crate) fn covering(mut self, rows: u64) -> Self {
         for column in &mut self.0 {
             if column.as_ref().is_some_and(|zones| {
                 zones.zone_len() != ZONE_ROWS as u64
-                    || zones.zones() != rows.div_ceil(ZONE_ROWS) as u64
+                    || zones.zones() != rows.div_ceil(ZONE_ROWS as u64)
+                    || zones.row_count() != rows
             }) {
                 *column = None;
             }
@@ -55,34 +58,35 @@ impl QuadZones {
         self
     }
 
-    /// The zone maps of a store file's quad code columns, read from their
-    /// zone tables with `g`'s recorded graphs ([`ColumnZones::read`]): each of
-    /// `s`, `p`, `o` and `g` that is a non-nullable `u64` column zoned in
-    /// [`ZONE_ROWS`]-row zones with exact bounds. `quads` is the quad child's
-    /// struct layout, its segments read from `source`; a column without such
-    /// a map has none. The columns' tables are read concurrently: over a file
-    /// read through I/O, each read waits.
+    /// The zone maps of a store file's table's code columns, the quad
+    /// child's or an index child's, read from their zone tables with `g`'s
+    /// recorded graphs ([`ColumnZones::read`]): each of `s`, `p`, `o` and `g`
+    /// that is a non-nullable `u64` column zoned in [`ZONE_ROWS`]-row zones
+    /// with exact bounds. `table` is the child's struct layout, its segments
+    /// read from `source`; a column without such a map has none (a string
+    /// column, a reference child's `val`). The columns' tables are read
+    /// concurrently: over a file read through I/O, each read waits.
     pub(crate) async fn read(
-        quads: &vortex_layout::LayoutRef,
+        table: &vortex_layout::LayoutRef,
         source: &Arc<dyn vortex_layout::segments::SegmentSource>,
     ) -> Result<Self> {
         use vortex_layout::LayoutChildType;
 
-        if quads
+        if table
             .as_opt::<vortex_layout::layouts::struct_::Struct>()
             .is_none()
         {
             return Ok(Self::default());
         }
         let mut columns = Vec::new();
-        for slot in 0..quads.nslots() {
-            let Some(LayoutChildType::Field(name)) = quads.slot_type(slot) else {
+        for slot in 0..table.nslots() {
+            let Some(LayoutChildType::Field(name)) = table.slot_type(slot) else {
                 continue;
             };
             let Some(quad_slot) = primary_slot(name.as_ref()) else {
                 continue;
             };
-            let Some(column) = quads.slot(slot)? else {
+            let Some(column) = table.slot(slot)? else {
                 continue;
             };
             if zoned_code_column(&column) {
@@ -227,22 +231,6 @@ fn zoned_code_column(column: &vortex_layout::LayoutRef) -> bool {
         })
 }
 
-/// The zone map an in-memory index component keeps of its child's graph
-/// column `column`, read from the column's zone table with each zone's
-/// recorded graphs ([`ColumnZones::read`]): `None` without the column, or
-/// when it is not a code column zoned as a base's are
-/// ([`QuadZones::read`]), as a string column or a child written without the
-/// zones.
-pub(crate) async fn read_graph_zones(
-    column: Option<vortex_layout::LayoutRef>,
-    source: &Arc<dyn vortex_layout::segments::SegmentSource>,
-) -> Result<Option<Arc<ColumnZones>>> {
-    match column.filter(zoned_code_column) {
-        Some(column) => Ok(ColumnZones::read(&column, source).await?.map(Arc::new)),
-        None => Ok(None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +288,14 @@ mod tests {
         let mut builder = ZoneBuilder::new();
         builder.push(short, 0, 1);
         zones.set(2, builder.finish(short.len()).unwrap().unwrap());
-        assert_eq!(zones.covering(codes.len()).columns(), ["s"]);
+        // So does one of the same zones over another number of rows.
+        let fewer = &codes[..codes.len() - 1];
+        let mut builder = ZoneBuilder::new();
+        builder.push(&fewer[..ZONE_ROWS], 0, 1);
+        builder.push(&fewer[ZONE_ROWS..2 * ZONE_ROWS], 0, 1);
+        builder.push(&fewer[2 * ZONE_ROWS..], 0, 1);
+        zones.set(1, builder.finish(fewer.len()).unwrap().unwrap());
+        assert_eq!(zones.covering(codes.len() as u64).columns(), ["s"]);
     }
 
     /// Each [`ZONE_ROWS`]-row zone's graphs with their rows, as Vortex's

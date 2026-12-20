@@ -246,15 +246,19 @@ reference index, a bound `p` or `o` is a run of `index:ref-p` or
 `index:ref-o` listing quad-table rows: the shorter one answers, in
 quad-table order, and any other bound slot is checked at its rows. A bound
 graph is checked on the reference child's own rows, where the child holds
-each row's graph (`g`, in files written from this version on): as the run's
-only check, it is decided a zone at a time from those rows' zone maps and
-recorded graphs, as below, at any length. Otherwise, and in files written
-before, the run is checked row by row, for runs of at most 8,388,608 rows
-(`GAP_ROWS`). A window with a limit reads a run checked row by row, or at
-its other bound slot, a block at a time: first the rows it reaches rounded
-up to a power of two, 64 at least, then four times as many each block up to
-4,096 rows, and twice as many after, so a count capped at one row reads 64
-rows of a run whose first rows match. With a free predicate, a bound
+each row's graph (`g`, in files written from this version on), a zone at a
+time from those rows' zone maps and recorded graphs, as below; in files
+written before, at the quad table's rows, whose own zones decide it there:
+the rows in a zone holding none of the graph are dropped, those in a zone
+holding only it taken unread, and only the rest read. A predicate or object
+checked at the quad table's rows is read at each. A run whose only check is
+its child's own graph answers at any length; one checked at the quad
+table's rows answers up to 8,388,608 rows (`GAP_ROWS`). A window with a
+limit reads a run checked at the quad table's rows a block at a time: first
+the rows it reaches rounded up to a power of two, 64 at least, then four
+times as many each block up to 4,096 rows, and twice as many after, so a
+count capped at one row reads 64 rows of a run whose first rows match.
+With a free predicate, a bound
 subject's run of a subject-sorted quad table (below) is read instead unless
 a shorter reference run answers in its place, so `s?o` reads the subject's
 few rows rather than a common object's many, and a rare object's few rather
@@ -279,8 +283,12 @@ listing costs, having searched the codes once it read more than their
 searches cost (`relisting_pays`), so a set whose rows the run seldom holds
 costs a window about twice the cheaper way at most, not a read of every
 row. Any other keep is tested on the run's rows as they are read, after
-its checks. The general match takes
-the probe instead, before any set is listed, where it looks a keep's rows
+its checks, as far as the statistics (below) leave it to: the column's
+whole bounds empty the run where no row can admit the keep and drop the
+keep where every row does, and the zone maps of the table the rows are read
+from (a sorted table's own, the quad table's at a reference or listed run's row ids)
+class those rows' zones against it, as they class a check's. The general
+match takes the probe instead, before any set is listed, where it looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
 sorted by, or on the subject of a reference run, whose rows come in the
 quad table's order, which it searches (a set code by code, a range by its
@@ -315,19 +323,26 @@ checked code is
 skipped, a zone where every row holds it is taken whole without reading
 the column, and only the zones holding it among other codes are read. A
 count takes such a zone's count from the graphs it records when the graph is
-the one checked slot left in it and the zone lies whole within the run,
-counts it on the column's encoding otherwise when one checked slot is left,
-reading no rows either way, and checks its rows when two are; a window finds
+the one slot left in it, checked or, on a sorted table's run, kept, and the
+zone lies whole within the run, counts it on the column's encoding otherwise
+when one checked slot is left, reading no rows either way, and reads its
+rows otherwise; a window finds
 its first zone from those counts and reads from there. A graph column
 records each zone's graphs with their rows up to 16 of them (files written
 since the `vortexrdf 2026.11.0` edition); a zone of more, or a file written
 before, keeps its bounds alone. In memory the zone maps are those kept
 beside the base, of its quad columns, and beside each index component, of
-its graph column; a check of an index's other columns is made row by row.
-A run shorter than a zone checks its few rows directly, as a join's probe of
+its code columns, as on file; a check of a column without one (a string
+column), or a keep on it, is made row by row. A run shorter than a zone
+checks and tests its few rows
+directly, as a join's probe of
 a row or two is answered faster that way. A longer run asks the statistics
-only when a read needs them: a first window that the run's first 4,096 rows
-fill, such as a 64-row first page, is read from those rows without them.
+only when a read needs them: a first window of at most 4,096 rows, such as
+a 64-row first page, is read from the run's first rows without them, and
+asks them only once its walk has read 4,096 rows (on a run checked by row
+id, which it reads in growing pieces, up to 6,784: 5,440 for that page),
+going on from those rows,
+zone by zone where the statistics class the run.
 The general match, which no located run answers, uses the same statistics.
 On file, a filter of code equalities takes the zones where every row holds
 every code without evaluating itself, and prunes the rest by the zones'
@@ -380,13 +395,13 @@ opened.
   build, or opening the file again, gives a new one. Equal ids promise equal
   codes; different ids promise nothing, so an engine that interns codes
   re-encodes its constants when the id changes.
-- A store opened by [`from_file`](../core/src/store/persist/open.rs#L261)
+- A store opened by [`from_file`](../core/src/store/persist/open.rs#L258)
   reads its memory-mapped file in place, and so does every view, partition
   and stream derived from it: the file must not be truncated or rewritten
   while any of them lives. Replacing it by a rename
   (as the file writers do) is fine on Unix, where the mapping
   keeps the old file; Windows refuses to rename over a mapped file.
-  [`from_file_in_memory`](../core/src/store/persist/open.rs#L271) loads the
+  [`from_file_in_memory`](../core/src/store/persist/open.rs#L268) loads the
   file whole instead and never reads it again.
 
 ## 6. A store file through vortex's reader

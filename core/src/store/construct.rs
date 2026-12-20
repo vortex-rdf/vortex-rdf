@@ -166,7 +166,7 @@ impl VortexRdfStore {
         // the encoding-tree walk.
         let store_probes = probes::StructProbes::new();
         store_probes.warm(&base);
-        let zones = Arc::new(zones.covering(base.len()));
+        let zones = Arc::new(zones.covering(base.len() as u64));
         for component in components.iter() {
             component.warm_probes();
         }

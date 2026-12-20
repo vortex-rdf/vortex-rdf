@@ -65,9 +65,9 @@ pub(crate) fn with_searchable_int_children(rows: ArrayRef) -> Result<ArrayRef> {
 /// untouched. A chunked column is compressed chunk by chunk
 /// ([`compress_int_child`]).
 ///
-/// `table` says which table `rows` is ([`CodeTable`]), and so what its code
-/// columns keep. The pass that picks a code column's encoding reads all its
-/// codes, and takes the zone map of each column the table zones on the way
+/// `table` says which table `rows` is ([`CodeTable`]), and so whether its
+/// compressed columns are wrapped. The pass that picks a code column's
+/// encoding reads all its codes, and takes the column's zone map on the way
 /// ([`ZoneBuilder`]): they come back beside the struct ([`QuadZones`]),
 /// `g`'s with its recorded graphs, counted in the same pass.
 pub(crate) fn with_compressed_int_children(
@@ -80,7 +80,7 @@ pub(crate) fn with_compressed_int_children(
 
     let mut zones = QuadZones::default();
     let rows = map_struct_children(rows, |name, child, ctx| {
-        let slot = primary_slot(name.as_ref()).filter(|&slot| table.zoned(slot));
+        let slot = primary_slot(name.as_ref());
         let mut zones_of = match slot {
             Some(GRAPH_SLOT) => ZoneBuilder::recording(),
             _ => ZoneBuilder::new(),
@@ -106,32 +106,27 @@ pub(crate) fn with_compressed_int_children(
 }
 
 /// Which table a build's struct is ([`with_compressed_int_children`]), and so
-/// what its code columns keep.
+/// whether its compressed columns are wrapped. Each code column of either
+/// keeps its zone map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodeTable {
-    /// The store's primary base. Each code column keeps its zone map, which
-    /// a residual reads, its whole bounds first
-    /// ([`ColumnZones::column_bounds`](crate::zone_stats::zone_map::ColumnZones::column_bounds));
-    /// and each compressed column is wrapped in a `vortex.shared` wrapper:
-    /// the match fast paths probe the compressed source through it, while
-    /// the code-column payload path decodes the canonical primitive once into
-    /// its cache (`shared_code_primitive`) and is zero-copy on every later
-    /// call.
+    /// The store's primary base, whose zone maps a residual reads, its whole
+    /// bounds first
+    /// ([`ColumnZones::column_bounds`](crate::zone_stats::zone_map::ColumnZones::column_bounds)).
+    /// Each compressed column is wrapped in a `vortex.shared` wrapper: the
+    /// match fast paths probe the compressed source through it, while the
+    /// code-column payload path decodes the canonical primitive once into its
+    /// cache (`shared_code_primitive`) and is zero-copy on every later call.
     Base,
-    /// An index component's child. Only its graph column (`g`) keeps a zone
-    /// map, with its recorded graphs, which a run bound to a graph checks
-    /// inside the component
-    /// ([`IndexComponent::graph_zones`](crate::store::indexes::components::IndexComponent::graph_zones));
+    /// An index component's child, whose zone maps a located run of the
+    /// component reads for its checks and keeps, and a run bound to a graph
+    /// for its graph
+    /// ([`IndexComponent::zones`](crate::store::indexes::components::IndexComponent::zones));
     /// no column is wrapped, as no payload path reads them.
     Component,
 }
 
 impl CodeTable {
-    /// Whether the column in slot `slot` of `(s, p, o, g)` keeps its zone map.
-    fn zoned(self, slot: usize) -> bool {
-        self == CodeTable::Base || slot == crate::store::schema::GRAPH_SLOT
-    }
-
     /// Whether a compressed column is wrapped in `vortex.shared`.
     fn shared(self) -> bool {
         self == CodeTable::Base

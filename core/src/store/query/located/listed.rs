@@ -21,10 +21,10 @@ use std::ops::Range;
 use vortex_buffer::Buffer;
 
 use super::column::{Column, Columns};
-use super::keep::RunKeep;
+use super::keep::{RunKeep, keep_bit};
 use super::plan::{REFERENCES, Tables};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, RunTable};
-use super::statistics::gap_rows;
+use super::statistics::{Statistics, gap_rows};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -45,8 +45,8 @@ pub(super) struct Relisting {
     #[cfg_attr(not(test), allow(dead_code))]
     slot: usize,
     codes: Buffer<TermCode>,
-    /// The keep's place among the run's keeps left to test.
-    keep: usize,
+    /// The keep's bit among the run's keeps left to test ([`RunKeep::bit`]).
+    pub(super) keep: u32,
     /// The codes' runs in `val`, and the rows they list, once searched.
     searched: Option<(Vec<Range<u64>>, u64)>,
 }
@@ -86,7 +86,7 @@ impl LocatedRun {
             if !now && !later {
                 continue;
             }
-            let Some(listing) = Relisting::of(store, slot, codes, keep) else {
+            let Some(listing) = Relisting::of(store, slot, codes, keep_bit(keep)) else {
                 continue;
             };
             // Boxed: its searches and reads would otherwise enlarge every
@@ -97,7 +97,8 @@ impl LocatedRun {
             {
                 let ids = Box::pin(listed_ids(&listing.index[1], &runs, listed)).await?;
                 let reference = (rid, quads, *table);
-                *self = listed_run(self.codes, reference, run, ids, Vec::new());
+                let tested = (Vec::new(), Statistics::Settled);
+                *self = listed_run(self.codes, reference, run, ids, tested);
                 return Ok(Some(keep));
             }
             if later {
@@ -158,22 +159,29 @@ impl LocatedRun {
         let first = rid.read(from..from + 1).await?[0];
         ids.drain(..ids.partition_point(|&id| id < first));
         let mut keeps = std::mem::take(&mut self.keeps);
-        keeps.remove(listing.keep);
+        keeps.retain(|keep| keep.bit != listing.keep);
+        let statistics = std::mem::replace(&mut self.statistics, Statistics::Settled).listed();
         let reference = (rid, quads, *table);
-        *self = listed_run(self.codes, reference, from..run.end, ids, keeps);
+        *self = listed_run(
+            self.codes,
+            reference,
+            from..run.end,
+            ids,
+            (keeps, statistics),
+        );
         Ok(true)
     }
 }
 
 impl Relisting {
-    /// The listing of a set of `codes` on `slot`, the `keep`th keep left to
-    /// test on a reference run: on the run's other reference slot, whose
-    /// index `store` holds. `None` on any other slot.
+    /// The listing of a set of `codes` on `slot`, the keep of bit `keep`
+    /// left to test on a reference run: on the run's other reference slot,
+    /// whose index `store` holds. `None` on any other slot.
     fn of(
         store: &VortexRdfStore,
         slot: usize,
         codes: &Buffer<TermCode>,
-        keep: usize,
+        keep: u32,
     ) -> Option<Self> {
         // The kept slot's own reference index, the other one: the run's key
         // is bound.
@@ -243,16 +251,17 @@ async fn listed_ids(rid: &Column, runs: &[Range<u64>], listed: u64) -> Result<Ve
 }
 
 /// A reference run's rows that a set lists, `ids` (ascending quad-table
-/// rows), as a run testing `keeps` ([`RunTable::Listed`]): every slot
-/// `codes` binds checked by id, the reference table's key against the run's
-/// own rows at `run`, its positions from the first the listing stands for
-/// ([`OtherReference`]), the others in the quad table.
+/// rows), as a run testing `keeps` with `statistics`
+/// ([`RunTable::Listed`]): every slot `codes` binds checked by id, the
+/// reference table's key against the run's own rows at `run`, its
+/// positions from the first the listing stands for ([`OtherReference`]),
+/// the others in the quad table.
 fn listed_run(
     codes: [Option<TermCode>; 4],
     (rid, quads, table): (&Column, &Columns, StoreTable),
     run: Range<u64>,
     ids: Vec<u64>,
-    keeps: Vec<RunKeep>,
+    (keeps, statistics): (Vec<RunKeep>, Statistics),
 ) -> LocatedRun {
     let key = REFERENCES
         .iter()
@@ -281,5 +290,6 @@ fn listed_run(
     };
     let mut listed = LocatedRun::new(codes, positions, table, checks);
     listed.keeps = keeps;
+    listed.statistics = statistics;
     listed
 }

@@ -36,7 +36,7 @@ impl Keep {
     /// The codes this keep admits, as a zone check reads them: a set's
     /// ascending and unique, as the check counts them, whatever order and
     /// repeats a set built by hand holds them in.
-    pub(super) fn zone_codes(&self) -> ZoneCodes {
+    pub(in crate::store::query) fn zone_codes(&self) -> ZoneCodes {
         match self {
             Keep::Set(codes) => ZoneCodes::Set(ascending_unique(codes.clone())),
             Keep::Range(lo, hi) => ZoneCodes::Range(*lo..*hi),

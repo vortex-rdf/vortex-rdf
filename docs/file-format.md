@@ -180,7 +180,7 @@ carried inside the Layout flatbuffer, so it is read with the footer:
 | `components[i]` | describes child `i + 1` ([`StoreComponentDescriptor`](../core/src/io/container/wire.rs#L124)) |
 | `name` | the child's identity; non-empty, unique, never `quad-source` |
 | `role` | `dictionary`, `index` or `other`; `change-set`, reserved up to 0.16 and never written, is gone |
-| `implementation` | the slug a reader interprets the columns through — the key of the registry behind [`known_component`](../core/src/store/indexes/components.rs#L66) |
+| `implementation` | the slug a reader interprets the columns through — the key of the registry behind [`known_component`](../core/src/store/indexes/components.rs#L67) |
 | `version` | the implementation's version, positive; a dictionary or index child above the version a reader reads (`DICT_VERSION`, `INDEX_VERSION`) fails the open ([§3](#3-the-store-root-vortex-rdfstorev2)) |
 | `required` | a reader that cannot interpret a required component **must fail the open**; an unknown optional component is skipped |
 | `sorted` | written `true` for every index child and the dictionary, which are sorted by definition: readers of this version binary-search an index child in its key order whatever the flag says (a writer that leaves one out of order writes a wrong file, [§10](#10-what-a-file-must-satisfy)), and the term resolvers of 0.14 and earlier only when it is set (their located code runs never read it); absent decodes as false |
@@ -314,7 +314,7 @@ chunks are not one uniform window (chunks adopted from a foreign file) is
 written without the zone map; readers inspect the layout for it.
 
 **Reading it from a file.** A file store is memory-mapped
-([`from_file`](../core/src/store/persist/open.rs#L261)) and the dictionary stays in
+([`from_file`](../core/src/store/persist/open.rs#L258)) and the dictionary stays in
 its child
 ([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L181)).
 At open the handle reads the zone table — one small segment — and keeps, per
@@ -403,7 +403,7 @@ Shared rules:
   resolved through an index compose with row selections and further matches
   without renumbering anything ([matching.md §1](matching.md#1-what-a-match-produces)).
 - **One row per quad.** A child whose row count differs from the quad table's
-  fails the open ([`check_component_rows`](../core/src/store/indexes/components.rs#L78)).
+  fails the open ([`check_component_rows`](../core/src/store/indexes/components.rs#L79)).
 - **A bound graph is never a key an index is searched by** (it is the last
   key of both copy orders, and a reference child's `g` is no key), and neither
   index answers a bound-subject pattern — the sorted quad table is the better
@@ -417,8 +417,8 @@ Shared rules:
   by-reference run checked against a graph reads these contiguous rows
   instead of the quad table's `g` at scattered row ids. Readers find the
   column by name; a child without it holds `{val, rid}`, and a run of it
-  checks a bound graph at the quad table's rows. The string layouts' children
-  hold `{val, rid}`.
+  checks a bound graph at the quad table's rows, by the quad table's own
+  zones there. The string layouts' children hold `{val, rid}`.
 
 Both copy families keep the same column names; the child's *identity* says
 which order its rows are in. Inside a lead-column run the next key is itself
@@ -527,7 +527,7 @@ code, 0: a pattern that also binds the graph checks it at position 1 itself.
 | `from_file_in_memory` | everything, through the file reader rather than a mapping: quad rows, dictionary and index children are loaded into memory, so the store never reads the file again |
 | a query | the zone-map tables the filter needs, the chunk leaves a probe bisects, then the leaves of the rows the scan finally decodes — or, on a served match, the index child's own run |
 | `size()` on a pending filter | statistics and filter masks only; no row is projected |
-| `from_bytes` / `fromBytes` | everything: the quad table is scanned into memory, the subject stamp is restored from `quads_sorted`, the dictionary is lifted (still FSST), and each index child is adopted by its reader with nothing read but its graph column's zone table — it is scanned and canonicalized on its first use |
+| `from_bytes` / `fromBytes` | everything: the quad table is scanned into memory, the subject stamp is restored from `quads_sorted`, the dictionary is lifted (still FSST), and each index child is adopted by its reader with nothing read but its code columns' zone tables — it is scanned and canonicalized on its first use |
 
 **The mapping model.** A file store is memory-mapped (`memmap2`, through
 Vortex's `open_buffer`): a segment read is a slice of the map, so the pages a
@@ -567,12 +567,15 @@ two `u64` per 8,192-row zone), the graph column's recorded graphs per zone
 largest code, its zones' folded. A load reads them from the file's zone
 tables, a build takes them in the pass that compresses its codes ([serialization.md §10](serialization.md#10-adopting-a-build-in-memory)). A
 query computes its residual's zone classes from them and keeps nothing.
-Each index component keeps the zone map of its graph column the same way,
-with the column's recorded graphs (a Dictionary store's; string columns have
-none): a build takes it in the pass that compresses the component,
-`from_file_in_memory` reads it from the child's zone table, and `from_bytes`
-reads it at adoption, the component's rows still unread. A run bound to a
-graph checks it inside the component, zone by zone
+Each index component keeps the zone maps of its code columns the same way
+(a Dictionary store's: `s`, `p`, `o` and `g` of a copy child, `g` of a
+reference child that holds one; string columns have none), the graph
+column's with its recorded graphs: a build takes them in the pass that
+compresses the component, `from_file_in_memory` reads them from the child's
+zone tables, and `from_bytes` reads them at adoption, the component's rows
+still unread. A located run of the component classes its checks and keeps
+by them, as on file, and a run bound to a graph checks it inside the
+component, zone by zone
 ([matching.md §6.2](matching.md#62-secondary-index-routing)), and keeps only
 its matches, with the view's ids.
 

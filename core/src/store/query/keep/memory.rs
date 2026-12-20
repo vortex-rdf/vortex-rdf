@@ -569,7 +569,8 @@ impl PieceRows<'_> {
 
     /// Push onto `kept` the selected rows whose code the keep's `test`
     /// admits, reading it from `codes`, the decoded codes of the rows from
-    /// `first` on.
+    /// `first` on: by plain loops, which a filtering iterator's extend is
+    /// not always compiled to.
     fn admit_decoded(
         &self,
         kept: &mut Vec<RowId>,
@@ -578,18 +579,20 @@ impl PieceRows<'_> {
         first: usize,
     ) {
         match self {
-            PieceRows::Stretch(_) => kept.extend(
-                codes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &code)| test.admits(code))
-                    .map(|(i, _)| (first + i) as RowId),
-            ),
-            PieceRows::Ids(ids) => kept.extend(
-                ids.iter()
-                    .copied()
-                    .filter(|&id| test.admits(codes[id as usize - first])),
-            ),
+            PieceRows::Stretch(_) => {
+                for (at, &code) in codes.iter().enumerate() {
+                    if test.admits(code) {
+                        kept.push((first + at) as RowId);
+                    }
+                }
+            }
+            PieceRows::Ids(ids) => {
+                for &id in ids.iter() {
+                    if test.admits(codes[id as usize - first]) {
+                        kept.push(id);
+                    }
+                }
+            }
         }
     }
 
