@@ -482,7 +482,7 @@ First, over a selection wider than a zone, the **whole bounds** of the
 base's columns settle what they can: each code column's zone map (below)
 keeps its exact smallest and largest code (a string column's, the least and
 greatest of its zones' bounds,
-[`StringZones::on_column`](../core/src/zone_stats/strings.rs#L188))
+[`StringZones::on_column`](../core/src/zone_stats/strings.rs#L196))
 ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L238)). A code outside
 its column's bounds leaves the selection no row; bounds that are both the
 code drop the equality from the compare; with no equality left the
@@ -514,7 +514,7 @@ them (one loaded from a file written in flat leaves) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
 equalities left ([`Classes`](../core/src/store/scan/residual.rs#L154),
 [`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L262),
-[`StringZones::holds`](../core/src/zone_stats/strings.rs#L175)): "none"
+[`StringZones::holds`](../core/src/zone_stats/strings.rs#L183)): "none"
 where a value lies outside a zone's bounds (a term below its smallest value
 or above a known largest) or the zone's recorded graphs lack it, "all" where
 every bound column's zone bounds are its value (a term's, in a zone with no

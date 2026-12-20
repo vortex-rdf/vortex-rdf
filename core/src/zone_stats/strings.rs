@@ -116,8 +116,16 @@ impl StringZones {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let maxes = decode_maxes(maxes, &mut ctx)?;
         let mins = decode_strings(mins, &mut ctx)?;
+        // A zone whose count is null (left out, as a foreign writer may)
+        // may hold nulls: only a known count of none is null-free.
+        let counted = nulls.validity()?.execute_mask(nulls.len(), &mut ctx)?;
         let nulls = nulls.clone().execute::<PrimitiveArray>(&mut ctx)?;
-        let null_free: Vec<bool> = nulls.as_slice::<u64>().iter().map(|&n| n == 0).collect();
+        let null_free: Vec<bool> = nulls
+            .as_slice::<u64>()
+            .iter()
+            .enumerate()
+            .map(|(zone, &n)| counted.value(zone) && n == 0)
+            .collect();
         let column = (
             mins.iter().flatten().min().cloned(),
             fold_maxes(&maxes),
@@ -439,6 +447,38 @@ mod tests {
         assert_eq!(holds(6, &"a".repeat(63)), None, "the cut prefix itself");
         assert_eq!((zones.zones(), zones.row_count()), (7, rows));
         assert_eq!(zones.zone_len(), ZONE_ROWS as u64);
+    }
+
+    /// A zone whose null count its table leaves out (a null entry, as a
+    /// foreign writer may record it) may hold nulls: its bounds being one
+    /// value prove no row holds it unless the zone holds no null, so
+    /// neither the zone nor the column is known to hold it on every row.
+    #[test]
+    fn a_missing_null_count_proves_no_zone_whole() {
+        use crate::store::array::named_struct;
+
+        let one = std::iter::repeat_n("q", 2 * ZONE_ROWS);
+        let column = VarBinViewArray::from_iter_str(one).into_array();
+        let written = string_zone_table(&column).unwrap();
+        let names: Vec<String> = string_zone_aggregates()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let mut fields: Vec<ArrayRef> = names
+            .iter()
+            .map(|name| written.unmasked_field_by_name(name).unwrap().clone())
+            .collect();
+        fields[2] = PrimitiveArray::from_option_iter([None, Some(0u64)]).into_array();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let table = named_struct(&names, fields, 2).unwrap();
+        let rows = 2 * ZONE_ROWS as u64;
+        let zones = StringZones::of_table(&table, ZONE_ROWS as u64, rows)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zones.holds(0, b"q"), None, "a zone of unknown nulls");
+        assert_eq!(zones.holds(1, b"q"), Some(true), "a zone of no null");
+        assert_eq!(zones.holds(0, b"r"), Some(false), "the bounds still refute");
+        assert_eq!(zones.on_column(b"q"), None, "the column may hold nulls");
     }
 
     /// The whole column's bounds settle what lies below every zone's
