@@ -13,9 +13,9 @@ mod tests;
 use crate::observe::observe;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
-    CHECKED_ROW_ROWS, GAP_VIEW_ROWS_PER_TEST_ROW, KEEP_DECODE_ROWS_PER_ID, LOCATED_CODE_ROWS,
-    LOCATED_TEST_ROWS, PASS_FIXED_ROWS, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
-    WHOLE_COLUMN_SEARCH_READS,
+    CHECKED_ROW_ROWS, GAP_VIEW_ROWS_PER_TEST_ROW, KEEP_DECODE_ROWS_PER_ID, LISTED_CODE_TEST_ROWS,
+    LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, PASS_FIXED_ROWS,
+    PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
 };
 #[cfg(feature = "file-io")]
 use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
@@ -128,6 +128,36 @@ pub(crate) enum Question {
     /// reads points, `Pass` passes.
     #[cfg(feature = "file-io")]
     FilePoints { selected: usize },
+    /// Whether a set of `codes` codes on the other reference slot of a
+    /// reference run of `rows` rows is listed from its codes' own runs
+    /// rather than tested over the run, for a window reaching `reach` of the
+    /// run's matches (`usize::MAX`: all of them) whose test reads `first`
+    /// rows at least (`query/located/listed.rs`): asked before the first
+    /// search, and after each with the first `searched` codes' runs having
+    /// listed `listed` rows, which past a checked run's `gap_rows` end the
+    /// listing. `Lookup` lists, `Pass` tests. Priced by [`listing_pays`].
+    Listing {
+        codes: usize,
+        searched: usize,
+        listed: u64,
+        rows: u64,
+        reach: usize,
+        first: u64,
+        gap_rows: u64,
+    },
+    /// Whether a window that a [`Listing`](Self::Listing) left to test a
+    /// set of `codes` codes on a reference run, having tested the first
+    /// `tested` of its `rows` rows, lists the rest of them now
+    /// (`query/located/listed.rs`): the codes' searches while they are not
+    /// yet searched (`listed`: `None`), then the listing of the rows they
+    /// list. `Lookup` relists, `Pass` keeps testing. Priced by
+    /// [`relisting_pays`].
+    Relisting {
+        codes: usize,
+        listed: Option<u64>,
+        tested: u64,
+        rows: u64,
+    },
 }
 
 impl Question {
@@ -145,6 +175,8 @@ impl Question {
             Self::FileLocate { .. } => "FileLocate",
             #[cfg(feature = "file-io")]
             Self::FilePoints { .. } => "FilePoints",
+            Self::Listing { .. } => "Listing",
+            Self::Relisting { .. } => "Relisting",
         }
     }
 }
@@ -183,6 +215,21 @@ pub(crate) fn decide(question: Question) -> Pick {
         Question::FileLocate { codes, rows } => set_is_located(codes, rows),
         #[cfg(feature = "file-io")]
         Question::FilePoints { selected } => selected <= POINT_KEEP_MAX_ROWS,
+        Question::Listing {
+            codes,
+            searched,
+            listed,
+            rows,
+            reach,
+            first,
+            gap_rows,
+        } => listed <= gap_rows && listing_pays(codes, searched, listed, rows, reach, first),
+        Question::Relisting {
+            codes,
+            listed,
+            tested,
+            rows,
+        } => relisting_pays(codes, listed, tested, rows),
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
     observe!(Planned { question, pick });
@@ -303,4 +350,82 @@ fn searches_cost_less(
 #[cfg(feature = "file-io")]
 fn set_is_located(codes: usize, rows: usize) -> bool {
     codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
+}
+
+// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+
+/// Whether listing a set keep's `codes` codes, whose runs list `listed`
+/// rows between them, costs less than the run's test of the `tested` rows
+/// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
+/// row listed, or what a test forced on this thread). At 1.1 to 1.6 times
+/// what a code was measured to cost in rows of the cheapest test (1.9 to
+/// 2.5 of the median one), and 2 to 4 times what a row cost, the rule
+/// could list 208 of 484 measured reads (counts, whole reads and windows
+/// of 1 to 1,000 rows, in memory and on file), each faster listed than
+/// tested, at 0.69 of the test's time at most; together the 484 took 249
+/// ms by the rule, 400 ms tested, and 240 ms each read the faster way. It
+/// passes up a code's long run, whose rows list cheaper than that: one
+/// class's 100,000 rows of 336,255 counted listed in 0.24 of the test's
+/// time.
+fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
+    let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
+    #[cfg(test)]
+    let (per_code, per_row) =
+        crate::store::test_hooks::forced_listing_test_rows().unwrap_or((per_code, per_row));
+    (codes as u64)
+        .saturating_mul(per_code)
+        .saturating_add(listed.saturating_mul(per_row))
+        < tested
+}
+
+/// Whether listing a set of `codes` codes on a reference run of `rows` rows
+/// costs less than the run's test for a window reaching `reach` of its
+/// matches (`usize::MAX`: all of them), its first `searched` codes' runs
+/// having listed `listed` rows ([`listing_costs_less`]): weighed before the
+/// first search, and after each with the rows listed so far, or from the
+/// [`PROJECTED_SEARCHES`]th on with those the codes not yet searched would
+/// list at the same rate. The test reads the run in order and stops at the
+/// window's last kept row, having read at least its first block, of `first`
+/// rows: the kept rows taken as spread evenly, as many as the rows listed,
+/// and at least one a code, a window short of them all reads its share of
+/// the run. A listing this ends has spent its searches alone, its row ids
+/// read after the last: fewer than its codes, which cost less than the test
+/// where the listing began.
+fn listing_pays(
+    codes: usize,
+    searched: usize,
+    listed: u64,
+    rows: u64,
+    reach: usize,
+    first: u64,
+) -> bool {
+    let listed = match searched < PROJECTED_SEARCHES {
+        true => listed,
+        false => listed.saturating_mul(codes as u64) / searched as u64,
+    };
+    let kept = listed.max(codes as u64).max(1);
+    let tested = (reach as u64).saturating_mul(rows) / kept;
+    listing_costs_less(codes, listed, tested.max(first).min(rows))
+}
+
+/// Whether a window that [`listing_pays`] left to test a set of `codes`
+/// codes on a reference run, having read the first `tested` of the run's
+/// `rows` rows without filling, takes its next step to list the rest of
+/// them instead: while the codes are not yet searched (`listed`: `None`),
+/// their searches, once the test has cost more rows than they do; once
+/// they have shown the rows their runs list, the listing, once the test has
+/// cost more than all of it. Either step is taken only while it costs less
+/// than the rest of the run's test. That estimate takes the rows the codes
+/// list as all in the run, so a set the run rarely holds would have the
+/// window read the whole run; this way a window costs about twice the
+/// cheaper of its test and the listing at most, and the rows of the block
+/// it reads past a step.
+fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> bool {
+    let rest = rows.saturating_sub(tested);
+    match listed {
+        None => listing_costs_less(codes, 0, tested) && listing_costs_less(codes, 0, rest),
+        Some(listed) => {
+            listing_costs_less(codes, listed, tested) && listing_costs_less(0, listed, rest)
+        }
+    }
 }

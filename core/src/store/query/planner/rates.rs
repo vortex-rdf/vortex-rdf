@@ -106,3 +106,29 @@ pub(crate) const LOCATED_SET_ROWS_PER_CODE: usize = 16;
 /// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
 #[cfg(feature = "file-io")]
 pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;
+
+// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+
+/// What one code of a set keep costs listed on a reference run, in rows of
+/// the run's test: a search of the kept slot's reference index for the
+/// code's run, and the read of its row ids. On a tree's and BSBM's
+/// predicate runs of 10,000 to 336,255 rows, kept to 1 to 16,384 of their
+/// objects, a code cost 150 ns listed in memory and 245 ns on file, where
+/// the test cost 3.9 to 15 ns a row (4.3 at least on file): 39 and 57 rows
+/// of the cheapest test, 26 and 34 of the median one.
+pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 64;
+
+/// What one row a code's run lists costs, in rows of the run's test: its
+/// row id merged with the other codes', and checked by id against the
+/// run's pattern. On the same runs a row listed cost 12 to 14 ns, 2 to 4
+/// rows of the cheapest test; rows a code lists one to a few, apart in the
+/// quad table, cost up to 55 ns, and one long run's as little as 5 ns.
+pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
+
+/// The search from which a listing takes the codes not yet searched to list
+/// as many rows each as those searched did
+/// ([`listing_pays`](super::listing_pays)): before it, a long run among the
+/// first codes would end a listing the others make cheap; from it, a set of
+/// runs too long to list ends at that search rather than near its last,
+/// where the rows listed alone would show it.
+pub(crate) const PROJECTED_SEARCHES: usize = 16;

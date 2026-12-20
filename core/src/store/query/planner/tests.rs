@@ -351,6 +351,181 @@ fn file_questions_match_today() {
     }
 }
 
+/// The listing priced against `tested` rows alone: a window reaching no row
+/// reads its first block, here all `tested` rows, and nothing is projected.
+fn costs_less(codes: usize, listed: u64, tested: u64) -> bool {
+    decide(Question::Listing {
+        codes,
+        searched: 0,
+        listed,
+        rows: tested,
+        reach: 0,
+        first: tested,
+        gap_rows: u64::MAX,
+    })
+    .is_lookup()
+}
+
+/// A reference run lists a set while its codes, at 64 rows of the test
+/// each, and the rows they list, at 8 each, cost fewer rows than the
+/// test reads.
+#[test]
+fn listing_is_bounded_by_the_test() {
+    assert!(!costs_less(1, 0, 64));
+    assert!(costs_less(1, 0, 65));
+    assert!(!costs_less(16, 128, 2_048));
+    assert!(costs_less(16, 128, 2_049));
+    assert!(!costs_less(0, 1 << 20, 1 << 23));
+    assert!(costs_less(0, (1 << 20) - 1, 1 << 23));
+    assert!(!costs_less(usize::MAX, 0, u64::MAX));
+    assert!(!costs_less(1, u64::MAX, u64::MAX));
+}
+
+/// A listing of 64 codes and 100 rows, 4,896 rows of the test, is
+/// weighed against the whole run for a read of every row, and against
+/// a window's share of it, the first block at least: a window reaching
+/// 5 of the 100 kept rows of a 100,000-row run reads 5,000 of its rows,
+/// one reaching 1 a first block of 4,096. A listing of 16 codes and 128
+/// rows, 2,048 rows of the test, costs less than that first block, but
+/// more than the window's share, 781 rows, where the first block is 64.
+/// From the sixteenth search, the codes not yet searched list as many
+/// rows each as those searched: 32 codes whose first 16 listed 160 rows
+/// list 320, 4,608 rows of the test; at the fifteenth, the 150 rows
+/// listed cost 3,248.
+#[test]
+fn listing_weighs_the_rows_a_window_reaches() {
+    let pays = |codes, searched, listed, rows, reach, first| {
+        decide(Question::Listing {
+            codes,
+            searched,
+            listed,
+            rows,
+            reach,
+            first,
+            gap_rows: u64::MAX,
+        })
+        .is_lookup()
+    };
+    assert!(!pays(64, 64, 100, 4_896, usize::MAX, 4_096));
+    assert!(pays(64, 64, 100, 4_897, usize::MAX, 4_096));
+    assert!(pays(64, 64, 100, 100_000, 5, 4_096));
+    assert!(!pays(64, 64, 100, 100_000, 1, 4_096));
+    assert!(pays(16, 16, 128, 100_000, 1, 4_096));
+    assert!(!pays(16, 16, 128, 100_000, 1, 64));
+    assert!(!pays(32, 16, 160, 4_608, usize::MAX, 4_096));
+    assert!(pays(32, 16, 160, 4_609, usize::MAX, 4_096));
+    assert!(!pays(32, 15, 150, 3_248, usize::MAX, 4_096));
+    assert!(pays(32, 15, 150, 3_249, usize::MAX, 4_096));
+    assert!(!pays(1, 0, 0, 64, usize::MAX, 4_096));
+    assert!(pays(1, 0, 0, 65, usize::MAX, 4_096));
+}
+
+/// A window left to test a set of 61 codes searches them, 3,904 rows of
+/// the test, once it has tested more rows than that, while they cost
+/// less than the rest of the run's test; and lists the 65 rows they
+/// list, 520 more, once it has tested more than the whole listing's
+/// 4,424 rows, while those 520 cost less than the rest.
+#[test]
+fn relisting_follows_the_rows_the_test_has_cost() {
+    let relist = |codes, listed, tested, rows| {
+        decide(Question::Relisting {
+            codes,
+            listed,
+            tested,
+            rows,
+        })
+        .is_lookup()
+    };
+    assert!(!relist(61, None, 3_904, 100_000));
+    assert!(relist(61, None, 3_905, 100_000));
+    assert!(!relist(61, None, 5_000, 8_904));
+    assert!(relist(61, None, 5_000, 8_905));
+    assert!(!relist(61, Some(65), 4_424, 100_000));
+    assert!(relist(61, Some(65), 4_425, 100_000));
+    assert!(!relist(61, Some(65), 5_000, 5_520));
+    assert!(relist(61, Some(65), 5_000, 5_521));
+}
+
+/// A listing ends once its codes' runs list more rows than a checked run
+/// reads row by row: past the gap rows, not at them.
+#[test]
+fn listing_stops_past_the_gap_rows() {
+    let list = |gap_rows| {
+        decide(Question::Listing {
+            codes: 1,
+            searched: 1,
+            listed: 101,
+            rows: 1 << 20,
+            reach: usize::MAX,
+            first: 4_096,
+            gap_rows,
+        })
+    };
+    assert_eq!(list(101), Pick::Lookup);
+    assert_eq!(list(100), Pick::Pass);
+}
+
+/// Listing prices forced on the thread price every listing comparison, a
+/// window's relisting included.
+#[test]
+fn forced_listing_rows_price_every_listing_comparison() {
+    let relist = || {
+        decide(Question::Relisting {
+            codes: 61,
+            listed: None,
+            tested: 3_904,
+            rows: 100_000,
+        })
+    };
+    assert!(!costs_less(1, 0, 64));
+    assert_eq!(relist(), Pick::Pass);
+    let _rows = crate::store::test_hooks::ForcedListingTestRows::set((1, 1));
+    assert!(costs_less(1, 0, 64));
+    assert_eq!(relist(), Pick::Lookup);
+}
+
+/// Questions 9 and 10 answer as the rules they replace, the listing's cap
+/// on the rows its runs list included, at every pair of values around each
+/// boundary and on samples past them; a relisting both before its codes
+/// are searched and after.
+#[test]
+fn listing_questions_match_today() {
+    pairs_then_samples(7, 200_000, |facts| {
+        let &[codes, searched, listed, rows, reach, first, gap_rows] = facts else {
+            unreachable!()
+        };
+        let (codes, searched, reach) = (wide(codes), wide(searched), wide(reach));
+        let question = Question::Listing {
+            codes,
+            searched,
+            listed,
+            rows,
+            reach,
+            first,
+            gap_rows,
+        };
+        let want =
+            listed <= gap_rows && today::listing_pays(codes, searched, listed, rows, reach, first);
+        assert_eq!(decide(question).is_lookup(), want, "{question:?}");
+    });
+    pairs_then_samples(4, 200_000, |facts| {
+        let &[codes, listed, tested, rows] = facts else {
+            unreachable!()
+        };
+        let codes = wide(codes);
+        for listed in [None, Some(listed)] {
+            let question = Question::Relisting {
+                codes,
+                listed,
+                tested,
+                rows,
+            };
+            let want = today::relisting_pays(codes, listed, tested, rows);
+            assert_eq!(decide(question).is_lookup(), want, "{question:?}");
+        }
+    });
+}
+
 /// A fact as a `usize`, past `usize::MAX` saturated.
 fn wide(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
@@ -600,4 +775,110 @@ mod today {
     /// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
     #[cfg(feature = "file-io")]
     pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;
+
+    // ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+
+    /// What one code of a set keep costs listed on a reference run, in rows of
+    /// the run's test: a search of the kept slot's reference index for the
+    /// code's run, and the read of its row ids. On a tree's and BSBM's
+    /// predicate runs of 10,000 to 336,255 rows, kept to 1 to 16,384 of their
+    /// objects, a code cost 150 ns listed in memory and 245 ns on file, where
+    /// the test cost 3.9 to 15 ns a row (4.3 at least on file): 39 and 57 rows
+    /// of the cheapest test, 26 and 34 of the median one.
+    pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 64;
+
+    /// What one row a code's run lists costs, in rows of the run's test: its
+    /// row id merged with the other codes', and checked by id against the
+    /// run's pattern. On the same runs a row listed cost 12 to 14 ns, 2 to 4
+    /// rows of the cheapest test; rows a code lists one to a few, apart in the
+    /// quad table, cost up to 55 ns, and one long run's as little as 5 ns.
+    pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
+
+    /// Whether listing a set keep's `codes` codes, whose runs list `listed`
+    /// rows between them, costs less than the run's test of the `tested` rows
+    /// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
+    /// row listed, or what a test forced on this thread). At 1.1 to 1.6 times
+    /// what a code was measured to cost in rows of the cheapest test (1.9 to
+    /// 2.5 of the median one), and 2 to 4 times what a row cost, the rule
+    /// could list 208 of 484 measured reads (counts, whole reads and windows
+    /// of 1 to 1,000 rows, in memory and on file), each faster listed than
+    /// tested, at 0.69 of the test's time at most; together the 484 took 249
+    /// ms by the rule, 400 ms tested, and 240 ms each read the faster way. It
+    /// passes up a code's long run, whose rows list cheaper than that: one
+    /// class's 100,000 rows of 336,255 counted listed in 0.24 of the test's
+    /// time.
+    pub(crate) fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
+        let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
+        #[cfg(test)]
+        let (per_code, per_row) =
+            crate::store::test_hooks::forced_listing_test_rows().unwrap_or((per_code, per_row));
+        (codes as u64)
+            .saturating_mul(per_code)
+            .saturating_add(listed.saturating_mul(per_row))
+            < tested
+    }
+
+    /// The search from which a listing takes the codes not yet searched to list
+    /// as many rows each as those searched did ([`listing_pays`]): before it, a
+    /// long run among the first codes would end a listing the others make
+    /// cheap; from it, a set of runs too long to list ends at that search
+    /// rather than near its last, where the rows listed alone would show it.
+    const PROJECTED_SEARCHES: usize = 16;
+
+    /// Whether listing a set of `codes` codes on a reference run of `rows` rows
+    /// costs less than the run's test for a window reaching `reach` of its
+    /// matches (`usize::MAX`: all of them), its first `searched` codes' runs
+    /// having listed `listed` rows ([`listing_costs_less`]): weighed before the
+    /// first search, and after each with the rows listed so far, or from the
+    /// [`PROJECTED_SEARCHES`]th on with those the codes not yet searched would
+    /// list at the same rate. The test reads the run in order and stops at the
+    /// window's last kept row, having read at least its first block, of `first`
+    /// rows: the kept rows taken as spread evenly, as many as the rows listed,
+    /// and at least one a code, a window short of them all reads its share of
+    /// the run. A listing this ends has spent its searches alone, its row ids
+    /// read after the last: fewer than its codes, which cost less than the test
+    /// where the listing began.
+    pub(crate) fn listing_pays(
+        codes: usize,
+        searched: usize,
+        listed: u64,
+        rows: u64,
+        reach: usize,
+        first: u64,
+    ) -> bool {
+        let listed = match searched < PROJECTED_SEARCHES {
+            true => listed,
+            false => listed.saturating_mul(codes as u64) / searched as u64,
+        };
+        let kept = listed.max(codes as u64).max(1);
+        let tested = (reach as u64).saturating_mul(rows) / kept;
+        listing_costs_less(codes, listed, tested.max(first).min(rows))
+    }
+
+    /// Whether a window that [`listing_pays`] left to test a set of `codes`
+    /// codes on a reference run, having read the first `tested` of the run's
+    /// `rows` rows without filling, takes its next step to list the rest of
+    /// them instead: while the codes are not yet searched (`listed`: `None`),
+    /// their searches, once the test has cost more rows than they do; once
+    /// they have shown the rows their runs list, the listing, once the test has
+    /// cost more than all of it. Either step is taken only while it costs less
+    /// than the rest of the run's test. That estimate takes the rows the codes
+    /// list as all in the run, so a set the run rarely holds would have the
+    /// window read the whole run; this way a window costs about twice the
+    /// cheaper of its test and the listing at most, and the rows of the block
+    /// it reads past a step.
+    pub(crate) fn relisting_pays(
+        codes: usize,
+        listed: Option<u64>,
+        tested: u64,
+        rows: u64,
+    ) -> bool {
+        let rest = rows.saturating_sub(tested);
+        match listed {
+            None => listing_costs_less(codes, 0, tested) && listing_costs_less(codes, 0, rest),
+            Some(listed) => {
+                listing_costs_less(codes, listed, tested) && listing_costs_less(0, listed, rest)
+            }
+        }
+    }
 }
