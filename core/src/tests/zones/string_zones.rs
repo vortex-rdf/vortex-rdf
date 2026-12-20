@@ -181,3 +181,105 @@ async fn values_of_the_other_kind_make_no_check() {
     assert!(codes.eq_check(0, "s", &code).is_some(), "a code, codes");
     assert!(terms.eq_check(0, "s", &term).is_some(), "a string, strings");
 }
+
+/// The residual patterns a string layout's base answers on its zones: the
+/// taxa's run, `link`'s rows in graph 1, `hub`'s rows in graph 2 (a prefix
+/// search narrowed by the residual) and a lang-tagged literal no row holds.
+fn string_residual_probes() -> Vec<(&'static str, Probe)> {
+    let tagged = Literal::new_language_tagged_literal("Taxon", "en").unwrap();
+    vec![
+        (
+            "(? type Taxon ?)",
+            Probe::new(None, Some(iri("type")), Some(plain_literal("Taxon")), None),
+        ),
+        (
+            "(? link ? g1)",
+            Probe::new(None, Some(iri("link")), None, Some(iri_graph("g1"))),
+        ),
+        (
+            "(hub ? ? g2)",
+            Probe::new(Some(iri_subject("hub")), None, None, Some(iri_graph("g2"))),
+        ),
+        (
+            "(? ? Taxon@en ?)",
+            Probe::new(None, None, Some(Term::Literal(tagged)), None),
+        ),
+    ]
+}
+
+/// Each of [`string_residual_probes`] answers as the rows do on a `layout`
+/// store of `Long` and `Stretches` graphs, zones on as off: its count, a
+/// capped count, windows of 1 and 64 rows at its start, middle and end, and
+/// every row.
+async fn string_residuals_answer_as_rows_do(layout: LayoutStrategy) {
+    for graphs in [Graphs::Long, Graphs::Stretches] {
+        let store = built_store(zone_quads(graphs), layout, vec![]).await;
+        for (name, probe) in string_residual_probes() {
+            let what = format!("{layout:?}, {graphs:?}: {name}");
+            zones_agree(&what, || probe_answers(&store, &probe)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn string_residuals_answer_as_rows_do_default() {
+    string_residuals_answer_as_rows_do(LayoutStrategy::Default).await;
+}
+
+#[tokio::test]
+async fn string_residuals_answer_as_rows_do_typed_object() {
+    string_residuals_answer_as_rows_do(LayoutStrategy::TypedObject).await;
+}
+
+/// `(? type "Taxon" ?)` on a `layout` store: the residual classes its
+/// zones against the string maps (and `o_kind`'s, under `TypedObject`),
+/// skips the zones of `hub`'s links, which sort first, takes the taxa's
+/// whole zones uncompared and compares only the zone where the runs meet.
+async fn string_residuals_skip_and_take_zones(layout: LayoutStrategy) {
+    let store = built_store(zone_quads(Graphs::Long), layout, vec![]).await;
+    let (ty, taxon) = (iri("type"), plain_literal("Taxon"));
+    let read = || async {
+        let view = store
+            .match_pattern(None, Some(&ty), Some(&taxon), None)
+            .await
+            .unwrap();
+        quads_of(&view).await
+    };
+    let (rows, rec) = zones_agree(&format!("{layout:?}: the taxa"), read).await;
+    assert_eq!(rows.len(), RUN, "{layout:?}: the taxa");
+    assert!(
+        rec.count_where(|e| matches!(e, Event::ZonesClassed(_))) > 0,
+        "{layout:?}: its zones classed"
+    );
+    let rows_of = |taken: bool| -> u64 {
+        rec.rows(|e| match (e, taken) {
+            (Event::ResidualZoneTaken(rows), true) | (Event::ResidualCompared(rows), false) => {
+                Some(*rows)
+            }
+            _ => None,
+        })
+    };
+    // The taxa are the base's last RUN rows; the zone holding the first of
+    // them holds `hub`'s last links too.
+    let first_whole = RUN.div_ceil(ZONE_ROWS) * ZONE_ROWS;
+    assert_eq!(
+        rows_of(true),
+        (2 * RUN - first_whole) as u64,
+        "{layout:?}: the taxa's whole zones"
+    );
+    assert_eq!(
+        rows_of(false),
+        ZONE_ROWS as u64,
+        "{layout:?}: the zone where the runs meet"
+    );
+}
+
+#[tokio::test]
+async fn string_residuals_skip_and_take_zones_default() {
+    string_residuals_skip_and_take_zones(LayoutStrategy::Default).await;
+}
+
+#[tokio::test]
+async fn string_residuals_skip_and_take_zones_typed_object() {
+    string_residuals_skip_and_take_zones(LayoutStrategy::TypedObject).await;
+}

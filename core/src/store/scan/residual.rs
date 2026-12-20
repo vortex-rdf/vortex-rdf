@@ -47,7 +47,7 @@ use crate::store::probes::StructProbes;
 use crate::store::read::window_cursor::WindowCursor;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces, growing_runs};
 use crate::store::scan::typed_eq::typed_residual_ids_reading;
-use crate::store::schema::{RowId, primary_slot};
+use crate::store::schema::RowId;
 use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::zone_map::ZONE_ROWS;
@@ -76,15 +76,17 @@ pub(crate) enum Asked {
 }
 
 /// The statistics a residual over `selection` (of `memory`'s base) asks
-/// once, each equality of `eqs` by the bounds' rule of `x = code`
-/// ([`ZoneCodes::on_bounds`]): first against its column's whole bounds,
-/// which its zone map keeps ([`ColumnZones::column_bounds`]), then the
-/// equalities left against their columns' zones and `g`'s recorded graphs
-/// ([`Classes::Zoned`]); where those decline, the pieces of a residual whose
-/// statistics are not asked ([`unasked_classes`]). A column without a zone
-/// map has neither level.
+/// once, each equality of `eqs` by its column's rule, the bounds' rule of
+/// `x = code` on a code column ([`ZoneCodes::on_bounds`]) or Vortex's rule
+/// of `x = v` on a string column ([`StringZones::holds`]): first against
+/// its column's whole bounds, which its zone map keeps
+/// ([`ZoneCheck::on_column_bounds`]), then the equalities left against
+/// their columns' zones and `g`'s recorded graphs ([`Classes::Zoned`]);
+/// where those decline, the pieces of a residual whose statistics are not
+/// asked ([`unasked_classes`]). A column without a zone map has neither
+/// level.
 ///
-/// [`ColumnZones::column_bounds`]: crate::zone_stats::zone_map::ColumnZones::column_bounds
+/// [`StringZones::holds`]: crate::zone_stats::strings::StringZones::holds
 /// [`ZoneCodes::on_bounds`]: crate::zone_stats::codes::ZoneCodes::on_bounds
 pub(crate) fn ask_statistics(
     memory: &MemoryBase,
@@ -128,15 +130,13 @@ pub(crate) fn unasked_classes(memory: &MemoryBase, eqs: &[(&'static str, Scalar)
 }
 
 /// The zone check of the equality `field = value`, the `bit`th of a
-/// residual's, against the zone map `zones` keeps of its column: `None` for
-/// a column without one, a value that is no code, or a bit past a
+/// residual's, against the zone map `zones` keeps of its column, a code
+/// column's or a string column's ([`QuadZones::eq_check`]): `None` for a
+/// column without one, a value of the other kind, or a bit past a
 /// [`ZoneClass`]'s 32.
 fn zone_check(zones: &QuadZones, bit: usize, field: &str, value: &Scalar) -> Option<ZoneCheck> {
-    Some(ZoneCheck::eq(
-        u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?,
-        unsigned_value(value)?,
-        Arc::clone(zones.get(primary_slot(field)?)?),
-    ))
+    let bit = u32::try_from(bit).ok().filter(|&bit| bit < u32::BITS)?;
+    zones.eq_check(bit, field, value)
 }
 
 /// The bits of the `eqs` equalities no check of `checks` speaks for.

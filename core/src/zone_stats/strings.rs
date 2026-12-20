@@ -204,12 +204,6 @@ impl StringZones {
     pub(crate) fn row_count(&self) -> u64 {
         self.row_count
     }
-
-    /// The column's rows in zone `zone`: [`zone_len`](Self::zone_len) of
-    /// them from its first, or to the column's end.
-    pub(crate) fn zone_rows(&self, zone: u64) -> std::ops::Range<u64> {
-        zone * self.zone_len..((zone + 1) * self.zone_len).min(self.row_count)
-    }
 }
 
 /// How rows bounded below by `min` and above by `max`, of which none is
@@ -443,7 +437,7 @@ mod tests {
         assert_eq!(holds(5, "b"), None, "nulls alone");
         assert_eq!(holds(6, "b"), Some(false));
         assert_eq!(holds(6, &"a".repeat(63)), None, "the cut prefix itself");
-        assert_eq!(zones.zone_rows(6), 6 * 8_192..rows);
+        assert_eq!((zones.zones(), zones.row_count()), (7, rows));
         assert_eq!(zones.zone_len(), ZONE_ROWS as u64);
     }
 
