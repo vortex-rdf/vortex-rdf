@@ -1,22 +1,24 @@
 //! A keep reads alike through every entry point: a probe counted
-//! (`count_probe`), a probe's window read four ways (`probe_codes`,
-//! `probe_code_chunks`, `probe_rows`, `probe_row_chunks`), and a matched view
-//! kept by `keep` or `keep_many`, then counted (`size`) or windowed
-//! (`window`). Each case is a pattern, a keep and the cost hooks its reads
-//! force, read through each entry point in every residency under every index
-//! set: each count is a brute-force count over the quads, and each window
-//! holds as many of the matches as it reaches, every row one of them, none
-//! twice. The cases sit on either side of the rules that pick a lookup, a
-//! listing, a search or a run's test over another, so the reads of one case
-//! take different paths to the same rows.
+//! (`count_probe`, `count_many`), a probe's window read four ways
+//! (`probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`) or
+//! as a view (`run_probe`), and a matched view kept by `keep` or `keep_many`,
+//! then counted (`size`, `size_capped`), read whole, cut into `partitions`
+//! or windowed (`window`). Each case is a pattern, a keep and the cost hooks
+//! its reads force, read through each entry point in every residency under
+//! every index set: each count is a brute-force count over the quads (as far
+//! as its cap), each whole read and each set of partitions holds every
+//! match once, and each window holds as many of the matches as it reaches,
+//! every row one of them, none twice. The cases sit on either side of the
+//! rules that pick a lookup, a listing, a search or a run's test over
+//! another, so the reads of one case take different paths to the same rows.
 //!
 //! Each read records the questions it asks the planner, each kind with each
-//! pick it gets. The reads of a group (a probe's count, its window read
-//! whole or by chunks, a view's count or window) ask alike, and so do the
+//! pick it gets. The reads of a group ([`Group`]) ask alike, and so do the
 //! stores built in memory and read into memory; what each group asks is
 //! [`EXPECTED`]'s; and the cases ask every kind of question with each pick.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
 
 use vortex_buffer::Buffer;
 
@@ -38,70 +40,105 @@ const WINDOW: usize = 64;
 /// spans chunks.
 const CHUNK_ROWS: usize = 25;
 
+/// The partitions a partitioned read cuts a view into.
+const PARTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+
 /// A read of a case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     /// `count_probe` of the probe.
     CountProbe,
+    /// `count_many` of the probe alone.
+    CountMany,
     /// `probe_codes` of the probe's window.
     ProbeCodes,
-    /// `probe_code_chunks` of the probe's window.
-    ProbeCodeChunks,
     /// `probe_rows` of the probe's window.
     ProbeRows,
+    /// `probe_code_chunks` of the probe's window.
+    ProbeCodeChunks,
     /// `probe_row_chunks` of the probe's window.
     ProbeRowChunks,
+    /// `run_probe` of the probe's window, its view's `code_columns_gathered`.
+    RunProbe,
     /// `match_pattern`, `keep`, `size`.
     KeepSize,
     /// `match_pattern`, `keep_many`, `size`.
     KeepManySize,
+    /// `match_pattern`, `keep`, `code_columns_gathered` of every row.
+    KeepRows,
+    /// `match_pattern`, `keep`, `partitions`, each partition's
+    /// `code_columns_gathered`.
+    KeepPartitions,
     /// `match_pattern`, `keep`, `window`.
     KeepWindow,
     /// `match_pattern`, `keep_many`, `window`.
     KeepManyWindow,
+    /// `match_pattern`, `keep`, `size_capped` at the window's rows.
+    KeepCappedSize,
 }
 
-const ENTRIES: [Entry; 9] = [
+/// Each group's first entry point here is the one its others are checked
+/// against.
+const ENTRIES: [Entry; 14] = [
     Entry::CountProbe,
+    Entry::CountMany,
     Entry::ProbeCodes,
-    Entry::ProbeCodeChunks,
     Entry::ProbeRows,
+    Entry::ProbeCodeChunks,
     Entry::ProbeRowChunks,
+    Entry::RunProbe,
     Entry::KeepSize,
     Entry::KeepManySize,
+    Entry::KeepRows,
+    Entry::KeepPartitions,
     Entry::KeepWindow,
     Entry::KeepManyWindow,
+    Entry::KeepCappedSize,
 ];
 
 /// The entry points that read a case one way, and so ask the planner the
-/// same questions: a probe's count, a probe's window read whole or by
-/// chunks (as codes, or as rows, which a Dictionary store reads as codes),
-/// a view's count and a view's window (kept by `keep` or by `keep_many`).
+/// same questions: a probe's count, one probe or many; a probe's window read
+/// whole or by chunks (as codes, or as rows, which a Dictionary store reads
+/// as codes); a probe's window through the general match (`run_probe`); a
+/// view's count, rows or partitions, each running its keeps over every row;
+/// and a view's window or capped count, each running them only as far as it
+/// reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
     ProbeCount,
     ProbeWindow,
     ProbeChunks,
+    ProbeMatch,
     ViewCount,
     ViewWindow,
 }
 
-const GROUPS: [Group; 5] = [
+const GROUPS: [Group; 6] = [
     Group::ProbeCount,
     Group::ProbeWindow,
     Group::ProbeChunks,
+    Group::ProbeMatch,
     Group::ViewCount,
     Group::ViewWindow,
 ];
 
+/// The groups of a probe's reads off its located run, where one answers.
+const PROBES: [Group; 3] = [Group::ProbeCount, Group::ProbeWindow, Group::ProbeChunks];
+
+/// The groups of a view's reads.
+const VIEWS: [Group; 2] = [Group::ViewCount, Group::ViewWindow];
+
 impl Entry {
     fn group(self) -> Group {
         match self {
-            Entry::CountProbe => Group::ProbeCount,
+            Entry::CountProbe | Entry::CountMany => Group::ProbeCount,
             Entry::ProbeCodes | Entry::ProbeRows => Group::ProbeWindow,
             Entry::ProbeCodeChunks | Entry::ProbeRowChunks => Group::ProbeChunks,
-            Entry::KeepSize | Entry::KeepManySize => Group::ViewCount,
-            Entry::KeepWindow | Entry::KeepManyWindow => Group::ViewWindow,
+            Entry::RunProbe => Group::ProbeMatch,
+            Entry::KeepSize | Entry::KeepManySize | Entry::KeepRows | Entry::KeepPartitions => {
+                Group::ViewCount
+            }
+            Entry::KeepWindow | Entry::KeepManyWindow | Entry::KeepCappedSize => Group::ViewWindow,
         }
     }
 }
@@ -112,6 +149,7 @@ impl Group {
             Group::ProbeCount => "probe count",
             Group::ProbeWindow => "probe window",
             Group::ProbeChunks => "probe chunks",
+            Group::ProbeMatch => "probe match",
             Group::ViewCount => "view count",
             Group::ViewWindow => "view window",
         }
@@ -141,8 +179,12 @@ const KINDS: [&str; 10] = [
 enum Outcome {
     /// A count.
     Count(usize),
+    /// A count capped at the window.
+    Capped(usize),
     /// A window's code rows, in the order read.
     Rows(Vec<[TermCode; 4]>),
+    /// Every code row of a view, in the order read.
+    AllRows(Vec<[TermCode; 4]>),
     /// An error, or rows decoded where codes were due.
     Failed(String),
 }
@@ -228,6 +270,36 @@ async fn attempt(store: &VortexRdfStore, case: &Resolved, entry: Entry) -> Resul
         Entry::KeepManySize => Outcome::Count(case.kept(store, true).await?.size().await?),
         Entry::KeepWindow => windowed(case.kept(store, false).await?).await?,
         Entry::KeepManyWindow => windowed(case.kept(store, true).await?).await?,
+        Entry::CountMany => {
+            let probe = case.probe();
+            Outcome::Count(store.count_many(std::slice::from_ref(&probe)).await?[0])
+        }
+        Entry::KeepRows => {
+            let columns = case
+                .kept(store, false)
+                .await?
+                .code_columns_gathered()
+                .await?;
+            Outcome::AllRows(code_rows(&columns))
+        }
+        Entry::KeepPartitions => {
+            let mut rows = Vec::new();
+            for part in case.kept(store, false).await?.partitions(PARTS).await? {
+                rows.extend(code_rows::<4>(&part.code_columns_gathered().await?));
+            }
+            Outcome::AllRows(rows)
+        }
+        Entry::KeepCappedSize => {
+            Outcome::Capped(case.kept(store, false).await?.size_capped(WINDOW).await?)
+        }
+        Entry::RunProbe => {
+            let columns = store
+                .run_probe(&window)
+                .await?
+                .code_columns_gathered()
+                .await?;
+            Outcome::Rows(code_rows(&columns))
+        }
     };
     Ok(outcome)
 }
@@ -257,26 +329,33 @@ async fn windowed(view: VortexRdfStore) -> Result<Outcome> {
 fn disagreement(outcome: &Outcome, matches: &HashSet<[TermCode; 4]>) -> Option<String> {
     match outcome {
         Outcome::Failed(error) => Some(format!("failed: {error}")),
-        Outcome::Count(count) => {
-            (*count != matches.len()).then(|| format!("counted {count}, not {}", matches.len()))
-        }
-        Outcome::Rows(rows) => {
-            let due = matches.len().min(WINDOW);
-            if rows.len() != due {
-                return Some(format!("read {} rows, not {due}", rows.len()));
-            }
-            let mut seen = HashSet::new();
-            rows.iter().find_map(|row| {
-                if !matches.contains(row) {
-                    Some(format!("read {row:?}, not a match"))
-                } else if !seen.insert(row) {
-                    Some(format!("read {row:?} twice"))
-                } else {
-                    None
-                }
-            })
-        }
+        Outcome::Count(count) => miscounted(*count, matches.len()),
+        Outcome::Capped(count) => miscounted(*count, matches.len().min(WINDOW)),
+        Outcome::Rows(rows) => misread(rows, matches, matches.len().min(WINDOW)),
+        Outcome::AllRows(rows) => misread(rows, matches, matches.len()),
     }
+}
+
+/// What is wrong with `count` where `due` rows count, if anything.
+fn miscounted(count: usize, due: usize) -> Option<String> {
+    (count != due).then(|| format!("counted {count}, not {due}"))
+}
+
+/// What is wrong with `rows` where `due` of `matches` are read, if anything.
+fn misread(rows: &[[TermCode; 4]], matches: &HashSet<[TermCode; 4]>, due: usize) -> Option<String> {
+    if rows.len() != due {
+        return Some(format!("read {} rows, not {due}", rows.len()));
+    }
+    let mut seen = HashSet::new();
+    rows.iter().find_map(|row| {
+        if !matches.contains(row) {
+            Some(format!("read {row:?}, not a match"))
+        } else if !seen.insert(row) {
+            Some(format!("read {row:?} twice"))
+        } else {
+            None
+        }
+    })
 }
 
 /// Where a case's groups of reads ask otherwise, the end of its line.
@@ -306,19 +385,25 @@ fn rendered(reads: &[Asked]) -> String {
     }
 }
 
-/// The groups that asked alike, as a line names them: `all`, `probes` for
-/// the three groups of probe reads, `views` for the two of view reads, or
-/// each by name.
+/// The groups that asked alike, as a line names them: `all`, or each by
+/// name, `probes` standing for the [`PROBES`] and `views` for the
+/// [`VIEWS`].
 fn named(groups: &[Group]) -> String {
-    match groups {
-        _ if groups.len() == GROUPS.len() => "all".into(),
-        [Group::ProbeCount, Group::ProbeWindow, Group::ProbeChunks] => "probes".into(),
-        [Group::ViewCount, Group::ViewWindow] => "views".into(),
-        _ => {
-            let names: Vec<&str> = groups.iter().map(|group| group.name()).collect();
-            names.join(", ")
-        }
+    if groups.len() == GROUPS.len() {
+        return "all".into();
     }
+    let mut names = Vec::new();
+    let mut rest = groups;
+    if let Some(after) = rest.strip_prefix(&PROBES[..]) {
+        names.push("probes");
+        rest = after;
+    }
+    let views = rest.strip_suffix(&VIEWS[..]);
+    names.extend(views.unwrap_or(rest).iter().map(|group| group.name()));
+    if views.is_some() {
+        names.push("views");
+    }
+    names.join(", ")
 }
 
 /// `asked` as `kind pick, …`, or `nothing`.
