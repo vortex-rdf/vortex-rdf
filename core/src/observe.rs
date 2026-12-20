@@ -20,10 +20,14 @@
 #[cfg(test)]
 use std::cell::RefCell;
 #[cfg(test)]
+use std::collections::BTreeSet;
+#[cfg(test)]
 use std::ops::Range;
 #[cfg(test)]
 use std::path::PathBuf;
 
+#[cfg(test)]
+use crate::store::query::planner::{Pick, Question};
 #[cfg(all(test, feature = "file-io"))]
 use crate::store::scan::read_plan::MaskedRead;
 
@@ -174,6 +178,9 @@ pub(crate) enum Event {
     MasksFirstStream,
 
     // ── Narrowing ────────────────────────────────────────────────────────
+    /// A keep's choice between a lookup and a pass, asked of the planner
+    /// (`query/planner`): the question and its pick.
+    Planned { question: Question, pick: Pick },
     /// A window built past the checks that find it is the view as it is.
     Window,
     /// An in-memory keep answered by a sorted column's runs.
@@ -469,6 +476,16 @@ impl Recorder {
     /// order.
     pub(crate) fn picked<T>(&self, pick: impl Fn(&Event) -> Option<T>) -> Vec<T> {
         LOG.with_borrow(|log| log.events[self.from..].iter().filter_map(pick).collect())
+    }
+
+    /// The questions the planner answered among [`events`](Self::events),
+    /// each kind with each pick it got, once.
+    pub(crate) fn planned(&self) -> BTreeSet<(&'static str, Pick)> {
+        let planned = self.picked(|event| match event {
+            Event::Planned { question, pick } => Some((question.kind(), *pick)),
+            _ => None,
+        });
+        planned.into_iter().collect()
     }
 
     /// What `pick` reads off each of [`events`](Self::events) it picks,

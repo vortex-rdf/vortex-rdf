@@ -14,7 +14,7 @@
 //!
 //! Either way the rows' only cost is the subjects' lookups, which a set too
 //! large to cost less than a pass over the view's rows declines
-//! ([`cheaper_than_pass`]).
+//! ([`Question::ServedLocate`]).
 
 use std::ops::Range;
 
@@ -22,10 +22,10 @@ use vortex_buffer::Buffer;
 
 use super::Keep;
 use super::SortedColumn;
-use super::cost::{CHECKED_ROW_ROWS, LOCATED_CODE_ROWS, cheaper_than_pass};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::layouts::{Prepared, TermRef};
+use crate::store::query::planner::{Question, decide};
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
@@ -66,7 +66,11 @@ impl VortexRdfStore {
         let Some(view_rows) = ids.width_if_known() else {
             return Ok(None);
         };
-        if !cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, view_rows) {
+        let locate = Question::ServedLocate {
+            subjects: codes.len(),
+            rows: view_rows,
+        };
+        if !decide(locate).is_lookup() {
             return Ok(None);
         }
         let pattern = pattern.as_pattern();
@@ -124,7 +128,7 @@ impl Backend {
     /// the base at them. `None` declines to the pass: a base not sorted by
     /// subject, a column without probes, or, where a column is pinned past
     /// the prefix, runs whose rows would cost more to read than testing the
-    /// view's `view_rows` ([`CHECKED_ROW_ROWS`] a row), since they hold the
+    /// view's `view_rows` ([`Question::LocatedRowsRead`]), since they hold the
     /// subjects' rows in every graph, not the view's alone.
     pub(in crate::store::query) async fn located_subjects(
         &self,
@@ -146,7 +150,9 @@ impl Backend {
                 .unzip();
         // A column pinned past the prefix is read at every row the runs
         // hold, whether the view holds it or not.
-        if !columns.is_empty() && !cheaper_than_pass(located, CHECKED_ROW_ROWS, view_rows) {
+        if !columns.is_empty()
+            && !decide(Question::LocatedRowsRead { located, view_rows }).is_lookup()
+        {
             return Ok(None);
         }
         let mut rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();

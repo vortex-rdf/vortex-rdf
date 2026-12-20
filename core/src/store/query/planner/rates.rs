@@ -1,0 +1,74 @@
+//! The rates the keep planner prices its questions at, each in rows of the
+//! pass or test its lookup is weighed against. Each comes from its own
+//! measurement, so the rates are not interchangeable.
+
+// ── A served view (`query/served/keep.rs`) ──────────────────────────────
+
+/// What testing every row a served view covers costs whatever its rows, in
+/// rows of the pass: setting up the column's read and building the test.
+pub(crate) const PASS_FIXED_ROWS: usize = 8192;
+
+/// What one code of a set costs searched in the view's run, in rows of the
+/// pass: a binary search of the run for each of its bounds, through the
+/// copy's probes.
+pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
+
+/// What one subject costs located in the base, in rows of the pass: binary
+/// searches of the subject-sorted base for it and each column the view pins
+/// next in base order, its rows then read off the base as a view in base
+/// order (a column pinned past those read at the rows, weighed apart:
+/// [`CHECKED_ROW_ROWS`]). On BSBM-10K's `index:posg` runs of `rdfs:label`
+/// (21,153 rows, one a subject) and `bsbm:productFeature` (212,342, about 21
+/// a subject), a subject cost 27 to 33 rows of the pass in memory and 49 to
+/// 122 on file, the most on the label run.
+pub(crate) const LOCATED_CODE_ROWS: usize = 256;
+
+/// What one row of a located subject's run costs checked, in rows of the
+/// pass: the codes the view pins past the base's prefix (a bound graph)
+/// read off the base at the row. The runs hold the subjects' rows in every
+/// graph, kept or not, so their reads are weighed against the pass apart
+/// from the subjects' searches. On predicates of 20,096 and 200,096 rows in
+/// the default graph, whose kept subjects held 17 to 32,784 rows of them in
+/// another graph too, a row read cost 1.1 to 1.6 rows of the pass on file
+/// and 0.3 to 0.6 in memory.
+pub(crate) const CHECKED_ROW_ROWS: usize = 3;
+
+// ── A located run (`query/located/keep.rs`) ─────────────────────────────
+
+/// What the general match's search of a keep costs, in rows of a located
+/// run's test of it, a search being a set's code or a range's bounds found
+/// in the view's run that the keep's slot orders (a copy index's run, or
+/// the subject-sorted quad table a reference run's rows come from), against
+/// the run reading the slot at each row. On BSBM's predicate runs of 305 to
+/// 69,862 rows, the test of a run's first and last objects cost 1.3 times
+/// their search at 305 rows, 3.2 to 4.4 times at 1,980 and 9.7 to 34
+/// times at 21,153, and a test of one subject on a reference run 6.4 times
+/// its search at 305 rows on file. At 64 rows a search, no measured keep
+/// the run tests costs more than the general match.
+pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
+
+/// What the general match's location of a subject costs, in rows of a
+/// located run's test of it: its rows found in the subject-sorted base and
+/// read off it in base order (`served/keep.rs`), against the run reading
+/// its subjects at each row. On BSBM-10K's `index:posg` runs of
+/// `rdfs:label` (21,153 rows, one a subject) and `bsbm:productFeature`
+/// (212,342, about 21 a subject), in memory
+/// and on file, counted or read, the run's test of a subject set cost 0.3
+/// to 0.9 times the location at 41 and 52 rows a subject, and 1.02 to 2.2
+/// times at 165 and 207; at 64 rows a subject, no measured set the run
+/// tests costs more than the general match.
+pub(crate) const LOCATED_TEST_ROWS: u64 = 64;
+
+/// Rows of its view whose checks the general match reads for one row of a
+/// located run's test, on a gap run of a copy index (its graph checked row
+/// by row): it reads them at every row of the view before any lookup, to
+/// find the rows they pass (`FileServePlan::located_span` on file, the
+/// checked run's row ids in memory), at about half the test's cost a row.
+/// Over `(? p ? g1)` on `index:posg`, 100,000 rows in two graphs by turns,
+/// that read cost 39 instructions a row of the view on file and 48 in
+/// memory, against 79 and 75 a row of the run's test (callgrind). Where
+/// the graphs cluster by object, a file's scan prunes most of that read
+/// and its pass reads the rows the check passes as one range: there a set
+/// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
+/// the general match's on file, but a 64-row window half of it.
+pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;

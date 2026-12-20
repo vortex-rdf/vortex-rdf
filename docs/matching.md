@@ -1512,13 +1512,13 @@ as a view on the base, in base order. Its rows lie in the run of the sort
 keys its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o`
 of `??o?`), which the copy sorts by the keys after them, so the keep takes
 the first of these that applies
-([`served_keep`](../core/src/store/query/served/keep.rs#L69)). A set is
+([`served_keep`](../core/src/store/query/served/keep.rs#L68)). A set is
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, in memory and on file (a search over
 views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
 212,342 rows, its graph reads over graph-bound views of 20,096 and 200,096)
-([`cheaper_than_pass`](../core/src/store/query/keep/cost.rs#L50)).
+([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L145)).
 
 Before any of the ways below, served or not, the keep asks its column's
 **whole bounds**, the exact smallest and largest code a file's footer or an

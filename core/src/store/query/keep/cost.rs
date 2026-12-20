@@ -1,55 +1,14 @@
 //! When a keep looks its rows up, or lists them, instead of testing every
 //! row the view or run selects: the rules that weigh a lookup or a listing
-//! against that pass, for a served view, in memory, on file and on a
-//! located run, with the constants behind each. Each rule comes from its
-//! own measurement, so the constants are not interchangeable.
+//! against that pass, in memory, on file and on a reference run, with the
+//! constants behind each (those of a served view and a located run are the
+//! keep planner's, `query/planner`). Each rule comes from its own
+//! measurement, so the constants are not interchangeable.
 
 use std::ops::Range;
 
 use super::Keep;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
-
-// ── A served view (`query/served/keep.rs`) ──────────────────────────────
-
-/// What testing every row a served view covers costs whatever its rows, in
-/// rows of the pass: setting up the column's read and building the test.
-const PASS_FIXED_ROWS: usize = 8192;
-
-/// What one code of a set costs searched in the view's run, in rows of the
-/// pass: a binary search of the run for each of its bounds, through the
-/// copy's probes.
-pub(crate) const SEARCHED_CODE_ROWS: usize = 512;
-
-/// What one subject costs located in the base, in rows of the pass: binary
-/// searches of the subject-sorted base for it and each column the view pins
-/// next in base order, its rows then read off the base as a view in base
-/// order (a column pinned past those read at the rows, weighed apart:
-/// [`CHECKED_ROW_ROWS`]). On BSBM-10K's `index:posg` runs of `rdfs:label`
-/// (21,153 rows, one a subject) and `bsbm:productFeature` (212,342, about 21
-/// a subject), a subject cost 27 to 33 rows of the pass in memory and 49 to
-/// 122 on file, the most on the label run.
-pub(crate) const LOCATED_CODE_ROWS: usize = 256;
-
-/// What one row of a located subject's run costs checked, in rows of the
-/// pass: the codes the view pins past the base's prefix (a bound graph)
-/// read off the base at the row. The runs hold the subjects' rows in every
-/// graph, kept or not, so their reads are weighed against the pass apart
-/// from the subjects' searches. On predicates of 20,096 and 200,096 rows in
-/// the default graph, whose kept subjects held 17 to 32,784 rows of them in
-/// another graph too, a row read cost 1.1 to 1.6 rows of the pass on file
-/// and 0.3 to 0.6 in memory.
-pub(crate) const CHECKED_ROW_ROWS: usize = 3;
-
-/// Whether `lookups` lookups costing `cost` rows of the pass each cost less
-/// than a pass over the view's `rows` rows, its fixed cost included. The
-/// costs are about twice what a lookup was measured to cost against the
-/// pass, in memory and on file (a search over views of 1,000 to 32,000
-/// rows, a location over runs of 21,153 and 212,342), so a lookup taken
-/// beats the pass by a margin: a search allows 16 codes plus one per 512
-/// rows, a location 32 subjects plus one per 256.
-pub(crate) fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
-    lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
-}
 
 // ── In memory (`memory.rs`) ─────────────────────────────────────────────
 
@@ -145,56 +104,6 @@ pub(super) fn set_is_located(codes: usize, rows: usize) -> bool {
 /// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
 #[cfg(feature = "file-io")]
 pub(super) const POINT_KEEP_MAX_ROWS: usize = 4096;
-
-// ── A located run (`query/located/keep.rs`) ─────────────────────────────
-
-/// What the general match's search of a keep costs, in rows of a located
-/// run's test of it, a search being a set's code or a range's bounds found
-/// in the view's run that the keep's slot orders (a copy index's run, or
-/// the subject-sorted quad table a reference run's rows come from), against
-/// the run reading the slot at each row. On BSBM's predicate runs of 305 to
-/// 69,862 rows, the test of a run's first and last objects cost 1.3 times
-/// their search at 305 rows, 3.2 to 4.4 times at 1,980 and 9.7 to 34
-/// times at 21,153, and a test of one subject on a reference run 6.4 times
-/// its search at 305 rows on file. At 64 rows a search, no measured keep
-/// the run tests costs more than the general match.
-pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;
-
-/// What the general match's location of a subject costs, in rows of a
-/// located run's test of it: its rows found in the subject-sorted base and
-/// read off it in base order (`served/keep.rs`), against the run reading
-/// its subjects at each row. On BSBM-10K's `index:posg` runs of
-/// `rdfs:label` (21,153 rows, one a subject) and `bsbm:productFeature`
-/// (212,342, about 21 a subject), in memory
-/// and on file, counted or read, the run's test of a subject set cost 0.3
-/// to 0.9 times the location at 41 and 52 rows a subject, and 1.02 to 2.2
-/// times at 165 and 207; at 64 rows a subject, no measured set the run
-/// tests costs more than the general match.
-pub(crate) const LOCATED_TEST_ROWS: u64 = 64;
-
-/// Whether `lookups` of the general match, at `per_lookup` rows of a
-/// located run's test each ([`SEARCHED_TEST_ROWS`], [`LOCATED_TEST_ROWS`],
-/// or what a test forced on this thread), cost less than the run's test of
-/// its `rows` rows.
-pub(crate) fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> bool {
-    #[cfg(test)]
-    let per_lookup = crate::store::test_hooks::forced_lookup_test_rows().unwrap_or(per_lookup);
-    (lookups as u64).saturating_mul(per_lookup) < rows
-}
-
-/// Rows of its view whose checks the general match reads for one row of a
-/// located run's test, on a gap run of a copy index (its graph checked row
-/// by row): it reads them at every row of the view before any lookup, to
-/// find the rows they pass (`FileServePlan::located_span` on file, the
-/// checked run's row ids in memory), at about half the test's cost a row.
-/// Over `(? p ? g1)` on `index:posg`, 100,000 rows in two graphs by turns,
-/// that read cost 39 instructions a row of the view on file and 48 in
-/// memory, against 79 and 75 a row of the run's test (callgrind). Where
-/// the graphs cluster by object, a file's scan prunes most of that read
-/// and its pass reads the rows the check passes as one range: there a set
-/// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
-/// the general match's on file, but a 64-row window half of it.
-pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
 
 // ── A reference run's set, listed (`query/located/listed.rs`) ───────────
 
@@ -300,45 +209,6 @@ pub(crate) fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, row
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A search takes up to 16 codes plus one per 512 rows of the view, a
-    /// location up to 32 subjects plus one per 256.
-    #[test]
-    fn lookups_are_bounded_by_the_pass() {
-        assert!(cheaper_than_pass(16, SEARCHED_CODE_ROWS, 0));
-        assert!(!cheaper_than_pass(17, SEARCHED_CODE_ROWS, 0));
-        assert!(cheaper_than_pass(17, SEARCHED_CODE_ROWS, 512));
-        assert!(cheaper_than_pass(2_064, SEARCHED_CODE_ROWS, 1 << 20));
-        assert!(!cheaper_than_pass(2_065, SEARCHED_CODE_ROWS, 1 << 20));
-        assert!(cheaper_than_pass(32, LOCATED_CODE_ROWS, 0));
-        assert!(!cheaper_than_pass(33, LOCATED_CODE_ROWS, 255));
-        assert!(cheaper_than_pass(33, LOCATED_CODE_ROWS, 256));
-        assert!(!cheaper_than_pass(usize::MAX, LOCATED_CODE_ROWS, 1 << 20));
-    }
-
-    /// A graph-bound location reads its subjects' rows in every graph up to
-    /// 2,730 plus one per 3 rows of the view.
-    #[test]
-    fn checked_rows_are_bounded_by_the_pass() {
-        assert!(cheaper_than_pass(2_730, CHECKED_ROW_ROWS, 0));
-        assert!(!cheaper_than_pass(2_731, CHECKED_ROW_ROWS, 0));
-        assert!(cheaper_than_pass(2_731, CHECKED_ROW_ROWS, 3));
-        assert!(cheaper_than_pass(9_429, CHECKED_ROW_ROWS, 20_096));
-        assert!(!cheaper_than_pass(9_430, CHECKED_ROW_ROWS, 20_096));
-    }
-
-    /// A located run declines a keep the general match looks up while the
-    /// run holds more rows per lookup than one costs: 64 a search, 64 a
-    /// subject located.
-    #[test]
-    fn lookups_beat_a_located_test_past_their_rows() {
-        assert!(!lookups_cost_less(1, SEARCHED_TEST_ROWS, 64));
-        assert!(lookups_cost_less(1, SEARCHED_TEST_ROWS, 65));
-        assert!(!lookups_cost_less(2, SEARCHED_TEST_ROWS, 128));
-        assert!(!lookups_cost_less(16, LOCATED_TEST_ROWS, 1_024));
-        assert!(lookups_cost_less(16, LOCATED_TEST_ROWS, 1_025));
-        assert!(!lookups_cost_less(usize::MAX, LOCATED_TEST_ROWS, u64::MAX));
-    }
 
     /// A reference run lists a set while its codes, at 64 rows of the test
     /// each, and the rows they list, at 8 each, cost fewer rows than the
