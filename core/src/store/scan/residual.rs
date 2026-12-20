@@ -870,9 +870,22 @@ fn compared(
     work: usize,
     t: Option<Instant>,
 ) -> Result<RowSelection> {
+    observe!(ResidualCompared(selection.len(table.rows.len()) as u64));
+    compared_unobserved(table, selection, eqs, work, t)
+}
+
+/// [`compared`], observed by its caller: a component's run checked on its
+/// string graph column ([`component_compared`]) is observed as a
+/// component's check, not as the base's compare.
+fn compared_unobserved(
+    table: ResidualTable<'_>,
+    selection: RowSelection,
+    eqs: &[(&'static str, Scalar)],
+    work: usize,
+    t: Option<Instant>,
+) -> Result<RowSelection> {
     let len = table.rows.len();
     let struct_arr = into_struct_array(table.rows.clone())?;
-    observe!(ResidualCompared(selection.len(len) as u64));
     // Typed fast path: residual equalities over canonical code columns
     // (Dictionary layout) become slice loops yielding exact base ids,
     // with no slice/compare/mask pipeline, and a probe-bound column reads
@@ -907,9 +920,9 @@ fn compared(
 /// The rows of `selection` (of an index component's `table`) holding the one
 /// equality of `eqs`, ascending: found on its column's encoding through the
 /// component's probe (`eq_offsets`, a dictionary's codes against the code),
-/// or decoded and compared. A run bound to a graph checks its rows this way,
-/// contiguous inside the component; any other shape takes the base's
-/// compare.
+/// or decoded and compared, a string graph column's compared as the base's
+/// are. A run bound to a graph checks its rows this way, contiguous inside
+/// the component; any other shape takes the base's compare.
 fn component_compared(
     table: ResidualTable<'_>,
     selection: RowSelection,
@@ -919,10 +932,12 @@ fn component_compared(
     let (SelectedRows::Run(run), [(field, value)]) = (selection.as_rows(len), eqs) else {
         return compared(table, selection, eqs, len, None);
     };
-    let Some(code) = unsigned_value(value) else {
-        return compared(table, selection, eqs, len, None);
-    };
     observe!(ComponentChecked(run.len() as u64));
+    let Some(code) = unsigned_value(value) else {
+        // A string graph column: the run's graphs compared, read in the
+        // component as a code column's are.
+        return compared_unobserved(table, selection, eqs, len, None);
+    };
     let mut offsets = Vec::new();
     match table.probes.by_name(table.rows, field).flatten() {
         Some(probe) => probe

@@ -17,7 +17,6 @@ use super::{
     COL_RID, CheckedRun, ComponentRun, IndexResolution, LazyRowIds, ResolvedRoles, ResolvedRowIds,
 };
 use crate::error::Result;
-use crate::store::array::unsigned_value;
 use crate::store::layouts::{PatternCodes, TermRef};
 use crate::store::schema::QuadColumn;
 use crate::zone_stats::rules::zones_enabled;
@@ -44,9 +43,11 @@ pub(super) struct IndexProbe<'a> {
     pub(super) residual: Vec<(&'static str, TermRef<'a>)>,
     /// The pattern's bound graph, which the in-memory resolver checks inside
     /// the run where the probed component keeps its graph column's zone map
-    /// ([`IndexComponent::graph_zones`]). The file resolver reads a bound
-    /// graph from `residual` instead (a copy child's), or leaves it to its
-    /// located runs (a reference child's).
+    /// ([`QuadZones::keeps`]). The file resolver reads a bound graph from
+    /// `residual` instead (a copy child's), or leaves it to its located runs
+    /// (a reference child's).
+    ///
+    /// [`QuadZones::keeps`]: crate::zone_stats::quad_zones::QuadZones::keeps
     pub(super) graph: Option<TermRef<'a>>,
     /// Which pattern roles the keys resolve.
     pub(super) resolves: ResolvedRoles,
@@ -127,21 +128,27 @@ pub(super) fn resolve_in_memory(
     let rows = component.rows()?;
     let rids = rows.unmasked_field_by_name(COL_RID)?.slice(run.clone())?;
     // A bound graph is checked inside the run where the component keeps its
-    // graph column's zone map: the run's rows are contiguous there, so its
-    // zones count and read them, where the residual would compare the graph
-    // at the base rows the run lists.
-    let check = match (probe.graph, component.graph_zones()) {
-        (Some(graph), Some(zones)) if zones_enabled() && (probe.rids_ascend || !windowed) => {
+    // graph column's zone map, a code column's or a string column's: the
+    // run's rows are contiguous there, so its zones count and read them,
+    // where the residual would compare the graph at the base rows the run
+    // lists.
+    let graph_column = QuadColumn::G.name();
+    let check = match probe.graph {
+        Some(graph)
+            if component.zones().keeps(graph_column)
+                && zones_enabled()
+                && (probe.rids_ascend || !windowed) =>
+        {
             // A graph absent from the dictionary matches nothing, as a key's
             // term does.
             let Some(native) = codes.probe_scalar(graph)? else {
                 return Ok(IndexResolution::Empty);
             };
-            match unsigned_value(&native) {
-                Some(code) => {
-                    let check = GraphCheck::new(component, run.clone(), code, Arc::clone(zones))?;
+            match component.zones().eq_check(0, graph_column, &native) {
+                Some(zones) => {
+                    let check = GraphCheck::new(component, run.clone(), native.clone(), zones)?;
                     // Every row a checked run keeps holds the graph.
-                    terms.push((QuadColumn::G.name(), native));
+                    terms.push((graph_column, native));
                     Some(check)
                 }
                 None => None,

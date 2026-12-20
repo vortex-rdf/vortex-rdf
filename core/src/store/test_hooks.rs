@@ -417,7 +417,8 @@ impl VortexRdfStore {
             .in_memory_components()?
             .iter()
             .find(|c| c.identity.name == name)?
-            .graph_zones()?
+            .zones()
+            .get(crate::store::schema::GRAPH_SLOT)?
             .recorded()?;
         Some(
             records

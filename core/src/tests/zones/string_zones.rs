@@ -283,3 +283,38 @@ async fn string_residuals_skip_and_take_zones_default() {
 async fn string_residuals_skip_and_take_zones_typed_object() {
     string_residuals_skip_and_take_zones(LayoutStrategy::TypedObject).await;
 }
+
+/// `(? type "Taxon" g1)` on a Default store with the copy index, built in
+/// memory and read back from its file: the index serves the taxa's run and
+/// checks its graph inside the run's component, on the component's string
+/// graph map (its zones classed, its mixed rows read there), answering as
+/// the rows do with zones off.
+#[tokio::test]
+async fn string_index_runs_check_their_graph() {
+    let quads = zone_quads(Graphs::Long);
+    let indexes = IndexConfig::Copy.types();
+    let built = built_store(quads.clone(), LayoutStrategy::Default, indexes.clone()).await;
+    let (_dir, path) = write_store_file(quads, LayoutStrategy::Default, indexes).await;
+    let read = VortexRdfStore::from_bytes(&std::fs::read(&path).unwrap())
+        .await
+        .unwrap();
+    let probe = Probe::new(
+        None,
+        Some(iri("type")),
+        Some(plain_literal("Taxon")),
+        Some(iri_graph("g1")),
+    );
+    for (how, store) in [("built", &built), ("read", &read)] {
+        let what = format!("{how}: (? type Taxon g1)");
+        let (answers, rec) = zones_agree(&what, || probe_answers(store, &probe)).await;
+        assert_eq!(answers.count, RUN / 2, "{how}: graph 1's taxa");
+        assert!(
+            rec.count_where(|e| matches!(e, Event::ComponentChecked(_))) > 0,
+            "{how}: checked in its component"
+        );
+        assert!(
+            rec.count_where(|e| matches!(e, Event::ZonesClassed(_))) > 0,
+            "{how}: its zones classed"
+        );
+    }
+}

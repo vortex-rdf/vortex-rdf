@@ -38,7 +38,6 @@ use crate::store::array::{into_struct_array, make_string_array, named_struct};
 use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, ROW_ID_PTYPE, RowId, TermCode};
 use crate::zone_stats::quad_zones::QuadZones;
-use crate::zone_stats::zone_map::ColumnZones;
 
 use super::{ALL_INDEX_TYPES, IndexType, Indexes};
 
@@ -137,16 +136,16 @@ pub(crate) struct IndexComponent {
     /// guard holds for the component's lifetime; [`rebuilt`](Self::rebuilt)
     /// takes a fresh cache.
     probes: Arc<StructProbes>,
-    /// The zone maps of the component's code columns ([`QuadZones`]): `s`,
-    /// `p`, `o` and `g` of a copy child, `g` of a reference child that holds
-    /// one, each zoned in [`ZONE_ROWS`]-row zones covering the component's
-    /// rows, the graph column's with each zone's recorded graphs: taken while
-    /// a build compresses the component, or read from its child's zone tables
-    /// at load. A located run of the component classes its checks and keeps
-    /// against them zone by zone, and a run bound to a graph checks it inside
-    /// the component ([`graph_zones`](Self::graph_zones)). None for string
-    /// columns and parts that carry none. Every rebuild of the same rows
-    /// keeps them.
+    /// The zone maps of the component's columns ([`QuadZones`]): of its code
+    /// columns, `s`, `p`, `o` and `g` of a copy child and `g` of a reference
+    /// child that holds one, the graph column's with each zone's recorded
+    /// graphs; under a string layout, of its graph column alone. Each is
+    /// zoned in [`ZONE_ROWS`]-row zones covering the component's rows: taken
+    /// while a build compresses the component, or read from its child's zone
+    /// tables at load. A located run of the component classes its checks and
+    /// keeps against the code maps zone by zone, and a run bound to a graph
+    /// checks it inside the component against the graph column's map. None
+    /// for parts that carry none. Every rebuild of the same rows keeps them.
     ///
     /// [`ZONE_ROWS`]: crate::zone_stats::zone_map::ZONE_ROWS
     zones: Arc<QuadZones>,
@@ -320,12 +319,6 @@ impl IndexComponent {
     /// The zone maps of the component's code columns, those it keeps.
     pub(crate) fn zones(&self) -> &Arc<QuadZones> {
         &self.zones
-    }
-
-    /// The zone map of the component's graph column, with each zone's
-    /// recorded graphs, if it keeps one.
-    pub(crate) fn graph_zones(&self) -> Option<&Arc<ColumnZones>> {
-        self.zones.get(crate::store::schema::GRAPH_SLOT)
     }
 
     /// This component keeping `zones` as its code columns' zone maps, each

@@ -70,6 +70,12 @@ impl QuadZones {
         self.others.push((name, map));
     }
 
+    /// Whether column `field` keeps a zone map, a code column's or another.
+    pub(crate) fn keeps(&self, field: &str) -> bool {
+        self.of_column(field).is_some()
+            || self.others.iter().any(|(name, _)| name.as_ref() == field)
+    }
+
     /// The maps of the columns beside the code columns, by name.
     #[cfg(test)]
     pub(crate) fn others(&self) -> &[(FieldName, ColumnMap)] {
