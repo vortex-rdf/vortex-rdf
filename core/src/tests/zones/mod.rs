@@ -4,7 +4,8 @@
 //! (`residual`, `pending_residual`, `bounds`), index runs checked inside
 //! their component (`component_runs`, `component_zones`), reference
 //! indexes' graph column (`reference_graphs`), file counts (`file_counts`),
-//! the recorded graphs (`value_counts`) and the keep passes (`keeps`).
+//! the recorded graphs (`value_counts`) and the keep passes, of a view in
+//! base order (`keeps`) and of a served one (`served_keeps`).
 //!
 //! The layer: the zone-quads stores ([`Graphs`], [`zone_quads`],
 //! [`zone_stores`]) and their files, each [`ZoneFile`] written once per
@@ -71,6 +72,7 @@ mod pending_residual;
 mod reference_graphs;
 mod residual;
 mod served_checks;
+mod served_keeps;
 mod value_counts;
 
 /// Rows of each run of a [`zone_quads`] store.
@@ -519,6 +521,19 @@ fn zone_recorded(rec: &Recorder) -> Vec<u64> {
 /// Zone maps `rec` saw read from a file.
 fn zone_maps_read(rec: &Recorder) -> usize {
     rec.count(&Event::ZoneMapRead)
+}
+
+/// What each keep pass `rec` saw classed by zone: its rows skipped, taken
+/// whole and tested, in order.
+fn keep_zones(rec: &Recorder) -> Vec<(u64, u64, u64)> {
+    rec.picked(|e| match e {
+        Event::KeepZones {
+            skipped,
+            taken,
+            tested,
+        } => Some((*skipped, *taken, *tested)),
+        _ => None,
+    })
 }
 
 /// Statistics `rec` saw a located run ask of its file.

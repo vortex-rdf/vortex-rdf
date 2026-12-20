@@ -94,6 +94,15 @@ impl StoreTable {
         };
         Some(identity.name)
     }
+
+    /// The table of the index child `name` names, as its index names it
+    /// ([`component`](Self::component)); `None` for any other name.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn of_component(name: &str) -> Option<Self> {
+        crate::zone_stats::file_maps::TABLES
+            .into_iter()
+            .find(|table| table.component() == Some(name))
+    }
 }
 
 /// The row id an indexed build gives its first row: 0, unless the tests'
@@ -568,6 +577,21 @@ mod tests {
         // A slug this version does not implement is skippable, not fatal.
         assert!(known_component("secondary-by-copy/spog").is_none());
         assert!(known_component("").is_none());
+    }
+
+    /// Each index child's table is found by the name its index gives the
+    /// child; the quad table, and any other name, by none.
+    #[cfg(feature = "file-io")]
+    #[test]
+    fn a_table_is_found_by_its_child_name() {
+        for table in crate::zone_stats::file_maps::TABLES {
+            match table.component() {
+                Some(name) => assert_eq!(StoreTable::of_component(name), Some(table), "{name}"),
+                None => assert_eq!(table, StoreTable::Quads),
+            }
+        }
+        assert_eq!(StoreTable::of_component("quads"), None);
+        assert_eq!(StoreTable::of_component(""), None);
     }
 
     #[test]
