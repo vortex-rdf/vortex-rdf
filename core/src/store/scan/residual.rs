@@ -13,10 +13,11 @@
 //!   are the zones a window skips; a window or a walk reads the zones in
 //!   runs that grow in the rows they read ([`growing_runs`]);
 //! - in growing pieces where they are not (zones off, or no zone map), each
-//!   piece compared, skipping the zones whose bounds rule a code out.
+//!   piece compared, skipping the zones whose bounds rule a value out.
 //!
 //! A compare is the typed fast path or the mask scan over the base, and the
-//! graph column's encoding over a component. Nothing here holds store state:
+//! graph column's encoding over a component (a string graph column compared
+//! as the base's). Nothing here holds store state:
 //! the match narrows a selection with these, and a residual left pending
 //! ([`PendingResidual`](crate::store::view::pending::PendingResidual)) and an
 //! index run's graph check

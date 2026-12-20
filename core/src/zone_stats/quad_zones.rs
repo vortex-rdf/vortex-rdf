@@ -14,7 +14,10 @@
 //! classes the zones a selection touches
 //! ([`ResidualCompare`](crate::store::scan::residual::ResidualCompare)); a
 //! base without them compares every row. A located run of an index
-//! component classes its checks and keeps against the component's.
+//! component classes its checks and keeps against the component's code
+//! maps, and a run bound to a graph checks it against the component's graph
+//! column's map, a code column's or a string column's
+//! ([`GraphCheck`](crate::store::indexes::graph_check::GraphCheck)).
 
 use std::sync::Arc;
 

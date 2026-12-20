@@ -10,10 +10,12 @@
 //!   records for it, and the rule that settles `x = v` on them;
 //! - [`zone_set`]: one table's zone checks against those maps, which every
 //!   zone walk asks;
-//! - [`quad_zones`]: an in-memory base's zone maps, built in the pass that
-//!   compresses its code columns, or read from a file's zone tables;
-//! - [`file_maps`]: a store file's zone maps by table and slot, read on
-//!   first use and kept with the file;
+//! - [`quad_zones`]: an in-memory table's zone maps (the base's and each
+//!   index component's), built in the pass that compresses its columns, or
+//!   read from a file's zone tables;
+//! - [`file_maps`]: a store file's zone maps by table and slot, and of the
+//!   quad table's other columns by name, read on first use and kept with
+//!   the file;
 //! - [`rules`]: the falsifier Vortex's own pruning applies from the recorded
 //!   values, and the switch that turns the store's zone decisions off
 //!   (`VORTEX_RDF_ZONES=0`).

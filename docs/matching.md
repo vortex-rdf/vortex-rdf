@@ -224,7 +224,7 @@ in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
 ([`column_bounds`](../core/src/store/view/mod.rs#L68): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L327)), every row of the
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)), every row of the
 base is in that graph, whatever rows the view selects.
 Kept, the graph would be a term an index's run does not answer: in memory it
 is checked inside a serving index's run or compared by stage 3, which costs
@@ -292,7 +292,7 @@ Each stage in the code, and where the details are below:
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
 | 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L497), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) | [§6.2](#62-secondary-index-routing) |
-| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L965) | [§6.3](#63-residual-column-filtering) |
+| 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual.rs#L978) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
 ### 6.1 Prefix probe
@@ -406,18 +406,20 @@ case the ids are materialized and intersected immediately.
 **A bound graph, checked inside the run.** With zones on (`VORTEX_RDF_ZONES`
 not `0`), the in-memory resolver checks a pattern's bound graph inside the
 run it located when the probed component keeps a zone map of its graph
-column ([`graph_zones`](../core/src/store/indexes/components.rs#L327): the
-Dictionary layout's components, built or loaded). The run's rows are
-contiguous in the component, so the component's own `g` column decides them
-a zone at a time ([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L40))
-instead of stage 3 comparing the graph at the base rows the run lists:
+column ([`keeps`](../core/src/zone_stats/quad_zones.rs#L77): the Dictionary
+layout's components and a string layout's copy children, built or loaded).
+The run's rows are contiguous in the component, so the component's own `g`
+column decides them a zone at a time
+([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L43)) instead of
+stage 3 comparing the graph at the base rows the run lists:
 
 - a zone whose bounds or recorded graphs rule the graph out is skipped, and
   a zone of the graph alone is taken whole;
 - a mixed zone is counted from its recorded graphs when the run holds the
   whole zone, else on the graph column's encoding (`count_eq`), else by
   comparing its graphs; its matching rows are found on the encoding
-  (`eq_offsets`).
+  (`eq_offsets`). A string graph column's map records each zone's bounds
+  alone, so its mixed zones are compared.
 
 The resolution marks the graph resolved with its keys (`ResolvedRoles`), so
 stage 3 has nothing left to compare it on, and the run's ids are its matching
@@ -435,7 +437,7 @@ finding every match first. A view read row by row (`match_pattern`:
 serve plan over the run with its check still pending, shared with the view's
 pending ids, so the match tests no row. A count adds the zones' counts; a
 window, in the component's order, checks only the zones up to its last row
-([`window_span`](../core/src/store/indexes/graph_check.rs#L139)); the first
+([`window_span`](../core/src/store/indexes/graph_check.rs#L144)); the first
 partition, keep or read of every row finds the run's matching rows once, for
 the plan and the ids alike: their positions in the component beside their row
 ids (one range of the component when they are contiguous), read in the
@@ -443,8 +445,9 @@ component's order, the graph pinned beside the keys for a keep
 ([§15.1](#151-keep--a-code-set-or-range-per-column)); its ids stay pending,
 never sorted. Until then the view's statistics bound its rows by the run's
 width. A run counted, windowed or kept stays lazy, with no plan, and a graph
-absent from the dictionary answers `Empty`. Without the zone
-map (the string layouts) or with zones off, the graph is left to stage 3.
+absent from the dictionary answers `Empty`. Without a graph zone map (a
+string layout's reference children hold no graph column) or with zones off,
+the graph is left to stage 3.
 
 **Examples** (what each index holds for the running example is laid out
 where the index is described: [§8.2](#82-secondarybycopy--two-sorted-quad-copies)
@@ -476,16 +479,18 @@ the residual binds a subset of roles the [stage B gate](#4-stage-b--the-provable
 already resolved, so that arm exists for totality.
 
 First, over a selection wider than a zone, the **whole bounds** of the
-base's code columns settle what they can: each column's zone map (below)
-keeps its exact smallest and largest code
-([`column_bounds`](../core/src/zone_stats/zone_map.rs#L173)). A code outside
+base's columns settle what they can: each code column's zone map (below)
+keeps its exact smallest and largest code (a string column's, the least and
+greatest of its zones' bounds,
+[`StringZones::on_column`](../core/src/zone_stats/strings.rs#L188))
+([`column_bounds`](../core/src/zone_stats/zone_map.rs#L238)). A code outside
 its column's bounds leaves the selection no row; bounds that are both the
 code drop the equality from the compare; with no equality left the
 selection is the answer, compared nowhere
-([`ask_statistics`](../core/src/store/scan/residual.rs#L89)). The rule for
+([`ask_statistics`](../core/src/store/scan/residual.rs#L93)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L327)): it refutes where
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)): it refutes where
 Vortex's own falsifier of `x = c` does and proves where its satisfier does
 (on a column without nulls). It reads the bounds directly: building and evaluating
 Vortex's proofs costs tens of µs per residual, more than many whole
@@ -498,20 +503,27 @@ indexes.
 Then the **zone classes** narrow the rows to compare. An in-memory base keeps
 a zone map of each code column's 8,192-row zones (their exact bounds, and
 for `g` the graphs each zone holds with their rows,
-[`QuadZones`](../core/src/zone_stats/quad_zones.rs#L27)), taken in the pass
-that compresses a build's codes or read from the zone tables of the file a
-store is loaded from (`from_file_in_memory`, `from_bytes`), so no query pays
-for them. A base without them (the string layouts) skips this step. Over a
+[`QuadZones`](../core/src/zone_stats/quad_zones.rs#L49)), and under the
+string layouts one of each string column (each zone's smallest and largest
+value cut to 64 bytes and its null count, as Vortex's writer records them,
+[`StringZones`](../core/src/zone_stats/strings.rs#L79)) and of the typed
+object's kind. A build takes them in the pass that compresses its columns,
+and a store loaded from a file (`from_file_in_memory`, `from_bytes`) reads
+them from the file's zone tables, so no query pays for them. A base without
+them (one loaded from a file written in flat leaves) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
-equalities left ([`Classes`](../core/src/store/scan/residual.rs#L156),
-[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L195)): "none"
-where a code lies outside a zone's bounds or the zone's recorded graphs lack
-it, "all" where every bound column's zone bounds are its code, mixed
-otherwise (a test pins the classes to Vortex's falsifier on each zone). The
+equalities left ([`Classes`](../core/src/store/scan/residual.rs#L154),
+[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L262),
+[`StringZones::holds`](../core/src/zone_stats/strings.rs#L175)): "none"
+where a value lies outside a zone's bounds (a term below its smallest value
+or above a known largest) or the zone's recorded graphs lack it, "all" where
+every bound column's zone bounds are its value (a term's, in a zone with no
+null), mixed otherwise (a test pins the classes to Vortex's falsifier on
+each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L565)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L563)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -590,7 +602,7 @@ rows reads nothing, wherever it starts. Short of every row, with zone classes,
 it can be (below). `window` skips the zones whose matches all lie before its
 offset, counting each unread while matches are left to skip, then reads the
 matches from the zone holding its first in runs of zones, until it fills
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L502)). The
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L501)). The
 runs grow as the pieces below do, in the rows they read: a run takes zones
 while they fit in its size, a zone's rows first and four times as many each
 run after, a zone no row of which can match reading none and starting or
@@ -602,7 +614,7 @@ one its matches never fill makes a handful of compares.
 Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the rows they
-need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L170)). The
+need ([`Classes::Pieces`](../core/src/store/scan/residual.rs#L168)). The
 bindings' ASK (`count_probe` at a limit of one, where no located run answers
 it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
 pattern every zone holds compares the first piece, not the store; the first
@@ -610,7 +622,7 @@ piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L422)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L420)): a
 "none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
 with one column left to compare counts from the zone's recorded graphs when
 the selection holds the whole zone, else on the column's encoding over
@@ -739,7 +751,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:44-50`](../core/src/store/query/matching/file.rs#L44-L50 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L221), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:51-64`](../core/src/store/query/matching/file.rs#L51-L64 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L523) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-90`](../core/src/store/query/matching/file.rs#L22-L90 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L712) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L720) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:170-185`](../core/src/store/query/matching/file.rs#L170-L185 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
@@ -788,7 +800,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When no index resolved anything and no subject range was found,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L712) runs one
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L720) runs one
 `pruning_evaluation` per filter conjunct over the whole file — statistics only,
 no row data — stopping at the first conjunct that leaves no row (the conjuncts
 after it are never bound), and collapses the surviving mask to its enclosing
@@ -811,19 +823,27 @@ graphs sorted by zone. A zone holding more than 16 graphs records none and is
 kept, as its bounds say. `VORTEX_RDF_ZONES=0` (an ablation switch, read once)
 turns the falsifier off, and the bounds alone prune.
 
-**Every-row zones.** A filter of code equalities (`col = c` alone, as the
-Dictionary layout pushes them) also takes the zones where every row holds
-every code without evaluating it: a zone whose bounds in each equality's
-column are both `c` cannot hold a differing row, the rule Vortex's pruning
-of `col != c` applies. Each split takes them off the quad table's zone maps
-for its own zones
-([`every_row_zones`](../core/src/store/scan/file_filter.rs#L244)): the maps
-the file reads once per table and column
-([`ZoneMaps`](../core/src/zone_stats/file_maps.rs#L40)), shared with the
-located runs, and the equalities' zone checks over them, built once per
-evaluation. The filter is then evaluated only over the split's other rows,
-after their own pruning. Counts and reads alike take them.
-`VORTEX_RDF_ZONES=0` leaves the step out.
+**Every-row zones.** A filter of equalities (`col = v` alone: the
+Dictionary layout's codes, a string layout's terms) also takes the zones
+where every row holds every value without evaluating it: a zone whose bounds
+in each equality's column are both `v` (a string column's, with no null)
+cannot hold a differing row, the rule Vortex's pruning of `col != v`
+applies. Each split takes them off the quad table's zone maps for its own
+zones ([`every_row_zones`](../core/src/store/scan/file_filter.rs#L246)): the
+maps the file reads once per table and column
+([`ZoneMaps`](../core/src/zone_stats/file_maps.rs#L51)), shared with the
+located runs, a string column's read from its zone table, or for a column
+written as one constant from its one segment
+([`quad_check`](../core/src/zone_stats/file_maps.rs#L87)), and the
+equalities' zone checks over them, built once per evaluation. The filter is
+then evaluated only over the split's other rows, after their own pruning.
+Counts and reads alike take them, but a string layout reads its rows by the
+restricted scan, which leaves the zones to Vortex's pruning: its counts and
+windows take them. A selection of one zone's rows or fewer leaves the step
+out, as an in-memory residual asks no zone below them
+([`asks_statistics`](../core/src/store/scan/residual.rs#L61)): a point read,
+which pruning narrows to the zone holding its subject, evaluates its filter
+at once. `VORTEX_RDF_ZONES=0` leaves the step out too.
 
 **Example.** `(? a ? ?)` on the Dictionary file without indexes pushes
 `p = 4` down. The four-row file is one zone whose `p` statistics span `4..7`,
@@ -1220,7 +1240,7 @@ than a take, each split projected at its own mask, the filter not evaluated
 again. Each read reads only the columns the filter leaves free: every row
 the masks keep holds the bound code in each column the filter pins, so the
 read fills those in, a constant column of a quad read or a repeated code of
-a code read ([`CodeEqs`](../core/src/store/scan/file_exprs.rs#L95), the
+a code read ([`CodeEqs`](../core/src/store/scan/file_exprs.rs#L134), the
 filter's equalities, read out of it once when the view is built). A point
 read of fewer than 64 rows (`PIN_POINT_MIN_ROWS`) reads every column
 instead: filling costs it a few thousand instructions, more than the values
@@ -1463,7 +1483,7 @@ views of 1,000 to 32,000 rows, a location over BSBM-10K's runs of 21,153 and
 Before any of the ways below, served or not, the keep asks its column's
 **whole bounds**, the exact smallest and largest code a file's footer or an
 in-memory base's zone maps keep
-([`settled_by_bounds`](../core/src/store/query/keep/zones.rs#L142)). Bounds
+([`settled_by_bounds`](../core/src/store/query/keep/zones.rs#L138)). Bounds
 holding none of its codes (a range that misses them, a set whose every code
 lies outside them) answer the empty view; bounds holding only its codes (a
 range that covers them, a set holding every code from the smallest to the
@@ -1486,13 +1506,13 @@ Any other view is narrowed in the first way that applies:
 | Backend | Shape | How |
 |---|---|---|
 | either | `s` of a by-reference index's whole run whose ids the match left pending and whose match names its pattern ([§10](#10-chained-matches): built for its rows, the run at least 1,024 rows wide), as `?p??` by `index:ref-p` or `??o?` by `index:ref-o` leave (in memory a graph checked inside the run too): a set of at most 32 codes plus one per 256 rows of the run, and where the pattern pins a column past the predicate (the object of `??o?`, a graph) whose subjects hold at most 2,730 rows plus one per 3 rows of the run | located in the base as a served view's whole run is (above): each subject's run and the pattern's predicate inside it by binary search, a column pinned past the predicate read off the base at those rows ([`located_keep`](../core/src/store/query/keep/subjects.rs#L48)). None of the run's ids is read; the kept view is an exact selection in base order |
-| memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first when it runs (below), its zone checks (the last memory row) vetoing the zones holding none of its codes from the compare's own zone walk, which skips them where it goes zone by zone. The compare's rows stay as they are, so a compare of every row of the base still compares the whole base where it compares most of it, and it is narrowed only where the keep rules out a zone of its rows, else left the view's own, its matches shared by every clone ([`compare_narrowed_by_zones`](../core/src/store/query/keep/zones.rs#L94)) |
+| memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first when it runs (below), its zone checks (the last memory row) vetoing the zones holding none of its codes from the compare's own zone walk, which skips them where it goes zone by zone. The compare's rows stay as they are, so a compare of every row of the base still compares the whole base where it compares most of it, and it is narrowed only where the keep rules out a zone of its rows, else left the view's own, its matches shared by every clone ([`compare_narrowed_by_zones`](../core/src/store/query/keep/zones.rs#L90)) |
 | memory | the selection is a run of the sorted base that `column` orders — every earlier column of the `(s, p, o, g)` order is constant over it, as a subject-bound match leaves; every row of a base sorted by subject is one such run for a keep on `s` | binary search inside the run through the base's cached probe: two lower bounds for a range, one bounded sub-run per code for a set whose searches cost less than the pass below, counted in probe reads (⌊log2 rows⌋ + 1 a code). A run of every row is searched by the column's encoding instead, at the same price: its pass costs less a row than an id list's |
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column by its encoding, a set's searches priced at 8 probe reads a code against the pass below, the admitted runs then intersected with the ids: no selected row is read |
-| memory | anything else | one pass over the selected rows of the column, run when a read of the view needs it (below), its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L161)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
+| memory | anything else | one pass over the selected rows of the column, run when a read of the view needs it (below), its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L157)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last, decoded and compared, any other read row by row through the cached probe, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
 | file | `s` of a file sorted by it: a range, or a set of at most one code per 16 selected rows | located: the admitted rows are runs of the sorted column, found by binary search over its chunks' last values and then in a chunk through its probe, and intersected with the selection — no column is read, and a pending filter stays pending |
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L255)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
-| file | any other keep | one pass over the splits the view's rows touch, run when a read of the view needs it (below), spawned onto the runtime's workers from two splits up: each split, as the pass takes it, clears its rows in the zones holding none of the keep's codes, a split left with none dropped before it is spawned ([`without_runs`](../core/src/store/scan/file_keeps.rs#L181)), and its task evaluates the view's pending filter (zone pruning, then its conjuncts) over the rest, reads the column at the rows the filter left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. Past a zone's rows, the column's zone map classes each split's rows first, as in memory: those of a zone holding none of the keep's codes are dropped and those of a zone holding only them kept, both unread, and the column is read and tested at the rest ([`kept_in_split`](../core/src/store/scan/file_keeps.rs#L201)); a file whose code columns have no zone map (one written as flat leaves) tests every row. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |
+| file | any other keep | one pass over the splits the view's rows touch, run when a read of the view needs it (below), spawned onto the runtime's workers from two splits up: each split, as the pass takes it, clears its rows in the zones holding none of the keep's codes, a split left with none dropped before it is spawned ([`without_runs`](../core/src/store/scan/file_keeps.rs#L182)), and its task evaluates the view's pending filter (zone pruning, then its conjuncts) over the rest, reads the column at the rows the filter left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. Past a zone's rows, the column's zone map classes each split's rows first, as in memory: those of a zone holding none of the keep's codes are dropped and those of a zone holding only them kept, both unread, and the column is read and tested at the rest ([`kept_in_split`](../core/src/store/scan/file_keeps.rs#L202)); a file whose code columns have no zone map (one written as flat leaves) tests every row. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |
 
 On an unserved view, a pending selection the location above declines (a
 narrower run, a larger set, a keep on another column) materializes its ids

@@ -395,13 +395,13 @@ opened.
   build, or opening the file again, gives a new one. Equal ids promise equal
   codes; different ids promise nothing, so an engine that interns codes
   re-encodes its constants when the id changes.
-- A store opened by [`from_file`](../core/src/store/persist/open.rs#L258)
+- A store opened by [`from_file`](../core/src/store/persist/open.rs#L260)
   reads its memory-mapped file in place, and so does every view, partition
   and stream derived from it: the file must not be truncated or rewritten
   while any of them lives. Replacing it by a rename
   (as the file writers do) is fine on Unix, where the mapping
   keeps the old file; Windows refuses to rename over a mapped file.
-  [`from_file_in_memory`](../core/src/store/persist/open.rs#L268) loads the
+  [`from_file_in_memory`](../core/src/store/persist/open.rs#L270) loads the
   file whole instead and never reads it again.
 
 ## 6. A store file through vortex's reader
