@@ -46,6 +46,7 @@ mod pending_keeps;
 mod predicates;
 mod roundtrip;
 mod row_limit;
+mod same_path;
 mod serialization;
 mod served_pending_keeps;
 mod small_reads;

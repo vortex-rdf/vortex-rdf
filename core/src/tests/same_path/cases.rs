@@ -1,0 +1,571 @@
+//! The store the same-path test reads, and its cases: 2,000 products, each
+//! with a type, four features and a label, and a catalog of 4,200 offers,
+//! half of each in `g1`; and the patterns, keeps and forced hooks that land
+//! each of the planner's rules on either side for some read.
+
+use oxrdf::vocab::{rdf, rdfs};
+
+use super::*;
+use crate::store::test_hooks::{ForcedGapRows, ForcedListingTestRows, ForcedLookupTestRows};
+use crate::{CodePattern, Keep, Probe, QuadColumn};
+
+/// Products in the store: 12,000 of its 16,200 quads.
+pub(super) const PRODUCTS: usize = 2_000;
+
+/// Offers the catalog lists, beside the products' quads: one subject's
+/// rows of one predicate, too many for a located keep to read for less than
+/// a test of the view holding them (at 3 rows each, 12,600 rows, against
+/// the view's 2,100 or 4,200 rows and 8,192 more).
+const OFFERS: usize = 4_200;
+
+/// Features the products have, each held by 20 products, 10 of them in `g1`.
+const FEATURES: usize = 400;
+
+/// Product types: product `i` is of type `i % 7`.
+const TYPES: usize = 7;
+
+/// Product `i`, zero-padded so that its code follows its number.
+fn product(i: usize) -> NamedNode {
+    iri(&format!("product{i:05}"))
+}
+
+/// Feature `j`, zero-padded so that its code follows its number.
+fn feature(j: usize) -> NamedNode {
+    iri(&format!("feature{j:04}"))
+}
+
+/// Product type `k`.
+fn product_type(k: usize) -> NamedNode {
+    iri(&format!("Type{k}"))
+}
+
+/// The predicate of a product's features.
+fn has_feature() -> NamedNode {
+    iri("productFeature")
+}
+
+/// The subject that lists every offer.
+fn catalog() -> NamedNode {
+    iri("catalog")
+}
+
+/// The predicate of the catalog's offers.
+fn lists() -> NamedNode {
+    iri("lists")
+}
+
+/// Offer `k`, zero-padded so that its code follows its number.
+fn offer(k: usize) -> NamedNode {
+    iri(&format!("offer{k:04}"))
+}
+
+/// Feature `t` of product `i`, for `t` in `0..4`: four distinct features a
+/// product, each feature held by 20 products, 10 of each parity.
+fn feature_of(i: usize, t: usize) -> usize {
+    (7 * i + 101 * t) % FEATURES
+}
+
+/// `products` products, each with a type, four features and a label, the
+/// odd ones' quads in graph `g1` and the even ones' in the default graph:
+/// each feature's and each type's products are in both graphs, so a run
+/// checked against `g1` keeps half its rows, row by row. Then the
+/// catalog's [`OFFERS`] offers, the odd ones in `g1`.
+pub(super) fn same_path_quads(products: usize) -> Vec<Quad> {
+    let mut quads = Vec::with_capacity(products * 6 + OFFERS);
+    for i in 0..products {
+        let subject = NamedOrBlankNode::NamedNode(product(i));
+        let graph = numbered_graph(i % 2);
+        let quad = |p: NamedNode, o: Term| Quad::new(subject.clone(), p, o, graph.clone());
+        quads.push(quad(rdf::TYPE.into_owned(), product_type(i % TYPES).into()));
+        for t in 0..4 {
+            quads.push(quad(has_feature(), feature(feature_of(i, t)).into()));
+        }
+        let label = plain_literal(&format!("product {i}"));
+        quads.push(quad(rdfs::LABEL.into_owned(), label));
+    }
+    let subject = NamedOrBlankNode::NamedNode(catalog());
+    for k in 0..OFFERS {
+        let graph = numbered_graph(k % 2);
+        quads.push(Quad::new(subject.clone(), lists(), offer(k), graph));
+    }
+    quads
+}
+
+/// A case's pattern.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// `?p??`: every product's features, 8,000 rows.
+    Features,
+    /// `?po?`: the products of type `k`, by `rdf:type`.
+    TypedAs(usize),
+    /// `??o?`: the quads whose object is type `k`.
+    Typed(usize),
+    /// `?p?g`: the features of the products in `g1`, 4,000 of the
+    /// predicate's 8,000 rows.
+    FeaturesInG1,
+    /// `?p?g`: the catalog's offers in `g1`, 2,100 of the predicate's 4,200
+    /// rows.
+    OffersInG1,
+}
+
+/// A pattern's terms, as `match_pattern` takes them.
+#[derive(Default)]
+struct Terms {
+    subject: Option<NamedOrBlankNode>,
+    predicate: Option<NamedNode>,
+    object: Option<Term>,
+    graph: Option<GraphName>,
+}
+
+impl Shape {
+    fn terms(self) -> Terms {
+        match self {
+            Shape::Features => Terms {
+                predicate: Some(has_feature()),
+                ..Terms::default()
+            },
+            Shape::TypedAs(k) => Terms {
+                predicate: Some(rdf::TYPE.into_owned()),
+                object: Some(product_type(k).into()),
+                ..Terms::default()
+            },
+            Shape::Typed(k) => Terms {
+                object: Some(product_type(k).into()),
+                ..Terms::default()
+            },
+            Shape::FeaturesInG1 => Terms {
+                predicate: Some(has_feature()),
+                graph: Some(numbered_graph(1)),
+                ..Terms::default()
+            },
+            Shape::OffersInG1 => Terms {
+                predicate: Some(lists()),
+                graph: Some(numbered_graph(1)),
+                ..Terms::default()
+            },
+        }
+    }
+}
+
+/// `count` numbers, every `step`th from `from`.
+#[derive(Clone, Copy, Debug)]
+struct Spread {
+    from: usize,
+    count: usize,
+    step: usize,
+}
+
+const fn spread(from: usize, count: usize, step: usize) -> Spread {
+    Spread { from, count, step }
+}
+
+impl Spread {
+    fn numbers(self) -> impl Iterator<Item = usize> {
+        (0..self.count).map(move |k| self.from + k * self.step)
+    }
+}
+
+/// A predicate of the quads.
+#[derive(Clone, Copy, Debug)]
+enum Predicate {
+    Type,
+    Feature,
+    Label,
+}
+
+impl Predicate {
+    fn node(self) -> NamedNode {
+        match self {
+            Predicate::Type => rdf::TYPE.into_owned(),
+            Predicate::Feature => has_feature(),
+            Predicate::Label => rdfs::LABEL.into_owned(),
+        }
+    }
+}
+
+/// A case's keep, by the terms it admits.
+#[derive(Clone, Copy, Debug)]
+enum KeepOf {
+    /// These products, a set.
+    Products(Spread),
+    /// These features, a set.
+    Features(Spread),
+    /// The one predicate, a set.
+    Predicate(Predicate),
+    /// The catalog alone, a set.
+    Catalog,
+    /// The codes from the first product's to the second's, the second
+    /// excluded.
+    ProductRange(usize, usize),
+    /// The codes from the first feature's to the second's, the second
+    /// excluded.
+    FeatureRange(usize, usize),
+}
+
+/// The cost hooks a case's reads force, each read the same.
+#[derive(Clone, Copy, Debug)]
+struct Hooks {
+    /// [`ForcedGapRows`].
+    gap_rows: Option<u64>,
+    /// [`ForcedLookupTestRows`].
+    lookup_rows: Option<u64>,
+    /// [`ForcedListingTestRows`].
+    listing_rows: Option<(u64, u64)>,
+}
+
+/// The guards of a case's hooks: each forced while they live.
+type HookGuards = (
+    Option<ForcedGapRows>,
+    Option<ForcedLookupTestRows>,
+    Option<ForcedListingTestRows>,
+);
+
+impl Hooks {
+    const NONE: Hooks = Hooks {
+        gap_rows: None,
+        lookup_rows: None,
+        listing_rows: None,
+    };
+
+    fn force(self) -> HookGuards {
+        (
+            self.gap_rows.map(ForcedGapRows::set),
+            self.lookup_rows.map(ForcedLookupTestRows::set),
+            self.listing_rows.map(ForcedListingTestRows::set),
+        )
+    }
+}
+
+/// A case: a pattern, a keep on one of its columns, the hooks its reads
+/// force, and the quads the two admit.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Case {
+    pub(super) name: &'static str,
+    pattern: Shape,
+    column: QuadColumn,
+    keep: KeepOf,
+    hooks: Hooks,
+    pub(super) matches: usize,
+}
+
+const fn case(
+    name: &'static str,
+    pattern: Shape,
+    column: QuadColumn,
+    keep: KeepOf,
+    matches: usize,
+) -> Case {
+    Case {
+        name,
+        pattern,
+        column,
+        keep,
+        hooks: Hooks::NONE,
+        matches,
+    }
+}
+
+impl Case {
+    const fn gap_rows(mut self, rows: u64) -> Case {
+        self.hooks.gap_rows = Some(rows);
+        self
+    }
+
+    const fn lookup_rows(mut self, rows: u64) -> Case {
+        self.hooks.lookup_rows = Some(rows);
+        self
+    }
+
+    const fn listing_rows(mut self, rows: (u64, u64)) -> Case {
+        self.hooks.listing_rows = Some(rows);
+        self
+    }
+}
+
+use KeepOf::{FeatureRange, Features, ProductRange, Products};
+use QuadColumn::{O, P, S};
+use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
+
+/// The cases. The rules' sides, for this store:
+///
+/// - a located run declines a set for the general match to look up when the
+///   lookups cost fewer rows than the run's test of its 8,000 rows: at 1,000
+///   rows a lookup, 7 subjects do and 8 do not;
+/// - a view locates a set's subjects when, at 256 rows each, they cost no
+///   more than its 8,000 rows and 8,192 more: 64 subjects cost more;
+/// - a reference run lists a set on its other reference slot when the codes,
+///   at 64 rows of the test each, and the rows they list, at 8 each, cost
+///   fewer than the 8,000 rows a count tests: 35 features (700 rows) do, 36
+///   (720 rows) do not, unless listing is free;
+/// - in memory, a set searched in the subject-sorted base pays when its
+///   searches, 14 probe reads a code, cost fewer than a pending compare's
+///   read of its 16,200 rows (1,012 reads): 72 subjects do, 73 do not;
+/// - a located run tests a keep it neither searches nor declines only while
+///   it holds no more rows than the gap: at a gap of 7,999 rows `?p??`'s
+///   reference run of 8,000 rows declines a range on `o`, and `?p?g`'s run
+///   of 8,000 rows, its graph checked row by row, leaves the probe to the
+///   general match; at a gap of 8,000 rows that run tests a range on `s`
+///   (the copy index's run, sorted by `o`) or on `o` (the reference
+///   index's);
+/// - a view reads a located keep's rows when, at 3 rows each, they cost no
+///   more than its rows and 8,192 more: the catalog's 4,200 offers cost
+///   more.
+pub(super) const CASES: [Case; 24] = [
+    // `?p??`: the copy index's run is sorted by `o`, then `s`; the
+    // reference index's is in base order, by subject.
+    case(
+        "?p?? o-set of 3",
+        Shape::Features,
+        O,
+        Features(spread(10, 3, 37)),
+        60,
+    ),
+    case(
+        "?p?? o-range of 40 features: declined by the reference run past a gap of 7,999 rows",
+        Shape::Features,
+        O,
+        FeatureRange(100, 140),
+        800,
+    )
+    .gap_rows(7_999),
+    case(
+        "?p?? s-set of 64: passed by the views, locating its subjects costs more",
+        Shape::Features,
+        S,
+        Products(spread(3, 64, 31)),
+        256,
+    ),
+    case(
+        "?p?? p-set of its own predicate",
+        Shape::Features,
+        P,
+        KeepOf::Predicate(Predicate::Feature),
+        8_000,
+    ),
+    case(
+        "?p?? s-set of 7: declined, its lookups cost less than the test",
+        Shape::Features,
+        S,
+        Products(spread(1, 7, 97)),
+        28,
+    )
+    .lookup_rows(1_000),
+    case(
+        "?p?? s-set of 8: tested, the test costs less than its lookups",
+        Shape::Features,
+        S,
+        Products(spread(1, 8, 97)),
+        32,
+    )
+    .lookup_rows(1_000),
+    case(
+        "?p?? o-set of 35: listed for a count on a reference run",
+        Shape::Features,
+        O,
+        Features(spread(0, 35, 11)),
+        700,
+    ),
+    case(
+        "?p?? o-set of 36: tested, listing costs more",
+        Shape::Features,
+        O,
+        Features(spread(0, 36, 11)),
+        720,
+    ),
+    case(
+        "?p?? o-set of 36, listing free: listed",
+        Shape::Features,
+        O,
+        Features(spread(0, 36, 11)),
+        720,
+    )
+    .listing_rows((0, 0)),
+    // `?po?`: the copy index's run is sorted by `s`; a reference index's is
+    // in base order, its other bound slot checked row by row.
+    case(
+        "?po? s-set of 10",
+        TypedAs(3),
+        S,
+        Products(spread(3, 10, 14)),
+        10,
+    ),
+    case("?po? s-range", TypedAs(3), S, ProductRange(500, 900), 58),
+    // `??o?`: the copy index's run is sorted by `s`, then `p`; the
+    // reference index's is in base order; with no index, the base compares
+    // every row.
+    case(
+        "??o? s-set of 10, 2 of them of the type",
+        Typed(3),
+        S,
+        Products(spread(0, 10, 3)),
+        2,
+    ),
+    case("??o? s-range", Typed(3), S, ProductRange(1_000, 1_400), 57),
+    case(
+        "??o? p-set of rdf:type",
+        Typed(3),
+        P,
+        KeepOf::Predicate(Predicate::Type),
+        286,
+    ),
+    case(
+        "??o? p-set of rdfs:label: none",
+        Typed(3),
+        P,
+        KeepOf::Predicate(Predicate::Label),
+        0,
+    ),
+    case(
+        "??o? s-set of 72: searched in memory, cheaper than the compare",
+        Typed(3),
+        S,
+        Products(spread(3, 72, 7)),
+        72,
+    ),
+    case(
+        "??o? s-set of 73: compared in memory, cheaper than the searches",
+        Typed(3),
+        S,
+        Products(spread(3, 73, 7)),
+        73,
+    ),
+    // `?p?g`: the predicate's run, its graph checked row by row.
+    case(
+        "?p?g s-range: tested by the copy run at a gap of 8,000 rows",
+        FeaturesInG1,
+        S,
+        ProductRange(200, 400),
+        400,
+    )
+    .gap_rows(8_000),
+    case(
+        "?p?g s-range: declined by the copy run at a gap of 7,999 rows",
+        FeaturesInG1,
+        S,
+        ProductRange(200, 400),
+        400,
+    )
+    .gap_rows(7_999),
+    case(
+        "?p?g o-range: tested by the reference run at a gap of 8,000 rows",
+        FeaturesInG1,
+        O,
+        FeatureRange(20, 60),
+        400,
+    )
+    .gap_rows(8_000),
+    case(
+        "?p?g o-range: declined by the reference run at a gap of 7,999 rows",
+        FeaturesInG1,
+        O,
+        FeatureRange(20, 60),
+        400,
+    )
+    .gap_rows(7_999),
+    case(
+        "?p?g o-set of 3",
+        FeaturesInG1,
+        O,
+        Features(spread(20, 3, 50)),
+        30,
+    ),
+    case(
+        "?p?g s-set of 6, 3 of them in g1",
+        FeaturesInG1,
+        S,
+        Products(spread(100, 6, 1)),
+        12,
+    ),
+    case(
+        "?p?g s-set of the catalog: its rows cost more to read than the view's test",
+        OffersInG1,
+        S,
+        KeepOf::Catalog,
+        2_100,
+    ),
+];
+
+/// A case resolved in one store's dictionary.
+pub(super) struct Resolved {
+    case: Case,
+    terms: Terms,
+    /// The pattern's codes, `(s, p, o, g)`.
+    codes: [Option<TermCode>; 4],
+    keep: Keep,
+}
+
+impl Case {
+    /// This case, its terms coded in `dictionary`.
+    pub(super) fn resolve(self, dictionary: &Dictionary) -> Resolved {
+        let terms = self.pattern.terms();
+        let codes = [
+            terms.subject.as_ref().map(|s| dictionary.code(s)),
+            terms.predicate.as_ref().map(|p| dictionary.code(p)),
+            terms.object.as_ref().map(|o| dictionary.code(o)),
+            terms.graph.as_ref().map(|g| dictionary.code(g)),
+        ];
+        let code = |node: NamedNode| dictionary.code(node);
+        let keep = match self.keep {
+            Products(spread) => Keep::set(spread.numbers().map(|i| code(product(i)))),
+            Features(spread) => Keep::set(spread.numbers().map(|j| code(feature(j)))),
+            KeepOf::Predicate(predicate) => Keep::set([code(predicate.node())]),
+            KeepOf::Catalog => Keep::set([code(catalog())]),
+            ProductRange(from, to) => Keep::range(code(product(from))..code(product(to))),
+            FeatureRange(from, to) => Keep::range(code(feature(from))..code(feature(to))),
+        };
+        Resolved {
+            case: self,
+            terms,
+            codes,
+            keep,
+        }
+    }
+}
+
+impl Resolved {
+    /// The case's hooks, forced while the guards live.
+    pub(super) fn force_hooks(&self) -> HookGuards {
+        self.case.hooks.force()
+    }
+
+    /// Whether `row` matches the pattern and the keep admits it.
+    pub(super) fn admits(&self, row: &[TermCode; 4]) -> bool {
+        let matched = self
+            .codes
+            .iter()
+            .zip(row)
+            .all(|(bound, code)| bound.is_none_or(|bound| bound == *code));
+        matched && self.keep.admits(row[self.case.column.index()])
+    }
+
+    /// The probe of the pattern's codes, kept.
+    pub(super) fn probe(&self) -> Probe {
+        let [s, p, o, g] = self.codes;
+        Probe::from(CodePattern::new(s, p, o, g)).keep(self.case.column, self.keep.clone())
+    }
+
+    /// The pattern's view, matched by its terms, kept by `keep` or by
+    /// `keep_many`.
+    pub(super) async fn kept(&self, store: &VortexRdfStore, many: bool) -> Result<VortexRdfStore> {
+        let Terms {
+            subject,
+            predicate,
+            object,
+            graph,
+        } = &self.terms;
+        let view = store
+            .match_pattern(
+                subject.as_ref(),
+                predicate.as_ref(),
+                object.as_ref(),
+                graph.as_ref(),
+            )
+            .await?;
+        if many {
+            view.keep_many(&[(self.case.column, self.keep.clone())])
+                .await
+        } else {
+            view.keep(self.case.column, &self.keep).await
+        }
+    }
+}
