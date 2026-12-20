@@ -321,7 +321,7 @@ pub(super) const CASES: [Case; 24] = [
         60,
     ),
     case(
-        "?p?? o-range of 40 features: declined by the reference run past a gap of 7,999 rows",
+        "?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it",
         Shape::Features,
         O,
         FeatureRange(100, 140),
@@ -329,7 +329,7 @@ pub(super) const CASES: [Case; 24] = [
     )
     .gap_rows(7_999),
     case(
-        "?p?? s-set of 64: passed by the views, locating its subjects costs more",
+        "?p?? s-set of 64; indexed views: passed, locating its subjects costs more",
         Shape::Features,
         S,
         Products(spread(3, 64, 31)),
@@ -343,7 +343,7 @@ pub(super) const CASES: [Case; 24] = [
         8_000,
     ),
     case(
-        "?p?? s-set of 7: declined, its lookups cost less than the test",
+        "?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test",
         Shape::Features,
         S,
         Products(spread(1, 7, 97)),
@@ -351,7 +351,7 @@ pub(super) const CASES: [Case; 24] = [
     )
     .lookup_rows(1_000),
     case(
-        "?p?? s-set of 8: tested, the test costs less than its lookups",
+        "?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups",
         Shape::Features,
         S,
         Products(spread(1, 8, 97)),
@@ -359,21 +359,21 @@ pub(super) const CASES: [Case; 24] = [
     )
     .lookup_rows(1_000),
     case(
-        "?p?? o-set of 35: listed for a count on a reference run",
+        "?p?? o-set of 35; reference: listed for a count",
         Shape::Features,
         O,
         Features(spread(0, 35, 11)),
         700,
     ),
     case(
-        "?p?? o-set of 36: tested, listing costs more",
+        "?p?? o-set of 36; reference: tested, listing costs more",
         Shape::Features,
         O,
         Features(spread(0, 36, 11)),
         720,
     ),
     case(
-        "?p?? o-set of 36, listing free: listed",
+        "?p?? o-set of 36, listing free; reference: listed",
         Shape::Features,
         O,
         Features(spread(0, 36, 11)),
@@ -416,14 +416,14 @@ pub(super) const CASES: [Case; 24] = [
         0,
     ),
     case(
-        "??o? s-set of 72: searched in memory, cheaper than the compare",
+        "??o? s-set of 72; no-index in memory: searched, cheaper than the compare",
         Typed(3),
         S,
         Products(spread(3, 72, 7)),
         72,
     ),
     case(
-        "??o? s-set of 73: compared in memory, cheaper than the searches",
+        "??o? s-set of 73; no-index in memory: compared, cheaper than the searches",
         Typed(3),
         S,
         Products(spread(3, 73, 7)),
@@ -431,7 +431,7 @@ pub(super) const CASES: [Case; 24] = [
     ),
     // `?p?g`: the predicate's run, its graph checked row by row.
     case(
-        "?p?g s-range: tested by the copy run at a gap of 8,000 rows",
+        "?p?g s-range at a gap of 8,000 rows; copy: its run tests it",
         FeaturesInG1,
         S,
         ProductRange(200, 400),
@@ -439,7 +439,7 @@ pub(super) const CASES: [Case; 24] = [
     )
     .gap_rows(8_000),
     case(
-        "?p?g s-range: declined by the copy run at a gap of 7,999 rows",
+        "?p?g s-range at a gap of 7,999 rows; copy: its run declines it",
         FeaturesInG1,
         S,
         ProductRange(200, 400),
@@ -447,7 +447,7 @@ pub(super) const CASES: [Case; 24] = [
     )
     .gap_rows(7_999),
     case(
-        "?p?g o-range: tested by the reference run at a gap of 8,000 rows",
+        "?p?g o-range at a gap of 8,000 rows; reference: its run tests it",
         FeaturesInG1,
         O,
         FeatureRange(20, 60),
@@ -455,7 +455,7 @@ pub(super) const CASES: [Case; 24] = [
     )
     .gap_rows(8_000),
     case(
-        "?p?g o-range: declined by the reference run at a gap of 7,999 rows",
+        "?p?g o-range at a gap of 7,999 rows; reference: its run declines it",
         FeaturesInG1,
         O,
         FeatureRange(20, 60),
@@ -477,7 +477,7 @@ pub(super) const CASES: [Case; 24] = [
         12,
     ),
     case(
-        "?p?g s-set of the catalog: its rows cost more to read than the view's test",
+        "?p?g s-set of the catalog; indexed views: tested, reading its rows costs more",
         OffersInG1,
         S,
         KeepOf::Catalog,

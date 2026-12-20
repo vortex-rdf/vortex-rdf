@@ -29,7 +29,7 @@ mod cases;
 mod expected;
 
 use cases::{CASES, PRODUCTS, Resolved, same_path_quads};
-use expected::EXPECTED;
+use expected::{EXPECTED, REASONS};
 
 /// Rows each windowed read takes.
 const WINDOW: usize = 64;
@@ -349,17 +349,32 @@ fn first_of(group: Group) -> usize {
         .expect("every group has an entry point")
 }
 
-/// `line` of [`EXPECTED`] as [`rendered`] writes it: the reason for a known
-/// difference dropped, once checked that there is one.
+/// `line` of [`EXPECTED`] as [`rendered`] writes it: the reasons for a
+/// known difference dropped, once checked that it gives at least one and
+/// only [`REASONS`].
 fn without_reason(line: &str) -> &str {
     let Some((groups, reason)) = line.split_once(KNOWN) else {
         return line;
     };
-    assert!(
-        reason.strip_prefix(": ").is_some_and(|why| !why.is_empty()),
-        "{line}: a known difference says why"
-    );
+    let reasons = reason.strip_prefix(": ").unwrap_or_default();
+    assert!(!reasons.is_empty(), "{line}: a known difference says why");
+    for why in reasons.split(", ") {
+        assert!(
+            REASONS.contains(&why),
+            "{line}: `{why}` is not a known difference's reason ({})",
+            REASONS.join(", ")
+        );
+    }
     &line[..groups.len() + KNOWN.len()]
+}
+
+/// A known difference gives only the reasons [`EXPECTED`] explains.
+#[test]
+#[should_panic(expected = "is not a known difference's reason")]
+fn a_known_difference_gives_an_explained_reason() {
+    without_reason(
+        "copy | case | memory | probes: nothing; views: nothing | known difference: paths, chance",
+    );
 }
 
 /// What the reads of a case in one store asked, in the order of
