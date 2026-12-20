@@ -60,15 +60,14 @@ async fn subject_keeps_of_a_reference_view_locate_in_the_base() {
 }
 
 /// A subject keep of a by-reference view a graph bound beside its predicate
-/// (`?p2? <default>` of [`graphed_quads`]) is located in the base in memory,
-/// where the run checks its own graph rows and leaves its ids pending: each
-/// located row's graph is read there, and the rows of another graph left
-/// out, none of the run's ids read. On file the bound graph is a filter the
-/// match pushes down beside the run, whose ids it reads at once, so the
-/// keep takes them. Either way it keeps the rows brute force keeps, in base
-/// order.
+/// (`?p2? <default>` of [`graphed_quads`]) is located in the base, built in
+/// memory and on file alike: the run checks its own graph rows in memory,
+/// and on file is narrowed to the runs of them in the bound graph, its ids
+/// pending either way. Each located row's graph is read off the base, and
+/// the rows of another graph left out: it keeps the rows brute force keeps,
+/// in base order, none of the run's ids read.
 #[tokio::test]
-async fn subject_keeps_of_a_graph_bound_reference_view_locate_in_memory() {
+async fn subject_keeps_of_a_graph_bound_reference_view_locate_in_the_base() {
     let quads = graphed_quads(20_000);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, path) =
@@ -91,13 +90,12 @@ async fn subject_keeps_of_a_graph_bound_reference_view_locate_in_memory() {
         let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
         let expected = kept_of(&in_base, QuadColumn::S, &keep);
         assert_eq!(expected.len(), 3, "{tag}: row 9's quad is in another graph");
-        if residency == "memory" {
-            assert_located(&kept, paths, KeepPaths::located(4), &expected, tag).await;
-            assert_eq!(view.debug_row_ids_materialized(), Some(false), "{tag}");
-        } else {
-            assert!(!view.debug_pending_without_plan(), "{tag}: ids read");
-            assert_eq!(paths, KeepPaths::default(), "{tag}: not located");
-            assert_eq!(window_rows(&kept).await, expected, "{tag}");
-        }
+        assert!(view.debug_pending_without_plan(), "{tag}: ids pending");
+        assert_located(&kept, paths, KeepPaths::located(4), &expected, tag).await;
+        assert_eq!(
+            view.debug_row_ids_materialized(),
+            Some(false),
+            "{tag}: the run's ids unread"
+        );
     }
 }

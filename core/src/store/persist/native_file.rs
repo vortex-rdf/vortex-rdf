@@ -97,7 +97,7 @@ pub(crate) struct NativeStoreFile {
     bytes: Option<vortex_buffer::ByteBuffer>,
     /// The tests' counts of how reads reached the file ([`FileCounter`]).
     #[cfg(test)]
-    counters: [std::sync::atomic::AtomicUsize; 3],
+    counters: [std::sync::atomic::AtomicUsize; 4],
 }
 
 /// The readers of one opened file: the quad table's root reader and one
@@ -165,6 +165,10 @@ pub(crate) enum FileCounter {
     /// Those reads that were rid-only scans rather than point reads: pins
     /// that a narrow run is point-read wherever it sits.
     LocatedRidScans,
+    /// Reads of located index-child runs' row ids, one for a run read alone
+    /// or for runs read together: pins that the runs a bound graph narrows a
+    /// run to are read in one pass, however many they are.
+    LocatedRidPasses,
 }
 
 /// Entry cap on [`NativeStoreFile::pruning_envelopes`]: sized for a query

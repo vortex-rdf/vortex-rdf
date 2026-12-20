@@ -45,8 +45,9 @@ pub(super) struct IndexProbe<'a> {
     /// The pattern's bound graph, which the in-memory resolver checks inside
     /// the run where the probed component keeps its graph column's zone map
     /// ([`IndexComponent::graph_zones`]). The file resolver reads a bound
-    /// graph from `residual` instead (a copy child's), or leaves it to its
-    /// located runs (a reference child's).
+    /// graph from `residual` instead (a copy child's), or checks it on a
+    /// reference child's own `g`, narrowing the located run to its rows
+    /// that hold it.
     pub(super) graph: Option<TermRef<'a>>,
     /// Which pattern roles the keys resolve.
     pub(super) resolves: ResolvedRoles,
