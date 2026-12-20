@@ -354,6 +354,8 @@ impl VortexRdfStore {
             indexes,
             pending_keeps: None,
             generation: crate::store::next_generation(),
+            predicate_stats: None,
+            predicate_counts: None,
             quads: QuadsSource::new(Backend::File(FileBase {
                 file,
                 filter: FileFilter::None,
@@ -431,6 +433,6 @@ impl VortexRdfStore {
             components.push(adopt_component(child.identity, reader(child.slot)?).with_zones(zones));
         }
         let layout = resolved_layout(dict, quads.dtype())?;
-        Self::assemble_resident(quads, components, layout, zones)
+        Self::assemble_resident(quads, components, layout, zones, None)
     }
 }

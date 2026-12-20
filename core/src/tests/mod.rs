@@ -200,6 +200,7 @@ async fn write_unsorted_store_file(
         array: primary,
         components: Vec::new(),
         dict: Some(std::sync::Arc::new(dict)),
+        predicate_stats: None,
     };
     let mut bytes: Vec<u8> = Vec::new();
     crate::io::write::built_stream_to_vortex_writer(parts.into_stream().unwrap(), &mut bytes)
@@ -698,6 +699,7 @@ fn unstamped_store(quads: &[Quad]) -> VortexRdfStore {
         array,
         components: vec![],
         dict: None,
+        predicate_stats: None,
     })
     .unwrap()
 }

@@ -16,6 +16,7 @@ use vortex_buffer::Buffer;
 use crate::error::Result;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::field_as;
+use crate::store::layouts::dictionary::QuadCodes;
 use crate::store::schema::TermCode;
 
 /// One predicate's counts over the quads that hold it.
@@ -55,6 +56,12 @@ impl PredicateStats {
         pairs.sort_unstable();
         pairs.dedup();
         tally.finish(pairs.into_iter().map(|(p, _)| p))
+    }
+
+    /// The counts of a build's code columns, in `(s, p, o, g)` order
+    /// ([`of_sorted_codes`](Self::of_sorted_codes)).
+    pub(crate) fn of_codes(codes: &QuadCodes) -> Self {
+        Self::of_sorted_codes(&codes.s, &codes.p, &codes.o)
     }
 
     /// The counts of the predicate with `code`; `None` for a code no quad

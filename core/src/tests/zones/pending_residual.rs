@@ -546,12 +546,22 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
         let stats = view.view_statistics();
         (stats.rows, stats.selection, stats.pending_filter)
     };
+    // A built store counted each predicate's rows, which cap a match's.
+    let p0_rows = ROWS.div_ceil(3);
     for (label, store) in &stores {
+        let capped = |rows: usize| match *label {
+            "built" => rows.min(p0_rows),
+            _ => rows,
+        };
         let rec = Recorder::start();
         let view = matched_view(store, None, Some(&p0), None, None).await;
         assert_eq!(
             stats(&view),
-            (RowCountHint::at_most(ROWS), SelectionKind::All, true),
+            (
+                RowCountHint::at_most(capped(ROWS)),
+                SelectionKind::All,
+                true
+            ),
             "{label}"
         );
         let ranged = store
@@ -564,7 +574,7 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
         assert_eq!(
             stats(&ranged),
             (
-                RowCountHint::at_most(3 * ZONE_ROWS),
+                RowCountHint::at_most(capped(3 * ZONE_ROWS)),
                 SelectionKind::Range,
                 true
             ),
@@ -574,11 +584,7 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
         view.quads_vec().await.unwrap();
         assert_eq!(
             stats(&view),
-            (
-                RowCountHint::exact(ROWS.div_ceil(3)),
-                SelectionKind::Ids,
-                false
-            ),
+            (RowCountHint::exact(p0_rows), SelectionKind::Ids, false),
             "{label}: compared"
         );
     }

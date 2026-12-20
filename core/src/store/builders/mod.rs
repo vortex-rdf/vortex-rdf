@@ -40,6 +40,7 @@ use crate::store::indexes::{
 };
 use crate::store::layouts::dictionary::TermDictionary;
 use crate::store::layouts::{LayoutStrategy, dictionary};
+use crate::store::predicate_counts::PredicateStats;
 use futures::{Stream, stream};
 use std::future::Future;
 use std::sync::Arc;
@@ -136,6 +137,9 @@ pub struct BuiltArray {
     pub(crate) components: Vec<IndexComponent>,
     /// The Dictionary layout's term dictionary.
     pub(crate) dict: Option<Arc<TermDictionary>>,
+    /// The Dictionary layout's per-predicate counts of the rows
+    /// ([`PredicateStats`]).
+    pub(crate) predicate_stats: Option<Arc<PredicateStats>>,
 }
 
 /// The streaming counterpart of [`BuiltArray`]: the schema dtype, the lazy
@@ -330,12 +334,14 @@ pub(crate) fn build_parts_from_raws(
                 array: dictionary::build_code_chunk(&codes, 0..raws.len(), true)?,
                 components: build_components(indexes, IndexInput::Codes(&codes))?,
                 dict: Some(Arc::new(dict)),
+                predicate_stats: Some(Arc::new(PredicateStats::of_codes(&codes))),
             })
         }
         strategy => Ok(BuiltArray {
             array: build_struct_array(raws, strategy, true)?,
             components: build_components(indexes, IndexInput::Quads(raws))?,
             dict: None,
+            predicate_stats: None,
         }),
     }
 }

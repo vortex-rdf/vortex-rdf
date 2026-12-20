@@ -32,6 +32,7 @@ impl BuiltArray {
             array,
             components,
             dict,
+            predicate_stats: _,
         } = self;
         debug_assert!(
             !matches!(
@@ -97,6 +98,7 @@ impl VortexRdfStore {
             array: base,
             components,
             dict,
+            predicate_stats: self.predicate_stats.clone().filter(|_| owner_shaped),
         })
     }
 

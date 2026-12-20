@@ -117,6 +117,7 @@ pub(crate) async fn build_array(
         array,
         components,
         dict: dict.map(BuiltDict::into_resident).transpose()?,
+        predicate_stats: None,
     })
 }
 

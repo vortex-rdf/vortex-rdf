@@ -25,6 +25,7 @@ use crate::observe::observe;
 use crate::store::RawQuad;
 use crate::store::builders::{BuiltArray, build_components};
 use crate::store::indexes::{IndexInput, Indexes};
+use crate::store::predicate_counts::PredicateStats;
 use crate::store::schema::TermCode;
 
 use super::codec::{QuadCodes, build_code_chunk};
@@ -97,6 +98,7 @@ pub(crate) fn finish_interned(
         array,
         components,
         dict: Some(Arc::new(dict)),
+        predicate_stats: Some(Arc::new(PredicateStats::of_codes(&codes))),
     })
 }
 
