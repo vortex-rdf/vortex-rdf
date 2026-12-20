@@ -89,7 +89,6 @@ async fn run_copy_index_file_test(layout: LayoutStrategy, located: bool) {
         &graphs,
         ServeExpectations {
             served_pending: !located,
-            residual_graph_served: true,
             never_predicate_pending: !located,
         },
     )

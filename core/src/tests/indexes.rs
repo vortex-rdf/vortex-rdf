@@ -453,10 +453,6 @@ pub(super) struct ServeExpectations {
     /// run and an unlocated file run answer `size` from the run itself, a
     /// located file run resolves its ids eagerly by point reads.
     pub(super) served_pending: bool,
-    /// Whether a residual graph constraint keeps the serve plan (the file
-    /// scan carries the residual as a filter) or drops it (the in-memory
-    /// path runs a mask scan that already gathers the rows).
-    pub(super) residual_graph_served: bool,
     /// Whether a known term that never occurs as a predicate is only found
     /// empty at the consumer (pending) or proven empty at match time.
     pub(super) never_predicate_pending: bool,
@@ -518,17 +514,13 @@ pub(super) async fn run_copy_index_serving_script(
         expected_strings(quads, |i| i % 15 == 1)
     );
 
-    // A residual graph constraint on top of the resolved predicate.
+    // A residual graph constraint on top of the resolved predicate keeps
+    // the serve plan: the run checks its graph in place (in memory, against
+    // the copy child's graph zones) or the file scan carries it as a filter.
     let p2 = iri("p2");
     let by_pg = matched_view(&store, None, Some(&p2), None, Some(&graphs[0])).await;
-    assert_eq!(
-        served_component(&by_pg),
-        expect.residual_graph_served.then_some("index:posg")
-    );
-    assert_eq!(
-        selection_pending(&by_pg),
-        expect.residual_graph_served && expect.served_pending
-    );
+    assert_eq!(served_component(&by_pg), Some("index:posg"));
+    assert_eq!(selection_pending(&by_pg), expect.served_pending);
     assert_eq!(by_pg.size().await.unwrap(), 5);
     assert_eq!(
         view_strings(&by_pg).await,
@@ -589,7 +581,6 @@ async fn test_in_memory_copy_index_serving() {
         &graphs,
         ServeExpectations {
             served_pending: true,
-            residual_graph_served: false,
             never_predicate_pending: false,
         },
     )
