@@ -12,7 +12,8 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
-use super::{FileServePlan, run_span};
+use super::FileServePlan;
+use super::run::run_span;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::base_row;
