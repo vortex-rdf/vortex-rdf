@@ -11,9 +11,11 @@ pub(crate) mod rates;
 mod tests;
 
 use crate::observe::observe;
+use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
-    CHECKED_ROW_ROWS, GAP_VIEW_ROWS_PER_TEST_ROW, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS,
-    PASS_FIXED_ROWS, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
+    CHECKED_ROW_ROWS, GAP_VIEW_ROWS_PER_TEST_ROW, KEEP_DECODE_ROWS_PER_ID, LOCATED_CODE_ROWS,
+    LOCATED_TEST_ROWS, PASS_FIXED_ROWS, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
+    WHOLE_COLUMN_SEARCH_READS,
 };
 
 /// What [`decide`] picks for a [`Question`]: the side its rule prices as
@@ -44,6 +46,17 @@ pub(crate) enum RunLookup {
     Searched,
     /// A set of subjects located in the subject-sorted base.
     Located,
+}
+
+/// What a keep that declines its search does instead, which the search is
+/// weighed against ([`Question::MemorySearch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Declined {
+    /// A pass over the selected rows.
+    Pass,
+    /// A pending compare of the selected rows, then the keep over its
+    /// matches, by a search or a pass.
+    Compare,
 }
 
 /// One choice between a lookup and a pass, with the facts its rule weighs.
@@ -88,6 +101,19 @@ pub(crate) enum Question {
         checked: u64,
         rows: u64,
     },
+    /// Whether a keep on the column that orders a window of `window_rows`
+    /// rows of the sorted base, a column of `column_rows` rows, is searched
+    /// in that window rather than left to what `declined` does over the
+    /// `selected` rows (`query/keep/memory.rs`): a set of `codes` codes, or
+    /// a range (`None`), which is always searched. `Lookup` searches,
+    /// `Pass` declines. Priced by [`searches_cost_less`].
+    MemorySearch {
+        codes: Option<usize>,
+        window_rows: usize,
+        column_rows: usize,
+        selected: usize,
+        declined: Declined,
+    },
 }
 
 impl Question {
@@ -100,6 +126,7 @@ impl Question {
             Self::LocatedRowsRead { .. } => "LocatedRowsRead",
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
+            Self::MemorySearch { .. } => "MemorySearch",
         }
     }
 }
@@ -127,6 +154,13 @@ pub(crate) fn decide(question: Question) -> Pick {
             checked,
             rows,
         } => run_declines(lookups, lookup, copy, view_rows, checked, rows),
+        Question::MemorySearch {
+            codes,
+            window_rows,
+            column_rows,
+            selected,
+            declined,
+        } => searches_cost_less(codes, window_rows, column_rows, selected, declined),
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
     observe!(Planned { question, pick });
@@ -191,4 +225,49 @@ fn run_declines(
     let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
     (!copy || cheaper_than_pass(lookups, per_pass, view))
         && lookups_cost_less(lookups, per_lookup, tested)
+}
+
+// ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
+
+/// Whether searching a window of `window_rows` rows (a run of the sorted
+/// base that the keep's column orders, of a column of `column_rows` rows)
+/// for the rows a keep admits costs less than what `declined` does over the
+/// `selected` rows: a range (`codes`: `None`) is always two lower bounds; a
+/// set's `codes` searches, one per code, are counted in probe reads against
+/// a pass that reads each row through the probe up to
+/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, one probe read (`value_at`) a
+/// row, and decodes them when wider, a probe read costing
+/// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows. A code costs
+/// [`WHOLE_COLUMN_SEARCH_READS`] against a pass over an id list, which only
+/// the whole column holds, else ⌊log2 window⌋ + 1, one at each step of a
+/// bounded search.
+///
+/// The whole column's encoding also searches a pass over every row, or a
+/// pending compare's rows, but their declines cost less than an id list's
+/// pass, so their searches keep the bounded price. Over a BSBM-shaped base of
+/// 3.37 M rows, a pass over every row took 1.1 ns a row, where one over a
+/// predicate's id list took 3.6 ns or more; and a pattern's compare took 0.05
+/// to 1.6 ms, where the pass over its rows is priced at about 10 ms.
+fn searches_cost_less(
+    codes: Option<usize>,
+    window_rows: usize,
+    column_rows: usize,
+    selected: usize,
+    declined: Declined,
+) -> bool {
+    let Some(codes) = codes else {
+        return true;
+    };
+    let over_ids = window_rows == column_rows && selected < column_rows;
+    let per_code = match declined {
+        Declined::Pass if over_ids => WHOLE_COLUMN_SEARCH_READS,
+        _ => window_rows.max(1).ilog2() as usize + 1,
+    };
+    let searches = codes.saturating_mul(per_code);
+    let pass = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
+        selected
+    } else {
+        selected / KEEP_DECODE_ROWS_PER_ID
+    };
+    searches < pass
 }

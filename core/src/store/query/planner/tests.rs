@@ -3,7 +3,9 @@
 //! checked against a copy of its rule over values at and around each
 //! boundary.
 
-use super::{Pick, Question, RunLookup, decide};
+use std::ops::Range;
+
+use super::{Declined, Pick, Question, RunLookup, decide};
 
 /// A search takes up to 16 codes plus one per 512 rows of the view, a
 /// location up to 32 subjects plus one per 256.
@@ -223,6 +225,79 @@ fn served_and_run_questions_match_today() {
     });
 }
 
+/// A set's search of a whole column costs 8 probe reads a code against a
+/// pass over an id list, and ⌊log2 rows⌋ + 1 against any other decline,
+/// whichever search runs: a pass over a run, every row of the column
+/// included, or a pending compare. A pass reads up to 256 rows one at a
+/// time and decodes wider ones at 16 a read. A range is always searched.
+#[test]
+fn searches_are_priced_by_how_the_column_is_searched() {
+    // Over a column of 3,000 rows.
+    let searched = |codes, window: Range<usize>, selected, declined| {
+        decide(Question::MemorySearch {
+            codes: Some(codes),
+            window_rows: window.len(),
+            column_rows: 3_000,
+            selected,
+            declined,
+        })
+        .is_lookup()
+    };
+    let (pass, compare) = (Declined::Pass, Declined::Compare);
+    // 600 rows of an id list: 37 reads; 4 codes cost 32, 5 cost 40.
+    assert!(searched(4, 0..3_000, 600, pass));
+    assert!(!searched(5, 0..3_000, 600, pass));
+    // 200 rows read one at a time: 24 codes cost 192, 25 cost 200.
+    assert!(searched(24, 0..3_000, 200, pass));
+    assert!(!searched(25, 0..3_000, 200, pass));
+    // Every row, 187 reads decoded, passed or compared: 12 reads a code;
+    // 15 codes cost 180, 16 cost 192.
+    for declined in [pass, compare] {
+        assert!(searched(15, 0..3_000, 3_000, declined));
+        assert!(!searched(16, 0..3_000, 3_000, declined));
+    }
+    // A run of 2,000 rows, 125 reads decoded: 11 reads a code; 11 codes
+    // cost 121, 12 cost 132.
+    assert!(searched(11, 500..2_500, 2_000, pass));
+    assert!(!searched(12, 500..2_500, 2_000, pass));
+    let range = Question::MemorySearch {
+        codes: None,
+        window_rows: 3_000,
+        column_rows: 3_000,
+        selected: 1,
+        declined: pass,
+    };
+    assert_eq!(decide(range), Pick::Lookup);
+}
+
+/// Question 4 answers as the rule it replaces, for a set and a range and
+/// either decline, at every pair of values around each boundary and on
+/// samples past them.
+#[test]
+fn memory_search_matches_today() {
+    pairs_then_samples(4, 200_000, |facts| {
+        let &[codes, window_rows, column_rows, selected] = facts else {
+            unreachable!()
+        };
+        let (window_rows, column_rows, selected) =
+            (wide(window_rows), wide(column_rows), wide(selected));
+        for codes in [Some(wide(codes)), None] {
+            for declined in [Declined::Pass, Declined::Compare] {
+                let question = Question::MemorySearch {
+                    codes,
+                    window_rows,
+                    column_rows,
+                    selected,
+                    declined,
+                };
+                let want =
+                    today::searches_cost_less(codes, window_rows, column_rows, selected, declined);
+                assert_eq!(decide(question).is_lookup(), want, "{question:?}");
+            }
+        }
+    });
+}
+
 /// A fact as a `usize`, past `usize::MAX` saturated.
 fn wide(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
@@ -288,6 +363,8 @@ fn pairs_then_samples(n: usize, samples: usize, mut check: impl FnMut(&[u64])) {
 
 /// The rules the questions replace, as they read before the planner.
 mod today {
+    use super::Declined;
+
     // ── A served view (`query/served/keep.rs`) ──────────────────────────────
 
     /// What testing every row a served view covers costs whatever its rows, in
@@ -396,5 +473,53 @@ mod today {
         let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
         (!copy || cheaper_than_pass(lookups, per_pass, view))
             && lookups_cost_less(lookups, per_lookup, tested)
+    }
+
+    // ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
+
+    /// Rows a decode reads per selected row, at most, for a piece to be decoded
+    /// and compared rather than read row by row through the column's probe: one
+    /// probe read costs as much as decoding many rows, so ids sparser than this
+    /// are cheaper read in place.
+    const KEEP_DECODE_ROWS_PER_ID: usize = 16;
+
+    /// What one code of a set costs searched in the whole of a sorted column,
+    /// in probe reads, against a pass over an id list: the column's encoding
+    /// searched for its bounds
+    /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
+    /// whatever the column's length. On a BSBM-shaped base of 3.37 M rows, a
+    /// subject cost 0.29 to 0.33 µs searched so, where a pass over the 209,207
+    /// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
+    /// the pass's [`KEEP_DECODE_ROWS_PER_ID`] rows a read.
+    const WHOLE_COLUMN_SEARCH_READS: usize = 8;
+
+    /// Rows up to which a keep's row tests read row by row, one probe read a
+    /// row (`view/selection.rs`).
+    const SCATTERED_POINT_READ_MAX_ROWS: u64 = 256;
+
+    /// `keep_sorted_run`'s weighing of its search of a window of
+    /// `window_rows` rows, for a set of `codes` codes or a range (`None`).
+    pub(crate) fn searches_cost_less(
+        codes: Option<usize>,
+        window_rows: usize,
+        column_rows: usize,
+        selected: usize,
+        declined: Declined,
+    ) -> bool {
+        let Some(codes) = codes else {
+            return true;
+        };
+        let over_ids = window_rows == column_rows && selected < column_rows;
+        let per_code = match declined {
+            Declined::Pass if over_ids => WHOLE_COLUMN_SEARCH_READS,
+            _ => window_rows.max(1).ilog2() as usize + 1,
+        };
+        let searches = codes.saturating_mul(per_code);
+        let pass = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
+            selected
+        } else {
+            selected / KEEP_DECODE_ROWS_PER_ID
+        };
+        searches < pass
     }
 }

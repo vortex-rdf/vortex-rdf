@@ -17,7 +17,7 @@
 //! keep on a view that locates its rows by binary search searches through one
 //! handle, whichever backend holds the column ([`SortedColumn`]), and every
 //! rule that weighs a lookup against the pass, or a located run's listing
-//! against its test, is in `cost.rs`.
+//! against its test, is in `cost.rs` or the keep planner (`query/planner`).
 //! A [`Probe`](crate::Probe)'s keeps are applied to the located run of its
 //! pattern where one answers it (`query/located/keep.rs`), through the
 //! run's own columns.

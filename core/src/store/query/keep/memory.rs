@@ -19,7 +19,6 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::SortedProbe;
 
-use super::cost::{Declined, KEEP_DECODE_ROWS_PER_ID, searches_cost_less};
 use super::zones::{compare_narrowed_by_zones, keep_zone_set};
 use super::{Keep, KeepTest, SortedColumn};
 use crate::debug;
@@ -27,6 +26,8 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
+use crate::store::query::planner::rates::KEEP_DECODE_ROWS_PER_ID;
+use crate::store::query::planner::{Declined, Question, decide};
 use crate::store::resident::cached_code_primitive;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
 use crate::store::scan::residual::extend_rows;
@@ -327,7 +328,7 @@ impl VortexRdfStore {
     /// over an id list, as the file backend locates a subject keep. The runs
     /// are intersected with the selection. `None` declines to what
     /// `declined` says: any other selection, or a set whose searches cost
-    /// more than that ([`searches_cost_less`]).
+    /// more than that ([`Question::MemorySearch`]).
     async fn keep_sorted_run(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
@@ -342,7 +343,17 @@ impl VortexRdfStore {
         else {
             return Ok(None);
         };
-        if !searches_cost_less(keep, &window, base.len(), selected, declined) {
+        let search = Question::MemorySearch {
+            codes: match keep {
+                Keep::Set(codes) => Some(codes.len()),
+                Keep::Range(..) => None,
+            },
+            window_rows: window.len(),
+            column_rows: base.len(),
+            selected,
+            declined,
+        };
+        if !decide(search).is_lookup() {
             return Ok(None);
         }
         let Some(probe) = probes.by_name(base, column.name()).flatten() else {

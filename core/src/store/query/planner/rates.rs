@@ -72,3 +72,21 @@ pub(crate) const LOCATED_TEST_ROWS: u64 = 64;
 /// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
 /// the general match's on file, but a 64-row window half of it.
 pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
+
+// ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
+
+/// Rows a decode reads per selected row, at most, for a piece to be decoded
+/// and compared rather than read row by row through the column's probe: one
+/// probe read costs as much as decoding many rows, so ids sparser than this
+/// are cheaper read in place.
+pub(crate) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
+
+/// What one code of a set costs searched in the whole of a sorted column,
+/// in probe reads, against a pass over an id list: the column's encoding
+/// searched for its bounds
+/// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
+/// whatever the column's length. On a BSBM-shaped base of 3.37 M rows, a
+/// subject cost 0.29 to 0.33 µs searched so, where a pass over the 209,207
+/// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
+/// the pass's [`KEEP_DECODE_ROWS_PER_ID`] rows a read.
+pub(crate) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
