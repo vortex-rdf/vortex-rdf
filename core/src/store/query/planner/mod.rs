@@ -17,6 +17,8 @@ use rates::{
     LOCATED_TEST_ROWS, PASS_FIXED_ROWS, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
     WHOLE_COLUMN_SEARCH_READS,
 };
+#[cfg(feature = "file-io")]
+use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
 
 /// What [`decide`] picks for a [`Question`]: the side its rule prices as
 /// the lookup, or the pass that lookup is weighed against. Each question
@@ -114,6 +116,18 @@ pub(crate) enum Question {
         selected: usize,
         declined: Declined,
     },
+    /// Whether a set of `codes` codes on the subject column of a file sorted
+    /// by subject is located code by code over a selection of `rows` rows
+    /// rather than streamed (`query/keep/file.rs`). `Lookup` locates, `Pass`
+    /// streams. Priced by [`set_is_located`].
+    #[cfg(feature = "file-io")]
+    FileLocate { codes: usize, rows: usize },
+    /// Whether a file's keep tests its `selected` rows by point reads at
+    /// them rather than a pass over the splits holding them
+    /// (`query/keep/file.rs`): up to [`POINT_KEEP_MAX_ROWS`] rows. `Lookup`
+    /// reads points, `Pass` passes.
+    #[cfg(feature = "file-io")]
+    FilePoints { selected: usize },
 }
 
 impl Question {
@@ -127,6 +141,10 @@ impl Question {
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
             Self::MemorySearch { .. } => "MemorySearch",
+            #[cfg(feature = "file-io")]
+            Self::FileLocate { .. } => "FileLocate",
+            #[cfg(feature = "file-io")]
+            Self::FilePoints { .. } => "FilePoints",
         }
     }
 }
@@ -161,6 +179,10 @@ pub(crate) fn decide(question: Question) -> Pick {
             selected,
             declined,
         } => searches_cost_less(codes, window_rows, column_rows, selected, declined),
+        #[cfg(feature = "file-io")]
+        Question::FileLocate { codes, rows } => set_is_located(codes, rows),
+        #[cfg(feature = "file-io")]
+        Question::FilePoints { selected } => selected <= POINT_KEEP_MAX_ROWS,
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
     observe!(Planned { question, pick });
@@ -270,4 +292,15 @@ fn searches_cost_less(
         selected / KEEP_DECODE_ROWS_PER_ID
     };
     searches < pass
+}
+
+// ── On file (`query/keep/file.rs`) ──────────────────────────────────────
+
+/// Whether a set of `codes` codes on the subject column is looked up code by
+/// code over a selection of `rows` rows rather than streamed: while it has at
+/// most one code per [`LOCATED_SET_ROWS_PER_CODE`] rows, rounded up, so at
+/// least one code over any non-empty selection.
+#[cfg(feature = "file-io")]
+fn set_is_located(codes: usize, rows: usize) -> bool {
+    codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
 }

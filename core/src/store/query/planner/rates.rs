@@ -90,3 +90,19 @@ pub(crate) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 /// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
 /// the pass's [`KEEP_DECODE_ROWS_PER_ID`] rows a read.
 pub(crate) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
+
+// ── On file (`query/keep/file.rs`) ──────────────────────────────────────
+
+/// The selected rows one code of a subject set keep is worth when choosing
+/// between looking the set up and streaming the column: a lookup costs two
+/// binary searches over the mapped chunk metadata per code, whatever the
+/// selection, the stream a little per selected row plus a fixed scan, and the
+/// two meet near this many rows per code.
+#[cfg(feature = "file-io")]
+pub(crate) const LOCATED_SET_ROWS_PER_CODE: usize = 16;
+
+/// The most selected rows a keep tests by point reads at the rows rather
+/// than a pass over the splits holding them
+/// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
+#[cfg(feature = "file-io")]
+pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;

@@ -4,13 +4,13 @@
 //! any the location declines, is one pass over the view's splits: the
 //! pending filter, then the column read at the rows it left and tested.
 
-use super::cost::{POINT_KEEP_MAX_ROWS, set_is_located};
 use super::zones::keep_zone_set;
 use super::{Keep, SortedColumn};
 use crate::debug;
 use crate::error::Result;
 use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
+use crate::store::query::planner::{Question, decide};
 use crate::store::scan::file_keeps::KeptColumn;
 use crate::store::scan::residual::asks_statistics;
 use crate::store::scan::{file_keeps, file_reads, subject_runs};
@@ -185,7 +185,7 @@ impl VortexRdfStore {
         keep: &Keep,
         selected: usize,
     ) -> Result<Option<Vec<crate::store::schema::RowId>>> {
-        if selected > POINT_KEEP_MAX_ROWS {
+        if !decide(Question::FilePoints { selected }).is_lookup() {
             return Ok(None);
         }
         let ids: vortex_buffer::Buffer<crate::store::schema::RowId> = match selection {
@@ -207,7 +207,7 @@ impl VortexRdfStore {
     ///
     /// `None` declines to the stream: the file is not sorted by `s`, a chunk
     /// has no probe, or the set is too large to look up code by code (see
-    /// [`set_is_located`]).
+    /// [`Question::FileLocate`]).
     #[cfg(feature = "file-io")]
     async fn keep_located(
         file: &NativeStoreFile,
@@ -219,7 +219,13 @@ impl VortexRdfStore {
             Keep::Range(lo, hi) => subject_runs::locate_subject_code_range(file, *lo..*hi)
                 .await?
                 .map(|run| selection.clone().intersect_range(run)),
-            Keep::Set(codes) if set_is_located(codes.len(), selection.len(row_count)) => {
+            Keep::Set(codes)
+                if decide(Question::FileLocate {
+                    codes: codes.len(),
+                    rows: selection.len(row_count),
+                })
+                .is_lookup() =>
+            {
                 let Some(chunks) = subject_runs::sorted_subject_chunks(file) else {
                     return Ok(None);
                 };

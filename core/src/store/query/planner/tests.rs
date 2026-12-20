@@ -298,6 +298,59 @@ fn memory_search_matches_today() {
     });
 }
 
+/// A set is looked up while it has at most one code per sixteen rows of
+/// the selection, rounded up.
+#[cfg(feature = "file-io")]
+#[test]
+fn located_sets_are_bounded_by_the_selection() {
+    let located = |codes, rows| decide(Question::FileLocate { codes, rows }).is_lookup();
+    assert!(located(1, 1));
+    assert!(located(1, 16));
+    assert!(!located(2, 16));
+    assert!(located(2, 17));
+    assert!(located(500_000, 8_000_000));
+    assert!(!located(500_001, 8_000_000));
+    assert!(!located(1, 0));
+}
+
+/// A keep reads the rows it tests point by point up to 4,096 of them.
+#[cfg(feature = "file-io")]
+#[test]
+fn point_reads_take_at_most_4096_rows() {
+    assert_eq!(decide(Question::FilePoints { selected: 0 }), Pick::Lookup);
+    assert_eq!(
+        decide(Question::FilePoints { selected: 4_096 }),
+        Pick::Lookup
+    );
+    assert_eq!(decide(Question::FilePoints { selected: 4_097 }), Pick::Pass);
+}
+
+/// Questions 5 and 6 answer as the rules they replace, at every value and
+/// pair of values around each boundary.
+#[cfg(feature = "file-io")]
+#[test]
+fn file_questions_match_today() {
+    let values = values();
+    for &a in &values {
+        let selected = wide(a);
+        let points = decide(Question::FilePoints { selected });
+        assert_eq!(
+            points.is_lookup(),
+            selected <= today::POINT_KEEP_MAX_ROWS,
+            "points {selected}"
+        );
+        for &b in &values {
+            let (codes, rows) = (wide(a), wide(b));
+            let locate = decide(Question::FileLocate { codes, rows });
+            assert_eq!(
+                locate.is_lookup(),
+                today::set_is_located(codes, rows),
+                "locate {codes} {rows}"
+            );
+        }
+    }
+}
+
 /// A fact as a `usize`, past `usize::MAX` saturated.
 fn wide(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
@@ -522,4 +575,29 @@ mod today {
         };
         searches < pass
     }
+
+    // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
+
+    /// The selected rows one code of a subject set keep is worth when choosing
+    /// between looking the set up and streaming the column: a lookup costs two
+    /// binary searches over the mapped chunk metadata per code, whatever the
+    /// selection, the stream a little per selected row plus a fixed scan, and the
+    /// two meet near this many rows per code.
+    #[cfg(feature = "file-io")]
+    const LOCATED_SET_ROWS_PER_CODE: usize = 16;
+
+    /// Whether a set of `codes` codes on the subject column is looked up code by
+    /// code over a selection of `rows` rows rather than streamed: while it has at
+    /// most one code per [`LOCATED_SET_ROWS_PER_CODE`] rows, rounded up, so at
+    /// least one code over any non-empty selection.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn set_is_located(codes: usize, rows: usize) -> bool {
+        codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
+    }
+
+    /// The most selected rows a keep tests by point reads at the rows rather
+    /// than a pass over the splits holding them
+    /// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
+    #[cfg(feature = "file-io")]
+    pub(crate) const POINT_KEEP_MAX_ROWS: usize = 4096;
 }

@@ -1,34 +1,8 @@
-//! When a keep looks its rows up, or lists them, instead of testing every
-//! row the view or run selects: the rules that weigh a lookup or a listing
-//! against that pass, on file and on a reference run, with the constants
-//! behind each (those of a served view, a located run and a search in
-//! memory are the keep planner's, `query/planner`). Each rule comes from its
-//! own measurement, so the constants are not interchangeable.
-
-// ── On file (`file.rs`) ─────────────────────────────────────────────────
-
-/// The selected rows one code of a subject set keep is worth when choosing
-/// between looking the set up and streaming the column: a lookup costs two
-/// binary searches over the mapped chunk metadata per code, whatever the
-/// selection, the stream a little per selected row plus a fixed scan, and the
-/// two meet near this many rows per code.
-#[cfg(feature = "file-io")]
-const LOCATED_SET_ROWS_PER_CODE: usize = 16;
-
-/// Whether a set of `codes` codes on the subject column is looked up code by
-/// code over a selection of `rows` rows rather than streamed: while it has at
-/// most one code per [`LOCATED_SET_ROWS_PER_CODE`] rows, rounded up, so at
-/// least one code over any non-empty selection.
-#[cfg(feature = "file-io")]
-pub(super) fn set_is_located(codes: usize, rows: usize) -> bool {
-    codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
-}
-
-/// The most selected rows a keep tests by point reads at the rows rather
-/// than a pass over the splits holding them
-/// ([`kept_point_ids`](crate::store::scan::file_reads::kept_point_ids)).
-#[cfg(feature = "file-io")]
-pub(super) const POINT_KEEP_MAX_ROWS: usize = 4096;
+//! When a set keep lists its rows on a reference run instead of the run's
+//! test: the rules that weigh that listing against the test, with the
+//! constants behind them (every rule that weighs a lookup against a pass is
+//! the keep planner's, `query/planner`). Each rule comes from its own
+//! measurement, so the constants are not interchangeable.
 
 // ── A reference run's set, listed (`query/located/listed.rs`) ───────────
 
@@ -192,19 +166,5 @@ mod tests {
         assert!(relisting_pays(61, Some(65), 4_425, 100_000));
         assert!(!relisting_pays(61, Some(65), 5_000, 5_520));
         assert!(relisting_pays(61, Some(65), 5_000, 5_521));
-    }
-
-    /// A set is looked up while it has at most one code per sixteen rows of
-    /// the selection, rounded up.
-    #[cfg(feature = "file-io")]
-    #[test]
-    fn located_sets_are_bounded_by_the_selection() {
-        assert!(set_is_located(1, 1));
-        assert!(set_is_located(1, 16));
-        assert!(!set_is_located(2, 16));
-        assert!(set_is_located(2, 17));
-        assert!(set_is_located(500_000, 8_000_000));
-        assert!(!set_is_located(500_001, 8_000_000));
-        assert!(!set_is_located(1, 0));
     }
 }
