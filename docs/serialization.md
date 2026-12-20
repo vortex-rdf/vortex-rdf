@@ -12,8 +12,8 @@ native container. What the resulting file looks like on disk is the subject of
 ## 1. What a build produces
 
 Every build path — whichever binding it starts from and whichever pipeline it
-runs — ends in the same three parts, and every destination consumes exactly
-those parts:
+runs — ends in the same parts, and every destination consumes exactly those
+parts:
 
 ```mermaid
 flowchart LR
@@ -22,9 +22,11 @@ flowchart LR
     C --> D["primary quad rows<br/>one struct per chunk"]
     C --> E["index components<br/>one sorted table per family"]
     C --> F["term dictionary<br/>(Dictionary layout only)"]
+    C --> K["predicate counts<br/>(Dictionary layout only)"]
     D --> G{"destination"}
     E --> G
     F --> G
+    K --> G
     G -- "from_built" --> H["in-memory VortexRdfStore"]
     G -- "write_store" --> I[".vortex file, or the same<br/>bytes from to_bytes"]
 ```
@@ -34,16 +36,19 @@ flowchart LR
 | Primary quad rows | one `StructArray` in the store's compressed-resident form ([§10](#10-adopting-a-build-in-memory)) | the transparent `quad-source` child of the store root |
 | Index components | `IndexComponent`s held beside the base | one auxiliary child per family (`index:posg`, `index:ref-o`, …) |
 | Term dictionary | a `TermDictionary` inside the resolved layout | the required `dictionary` child |
+| Predicate counts | `PredicateStats` beside the base, shared by every view | the optional `stats:predicates` child, last ([file-format.md §3.2](file-format.md#32-the-predicate-counts)) |
 
 A builder hands these back in one of two shapes
-([`BuiltArray`](../core/src/store/builders/mod.rs#L131) and the crate-private
-[`BuiltStream`](../core/src/store/builders/mod.rs#L145)):
+([`BuiltArray`](../core/src/store/builders/mod.rs#L132) and the crate-private
+[`BuiltStream`](../core/src/store/builders/mod.rs#L151)):
 
 - **`BuiltArray`** — everything materialized: the quad array, the components,
-  the dictionary. What `VortexRdfStore::from_built` adopts.
+  the dictionary, the predicate counts. What `VortexRdfStore::from_built`
+  adopts.
 - **`BuiltStream`** — the schema dtype, a *lazy* stream of primary chunks, the
-  components as writable sources, the dictionary, and the `quads_sorted`
-  provenance the writer records. What the container writer drives.
+  components as writable sources, the dictionary, the predicate counts (an
+  out-of-core build's ready once its chunk stream has been read), and the
+  `quads_sorted` provenance the writer records. What the container writer drives.
 
 ---
 
@@ -52,10 +57,10 @@ A builder hands these back in one of two shapes
 | Surface | Call | Pipeline | Produces |
 |---|---|---|---|
 | CLI | `vortex-rdf-cli serialize -i in.ttl -o out.vortex [--layout <default\|typed-object\|dictionary>] [--indexes secondary-by-copy] [--indexes secondary-by-reference] [-f <format>]` (`--layout` defaults to `dictionary`; [`SerializeArgs`](../cli/src/main.rs#L33)) | out-of-core | file |
-| Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write.rs#L160) / [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L54) | out-of-core | file / any `VortexWrite` |
-| Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L67), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L74) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L113) to name the builder | either | in-memory store |
-| Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L110) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
-| Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L271) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
+| Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write.rs#L163) / [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L54) | out-of-core | file / any `VortexWrite` |
+| Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L75) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
+| Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L120) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
+| Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L292) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
@@ -164,21 +169,23 @@ flowchart TD
     B2 --> B4["remap every quad's codes to ranks,<br/>sort the 32-byte rows, drop repeats"]
     B4 --> B5["build_array(codes): four u64 columns,<br/>s stamped IsSorted"]
     B4 --> B6["build the index components<br/>from the ranked code rows"]
+    B4 --> B7["count each predicate's quads,<br/>distinct subjects and objects"]
 
     A3 --> R["BuiltArray"]
     A4 --> R
     B3 --> R
     B5 --> R
     B6 --> R
+    B7 --> R
 ```
 
 **String layouts.** The stream is drained into a `Vec<RawQuad>`, sorted, stripped
 of its adjacent repeats, and built into one struct of primary columns through
-[`build_struct_array`](../core/src/store/builders/mod.rs#L266); the requested
+[`build_struct_array`](../core/src/store/builders/mod.rs#L332); the requested
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
-([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L178)):
+([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L180)):
 each distinct term is held once (a `Box<str>`-keyed map under hashbrown's
 default hasher, seeded per map, so input crafted to collide under one fixed
 hash cannot make the ingest quadratic), and each quad is kept as four
@@ -188,8 +195,13 @@ which *is* the dictionary code — and sorts the coded rows. Because codes are
 lexicographic ranks, sorting `[u64; 4]` rows is the same order as sorting the
 term strings, so the sort moves 32-byte rows instead of four-string structs;
 equal rows are then adjacent and the repeats are dropped, since equal codes are
-equal terms.
-[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L109) is
+equal terms. The predicate counts come from the same sorted rows
+([`of_sorted_codes`](../core/src/store/predicate_counts.rs#L55)): a
+predicate's quads and its distinct subjects, a new `(s, p)` pair starting
+each, as the rows pass in order, and its distinct objects from its `(p, o)`
+pairs, sorted and stripped of repeats apart. The string layouts count
+nothing.
+[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L111) is
 the push-based form of the same ingest, for callers that produce quads one at a
 time (the wasm array path). Its `push_quad` takes a borrowed `oxrdf` quad and
 spells each term into one buffer it reuses, so a term already interned is
@@ -199,7 +211,7 @@ looked up without a copy and only a new term is copied in.
 
 ## 6. Pipeline B — sorted out of core
 
-[`SortedStreamBuilder`](../core/src/store/builders/sorted_stream.rs#L71) is an
+[`SortedStreamBuilder`](../core/src/store/builders/sorted_stream.rs#L72) is an
 external merge sort over term ids that keeps its working memory within a
 budget ([§6.1](#61-the-memory-budget)), 1 GiB unless `VORTEX_RDF_BUILD_MEMORY`
 says otherwise. The spill holds each quad once, as 16 bytes. The dataset's
@@ -235,7 +247,7 @@ flowchart TD
 ([`TermInterner`](../core/src/store/builders/interner.rs#L52)): each distinct
 term is held once under a provisional `u32` id, in arrival order, and a quad is
 kept as its four ids. The buffer holds up to
-[`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L59) (1,048,576) quads,
+[`DEFAULT_RUN_ROWS`](../core/src/store/builders/mod.rs#L60) (1,048,576) quads,
 16 bytes each; a buffer that would overflow is sorted in its terms' order,
 deduplicated and spilled as one run
 ([`QuadSpiller`](../core/src/store/builders/runs/quads.rs#L48)). Where its terms
@@ -285,7 +297,7 @@ rank's code its position, each term copied into its window and freed as the
 windows fill, so the terms are never held twice; the string layouts keep the
 sorted terms to spell the ranks back from. From here on a rank is a `u64` in memory, and the freeze fixes how many
 bytes every spill record that stores one gives it
-([`RankWidth`](../core/src/store/builders/runs/mod.rs#L92)): four while every
+([`RankWidth`](../core/src/store/builders/runs/mod.rs#L101)): four while every
 rank fits a `u32` (at most 2^32 terms), eight past that. The index families'
 entries hold their ranks at that width in memory too
 ([`EntryRank`](../core/src/store/builders/runs/entries.rs#L30)), so their
@@ -346,10 +358,10 @@ same way, are unique because their row ids are: none equals the one before
 it.
 
 **Fan-in.** A merge reads at most
-[`DEFAULT_FAN_IN`](../core/src/store/builders/mod.rs#L67) (128) runs at once,
+[`DEFAULT_FAN_IN`](../core/src/store/builders/mod.rs#L68) (128) runs at once,
 so a build holds at most 128 runs open for reading, whatever its size, well
 under the common open-file limits. A build that spilled more pre-merges first
-([`pre_merge`](../core/src/store/builders/runs/mod.rs#L377)): each pass merges
+([`pre_merge`](../core/src/store/builders/runs/mod.rs#L386)): each pass merges
 the oldest runs into one, 128 or just enough to leave 128, and deletes them.
 The quad runs pass right after the freeze
 ([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), into
@@ -364,13 +376,13 @@ size) pays nothing; one of 128² runs (about 17 billion quads) passes over its
 quads once more.
 
 **Phase 3 — emission.** Without indexes the merge is lazy
-([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L321)):
+([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L327)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
 ([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
 under the string layouts, as their terms again, from the sorted terms or the
 block store
-([`build_struct_array`](../core/src/store/builders/mod.rs#L266)). With indexes a
+([`build_struct_array`](../core/src/store/builders/mod.rs#L332)). With indexes a
 first merge runs to completion
 ([`merge_feeding_indexes`](../core/src/store/builders/stream_indexes.rs#L165)):
 row ids are only known as the merge assigns them, and an index child is a
@@ -392,6 +404,22 @@ written a second time. A family's merger opens at its child's first pull, and
 the writer writes the children one at a time after the quad table, so no two
 merges read at once.
 
+**Predicate counts.** A Dictionary build counts each predicate as its
+primary chunks pass ([`ChunkTally`](../core/src/store/builders/predicate_tally.rs#L27)):
+the merge they come off yields every quad once, in `(s, p, o, g)` order, so
+a predicate's quads count as they pass and its distinct subjects as its
+`(s, p)` pair changes, the pair carried from one chunk to the next. Its
+distinct objects are its distinct `(p, o)` pairs, which that order
+scatters: each quad's pair is buffered, and a full buffer is sorted and
+stripped of its repeats, then spilled as a run (`pairs_run_N.bin`) only
+when that left it more than half full
+([`PairSpiller`](../core/src/store/builders/runs/pairs.rs#L19)), so pairs
+that repeat, as `rdf:type`'s objects do, mostly stay in memory. The writer
+opens the counts child last ([§9](#9-writing-the-container)), after the
+quad table has taken every chunk: the pair runs then merge, those past 128
+pre-merged first, each distinct pair once, and a predicate's objects number
+as its pairs do.
+
 **Spill files** are fixed-width little-endian records, but for the terms and
 the dictionary
 ([`runs`](../core/src/store/builders/runs/mod.rs)), in a per-build run
@@ -405,6 +433,8 @@ directory, removed when the stream is dropped:
 | `idx_o_…`, `idx_p_…` | the run's first row id, `u64` | value rank, graph rank (the row's graph, for the Dictionary children's `g`), row offset `u32`: 12 bytes, or 20 with eight-byte ranks |
 | `idx_posg_…`, `idx_ospg_…` | the run's first row id, `u64` | four ranks, row offset `u32`: 20 bytes, or 36 with eight-byte ranks |
 | `idx_…_merged_N.bin` (a pre-merge's) | none | the family's ranks, row id `u64`: 16 or 24 bytes, or 24 or 40 with eight-byte ranks |
+| `pairs_run_N.bin` | none | a predicate's rank and an object's rank: 8 bytes, or 16 with eight-byte ranks; a run's pairs sorted, each once |
+| `pairs_merged_N.bin` (a pre-merge's) | none | the same |
 | `terms_N.bin` | none | a batch's distinct terms in byte order: length `u32`, then the term's bytes |
 | `rank_of_N.bin` | none | per id of the batch, its term's rank in the batch: `u32` |
 | `terms_merged_N.bin` (a pre-merge's) | none | length `u32`, the term's bytes, its batch `u32`, its rank there `u32` |
@@ -419,6 +449,9 @@ The spill peaks at the end of the first merge, when the quad runs and every
 index run exist at once: 16 bytes a quad, plus 24 for the reference index and
 40 for the copy index (32, 40 and 72 with eight-byte ranks; plus 8 bytes a
 run).
+A Dictionary build's pair runs join them as the primary chunks pass: at
+most 8 bytes a quad (16 with eight-byte ranks), less as pairs repeat, so its
+spill peaks once the last chunk has passed.
 A build of more than 128 runs adds to that: a pre-merge pass keeps its new run
 beside its inputs until it ends, up to 128 runs' worth, and a pre-merged run
 holds a quad in 32 bytes with eight-byte ranks and an entry in 4 bytes more,
@@ -442,7 +475,7 @@ writer), or one whose file name would make the directory's name longer than
 this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L115)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
-[`quads_stream_to_vortex_file`](../core/src/io/write.rs#L160) and so the CLI
+[`quads_stream_to_vortex_file`](../core/src/io/write.rs#L163) and so the CLI
 and Python's `serialize_rdf`, passes the directory of its temp file: beside
 the file it writes or replaces, links followed, on the volume that takes the
 store), then the OS temp dir (a build with no output
@@ -458,7 +491,7 @@ merge opens up to 128 runs at once and suggests raising the open-file limit
 ### 6.1 The memory budget
 
 A build reads its budget once, when it starts, from `VORTEX_RDF_BUILD_MEMORY`
-([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L32)): a whole
+([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L33)): a whole
 number of bytes, optionally followed by a binary multiple, `K`, `M`, `G` or
 `T` in any case (`1G`, `512M`, `1073741824`); unset, 1 GiB. A value that is
 not a byte count (`1.5G`, `1GiB`, an empty string, a count past `u64::MAX`)
@@ -468,16 +501,17 @@ error names. Both are reported before any input is read. The budget is per
 build: two builds running at once, two threads of one Python process or two
 CLI processes, take a budget each.
 
-The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L159))
+The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L164))
 into a *reserve* for what does not grow with its distinct terms, and the
 *term share* left beside it, which bounds one batch of terms
-([`term_share`](../core/src/store/builders/budget.rs#L227)). The reserve's
+([`term_share`](../core/src/store/builders/budget.rs#L232)). The reserve's
 parts are each estimated at their fullest:
 
 | Part | Bytes |
 |---|---|
 | the quad spiller's buffer | 1,048,576 quads × 16 bytes, and 2 bytes a quad for the ids its sort ranks: 18 MiB |
 | each requested index family's two spillers | 1,048,576 entries each at eight-byte ranks: 48 MiB for the reference index, 80 MiB for the copy index |
+| the predicate counts' pair buffer (Dictionary) | 1,048,576 pairs × 16 bytes: 16 MiB |
 | the merges' read buffers | 128 runs × 8 KiB, twice: 2 MiB |
 | the FSST training sample | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
 | the terms being written | one dictionary window, 16 MiB (Dictionary), or the block store's cache, 8 MiB (string layouts) |
@@ -485,7 +519,7 @@ parts are each estimated at their fullest:
 | the writer's share | an eighth of the budget |
 
 The writer's share sets how many chunks each of the writer's column pipelines
-compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L246)):
+compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L251)):
 the share split across the widest table's columns, 2 MiB of each column's
 for its buffered output and 4 MiB for each chunk in compression, at least
 one chunk and at most one a core. At the default budget a four-column table
@@ -499,7 +533,7 @@ its reserve, the writer's share growing with the budget:
 
 | Build | none | `SecondaryByReference` | `SecondaryByCopy` | both |
 |---|---|---|---|---|
-| `Dictionary` | 155 MiB | 210 MiB | 246 MiB | 301 MiB |
+| `Dictionary` | 173 MiB | 228 MiB | 265 MiB | 320 MiB |
 | `Default` | 299 MiB | 354 MiB | 391 MiB | 446 MiB |
 | `TypedObject` | 425 MiB | 480 MiB | 516 MiB | 571 MiB |
 
@@ -532,16 +566,23 @@ What the budget does not hold:
   batch, and 32 bytes of counts a batch beside them: past 2,048 batches they
   grow by 544 bytes a batch. The term share they come out of holds them up
   to its least, 64 MiB: over 120,000 batches.
+- **Distinct predicates.** A Dictionary build counts each predicate in a
+  hash table until its counts are written: 32 bytes a predicate and the
+  table's slack, at most about 110 bytes a predicate while the table grows.
+  That is a few kilobytes for most datasets, and about 110 MB for a million
+  predicates, as a container of a million members spells (`rdf:_1`,
+  `rdf:_2`, …).
 - **The process and its allocator.** The budget bounds what the build
   allocates, not the process's resident memory: the process's code and
   runtime are outside it, and an allocator keeps freed memory a while before
   it gives it back. Measured with the release CLI on a build of 4M distinct
-  terms, the peak resident memory took 59 to 71% of a 256 MiB budget under
-  the Dictionary layout, and 105 to 121% of its 155 MiB floor; under the
+  terms, before the predicate counts joined the build, the peak resident
+  memory took 59 to 71% of a 256 MiB budget under the Dictionary layout,
+  and 105 to 121% of 155 MiB, its floor then; under the
   Default layout at its 299 MiB floor it took 113 to 119%, the CLI's
   allocator, mimalloc, holding freed buffers through its purge delay. Under
   glibc's allocator the same builds took 92 to 98% and 93 to 103% of those
-  floors, and `MIMALLOC_PURGE_DELAY=0` brought the Default build to 57 to
+  budgets, and `MIMALLOC_PURGE_DELAY=0` brought the Default build to 57 to
   62%, in about the same wall time and 7% more CPU time.
 
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
@@ -639,7 +680,7 @@ Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
 ([file-format.md §6](file-format.md#6-the-index-children)).
 
-**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L292)) each
+**In memory** ([`build_components`](../core/src/store/builders/mod.rs#L358)) each
 family is a permutation of the complete sorted dataset: sort the row ids by the
 family's comparator ([`CopyFamily::cmp_quads`](../core/src/store/indexes/copy.rs#L145),
 or the code tuple under Dictionary), then gather the columns through that
@@ -670,9 +711,11 @@ flowchart TD
     S --> C["each component → one auxiliary child,<br/>written after the quad table, one at a time"]
     C --> C1["index children: the same default strategy"]
     C --> C2["dictionary: its own strategy —<br/>every FSST window written verbatim as one flat leaf,<br/>one zone per window"]
+    C --> C3["predicate counts: the default strategy,<br/>one chunk, taken when the child opens"]
     Q --> R["root layout vortex-rdf.store.v2<br/>metadata: quads_sorted + component inventory"]
     C1 --> R
     C2 --> R
+    C3 --> R
     R --> F["Vortex footer, postscript, end-of-file marker"]
 ```
 
@@ -704,7 +747,7 @@ flowchart TD
 - **Concurrency.** Vortex's pipeline compresses, and aggregates zone
   statistics for, a chunk a core at once in each column. A build's write
   compresses as many as its memory budget allows instead
-  ([`write_concurrency`](../core/src/store/builders/budget.rs#L246),
+  ([`write_concurrency`](../core/src/store/builders/budget.rs#L251),
   [§6.1](#61-the-memory-budget)), its every column but the id columns
   taking the stock pipeline at that concurrency
   ([`string_column_strategy`](../core/src/io/container/sources.rs#L389)), so
@@ -727,6 +770,10 @@ flowchart TD
   the windows are uniform. The leaves are the windows a file-backed dictionary
   reads, and the zone table its window bounds
   ([file-format.md §5](file-format.md#5-the-dictionary-child)).
+- **The predicate counts** take the index children's strategy: one chunk, a
+  row per predicate, which the child's source takes when the writer opens
+  it, after the quad table, whose chunks an out-of-core build counts as the
+  writer reads them ([§6](#6-pipeline-b--sorted-out-of-core)).
 - **Ordering.** The quad stream owns the first sequence subtree and each
   component an ordered sibling subtree, so the quad table's segments land ahead
   of every component's, in inventory order; the descriptors and `quads_sorted`
@@ -735,9 +782,10 @@ flowchart TD
   each component in turn, its source opened only then. A component's segments
   therefore never wait in the sink for an earlier child's, so the writer holds
   at most one child's compression in flight, and an out-of-core build's index
-  merger opens its run files only after the quad merge has closed its own.
+  merger opens its run files only after the quad merge has closed its own,
+  as its pair merge does.
 - **Provenance.** `quads_sorted` is read off the primary's own `s` stamp when a
-  store re-serializes ([`into_stream`](../core/src/store/persist/serialize.rs#L25)) and is
+  store re-serializes ([`into_stream`](../core/src/store/persist/serialize.rs#L27)) and is
   `true` by construction for a builder's stream. Every index child's descriptor
   says `sorted: true`: an index child is in its key order by definition.
 
@@ -747,7 +795,7 @@ a builder's chunk stream (files; a file is written through a
 into place, so a failed write leaves no partial file and the previous store
 untouched, and on Unix a store that has the old file mapped keeps reading
 it), or a store's split parts as one chunk
-([`into_stream`](../core/src/store/persist/serialize.rs#L25): `to_bytes`, the
+([`into_stream`](../core/src/store/persist/serialize.rs#L27): `to_bytes`, the
 bindings' exchange bytes). On the wire the two are the same container.
 
 **Replacing a file.** [`PendingStore`](../core/src/io/pending.rs#L63) is the one
@@ -792,9 +840,9 @@ inode stays alive for the mapping.
 ## 10. Adopting a build in memory
 
 A build that is queried in place, without a file, skips the writer:
-[`from_built`](../core/src/store/construct.rs#L113) turns a `BuiltArray` into the
+[`from_built`](../core/src/store/construct.rs#L114) turns a `BuiltArray` into the
 store's *compressed-resident* form (through
-[`adopt`](../core/src/store/construct.rs#L126), the step it shares with
+[`adopt`](../core/src/store/construct.rs#L127), the step it shares with
 `from_parts`):
 
 - every non-nullable `u64` code child and row-id child of the base and of
@@ -834,7 +882,7 @@ store's *compressed-resident* form (through
   folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L238)), the
   whole-column level a residual asks first.
 
-The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L96)
+The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L97)
 (crate-private; `from_file_in_memory` calls it), takes a store's split parts:
 it keeps each integer child's existing encoding wherever a probe binds it and
 decodes only the ones that decline. Its zone maps are the file's own zone
@@ -858,8 +906,9 @@ tree keeps its own until it is retired.
 ## 11. Writing a store back: serialization and export
 
 A store never changes once built or opened, so writing it back never rebuilds
-anything: its rows, components and dictionary are already the three parts of
-[§1](#1-what-a-build-produces).
+its rows, components or dictionary: they are already parts of
+[§1](#1-what-a-build-produces). Only predicate counts a view does not hold
+are counted as it is written.
 
 ### 11.1 Serializing a store (`to_bytes`, `to_serializable_parts`)
 
@@ -869,13 +918,18 @@ copies the mapped bytes as they are: no row is read, no part built, no
 compression run, and the copy reads back as the file does, unknown children
 included. Any other store is written from its parts.
 
-[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L77) decides what a view's
+[`to_serializable_parts`](../core/src/store/persist/serialize.rs#L86) decides what a view's
 parts are:
 
-| The view is… | Rows | Components | Dictionary |
-|---|---|---|---|
-| unnarrowed | its base, as held | passed through; a file view lifts its index children | the store's own |
-| narrowed (a `match_pattern` result) | its selected rows only | none — its rows are renumbered | the store's own |
+| The view is… | Rows | Components | Dictionary | Predicate counts |
+|---|---|---|---|---|
+| unnarrowed | its base, as held | passed through; a file view lifts its index children | the store's own | the store's own; counted from its rows when it has none |
+| narrowed (a `match_pattern` result) | its selected rows only | none — its rows are renumbered | the store's own | counted from its rows |
+
+Only the Dictionary layout counts. Counting a view's rows
+([`of_rows`](../core/src/store/predicate_counts.rs#L88)) sorts their
+`(p, o)` pairs, and their `(p, s)` pairs too when the rows are out of
+`(s, p, o, g)` order.
 
 A store wanted with another index set is built again from its quads with
 that set.
@@ -914,6 +968,7 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | Builder contract, `BuiltArray`/`BuiltStream`, `build_struct_array`, `build_components` | [`core/src/store/builders/mod.rs`](../core/src/store/builders/mod.rs) |
 | In-memory sort | [`core/src/store/builders/sorted_in_memory.rs`](../core/src/store/builders/sorted_in_memory.rs) |
 | External merge sort, its spill runs and their merges, index spill mergers and their pull-based component source | [`core/src/store/builders/sorted_stream.rs`](../core/src/store/builders/sorted_stream.rs), [`interner.rs`](../core/src/store/builders/interner.rs), [`runs/mod.rs`](../core/src/store/builders/runs/mod.rs), [`runs/quads.rs`](../core/src/store/builders/runs/quads.rs), [`runs/entries.rs`](../core/src/store/builders/runs/entries.rs), [`stream_indexes.rs`](../core/src/store/builders/stream_indexes.rs), [`spill.rs`](../core/src/store/builders/spill.rs) |
+| Per-predicate counts, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
 | The build's memory budget, its batches of terms, their merge and the runs' rewrite, the string layouts' block store | [`core/src/store/builders/budget.rs`](../core/src/store/builders/budget.rs), [`batches/mod.rs`](../core/src/store/builders/batches/mod.rs), [`batches/term_merge.rs`](../core/src/store/builders/batches/term_merge.rs), [`batches/rewrite.rs`](../core/src/store/builders/batches/rewrite.rs), [`batches/blocks.rs`](../core/src/store/builders/batches/blocks.rs) |
 | Layout columns | [`core/src/store/layouts/default.rs`](../core/src/store/layouts/default.rs), [`typed_object.rs`](../core/src/store/layouts/typed_object.rs), [`dictionary/codec/mod.rs`](../core/src/store/layouts/dictionary/codec/mod.rs) |
 | Dictionary construction, interning, FSST training sample, windows built from sorted terms, spilled windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
