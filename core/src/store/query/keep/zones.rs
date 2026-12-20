@@ -57,11 +57,7 @@ pub(super) fn keep_zone_set(
     if !asks_statistics(rows) {
         return None;
     }
-    let check = ZoneCheck {
-        bit: 0,
-        codes: keep.zone_codes(),
-        zones: zones?,
-    };
+    let check = ZoneCheck::codes(0, keep.zone_codes(), zones?);
     let set = ZoneSet::new(vec![check], 0)?;
     Some(match zones_enabled() {
         true => set,

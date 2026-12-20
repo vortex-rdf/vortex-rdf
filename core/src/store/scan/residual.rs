@@ -95,11 +95,7 @@ pub(crate) fn ask_statistics(
     let mut zoned = Vec::new();
     for (field, value) in eqs {
         if let Some(check) = zone_check(&memory.zones, open.len(), field, &value) {
-            let settled = check
-                .zones
-                .column_bounds()
-                .and_then(|(min, max)| check.codes.on_bounds(min, max));
-            match settled {
+            match check.on_column_bounds() {
                 Some(false) => return Ok(Asked::Nothing),
                 Some(true) => continue,
                 None => zoned.push(check),
