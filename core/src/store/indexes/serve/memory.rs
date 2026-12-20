@@ -24,7 +24,9 @@ use crate::store::indexes::lazy_ids::NarrowedRun;
 use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
-use crate::store::schema::{PRIMARY_COLUMNS, RowId, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
+use crate::zone_stats::quad_zones::QuadZones;
+use crate::zone_stats::zone_map::ColumnZones;
 use vortex_rdf_encoded_search::SortedProbe;
 
 mod keep;
@@ -65,6 +67,10 @@ pub(crate) struct InMemoryServePlan {
     probes: Arc<StructProbes>,
     /// The component's sort keys beside the codes the match's keys pin.
     keys: ServedKeys,
+    /// The zone maps of the component's code columns, which a keep's pass
+    /// over the view's rows classes their zones by
+    /// ([`column_zones`](Self::column_zones)).
+    zones: Arc<QuadZones>,
 }
 
 /// The rows of its run an [`InMemoryServePlan`] covers.
@@ -111,6 +117,7 @@ impl InMemoryServePlan {
             ids,
             probes: component.probes_arc(),
             keys,
+            zones: Arc::clone(component.zones()),
         })
     }
 
@@ -254,6 +261,12 @@ impl InMemoryServePlan {
         )?;
         let holding = holds(&read.into_array())?;
         self.kept_rows(|i| holding.value(i))
+    }
+
+    /// The zone map of the component's `column`, if it keeps one: what a
+    /// keep's pass over the view's rows classes their zones by.
+    pub(crate) fn column_zones(&self, column: QuadColumn) -> Option<Arc<ColumnZones>> {
+        self.zones.get(column.index()).cloned()
     }
 
     /// The serving component's `name` column through its cached probe, which
