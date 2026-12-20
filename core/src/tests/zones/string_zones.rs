@@ -88,11 +88,8 @@ async fn built_zones_match_the_written_file_typed_object() {
 /// record, which no 8,192-row zone of an in-memory copy lines up with.
 async fn seven_row_zoned_file(base: vortex_array::ArrayRef) -> Vec<u8> {
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
-    use vortex_array::stream::ArrayStreamAdapter;
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex_layout::layouts::struct_::StructStrategy;
     use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 
     let zoned = ZonedStrategy::new(
@@ -103,9 +100,32 @@ async fn seven_row_zoned_file(base: vortex_array::ArrayRef) -> Vec<u8> {
             ..Default::default()
         },
     );
+    file_written_with(base, std::sync::Arc::new(zoned)).await
+}
+
+/// The bytes of a store file holding `base`, a string layout's quad rows,
+/// with every column written flat, as one segment with no zone table: a
+/// layout a foreign writer could make.
+async fn flat_columns_file(base: vortex_array::ArrayRef) -> Vec<u8> {
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+
+    file_written_with(base, std::sync::Arc::new(FlatLayoutStrategy::default())).await
+}
+
+/// The bytes of a store file holding `base`, a string layout's quad rows,
+/// each column written by `column`.
+async fn file_written_with(
+    base: vortex_array::ArrayRef,
+    column: std::sync::Arc<dyn vortex_layout::LayoutStrategy>,
+) -> Vec<u8> {
+    use std::sync::Arc;
+    use vortex_array::stream::ArrayStreamAdapter;
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex_layout::layouts::struct_::StructStrategy;
+
     let primary = Arc::new(StructStrategy::new(
         Arc::new(FlatLayoutStrategy::default()),
-        Arc::new(zoned),
+        column,
     ));
     let dtype = base.dtype().clone();
     let mut bytes: Vec<u8> = Vec::new();
@@ -317,4 +337,90 @@ async fn string_index_runs_check_their_graph() {
             "{how}: its zones classed"
         );
     }
+}
+
+/// `(? type "Taxon" ?)` on a `layout` store read as a file, through the
+/// general match, answers as with zones off (its count, windows and rows),
+/// and its count takes the taxa's whole zones without evaluating the filter
+/// there (each term's zone check holds every row of them).
+async fn string_files_take_whole_zones_unevaluated(layout: LayoutStrategy) {
+    let key = ZoneFile::new(Graphs::Stretches, IndexConfig::NoIndex).layout(layout);
+    let (_dir, path) = zone_file(key).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let probe = Probe::new(None, Some(iri("type")), Some(plain_literal("Taxon")), None);
+    let what = format!("{layout:?} file: the taxa");
+    let (answers, _) = zones_agree(&what, || probe_answers(&store, &probe)).await;
+    assert_eq!(answers.count, RUN, "{what}");
+    let count = || async { store.count_probe(&probe).await.unwrap() };
+    let (_, rec) = zones_agree(&what, count).await;
+    let taken = rec.rows(|e| match e {
+        Event::SplitAllRows(rows) => Some(*rows),
+        _ => None,
+    });
+    // The taxa are the file's last RUN rows; the zone holding the first of
+    // them holds `hub`'s last links too.
+    let first_whole = RUN.div_ceil(ZONE_ROWS) * ZONE_ROWS;
+    assert_eq!(
+        taken,
+        (2 * RUN - first_whole) as u64,
+        "{layout:?} file: the taxa's whole zones"
+    );
+}
+
+#[tokio::test]
+async fn string_files_take_whole_zones_unevaluated_default() {
+    string_files_take_whole_zones_unevaluated(LayoutStrategy::Default).await;
+}
+
+#[tokio::test]
+async fn string_files_take_whole_zones_unevaluated_typed_object() {
+    string_files_take_whole_zones_unevaluated(LayoutStrategy::TypedObject).await;
+}
+
+/// A Default file of one graph writes its graph column as one constant,
+/// with no zone table: read as a file, `(? ? ? g1)`'s count takes every
+/// zone whole from the constant's map, and answers as with zones off.
+#[tokio::test]
+async fn constant_string_columns_take_every_zone() {
+    let key = ZoneFile::new(Graphs::One, IndexConfig::NoIndex).layout(LayoutStrategy::Default);
+    let (_dir, path) = zone_file(key).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let probe = Probe::new(None, None, None, Some(numbered_graph(1)));
+    let count = || async { store.count_probe(&probe).await.unwrap() };
+    let (rows, rec) = zones_agree("(? ? ? g1)", count).await;
+    assert_eq!(rows, 2 * RUN, "every row");
+    let taken = rec.rows(|e| match e {
+        Event::SplitAllRows(rows) => Some(*rows),
+        _ => None,
+    });
+    assert_eq!(taken, (2 * RUN) as u64, "every zone whole");
+}
+
+/// A file whose string columns are written flat (a foreign writer's, with
+/// no zone tables) leaves out every column whose one segment is too long to
+/// be a constant's, unread: a count reads no zone map, and answers as with
+/// zones off.
+#[tokio::test]
+async fn long_flat_string_columns_are_left_unread() {
+    let built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(zone_quads(Graphs::Stretches)),
+        LayoutStrategy::Default,
+        vec![],
+    )
+    .await
+    .unwrap();
+    let (_dir, path) = temp_store_file(&flat_columns_file(built.array).await);
+    let native = crate::tests::open_mapped(&path).await;
+    let mapped: Vec<String> = native
+        .quad_map_columns()
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    assert_eq!(mapped, Vec::<String>::new(), "no column mapped");
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let probe = Probe::new(None, Some(iri("type")), Some(plain_literal("Taxon")), None);
+    let count = || async { store.count_probe(&probe).await.unwrap() };
+    let (rows, rec) = zones_agree("flat columns: the taxa", count).await;
+    assert_eq!(rows, RUN, "the taxa");
+    assert_eq!(rec.count(&Event::ZoneMapRead), 0, "no zone map read");
 }

@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vortex_array::ArrayRef;
+use vortex_array::dtype::FieldName;
 use vortex_error::VortexResult;
 use vortex_expr::{BoundExpression, Expression, root};
 use vortex_functions::expr::select;
@@ -22,8 +23,10 @@ use crate::io::container::{self, RdfStoreLayoutVTable};
 use crate::io::file::OpenedFile;
 use crate::store::persist::open::{ComponentRoster, IndexChild};
 use crate::store::query::located::LocatedTables;
+use crate::store::resident::CodeTable;
 use crate::store::schema::{self, QuadColumn};
 use crate::zone_stats::file_maps::{TABLES, TableColumns, ZoneMaps};
+use crate::zone_stats::quad_zones::zones_other_column;
 use crate::zone_stats::zone_map::footer_bounds;
 
 /// An opened native store file: the [`vortex_file::VortexFile`] plus its
@@ -170,6 +173,12 @@ pub(crate) enum FileCounter {
 /// Entry cap on [`NativeStoreFile::pruning_envelopes`]: sized for a query
 /// workload's distinct filter shapes, not for arbitrary term churn.
 const PRUNING_MEMO_MAX: usize = 512;
+
+/// The longest segment of a flat column a file view reads for the column's
+/// zone map ([`NativeStoreFile::quad_map_columns`]): a column written as one
+/// constant holds a single value there. A longer one holds a column's
+/// values, which carry no zone map: it would be read whole for nothing.
+const CONSTANT_SEGMENT_BYTES: u32 = 64 * 1024;
 
 /// One index child of the file, as the index readers use it: the child's
 /// reader, whose rows are in its key order (as every index child's are), and
@@ -364,12 +373,51 @@ impl NativeStoreFile {
         self.pruning_envelopes.insert(filter, envelope);
     }
 
-    /// The code columns' zone maps of every table of the file
-    /// ([`ZoneMaps`]), a handle a split task keeps.
+    /// The zone maps of every table's code columns, and of the quad table's
+    /// other columns ([`ZoneMaps`]), a handle a split task keeps.
     pub(crate) fn zone_maps(&self) -> ZoneMaps {
         self.zone_maps
-            .get_or_init(|| ZoneMaps::new(self.zone_map_layouts(), self.segment_source()))
+            .get_or_init(|| {
+                ZoneMaps::new(
+                    self.zone_map_layouts(),
+                    self.quad_map_columns(),
+                    self.segment_source(),
+                )
+            })
             .clone()
+    }
+
+    /// The quad table's columns beside its code columns whose zone maps a
+    /// filter's equalities ask ([`ZoneMaps::quad_check`]): a string layout's
+    /// terms, the typed object's kind. A column written flat holds no zone
+    /// table, so its one map is a constant's, read from its one segment: a
+    /// column whose segment is longer than [`CONSTANT_SEGMENT_BYTES`] is
+    /// left out unread.
+    pub(crate) fn quad_map_columns(&self) -> Vec<(FieldName, LayoutRef)> {
+        use vortex_layout::LayoutChildType;
+        use vortex_layout::layouts::flat::Flat;
+
+        let Ok(quads) = self.quad_layout() else {
+            return Vec::new();
+        };
+        let segments = self.file.footer().segment_map();
+        let mappable = |column: &LayoutRef| {
+            column.as_opt::<Flat>().is_none_or(|flat| {
+                segments
+                    .get(*flat.segment_id() as usize)
+                    .is_some_and(|segment| segment.length <= CONSTANT_SEGMENT_BYTES)
+            })
+        };
+        (0..quads.nslots())
+            .filter_map(|slot| match quads.slot_type(slot) {
+                Some(LayoutChildType::Field(name)) => Some((name, quads.slot(slot).ok()??)),
+                _ => None,
+            })
+            .filter(|(name, column)| {
+                zones_other_column(CodeTable::Base, name.as_ref(), column.dtype())
+                    && mappable(column)
+            })
+            .collect()
     }
 
     /// The layouts of every table's code columns, as [`ZoneMaps`] reads

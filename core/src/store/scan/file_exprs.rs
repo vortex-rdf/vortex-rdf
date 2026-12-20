@@ -1,8 +1,8 @@
 //! The expressions file reads push down over the quad table: the bind-memo
 //! scope of its schema, the filter a pattern compiles to ([`PushedFilter`]),
-//! and the code equalities read back out of such a filter once
-//! ([`CodeEqs`]), which the reads by id check and the reads of a filter's
-//! kept rows fill.
+//! and the equalities read back out of such a filter once: its terms, which
+//! the every-row zone step checks, and its codes ([`CodeEqs`]), which the
+//! reads by id check and the reads of a filter's kept rows fill.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -50,24 +50,39 @@ pub(crate) fn eq_conjunction(
 }
 
 /// A filter a match pushed down to a file view: the expression the scans
-/// evaluate, and the code equalities it is when it is a conjunction of them
-/// ([`CodeEqs::of`]), read out of it once, when the view is built.
+/// evaluate, the equalities it is when it is a conjunction of them (of any
+/// literal, [`eq_literals`]), and those as code equalities when every
+/// literal is a code ([`CodeEqs`]), read out of it once, when the view is
+/// built.
 #[derive(Clone)]
 pub(crate) struct PushedFilter {
     expr: Expression,
+    terms: Option<Arc<[(FieldName, Scalar)]>>,
     eqs: Option<CodeEqs>,
 }
 
 impl PushedFilter {
-    /// `expr` pushed down, its code equalities read out of it.
+    /// `expr` pushed down, its equalities read out of it.
     pub(crate) fn new(expr: Expression) -> Self {
-        let eqs = CodeEqs::of(&expr);
-        Self { expr, eqs }
+        let terms = eq_literals(&expr);
+        let eqs = terms.as_deref().and_then(CodeEqs::of_terms);
+        Self {
+            expr,
+            terms: terms.map(Arc::from),
+            eqs,
+        }
     }
 
     /// The expression the scans evaluate.
     pub(crate) fn expr(&self) -> &Expression {
         &self.expr
+    }
+
+    /// The `(column, literal)` equalities the filter is, in its order: codes,
+    /// or a string layout's terms and the typed object's kind. `None` for a
+    /// filter of any other shape (the `AlwaysFalse` literal).
+    pub(crate) fn terms(&self) -> Option<&[(FieldName, Scalar)]> {
+        self.terms.as_deref()
     }
 
     /// The code equalities the filter is, `None` for a filter of any other
@@ -85,6 +100,30 @@ impl PushedFilter {
 /// chunk read), and one of 114 rows over two pinned columns 15 % less.
 pub(crate) const PIN_POINT_MIN_ROWS: usize = 64;
 
+/// The `(column, literal)` pairs of a conjunction of `column == literal`
+/// over root fields, in the filter's order, each column the field name the
+/// filter holds (a reference-count bump, no copy). `None` for any other
+/// shape (the `AlwaysFalse` literal, say).
+fn eq_literals(filter: &Expression) -> Option<Vec<(FieldName, Scalar)>> {
+    use vortex_array::scalar_fn::builtin::compare::Compare;
+    use vortex_array::scalar_fn::builtin::get_item::GetItem;
+    use vortex_array::scalar_fn::builtin::literal::Literal;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+
+    conjuncts(filter)
+        .iter()
+        .map(|c| {
+            let op = c.as_opt::<Compare>()?;
+            if op.operator() != CompareOperator::Eq {
+                return None;
+            }
+            let field = c.child(0).as_opt::<GetItem>()?;
+            let scalar = c.child(1).as_opt::<Literal>()?;
+            Some((field.clone(), scalar.clone()))
+        })
+        .collect()
+}
+
 /// The `(column, code)` pairs of a filter of code equalities, in the
 /// filter's order. Every row such a filter keeps holds each code in its
 /// column: the reads by id check them per row, and a read of rows that
@@ -98,29 +137,22 @@ impl CodeEqs {
     /// No equality: a read of every column, filling none.
     pub(crate) const NONE: &'static Self = &Self(None);
 
-    /// The equalities of a filter [`build_file_filter`] built, a conjunction
-    /// of `column == literal` over root fields, each column the field name
-    /// the filter holds (a reference-count bump, no copy). `None` for any
-    /// other shape (the `AlwaysFalse` literal, say, or a string layout's
-    /// term equalities): such a filter cannot be applied as per-row equality
-    /// tests.
+    /// The code equalities of `filter`, as a pushed filter reads them
+    /// ([`PushedFilter::eqs`]).
+    #[cfg(test)]
     pub(crate) fn of(filter: &Expression) -> Option<Self> {
-        use vortex_array::scalar_fn::builtin::compare::Compare;
-        use vortex_array::scalar_fn::builtin::get_item::GetItem;
-        use vortex_array::scalar_fn::builtin::literal::Literal;
-        use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+        Self::of_terms(&eq_literals(filter)?)
+    }
 
-        let pairs = conjuncts(filter)
+    /// The code equalities of a filter [`build_file_filter`] built, from its
+    /// equalities `terms` ([`eq_literals`]). `None` if a literal is not a
+    /// code (a string layout's term): such a filter cannot be applied as
+    /// per-row equality tests of codes.
+    fn of_terms(terms: &[(FieldName, Scalar)]) -> Option<Self> {
+        let pairs = terms
             .iter()
-            .map(|c| {
-                let op = c.as_opt::<Compare>()?;
-                if op.operator() != CompareOperator::Eq {
-                    return None;
-                }
-                let field = c.child(0).as_opt::<GetItem>()?;
-                let scalar = c.child(1).as_opt::<Literal>()?;
-                let code = crate::store::array::unsigned_value(scalar)?;
-                Some((field.clone(), code))
+            .map(|(field, value)| {
+                Some((field.clone(), crate::store::array::unsigned_value(value)?))
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self((!pairs.is_empty()).then(|| Arc::from(pairs))))
@@ -265,6 +297,29 @@ mod tests {
         let pushed = PushedFilter::new(filter);
         assert_eq!(pushed.eqs().map(CodeEqs::len), Some(2));
         assert!(PushedFilter::new(lit(false)).eqs().is_none());
+    }
+
+    /// A pushed filter keeps its equalities of any literal, in its order, and
+    /// its code equalities only when every literal is a code.
+    #[test]
+    fn pushed_filters_keep_their_terms() {
+        let filter = and(
+            eq(get_item("p", root()), lit("x")),
+            eq(get_item("o_kind", root()), lit(2u8)),
+        );
+        let pushed = PushedFilter::new(filter);
+        let terms: Vec<(&str, Scalar)> = pushed
+            .terms()
+            .unwrap()
+            .iter()
+            .map(|(column, value)| (column.as_ref(), value.clone()))
+            .collect();
+        assert_eq!(
+            terms,
+            [("p", Scalar::from("x")), ("o_kind", Scalar::from(2u8))]
+        );
+        assert!(pushed.eqs().is_none(), "a term is not a code");
+        assert!(PushedFilter::new(lit(false)).terms().is_none());
     }
 
     /// A point read fills the equalities from `PIN_POINT_MIN_ROWS` rows.

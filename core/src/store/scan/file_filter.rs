@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt, stream};
 use vortex_array::MaskFuture;
+use vortex_array::dtype::FieldName;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
 use vortex_expr::forms::conjuncts;
 use vortex_expr::{BoundExpression, Expression};
@@ -19,7 +21,6 @@ use vortex_scan::selection::Selection;
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::{available_parallelism, spawned_splits};
 use crate::observe::observe;
-use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::{PushedFilter, QUAD_SCOPE};
 use crate::store::scan::file_scans::{ScanDriver, split_window, strict_ids};
@@ -28,7 +29,7 @@ use crate::store::scan::read_plan::ids_by_split;
 use crate::store::schema::{COL_G, COL_O, COL_O_VALUE, COL_P, COL_S, RowId};
 use crate::store::view::selection::RowSelection;
 use crate::zone_stats::file_maps::ZoneMaps;
-use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
+use crate::zone_stats::zone_set::ZoneSet;
 
 /// Split a file view's [`RowSelection`] into the two knobs the per-split filter
 /// loop understands: a [`Selection`] narrowing the mask (an id list, e.g. from a
@@ -178,32 +179,36 @@ impl ConjunctOrder {
     }
 }
 
-/// The every-row step of a filter of code equalities over a file: each
-/// equality's quad slot and code, the file's quad zone maps ([`ZoneMaps`])
-/// that decide it, and the equalities' zone checks over the quad table,
-/// built from the maps once, by the first split that asks
-/// ([`zone_set`](Self::zone_set)).
+/// The every-row step of a filter of equalities over a file: each
+/// equality's column and value (a code, or a string layout's term), the
+/// file's zone maps ([`ZoneMaps`]) that decide it, and the equalities' zone
+/// checks over the quad table, built from the maps once, by the first split
+/// that asks ([`zone_set`](Self::zone_set)).
 struct EveryRow {
-    columns: Vec<(usize, u64)>,
+    eqs: Vec<(FieldName, Scalar)>,
     maps: ZoneMaps,
     set: tokio::sync::OnceCell<Option<ZoneSet>>,
 }
 
 impl EveryRow {
-    /// The equalities' zone checks over the quad table: `None` where an
-    /// equality's column has no zone map, as a filter over such a column
-    /// takes no zone whole. Built once; a failed read is tried again by the
-    /// next split.
+    /// The equalities' zone checks over the quad table
+    /// ([`ZoneMaps::quad_check`]): `None` where an equality's column has no
+    /// zone map, as a filter over such a column takes no zone whole. Built
+    /// once; a failed read is tried again by the next split.
     async fn zone_set(&self) -> Result<Option<&ZoneSet>> {
         let set = self
             .set
             .get_or_try_init(|| async {
-                let mut checks = Vec::with_capacity(self.columns.len());
-                for (bit, &(slot, code)) in self.columns.iter().enumerate() {
-                    let Some(zones) = self.maps.get(StoreTable::Quads, slot).await? else {
+                let mut checks = Vec::with_capacity(self.eqs.len());
+                for (bit, (column, value)) in self.eqs.iter().enumerate() {
+                    let check = self
+                        .maps
+                        .quad_check(bit as u32, column.as_ref(), value)
+                        .await?;
+                    let Some(check) = check else {
                         return Ok(None);
                     };
-                    checks.push(ZoneCheck::eq(bit as u32, code, zones));
+                    checks.push(check);
                 }
                 Result::Ok(ZoneSet::new(checks, 0))
             })
@@ -214,33 +219,28 @@ impl EveryRow {
 
 /// The every-row step `filter` takes over `file`, decided once per
 /// evaluation on the calling thread: none with zones off
-/// (`VORTEX_RDF_ZONES=0`) or for a filter of any other shape than code
-/// equalities on the quad table's code columns.
+/// (`VORTEX_RDF_ZONES=0`), for a filter of any other shape than equalities,
+/// or past 32 of them.
 fn every_row_step(file: &NativeStoreFile, filter: &PushedFilter) -> Option<EveryRow> {
-    use crate::store::schema::primary_slot;
-
     if !crate::zone_stats::rules::zones_enabled() {
         return None;
     }
-    let columns = filter
-        .eqs()?
-        .iter()
-        .map(|(column, code)| Some((primary_slot(column.as_ref())?, code)))
-        .collect::<Option<Vec<_>>>()?;
-    (!columns.is_empty()).then(|| EveryRow {
-        columns,
+    let eqs = filter.terms()?;
+    (!eqs.is_empty() && eqs.len() <= u32::BITS as usize).then(|| EveryRow {
+        eqs: eqs.to_vec(),
         maps: file.zone_maps(),
         set: tokio::sync::OnceCell::new(),
     })
 }
 
 /// The rows of `start` (over split `range`) in zones where every row holds
-/// every code of a filter of code equalities, `None` for none, beside the
-/// rest of `start` for the filter to evaluate; without the step, `None` and
+/// every value of a filter of equalities, `None` for none, beside the rest
+/// of `start` for the filter to evaluate; without the step, `None` and
 /// `start`. A zone qualifies where each equality's column has a zone map
-/// whose bounds there are both its code, the class all of the equalities'
-/// zone checks ([`EveryRow::zone_set`]): the rule Vortex's pruning of
-/// `col != c` applies, read for the split's own zones.
+/// whose bounds there are both its value (and, for a string column, no
+/// null), the class all of the equalities' zone checks
+/// ([`EveryRow::zone_set`]): the rule Vortex's pruning of `col != c`
+/// applies, read for the split's own zones.
 async fn every_row_zones(
     every_row: Option<&EveryRow>,
     range: &Range<u64>,
@@ -255,8 +255,8 @@ async fn every_row_zones(
     let Some(set) = every_row.zone_set().await? else {
         return Ok((None, start));
     };
-    // Every row holds every code only where each zone's bounds are its code
-    // alone: a class of all reads no record.
+    // Every row holds every value only where each zone's bounds are its
+    // value alone: a class of all reads no record.
     let slices = split_slices(&set.class_runs(range.clone()).all, range);
     if slices.is_empty() {
         return Ok((None, start));
@@ -284,8 +284,8 @@ pub(super) fn split_slices(runs: &[Range<u64>], range: &Range<u64>) -> Vec<(usiz
 }
 
 /// A filter evaluated over one file split, a narrowing mask threaded through
-/// the layout reader's phases: for a filter of code equalities, the zones
-/// where every row holds every code taken unevaluated ([`every_row_zones`]);
+/// the layout reader's phases: for a filter of equalities, the zones where
+/// every row holds every value taken unevaluated ([`every_row_zones`]);
 /// then statistics-only pruning, then each conjunct's evaluation over what
 /// survives, in the order `order` gives. Answers the split-relative mask of
 /// the rows that match, exactly; mirrors the filter phase of vortex's
