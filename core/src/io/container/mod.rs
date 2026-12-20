@@ -51,6 +51,19 @@ pub(crate) const DICT_VERSION: u32 = 2;
 /// reads. A child of a newer version is refused at open
 /// (`classify_component`), like a newer dictionary child.
 pub(crate) const INDEX_VERSION: u32 = 1;
+/// Component name of the per-predicate counts child: each predicate's rows,
+/// distinct subjects and distinct objects, one row per predicate
+/// ([`PredicateStats::to_array`](crate::store::predicate_counts::PredicateStats::to_array)).
+/// Optional, so a reader that does not know it skips it, as 0.16 and earlier
+/// do.
+pub(crate) const PREDICATE_COUNTS_NAME: &str = "stats:predicates";
+/// Implementation slug of the per-predicate counts child.
+pub(crate) const PREDICATE_COUNTS_IMPLEMENTATION: &str = "predicate-counts";
+/// Version of the per-predicate counts child: the one this crate writes and
+/// the newest it reads. A child of a newer version is skipped, not refused
+/// like a newer dictionary or index child: the counts only inform a view's
+/// statistics, which a store without them still reports.
+pub(crate) const PREDICATE_COUNTS_VERSION: u32 = 1;
 
 #[cfg(feature = "file-io")]
 pub(crate) use layout::newer_root_id_at;

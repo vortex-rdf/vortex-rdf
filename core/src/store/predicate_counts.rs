@@ -7,20 +7,26 @@
 //! which a join planner needs to tell a key that repeats from one that does
 //! not. A file carries them in its optional `stats:predicates` child.
 
-use vortex_array::arrays::{PrimitiveArray, StructArray};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
+use crate::io::container::{
+    self, NativeComponentSource, NativeComponentWrite, StoreComponentDescriptor, StoreComponentRole,
+};
 use crate::session::VORTEX_SESSION;
 use crate::store::array::field_as;
 use crate::store::layouts::dictionary::QuadCodes;
 use crate::store::schema::TermCode;
 
 /// One predicate's counts over the quads that hold it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PredicateCounts {
     /// The quads with this predicate.
     pub(crate) rows: u64,
@@ -55,7 +61,10 @@ impl PredicateStats {
             p.iter().copied().zip(o.iter().copied()).collect();
         pairs.sort_unstable();
         pairs.dedup();
-        tally.finish(pairs.into_iter().map(|(p, _)| p))
+        for run in pairs.chunk_by(|a, b| a.0 == b.0) {
+            tally.add_objects(run[0].0, run.len() as u64);
+        }
+        tally.finish()
     }
 
     /// The counts of a build's code columns, in `(s, p, o, g)` order
@@ -93,6 +102,28 @@ impl PredicateStats {
         .into_array())
     }
 
+    /// The root's optional `stats:predicates` component over `source`, whose
+    /// one chunk is [`to_array`](Self::to_array)'s, written as an index
+    /// child is (`child_strategy`) at the writer's `concurrency`.
+    pub(crate) fn write_component(
+        source: Arc<dyn NativeComponentSource>,
+        concurrency: Option<NonZeroUsize>,
+    ) -> Result<NativeComponentWrite> {
+        let dtype = Self::dtype();
+        let strategy = container::child_strategy(&dtype, concurrency);
+        let descriptor = StoreComponentDescriptor {
+            name: container::PREDICATE_COUNTS_NAME.into(),
+            role: StoreComponentRole::Other,
+            implementation: container::PREDICATE_COUNTS_IMPLEMENTATION.into(),
+            version: container::PREDICATE_COUNTS_VERSION,
+            required: false,
+            sorted: true,
+            bracketed_iris: false,
+            dtype,
+        };
+        Ok(NativeComponentWrite::new(descriptor, source, strategy)?)
+    }
+
     /// The dtype of [`to_array`](Self::to_array)'s arrays.
     pub(crate) fn dtype() -> DType {
         let column = DType::Primitive(PType::U64, Nullability::NonNullable);
@@ -103,6 +134,19 @@ impl PredicateStats {
             ),
             Nullability::NonNullable,
         )
+    }
+
+    /// The counts a `stats:predicates` child holds, read whole through its
+    /// `reader`; `None` for a child of another shape
+    /// ([`from_array`](Self::from_array)).
+    pub(crate) async fn from_child_reader(
+        reader: vortex_layout::LayoutReaderRef,
+    ) -> Result<Option<Self>> {
+        if reader.dtype() != &Self::dtype() {
+            return Ok(None);
+        }
+        let chunks = crate::io::read::scan_reader_chunks(reader).await?;
+        Self::from_array(ChunkedArray::try_new(chunks, Self::dtype())?.into_array())
     }
 
     /// The counts an array of [`to_array`](Self::to_array)'s shape holds;
@@ -139,46 +183,36 @@ impl PredicateStats {
 /// The columns of the `stats:predicates` child, in order.
 const COLUMNS: [&str; 4] = ["p", "rows", "subjects", "objects"];
 
-/// A build's running counts, fed its rows in `(s, p, o, g)` order: each
-/// predicate's rows and the `(s, p)` pairs it starts, then, at the finish,
-/// its distinct `(p, o)` pairs in `p` order. Keyed by whatever numbers the
-/// predicates (a code, a build's rank), which the finish leaves as given.
+/// A build's running counts, by predicate code: fed its rows in
+/// `(s, p, o, g)` order, each predicate's rows and the `(s, p)` pairs they
+/// start ([`add_row`](Self::add_row)), and its distinct `(p, o)` pairs as
+/// they are sorted out ([`add_objects`](Self::add_objects)).
 #[derive(Default)]
 pub(crate) struct PredicateTally {
-    /// Per predicate: its rows and its distinct subjects so far.
-    rows_and_subjects: rustc_hash::FxHashMap<TermCode, (u64, u64)>,
+    counts: rustc_hash::FxHashMap<TermCode, PredicateCounts>,
 }
 
 impl PredicateTally {
     /// One more row with predicate `p`, the first of its `(s, p)` pair when
     /// `pair_starts`.
     pub(crate) fn add_row(&mut self, p: TermCode, pair_starts: bool) {
-        let (rows, subjects) = self.rows_and_subjects.entry(p).or_default();
-        *rows += 1;
-        *subjects += u64::from(pair_starts);
+        let counts = self.counts.entry(p).or_default();
+        counts.rows += 1;
+        counts.subjects += u64::from(pair_starts);
     }
 
-    /// The counts, given the predicate of each distinct `(p, o)` pair the
-    /// rows hold, in `p` order: a predicate's objects are its pairs.
-    pub(crate) fn finish(
-        self,
-        pair_predicates: impl IntoIterator<Item = TermCode>,
-    ) -> PredicateStats {
-        let mut stats = PredicateStats::default();
-        for p in pair_predicates {
-            if stats.codes.last() == Some(&p) {
-                stats.counts.last_mut().expect("a count per code").objects += 1;
-                continue;
-            }
-            let (rows, subjects) = self.rows_and_subjects.get(&p).copied().unwrap_or_default();
-            stats.codes.push(p);
-            stats.counts.push(PredicateCounts {
-                rows,
-                subjects,
-                objects: 1,
-            });
-        }
-        stats
+    /// `objects` more distinct objects of predicate `p`: as many of its
+    /// distinct `(p, o)` pairs.
+    pub(crate) fn add_objects(&mut self, p: TermCode, objects: u64) {
+        self.counts.entry(p).or_default().objects += objects;
+    }
+
+    /// The counts, in code order.
+    pub(crate) fn finish(self) -> PredicateStats {
+        let mut counted: Vec<(TermCode, PredicateCounts)> = self.counts.into_iter().collect();
+        counted.sort_unstable_by_key(|&(code, _)| code);
+        let (codes, counts) = counted.into_iter().unzip();
+        PredicateStats { codes, counts }
     }
 }
 

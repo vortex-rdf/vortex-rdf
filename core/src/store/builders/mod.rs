@@ -160,6 +160,10 @@ pub(crate) struct BuiltStream {
     /// The Dictionary layout's terms: the `dictionary` child, or the
     /// dictionary of the [`BuiltArray`] the stream is materialized into.
     pub(crate) dict: Option<BuiltDict>,
+    /// The Dictionary layout's per-predicate counts: the `stats:predicates`
+    /// child, or the counts of the [`BuiltArray`] the stream is materialized
+    /// into.
+    pub(crate) predicate_counts: Option<BuiltCounts>,
     /// The chunks each column pipeline of the writer compresses at once, and
     /// the root chunks it takes ahead of the quad table held at
     /// [`ROOT_CHUNKS_AHEAD`](crate::io::container::gate::ROOT_CHUNKS_AHEAD):
@@ -217,12 +221,68 @@ impl BuiltDict {
     }
 }
 
+/// The Dictionary layout's per-predicate counts as a build hands them on:
+/// counted with its rows, or, from the out-of-core build, tallied as its
+/// chunk stream is read, ready once every chunk has been.
+#[derive(Clone)]
+pub(crate) enum BuiltCounts {
+    Resident(Arc<PredicateStats>),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Tallied(predicate_tally::ChunkTally),
+}
+
+impl BuiltCounts {
+    /// The counts: a tally's once its chunk stream has been read to the end,
+    /// a `Serialization` error before that.
+    pub(crate) fn counts(&self) -> Result<Arc<PredicateStats>> {
+        match self {
+            BuiltCounts::Resident(stats) => Ok(Arc::clone(stats)),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltCounts::Tallied(tally) => tally.counts(),
+        }
+    }
+
+    /// The root's `stats:predicates` component, its one chunk taken from
+    /// [`counts`](Self::counts) when the writer opens it: after the quad
+    /// table, whose chunks a tally counts as the writer reads them.
+    pub(crate) fn to_write(
+        &self,
+        concurrency: Option<std::num::NonZeroUsize>,
+    ) -> Result<crate::io::container::NativeComponentWrite> {
+        let source = CountsSource {
+            counts: self.clone(),
+            dtype: PredicateStats::dtype(),
+        };
+        PredicateStats::write_component(Arc::new(source), concurrency)
+    }
+}
+
+/// A build's counts as the `stats:predicates` child's one chunk
+/// ([`PredicateStats::to_array`]), counted when the writer opens the child.
+struct CountsSource {
+    counts: BuiltCounts,
+    dtype: DType,
+}
+
+impl crate::io::container::NativeComponentSource for CountsSource {
+    fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    fn open(&self) -> vortex_error::VortexResult<vortex_array::stream::SendableArrayStream> {
+        let chunk = self.counts.counts().and_then(|stats| stats.to_array())?;
+        crate::io::container::BufferedComponentSource::try_new(vec![chunk])?.open()
+    }
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod batches;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod budget;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod interner;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod predicate_tally;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod runs;
 pub(crate) mod sorted_in_memory;

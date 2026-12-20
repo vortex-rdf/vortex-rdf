@@ -81,6 +81,7 @@ mod quads;
 pub(crate) use entries::{
     CopyEntry, EntryRank, EntryRunReader, EntryRuns, EntrySpiller, IndexEntry, RefEntry,
 };
+pub(crate) use pairs::PairSpiller;
 pub(crate) use quads::{
     QUAD_RECORD_BYTES, QuadRunFile, QuadRuns, QuadSpiller, RankTable, SpilledQuads, read_u32s,
 };

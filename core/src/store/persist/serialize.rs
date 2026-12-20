@@ -32,7 +32,7 @@ impl BuiltArray {
             array,
             components,
             dict,
-            predicate_stats: _,
+            predicate_stats,
         } = self;
         debug_assert!(
             !matches!(
@@ -52,6 +52,7 @@ impl BuiltArray {
             components,
             quads_sorted,
             dict: dict.map(crate::store::builders::BuiltDict::Resident),
+            predicate_counts: predicate_stats.map(crate::store::builders::BuiltCounts::Resident),
             write_concurrency: None,
         })
     }

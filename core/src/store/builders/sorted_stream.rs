@@ -30,11 +30,12 @@
 use super::batches::{BatchTerms, Batches, BlockStore, FrozenBatches, batch_full};
 use super::budget::MemoryPlan;
 use super::interner::TermInterner;
+use super::predicate_tally::ChunkTally;
 use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
 use super::stream_indexes::{merge_feeding_indexes, one_a_rank};
 use super::{
-    BuildSizes, BuiltArray, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
+    BuildSizes, BuiltArray, BuiltCounts, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
     build_struct_array,
 };
 use crate::error::{Result, VortexRdfError};
@@ -97,6 +98,7 @@ pub(crate) async fn build_array(
         chunks,
         components: children,
         dict,
+        predicate_counts,
         ..
     } = build_chunk_stream(quad_stream, layout, indexes, sizes, None).await?;
     let rows = vortex_array::stream::ArrayStreamExt::read_all(
@@ -117,7 +119,10 @@ pub(crate) async fn build_array(
         array,
         components,
         dict: dict.map(BuiltDict::into_resident).transpose()?,
-        predicate_stats: None,
+        predicate_stats: predicate_counts
+            .as_ref()
+            .map(BuiltCounts::counts)
+            .transpose()?,
     })
 }
 
@@ -295,7 +300,7 @@ fn rank_position(rank: Rank, terms: usize) -> Result<usize> {
 }
 
 /// The dictionary code of the term of `rank`.
-fn code_of_rank(dict: &BuiltDict, rank: Rank) -> Result<TermCode> {
+pub(super) fn code_of_rank(dict: &BuiltDict, rank: Rank) -> Result<TermCode> {
     Ok(dict.code_at(rank_position(rank, dict.len())?))
 }
 
@@ -400,11 +405,22 @@ pub(crate) async fn build_chunk_stream(
     let merger = runs.merger()?;
     let dict = encoding.dict();
     let strategy = encoding.strategy();
+    // A Dictionary build counts each predicate's quads as the chunks pass.
+    let tally = dict
+        .clone()
+        .map(|dict| ChunkTally::new(Arc::clone(&guard), dict, sizes, width));
     let (dtype, chunks) = chunk_stream(
-        (merger, guard),
+        (merger, guard, tally.clone()),
         sizes.chunk_rows,
-        move |(merger, _guard), n| {
+        move |(merger, _guard, tally), n| {
             let batch = merger.next_batch(n)?;
+            if let Some(tally) = tally {
+                if batch.is_empty() {
+                    tally.end();
+                } else {
+                    tally.add(&batch)?;
+                }
+            }
             if batch.is_empty() {
                 return Ok(None);
             }
@@ -418,6 +434,7 @@ pub(crate) async fn build_chunk_stream(
         components,
         quads_sorted: true,
         dict,
+        predicate_counts: tally.map(BuiltCounts::Tallied),
         write_concurrency: Some(plan.write_concurrency()),
     })
 }
