@@ -739,7 +739,7 @@ Each stage in the code, and where the details are below:
 | 1 · subject chunk probe and prefix | [`file.rs:44-50`](../core/src/store/query/matching/file.rs#L44-L50 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L221), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
 | 2 · secondary-index routing | [`file.rs:51-64`](../core/src/store/query/matching/file.rs#L51-L64 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L523) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-90`](../core/src/store/query/matching/file.rs#L22-L90 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
-| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L712) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
+| 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L232) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L685) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:170-185`](../core/src/store/query/matching/file.rs#L170-L185 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
 
 The two paths differ in what a stage produces, not in what it asks. In memory a
@@ -788,7 +788,7 @@ bisects; the column's handle keeps them for later probes
 ### 7.2 Zone-map pruning
 
 When no index resolved anything and no subject range was found,
-[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L712) runs one
+[`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L685) runs one
 `pruning_evaluation` per filter conjunct over the whole file — statistics only,
 no row data — stopping at the first conjunct that leaves no row (the conjuncts
 after it are never bound), and collapses the surviving mask to its enclosing
@@ -817,13 +817,31 @@ every code without evaluating it: a zone whose bounds in each equality's
 column are both `c` cannot hold a differing row, the rule Vortex's pruning
 of `col != c` applies. Each split takes them off the quad table's zone maps
 for its own zones
-([`every_row_zones`](../core/src/store/scan/file_filter.rs#L244)): the maps
+([`every_row_zones`](../core/src/store/scan/file_zones.rs#L125)): the maps
 the file reads once per table and column
 ([`ZoneMaps`](../core/src/zone_stats/file_maps.rs#L40)), shared with the
 located runs, and the equalities' zone checks over them, built once per
 evaluation. The filter is then evaluated only over the split's other rows,
 after their own pruning. Counts and reads alike take them.
 `VORTEX_RDF_ZONES=0` leaves the step out.
+
+**Recorded zones.** A count of such a filter also takes a zone that one
+equality alone leaves mixed, every other one holding every row of it, where
+that equality's column recorded the zone's values: the record's rows for the
+code are the zone's matches, unread
+([`unread_zones`](../core/src/store/scan/file_zones.rs#L154)). Only the
+graph column records values, so this counts a graph's zones: those of
+`???G`, or of a pattern binding more beside the graph (`?P?G`, `??OG`, …)
+where every row of the zone holds each other code. A record says how many of
+a zone's rows hold a code, not which, so the zone has to lie whole in the
+split and every row of it be selected. Vortex cuts a long run of rows into
+even splits whatever its zones, so a count moves each boundary two of its
+splits share down to the start of its zone, where an equality's column
+records values ([`count_ranges`](../core/src/store/scan/file_zones.rs#L92));
+a zone a capped count's pieces cut (only in a range starting inside a zone,
+as a window's first can), or one a keep or a window selects in part, is
+evaluated, and reads evaluate every mixed zone. `VORTEX_RDF_ZONES=0` leaves
+this step out too.
 
 **Example.** `(? a ? ?)` on the Dictionary file without indexes pushes
 `p = 4` down. The four-row file is one zone whose `p` statistics span `4..7`,
@@ -1092,7 +1110,7 @@ and the object of a `TypedObject` store expands into 2–4 residual equalities.
 | `S???` | subject chunk probe → exact `Range`, no filter | same | same |
 | `?P??` | POSG located run → eager ids (≤ 256) or lazy ids **+ serve plan** | ref-p located run → lazy ids, no plan, pending until a read needs them; filter empty | filter `p = code` → pruning envelope |
 | `??O?` | OSPG located run → same as above | ref-o located run → same as above | filter `o = code` → pruning envelope |
-| `???G` | filter `g = code` → pruning envelope, from the zones' bounds and their recorded graphs; per split, the zones of the graph alone taken unevaluated (§7.2) | same | same |
+| `???G` | filter `g = code` → pruning envelope, from the zones' bounds and their recorded graphs; per split, the zones of the graph alone taken unevaluated, and a count takes a zone its recorded graphs count, unread (§7.2) | same | same |
 | `?PO?` | POSG `(p, o)` windowed location → both resolved, **serve plan** | ref-o located run → ids; `p` read at them by point reads when they are sparse in their splits, else the filter keeps `p` | filter `p ∧ o` → pruning envelope |
 | `?POG` | as above; plan carries `g` too, but its `row_range` is dropped | ref-o ids; `p ∧ g` read at them as above, else the filter keeps them | filter `p ∧ o ∧ g` |
 | `SP??` … `SPOG` | subject chunk probe, then the prefix behind it → exact `Range`, nothing residual; index routing skipped when the range is < 4096 rows | same | same |
@@ -1189,7 +1207,7 @@ a one-shot read, `StreamedPlan` for a stream):
 |---|---|---|
 | `quads()` / `quads_vec()` | decode the plan's run (in memory: slice or point reads, a stream 65,536 rows a chunk; file: point reads ≤ 1,024 rows, else a range scan of the located run (`FileServePlan::read`); a projected+filtered scan of the child only when the run was not located) — the pending ids are never touched | gather the selection from the primaries (in memory a stream 65,536 rows a chunk); on file, read it by id or scan it as `ExactRead` chooses (below) |
 | `shared_quads_vec()` / `shared_quad_chunks()` | as `quads()`, through the plan's shared-term decode twins — under the Dictionary layout one `Arc<str>` per distinct term of a chunk, under the string layouts one per run of rows repeating a term, each read in place, handed to every row that holds it | the same gather or file read, decoded to shared terms |
-| `size()` | in memory a lazy component run knows its width without decoding, and a narrowing of it (a window, or a keep's searched runs) its rows' count without reading their ids; on file a located run's width, or the rows of the runs a narrowing kept, answers outright when no filter applies; a served view's plan counts a run its residual terms filter (a graph left after a free slot) inside its keys' run, its residual columns read by row range and compared, no row id read, the count kept on the plan, and rows a narrowing located answer unread; otherwise the ids materialize (then filter masks are counted if a filter is pending) | selection length — a located reference run left pending answers with its width — or `count_matching_rows` over the filter |
+| `size()` | in memory a lazy component run knows its width without decoding, and a narrowing of it (a window, or a keep's searched runs) its rows' count without reading their ids; on file a located run's width, or the rows of the runs a narrowing kept, answers outright when no filter applies; a served view's plan counts a run its residual terms filter (a graph left after a free slot) inside its keys' run, its residual columns read by row range and compared, no row id read, the count kept on the plan, and rows a narrowing located answer unread; otherwise the ids materialize (then filter masks are counted if a filter is pending) | selection length — a located reference run left pending answers with its width — or `count_matching_rows` over the filter, a zone its size or its recorded graphs count taken unread ([§7.2](#72-zone-map-pruning)) |
 | `code_columns()` / `code_columns_gathered()` | read the four `u64` code columns straight off the index's own columns, in the index's order as `quads()` reads them: in memory point reads through its probes for kept rows at any count, as on file, and for a run of at most 1,024 rows, else the component sliced to the run and each column decoded whole; on file a run whose ids are still deferred through the plan's scan ([`code_columns`](../core/src/store/indexes/serve/file.rs#L922)) | materialize the selection, then slice/gather the base's buffers — `code_columns_gathered` runs the full read pipeline where the zero-copy path declines (file-backed or non-canonical views), on file read by id or scanned as `ExactRead` chooses, a point read filling the code buffers straight from the chunk probes |
 | `row_chunks()` / `code_chunks()` | the plan's rows in the index's order, the ids never sorted: in memory gathered off the base at the run's ids, one window of ids per chunk, or, over a Dictionary base whose columns stay encoded (read off a file or adopted from bytes), read off the index component, per chunk a window of the run read point by point through its probes while the run is at most 1,024 rows, else a slice of the window, or a window of its kept rows read point by point, as on file; on file the index child's own chunks (the located range, the kept rows' positions, or the filtered scan) cut to the cap, except TypedObject's rows, taken from the base a window of ids at a time | the selection's rows in base row order: sliced or gathered in memory; on file read by id, by a pending filter's masks, or scanned |
 | `nquad_line_chunks()` (the N-Triples/N-Quads export) | as `quads()`, in the index's order, each chunk written as N-Quads lines | as `quads()`, in base row order, each chunk written as N-Quads lines: gathered in memory; on file read by id or scanned as `ExactRead` chooses |
@@ -1714,8 +1732,10 @@ runs over every row and keeps for the view and its clones.
 left pending, or by the same pass over keeps waiting on the view, stopped
 once `limit` rows are kept, and `exists()` is `size_capped(1) > 0` —
 what `contains` reads, so a membership test over a filtered file view
-stops at its first matching block. An uncapped count (`size()`) has nothing
-to stop at: it evaluates every split the selection touches
+stops at its first matching block. The loop's splits count a zone unread
+where its size or its recorded graphs answer
+([§7.2](#72-zone-map-pruning)). An uncapped count (`size()`) has nothing
+to stop at: it counts every split the selection touches the same way
 (`count_matching_rows`), the splits spawned onto the runtime's workers from
 two up, four per unit of available parallelism in flight, and counted as
 they finish.
