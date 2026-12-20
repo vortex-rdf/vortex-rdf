@@ -758,9 +758,10 @@ mod tests {
 
     /// The selections the pass is checked over, each beside its name, out of
     /// 6,000 rows in 2,000-row chunks: every row, a range across two chunk
-    /// boundaries, a small range, and id lists dense (seven rows in
-    /// eight), sparse (one in 23), clustered (each chunk's first 300 rows
-    /// amid one in 29) and few (one in 40).
+    /// boundaries, a range holding a chunk's last ten rows (a piece too few
+    /// rows to decode, read through the probe), a small range, and id lists
+    /// dense (seven rows in eight), sparse (one in 23), clustered (each
+    /// chunk's first 300 rows amid one in 29) and few (one in 40).
     fn pass_selections() -> Vec<(&'static str, RowSelection)> {
         let ids = |admit: &dyn Fn(u64) -> bool| {
             RowSelection::Ids(Buffer::from_iter((0..6_000u64).filter(|&i| admit(i))))
@@ -768,6 +769,10 @@ mod tests {
         vec![
             ("every row", RowSelection::All),
             ("a range", RowSelection::Range(1_500..4_700)),
+            (
+                "a range from a chunk's last rows",
+                RowSelection::Range(1_990..2_600),
+            ),
             ("a small range", RowSelection::Range(1_990..2_100)),
             ("dense ids", ids(&|i: u64| !i.is_multiple_of(8))),
             ("sparse ids", ids(&|i: u64| i.is_multiple_of(23))),

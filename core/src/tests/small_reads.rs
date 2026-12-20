@@ -75,6 +75,69 @@ async fn a_keep_of_a_few_located_rows_reads_points() {
     assert_eq!(rows, sorted_rows(&memory_kept).await);
 }
 
+/// The same point reads under a filter a match left pending (`(? p2 ? ?)`
+/// on an unindexed file): the filter is checked at the located rows before
+/// the keep reads its column, so a row the filter drops is not kept even
+/// where the keep admits its value, and a filter that drops every located
+/// row keeps none, reading no column. The in-memory store keeps the same
+/// rows.
+#[tokio::test]
+async fn point_reads_check_a_pending_filter_before_the_keep() {
+    let quads = modular_quads(2_000, 7, 11);
+    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let memory = built_store(quads, LayoutStrategy::Dictionary, vec![]).await;
+    let p2 = iri("p2");
+    let spell = |i: &usize| format!("<http://example.org/s{i:02}>");
+    // s02, s09 and s16 hold p2 (objects 2, 9 and 5); s05 and s12 hold p5
+    // (objects 5 and 1).
+    let subjects: Vec<String> = [2, 9, 16, 5, 12].iter().map(spell).collect();
+    let dropped: Vec<String> = [5, 12].iter().map(spell).collect();
+    let objects: Vec<String> = [2, 5, 1]
+        .iter()
+        .map(|i| format!("\"object {i}\""))
+        .collect();
+    let object_keep = Keep::set(codes(&file, &objects).await);
+    for (case, subjects, kept_rows) in [("some kept", &subjects, 2), ("none kept", &dropped, 0)] {
+        let subject_keep = Keep::set(codes(&file, subjects).await);
+        let view = matched_view(&file, None, Some(&p2), None, None).await;
+        assert_eq!(
+            view.view_statistics().selection,
+            SelectionKind::All,
+            "{case}: the filter pending over every row"
+        );
+        let rec = Recorder::start();
+        let kept = view
+            .keep(QuadColumn::S, &subject_keep)
+            .await
+            .unwrap()
+            .keep(QuadColumn::O, &object_keep)
+            .await
+            .unwrap();
+        let points = rec.picked(|event| match event {
+            Event::KeepByPoints(rows) => Some(*rows),
+            _ => None,
+        });
+        let spawned = rec.count(&Event::SplitSpawned);
+        drop(rec);
+        // Only the located rows the filter keeps are read for the object.
+        let expected_points = if kept_rows == 0 { vec![] } else { vec![3] };
+        assert_eq!(points, expected_points, "{case}: points read");
+        assert_eq!(spawned, 0, "{case}: nothing spawned");
+        let memory_kept = matched_view(&memory, None, Some(&p2), None, None)
+            .await
+            .keep(QuadColumn::S, &subject_keep)
+            .await
+            .unwrap()
+            .keep(QuadColumn::O, &object_keep)
+            .await
+            .unwrap();
+        let rows = sorted_rows(&kept).await;
+        assert_eq!(rows.len(), kept_rows, "{case}");
+        assert_eq!(rows, sorted_rows(&memory_kept).await, "{case}");
+    }
+}
+
 /// A quad's terms in their stored N-Triples spellings, the default graph
 /// `""`.
 fn quad_terms(quad: &Quad) -> [String; 4] {

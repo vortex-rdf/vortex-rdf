@@ -854,6 +854,86 @@ async fn test_s_keeps_on_an_unsorted_file_stream() {
     assert!(run.debug_selection_range().is_some());
 }
 
+/// The same unsorted file read into memory: its subject column carries no
+/// sorted stamp, so a subject keep searches no run of it, over every row or
+/// a window of them, and compares the column instead, agreeing with brute
+/// force.
+#[tokio::test]
+async fn test_s_keeps_on_an_unsorted_file_in_memory_compare() {
+    let (_dir, path) = write_unsorted_store_file(&fixture_quads(), 7).await;
+    let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let (lo, hi) = store
+        .dict_reader()
+        .unwrap()
+        .prefix_range("<http://example.org/s")
+        .await
+        .unwrap();
+    let mid = lo + (hi - lo) / 2;
+    let views = [
+        ("whole", store.clone()),
+        ("window", store.window(5, 2_000).await.unwrap()),
+    ];
+    let keeps = [
+        ("range", Keep::range(lo..mid)),
+        ("set", Keep::set([lo + 1, lo + 1501, lo + 2996])),
+    ];
+    for (tag, view) in &views {
+        let base = row_list(view).await;
+        for (name, keep) in &keeps {
+            let narrowed = view.keep(QuadColumn::S, keep).await.unwrap();
+            let want = brute_keep(&base, QuadColumn::S, keep);
+            assert!(!want.is_empty() && want.len() < base.len(), "{tag}: {name}");
+            assert_eq!(row_list(&narrowed).await, want, "{tag}: {name}");
+        }
+    }
+}
+
+/// A subject set kept on a by-reference run whose ids no read has taken
+/// (`(? p1 ? ?)`, 2,000 rows: wide enough for its view to name its pattern)
+/// over a base not sorted by subject (an unstamped file of 10,000 quads, the
+/// reference index built over its rows as written) locates no subject in
+/// the base, where no search can, and keeps through the run's ids instead:
+/// in memory and on file, the rows brute force keeps.
+#[tokio::test]
+async fn test_s_keeps_of_a_reference_run_on_an_unsorted_base_locate_nothing() {
+    let quads = graph_modular_quads(10_000, 5, 5, 7, &[GraphName::DefaultGraph]);
+    let (_dir, path) = write_unsorted_reference_store_file(&quads, 7).await;
+    let stores = [
+        (
+            "memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        ("file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    for (residency, store) in &stores {
+        let dict = store.dict_reader().unwrap();
+        let (lo, _) = dict.prefix_range("<http://example.org/s").await.unwrap();
+        let p1 = dict
+            .encode("<http://example.org/p1>")
+            .await
+            .unwrap()
+            .unwrap();
+        // Subjects 1, 1501 and 2996 hold `p1` (i % 5 == 1), subject 2 `p2`.
+        let keep = Keep::set([lo + 1, lo + 2, lo + 1501, lo + 2996]);
+        let mut want = brute_keep(&row_list(store).await, QuadColumn::S, &keep);
+        want.retain(|row| row[1] == p1);
+        assert_eq!(want.len(), 3, "{residency}");
+        let view = matched_view(store, None, Some(&iri("p1")), None, None).await;
+        assert!(
+            selection_pending(&view),
+            "{residency}: the run's ids unread"
+        );
+        assert_eq!(served_component(&view), None, "{residency}");
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::S, &keep).await.unwrap();
+        let rows = row_list(&kept).await;
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        drop(rec);
+        assert_eq!(located, 0, "{residency}: no subject located");
+        assert_eq!(rows, want, "{residency}");
+    }
+}
+
 /// The default writer's file past one scan split's worth of rows: subject
 /// keeps — ranges, small and mid-size sets looked up, a wide set streamed
 /// — over the whole file, a pending filter, a row window and an id list
