@@ -143,8 +143,11 @@ async fn file_written_with(
 }
 
 /// A Default file whose columns are zoned every 7 rows keeps no string
-/// map once read: its zones would not line up with the base's. Its rows
-/// still answer.
+/// map, loaded or read as a file: a map of zones of another length than
+/// [`ZONE_ROWS`] reads as none, as its zones would not line up with the
+/// base's. Its rows still answer: a load's count of `p3`, and a file
+/// view's count of `p0` over more than one zone's rows, all of them, which
+/// takes no zone whole.
 #[tokio::test]
 async fn string_maps_of_other_zones_read_as_none() {
     let quads = modular_quads(100, 7, 5);
@@ -164,6 +167,28 @@ async fn string_maps_of_other_zones_read_as_none() {
     let probe = Probe::new(None, Some(iri("p3")), None, None);
     let want = (0..quads.len()).filter(|i| i % 7 == 3).count();
     assert_eq!(store.count_probe(&probe).await.unwrap(), want);
+
+    // Past one zone's rows a file filter of terms asks its zones; every
+    // row holds `p0`, so each of its 7-row zones would be taken whole.
+    let rows = ZONE_ROWS + 1;
+    let built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(modular_quads(rows, 1, 5)),
+        LayoutStrategy::Default,
+        vec![],
+    )
+    .await
+    .unwrap();
+    let (_dir, path) = temp_store_file(&seven_row_zoned_file(built.array).await);
+    let file = VortexRdfStore::from_file(&path).await.unwrap();
+    let probe = Probe::new(None, Some(iri("p0")), None, None);
+    let count = || async { file.count_probe(&probe).await.unwrap() };
+    let (counted, rec) = zones_agree("a file of 7-row zones: (? p0 ? ?)", count).await;
+    assert_eq!(counted, rows, "every row");
+    assert_eq!(
+        rec.count_where(|e| matches!(e, Event::SplitAllRows(_))),
+        0,
+        "no zone taken whole"
+    );
 }
 
 /// An empty Default store builds, keeps no map beside its codes' and
@@ -230,14 +255,75 @@ fn string_residual_probes() -> Vec<(&'static str, Probe)> {
 /// Each of [`string_residual_probes`] answers as the rows do on a `layout`
 /// store of `Long` and `Stretches` graphs, zones on as off: its count, a
 /// capped count, windows of 1 and 64 rows at its start, middle and end, and
-/// every row.
+/// every row, those of the quads its pattern binds ([`answers_hold`]).
 async fn string_residuals_answer_as_rows_do(layout: LayoutStrategy) {
     for graphs in [Graphs::Long, Graphs::Stretches] {
-        let store = built_store(zone_quads(graphs), layout, vec![]).await;
+        let quads = zone_quads(graphs);
+        let store = built_store(quads.clone(), layout, vec![]).await;
         for (name, probe) in string_residual_probes() {
             let what = format!("{layout:?}, {graphs:?}: {name}");
-            zones_agree(&what, || probe_answers(&store, &probe)).await;
+            let (answers, _) = zones_agree(&what, || probe_answers(&store, &probe)).await;
+            answers_hold(&what, &answers, bound_rows(&quads, &probe));
         }
+    }
+}
+
+/// The quads of `quads` that `probe`'s pattern of terms binds, each shown
+/// as [`quads_of`] shows a string layout's rows.
+fn bound_rows(quads: &[Quad], probe: &Probe) -> Vec<String> {
+    use crate::store::schema::Slot;
+
+    fn binds<T: PartialEq>(slot: &Option<Slot<T>>, term: &T) -> bool {
+        match slot {
+            None => true,
+            Some(Slot::Term(bound)) => bound == term,
+            Some(Slot::Code(_)) => panic!("a pattern of terms binds no code"),
+        }
+    }
+    quads
+        .iter()
+        .filter(|quad| {
+            binds(&probe.subject, &quad.subject)
+                && binds(&probe.predicate, &quad.predicate)
+                && binds(&probe.object, &quad.object)
+                && binds(&probe.graph, &quad.graph_name)
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Asserts that `answers`, what [`probe_answers`] reads of a pattern, are
+/// those of `bound`, the rows the pattern binds: its count and its count
+/// capped from its middle, its rows (in any order), and each window the
+/// rows of its own reach in that order.
+fn answers_hold(what: &str, answers: &ProbeAnswers, mut bound: Vec<String>) {
+    let n = bound.len();
+    assert_eq!(answers.count, n, "{what}: its count");
+    assert_eq!(
+        answers.capped,
+        100.min(n - n / 2),
+        "{what}: its capped count"
+    );
+    assert_eq!(answers.rows.len(), n, "{what}: its rows");
+    let mut rows = answers.rows.clone();
+    rows.sort();
+    bound.sort();
+    assert!(rows == bound, "{what}: its rows are those it binds");
+    // The windows `probe_answers` reads, in order: 1 and 64 rows from the
+    // first, middle and last row, then every row from the middle on.
+    let mut reads: Vec<(usize, Option<usize>)> = Vec::new();
+    for offset in [0, n / 2, n.saturating_sub(1)] {
+        reads.extend([(offset, Some(1)), (offset, Some(64))]);
+    }
+    reads.push((n / 2, None));
+    assert_eq!(answers.windows.len(), reads.len(), "{what}: its windows");
+    for (window, (offset, limit)) in answers.windows.iter().zip(reads) {
+        let end = limit.map_or(n, |limit| (offset + limit).min(n));
+        assert!(
+            window[..] == answers.rows[offset..end],
+            "{what}: a window of rows {offset}..{end} holds {} rows, not those",
+            window.len()
+        );
     }
 }
 
@@ -307,8 +393,9 @@ async fn string_residuals_skip_and_take_zones_typed_object() {
 /// `(? type "Taxon" g1)` on a Default store with the copy index, built in
 /// memory and read back from its file: the index serves the taxa's run and
 /// checks its graph inside the run's component, on the component's string
-/// graph map (its zones classed, its mixed rows read there), answering as
-/// the rows do with zones off.
+/// graph map. A count reads the run's rows of only the two zones where
+/// graph 1 meets graph 2, and every read answers as the rows do with zones
+/// off.
 #[tokio::test]
 async fn string_index_runs_check_their_graph() {
     let quads = zone_quads(Graphs::Long);
@@ -324,17 +411,26 @@ async fn string_index_runs_check_their_graph() {
         Some(plain_literal("Taxon")),
         Some(iri_graph("g1")),
     );
+    // `index:posg` holds `link`'s run, then the taxa's (its rows RUN..2 *
+    // RUN), graph 1 the first half of each: the zone holding the taxa's
+    // first row holds `link`'s last rows too, of graph 2, and the zone
+    // holding graph 1's last taxa, inside the run, holds graph 2's first.
+    // Graph 1's other zones are taken whole, graph 2's skipped.
+    let shared = (RUN.div_ceil(ZONE_ROWS) * ZONE_ROWS - RUN) as u64;
     for (how, store) in [("built", &built), ("read", &read)] {
         let what = format!("{how}: (? type Taxon g1)");
-        let (answers, rec) = zones_agree(&what, || probe_answers(store, &probe)).await;
+        let (answers, _) = zones_agree(&what, || probe_answers(store, &probe)).await;
         assert_eq!(answers.count, RUN / 2, "{how}: graph 1's taxa");
-        assert!(
-            rec.count_where(|e| matches!(e, Event::ComponentChecked(_))) > 0,
-            "{how}: checked in its component"
-        );
-        assert!(
-            rec.count_where(|e| matches!(e, Event::ZonesClassed(_))) > 0,
-            "{how}: its zones classed"
+        let count = || async { store.count_probe(&probe).await.unwrap() };
+        let (_, rec) = zones_agree(&what, count).await;
+        let checked = rec.picked(|e| match e {
+            Event::ComponentChecked(rows) => Some(*rows),
+            _ => None,
+        });
+        assert_eq!(
+            checked,
+            [shared, ZONE_ROWS as u64],
+            "{how}: the run's rows of the zones where the graphs meet"
         );
     }
 }
