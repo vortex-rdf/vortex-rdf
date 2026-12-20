@@ -1,35 +1,26 @@
 //! A view's data: [`QuadsSource`] (the base, in memory or in a file as its
-//! [`Backend`], with the [`ViewSelection`] and tombstones that pick the rows
-//! a view exposes), [`Tail`] (the rows appended since construction) and
-//! `selection` (the selection types). A derived view is built from its
-//! parent's source through the constructors here
+//! [`Backend`], with the [`ViewSelection`] that picks the rows a view
+//! exposes) and `selection` (the selection types). A derived view is
+//! built from its parent's source through the constructors here
 //! ([`QuadsSource::in_memory_with`], [`QuadsSource::with_selection`], …),
 //! never field by field.
 
 pub(crate) mod pending;
 pub(crate) mod selection;
-pub(crate) mod tail_keys;
 
 use std::sync::Arc;
 
-use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::{Chunked, ChunkedArray};
-use vortex_array::{ArrayRef, IntoArray, RecursiveCanonical, VortexSessionExecute};
-use vortex_mask::Mask;
+use vortex_array::ArrayRef;
 
-use crate::error::{Result, VortexRdfError};
-use crate::session::VORTEX_SESSION;
+use crate::error::Result;
+use crate::store::SortOrder;
 use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
-use crate::store::layouts::{ChunkDecode, ResolvedLayout, StringLayout};
 use crate::store::probes::StructProbes;
 use crate::store::query::located::LocatedTables;
-use crate::store::read::live::Live;
 use crate::store::resident::CodeAccess;
-use crate::store::scan::gather::gather_live;
+use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::view::tail_keys::TailKeys;
-use crate::store::{RawQuad, SortOrder};
 use crate::zone_stats::quad_zones::QuadZones;
 
 #[cfg(feature = "file-io")]
@@ -42,20 +33,15 @@ use crate::store::scan::file_exprs::{CodeEqs, PushedFilter};
 use crate::store::scan::file_filter::SplitMasks;
 
 /// A view's base rows: the base the store was constructed from, never
-/// rewritten, and the selection and tombstones that narrow it. Base row ids
-/// stay valid for as long as the view lives, so the index components' `rid`
-/// columns address them across matches.
+/// rewritten, and the selection that narrows it. Base row ids stay valid for
+/// as long as the view lives, so the index components' `rid` columns address
+/// them across matches.
 #[derive(Clone)]
 pub(crate) struct QuadsSource {
     /// The base rows this view covers. It may be pending: on a served match
     /// (the backend's `serve`), or on a view built only to be counted or
     /// windowed (see [`ViewSelection`]).
     pub(crate) selection: ViewSelection,
-    /// The tombstones: one bit per base row, set for the rows deleted since
-    /// construction (on file, since the open); `None` until a delete. Every
-    /// read applies them ([`RowSelection::live_mask`]); only compaction
-    /// reclaims them.
-    pub(crate) deleted: Option<Mask>,
     /// Where the base rows live, with what the backend keeps beside them.
     pub(crate) backend: Backend,
 }
@@ -74,14 +60,14 @@ impl Backend {
     /// The exact `(min, max)` of the base's whole code column `column`: an
     /// in-memory base's zone map keeps them, as a file's footer does. `None`
     /// for a column without them (a string layout's).
-    pub(crate) fn column_bounds(&self, column: &str) -> Option<(u64, u64)> {
+    pub(crate) fn column_bounds(&self, column: QuadColumn) -> Option<(u64, u64)> {
         match self {
             Backend::InMemory(memory) => memory
                 .zones
-                .of_column(column)
+                .of_column(column.name())
                 .and_then(|zones| zones.column_bounds()),
             #[cfg(feature = "file-io")]
-            Backend::File(base) => crate::zone_stats::zone_map::footer_bounds(&base.file, column),
+            Backend::File(base) => base.file.column_bounds(column),
         }
     }
 }
@@ -90,13 +76,12 @@ impl Backend {
 /// beside it, and the serve plan of a served view.
 #[derive(Clone)]
 pub(crate) struct MemoryBase {
-    /// The whole base array; selections, tombstones and index row ids
-    /// address its rows.
+    /// The whole base array; selections and index row ids address its
+    /// rows.
     pub(crate) base: ArrayRef,
     /// The index components over `base`, in a native file's index child
     /// schema; empty without indexes. Shared across views (`Arc`): their
-    /// `rid` columns address base rows, which views and tombstones never
-    /// renumber.
+    /// `rid` columns address base rows, which views never renumber.
     pub(crate) components: Arc<[IndexComponent]>,
     /// The encoded-search probes over `base`'s columns ([`StructProbes`]),
     /// resolved lazily and shared by every view of this base; a new base
@@ -114,7 +99,8 @@ pub(crate) struct MemoryBase {
     /// when its resolution is the view's sole restriction; a window, keep,
     /// partition or chained match of a served view narrows it (its range, or
     /// the rows it kept), the selection staying pending beside it (see
-    /// [`ViewSelection`]).
+    /// [`ViewSelection`]), but a set of subjects a keep locates in the base,
+    /// which drops it (`query/served/keep.rs`).
     pub(crate) serve: Option<InMemoryServePlan>,
     /// The columns of the tables a located run of a code pattern searches
     /// and reads ([`LocatedTables`]): `base`'s and its index components',
@@ -129,9 +115,7 @@ pub(crate) struct MemoryBase {
 #[derive(Clone)]
 pub(crate) struct FileBase {
     /// The shared file handle: its cached schema, metadata and layout
-    /// reader, and the path an owner's compaction atomically rewrites before
-    /// reopening it (`compaction.rs`; a derived view's compaction never
-    /// touches the file). Every root row is a quad row, the dictionary and
+    /// reader. Every root row is a quad row, the dictionary and
     /// the index children having row spaces of their own, so
     /// `file.row_count()` is the base's row count.
     pub(crate) file: Arc<NativeStoreFile>,
@@ -144,7 +128,9 @@ pub(crate) struct FileBase {
     /// leaves beside the plan is a residual the plan's terms cover); a
     /// window, keep, partition or chained match of a served view narrows it
     /// (its located range, or the rows it kept), the selection staying
-    /// pending and the filter resolved beside it (see [`ViewSelection`]).
+    /// pending and the filter resolved beside it (see [`ViewSelection`]),
+    /// but a set of subjects a keep locates in the base, which drops it
+    /// (`query/served/keep.rs`).
     pub(crate) serve: Option<FileServePlan>,
 }
 
@@ -165,8 +151,8 @@ pub(crate) enum FileFilter {
     /// found to cut no row, beside its masks, one per evaluated split in file
     /// order: the view's reads take their rows from the masks, and its
     /// counts their bits, so no read evaluates the filter again. The filter
-    /// stays for what narrows the view (a chained match, a keep, a delete),
-    /// which evaluates it with the narrowing. Kept only for a filter of code
+    /// stays for what narrows the view (a chained match, a keep), which
+    /// evaluates it with the narrowing. Kept only for a filter of code
     /// equalities over columns with chunk probes, the one the reads by id
     /// check, and only while the masks are smaller than the ids of the rows
     /// they keep; they are read off their bits, so nothing caches beside
@@ -244,12 +230,11 @@ impl FileFilter {
 }
 
 impl QuadsSource {
-    /// Every row of `backend`, nothing deleted: a store's own source after a
-    /// construction or an open.
+    /// Every row of `backend`: a store's own source after a construction or
+    /// an open.
     pub(crate) fn new(backend: Backend) -> Self {
         QuadsSource {
             selection: ViewSelection::all(),
-            deleted: None,
             backend,
         }
     }
@@ -279,20 +264,11 @@ impl QuadsSource {
         Some((&base.file, base.filter.to_evaluate()?))
     }
 
-    /// Whether the selection is pending with no serve plan: an index run's
-    /// ids deferred ([`defers_run_without_plan`](Self::defers_run_without_plan))
-    /// or an in-memory compare left pending, which a window resolves only as
-    /// far as it reaches.
-    pub(crate) fn is_pending_without_plan(&self) -> bool {
-        !matches!(self.selection, ViewSelection::Exact(_)) && self.served_component().is_none()
-    }
-
-    /// Whether an index run's ids are deferred with no serve plan: a view
-    /// built only to be counted or windowed (`IdsNeed::CountOrWindow`).
-    /// Counting, windowing or keeping resolves it; nothing that reads rows
-    /// holds one, so no view a caller gets back is in this state.
-    pub(crate) fn defers_run_without_plan(&self) -> bool {
-        matches!(self.selection, ViewSelection::Pending { .. }) && self.served_component().is_none()
+    /// The plan serving this view off a file's index, when one does
+    /// ([`FileServePlan`]); `None` in memory.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn file_plan(&self) -> Option<&FileServePlan> {
+        self.file()?.serve.as_ref()
     }
 
     /// Whether this source still covers every base row: no pushed-down
@@ -330,7 +306,7 @@ impl QuadsSource {
         }
     }
 
-    /// The live base rows a window's kept filter masks hold
+    /// The base rows a window's kept filter masks hold
     /// ([`FileFilter::Kept`]), counted off the masks; `None` without them,
     /// and in memory.
     pub(crate) fn evaluated_len(&self) -> Option<usize> {
@@ -416,28 +392,26 @@ impl QuadsSource {
         }
     }
 
-    /// The `limit` rows after skipping `offset` of a selection held pending
-    /// for a window (`IdsNeed::CountOrWindow`), beside the base's live rows
-    /// as far as the window knows them ([`Live`]), read without the
-    /// selection's other ids ([`ViewSelection::window`]). `None` for a view
-    /// with a pending file filter, and for any selection that window does
-    /// not cut, whose window comes from its materialized selection.
+    /// The `limit` rows after skipping `offset` of a pending selection with
+    /// no plan to serve it (a run whose ids a match left to the first read,
+    /// or a compare left pending), read without the selection's other ids
+    /// ([`ViewSelection::window`]). `None` for a view with a
+    /// pending file filter, and for any selection that window does not cut,
+    /// whose window comes from its materialized selection.
     pub(crate) async fn located_window(
         &self,
         offset: usize,
         limit: usize,
-    ) -> Result<Option<(RowSelection, Live)>> {
+    ) -> Result<Option<RowSelection>> {
         if self.has_filter() {
             return Ok(None);
         }
-        self.selection
-            .window(offset, limit, self.deleted.as_ref())
-            .await
+        self.selection.window(offset, limit).await
     }
 
     /// This source under `selection`, its reads served by `serve`, over
-    /// `memory` (its own in-memory base): the same base, components, probes
-    /// and tombstones.
+    /// `memory` (its own in-memory base): the same base, components and
+    /// probes.
     #[inline]
     pub(crate) fn in_memory_with(
         &self,
@@ -447,7 +421,6 @@ impl QuadsSource {
     ) -> Self {
         QuadsSource {
             selection,
-            deleted: self.deleted.clone(),
             backend: Backend::InMemory(MemoryBase {
                 base: memory.base.clone(),
                 components: Arc::clone(&memory.components),
@@ -461,8 +434,7 @@ impl QuadsSource {
     }
 
     /// This source under `filter` and `selection`, its reads served by
-    /// `serve`, over `base` (its own file base): the same file handle and
-    /// tombstones.
+    /// `serve`, over `base` (its own file base): the same file handle.
     #[inline]
     #[cfg(feature = "file-io")]
     pub(crate) fn file_with(
@@ -474,7 +446,6 @@ impl QuadsSource {
     ) -> Self {
         QuadsSource {
             selection,
-            deleted: self.deleted.clone(),
             backend: Backend::File(FileBase {
                 file: Arc::clone(&base.file),
                 filter,
@@ -486,8 +457,7 @@ impl QuadsSource {
     /// This source under `selection`, with no serve plan; a file source keeps
     /// the filter its rows must still pass, pending
     /// ([`FileFilter::derived`]). A pending `selection` keeps its deferred
-    /// ids without a plan, which only a view built to be counted or windowed
-    /// may hold ([`defers_run_without_plan`](Self::defers_run_without_plan)).
+    /// ids without a plan, for the first read that needs them.
     #[inline]
     pub(crate) fn with_selection(&self, selection: ViewSelection) -> Self {
         match &self.backend {
@@ -498,8 +468,7 @@ impl QuadsSource {
     }
 
     /// This source over every base row, with no filter and no serve plan:
-    /// the same base (or file), components and tombstones, as an owner holds
-    /// them.
+    /// the same base (or file) and components, as an owner holds them.
     pub(crate) fn unrestricted(&self) -> Self {
         match &self.backend {
             Backend::InMemory(memory) => self.in_memory_with(memory, ViewSelection::all(), None),
@@ -523,24 +492,6 @@ impl QuadsSource {
         self
     }
 
-    /// This source with the base rows `doomed` sets added to its tombstones,
-    /// sharing the base (or file) and the components: tombstones never
-    /// renumber base rows, so the components' row ids stay valid.
-    ///
-    /// Only an owner's source takes tombstones: every base row selected and
-    /// no filter pending ([`is_unrefined`](Self::is_unrefined)), so there is
-    /// no plan to lose and no filter to keep. The delete that calls this is
-    /// owner-gated.
-    pub(crate) fn with_tombstones(&self, doomed: Mask) -> Self {
-        debug_assert!(
-            self.is_unrefined(),
-            "only an owner's source (every row selected, no filter) takes tombstones"
-        );
-        let mut source = self.with_selection(self.selection.clone());
-        source.deleted = Some(union_deleted(self.deleted.as_ref(), doomed));
-        source
-    }
-
     /// This source selecting no base row, with no serve plan and (in memory)
     /// no index components; a file source keeps its filter.
     pub(crate) fn emptied(&self) -> Self {
@@ -551,206 +502,5 @@ impl QuadsSource {
             Backend::File(_) => {}
         }
         source
-    }
-}
-
-/// Rows appended since construction, held apart so the base (its row ids,
-/// indexes, tombstones and file) is never rewritten. A match runs the base's
-/// own paths, mask-scans the tail and unions the two. The rows are in the
-/// layout [`layout_for`](Self::layout_for) gives the store's, and
-/// `compact_with_indexes` folds them into the base, re-sorted, re-encoded
-/// and re-indexed.
-///
-/// Selection and tombstones work as the base's do, in tail-local row ids
-/// (`0..rows.len()`): views narrow `selection`, deletes set bits in `deleted`,
-/// and every read applies both (`scan::gather::gather_live`).
-#[derive(Clone)]
-pub(crate) struct Tail {
-    /// The appended rows: a flat first chunk and one chunk per later append,
-    /// folded flat by the flatten policy ([`TAIL_FLATTEN_FLOOR`],
-    /// [`TAIL_MAX_CHUNKS`]) so a scan sees a bounded number of chunks.
-    pub(crate) rows: ArrayRef,
-    /// The tail rows visible through this store or derived view, in tail-local
-    /// ids.
-    pub(crate) selection: RowSelection,
-    /// Tail rows deleted since they were appended, one bit per tail row
-    /// (`None` until something is deleted).
-    pub(crate) deleted: Option<Mask>,
-    /// The string layout `rows` are stored in: [`layout_for`](Self::layout_for)
-    /// the store's.
-    pub(crate) layout: StringLayout,
-    /// The keys of `rows`, which a fully bound match reads instead of
-    /// comparing every row ([`TailKeys`]).
-    pub(crate) keys: TailKeys,
-}
-
-/// Tail flatten policy: appended chunks are folded into the flat first chunk
-/// once their row count reaches `max(flat_len, TAIL_FLATTEN_FLOOR)`, so the
-/// tail is rewritten geometrically rather than on every add.
-pub(crate) const TAIL_FLATTEN_FLOOR: usize = 1_024;
-/// Tail flatten policy: appended chunks are folded into the flat first chunk
-/// once the tail holds more than this many chunks, whatever their row counts,
-/// so tail scans (which visit every chunk) stay dense.
-pub(crate) const TAIL_MAX_CHUNKS: usize = 64;
-
-impl Tail {
-    /// The layout of a tail beside a base in `base`, always one that stores
-    /// strings: the base's, except Default under the Dictionary layout, whose
-    /// sorted dictionary has no code for an appended term; patterns then
-    /// probe the base by code and the tail by string.
-    pub(crate) fn layout_for(base: &ResolvedLayout) -> StringLayout {
-        match base {
-            ResolvedLayout::Default | ResolvedLayout::Dictionary(_) => StringLayout::Default,
-            ResolvedLayout::TypedObject => StringLayout::TypedObject,
-        }
-    }
-
-    /// A tail of fresh `rows` in `layout`, every row visible and none
-    /// deleted, every row keyed.
-    pub(crate) fn new(rows: ArrayRef, layout: StringLayout) -> Result<Tail> {
-        let keys = TailKeys::of(&rows, layout)?;
-        Ok(Tail {
-            rows,
-            selection: RowSelection::All,
-            deleted: None,
-            layout,
-            keys,
-        })
-    }
-
-    /// The same rows and tombstones under a different `selection`.
-    pub(crate) fn with_selection(&self, selection: RowSelection) -> Tail {
-        Tail {
-            rows: self.rows.clone(),
-            selection,
-            deleted: self.deleted.clone(),
-            layout: self.layout,
-            keys: self.keys.clone(),
-        }
-    }
-
-    /// How many tail rows this view selects that are not tombstoned.
-    pub(crate) fn live_len(&self) -> usize {
-        self.selection
-            .live_len(self.deleted.as_ref(), self.rows.len())
-    }
-
-    /// This tail narrowed to its `limit` live rows after skipping `offset`,
-    /// in tail order.
-    pub(crate) fn window(&self, offset: usize, limit: usize) -> Tail {
-        self.with_selection(self.selection.window(
-            offset,
-            limit,
-            self.deleted.as_ref(),
-            self.rows.len(),
-        ))
-    }
-
-    /// This tail with the rows `doomed` selects (tail-local ids, as a matched
-    /// view's tail selection holds them) added to its tombstones, under the
-    /// same selection. Like [`QuadsSource::with_tombstones`], for an owner's
-    /// tail only (selection `All`); the delete that calls it is owner-gated.
-    pub(crate) fn tombstoned(&self, doomed: &RowSelection) -> Tail {
-        Tail {
-            rows: self.rows.clone(),
-            selection: self.selection.clone(),
-            deleted: Some(union_deleted(
-                self.deleted.as_ref(),
-                doomed.to_mask(self.rows.len()),
-            )),
-            layout: self.layout,
-            keys: self.keys.clone(),
-        }
-    }
-
-    /// The tail rows visible through this store, tombstones dropped, in tail
-    /// order.
-    pub(crate) fn live_rows(&self) -> Result<ArrayRef> {
-        gather_live(&self.rows, &self.selection, self.deleted.as_ref(), None)
-    }
-
-    /// The tail rows visible through this store decoded to `T`, in tail
-    /// order; a gather failure is the one `Err` element. Synchronous, as
-    /// [`raw_quads`](Self::raw_quads) is.
-    pub(crate) fn decode<T: ChunkDecode>(&self) -> Vec<Result<T>> {
-        match self.live_rows() {
-            Ok(rows) => T::from_strings(self.layout, &rows),
-            Err(e) => vec![Err(e)],
-        }
-    }
-
-    /// The tail rows visible through this store, decoded to raw quads in
-    /// tail order: the tail holds N-Triples strings, whatever the base's
-    /// layout.
-    pub(crate) fn raw_quads(&self) -> Result<Vec<RawQuad>> {
-        self.layout.raw_quads(&self.live_rows()?)
-    }
-
-    /// A tail of this tail's live rows followed by `fresh`, every row
-    /// visible: `fresh` is one more chunk, and the chunks after the first are
-    /// folded into it per [`TAIL_FLATTEN_FLOOR`]/[`TAIL_MAX_CHUNKS`]. The new
-    /// tail renumbers the rows, which is safe: views of the pre-append store
-    /// keep the old tail, and an owner's selection is `All`.
-    ///
-    /// Without tombstones, under an owner's selection, the new tail holds this
-    /// tail's rows in order and then `fresh`'s, so its keys are these keys
-    /// extended by `fresh`'s alone. Dropping a tombstoned row renumbers every
-    /// row after it, and the new tail's rows are keyed again.
-    pub(crate) fn append(&self, fresh: ArrayRef) -> Result<Tail> {
-        let old = self.live_rows()?;
-        let dtype = old.dtype().clone();
-        // Only `fresh` needs its dtype checked: every chunk of `old` has
-        // `dtype` already, which a chunked array of up to `TAIL_MAX_CHUNKS`
-        // chunks would otherwise check again on every append.
-        if fresh.dtype() != &dtype {
-            return Err(VortexRdfError::Vortex(vortex_error::vortex_err!(
-                "appended rows of type {} do not match the tail's {dtype}",
-                fresh.dtype()
-            )));
-        }
-        let keys = match (&self.deleted, &self.selection) {
-            (None, RowSelection::All) => Some(self.keys.extended(&fresh)?),
-            _ => None,
-        };
-        let mut chunks = match old.clone().try_downcast::<Chunked>() {
-            Ok(ch) => ch.chunks(),
-            Err(_) => vec![old],
-        };
-        let flat_len = chunks[0].len();
-        let accreted: usize = chunks[1..].iter().map(|c| c.len()).sum::<usize>() + fresh.len();
-        chunks.push(fresh);
-        let n_chunks = chunks.len();
-        // SAFETY: every chunk has `dtype`: those of `old` are the chunks of an
-        // array of `dtype` (a chunked array's own, or `old` itself), and the
-        // last is `fresh`, checked above.
-        let combined = unsafe { ChunkedArray::new_unchecked(chunks, dtype) }.into_array();
-        let rows = if accreted >= flat_len.max(TAIL_FLATTEN_FLOOR) || n_chunks > TAIL_MAX_CHUNKS {
-            let mut ctx = VORTEX_SESSION.create_execution_ctx();
-            combined
-                .execute::<RecursiveCanonical>(&mut ctx)?
-                .0
-                .into_array()
-        } else {
-            combined
-        };
-        // `live_rows` dropped the tombstoned rows, so the new tail has none.
-        match keys {
-            Some(keys) => Ok(Tail {
-                rows,
-                selection: RowSelection::All,
-                deleted: None,
-                layout: self.layout,
-                keys,
-            }),
-            None => Tail::new(rows, self.layout),
-        }
-    }
-}
-
-/// The `existing` tombstones with the `doomed` rows added.
-fn union_deleted(existing: Option<&Mask>, doomed: Mask) -> Mask {
-    match existing {
-        Some(existing) => existing | &doomed,
-        None => doomed,
     }
 }

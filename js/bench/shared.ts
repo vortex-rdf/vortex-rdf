@@ -55,7 +55,6 @@ export const N_TRIPLES = Number(process.env.BENCH_SIZE ?? 0) || (dim > 0 ? dim *
  *  Matches the Rust suite's `WANT_GRAPHS` and the Python suite's
  *  BENCH_GRAPHS_QUADS, so all three tabs describe the same shape. */
 export const GRAPHS = Number(process.env.BENCH_GRAPHS_QUADS ?? 8);
-export const MUT_BATCH = Number(process.env.MUT_BATCH ?? 10_000); // add/delete batch, independent of scale
 
 // The dataset-generation layer (genDataset and friends, the probe patterns,
 // and the dense-cube generators) lives in ./datasets.ts — pure, so the
@@ -87,10 +86,6 @@ export interface StoreAdapter<H = unknown> {
      *  read's `countMatch` keeps nothing past its end. */
     matchHeld?(h: H, p: Pat): { rows: number; result: unknown };
     build(quads: Quad[]): Promise<H> | H; // ingest (idiomatic bulk API per lib)
-    newEmpty(): Promise<H> | H; // empty store (add phase)
-    addAll(h: H, quads: Quad[]): Promise<void> | void; // per-quad add loop
-    addBatch?(h: H, quads: Quad[]): Promise<void> | void; // optional batch add (Vortex)
-    deleteAll(h: H, quads: Quad[]): Promise<void> | void; // per-quad delete loop
     countMatch(h: H, p: Pat): Promise<number> | number; // count by consuming — every result term is read (consumeStream, consumeQuads)
     /** Resolve the pattern and return only the match count — no term value is
      *  read. Each store's cheapest correct count path (a count API where one
@@ -108,13 +103,11 @@ export interface StoreAdapter<H = unknown> {
     // Operations a store cannot perform in this environment, as opposed to slow
     // ones. When set, the worker emits explained `unsupported` cells instead of
     // timing anything: `ingestUnsupported` covers build-from-quads (hdt's wasm
-    // surface is read-only — `build` opens a pre-built artifact instead),
+    // surface is read-only — `build` opens a pre-built artifact instead), and
     // `quadsUnsupported` covers the named-graph dataset (the HDT model has no
-    // graphs), and `mutationUnsupported` covers add/delete. Same vocabulary as
-    // the Rust and Python tabs' unsupported rows.
+    // graphs). Same vocabulary as the Rust and Python tabs' unsupported rows.
     ingestUnsupported?: string;
     quadsUnsupported?: string;
-    mutationUnsupported?: string;
     // Both Vortex and oxigraph (the bench's own build of its JS binding,
     // bench/oxigraph-pkg) are wasm-bindgen: `.free()` deterministically drops
     // the WASM-side allocation. The generated FinalizationRegistry is a fallback
@@ -169,10 +162,6 @@ export function vortexAdapter(variant: { slug: string; label: string; options: B
         obtained: 'built',
         counter: async () => vortexCounter(),
         build: (quads) => VortexRdfStore.fromQuads(quads, variant.options),
-        newEmpty: () => VortexRdfStore.empty(),
-        addAll: async (h, quads) => { for (const q of quads) await h.addQuad(q); },
-        addBatch: (h, quads) => h.addQuads(quads),
-        deleteAll: async (h, quads) => { for (const q of quads) await h.deleteQuad(q); },
         countMatch: (h, p) => consumeStream(h.match(p.s, p.p, p.o, p.g)),
         countOnly: (h, p) => h.countQuads(p.s, p.p, p.o, p.g),
         snapshot: (h) => h.toBytes(),
@@ -205,9 +194,6 @@ export function rdfStoresAdapter(kind: 'default' | 'single', label: string): Sto
         // No counter: a pure-JS store's memory is all JS heap.
         obtained: 'built',
         build: (quads) => { const s = newRdfStore(kind); for (const q of quads) s.addQuad(q); return s; },
-        newEmpty: () => newRdfStore(kind),
-        addAll: (h, quads) => { for (const q of quads) h.addQuad(q); },
-        deleteAll: (h, quads) => { for (const q of quads) h.removeQuad(q); },
         countMatch: (h, p) => consumeStream(h.match(p.s, p.p, p.o, p.g)),
         countOnly: (h, p) => h.countQuads(p.s, p.p, p.o, p.g),
     };
@@ -242,11 +228,11 @@ export function loadOxigraph(): Promise<Oxigraph> {
     return oxigraphLoad;
 }
 
-/** A Store from the loaded module, built from `quads` if given. Synchronous,
- *  so the adapter's timed build and newEmpty stay a bare constructor call. */
-function newOxiStore(quads?: Quad[]): OxiStore {
+/** A Store from the loaded module, built from `quads`. Synchronous, so the
+ *  adapter's timed build stays a bare constructor call. */
+function newOxiStore(quads: Quad[]): OxiStore {
     if (!oxigraph) throw new Error("oxigraph is not loaded: call the adapter's init() first");
-    return new oxigraph.mod.Store(quads as unknown as Iterable<never> | undefined);
+    return new oxigraph.mod.Store(quads as unknown as Iterable<never>);
 }
 
 export function oxigraphAdapter(): StoreAdapter<OxiStore> {
@@ -260,9 +246,6 @@ export function oxigraphAdapter(): StoreAdapter<OxiStore> {
             return wasmCounter('oxigraph', mod, wasm);
         },
         build: (quads) => newOxiStore(quads), // bulk via constructor
-        newEmpty: () => newOxiStore(),
-        addAll: (h, quads) => { for (const q of quads) h.add(q as never); },
-        deleteAll: (h, quads) => { for (const q of quads) h.delete(q as never); },
         countMatch: (h, p) => consumeQuads(h.match(p.s as never, p.p as never, p.o as never, p.g as never)),
         matchHeld: (h, p) => {
             const result = h.match(p.s as never, p.p as never, p.o as never, p.g as never);
@@ -341,7 +324,6 @@ export function hdtAdapter(): StoreAdapter<Hdt> {
             'the wasm bindings are read-only — the artifact is built natively '
             + '(by the hdt crate\'s own CLI) and only opened here',
         quadsUnsupported: 'the HDT format has no named graphs — triples only',
-        mutationUnsupported: 'an HDT file is immutable once built',
         // `build` opens the pre-built artifact; the quads argument is only the
         // consistency check that the artifact and this run's generated dataset
         // are the same rows — the probe-count cross-check then verifies the
@@ -364,9 +346,6 @@ export function hdtAdapter(): StoreAdapter<Hdt> {
             }
             return h;
         },
-        newEmpty: () => { throw new Error('hdt is read-only'); },
-        addAll: () => { throw new Error('hdt is read-only'); },
-        deleteAll: () => { throw new Error('hdt is read-only'); },
         countMatch: (h, p) => {
             const ids = h.triple_ids_with_pattern(hdtTerm(p.s), hdtTerm(p.p), hdtTerm(p.o));
             // Materialize every term string, in windows — the counterpart of
@@ -405,13 +384,6 @@ export const ADAPTERS: StoreAdapter[] = [
     hdtAdapter(),
 ];
 
-// Representative subset for mutations (per-quad add/delete is the fair cross-lib path).
-export const MUT_ADAPTERS: StoreAdapter[] = [
-    vortexAdapter({ slug: 'vortex', label: 'Vortex', options: { layout: 'dictionary' } }),
-    rdfStoresAdapter('default', 'rdf-stores (default)'),
-    oxigraphAdapter(),
-];
-
 // ─── Result normalization (dashboard shape) ──────────────────────────────────
 export interface Row {
     group: string; variant: string | null; id: string;
@@ -421,7 +393,7 @@ export interface Row {
     samples: string;
     /** Cache regime this row was measured in — 'warm' is a repeat query on an
      *  open store, 'cold' opens one per iteration and answers its first. Absent
-     *  on rows where the distinction does not apply (ingest, mutation). */
+     *  on rows where the distinction does not apply (ingest, open). */
     regime?: 'cold' | 'warm';
     /** An operation this store cannot perform, as opposed to a slow one. */
     unsupported?: boolean;
@@ -450,15 +422,15 @@ export interface WorkerOutput {
 export interface DictMemoryPoint {
     slug: string; n: number; subjectRatio?: number; objectRatio?: number;
     cardinality: { terms: number; [k: string]: unknown };
-    stores: number; deletes: number;
+    stores: number;
     wasmPerStore: (number | null)[];
     wasmAfterInit: number | null; wasmAfterGen: number | null;
     wasmAfterFirstQuery: number | null; wasmAfterFullScan: number | null;
-    wasmAfterRebuild: number | null; wasmAfterFree: number | null;
+    wasmAfterFree: number | null;
     jsAfterInit: number; jsAfterBuild: number; jsAfterFirstQuery: number;
-    jsAfterFullScan: number; jsAfterRebuild: number;
+    jsAfterFullScan: number;
     rssAfterBuild: number | null; peakRssMb: number | null;
-    scanMs: number; decodeMs: number; mutateQueryMs: number;
+    scanMs: number; decodeMs: number;
     fullRows: number; firstQueryRows: number; decodedChars: number;
 }
 

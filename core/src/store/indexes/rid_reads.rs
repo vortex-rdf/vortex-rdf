@@ -14,7 +14,7 @@ use vortex_buffer::Buffer;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 
 use super::COL_RID;
-use super::components::{check_addressable, sorted_row_ids};
+use super::components::{check_addressable, sort_unique_ids, sorted_row_ids};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -119,6 +119,23 @@ pub(crate) async fn read_located_rids(
     #[cfg(test)]
     file.note(FileCounter::LocatedRidScans, 1);
     scan_located_row_ids(child, range).await
+}
+
+/// The row ids of located index-child runs (ascending, disjoint, none
+/// empty), in base row order: each run's read as one run's are
+/// ([`read_located_rids`]), merged.
+pub(crate) async fn read_located_runs_rids(
+    file: &NativeStoreFile,
+    child: &ChildReader,
+    runs: &[Range<u64>],
+) -> Result<Buffer<RowId>> {
+    let mut ids = Vec::with_capacity(runs.iter().map(|run| (run.end - run.start) as usize).sum());
+    for run in runs {
+        ids.extend_from_slice(&read_located_rids(file, child, run.clone()).await?);
+    }
+    sort_unique_ids(&mut ids);
+    check_addressable(&ids)?;
+    Ok(Buffer::from(ids))
 }
 
 /// Run a rid-only scan and decode its row-id column into the ascending,

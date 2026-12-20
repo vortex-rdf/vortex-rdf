@@ -4,14 +4,14 @@
 //! table's sortedness provenance (`quads_sorted`) onto the root metadata a
 //! reader trusts; the
 //! `quads_stream_to_*` entry points; and [`write_sorted_store`], the sorted
-//! build into a file that the file writer and a compaction share, through
-//! [`PendingStore`], the one way a store reaches a path on disk.
+//! build into a file, through [`PendingStore`], the one way a store reaches
+//! a path on disk.
 
 use crate::error::{Result, VortexRdfError};
 
+use crate::io::container::gate::{ROOT_CHUNKS_AHEAD, gate};
 use crate::io::container::{self, child_strategy};
 use crate::store::builders::BuiltStream;
-use crate::store::indexes::components::ChildStream;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_io::VortexWrite;
 
@@ -37,6 +37,12 @@ use futures::Stream;
 /// `VORTEX_RDF_SPILL_DIR`, else the OS temp dir, in a hidden
 /// `.vortex-rdf.spill-<uuid>` directory removed when the write ends.
 ///
+/// The build's memory budget is `VORTEX_RDF_BUILD_MEMORY`, a byte count with
+/// an optional `K`, `M`, `G` or `T` (1 GiB unset). A value that is not one,
+/// or a budget below the build's minimum, is an
+/// [`InvalidInput`](VortexRdfError::InvalidInput) error before any input is
+/// read.
+///
 /// The quads must be canonical: build them with [`RawQuad::from_quad`], the
 /// parser ([`parse_quads_from_reader`]) or [`RawQuad::canonical`]. The
 /// builder interns and compares the spelling it is given, so a hand-built
@@ -57,8 +63,14 @@ where
 {
     let start = debug::timer();
 
-    let built =
-        build_chunk_stream(Box::new(quads), layout, indexes, BuildSizes::DEFAULT, None).await?;
+    let built = build_chunk_stream(
+        Box::new(quads),
+        layout,
+        indexes,
+        BuildSizes::from_env()?,
+        None,
+    )
+    .await?;
     built_stream_to_vortex_writer(built, writer).await?;
 
     log::debug!(
@@ -71,8 +83,12 @@ where
 /// Drive a built chunk stream into `writer`: the primary chunks as the
 /// transparent root child, each component and the dictionary as auxiliary
 /// children. Every store write ends here (`to_bytes` with a store's parts as
-/// one chunk, the two file writers and compaction with a builder's stream).
-/// The memory bound is `RdfStoreWriteStrategy::write_stream`'s.
+/// one chunk, the two file writers with a builder's stream).
+/// The memory bound is `RdfStoreWriteStrategy::write_stream`'s. A build's
+/// stream carries its write concurrency: every column pipeline compresses
+/// that many chunks at once, and the root chunks wait at a
+/// [`gate`] of [`ROOT_CHUNKS_AHEAD`] for the quad table to take them; a
+/// store's parts carry none, and write as Vortex does by default.
 pub(crate) async fn built_stream_to_vortex_writer<W>(
     built: BuiltStream,
     mut writer: W,
@@ -80,18 +96,26 @@ pub(crate) async fn built_stream_to_vortex_writer<W>(
 where
     W: VortexWrite + Unpin + Send,
 {
+    let concurrency = built.write_concurrency;
     let mut components = (built.components.into_iter())
-        .map(ChildStream::into_write)
+        .map(|child| child.into_write(concurrency))
         .collect::<Result<Vec<_>>>()?;
     if let Some(dict) = &built.dict {
         components.push(dict.to_write()?);
     }
 
-    let quad_strategy = child_strategy(&built.dtype);
+    let quad_strategy = child_strategy(&built.dtype, concurrency);
+    let (chunks, quad_strategy) = match concurrency {
+        Some(_) => {
+            let (chunks, releases) = gate(built.chunks, ROOT_CHUNKS_AHEAD);
+            (chunks, releases.releasing(quad_strategy))
+        }
+        None => (built.chunks, quad_strategy),
+    };
     container::write_store(
         &crate::session::VORTEX_SESSION,
         &mut writer,
-        ArrayStreamAdapter::new(built.dtype, built.chunks),
+        ArrayStreamAdapter::new(built.dtype, chunks),
         quad_strategy,
         built.quads_sorted,
         components,
@@ -159,8 +183,8 @@ where
 
 /// Build `quads` through the out-of-core global sort and write the store
 /// into `pending`, renamed into place once complete: the one path of a sorted
-/// build into a file, which [`quads_stream_to_vortex_file`] and a file-backed
-/// store's compaction share. The sort spills its runs at the pending store's
+/// build into a file, which [`quads_stream_to_vortex_file`] takes. The sort
+/// spills its runs at the pending store's
 /// [`spill_site`](PendingStore::spill_site), beside the file it replaces
 /// (`VORTEX_RDF_SPILL_DIR` outranks that). The caller creates `pending` before
 /// it reads any input, so a path that cannot take a store is refused first.
@@ -175,7 +199,7 @@ pub(crate) async fn write_sorted_store(
         quads,
         layout,
         indexes,
-        BuildSizes::DEFAULT,
+        BuildSizes::from_env()?,
         pending.spill_site(),
     )
     .await?;

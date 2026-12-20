@@ -8,9 +8,10 @@
 //! [`dict_reader`](VortexRdfStore::dict_reader).
 //!
 //! The values a test forces on production code (a code or row-id base, a
-//! term cap, a split limit, an in-memory chunk size, a failing cut) are here
-//! too, each a guard of [`Override`]. Which points production code reached
-//! is recorded as events instead ([`crate::observe`]).
+//! batch's term share, a spilled rank's width, a split limit, an in-memory
+//! chunk size, a failing cut) are here too, each a guard of
+//! [`Override`]. Which points production code reached is recorded as events
+//! instead ([`crate::observe`]).
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -23,6 +24,8 @@ use crate::error::Result;
 #[cfg(feature = "file-io")]
 use crate::store::FileBase;
 use crate::store::array;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::store::builders::runs::RankWidth;
 use crate::store::indexes::IndexComponent;
 use crate::store::layouts::ResolvedLayout;
 #[cfg(feature = "file-io")]
@@ -30,9 +33,7 @@ use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::{DictSnapshot, RowId, Slot, TermCode, VortexRdfStore};
-
-pub(crate) use crate::store::view::{TAIL_FLATTEN_FLOOR, TAIL_MAX_CHUNKS};
+use crate::store::{RowId, Slot, TermCode, VortexRdfStore};
 
 /// A column's recorded graphs per zone, as
 /// [`VortexRdfStore::debug_zone_records`] reads them: `(code, rows)` pairs,
@@ -127,12 +128,39 @@ override_hook! {
     /// the same one, as a file of 2^32 more terms would be.
     CODE_BASE: TermCode, code_base, CodeBase;
 
-    /// While alive, every out-of-core build on this thread refuses its term
-    /// past `cap` instead of past `i32::MAX`, so a few terms reach the
-    /// refusal a dictionary of two billion terms would. Read by the build's
-    /// term interner at every new term. Not built for wasm32-unknown-unknown,
+    /// While alive, this thread's FSST training samples hold at most
+    /// `(terms, bytes)` in place of `SAMPLE_TERMS` and `SAMPLE_BYTES`
+    /// (`TermSample`), so a handful of terms makes a sample smaller than its
+    /// dictionary.
+    SAMPLE_SIZE: (usize, usize), sample_size, SampleSize;
+
+    /// While alive, every out-of-core build on this thread spills its term
+    /// ranks at `width` instead of the width its term count picks
+    /// ([`RankWidth::for_terms`], read once at the freeze), so a handful of
+    /// terms writes the eight-byte records of a build past 2^32 terms. Not
+    /// built for wasm32-unknown-unknown, which has no out-of-core build.
+    RANK_WIDTH: RankWidth, forced_rank_width, ForcedRankWidth, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every out-of-core build on this thread gives a batch of
+    /// terms `bytes` in place of the term share its memory budget leaves
+    /// (`MemoryPlan::term_share`), so a handful of terms fills the batches a
+    /// build past its budget fills. Not built for wasm32-unknown-unknown,
     /// which has no out-of-core build.
-    TERM_CAP: usize, term_cap, TermCap, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+    TERM_SHARE: u64, forced_term_share, ForcedTermShare, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every block store a build on this thread writes caches
+    /// `bytes` of blocks in place of `BLOCK_CACHE_BYTES`, so a handful of
+    /// terms meets the cache misses of a string-layout build whose blocks
+    /// outnumber its cache. Not built for wasm32-unknown-unknown, which has
+    /// no out-of-core build.
+    BLOCK_CACHE: usize, forced_block_cache, ForcedBlockCache, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
+
+    /// While alive, every out-of-core build on this thread sizes its store
+    /// writer's concurrency for `cores` cores in place of the machine's
+    /// (`MemoryPlan::write_concurrency`), so a test on four cores sees the
+    /// concurrency a 64-core machine writes at. Not built for
+    /// wasm32-unknown-unknown, which has no out-of-core build.
+    CORES: usize, forced_cores, ForcedCores, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
     /// While alive, every indexed build on this thread numbers its rows from
     /// `base` instead of 0 (row id = `base` + row) and every reader on this
@@ -140,11 +168,11 @@ override_hook! {
     /// handful of quads then carry row ids a 32-bit width cannot hold,
     /// through every path that stores or reads one: the in-memory index
     /// builds, the out-of-core merge's spilled records, the written `rid`
-    /// columns, located runs, served reads under tombstones and the
-    /// rebuilds. A base close to `RowId::MAX` instead makes the refusal of
-    /// an id past the last one reachable with a handful of quads. The base
-    /// is never written: a store built under a guard must be read under the
-    /// same one, as a store of 2^32 more rows would be.
+    /// columns, located runs and the rebuilds. A base close to `RowId::MAX`
+    /// instead makes the refusal of an id past the last one reachable with a
+    /// handful of quads. The base is never written: a store built under a
+    /// guard must be read under the same one, as a store of 2^32 more rows
+    /// would be.
     ROW_ID_BASE: RowId, row_id_base, RowIdBase;
 
     /// While alive, this thread's row scans run inline up to `limit` splits
@@ -181,6 +209,17 @@ override_hook! {
     /// While alive, this thread's located runs check a gap run row by row
     /// only when it holds at most `rows` rows, in place of `GAP_ROWS`.
     GAP_ROWS: u64, forced_gap_rows, ForcedGapRows;
+
+    /// While alive, this thread's located runs weigh each lookup of the
+    /// general match as `rows` rows of their test, in place of
+    /// `SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS`.
+    LOOKUP_TEST_ROWS: u64, forced_lookup_test_rows, ForcedLookupTestRows;
+
+    /// While alive, this thread's located runs weigh a set keep's listing
+    /// as `(per code, per row listed)` rows of their test, in place of
+    /// `LISTED_CODE_TEST_ROWS` and `LISTED_ROW_TEST_ROWS`: `(0, 0)` lists
+    /// wherever a listing answers.
+    LISTING_TEST_ROWS: (u64, u64), forced_listing_test_rows, ForcedListingTestRows;
 }
 
 thread_local! {
@@ -227,6 +266,18 @@ impl FailingCut {
 use oxrdf::NamedOrBlankNode;
 
 impl VortexRdfStore {
+    /// The view whose rows this view's reads read: the view itself, or the
+    /// run of the keeps waiting on it. A hook on a view whose waiting keeps
+    /// no read has run panics: it would describe rows no read reads, so the
+    /// test reads the view first.
+    fn debug_read_view(&self) -> &Self {
+        if !self.has_pending_keeps() {
+            return self;
+        }
+        self.resolved_if_run()
+            .expect("a view's state asked before a read ran its waiting keeps")
+    }
+
     /// The in-memory base; `None` for a file-backed store.
     fn in_memory_base(&self) -> Option<&ArrayRef> {
         self.quads.in_memory().map(|memory| &memory.base)
@@ -241,7 +292,7 @@ impl VortexRdfStore {
     /// a still-deferred resolution, `None` when the selection is not pending
     /// at all.
     pub(crate) fn debug_row_ids_materialized(&self) -> Option<bool> {
-        match &self.quads.selection {
+        match &self.debug_read_view().quads.selection {
             ViewSelection::Exact(_) => None,
             ViewSelection::Pending { ids, .. } => Some(ids.debug_materialized()),
             ViewSelection::Residual(residual) => Some(residual.debug_materialized()),
@@ -252,15 +303,16 @@ impl VortexRdfStore {
     /// serve plan: what an unserved view of the same rows reads, a served
     /// view's base-order expectation.
     pub(crate) async fn debug_unserved(&self) -> Result<VortexRdfStore> {
-        let selection = self.quads.materialized_selection().await?;
-        let quads = self.quads.with_selection(ViewSelection::Exact(selection));
-        Ok(self.derived(quads, self.tail.clone()))
+        let view = self.resolved().await?;
+        let selection = view.quads.materialized_selection().await?;
+        let quads = view.quads.with_selection(ViewSelection::Exact(selection));
+        Ok(view.derived(quads))
     }
 
     /// The exact row range this view's base selection is, when it is one
     /// (what the prefix probe leaves behind); `None` for every other shape.
     pub(crate) fn debug_selection_range(&self) -> Option<Range<u64>> {
-        match &self.quads.selection {
+        match &self.debug_read_view().quads.selection {
             ViewSelection::Exact(RowSelection::Range(range)) => Some(range.clone()),
             _ => None,
         }
@@ -271,7 +323,7 @@ impl VortexRdfStore {
     /// already read): `Some(None)` for a file run whose ids are unread and
     /// whose width is unknown, `None` for an exact selection.
     pub(crate) fn debug_pending_len(&self) -> Option<Option<usize>> {
-        match &self.quads.selection {
+        match &self.debug_read_view().quads.selection {
             ViewSelection::Pending { ids, .. } => Some(ids.len_if_known()),
             ViewSelection::Residual(residual) => Some(residual.len_if_known()),
             ViewSelection::Exact(_) => None,
@@ -288,26 +340,9 @@ impl VortexRdfStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<vortex_buffer::Buffer<crate::store::schema::RowId>>> {
-        match &self.quads.selection {
+        match &self.resolved().await?.quads.selection {
             ViewSelection::Pending { ids, .. } => ids.window(offset, limit).await,
             ViewSelection::Residual(_) | ViewSelection::Exact(_) => Ok(None),
-        }
-    }
-
-    /// The append tail's physical rows, `None` when nothing has been
-    /// appended.
-    pub(crate) fn debug_tail_rows(&self) -> Option<&ArrayRef> {
-        self.tail.as_ref().map(|tail| &tail.rows)
-    }
-
-    /// The resident dictionary as a snapshot, whatever the append tail:
-    /// [`dict_reader`](VortexRdfStore::dict_reader) withholds a tailed view's
-    /// dictionary, whose codes the view's rows do not address. `None` for
-    /// another layout or a file-backed dictionary.
-    pub(crate) fn debug_dictionary_snapshot(&self) -> Option<DictSnapshot> {
-        match &self.layout {
-            ResolvedLayout::Dictionary(access) => access.reader().snapshot(),
-            _ => None,
         }
     }
 
@@ -351,17 +386,20 @@ impl VortexRdfStore {
             .map(IndexComponent::probes_resolved)
     }
 
-    /// The named in-memory component's graph-column zone bounds, `(min,
-    /// max)` per zone ([`IndexComponent::graph_zones`]); `None` when this
-    /// store holds no such component or it keeps no zone map.
+    /// The named in-memory component's zone bounds of its column `column`
+    /// (`s`, `p`, `o` or `g`), `(min, max)` per zone
+    /// ([`IndexComponent::zones`]); `None` when this store holds no such
+    /// component or that column keeps no zone map.
     pub(crate) fn debug_component_zone_bounds(
         &self,
         name: &str,
+        column: &str,
     ) -> Option<Vec<(TermCode, TermCode)>> {
         self.in_memory_components()?
             .iter()
             .find(|c| c.identity.name == name)?
-            .graph_zones()
+            .zones()
+            .of_column(column)
             .map(|zones| zones.zone_bounds_list())
     }
 
@@ -434,10 +472,12 @@ impl VortexRdfStore {
     }
 
     /// Whether this view defers an index run's ids with no serve plan to
-    /// read through: the state only a view built to be counted or windowed
-    /// may be in, and none a caller gets back is.
+    /// read through: a by-reference index's run, whose first read that
+    /// needs its ids computes them.
     pub(crate) fn debug_pending_without_plan(&self) -> bool {
-        self.quads.defers_run_without_plan()
+        let view = self.debug_read_view();
+        matches!(view.quads.selection, ViewSelection::Pending { .. })
+            && view.quads.served_component().is_none()
     }
 
     /// The base columns with zone bounds, of an in-memory view; none for any
@@ -496,16 +536,16 @@ impl VortexRdfStore {
         }
     }
 
-    /// The live base rows the filter masks a window kept on this view hold
+    /// The base rows the filter masks a window kept on this view hold
     /// (see `FileFilter::Kept`); `None` on a view without them.
     pub(crate) fn debug_evaluated_len(&self) -> Option<usize> {
-        self.quads.evaluated_len()
+        self.debug_read_view().quads.evaluated_len()
     }
 
     /// The ranges of the filter masks a window kept on this view, in file
     /// order (see `FileFilter::Kept`); `None` on a view without them.
     pub(crate) fn debug_evaluated_ranges(&self) -> Option<Vec<std::ops::Range<u64>>> {
-        let masks = self.quads.file()?.filter.kept_masks()?;
+        let masks = self.debug_read_view().quads.file()?.filter.kept_masks()?;
         Some(masks.iter().map(|(_, range)| range.clone()).collect())
     }
 
@@ -513,7 +553,8 @@ impl VortexRdfStore {
     /// masks first, which makes its window evaluate the filter whatever the
     /// bound (see `reads_masks_first`).
     pub(crate) fn debug_reads_masks_first(&self) -> bool {
-        self.reads_masks_first()
+        self.debug_read_view()
+            .reads_masks_first()
             .expect("the read choice needs only the file's splits")
     }
 
@@ -595,9 +636,10 @@ impl VortexRdfStore {
     /// run. `None` without a plan, or when the plan's run is unlocated.
     pub(crate) fn debug_serve_row_range(&self) -> Option<Range<u64>> {
         use crate::store::indexes::ServedSpan;
-        match self.quads.file()?.serve.as_ref()?.span()? {
+        let view = self.debug_read_view();
+        match view.quads.file_plan()?.span()? {
             ServedSpan::Range(range) => Some(range),
-            ServedSpan::Kept(_) => None,
+            ServedSpan::Runs(_) | ServedSpan::Kept(_) => None,
         }
     }
 

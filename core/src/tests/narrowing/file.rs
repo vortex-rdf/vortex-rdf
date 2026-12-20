@@ -10,34 +10,8 @@ async fn test_keep_on_file_matches_brute_force() {
 
 #[tokio::test]
 async fn test_window_on_file_matches_slicing() {
-    let strings =
-        |quads: Vec<Quad>| -> Vec<String> { quads.iter().map(ToString::to_string).collect() };
     for fixture in file_stores().await {
-        let (tag, store) = (fixture.tag(), &fixture.store);
-        assert_windows_match_slicing(store, &tag).await;
-        if !fixture.mapped() {
-            continue;
-        }
-        // With quads appended, a match on the unindexed graph keeps its
-        // filter pending: a window starting past the base's matches takes
-        // the tail's rows from the offset minus the base's match count.
-        let graph = GraphName::DefaultGraph;
-        let base_matches = matched_size(store, None, None, None, Some(&graph)).await;
-        let tailed = store.add_quads(appended_quads(30)).await.unwrap();
-        let matched = matched_view(&tailed, None, None, None, Some(&graph)).await;
-        assert!(matched.view_statistics().unwrap().pending_filter, "{tag}");
-        let rows = strings(matched.quads_vec().await.unwrap());
-        assert_eq!(rows.len(), base_matches + 30, "{tag}");
-        for (past, limit) in [(1, 5), (10, 100), (29, 1), (30, 1)] {
-            let offset = base_matches + past;
-            let window = matched.window(offset, limit).await.unwrap();
-            let want: Vec<String> = rows.iter().skip(offset).take(limit).cloned().collect();
-            assert_eq!(
-                strings(window.quads_vec().await.unwrap()),
-                want,
-                "{tag}: window({offset}, {limit})"
-            );
-        }
+        assert_windows_match_slicing(&fixture.store, &fixture.tag()).await;
     }
 }
 
@@ -103,26 +77,6 @@ async fn test_a_served_view_with_a_residual_filter_counts_up_to_a_cap() {
     assert_eq!(view.size_capped(2).await.unwrap(), 2);
     assert_eq!(view.size_capped(usize::MAX).await.unwrap(), expected);
     assert!(view.exists().await.unwrap());
-}
-
-/// Tombstones on a file store are honoured by every narrowing.
-#[tokio::test]
-async fn test_file_narrowing_skips_tombstones() {
-    let quads = fixture_quads();
-    let (_dir, path) = write_store_file(
-        quads.clone(),
-        LayoutStrategy::Dictionary,
-        vec![IndexType::SecondaryByCopy],
-    )
-    .await;
-    let store = delete_all(
-        &VortexRdfStore::from_file(&path).await.unwrap(),
-        quads.iter().step_by(11).take(40),
-    )
-    .await;
-    assert_eq!(store.size().await.unwrap(), quads.len() - 40);
-    assert_keeps_match_brute_force(&store, "file/tombstoned").await;
-    assert_windows_match_slicing(&store, "file/tombstoned").await;
 }
 
 /// A keep on a file view is applied by the store's own kernel, never as a
@@ -369,6 +323,8 @@ impl RunStore {
             .keep(QuadColumn::O, &Keep::set([o_lo + 1, o_lo + 5]))
             .await
             .unwrap();
+        // Read once, so its keep has run: the id list a keep of it meets.
+        ids.size().await.unwrap();
         vec![
             View {
                 tag: "whole",
@@ -455,7 +411,6 @@ impl RunStore {
                 true,
                 true,
             ),
-            ("absent", Keep::set([0, 1, hi + 1]), true, true),
             // 1,200 codes: more than one per sixteen rows of any view.
             ("many", Keep::set((lo..hi).step_by(2)), false, false),
             // Consecutive, but still past it.
@@ -526,6 +481,7 @@ async fn test_s_range_keeps_are_located() {
         let base = row_list(view).await;
         let mut partial = 0;
         for (name, keep) in fx.range_keeps() {
+            let rec = Recorder::start();
             let narrowed = view.keep(QuadColumn::S, &keep).await.unwrap();
             let want = brute_keep(&base, QuadColumn::S, &keep);
             partial += usize::from(!want.is_empty() && want.len() < base.len());
@@ -535,7 +491,15 @@ async fn test_s_range_keeps_are_located() {
                 want.len(),
                 "{tag}: {name}: size"
             );
-            if !want.is_empty() {
+            if rec.count(&Event::KeepSettled { none: false }) == 1 {
+                // The column's bounds hold only the keep's codes: the view
+                // as it was.
+                assert_eq!(
+                    narrowed.debug_selection_range(),
+                    view.debug_selection_range(),
+                    "{tag}: {name}: the view unchanged"
+                );
+            } else if !want.is_empty() {
                 assert_eq!(
                     narrowed.debug_selection_range().is_some(),
                     *sel != Sel::Ids,
@@ -564,14 +528,15 @@ async fn test_s_range_keeps_are_located() {
         "no range keep streamed a column"
     );
 
-    // On the whole store the located run is the selection itself.
+    // On the whole store the located run is the selection itself (every
+    // subject but the first, which the column's bounds leave open).
     let Range { start: lo, end: hi } = fx.subjects.clone();
     let whole = fx
         .store
-        .keep(QuadColumn::S, &Keep::range(lo..hi))
+        .keep(QuadColumn::S, &Keep::range(lo + 1..hi))
         .await
         .unwrap();
-    assert_eq!(whole.debug_selection_range(), Some(0..fx.rows.len() as u64));
+    assert_eq!(whole.debug_selection_range(), Some(fx.run(lo + 1, hi)));
     let half = fx
         .store
         .keep(QuadColumn::S, &Keep::range(lo..(lo + hi) / 2))
@@ -583,23 +548,46 @@ async fn test_s_range_keeps_are_located() {
     );
 }
 
-/// A set keep on the sorted subject column is looked up code by code
-/// while the set is small relative to its selection, and streamed past
-/// that: both agree with brute force in file order, and the admitted rows
-/// stay one range whenever they form one run.
+/// A set keep on the sorted subject column is looked up code by code, by
+/// the column's own search of its chunks, while the set is small relative
+/// to its selection, and streamed past that: both agree with brute force in
+/// file order, and the admitted rows stay one range whenever they form one
+/// run. A set of codes outside the subject block is settled by the
+/// column's bounds: neither looked up nor streamed.
 #[tokio::test]
 async fn test_s_set_keeps_are_located_up_to_a_bound() {
     let fx = RunStore::open().await;
     let views = fx.views().await;
+    let hi = fx.subjects.end;
     for View { tag, view, sel } in &views {
         let base = row_list(view).await;
+        let before = fx.store.debug_column_streams().unwrap();
+        let rec = Recorder::start();
+        let absent = view.keep(QuadColumn::S, &Keep::set([0, 1, hi + 1])).await;
+        assert!(row_list(&absent.unwrap()).await.is_empty(), "{tag}: absent");
+        assert_eq!(
+            (
+                rec.count(&Event::WholeColumnSearched),
+                fx.store.debug_column_streams().unwrap() - before,
+            ),
+            (0, 0),
+            "{tag}: absent: settled"
+        );
         for (name, keep, located, contiguous) in fx.set_keeps() {
             let before = fx.store.debug_column_streams().unwrap();
+            let rec = Recorder::start();
             let narrowed = view.keep(QuadColumn::S, &keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert_eq!(
                 fx.store.debug_column_streams().unwrap() - before,
                 usize::from(!located),
                 "{tag}: {name}: streamed only past the bound"
+            );
+            assert_eq!(
+                rec.count(&Event::WholeColumnSearched),
+                usize::from(located),
+                "{tag}: {name}: looked up by the column's own search"
             );
             let want = brute_keep(&base, QuadColumn::S, &keep);
             assert_eq!(row_list(&narrowed).await, want, "{tag}: {name}");
@@ -652,6 +640,7 @@ async fn test_s_set_keep_dense_in_its_selection_streams() {
         .keep(QuadColumn::S, &Keep::set(own[..10].iter().copied()))
         .await
         .unwrap();
+    ten.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams);
     assert_eq!(row_list(&ten).await, rows[100..110]);
 
@@ -659,6 +648,8 @@ async fn test_s_set_keep_dense_in_its_selection_streams() {
         .keep(QuadColumn::S, &Keep::set(own.iter().copied()))
         .await
         .unwrap();
+    // The keep waits for the view's first read, which runs it.
+    eleven.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams + 1);
     assert_eq!(row_list(&eleven).await, rows[100..111]);
 }
@@ -687,16 +678,13 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
     let bound = store.debug_bound_exprs().unwrap();
     let streams = store.debug_column_streams().unwrap();
 
-    let whole = store
-        .keep(QuadColumn::S, &Keep::range(lo..hi))
-        .await
-        .unwrap();
-    assert_eq!(whole.debug_selection_range(), Some(0..quads.len() as u64));
-    assert_eq!(whole.size().await.unwrap(), quads.len());
-    let kept = pending
-        .keep(QuadColumn::S, &Keep::range(lo..hi))
-        .await
-        .unwrap();
+    // Every subject but the first (`s0000`, a `p0` row): a keep the
+    // column's bounds leave to the located run.
+    let but_first = Keep::range(lo + 1..hi);
+    let whole = store.keep(QuadColumn::S, &but_first).await.unwrap();
+    assert_eq!(whole.debug_selection_range(), Some(1..quads.len() as u64));
+    assert_eq!(whole.size().await.unwrap(), quads.len() - 1);
+    let kept = pending.keep(QuadColumn::S, &but_first).await.unwrap();
     assert_eq!(kept.size().await.unwrap(), warm);
 
     for i in 0..32u64 {
@@ -719,18 +707,21 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
         .prefix_range("\"o")
         .await
         .unwrap();
-    pending
+    let objects = pending
         .keep(QuadColumn::O, &Keep::set([o_lo]))
         .await
         .unwrap();
+    // The keep waits for the view's first read, which runs it.
+    objects.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams + 1);
 }
 
 /// A keep on another column reads the column in one pass and binds no
 /// expression of its own: past a first round, however many distinct object
 /// and predicate ranges and sets are kept, over the whole store or a pending
-/// filter, the file handle binds nothing new, each keep reads the column
-/// once, and every result agrees with brute force.
+/// filter, the file handle binds nothing new, each keep the column's bounds
+/// leave open reads the column once, and every result agrees with brute
+/// force.
 #[tokio::test]
 async fn test_other_column_keeps_bind_nothing_per_keep() {
     let quads = fixture_quads();
@@ -779,10 +770,13 @@ async fn test_other_column_keeps_bind_nothing_per_keep() {
     round(0, &columns, &views).await;
     let bound = store.debug_bound_exprs().unwrap();
     let streams = store.debug_column_streams().unwrap();
+    let rec = Recorder::start();
     let mut kept = 0;
     for i in 1..16 {
         kept += round(i, &columns, &views).await;
     }
+    // A range reaching every code of its column is settled unread.
+    let settled = rec.count_where(|e| matches!(e, Event::KeepSettled { .. }));
     assert_eq!(
         store.debug_bound_exprs().unwrap(),
         bound,
@@ -790,8 +784,8 @@ async fn test_other_column_keeps_bind_nothing_per_keep() {
     );
     assert_eq!(
         store.debug_column_streams().unwrap(),
-        streams + kept,
-        "each keep reads its column once"
+        streams + kept - settled,
+        "each keep the column's bounds leave open reads its column once"
     );
 }
 
@@ -837,6 +831,8 @@ async fn test_s_keeps_on_an_unsorted_file_stream() {
         for (name, keep) in &keeps {
             let before = store.debug_column_streams().unwrap();
             let narrowed = view.keep(QuadColumn::S, keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert_eq!(
                 store.debug_column_streams().unwrap(),
                 before + 1,
@@ -854,6 +850,7 @@ async fn test_s_keeps_on_an_unsorted_file_stream() {
         .keep(QuadColumn::S, &Keep::range(lo + 10..mid))
         .await
         .unwrap();
+    run.size().await.unwrap();
     assert!(run.debug_selection_range().is_some());
 }
 
@@ -891,6 +888,8 @@ async fn s_keeps_match_brute_force(store: &VortexRdfStore, views: &[(&str, Vorte
         for (name, keep, located) in &keeps {
             let before = store.debug_column_streams().unwrap();
             let narrowed = view.keep(QuadColumn::S, keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert_eq!(
                 store.debug_column_streams().unwrap() - before,
                 usize::from(!located),

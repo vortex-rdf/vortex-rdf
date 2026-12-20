@@ -39,8 +39,7 @@ async fn assert_zones_answer_as_rows_do(tag: &str, store: &VortexRdfStore) {
 
 /// Zones on or off, a residual answers the same: counts, windows and every
 /// row in order, on built and loaded stores of every graph layout, with no
-/// index and with the copy index, and with tombstones and a tail. One test
-/// per layout.
+/// index and with the copy index. One test per layout.
 mod residual_zones_answer_as_rows_do {
     use super::*;
 
@@ -61,9 +60,6 @@ async fn residual_zones_answer_as_rows_do_on(graphs: Graphs) {
         for (backend, store) in [("built", built), ("loaded", loaded)] {
             let tag = format!("{graphs:?} {index:?} {backend}");
             assert_zones_answer_as_rows_do(&tag, &store).await;
-            assert_zones_answer_as_rows_do(&format!("{tag} tombstoned"), &tombstoned(&store).await)
-                .await;
-            assert_zones_answer_as_rows_do(&format!("{tag} tailed"), &tailed(&store).await).await;
         }
     }
 }
@@ -212,82 +208,6 @@ async fn residual_counts_settle_zones() {
     assert_eq!(recorded + counted, RUN as u64, "every row of the range");
 }
 
-/// Counts after deleting a row in an "all" zone of `(? ? ? g1)` and rows of
-/// both graphs in a mixed one, on `Graphs::Long` in memory: they equal the
-/// rows', and the mixed zone with tombstones is compared, not counted from
-/// its record.
-#[tokio::test]
-async fn residual_counts_respect_tombstones() {
-    let store = built_store(zone_quads(Graphs::Long), LayoutStrategy::Dictionary, vec![]).await;
-    let g1 = iri_graph("g1");
-    // Each zone's graphs, in base order.
-    let quads = store.quads_vec().await.unwrap();
-    let zones: Vec<&[Quad]> = quads.chunks(ZONE_ROWS).collect();
-    let holds_g1 = |zone: &[Quad]| zone.iter().filter(|q| q.graph_name == g1).count();
-    let all = zones
-        .iter()
-        .position(|zone| holds_g1(zone) == zone.len())
-        .expect("a zone of graph 1 alone");
-    let mixed = zones
-        .iter()
-        .position(|zone| (1..zone.len()).contains(&holds_g1(zone)))
-        .expect("a zone of both graphs");
-    let doomed = [
-        zones[all][0].clone(),
-        zones[mixed]
-            .iter()
-            .find(|q| q.graph_name == g1)
-            .unwrap()
-            .clone(),
-        zones[mixed]
-            .iter()
-            .find(|q| q.graph_name != g1)
-            .unwrap()
-            .clone(),
-    ];
-    let mut deleted = store.clone();
-    for quad in &doomed {
-        let object = quad.object.clone();
-        deleted = deleted
-            .delete_matching(
-                Some(&quad.subject),
-                Some(&quad.predicate),
-                Some(&object),
-                Some(&quad.graph_name),
-            )
-            .await
-            .unwrap();
-    }
-    let code = code_of(&store, "<http://example.org/g1>").await;
-    let pattern = crate::CodePattern::new(None, None, None, Some(code));
-    let count = || async { deleted.count_probe(&Probe::from(pattern)).await.unwrap() as u64 };
-    let (count, rec) = zones_agree("the count", count).await;
-    assert_eq!(count, (RUN - 2) as u64, "graph 1's rows, two deleted");
-    let (taken, recorded, _, compared) = zone_rows_seen(&rec);
-    assert_eq!(
-        compared, ZONE_ROWS as u64,
-        "the mixed zone with tombstones compared"
-    );
-    let mixed_zones = zones
-        .iter()
-        .filter(|zone| (1..zone.len()).contains(&holds_g1(zone)))
-        .count() as u64;
-    assert_eq!(
-        recorded,
-        (mixed_zones - 1) * ZONE_ROWS as u64,
-        "the other mixed zones, from their records"
-    );
-    let all_zones = zones
-        .iter()
-        .filter(|zone| holds_g1(zone) == zone.len())
-        .count() as u64;
-    assert_eq!(
-        taken,
-        all_zones * ZONE_ROWS as u64,
-        "the all zones taken, their tombstone left out of the count"
-    );
-}
-
 /// A 64-row window from the middle of `(? ? ? g1)` on `Graphs::Alternating`
 /// in memory: every zone is mixed, so the window skips the zones before it
 /// by their recorded counts and compares at most the two zones it spans,
@@ -320,6 +240,79 @@ async fn residual_windows_jump_by_zone_counts() {
     assert!(
         recorded > 0,
         "the zones before it counted from their records"
+    );
+}
+
+/// `(? ? ? g5)` on `Graphs::Seventeen` in memory: every zone holds seventeen
+/// graphs row by row, more than the zones record, so every zone is mixed and
+/// a seventeenth of its rows match. A window reads the zones in growing
+/// runs, compared one at a time, a zone's rows first and four times as many
+/// each after, and counts none of them first: a window its matches never
+/// fill takes three compares, and one the first zone fills compares that
+/// zone alone. A window with an offset counts the zones before it on their
+/// encoding, the zone holding its first match too, then reads from that
+/// zone in growing runs again. Each answers as with zones off.
+#[tokio::test]
+async fn residual_windows_compare_growing_runs() {
+    let store = built_store(
+        zone_quads(Graphs::Seventeen),
+        LayoutStrategy::Dictionary,
+        vec![],
+    )
+    .await;
+    let g5 = code_of(&store, "<http://example.org/g5>").await;
+    let pattern = crate::CodePattern::new(None, None, None, Some(g5));
+    let (rows, zone) = (2 * RUN as u64, ZONE_ROWS as u64);
+    // Each run's 40,000 rows hold graph 5 on every seventeenth row from
+    // its fifth: 482 rows in its first zone, 1,446 in three and 1,928 in
+    // four. Both runs hold 4,706 of them, too few to fill 5,000 rows.
+    for (offset, limit, counted, compared) in [
+        (0, 5_000, 0, vec![zone, 4 * zone, rows - 5 * zone]),
+        (0, 10, 0, vec![zone]),
+        (1_500, 5_000, 4, vec![zone, 4 * zone, rows - 8 * zone]),
+    ] {
+        let tag = format!("the window {offset}..+{limit}");
+        let window = || async {
+            code_rows::<4>(
+                &store
+                    .probe_codes(&Probe::from(pattern).window(offset, Some(limit)))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (_, rec) = zones_agree(&tag, window).await;
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::ZoneCounted(_) | Event::ZoneRecorded(_))),
+            counted,
+            "{tag}: the zones counted"
+        );
+        assert_eq!(compared_rows(&rec), compared, "{tag}: the runs compared");
+    }
+}
+
+/// `(? ? ? g2)` on `Graphs::Long` in memory: the first two zones hold graph
+/// 1 alone and the third holds graph 2 from its middle, so a ten-row window
+/// skips the first two, read free, and compares the third alone: a zone
+/// with no row to read adds nothing to the run that reads it.
+#[tokio::test]
+async fn residual_window_runs_grow_by_the_rows_they_read() {
+    let store = built_store(zone_quads(Graphs::Long), LayoutStrategy::Dictionary, vec![]).await;
+    let g2 = code_of(&store, "<http://example.org/g2>").await;
+    let pattern = crate::CodePattern::new(None, None, None, Some(g2));
+    let window = || async {
+        code_rows::<4>(
+            &store
+                .probe_codes(&Probe::from(pattern).window(0, Some(10)))
+                .await
+                .unwrap(),
+        )
+    };
+    let (rows, rec) = zones_agree("the window", window).await;
+    assert_eq!(rows.len(), 10);
+    assert_eq!(
+        compared_rows(&rec),
+        [ZONE_ROWS as u64],
+        "the third zone compared alone"
     );
 }
 

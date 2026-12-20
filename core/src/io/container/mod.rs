@@ -9,10 +9,12 @@
 //!
 //! [`wire`] is the persisted metadata codec (component descriptors and their
 //! JSON stamp), [`layout`] the root layout vtable and its read-side
-//! inspection, [`sources`] the component producers builders construct, and
-//! [`write`](mod@write) the container's write strategy, which
-//! `crate::io::write` drives.
+//! inspection, [`sources`] the component producers builders construct and
+//! the column strategies, [`write`](mod@write) the container's write
+//! strategy, which `crate::io::write` drives, and [`gate`] the bound on the
+//! quad chunks a build's write lets out ahead of the quad table.
 
+pub(crate) mod gate;
 pub(crate) mod layout;
 pub(crate) mod sources;
 pub(crate) mod wire;
@@ -55,16 +57,19 @@ pub(crate) use layout::newer_root_id_at;
 pub(crate) use layout::quad_source;
 #[cfg(test)]
 pub(crate) use layout::store_metadata_of_bytes;
+#[cfg(feature = "file-io")]
+pub(crate) use layout::struct_field;
 #[cfg(test)]
 pub(crate) use layout::subtree_bytes;
 pub(crate) use layout::{
     RdfStoreLayoutVTable, component_child, component_reader, is_native_file, newer_root_id,
-    register, struct_field,
+    register,
 };
 #[cfg(test)]
 pub(crate) use sources::default_child_strategy;
 pub(crate) use sources::{
-    BufferedComponentSource, NativeComponentWrite, child_strategy, dict_child_strategy,
+    BufferedComponentSource, NativeComponentSource, NativeComponentWrite, child_strategy,
+    dict_child_strategy,
 };
 #[cfg(test)]
 pub(crate) use sources::{ONE_MEG, child_strategy_with, id_fields};
@@ -318,6 +323,7 @@ mod tests {
         use std::sync::Arc;
 
         use super::super::layout::is_native_root;
+        use super::sources::NativeComponentSource;
         use super::*;
         use vortex_array::stream::{ArrayStreamAdapter, ArrayStreamExt as _};
         use vortex_buffer::ByteBuffer;
@@ -445,6 +451,119 @@ mod tests {
                     .unwrap();
             assert_eq!(terms.len(), 3);
             assert_eq!(terms.dtype(), &dict_dtype);
+        }
+
+        /// A component's chunks, logging when the writer opens them and when
+        /// their stream ends.
+        struct LoggedSource {
+            name: &'static str,
+            inner: sources::BufferedComponentSource,
+            log: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        impl NativeComponentSource for LoggedSource {
+            fn dtype(&self) -> &DType {
+                self.inner.dtype()
+            }
+
+            fn open(
+                &self,
+            ) -> vortex_error::VortexResult<vortex_array::stream::SendableArrayStream> {
+                use futures::StreamExt as _;
+                self.log.lock().unwrap().push(format!("open {}", self.name));
+                let (name, log) = (self.name, Arc::clone(&self.log));
+                let inner = self.inner.open()?;
+                let dtype = inner.dtype().clone();
+                let chunks = futures::stream::unfold(Some(inner), move |state| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let mut inner = state?;
+                        match inner.next().await {
+                            Some(chunk) => Some((chunk, Some(inner))),
+                            None => {
+                                log.lock().unwrap().push(format!("end {name}"));
+                                None
+                            }
+                        }
+                    }
+                });
+                Ok(vortex_array::stream::ArrayStreamExt::boxed(
+                    ArrayStreamAdapter::new(dtype, chunks),
+                ))
+            }
+        }
+
+        /// The quad table is written to its end before any component is
+        /// opened, and each component's stream ends before the next one
+        /// opens: no component's segments wait in the sink for the quad
+        /// table's (design §8.9a of #224). The quad stream yields to the
+        /// runtime before every chunk, so a writer that ran the components
+        /// beside it would open them first.
+        #[tokio::test]
+        async fn components_write_after_the_quad_table_one_at_a_time() {
+            let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let chunks = vec![quad_chunk(0, 4), quad_chunk(4, 3), quad_chunk(7, 2)];
+            let dtype = chunks[0].dtype().clone();
+            let quad_log = Arc::clone(&log);
+            let quads = futures::stream::unfold(chunks.into_iter(), move |mut chunks| {
+                let log = Arc::clone(&quad_log);
+                async move {
+                    tokio::task::yield_now().await;
+                    match chunks.next() {
+                        Some(chunk) => Some((Ok(chunk), chunks)),
+                        None => {
+                            log.lock().unwrap().push("quads end".to_owned());
+                            None
+                        }
+                    }
+                }
+            });
+            let component = |name: &'static str| {
+                let inner = sources::BufferedComponentSource::try_new(vec![
+                    quad_chunk(0, 2),
+                    quad_chunk(2, 2),
+                ])
+                .unwrap();
+                let descriptor = StoreComponentDescriptor {
+                    name: name.into(),
+                    role: StoreComponentRole::Index,
+                    implementation: "test/logged".into(),
+                    version: INDEX_VERSION,
+                    required: false,
+                    sorted: false,
+                    bracketed_iris: false,
+                    dtype: inner.dtype().clone(),
+                };
+                let source = LoggedSource {
+                    name,
+                    inner,
+                    log: Arc::clone(&log),
+                };
+                NativeComponentWrite::new(descriptor, Arc::new(source), default_child_strategy())
+                    .unwrap()
+            };
+            let components = vec![component("index:a"), component("index:b")];
+            let mut bytes: Vec<u8> = Vec::new();
+            write_store(
+                &VORTEX_SESSION,
+                &mut bytes,
+                ArrayStreamAdapter::new(dtype, quads),
+                default_child_strategy(),
+                false,
+                components,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    "quads end",
+                    "open index:a",
+                    "end index:a",
+                    "open index:b",
+                    "end index:b"
+                ]
+            );
         }
     }
 }

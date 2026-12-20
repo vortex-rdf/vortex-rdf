@@ -21,10 +21,8 @@ use vortex_buffer::Buffer;
 use vortex_mask::{AllOr, Mask};
 
 use crate::error::{Result, VortexRdfError};
-use crate::observe::observe;
 use crate::store::indexes::LazyRowIds;
 use crate::store::layouts::OwnedQuadPattern;
-use crate::store::read::live::Live;
 use crate::store::schema::RowId;
 use crate::store::view::pending::PendingResidual;
 
@@ -32,13 +30,14 @@ use crate::store::view::pending::PendingResidual;
 /// uncomputed ids ([`LazyRowIds`]), or an in-memory residual compare not yet
 /// run ([`PendingResidual`]), which any view a match leaves may hold and any
 /// read runs. A pending index run rides with a serve plan that reads without
-/// the ids (`serve: Some` on its `QuadsSource`), or sits alone over a located
-/// run of known width on a view built only to be counted or windowed
-/// (`IdsNeed::CountOrWindow`): such a view is counted, windowed or kept and
-/// never streamed. Every consumer either reads through the plan or
-/// materializes first, and a pending selection materializes to the ids the
-/// eager path would have produced, so laziness changes only when the ids are
-/// paid for, never what a view covers.
+/// the ids (`serve: Some` on its `QuadsSource`), or sits alone over a run no
+/// plan serves (a by-reference index's): a count takes its width, a window
+/// its rows, a subject keep of a whole match locates its rows in the base,
+/// and the first read that needs the ids computes them. Every consumer
+/// either reads through the plan or materializes first, and a pending
+/// selection materializes to the ids the eager path would have produced, so
+/// laziness changes only when the ids are paid for, never what a view
+/// covers.
 #[derive(Clone)]
 pub(crate) enum ViewSelection {
     Exact(RowSelection),
@@ -67,13 +66,13 @@ impl ViewSelection {
     }
 
     /// The ids a narrowing of a served view (a window, keep, partition or
-    /// chained match) holds, live and in the index's order: what a read in
-    /// the index's order gathers at, with no run decoded. `None` for any
-    /// other selection.
-    pub(crate) fn held_index_order(&self) -> Option<&Buffer<RowId>> {
+    /// chained match) holds, in the index's order, read at its rows on first
+    /// need: what a read in the index's order gathers at, no run decoded.
+    /// `None` for any other selection.
+    pub(crate) fn index_order_ids(&self) -> Result<Option<Buffer<RowId>>> {
         match self {
-            ViewSelection::Pending { ids, .. } => ids.live_index_order(),
-            ViewSelection::Exact(_) | ViewSelection::Residual(_) => None,
+            ViewSelection::Pending { ids, .. } => ids.index_order_ids(),
+            ViewSelection::Exact(_) | ViewSelection::Residual(_) => Ok(None),
         }
     }
 
@@ -117,11 +116,11 @@ impl ViewSelection {
         }
     }
 
-    /// The rows this selection covers out of `base_len`, tombstones not
-    /// applied, when known without reading or counting anything: an exact
-    /// selection's rows; a pending run's width, or a checked run's matches
-    /// once counted ([`LazyRowIds::len_if_known`]); a pending residual's
-    /// matches once compared. A bound on its live rows.
+    /// The rows this selection covers out of `base_len`, when known without
+    /// reading or counting anything: an exact selection's rows; a pending
+    /// run's width, or a checked run's matches once counted
+    /// ([`LazyRowIds::len_if_known`]); a pending residual's matches once
+    /// compared.
     pub(crate) fn len_if_known(&self, base_len: usize) -> Option<usize> {
         match self {
             ViewSelection::Exact(selection) => Some(selection.len(base_len)),
@@ -130,90 +129,76 @@ impl ViewSelection {
         }
     }
 
-    /// The live rows this selection covers out of `base_len`, `deleted`
-    /// tombstoned, counted without I/O: an exact selection's rows less its
-    /// tombstones; a pending run's ids counted while nothing is tombstoned
+    /// The rows this selection covers out of `base_len`, counted without
+    /// I/O: an exact selection's rows; a pending run's ids
     /// ([`LazyRowIds::count`]: its width, or a checked run's matches counted
-    /// zone by zone), under tombstones its live ids, never sorted
-    /// ([`LazyRowIds::live_len_without_io`]: an in-memory run's ids decoded
-    /// and kept, a file run's only once read); a pending residual's matches
+    /// zone by zone); a pending residual's matches
     /// ([`PendingResidual::count`]). `None` for a file run's ids not read
     /// yet.
     ///
     /// [`PendingResidual::count`]: crate::store::view::pending::PendingResidual::count
-    pub(crate) fn count(&self, deleted: Option<&Mask>, base_len: usize) -> Result<Option<usize>> {
-        match (self, deleted) {
-            (ViewSelection::Exact(selection), _) => Ok(Some(selection.live_len(deleted, base_len))),
-            (ViewSelection::Pending { ids, .. }, None) => ids.count(),
-            (ViewSelection::Pending { ids, .. }, Some(deleted)) => ids.live_len_without_io(deleted),
-            (ViewSelection::Residual(residual), _) => residual.count(deleted).map(Some),
+    pub(crate) fn count(&self, base_len: usize) -> Result<Option<usize>> {
+        match self {
+            ViewSelection::Exact(selection) => Ok(Some(selection.len(base_len))),
+            ViewSelection::Pending { ids, .. } => ids.count(),
+            ViewSelection::Residual(residual) => residual.count().map(Some),
         }
     }
 
-    /// `min(live rows, limit)` exactly, `deleted` tombstoned, where the
-    /// selection counts only as far as `limit`: a pending residual
-    /// ([`PendingResidual::count_capped`]) and a checked run with nothing
-    /// tombstoned ([`LazyRowIds::count_capped`]). `None` for any other
-    /// selection, whose capped count is its count ([`count`](Self::count)).
+    /// `min(rows, limit)` exactly, where the selection counts only as far
+    /// as `limit`: a pending residual ([`PendingResidual::count_capped`])
+    /// and a checked run ([`LazyRowIds::count_capped`]). `None` for any
+    /// other selection, whose capped count is its count
+    /// ([`count`](Self::count)).
     ///
     /// [`PendingResidual::count_capped`]: crate::store::view::pending::PendingResidual::count_capped
-    pub(crate) fn count_capped(
-        &self,
-        limit: usize,
-        deleted: Option<&Mask>,
-    ) -> Result<Option<usize>> {
-        match (self, deleted) {
-            (ViewSelection::Residual(residual), _) => {
-                residual.count_capped(limit, deleted).map(Some)
-            }
-            (ViewSelection::Pending { ids, .. }, None) => ids.count_capped(limit),
-            _ => Ok(None),
+    pub(crate) fn count_capped(&self, limit: usize) -> Result<Option<usize>> {
+        match self {
+            ViewSelection::Residual(residual) => residual.count_capped(limit).map(Some),
+            ViewSelection::Pending { ids, .. } => ids.count_capped(limit),
+            ViewSelection::Exact(_) => Ok(None),
         }
     }
 
     /// The rows `offset..offset + limit` of a pending selection, read
-    /// without its other ids, beside the base's live rows as far as the
-    /// window knows them ([`Live`]): a pending residual compared only as far
-    /// as the window's last live row, or whole, its matches kept, where the
-    /// window reaches every row ([`PendingResidual::window`]); with
-    /// nothing tombstoned, a run whose rids ascend cut by position, before
-    /// its ids are decoded ([`LazyRowIds::window_with_live`]: a checked
-    /// run's zones counted only until the window fills, a located file
-    /// run's window read from its rows). `None` for an exact selection, a
-    /// run under tombstones, or one of unknown width or whose rids do not
-    /// ascend, whose window comes from the materialized selection.
+    /// without its other ids: a pending residual compared only as far as the
+    /// window's last row, or whole, its matches kept, where the window
+    /// reaches every row ([`PendingResidual::window`]); a run whose rids
+    /// ascend cut by position, before its ids are decoded
+    /// ([`LazyRowIds::window`]: a checked run's zones counted only until the
+    /// window fills, a located file run's window read from its rows). `None`
+    /// for an exact selection, or a run of unknown width or whose rids do
+    /// not ascend, whose window comes from the materialized selection.
     ///
     /// [`PendingResidual::window`]: crate::store::view::pending::PendingResidual::window
-    pub(crate) async fn window(
-        &self,
-        offset: usize,
-        limit: usize,
-        deleted: Option<&Mask>,
-    ) -> Result<Option<(RowSelection, Live)>> {
-        match (self, deleted) {
-            (ViewSelection::Residual(residual), _) => {
-                residual.window(offset, limit, deleted).map(Some)
+    pub(crate) async fn window(&self, offset: usize, limit: usize) -> Result<Option<RowSelection>> {
+        match self {
+            ViewSelection::Residual(residual) => residual.window(offset, limit).map(Some),
+            ViewSelection::Pending { ids, .. } => {
+                Ok(ids.window(offset, limit).await?.map(RowSelection::from_ids))
             }
-            (ViewSelection::Pending { ids, .. }, None) => Ok(ids
-                .window_with_live(offset, limit)
-                .await?
-                .map(|(ids, live)| (RowSelection::from_ids(ids), live))),
-            _ => Ok(None),
+            ViewSelection::Exact(_) => Ok(None),
         }
     }
 
-    /// The rows a read of a view with no serve plan covers: the exact
-    /// selection, or an in-memory compare left pending, compared once and
-    /// kept. Unreachable on deferred index ids, which ride with a serve plan
-    /// or on a view that is only counted or windowed, never read.
-    pub(crate) fn unserved_rows(&self) -> Result<Cow<'_, RowSelection>> {
+    /// The rows a read of an in-memory view covers, in base order: the
+    /// exact selection, or a pending one materialized, its ids computed once
+    /// for every clone of the view, a compare run once and kept
+    /// ([`materialized`](Self::materialized)).
+    pub(crate) fn rows(&self) -> Result<Cow<'_, RowSelection>> {
         match self {
             ViewSelection::Exact(selection) => Ok(Cow::Borrowed(selection)),
-            ViewSelection::Residual(residual) => Ok(Cow::Owned(residual.materialized()?)),
-            ViewSelection::Pending { .. } => unreachable!(
-                "deferred ids ride with a serve plan or on a count/window view; \
-                 consumers that stream rows never meet them"
-            ),
+            pending => pending.materialized().map(Cow::Owned),
+        }
+    }
+
+    /// [`rows`](Self::rows) of a file view, whose pending ids take the index
+    /// child's read ([`materialized_async`](Self::materialized_async)).
+    #[cfg(feature = "file-io")]
+    pub(crate) async fn rows_async(&self) -> Result<Cow<'_, RowSelection>> {
+        match self {
+            ViewSelection::Exact(selection) => Ok(Cow::Borrowed(selection)),
+            pending => pending.materialized_async().await.map(Cow::Owned),
         }
     }
 }
@@ -261,18 +246,6 @@ impl RowSelection {
                 usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(usize::MAX)
             }
             RowSelection::Ids(ids) => ids.len(),
-        }
-    }
-
-    /// How many base rows this selection covers that the `deleted`
-    /// tombstones leave live.
-    pub(crate) fn live_len(&self, deleted: Option<&Mask>, base_len: usize) -> usize {
-        match deleted {
-            None => self.len(base_len),
-            Some(deleted) => {
-                observe!(LiveCount);
-                self.live_mask(deleted, base_len).true_count()
-            }
         }
     }
 
@@ -343,15 +316,6 @@ impl RowSelection {
         }
     }
 
-    /// Whether the selection holds row `row`.
-    pub(crate) fn contains(&self, row: RowId) -> bool {
-        match self {
-            RowSelection::All => true,
-            RowSelection::Range(range) => range.contains(&row),
-            RowSelection::Ids(ids) => ids.binary_search(&row).is_ok(),
-        }
-    }
-
     /// Narrow to the base rows also named by `ids`, which must be ascending
     /// and unique.
     pub(crate) fn intersect_ids(self, ids: Buffer<RowId>) -> Self {
@@ -364,48 +328,25 @@ impl RowSelection {
         }
     }
 
-    /// The `limit` live rows after skipping `offset`, in base row order, as
-    /// base row ids: a sub-run of a range, a slice of an id list, or the
-    /// surviving ids when there are tombstones to step over.
-    pub(crate) fn window(
-        &self,
-        offset: usize,
-        limit: usize,
-        deleted: Option<&Mask>,
-        base_len: usize,
-    ) -> Self {
-        let rows = self.as_rows(base_len);
-        let Some(deleted) = deleted else {
-            return match rows {
-                SelectedRows::Run(run) => {
-                    let start = run.start.saturating_add(offset).min(run.end);
-                    let end = start.saturating_add(limit).min(run.end);
-                    Self::range_or_empty(start as u64..end as u64)
-                }
-                SelectedRows::Ids(ids) => {
-                    let start = offset.min(ids.len());
-                    let end = start.saturating_add(limit).min(ids.len());
-                    if start == end {
-                        RowSelection::empty()
-                    } else {
-                        RowSelection::Ids(ids.slice(start..end))
-                    }
-                }
-            };
-        };
-        let live = |id: &RowId| !deleted.value(*id as usize);
-        let ids: Buffer<RowId> = match rows {
-            SelectedRows::Run(run) => Buffer::from_iter(
-                (run.start as u64..run.end as u64)
-                    .filter(live)
-                    .skip(offset)
-                    .take(limit),
-            ),
-            SelectedRows::Ids(ids) => {
-                Buffer::from_iter(ids.iter().copied().filter(live).skip(offset).take(limit))
+    /// The `limit` rows after skipping `offset`, in base row order, as base
+    /// row ids: a sub-run of a range, or a slice of an id list.
+    pub(crate) fn window(&self, offset: usize, limit: usize, base_len: usize) -> Self {
+        match self.as_rows(base_len) {
+            SelectedRows::Run(run) => {
+                let start = run.start.saturating_add(offset).min(run.end);
+                let end = start.saturating_add(limit).min(run.end);
+                Self::range_or_empty(start as u64..end as u64)
             }
-        };
-        Self::from_ids(ids)
+            SelectedRows::Ids(ids) => {
+                let start = offset.min(ids.len());
+                let end = start.saturating_add(limit).min(ids.len());
+                if start == end {
+                    RowSelection::empty()
+                } else {
+                    RowSelection::Ids(ids.slice(start..end))
+                }
+            }
+        }
     }
 
     /// `Range(range)`, or the canonical empty selection for an empty one.
@@ -450,55 +391,11 @@ impl RowSelection {
         }
     }
 
-    /// The live base row ids of a selection of at most `rows` rows out of
-    /// `base_len`, ascending, with the `deleted` tombstones dropped; `None`
-    /// for a wider selection.
-    pub(crate) fn live_rows_up_to(
-        &self,
-        rows: u64,
-        deleted: Option<&Mask>,
-        base_len: usize,
-    ) -> Option<Vec<u64>> {
+    /// The base row ids of a selection of at most `rows` rows out of
+    /// `base_len`, ascending; `None` for a wider selection.
+    pub(crate) fn rows_up_to(&self, rows: u64, base_len: usize) -> Option<Vec<u64>> {
         self.holds_at_most(rows)
-            .then(|| self.filter_rows(base_len, move |id| deleted.is_none_or(|d| !d.value(id))))
-    }
-
-    /// This selection as a mask over the whole base, one bit per base row, to
-    /// fold into another base-wide mask (the tombstones).
-    pub(crate) fn to_mask(&self, base_len: usize) -> Mask {
-        match self {
-            RowSelection::All => Mask::new_true(base_len),
-            RowSelection::Range(range) => {
-                let range = clamped(range, base_len);
-                // `from_slices` rejects an empty slice, which the canonical
-                // empty selection (`0..0`) is.
-                if range.is_empty() {
-                    return Mask::new_false(base_len);
-                }
-                Mask::from_slices(base_len, vec![(range.start, range.end)])
-            }
-            RowSelection::Ids(ids) => {
-                Mask::from_indices(base_len, ids.iter().map(|&id| id as usize))
-            }
-        }
-    }
-
-    /// Which of this selection's own rows are not tombstoned: one bit per row
-    /// of `self.apply(base)`, in that order. Tombstones live in the base-wide
-    /// `deleted` mask (a bit per base row), never in the selection, and every
-    /// read applies them through this mask before handing rows out.
-    pub(crate) fn live_mask(&self, deleted: &Mask, base_len: usize) -> Mask {
-        match self {
-            RowSelection::All => !deleted,
-            RowSelection::Range(range) => !&deleted.slice(clamped(range, base_len)),
-            RowSelection::Ids(ids) => Mask::from_indices(
-                ids.len(),
-                ids.iter()
-                    .enumerate()
-                    .filter(|(_, id)| !deleted.value(**id as usize))
-                    .map(|(position, _)| position),
-            ),
-        }
+            .then(|| self.filter_rows(base_len, |_| true))
     }
 
     /// Narrow by a mask over this selection's own rows (one bit per row of
@@ -628,6 +525,18 @@ pub(crate) enum SelectedRows<'a> {
     Ids(&'a Buffer<RowId>),
 }
 
+impl SelectedRows<'_> {
+    /// The base rows from the first selected row to the last, `None` for
+    /// no row.
+    pub(crate) fn span(&self) -> Option<Range<u64>> {
+        match self {
+            SelectedRows::Run(run) if !run.is_empty() => Some(run.start as u64..run.end as u64),
+            SelectedRows::Ids(ids) => Some(*ids.first()?..*ids.last()? + 1),
+            SelectedRows::Run(_) => None,
+        }
+    }
+}
+
 /// A base row range as `usize` positions, clamped to `base_len` (an
 /// out-of-range end lands on the base's end; an inverted range is empty).
 fn clamped(range: &Range<u64>, base_len: usize) -> Range<usize> {
@@ -729,15 +638,6 @@ mod tests {
 
     fn ids(values: &[RowId]) -> Buffer<RowId> {
         Buffer::from_iter(values.iter().copied())
-    }
-
-    /// The set bits of a mask, whichever representation it happens to hold.
-    fn set_bits(mask: &Mask) -> Vec<usize> {
-        match mask.indices() {
-            AllOr::All => (0..mask.len()).collect(),
-            AllOr::None => vec![],
-            AllOr::Some(indices) => indices.to_vec(),
-        }
     }
 
     fn as_vec(selection: &RowSelection) -> Vec<u64> {
@@ -881,83 +781,27 @@ mod tests {
     }
 
     #[test]
-    fn to_mask_covers_the_selected_base_rows() {
-        assert!(RowSelection::All.to_mask(3).all_true());
-        assert_eq!(set_bits(&RowSelection::Range(1..3).to_mask(4)), vec![1, 2]);
-        assert_eq!(
-            set_bits(&RowSelection::Ids(ids(&[0, 3])).to_mask(4)),
-            vec![0, 3]
-        );
-        // The canonical empty selection is an empty range, which the mask
-        // builder would otherwise reject outright.
-        assert!(RowSelection::empty().to_mask(4).all_false());
-    }
-
-    #[test]
-    fn live_mask_excludes_tombstoned_rows() {
-        // Base rows 1 and 2 are deleted, of 5.
-        let deleted = Mask::from_indices(5, [1, 2]);
-
-        // Over the whole base, the live rows are 0, 3, 4.
-        assert_eq!(
-            set_bits(&RowSelection::All.live_mask(&deleted, 5)),
-            vec![0, 3, 4]
-        );
-        // Over rows 1..4, positions 0 and 1 (base 1 and 2) are gone, leaving
-        // position 2 (base 3).
-        assert_eq!(
-            set_bits(&RowSelection::Range(1..4).live_mask(&deleted, 5)),
-            vec![2]
-        );
-        // Of ids [0, 2, 4], the middle one is tombstoned.
-        assert_eq!(
-            set_bits(&RowSelection::Ids(ids(&[0, 2, 4])).live_mask(&deleted, 5)),
-            vec![0, 2]
-        );
-    }
-
-    #[test]
     fn window_slices_every_variant() {
+        assert_eq!(as_vec(&RowSelection::All.window(2, 3, 10)), vec![2, 3, 4]);
+        assert_eq!(as_vec(&RowSelection::All.window(8, 5, 10)), vec![8, 9]);
+        assert!(RowSelection::All.window(12, 5, 10).is_empty(10));
+        assert!(RowSelection::All.window(0, 0, 10).is_empty(10));
         assert_eq!(
-            as_vec(&RowSelection::All.window(2, 3, None, 10)),
-            vec![2, 3, 4]
-        );
-        assert_eq!(
-            as_vec(&RowSelection::All.window(8, 5, None, 10)),
-            vec![8, 9]
-        );
-        assert!(RowSelection::All.window(12, 5, None, 10).is_empty(10));
-        assert!(RowSelection::All.window(0, 0, None, 10).is_empty(10));
-        assert_eq!(
-            as_vec(&RowSelection::Range(5..9).window(1, 2, None, 10)),
+            as_vec(&RowSelection::Range(5..9).window(1, 2, 10)),
             vec![6, 7]
         );
         assert_eq!(
-            as_vec(&RowSelection::Range(5..9).window(3, 10, None, 10)),
+            as_vec(&RowSelection::Range(5..9).window(3, 10, 10)),
             vec![8]
         );
         assert_eq!(
-            as_vec(&RowSelection::Ids(ids(&[1, 4, 6, 9])).window(1, 2, None, 10)),
+            as_vec(&RowSelection::Ids(ids(&[1, 4, 6, 9])).window(1, 2, 10)),
             vec![4, 6]
         );
         assert!(
             RowSelection::Ids(ids(&[1, 4]))
-                .window(2, 2, None, 10)
+                .window(2, 2, 10)
                 .is_empty(10)
-        );
-        // Tombstoned rows are stepped over, not counted.
-        let deleted = Mask::from_indices(10, [2, 3, 6]);
-        assert_eq!(
-            as_vec(&RowSelection::All.window(1, 3, Some(&deleted), 10)),
-            vec![1, 4, 5]
-        );
-        assert_eq!(
-            as_vec(&RowSelection::Range(2..8).window(0, 2, Some(&deleted), 10)),
-            vec![4, 5]
-        );
-        assert_eq!(
-            as_vec(&RowSelection::Ids(ids(&[2, 5, 6, 7])).window(1, 5, Some(&deleted), 10)),
-            vec![7]
         );
         // A selection of no row splits into no piece: the empty range, and
         // an empty id list (what narrowing an id list to a disjoint range

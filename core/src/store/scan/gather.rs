@@ -1,6 +1,6 @@
-//! Gathering a view's rows out of an in-memory base: the tombstone-aware
-//! slice/take pipeline, and the point-read path small selections take
-//! through encoded-search probes.
+//! Gathering a view's rows out of an in-memory base: the slice/take
+//! pipeline, and the point-read path small selections take through
+//! encoded-search probes.
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, Struct, StructArray};
@@ -8,7 +8,6 @@ use vortex_array::dtype::{FieldNames, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 use vortex_rdf_encoded_search::SortedProbe;
 
 use crate::error::{Result, VortexRdfError};
@@ -17,34 +16,23 @@ use crate::store::probes::StructProbes;
 use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS, point_sized};
 
-/// The rows of `base` that `selection` covers and `deleted` has not
-/// tombstoned: the one place the in-memory reads turn a view into rows, so
-/// none of them can forget the tombstones, which the selection never holds
-/// (see [`RowSelection::live_mask`]).
-pub(crate) fn gather_live(
+/// The rows of `base` that `selection` covers: the one place the in-memory
+/// reads turn a view into rows.
+pub(crate) fn gather_selection(
     base: &ArrayRef,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     probes: Option<&StructProbes>,
 ) -> Result<ArrayRef> {
-    if let Some(rows) = gather_by_point_reads(base, selection, deleted, probes)? {
+    if let Some(rows) = gather_by_point_reads(base, selection, probes)? {
         return Ok(rows);
     }
-    let rows = selection.apply(base)?;
-    let Some(deleted) = deleted else {
-        return Ok(rows);
-    };
-    let live = selection.live_mask(deleted, base.len());
-    if live.all_true() {
-        return Ok(rows);
-    }
-    rows.filter(live).map_err(VortexRdfError::Vortex)
+    selection.apply(base)
 }
 
 /// The rows of `base` at the base row ids `ids`, in the order of `ids` (any
-/// order, each id once, none tombstoned): point by point through `probes`
-/// when they are few ([`point_sized`]), else one take. A served view's rows
-/// read off the base in its index's order.
+/// order, each id once): point by point through `probes` when they are few
+/// ([`point_sized`]), else one take. A served view's rows read off the base
+/// in its index's order.
 pub(crate) fn gather_rows_at(
     base: &ArrayRef,
     ids: &Buffer<RowId>,
@@ -60,33 +48,31 @@ pub(crate) fn gather_rows_at(
     base.take(indices).map_err(VortexRdfError::Vortex)
 }
 
-/// The live rows of a selection of at most
-/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, read point by point through
-/// encoded-search probes into canonical columns, skipping the per-column
-/// slice/canonicalize pipeline whose fixed cost dominates tiny reads of a
-/// compressed base: a selection's rows can lie anywhere in the base (the ids
-/// of a match no index routes, or of a keep), and its probes may be resolved
-/// for this read alone (a served chunk's, or a store's on its first read
-/// after adopting bytes). `None` declines to the general pipeline: a wider
-/// or `All` selection, a non-struct base, or a child no probe resolves (a
-/// string column, say). The serve plans canonicalize their small chunks
-/// through it too (`Range(0..len)` over the sliced component rows).
+/// The rows of a selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows,
+/// read point by point through encoded-search probes into canonical columns,
+/// skipping the per-column slice/canonicalize pipeline whose fixed cost
+/// dominates tiny reads of a compressed base: a selection's rows can lie
+/// anywhere in the base (the ids of a match no index routes, or of a keep),
+/// and its probes may be resolved for this read alone (a served chunk's, or a
+/// store's on its first read after adopting bytes). `None` declines to the
+/// general pipeline: a wider or `All` selection, a non-struct base, or a
+/// child no probe resolves (a string column, say). The serve plans
+/// canonicalize their small chunks through it too (`Range(0..len)` over the
+/// sliced component rows).
 pub(crate) fn gather_by_point_reads(
     base: &ArrayRef,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     probes: Option<&StructProbes>,
 ) -> Result<Option<ArrayRef>> {
-    let Some(live) = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, deleted, base.len())
-    else {
+    let Some(rows) = selection.rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, base.len()) else {
         return Ok(None);
     };
-    let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
-    point_rows(base, &live, probes)
+    let positions: Vec<usize> = rows.into_iter().map(|i| i as usize).collect();
+    point_rows(base, &positions, probes)
 }
 
-/// The code buffers of a Dictionary base's `columns`, in that order, at its
-/// live rows of a selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`]
+/// The code buffers of a Dictionary base's `columns`, in that order, at the
+/// rows of a selection of at most [`SCATTERED_POINT_READ_MAX_ROWS`]
 /// rows, read point by point through encoded-search probes straight into
 /// them ([`point_codes_at`]), as [`gather_by_point_reads`] reads the rows
 /// into a struct: what a Dictionary view's small read decodes and the
@@ -96,12 +82,11 @@ pub(crate) fn point_codes(
     base: &ArrayRef,
     columns: &[&str],
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     probes: Option<&StructProbes>,
 ) -> Option<Vec<Buffer<TermCode>>> {
-    let live = selection.live_rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, deleted, base.len())?;
-    let live: Vec<usize> = live.into_iter().map(|i| i as usize).collect();
-    point_codes_at(base, columns, &live, probes)
+    let rows = selection.rows_up_to(SCATTERED_POINT_READ_MAX_ROWS, base.len())?;
+    let positions: Vec<usize> = rows.into_iter().map(|i| i as usize).collect();
+    point_codes_at(base, columns, &positions, probes)
 }
 
 /// The code buffers of a Dictionary base's `columns`, in that order, at
@@ -179,8 +164,8 @@ pub(crate) fn point_rows_at(
 ///
 /// A probe comes from `probes` when that cache holds `array`'s resolutions
 /// (resolution walks the encoding tree, the fixed cost this path avoids), and
-/// a column the cache declined declines the read; for a transient array (a
-/// tail, served rows) it is resolved per call.
+/// a column the cache declined declines the read; for a transient array
+/// (served rows, say) it is resolved per call.
 fn point_read_columns<'n, C>(
     array: &ArrayRef,
     names: impl IntoIterator<Item = &'n str>,
@@ -301,19 +286,18 @@ mod tests {
             .to_vec()
     }
 
-    /// A point-sized id selection is read row by row with the tombstoned
-    /// rows dropped from the gathered struct.
+    /// A point-sized id selection is read row by row into the gathered
+    /// struct, each column at its own width.
     #[test]
-    fn gather_by_point_reads_drops_tombstones() {
+    fn gather_by_point_reads_reads_each_width() {
         let base = u32_struct();
         let selection = RowSelection::Ids(Buffer::from_iter([0u64, 2, 4]));
-        let deleted = Mask::from_indices(5, vec![2]);
-        let rows = gather_by_point_reads(&base, &selection, Some(&deleted), None)
+        let rows = gather_by_point_reads(&base, &selection, None)
             .unwrap()
             .expect("a point-sized selection over probeable columns is served");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(column_u32(&rows, "s"), vec![0, 4]);
-        assert_eq!(column_u32(&rows, "p"), vec![0, 0]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(column_u32(&rows, "s"), vec![0, 2, 4]);
+        assert_eq!(column_u32(&rows, "p"), vec![0, 0, 0]);
 
         // Narrower columns come back at their own width: a u8 one (the
         // TypedObject layout's kind byte) and a u16 one equal their slices.
@@ -327,7 +311,7 @@ mod tests {
         )
         .unwrap()
         .into_array();
-        let rows = gather_by_point_reads(&narrow, &selection, Some(&deleted), None)
+        let rows = gather_by_point_reads(&narrow, &selection, None)
             .unwrap()
             .expect("u8 and u16 columns are read by point reads");
         let column = |name: &str| {
@@ -338,8 +322,8 @@ mod tests {
                 .try_downcast::<Primitive>()
                 .unwrap()
         };
-        assert_eq!(column("k").as_slice::<u8>(), &[2, 3]);
-        assert_eq!(column("w").as_slice::<u16>(), &[7, 0]);
+        assert_eq!(column("k").as_slice::<u8>(), &[2, 1, 3]);
+        assert_eq!(column("w").as_slice::<u16>(), &[7, 9, 0]);
         // A type no point read produces (no probe reads a signed column).
         assert!(primitive_from_u64_reads(PType::I32, [1u64].into_iter()).is_none());
     }
@@ -356,7 +340,7 @@ mod tests {
             .into_array();
         let selection = RowSelection::Ids(Buffer::from_iter([0u64, 2]));
         assert!(
-            gather_by_point_reads(&base, &selection, None, None)
+            gather_by_point_reads(&base, &selection, None)
                 .unwrap()
                 .is_none()
         );
@@ -365,7 +349,7 @@ mod tests {
         probes.warm(&base);
         assert!(matches!(probes.by_name(&base, "o"), Some(None)));
         assert!(
-            gather_by_point_reads(&base, &selection, None, Some(&probes))
+            gather_by_point_reads(&base, &selection, Some(&probes))
                 .unwrap()
                 .is_none()
         );
@@ -383,12 +367,12 @@ mod tests {
             .into_array();
         let every_third =
             |rows: u64| RowSelection::Ids(Buffer::from_iter((0..rows).map(|i| i * 3)));
-        let rows = gather_by_point_reads(&base, &every_third(256), None, None)
+        let rows = gather_by_point_reads(&base, &every_third(256), None)
             .unwrap()
             .expect("256 rows are read point by point");
         assert_eq!(column_u32(&rows, "s")[255], 765);
         assert!(
-            gather_by_point_reads(&base, &every_third(257), None, None)
+            gather_by_point_reads(&base, &every_third(257), None)
                 .unwrap()
                 .is_none(),
             "257 rows are taken"
@@ -400,7 +384,7 @@ mod tests {
     fn gather_by_point_reads_declines_all() {
         let base = u32_struct();
         assert!(
-            gather_by_point_reads(&base, &RowSelection::All, None, None)
+            gather_by_point_reads(&base, &RowSelection::All, None)
                 .unwrap()
                 .is_none()
         );

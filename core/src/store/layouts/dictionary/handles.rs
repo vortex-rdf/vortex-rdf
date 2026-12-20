@@ -141,10 +141,9 @@ impl DictAccess {
 /// quad columns.
 ///
 /// **Term codes are only meaningful against the dictionary they were produced
-/// with.** Mutating a store re-encodes it against a fresh dictionary, so a
-/// consumer holding codes decodes them through the snapshot taken when it
-/// received them, not through the store as it stands later, where they can
-/// silently resolve to other terms.
+/// with.** Every build encodes its own dictionary, so a code decodes through
+/// the dictionary of the store it came from, or a snapshot of it, never
+/// through another store's, where it can silently resolve to another term.
 #[derive(Clone)]
 pub struct DictSnapshot(pub(crate) Arc<TermDictionary>);
 
@@ -226,8 +225,9 @@ impl DictSnapshot {
     /// inside the dictionary (else an `InvalidInput` error): `(passed,
     /// undecided)`, both ascending subsets of `codes`. An undecided candidate
     /// is for a full SPARQL engine to decide; one in neither fails the
-    /// predicate. Only the candidates their kind does not decide are read.
-    /// Nothing is memoized.
+    /// predicate. Only the candidates their kind does not decide are read,
+    /// each once: a conjunction ([`TermPredicate::All`]) evaluates all its
+    /// members on that one read. Nothing is memoized.
     pub fn filter_codes(
         &self,
         predicate: &TermPredicate,
@@ -268,7 +268,7 @@ impl DictReader {
 
     /// The identity of the dictionary this handle reads: the same for every
     /// view of one store, whose codes are one vocabulary, and a new one for
-    /// the dictionary a build, an open or a `compact` makes, so a consumer
+    /// the dictionary a build or an open makes, so a consumer
     /// that caches codes knows when they stop applying. Equal ids promise
     /// equal codes; dictionaries under different ids may still hold the same
     /// terms. Ids come from one process-wide counter and are never persisted.

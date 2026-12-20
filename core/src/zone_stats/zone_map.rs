@@ -17,6 +17,7 @@ use vortex_layout::segments::SegmentSource;
 
 use crate::error::Result;
 use crate::session::VORTEX_SESSION;
+use crate::zone_stats::codes::ZoneCodes;
 
 /// Rows per zone of a quad child's zone maps, and the length every block the
 /// writer repartitions a quad child into is a multiple of: the
@@ -100,9 +101,9 @@ impl ExactZoneMap {
 /// zone table's [`exact_bound_aggregates`]); and beside them, where the
 /// column records them (`vortexrdf.value_counts`, a graph column of a file
 /// written since the `vortexrdf 2026.11.0` edition), the values each zone
-/// holds with their rows, decoded once. How a zone stands against `x = c`
-/// is [`eq_holds`](Self::eq_holds); its recorded rows of a code are
-/// [`recorded_count`](Self::recorded_count).
+/// holds with their rows, decoded once. How a zone stands against a check's
+/// codes ([`ZoneCodes`]) is [`holds`](Self::holds); its recorded rows of
+/// them are [`recorded_rows`](Self::recorded_rows).
 pub(crate) struct ColumnZones {
     /// Each zone's exact minimum and maximum, in zone order.
     mins: vortex_buffer::Buffer<u64>,
@@ -188,19 +189,20 @@ impl ColumnZones {
         (self.mins[zone as usize], self.maxes[zone as usize])
     }
 
-    /// How zone `zone` stands against `x = code`, by its exact bounds
-    /// ([`eq_on_bounds`]) and then the values it recorded: `Some(false)` also
-    /// where the zone recorded its values without `code`.
-    pub(crate) fn eq_holds(&self, zone: u64, code: u64) -> Option<bool> {
+    /// How zone `zone` stands against `codes`, by its exact bounds
+    /// ([`ZoneCodes::on_bounds`]) and then, where they settle nothing, the
+    /// values it recorded ([`ZoneCodes::on_records`]): `Some(false)` where no
+    /// row holds an admitted code, `Some(true)` where every one does, `None`
+    /// where neither is known.
+    pub(crate) fn holds(&self, zone: u64, codes: &ZoneCodes) -> Option<bool> {
         let (min, max) = self.zone_bounds(zone);
-        match eq_on_bounds(min, max, code) {
-            None if self.recorded_count(zone, code) == Some(0) => Some(false),
-            held => held,
-        }
+        codes
+            .on_bounds(min, max)
+            .or_else(|| codes.on_records(self.recorded_pairs(zone)?))
     }
 
     /// Each zone's recorded `(code, rows)` pairs, `None` without them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "file-io"))]
     pub(crate) fn recorded(&self) -> Option<&RecordedZones> {
         self.recorded.as_ref()
     }
@@ -289,18 +291,26 @@ impl ColumnZones {
         zone * self.zone_len..((zone + 1) * self.zone_len).min(self.row_count)
     }
 
-    /// The rows of zone `zone` holding `code`, as the zone recorded them:
-    /// `Some(0)` for a recorded zone without `code`; `None` for a zone that
-    /// held more values than the statistic records, and for every zone of a
-    /// column without it.
-    pub(crate) fn recorded_count(&self, zone: u64, code: u64) -> Option<u64> {
-        let zone = usize::try_from(zone).ok()?;
-        let pairs = self.recorded.as_ref()?.get(zone)?.as_deref()?;
+    /// The rows of zone `zone` holding a code of `codes`, as the zone
+    /// recorded them: `Some(0)` for a recorded zone without any; `None` for a
+    /// zone that held more values than the statistic records, and for every
+    /// zone of a column without it.
+    pub(crate) fn recorded_rows(&self, zone: u64, codes: &ZoneCodes) -> Option<u64> {
         Some(
-            pairs
-                .binary_search_by_key(&code, |&(value, _)| value)
-                .map_or(0, |at| u64::from(pairs[at].1)),
+            self.recorded_pairs(zone)?
+                .iter()
+                .filter(|&&(code, _)| codes.admits(code))
+                .map(|&(_, rows)| u64::from(rows))
+                .sum(),
         )
+    }
+
+    /// Zone `zone`'s recorded `(code, rows)` pairs, ascending by code:
+    /// `None` for a zone that held more values than the statistic records,
+    /// and for every zone of a column without it.
+    fn recorded_pairs(&self, zone: u64) -> Option<&[(u64, u32)]> {
+        let zone = usize::try_from(zone).ok()?;
+        self.recorded.as_ref()?.get(zone)?.as_deref()
     }
 }
 
@@ -309,11 +319,11 @@ impl ColumnZones {
 /// `Some(true)` where every one does (`min = max = code`), `None` where the
 /// bounds settle neither. The store's one rule for `x = c` on exact bounds,
 /// a file's footer and zones and an in-memory column's statistics alike: it
-/// refutes where Vortex's own falsifier of `x = c` does, and proves what
-/// Vortex has no satisfier of an equality for. Read off the bounds directly,
-/// for a read asks it of a column and of every zone it touches on every
-/// call, where building and evaluating Vortex's proofs cost tens of µs a
-/// column, more than many reads' whole compare.
+/// refutes where Vortex's own falsifier of `x = c` does, and proves where
+/// its satisfier does on a column without nulls. Read off the bounds
+/// directly, for a read asks it of a column and of every zone it touches on
+/// every call, where building and evaluating Vortex's proofs cost tens of
+/// µs a column, more than many reads' whole compare.
 pub(crate) fn eq_on_bounds(min: u64, max: u64, code: u64) -> Option<bool> {
     if code < min || code > max {
         Some(false)
@@ -332,6 +342,9 @@ pub(crate) fn footer_bounds(file: &vortex_file::VortexFile, column: &str) -> Opt
     use vortex_array::dtype::FieldPath;
     use vortex_array::stats::Stat;
 
+    use crate::observe::observe;
+
+    observe!(FooterBounds(column.to_string()));
     let (aggregates, dtype) = file
         .file_stats()?
         .get_by_path(&FieldPath::from_name(column))?;
@@ -466,14 +479,17 @@ mod tests {
     use vortex_expr::{eq, lit, root};
 
     /// Vortex's own zone map of zones with exact bounds `bounds`, `zone_len`
-    /// rows each but the last, `row_count` rows in all: the map its scans
-    /// prune with.
+    /// rows each but the last, `row_count` rows in all, and no nulls (the
+    /// statistic Vortex's satisfiers ask beside the bounds): the map its
+    /// scans prune with.
     fn vortex_zone_map(
         bounds: &[(u64, u64)],
         zone_len: u64,
         row_count: u64,
     ) -> vortex_layout::layouts::zoned::zone_map::ZoneMap {
+        use vortex_aggregates::null_count::NullCount;
         use vortex_array::IntoArray as _;
+        use vortex_array::aggregate_fn::{AggregateFnVTableExt as _, EmptyOptions};
         use vortex_array::arrays::PrimitiveArray;
         use vortex_array::validity::Validity;
 
@@ -481,13 +497,18 @@ mod tests {
             let values: vortex_buffer::Buffer<u64> = bounds.iter().map(bound).collect();
             PrimitiveArray::new(values, Validity::AllValid).into_array()
         };
-        let names: Vec<String> = exact_bound_aggregates()
+        let aggregates: Arc<[AggregateFnRef]> = exact_bound_aggregates()
+            .iter()
+            .cloned()
+            .chain([NullCount.bind(EmptyOptions)])
+            .collect();
+        let names: Vec<String> = aggregates
             .iter()
             .map(|aggregate| aggregate.to_string())
             .collect();
         let table = StructArray::try_new(
             names.iter().map(String::as_str).collect::<Vec<_>>().into(),
-            vec![column(|b| b.1), column(|b| b.0)],
+            vec![column(|b| b.1), column(|b| b.0), column(|_| 0)],
             bounds.len(),
             Validity::NonNullable,
         )
@@ -495,43 +516,72 @@ mod tests {
         vortex_layout::layouts::zoned::zone_map::ZoneMap::try_new(
             DType::Primitive(PType::U64, Nullability::NonNullable),
             table,
-            exact_bound_aggregates(),
+            aggregates,
             zone_len,
             row_count,
         )
         .unwrap()
     }
 
-    /// The bounds' rule of `x = c` ([`ColumnZones::eq_holds`]) refutes a
-    /// zone exactly where Vortex's own falsifier of `x = c` holds on it, and
-    /// proves it exactly where the zone's bounds are the code alone (Vortex
-    /// has no satisfier of an equality), for codes below, inside, on and
-    /// above every zone's bounds and at the top of the `u64` range; the
-    /// recorded values refute a zone whose bounds hold the code but whose
-    /// records lack it.
-    #[test]
-    fn eq_holds_matches_vortex_falsifier() {
-        let bounds = [(5u64, 5u64), (4, 5), (5, 6), (6, 7), (1, 3), (7, 7)];
+    /// The zones [`ZONE_BOUNDS`] describe: codes below, inside, on and
+    /// above every zone's bounds, with a last zone of fewer rows.
+    const ZONE_BOUNDS: [(u64, u64); 6] = [(5, 5), (4, 5), (5, 6), (6, 7), (1, 3), (7, 7)];
+
+    /// The store's zone map of [`ZONE_BOUNDS`] beside Vortex's own.
+    fn zone_maps() -> (
+        ColumnZones,
+        vortex_layout::layouts::zoned::zone_map::ZoneMap,
+    ) {
         let (zone_len, row_count) = (8_192, 6 * 8_192 - 100);
         let zones = ColumnZones::from_bounds(
-            bounds.iter().map(|b| b.0).collect(),
-            bounds.iter().map(|b| b.1).collect(),
+            ZONE_BOUNDS.iter().map(|b| b.0).collect(),
+            ZONE_BOUNDS.iter().map(|b| b.1).collect(),
             zone_len,
             row_count,
         )
         .unwrap();
-        let map = vortex_zone_map(&bounds, zone_len, row_count);
-        let u64 = DType::Primitive(PType::U64, Nullability::NonNullable);
+        (zones, vortex_zone_map(&ZONE_BOUNDS, zone_len, row_count))
+    }
+
+    /// Vortex's own proofs of `predicate` over `map`'s zones: the zones its
+    /// falsifier holds on (no row passes), then those its satisfier holds
+    /// on (every row passes), `None` where Vortex has no such proof.
+    fn vortex_proofs(
+        predicate: vortex_expr::Expression,
+        map: &vortex_layout::layouts::zoned::zone_map::ZoneMap,
+    ) -> (Option<vortex_mask::Mask>, Option<vortex_mask::Mask>) {
+        let predicate = predicate
+            .bind(&DType::Primitive(PType::U64, Nullability::NonNullable))
+            .unwrap();
+        let session = vortex_session::VortexSession::empty();
+        let falsifier = predicate.falsify(&session).unwrap();
+        let satisfier = predicate.satisfy(&session).unwrap();
+        let prune =
+            |proof: Option<_>| proof.map(|proof| map.prune(&proof, &VORTEX_SESSION).unwrap());
+        (prune(falsifier), prune(satisfier))
+    }
+
+    /// Whether every code of `min..=max` is admitted.
+    fn every_code(codes: &ZoneCodes, min: u64, max: u64) -> bool {
+        (min..=max).all(|code| codes.admits(code))
+    }
+
+    /// The bounds' rule of `x = c` ([`ColumnZones::holds`] of one code)
+    /// refutes a zone exactly where Vortex's own falsifier of `x = c` holds
+    /// on it, and proves it exactly where the zone's bounds are the code
+    /// alone, which is where Vortex's satisfier holds, for codes below,
+    /// inside, on and above every zone's bounds and at the top of the `u64`
+    /// range; the recorded values refute a zone whose bounds hold the code
+    /// but whose records lack it.
+    #[test]
+    fn eq_holds_matches_vortex_proofs() {
+        let (zones, map) = zone_maps();
         for code in 0..=9u64 {
-            let falsifier = eq(root(), lit(code))
-                .bind(&u64)
-                .unwrap()
-                .falsify(&vortex_session::VortexSession::empty())
-                .unwrap()
-                .expect("Vortex falsifies an equality");
-            let refuted = map.prune(&falsifier, &VORTEX_SESSION).unwrap();
-            for (zone, &(min, max)) in bounds.iter().enumerate() {
-                let held = zones.eq_holds(zone as u64, code);
+            let (refuted, satisfied) = vortex_proofs(eq(root(), lit(code)), &map);
+            let refuted = refuted.expect("Vortex falsifies an equality");
+            let satisfied = satisfied.expect("Vortex satisfies an equality");
+            for (zone, &(min, max)) in ZONE_BOUNDS.iter().enumerate() {
+                let held = zones.holds(zone as u64, &ZoneCodes::One(code));
                 assert_eq!(
                     held == Some(false),
                     refuted.value(zone),
@@ -542,13 +592,38 @@ mod tests {
                     min == code && max == code,
                     "zone {zone}, code {code}: proved"
                 );
+                assert_eq!(
+                    held == Some(true),
+                    satisfied.value(zone),
+                    "zone {zone}, code {code}: satisfied"
+                );
             }
         }
         let top = u64::MAX;
         assert_eq!(eq_on_bounds(top, top, top), Some(true));
         assert_eq!(eq_on_bounds(top - 1, top, top), None);
         assert_eq!(eq_on_bounds(top - 1, top - 1, top), Some(false));
-        let recorded = zones
+        let recorded = recorded_zones(zones);
+        let one = ZoneCodes::One;
+        assert_eq!(
+            recorded.holds(2, &one(5)),
+            Some(false),
+            "5 in the bounds, not the records"
+        );
+        assert_eq!(recorded.holds(4, &one(2)), Some(false));
+        assert_eq!(
+            recorded.holds(3, &one(6)),
+            None,
+            "a zone that recorded nothing"
+        );
+        assert_eq!(recorded.holds(1, &one(5)), None);
+        assert_eq!(recorded.holds(0, &one(5)), Some(true));
+    }
+
+    /// [`ZONE_BOUNDS`]' zones with records of their values: zone 3 records
+    /// none.
+    fn recorded_zones(zones: ColumnZones) -> ColumnZones {
+        zones
             .with_records(vec![
                 Some(vec![(5, 8_192)].into()),
                 Some(vec![(4, 8_000), (5, 192)].into()),
@@ -557,20 +632,109 @@ mod tests {
                 Some(vec![(1, 4_000), (3, 4_192)].into()),
                 Some(vec![(7, 8_092)].into()),
             ])
-            .unwrap();
+            .unwrap()
+    }
+
+    /// A set's rule refutes a zone exactly where Vortex's falsifier of the
+    /// `or` of its equalities holds on it, for every set of the codes below,
+    /// inside and above the zones' bounds; it proves a zone exactly where
+    /// the set holds every code of its bounds, wherever Vortex's satisfier
+    /// does and on bounds of more than one code, where Vortex has no proof.
+    #[test]
+    fn set_holds_matches_vortex_proofs() {
+        let (zones, map) = zone_maps();
+        for bits in 1u32..1 << 9 {
+            let codes: vortex_buffer::Buffer<u64> =
+                (0..9u64).filter(|code| bits >> code & 1 == 1).collect();
+            let predicate =
+                vortex_expr::or_collect(codes.iter().map(|&code| eq(root(), lit(code)))).unwrap();
+            let (refuted, satisfied) = vortex_proofs(predicate, &map);
+            let refuted = refuted.expect("Vortex falsifies an or of equalities");
+            let satisfied = satisfied.expect("Vortex satisfies an or of equalities");
+            let codes = ZoneCodes::Set(codes);
+            for (zone, &(min, max)) in ZONE_BOUNDS.iter().enumerate() {
+                let held = zones.holds(zone as u64, &codes);
+                assert_eq!(
+                    held == Some(false),
+                    refuted.value(zone),
+                    "zone {zone}, {codes:?}: refuted"
+                );
+                assert_eq!(
+                    held == Some(true),
+                    every_code(&codes, min, max),
+                    "zone {zone}, {codes:?}: proved"
+                );
+                assert!(
+                    !satisfied.value(zone) || held == Some(true),
+                    "zone {zone}, {codes:?}: satisfied"
+                );
+            }
+        }
+    }
+
+    /// A range's rule refutes a zone exactly where Vortex's falsifier of
+    /// `x >= lo and x < hi` holds on it, and proves it exactly where the
+    /// range spans its bounds, which is where Vortex's satisfier holds, for
+    /// every range of the codes below, inside and above the zones' bounds.
+    #[test]
+    fn range_holds_matches_vortex_proofs() {
+        use vortex_expr::{and, gt_eq, lt};
+
+        let (zones, map) = zone_maps();
+        for lo in 0..=9u64 {
+            for hi in lo + 1..=10 {
+                let predicate = and(gt_eq(root(), lit(lo)), lt(root(), lit(hi)));
+                let (refuted, satisfied) = vortex_proofs(predicate, &map);
+                let refuted = refuted.expect("Vortex falsifies a range");
+                let satisfied = satisfied.expect("Vortex satisfies a range");
+                let codes = ZoneCodes::Range(lo..hi);
+                for (zone, &(min, max)) in ZONE_BOUNDS.iter().enumerate() {
+                    let held = zones.holds(zone as u64, &codes);
+                    assert_eq!(
+                        held == Some(false),
+                        refuted.value(zone),
+                        "zone {zone}, {lo}..{hi}: refuted"
+                    );
+                    assert_eq!(
+                        held == Some(true),
+                        every_code(&codes, min, max),
+                        "zone {zone}, {lo}..{hi}: proved"
+                    );
+                    assert_eq!(
+                        held == Some(true),
+                        satisfied.value(zone),
+                        "zone {zone}, {lo}..{hi}: satisfied"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A zone's records settle a set or a range its bounds leave open: none
+    /// where it recorded no admitted code, all where it recorded only
+    /// admitted ones; a zone that recorded nothing stays open. Its recorded
+    /// rows of a set are the rows of the admitted codes it recorded.
+    #[test]
+    fn records_settle_sets_and_ranges() {
+        let (zones, _) = zone_maps();
+        let recorded = recorded_zones(zones);
+        let set = |codes: &[u64]| ZoneCodes::Set(codes.iter().copied().collect());
+        assert_eq!(recorded.holds(1, &set(&[5, 6])), None);
+        assert_eq!(recorded.holds(2, &set(&[5])), Some(false));
         assert_eq!(
-            recorded.eq_holds(2, 5),
+            recorded.holds(4, &ZoneCodes::Range(2..3)),
             Some(false),
-            "5 in the bounds, not the records"
+            "bounds 1..=3 leave 2 open, the records hold no 2"
         );
-        assert_eq!(recorded.eq_holds(4, 2), Some(false));
+        assert_eq!(recorded.holds(4, &set(&[1, 3])), Some(true));
+        assert_eq!(recorded.holds(3, &set(&[6])), None);
+        assert_eq!(recorded.recorded_rows(1, &set(&[4, 5])), Some(8_192));
         assert_eq!(
-            recorded.eq_holds(3, 6),
-            None,
-            "a zone that recorded nothing"
+            recorded.recorded_rows(1, &ZoneCodes::Range(5..9)),
+            Some(192)
         );
-        assert_eq!(recorded.eq_holds(1, 5), None);
-        assert_eq!(recorded.eq_holds(0, 5), Some(true));
+        assert_eq!(recorded.recorded_rows(2, &set(&[5])), Some(0));
+        assert_eq!(recorded.recorded_rows(3, &set(&[6])), None);
     }
 
     /// A zone table's recorded states as another writer of the statistic
@@ -629,7 +793,15 @@ mod tests {
                 Some(vec![(7, 100)]),
             ]
         );
-        assert_eq!(zones.recorded_count(1, 3), None, "unequal lists");
-        assert_eq!(zones.eq_holds(2, 2), None, "codes out of order");
+        assert_eq!(
+            zones.recorded_rows(1, &ZoneCodes::One(3)),
+            None,
+            "unequal lists"
+        );
+        assert_eq!(
+            zones.holds(2, &ZoneCodes::One(2)),
+            None,
+            "codes out of order"
+        );
     }
 }

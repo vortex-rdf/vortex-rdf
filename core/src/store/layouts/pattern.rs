@@ -103,7 +103,7 @@ impl<'a> QuadPattern<'a> {
 
 /// A [`QuadPattern`] that owns its terms, so a view can keep it: the pattern
 /// whose matches a pending selection holds (see
-/// [`LazyRowIds::matched_pattern`](crate::store::indexes::LazyRowIds::matched_pattern)).
+/// [`ViewSelection::Pending`](crate::store::view::selection::ViewSelection::Pending)).
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedQuadPattern {
     subject: Option<Slot<NamedOrBlankNode>>,
@@ -130,21 +130,32 @@ impl OwnedQuadPattern {
     /// codes the term, is the match's to decide, so the caller matches them
     /// one after the other.
     pub(crate) fn and<'a>(&'a self, other: QuadPattern<'a>) -> Option<QuadPattern<'a>> {
-        fn both<'a, T: PartialEq>(
-            mine: &'a Option<Slot<T>>,
-            theirs: Option<Slot<&'a T>>,
-        ) -> Option<Option<Slot<&'a T>>> {
-            match (mine.as_ref().map(Slot::as_ref), theirs) {
+        fn both<T: PartialEq>(
+            mine: Option<Slot<T>>,
+            theirs: Option<Slot<T>>,
+        ) -> Option<Option<Slot<T>>> {
+            match (mine, theirs) {
                 (Some(a), Some(b)) if a != b => None,
                 (a, b) => Some(a.or(b)),
             }
         }
+        let mine = self.as_pattern();
         Some(QuadPattern {
-            subject: both(&self.subject, other.subject)?,
-            predicate: both(&self.predicate, other.predicate)?,
-            object: both(&self.object, other.object)?,
-            graph: both(&self.graph, other.graph)?,
+            subject: both(mine.subject, other.subject)?,
+            predicate: both(mine.predicate, other.predicate)?,
+            object: both(mine.object, other.object)?,
+            graph: both(mine.graph, other.graph)?,
         })
+    }
+
+    /// The pattern, its terms borrowed.
+    pub(crate) fn as_pattern(&self) -> QuadPattern<'_> {
+        QuadPattern {
+            subject: self.subject.as_ref().map(Slot::as_ref),
+            predicate: self.predicate.as_ref().map(Slot::as_ref),
+            object: self.object.as_ref().map(Slot::as_ref),
+            graph: self.graph.as_ref().map(Slot::as_ref),
+        }
     }
 }
 
@@ -238,10 +249,7 @@ impl TermRef<'_> {
 /// needed only long enough to search the dictionary with it, so one buffer
 /// serves all four roles and every stage.
 ///
-/// Scoped to a single `match_base`: the tail is matched under a *different*
-/// layout (it stores terms as strings so a term the base's dictionary has
-/// never seen can still match), so a code cached here would be meaningless
-/// there, and the tail's match prepares its own witness.
+/// Scoped to a single `match_base`.
 pub(crate) struct PatternCodes {
     /// Per role: `None` = not resolved yet, `Some(None)` = resolved and absent
     /// from the dictionary (so the pattern cannot match).

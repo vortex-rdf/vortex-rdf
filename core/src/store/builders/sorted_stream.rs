@@ -20,14 +20,22 @@
 //! The distinct terms are what this builder holds for the dataset, under
 //! every layout: the interner during ingest, then the Dictionary layout's
 //! term dictionary or, under the string layouts, the sorted terms the ranks
-//! are spelled back from.
+//! are spelled back from. The interner holds them within the term share of
+//! the build's memory budget: past it, the terms close in batches
+//! ([`batches`](super::batches)) and the build freezes them together, its
+//! dictionary's windows spilled or its terms in a block store the ranks are
+//! spelled back from, so no cap binds a build's distinct terms short of its
+//! disk.
 
+use super::batches::{BatchTerms, Batches, BlockStore, FrozenBatches, batch_full};
+use super::budget::MemoryPlan;
 use super::interner::TermInterner;
-use super::runs::QuadSpiller;
+use super::runs::{QuadRuns, QuadSpiller, Rank, RankWidth};
 use super::spill::TempRunsGuard;
-use super::stream_indexes::merge_feeding_indexes;
+use super::stream_indexes::{merge_feeding_indexes, one_a_rank};
 use super::{
-    BuildSizes, BuiltArray, BuiltStream, ChunkStream, VortexArrayBuilder, build_struct_array,
+    BuildSizes, BuiltArray, BuiltDict, BuiltStream, ChunkStream, VortexArrayBuilder,
+    build_struct_array,
 };
 use crate::error::{Result, VortexRdfError};
 use crate::store::RawQuad;
@@ -41,22 +49,25 @@ use crate::debug;
 use futures::{Stream, StreamExt, stream};
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vortex_array::ArrayRef;
-use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 
 /// The out-of-core, globally sorted builder: an external merge sort, so a
 /// dataset larger than memory builds. Sorted runs of term ids are spilled to
 /// disk (`build_vortex_array` spills under `VORTEX_RDF_SPILL_DIR`, else the
-/// OS temp dir), then K-way merged into fixed-size chunks.
+/// OS temp dir), then K-way merged into fixed-size chunks. The build's memory
+/// budget is `VORTEX_RDF_BUILD_MEMORY` (1 GiB unset): a value that is not a
+/// byte count, or a budget below the build's minimum, is an `InvalidInput`
+/// error before any input is read.
 ///
 /// With any secondary index requested, a first merge assigns the row ids
 /// while each index family's `(ranks, row id)` entries are spilled as sorted
 /// runs; the quad chunks then come off a second merge over the same runs,
-/// beside each family's child streaming off its own merger. Without indexes
-/// one lazy merge pass emits chunks as the consumer polls.
+/// and after them each family's child off its own merger, one family at a
+/// time. Without indexes one lazy merge pass emits chunks as the consumer
+/// polls.
 pub struct SortedStreamBuilder;
 
 impl VortexArrayBuilder for SortedStreamBuilder {
@@ -65,7 +76,7 @@ impl VortexArrayBuilder for SortedStreamBuilder {
         layout: LayoutStrategy,
         indexes: Indexes,
     ) -> Result<BuiltArray> {
-        build_array(quad_stream, layout, indexes, BuildSizes::DEFAULT).await
+        build_array(quad_stream, layout, indexes, BuildSizes::from_env()?).await
     }
 }
 
@@ -105,7 +116,7 @@ pub(crate) async fn build_array(
     Ok(BuiltArray {
         array,
         components,
-        dict,
+        dict: dict.map(BuiltDict::into_resident).transpose()?,
     })
 }
 
@@ -114,12 +125,80 @@ pub(crate) async fn build_array(
 /// with each rank spelled back.
 enum Encoding {
     Codes {
-        dict: Arc<TermDictionary>,
+        dict: BuiltDict,
     },
     Strings {
         layout: LayoutStrategy,
-        terms: Arc<[Box<str>]>,
+        terms: TermSource,
     },
+}
+
+/// Where a string-layout build spells its ranks back: the sorted terms of
+/// one batch, in memory, or the block store of several.
+#[derive(Clone)]
+enum TermSource {
+    Resident(Arc<[Box<str>]>),
+    Blocks(Arc<Mutex<BlockStore>>),
+}
+
+impl TermSource {
+    /// The terms there are.
+    fn len(&self) -> u64 {
+        match self {
+            TermSource::Resident(terms) => terms.len() as u64,
+            TermSource::Blocks(store) => lock(store).len(),
+        }
+    }
+
+    /// The terms of `ranks`, in their order.
+    fn terms(&self, ranks: &[Rank]) -> Result<Vec<String>> {
+        match self {
+            TermSource::Resident(terms) => ranks.iter().map(|&r| term_of_rank(terms, r)).collect(),
+            TermSource::Blocks(store) => lock(store).terms(ranks),
+        }
+    }
+
+    /// The quads of `ranks`, their terms spelled: resident terms one rank
+    /// at a time, the block store's all of a chunk's ranks at once, so it
+    /// reads each block they fall in once.
+    fn quads(&self, ranks: &[[Rank; 4]]) -> Result<Vec<RawQuad>> {
+        match self {
+            TermSource::Resident(terms) => ranks
+                .iter()
+                .map(|&[s, p, o, g]| {
+                    Ok(RawQuad {
+                        s: term_of_rank(terms, s)?,
+                        p: term_of_rank(terms, p)?,
+                        o: term_of_rank(terms, o)?,
+                        g: term_of_rank(terms, g)?,
+                    })
+                })
+                .collect(),
+            TermSource::Blocks(store) => {
+                quads_of(lock(store).terms(ranks.as_flattened())?, ranks.len())
+            }
+        }
+    }
+}
+
+/// The `quads` quads `terms` spells, four terms a quad in order: a
+/// spelling of another length is a `Serialization` error
+/// ([`one_a_rank`]), never a quad dropped.
+fn quads_of(terms: Vec<String>, quads: usize) -> Result<Vec<RawQuad>> {
+    let mut terms = one_a_rank(terms, 4 * quads)?.into_iter();
+    let mut spelled = Vec::with_capacity(quads);
+    while let (Some(s), Some(p), Some(o), Some(g)) =
+        (terms.next(), terms.next(), terms.next(), terms.next())
+    {
+        spelled.push(RawQuad { s, p, o, g });
+    }
+    Ok(spelled)
+}
+
+/// The block store, locked. A spelling that panicked left no half-made
+/// state: every block read seeks first, and the cache holds whole blocks.
+fn lock(store: &Mutex<BlockStore>) -> std::sync::MutexGuard<'_, BlockStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Encoding {
@@ -129,15 +208,26 @@ impl Encoding {
     fn new(layout: LayoutStrategy, sorted: Vec<Box<str>>) -> Result<Self> {
         Ok(match layout {
             LayoutStrategy::Dictionary => Encoding::Codes {
-                dict: Arc::new(TermDictionary::from_sorted_column(
-                    VarBinViewArray::from_iter_str(sorted),
-                )?),
+                dict: BuiltDict::Resident(Arc::new(TermDictionary::from_sorted_terms(sorted)?)),
             },
             layout => Encoding::Strings {
                 layout,
-                terms: Arc::from(sorted),
+                terms: TermSource::Resident(Arc::from(sorted)),
             },
         })
+    }
+
+    /// `layout`'s encoding of the terms of a build of several batches.
+    fn of_batches(layout: LayoutStrategy, terms: BatchTerms) -> Self {
+        match terms {
+            BatchTerms::Dictionary(dict) => Encoding::Codes {
+                dict: BuiltDict::Spilled(dict),
+            },
+            BatchTerms::Blocks(store) => Encoding::Strings {
+                layout,
+                terms: TermSource::Blocks(Arc::new(Mutex::new(store))),
+            },
+        }
     }
 
     fn strategy(&self) -> LayoutStrategy {
@@ -147,9 +237,17 @@ impl Encoding {
         }
     }
 
+    /// The build's distinct terms.
+    fn terms(&self) -> u64 {
+        match self {
+            Encoding::Strings { terms, .. } => terms.len(),
+            Encoding::Codes { dict } => dict.len() as u64,
+        }
+    }
+
     /// `ranks`, a non-empty window of the global merge, as one chunk with
     /// `s` stamped sorted.
-    fn chunk(&self, ranks: &[[u32; 4]]) -> Result<ArrayRef> {
+    fn chunk(&self, ranks: &[[Rank; 4]]) -> Result<ArrayRef> {
         match self {
             Encoding::Codes { dict } => {
                 let n = ranks.len();
@@ -165,64 +263,55 @@ impl Encoding {
                 dictionary::build_code_chunk(&codes, 0..n, true)
             }
             Encoding::Strings { layout, terms } => {
-                let quads = ranks
-                    .iter()
-                    .map(|&[s, p, o, g]| {
-                        Ok(RawQuad {
-                            s: term_of_rank(terms, s)?,
-                            p: term_of_rank(terms, p)?,
-                            o: term_of_rank(terms, o)?,
-                            g: term_of_rank(terms, g)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                build_struct_array(&quads, *layout, true)
+                build_struct_array(&terms.quads(ranks)?, *layout, true)
             }
         }
     }
 
     /// The dictionary that rides beside the chunks for the serializer.
-    fn dict(&self) -> Option<Arc<TermDictionary>> {
+    fn dict(&self) -> Option<BuiltDict> {
         match self {
             Encoding::Strings { .. } => None,
-            Encoding::Codes { dict } => Some(Arc::clone(dict)),
+            Encoding::Codes { dict } => Some(dict.clone()),
         }
     }
 }
 
 /// A term rank past the build's terms: only a corrupt spill record names one.
-fn rank_error(rank: u32, terms: usize) -> VortexRdfError {
+fn rank_error(rank: Rank, terms: usize) -> VortexRdfError {
     VortexRdfError::Deserialization(format!(
         "spill record names term rank {rank}, past the {terms} terms"
     ))
 }
 
+/// `rank` as a position among `terms` terms; a rank past them is
+/// [`rank_error`].
+fn rank_position(rank: Rank, terms: usize) -> Result<usize> {
+    usize::try_from(rank)
+        .ok()
+        .filter(|&at| at < terms)
+        .ok_or_else(|| rank_error(rank, terms))
+}
+
 /// The dictionary code of the term of `rank`.
-fn code_of_rank(dict: &TermDictionary, rank: u32) -> Result<TermCode> {
-    let at = rank as usize;
-    if at < dict.len() {
-        Ok(dict.code_at(at))
-    } else {
-        Err(rank_error(rank, dict.len()))
-    }
+fn code_of_rank(dict: &BuiltDict, rank: Rank) -> Result<TermCode> {
+    Ok(dict.code_at(rank_position(rank, dict.len())?))
 }
 
 /// The spelling of the term of `rank`.
-fn term_of_rank(terms: &[Box<str>], rank: u32) -> Result<String> {
-    terms
-        .get(rank as usize)
-        .map(|term| term.to_string())
-        .ok_or_else(|| rank_error(rank, terms.len()))
+fn term_of_rank(terms: &[Box<str>], rank: Rank) -> Result<String> {
+    Ok(terms[rank_position(rank, terms.len())?].to_string())
 }
 
 /// External merge sort into a lazily evaluated stream of sorted chunks, each
 /// distinct quad once. Ingest into sorted runs completes before this returns:
 /// no sorted output exists before all input is seen. Without secondary
-/// indexes the K-way merge then builds chunks only as the consumer polls, at
-/// a peak memory of the distinct terms plus a run buffer and a chunk; with
-/// them a first merge runs to the end (it assigns the row ids the index runs
-/// carry) and the chunks come lazily off a second. The run files are removed
-/// when the stream is dropped.
+/// indexes the K-way merge then builds chunks only as the consumer polls;
+/// with them a first merge runs to the end (it assigns the row ids the index
+/// runs carry) and the chunks come lazily off a second. Either way the
+/// build's working memory stays within its budget ([`MemoryPlan`]): its
+/// terms close in batches once they fill the budget's term share. The run
+/// files are removed when the stream is dropped.
 ///
 /// `spill` is the output file's name and the directory to spill beside: a
 /// build that writes a file passes its temp file's directory, beside the file
@@ -237,35 +326,47 @@ pub(crate) async fn build_chunk_stream(
     spill: Option<(&OsStr, &Path)>,
 ) -> Result<BuiltStream> {
     let start = debug::timer();
+    // A budget the build cannot run under is refused before anything is
+    // spilled.
+    let plan = MemoryPlan::new(layout, &indexes, sizes)?;
+    log::debug!(
+        "[SortedStreamBuilder] A budget of {} bytes: {} reserved, {} for terms",
+        sizes.memory,
+        plan.reserve(),
+        plan.term_share(0)
+    );
     let (output, base) = spill.unzip();
     let guard = Arc::new(TempRunsGuard::create(output, base)?);
 
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(guard.path(), sizes.run_rows);
-    let mut ingested = 0usize;
+    let mut batches = Batches::new(guard.path());
+    let mut ingested = 0u64;
     while let Some(res) = quads_in.next().await {
-        let ids = terms.intern_quad(res?)?;
+        let ids = terms.intern_quad(res?);
         spiller.push(ids, &terms)?;
         ingested += 1;
+        if batch_full(terms.cost(), plan.term_share(ingested), terms.len()) {
+            batches.close(&mut terms, &mut spiller)?;
+        }
     }
-    let spilled = spiller.finish(&terms)?;
     log::debug!(
-        "[SortedStreamBuilder] Ingested {} quads ({} distinct terms) into {} runs in {:?}",
+        "[SortedStreamBuilder] Ingested {} quads in {:?}",
         ingested,
-        terms.len(),
-        spilled.run_count(),
         debug::elapsed(start)
     );
 
     let freeze = debug::timer();
-    let frozen = terms.finish();
-    let ranked_terms = frozen.rank_of.len();
-    let encoding = Encoding::new(layout, frozen.sorted)?;
-    // A build that spilled nothing sorts its one run here, by rank.
-    let runs = spilled.ranked(Arc::new(frozen.rank_of))?;
+    let (encoding, runs, width) = if batches.is_empty() {
+        freeze_one_batch(terms, spiller, layout, sizes)?
+    } else {
+        let FrozenBatches { terms, runs, width } =
+            batches.freeze(terms, spiller, layout, sizes, &guard)?;
+        (Encoding::of_batches(layout, terms), runs, width)
+    };
     log::debug!(
         "[SortedStreamBuilder] Ranked {} terms in {:?}",
-        ranked_terms,
+        encoding.terms(),
         debug::elapsed(freeze)
     );
 
@@ -278,15 +379,18 @@ pub(crate) async fn build_chunk_stream(
     } else {
         match &encoding {
             Encoding::Codes { dict } => {
-                let dict = Arc::clone(dict);
-                merge_feeding_indexes(&runs, &guard, sizes, &indexes, move |rank| {
-                    code_of_rank(&dict, rank)
+                let dict = dict.clone();
+                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |ranks| {
+                    ranks
+                        .iter()
+                        .map(|&rank| code_of_rank(&dict, rank))
+                        .collect()
                 })?
             }
             Encoding::Strings { terms, .. } => {
-                let terms = Arc::clone(terms);
-                merge_feeding_indexes(&runs, &guard, sizes, &indexes, move |rank| {
-                    term_of_rank(&terms, rank)
+                let terms = terms.clone();
+                merge_feeding_indexes(&runs, &guard, sizes, width, &indexes, move |ranks| {
+                    terms.terms(ranks)
                 })?
             }
         }
@@ -313,7 +417,33 @@ pub(crate) async fn build_chunk_stream(
         components,
         quads_sorted: true,
         dict,
+        write_concurrency: Some(plan.write_concurrency()),
     })
+}
+
+/// Freeze a build whose terms all fit one batch, as `terms` holds them:
+/// ranked in byte order, the encoding built from them, and the runs `spiller`
+/// wrote read back as ranks at the width they take. A build that spilled
+/// nothing sorts its one run here, by rank; one that spilled more runs than a
+/// merge opens pre-merges the oldest here.
+fn freeze_one_batch(
+    terms: TermInterner,
+    spiller: QuadSpiller,
+    layout: LayoutStrategy,
+    sizes: BuildSizes,
+) -> Result<(Encoding, QuadRuns, RankWidth)> {
+    let spilled = spiller.finish(&terms)?;
+    log::debug!(
+        "[SortedStreamBuilder] {} distinct terms in one batch, {} runs",
+        terms.len(),
+        spilled.run_count()
+    );
+    let frozen = terms.finish();
+    // Every run that stores ranks from here on stores them at this width.
+    let width = RankWidth::for_terms(frozen.rank_of.len() as u64);
+    let encoding = Encoding::new(layout, frozen.sorted)?;
+    let runs = spilled.ranked(Arc::new(frozen.rank_of), width, sizes.fan_in)?;
+    Ok((encoding, runs, width))
 }
 
 /// The eager-first-chunk-then-unfold emission: `next` yields the next chunk
@@ -341,4 +471,26 @@ fn chunk_stream<S: Send + 'static>(
     });
     let chunks: ChunkStream = stream::once(async move { Ok(first) }).chain(rest).boxed();
     Ok((dtype, chunks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk's spelling one term short fails it with a `Serialization`
+    /// error, never drops its last quad; a whole spelling groups by four.
+    #[test]
+    fn a_short_spelling_fails_the_quads() {
+        let terms =
+            |n: usize| -> Vec<String> { (0..n).map(|i| format!("<http://x/{i}>")).collect() };
+        let whole = quads_of(terms(8), 2).unwrap();
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[1].g, "<http://x/7>");
+        let short = quads_of(terms(7), 2);
+        assert!(
+            matches!(&short, Err(VortexRdfError::Serialization(m)) if m.contains("spelled")),
+            "{:?}",
+            short.map(|quads| quads.len())
+        );
+    }
 }

@@ -14,7 +14,7 @@ use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _, fsst_compress, fsst_train_compressor};
+use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _};
 
 use vortex_buffer::Buffer;
 
@@ -25,8 +25,10 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
-use super::term_dict::{TermDictionary, lower_bound_by};
+use super::sample::TermCompressor;
+use super::term_dict::TermDictionary;
 use super::window_search::{SearchSamples, WindowBounds};
+use super::windows::{ResidentWindows, WindowBuilder, Windows};
 
 /// The `dictionary` child's single column: non-nullable utf8, row i the term
 /// with code i, globally sorted. Wire contract, owned here per the rule in
@@ -37,7 +39,7 @@ pub(crate) const COL_DICT_TERM: &str = "_dict_term";
 /// the granularity of the child's leaves, of a file-backed read and of a
 /// chunk-by-chunk lift. Small enough that one leaf is a bounded slice of the
 /// column, large enough to amortize the symbol table every window carries.
-const DICT_CHUNK_ROWS: usize = 64 * 1024;
+pub(crate) const DICT_CHUNK_ROWS: usize = 64 * 1024;
 
 /// A dictionary's sorted terms in memory: one or more chunks (a built
 /// dictionary's FSST windows, or a written child's chunks as read back), the
@@ -235,18 +237,18 @@ fn uniform_window(starts: &[usize]) -> Option<NonZeroUsize> {
     uniform.then(|| NonZeroUsize::new(window)).flatten()
 }
 
-/// Whether every IRI of the sorted terms `plain` (the run of terms starting
-/// with `<`) is spelled `<`, its text, `>`: what lets a `STR()` prefix over
-/// IRIs be decided by a code range ([`TermDictionary::filter_codes`]). Two
-/// binary searches find the run, and only its terms' ends are looked at.
-fn iris_bracketed(plain: &VarBinViewArray) -> bool {
-    let terms = StrColReader::new(plain);
-    let len = plain.len();
-    let lo = lower_bound_by(0..len, |i| terms.bytes_at(i) < b"<".as_slice());
-    // `=` is the byte after `<`: from `lo`, the terms below it start with `<`.
-    let hi = lower_bound_by(lo..len, |i| terms.bytes_at(i) < b"=".as_slice());
-    // Each starts with `<`, so one ending with `>` is two bytes at least.
-    (lo..hi).all(|i| terms.bytes_at(i).ends_with(b">"))
+/// `terms`, one window of a dictionary, as a chunk of the `dictionary`
+/// child: a `{_dict_term: utf8}` struct holding it as stored.
+pub(super) fn dict_child_chunk(terms: ArrayRef) -> Result<ArrayRef> {
+    let rows = terms.len();
+    StructArray::try_new(
+        [COL_DICT_TERM].into(),
+        vec![terms],
+        rows,
+        Validity::NonNullable,
+    )
+    .map_err(VortexRdfError::Vortex)
+    .map(|a| a.into_array())
 }
 
 impl ResidentChunks {
@@ -340,14 +342,19 @@ impl TermDictionary {
 
     /// A dictionary of `plain`'s sorted unique terms, FSST-compressed in
     /// windows ([`compress`](Self::compress)), recording whether its IRIs
-    /// are bracketed ([`iris_bracketed`]); a `Serialization` error past
-    /// `i32::MAX` terms.
+    /// are bracketed; a `Serialization` error past `i32::MAX` terms.
+    ///
+    /// The cap is the in-memory pipeline's (`SortedInMemoryBuilder`,
+    /// `InterningQuadBuilder`, `DictionaryQuadSink`), the only callers: they
+    /// hold every term in memory, and the column beside them. The out-of-core
+    /// build streams its dictionary through the window builder instead and
+    /// has no cap short of its disk.
     pub(crate) fn from_sorted_column(plain: VarBinViewArray) -> Result<Self> {
         // A conservative cap, not a format limit: nothing in the format needs
         // the count to fit an `i32` (the column's length is a `usize`, codes
         // are `u64`, and each FSST window's offsets span `DICT_CHUNK_ROWS`
-        // terms), but no larger dictionary is tested, and this build holds
-        // every term in memory.
+        // terms), but no larger dictionary is tested in memory, and this
+        // pipeline holds every term there.
         if plain.len() > i32::MAX as usize {
             return Err(VortexRdfError::Serialization(format!(
                 "Dictionary of {} unique terms exceeds the supported maximum ({})",
@@ -381,8 +388,9 @@ impl TermDictionary {
     }
 
     /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms: one
-    /// symbol table trained on the whole column, each window compressed with
-    /// it into a self-contained array. The writer writes each window verbatim
+    /// symbol table trained on the column's sample ([`TermCompressor::train`]; the whole
+    /// column, when it is within the sample's limits), each window
+    /// compressed with it into a self-contained array. The writer writes each window verbatim
     /// as one flat leaf (no re-encoding, no parent buffers dragged along),
     /// and those leaves are what a file-backed dictionary reads. An empty
     /// column stays canonical: there is nothing to train a symbol table on.
@@ -393,47 +401,51 @@ impl TermDictionary {
     /// [`compress`](Self::compress) in windows of `window` terms, so tests
     /// reach the multi-window path with few terms.
     pub(super) fn compress_windowed(plain: VarBinViewArray, window: usize) -> Result<Self> {
-        let bracketed_iris = iris_bracketed(&plain);
-        if plain.is_empty() {
-            return Ok(Self::new(
-                ResidentChunks::new(vec![TermChunk::Canonical(plain)]),
-                bracketed_iris,
-            ));
-        }
         let start = debug::timer();
         let len = plain.len();
-        let array = plain.into_array();
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let compressor = fsst_train_compressor(&array, &mut ctx)?;
-        let chunks = if len <= window {
-            // One window: the column compresses as it is, unsliced.
-            let fsst = fsst_compress(&array, &compressor, &mut ctx)?;
-            vec![TermChunk::Fsst(FsstTerms::new(fsst)?)]
-        } else {
-            let mut chunks = Vec::with_capacity(len.div_ceil(window));
-            let mut at = 0usize;
-            while at < len {
-                let end = (at + window).min(len);
-                // `fsst_compress` takes a VarBinView, not the lazy slice. The
-                // executed view shares the parent's data buffers: only the
-                // window's view headers are copied, not its terms.
-                let piece = array
-                    .slice(at..end)?
-                    .execute::<VarBinViewArray>(&mut ctx)?
-                    .into_array();
-                let fsst = fsst_compress(&piece, &compressor, &mut ctx)?;
-                chunks.push(TermChunk::Fsst(FsstTerms::new(fsst)?));
-                at = end;
-            }
-            chunks
-        };
+        let terms = StrColReader::new(&plain);
+        let compressor = TermCompressor::train((0..len).map(|i| terms.str_at(i)))?;
+        let mut windows = WindowBuilder::new(compressor, window, ResidentWindows::new());
+        for i in 0..len {
+            windows.push(terms.str_at(i))?;
+        }
+        let (windows, built) = windows.finish()?;
         log::debug!(
             "[Dictionary] FSST-compressed {} terms in {:?} (windows: {})",
             len,
             debug::elapsed(start),
-            chunks.len()
+            built.lens.len()
         );
-        Ok(Self::new(ResidentChunks::new(chunks), bracketed_iris))
+        Self::from_windows(windows, built)
+    }
+
+    /// A dictionary of `sorted`, a build's distinct terms in byte order,
+    /// FSST-compressed in windows as [`compress`](Self::compress) does
+    /// (#224): each term is copied into its window and freed as the
+    /// windows fill, so the terms are never held twice.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn from_sorted_terms(sorted: Vec<Box<str>>) -> Result<Self> {
+        let compressor = TermCompressor::train(sorted.iter().map(|t| &**t))?;
+        let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, ResidentWindows::new());
+        for term in sorted {
+            windows.push(&term)?;
+        }
+        let (windows, built) = windows.finish()?;
+        Self::from_windows(windows, built)
+    }
+
+    /// The dictionary of `windows`, compressed by a [`WindowBuilder`] that
+    /// `built` describes; no windows is the empty dictionary.
+    pub(crate) fn from_windows(windows: ResidentWindows, built: Windows) -> Result<Self> {
+        let windows = windows.into_arrays();
+        if windows.is_empty() {
+            return Ok(Self::empty());
+        }
+        let chunks = windows
+            .into_iter()
+            .map(|window| FsstTerms::new(window).map(TermChunk::Fsst))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::new(ResidentChunks::new(chunks), built.bracketed_iris))
     }
 }
 
@@ -463,42 +475,74 @@ pub(super) struct FsstTerms {
     samples: OnceLock<SearchSamples>,
 }
 
+/// `array`'s code offsets as `u32`s, so a term's codes are a slice index:
+/// 32-bit offsets (`u32` or `i32`) are viewed in place, any other width is
+/// converted into a copy, and one a `u32` cannot hold (past 4 GiB of codes,
+/// or negative) is a `Deserialization` error naming it. 32-bit ones are
+/// viewed as written: store files are trusted, and a negative `i32` offset,
+/// which no writer produces, panics its term's read at the slice's bounds
+/// check.
+pub(crate) fn fsst_code_offsets(array: &FSSTArray) -> Result<Buffer<u32>> {
+    let mut ctx = VORTEX_SESSION.create_execution_ctx();
+    let offsets = array
+        .codes_offsets()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let refused = |offset: &dyn std::fmt::Display| {
+        VortexRdfError::Deserialization(format!(
+            "an FSST term chunk's code offset {offset} does not fit a u32"
+        ))
+    };
+    // A foreign writer may store the offsets in any integer width. The macro
+    // covers every width, so the conversion cannot fail in its narrower arms
+    // and is the identity in its `u32` arm (never reached).
+    #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
+    let offsets: Buffer<u32> = match offsets.ptype() {
+        PType::U32 => offsets.to_buffer::<u32>(),
+        PType::I32 => offsets.reinterpret_cast(PType::U32).to_buffer::<u32>(),
+        ptype => match_each_integer_ptype!(ptype, |O| {
+            offsets
+                .as_slice::<O>()
+                .iter()
+                .map(|&o| u32::try_from(o).map_err(|_| refused(&o)))
+                .collect::<Result<_>>()?
+        }),
+    };
+    Ok(offsets)
+}
+
+/// The room a scratch needs to decode a term of `codes` FSST codes: each
+/// expanded at [`FSST_SYMBOL_LEN`] bytes, plus [`FSST_DECODE_HEADROOM`].
+fn decoded_room(codes: usize) -> usize {
+    codes * FSST_SYMBOL_LEN + FSST_DECODE_HEADROOM
+}
+
+/// `codes`, one term's FSST codes under `table`'s symbol table, decoded into
+/// `scratch`, whose bytes it returns. The scratch is first grown to the
+/// codes' [`decoded_room`], and to at least [`SCRATCH_SEED_BYTES`].
+pub(crate) fn fsst_decode_into<'a>(
+    table: &FSSTArray,
+    codes: &[u8],
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    scratch.clear();
+    scratch.reserve(decoded_room(codes.len()).max(SCRATCH_SEED_BYTES));
+    let n = table
+        .decompressor()
+        .decompress_into(codes, scratch.spare_capacity_mut());
+    // SAFETY: `decompress_into` initialized the first `n` bytes.
+    unsafe {
+        scratch.set_len(n);
+    }
+    &scratch[..n]
+}
+
 impl FsstTerms {
-    /// The chunk `array`, its code offsets unpacked. Offsets of another width
-    /// are converted, and one a `u32` cannot hold (past 4 GiB of codes, or
-    /// negative) is a `Deserialization` error naming it. 32-bit ones are
-    /// viewed as written: store files are trusted, and a negative `i32`
-    /// offset, which no writer produces, panics its term's read at the
-    /// slice's bounds check.
+    /// The chunk `array`, its code offsets unpacked ([`fsst_code_offsets`]).
     fn new(array: FSSTArray) -> Result<Self> {
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let offsets = array
-            .codes_offsets()
-            .clone()
-            .execute::<PrimitiveArray>(&mut ctx)?;
-        let refused = |offset: &dyn std::fmt::Display| {
-            VortexRdfError::Deserialization(format!(
-                "an FSST term chunk's code offset {offset} does not fit a u32"
-            ))
-        };
-        // A foreign writer may store the offsets in any integer width. The
-        // macro covers every width, so the conversion cannot fail in its
-        // narrower arms and is the identity in its `u32` arm (never reached).
-        #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
-        let offsets: Buffer<u32> = match offsets.ptype() {
-            PType::U32 => offsets.to_buffer::<u32>(),
-            PType::I32 => offsets.reinterpret_cast(PType::U32).to_buffer::<u32>(),
-            ptype => match_each_integer_ptype!(ptype, |O| {
-                offsets
-                    .as_slice::<O>()
-                    .iter()
-                    .map(|&o| u32::try_from(o).map_err(|_| refused(&o)))
-                    .collect::<Result<_>>()?
-            }),
-        };
         Ok(Self {
+            offsets: fsst_code_offsets(&array)?,
             array,
-            offsets,
             samples: OnceLock::new(),
         })
     }
@@ -514,32 +558,19 @@ impl FsstTerms {
             .then(|| self.samples.get_or_init(|| SearchSamples::new(self.len())))
     }
 
-    /// Term `i` decoded into `scratch`, whose bytes it returns. The scratch is
-    /// first grown to the term's codes expanded at [`FSST_SYMBOL_LEN`] bytes
-    /// each plus [`FSST_DECODE_HEADROOM`], and to at least
-    /// [`SCRATCH_SEED_BYTES`].
+    /// Term `i` decoded into `scratch`, whose bytes it returns
+    /// ([`fsst_decode_into`]).
     fn decode_into<'a>(&self, i: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
         observe!(TermDecompressed);
         let (start, end) = (self.offsets[i] as usize, self.offsets[i + 1] as usize);
         let codes = &self.array.codes_bytes()[start..end];
-        scratch.clear();
-        let needed = codes.len() * FSST_SYMBOL_LEN + FSST_DECODE_HEADROOM;
         observe!(
-            when scratch.capacity() < needed,
+            when scratch.capacity() < decoded_room(codes.len()),
             ScratchGrown {
                 fresh: scratch.capacity() == 0
             }
         );
-        scratch.reserve(needed.max(SCRATCH_SEED_BYTES));
-        let n = self
-            .array
-            .decompressor()
-            .decompress_into(codes, scratch.spare_capacity_mut());
-        // SAFETY: `decompress_into` initialized the first `n` bytes.
-        unsafe {
-            scratch.set_len(n);
-        }
-        &scratch[..n]
+        fsst_decode_into(&self.array, codes, scratch)
     }
 }
 
@@ -681,12 +712,27 @@ impl TermDictionary {
     /// as one flat leaf, with one zone per window when the windows are
     /// uniform ([`uniform_window`](Self::uniform_window)).
     pub(crate) fn to_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
+        let source = crate::io::container::BufferedComponentSource::try_new(self.child_chunks()?)?;
+        Self::write_component(
+            self.bracketed_iris(),
+            self.uniform_window(),
+            Arc::new(source),
+        )
+    }
+
+    /// The `dictionary` component of the chunks `source` gives: the
+    /// descriptor and strategy every dictionary, resident or spilled
+    /// ([`SpilledDictionary`](super::spilled::SpilledDictionary)), is
+    /// written with.
+    pub(crate) fn write_component(
+        bracketed_iris: bool,
+        uniform_window: Option<NonZeroUsize>,
+        source: Arc<dyn crate::io::container::NativeComponentSource>,
+    ) -> Result<crate::io::container::NativeComponentWrite> {
         use crate::io::container::{
-            self, BufferedComponentSource, DICT_COMPONENT_NAME, NativeComponentWrite,
-            StoreComponentDescriptor, StoreComponentRole,
+            self, DICT_COMPONENT_NAME, NativeComponentWrite, StoreComponentDescriptor,
+            StoreComponentRole,
         };
-        let chunks = self.child_chunks()?;
-        let dtype = chunks[0].dtype().clone();
         NativeComponentWrite::new(
             StoreComponentDescriptor {
                 name: DICT_COMPONENT_NAME.into(),
@@ -695,11 +741,11 @@ impl TermDictionary {
                 version: container::DICT_VERSION,
                 required: true,
                 sorted: true,
-                bracketed_iris: self.bracketed_iris(),
-                dtype,
+                bracketed_iris,
+                dtype: source.dtype().clone(),
             },
-            Arc::new(BufferedComponentSource::try_new(chunks)?),
-            container::dict_child_strategy(self.uniform_window()),
+            source,
+            container::dict_child_strategy(uniform_window),
         )
         .map_err(VortexRdfError::Vortex)
     }
@@ -710,21 +756,10 @@ impl TermDictionary {
     /// the child's leaves. At least one chunk, possibly empty: the child
     /// strategy needs one to write a schema-complete component.
     pub(crate) fn child_chunks(&self) -> Result<Vec<ArrayRef>> {
-        let wrap = |terms: ArrayRef| -> Result<ArrayRef> {
-            let rows = terms.len();
-            StructArray::try_new(
-                [COL_DICT_TERM].into(),
-                vec![terms],
-                rows,
-                Validity::NonNullable,
-            )
-            .map_err(VortexRdfError::Vortex)
-            .map(|a| a.into_array())
-        };
         self.terms
             .chunks
             .iter()
-            .map(|chunk| wrap(chunk.array()))
+            .map(|chunk| dict_child_chunk(chunk.array()))
             .collect()
     }
 

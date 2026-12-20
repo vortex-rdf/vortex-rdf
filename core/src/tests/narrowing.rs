@@ -3,7 +3,6 @@
 //! and over served, scanned and chained views.
 
 use super::*;
-use crate::store::test_hooks::ForcedPointCap;
 use crate::store::{Keep, QuadColumn, TermCode};
 
 /// The selected rows the keeps `rec` saw read one by one through a probe.
@@ -272,8 +271,9 @@ async fn assert_windows_match_slicing(store: &VortexRdfStore, tag: &str) {
 /// Inside a subject run of width 8, a range keep on `p` and a set of one code
 /// (one bounded search of ⌊log2 8⌋ + 1 = 4 steps, fewer than the run's rows;
 /// a code inside the run, and its last row, which ends the search) are
-/// answered by binary search inside the run; a set of two codes (8 steps)
-/// takes the pass over the run. Every keep equals brute force.
+/// answered by binary search inside the run, reading the column there rather
+/// than searching its encoding whole; a set of two codes (8 steps) takes the
+/// pass over the run. Every keep equals brute force.
 async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
     let quads: Vec<Quad> = (0..64)
         .map(|i| {
@@ -304,10 +304,17 @@ async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
     ] {
         let rec = Recorder::start();
         let narrowed = run.keep(QuadColumn::P, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        narrowed.size().await.unwrap();
         assert_eq!(
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
             "{tag}: keep {keep:?}"
+        );
+        assert_eq!(
+            rec.count(&Event::WholeColumnSearched),
+            0,
+            "{tag}: keep {keep:?}: a run of the column, searched in place"
         );
         assert_eq!(
             sorted_rows(&narrowed).await,
@@ -353,9 +360,11 @@ async fn test_keep_on_a_column_no_probe_reads_decodes_the_selection() {
 }
 
 /// Over every row of a store sorted by subject, a keep on `s` is a binary
-/// search, the whole base being one run of the subject column: ranges and
-/// small sets equal brute force over the store's rows in base order; a set
-/// of more codes than its searches would beat takes the pass.
+/// search, the whole base being one run of the subject column, which its
+/// encoding searches whole: ranges and sets of up to 15 codes (⌊log2 3000⌋ +
+/// 1 = 12 probe reads a code, fewer than the pass's 3,000 / 16 = 187) equal
+/// brute force over the store's rows in base order; a set of 16 codes or
+/// more takes the pass.
 #[tokio::test]
 async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -367,19 +376,30 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
         .await
         .unwrap();
     let mid = lo + (hi - lo) / 2;
+    // The keeps of every subject leave out the first: the column's bounds
+    // settle a keep of all of them unsearched.
     for (keep, searched) in [
-        (Keep::range(lo..hi), true),
+        (Keep::range(lo + 1..hi), true),
         (Keep::range(lo + 7..mid), true),
         (Keep::range(mid..mid + 1), true),
         (Keep::set([lo, lo + 41, mid, hi - 1]), true),
-        (Keep::set(lo..hi), false),
+        (Keep::set((lo..hi).step_by(100).take(15)), true),
+        (Keep::set((lo..hi).step_by(100).take(16)), false),
+        (Keep::set(lo + 1..hi), false),
     ] {
         let rec = Recorder::start();
         let narrowed = store.keep(QuadColumn::S, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        narrowed.size().await.unwrap();
         assert_eq!(
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
             "keep {keep:?}"
+        );
+        assert_eq!(
+            rec.count(&Event::WholeColumnSearched),
+            usize::from(searched),
+            "keep {keep:?}: the column's encoding searched"
         );
         assert_eq!(
             row_list(&narrowed).await,
@@ -391,11 +411,11 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
 
 /// Over an id list (the 600 rows of a predicate-bound view of a store sorted
 /// by subject), a keep on `s` is still a binary search: the rows it admits
-/// are runs of the whole sorted column, located there and intersected with
-/// the ids, so no selected row is read. Ranges and a set of two codes (two
-/// searches of ⌊log2 3000⌋ + 1 = 12 steps, fewer than the pass's 600 / 16)
-/// equal brute force over the view's rows; a set of four codes (48 steps)
-/// or more takes the pass.
+/// are runs of the whole sorted column, found by its encoding's own search
+/// and intersected with the ids, so no selected row is read. Ranges and sets
+/// of up to four codes (8 probe reads a code, fewer than the pass's 600 / 16
+/// = 37) equal brute force over the view's rows; a set of five codes (40
+/// reads) or more takes the pass.
 #[tokio::test]
 async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -411,20 +431,29 @@ async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
         .unwrap();
     let mid = lo + (hi - lo) / 2;
     for (keep, searched) in [
-        (Keep::range(lo..hi), true),
+        (Keep::range(lo + 1..hi), true),
         (Keep::range(lo + 7..mid), true),
         (Keep::range(mid..mid + 1), true),
-        (Keep::range(hi..hi + 3), true),
+        // Past the column's codes: its bounds settle the keep unsearched.
+        (Keep::range(hi..hi + 3), false),
         (Keep::set([lo + 1, mid]), true),
-        (Keep::set([lo + 1, lo + 41, mid, hi - 1]), false),
-        (Keep::set(lo..hi), false),
+        (Keep::set([lo + 1, lo + 41, mid, hi - 1]), true),
+        (Keep::set([lo + 1, lo + 41, mid, mid + 9, hi - 1]), false),
+        (Keep::set(lo + 1..hi), false),
     ] {
         let rec = Recorder::start();
         let narrowed = by_p.keep(QuadColumn::S, &keep).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        narrowed.size().await.unwrap();
         assert_eq!(
             rec.count(&Event::SortedRunKeep),
             usize::from(searched),
             "keep {keep:?}"
+        );
+        assert_eq!(
+            rec.count(&Event::WholeColumnSearched),
+            usize::from(searched),
+            "keep {keep:?}: the column's encoding searched"
         );
         if searched {
             assert_eq!(probed_rows(&rec), 0, "keep {keep:?}: no row read");
@@ -471,6 +500,8 @@ async fn test_keep_over_chunked_columns_decodes_dense_pieces() {
         for (column, keep) in &keeps {
             let rec = Recorder::start();
             let narrowed = view.keep(*column, keep).await.unwrap();
+            // The keep waits for the view's first read, which runs it.
+            narrowed.size().await.unwrap();
             assert!(
                 rec.count(&Event::KeepPieceDecoded) > 0,
                 "{tag}: {column:?} {keep:?} decodes"
@@ -498,6 +529,8 @@ async fn test_keep_over_chunked_columns_decodes_dense_pieces() {
     let keep = Keep::range(g_lo..g_hi);
     let rec = Recorder::start();
     let narrowed = point.keep(QuadColumn::G, &keep).await.unwrap();
+    // The keep waits for the view's first read, which runs it.
+    narrowed.size().await.unwrap();
     assert_eq!(
         rec.count(&Event::KeepPieceDecoded),
         0,
@@ -519,30 +552,10 @@ async fn test_window_in_memory_matches_slicing() {
     }
 }
 
-/// Tombstoned rows are neither kept, windowed nor counted.
+/// Keeps need codes: a string layout refuses them, while its windows and
+/// capped counts work.
 #[tokio::test]
-async fn test_narrowing_skips_tombstones() {
-    let quads = fixture_quads();
-    let store = streamed_store(
-        fixture_quads(),
-        LayoutStrategy::Dictionary,
-        vec![IndexType::SecondaryByCopy],
-    )
-    .await;
-    let deleted = delete_all(&store, quads.iter().step_by(7).take(50)).await;
-    assert_eq!(deleted.size().await.unwrap(), quads.len() - 50);
-    assert_keeps_match_brute_force(&deleted, "tombstoned").await;
-    assert_windows_match_slicing(&deleted, "tombstoned").await;
-    // The string view of a window agrees with the code view.
-    let windowed = deleted.window(10, 20).await.unwrap();
-    assert_eq!(windowed.quads_vec().await.unwrap().len(), 20);
-    assert_eq!(view_strings(&windowed).await.len(), 20);
-}
-
-/// Keeps need codes: a string layout and a tailed dictionary view refuse;
-/// windows and capped counts work on every layout and through a tail.
-#[tokio::test]
-async fn test_narrowing_gates_and_tails() {
+async fn test_narrowing_gates() {
     let strings = streamed_store(fixture_quads(), LayoutStrategy::Default, vec![]).await;
     assert!(matches!(
         strings.keep(QuadColumn::P, &Keep::range(0..10)).await,
@@ -562,66 +575,6 @@ async fn test_narrowing_gates_and_tails() {
             .exists()
             .await
             .unwrap()
-    );
-
-    let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
-    let appended: Vec<Quad> = (0..30)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/tail{i:02}"),
-                "http://example.org/p1",
-                "tail",
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect();
-    let tailed = store.add_quads(appended.clone()).await.unwrap();
-    assert_ne!(tailed.tail_len(), 0);
-    assert!(matches!(
-        tailed.keep(QuadColumn::P, &Keep::range(0..10)).await,
-        Err(VortexRdfError::InvalidOperation(_))
-    ));
-    // A window runs base rows first, then the tail's, in append order.
-    let n = store.size().await.unwrap();
-    let total = tailed.size().await.unwrap();
-    assert_eq!(total, n + 30);
-    let base_only = tailed.window(0, n).await.unwrap();
-    assert_eq!(base_only.size().await.unwrap(), n);
-    assert_eq!(base_only.tail_len(), tailed.tail_len());
-    assert_eq!(view_strings(&base_only).await, view_strings(&store).await);
-    let straddling = tailed.window(n - 5, 10).await.unwrap();
-    let got = straddling.quads_vec().await.unwrap();
-    assert_eq!(got.len(), 10);
-    assert_eq!(
-        got[5..].iter().map(|q| q.to_string()).collect::<Vec<_>>(),
-        appended[..5]
-            .iter()
-            .map(|q| q.to_string())
-            .collect::<Vec<_>>()
-    );
-    let tail_only = tailed.window(n + 20, 100).await.unwrap();
-    assert_eq!(
-        tail_only
-            .quads_vec()
-            .await
-            .unwrap()
-            .iter()
-            .map(|q| q.to_string())
-            .collect::<Vec<_>>(),
-        appended[20..]
-            .iter()
-            .map(|q| q.to_string())
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(tailed.size_capped(n + 7).await.unwrap(), n + 7);
-    assert_eq!(tailed.size_capped(usize::MAX).await.unwrap(), total);
-    assert!(tailed.window(total, 1).await.unwrap().size().await.unwrap() == 0);
-    let compacted = tailed.compact().await.unwrap();
-    assert!(
-        compacted
-            .keep(QuadColumn::P, &Keep::range(0..10))
-            .await
-            .is_ok()
     );
 }
 
@@ -643,13 +596,6 @@ async fn window_stores() -> Vec<FixtureStore> {
     stores
 }
 
-/// The point-read cap the window tests that need a wide run read
-/// [`fixture_quads`] under: its widest runs (600 rows of a predicate, 429 of
-/// an object) are within the production cap
-/// ([`LOCATED_POINT_READ_MAX_ROWS`](crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS))
-/// and past this one.
-const WIDE_CAP: usize = 256;
-
 /// A probe the window rules are checked with, beside what the fixture's
 /// stores make of it.
 struct WindowProbe {
@@ -663,10 +609,6 @@ struct WindowProbe {
     /// It binds the predicate and the object: the reference index resolves
     /// the object to a run and leaves the predicate a filter beside it.
     predicate_and_object: bool,
-    /// It matches more rows than a point read takes under a cap of
-    /// [`WIDE_CAP`] rows: on a mapped file the copy index's served run of it
-    /// keeps its ids unread, where a point-sized run's are read at the match.
-    wide: bool,
     /// Its graph is left to a filter beside a located `(s, p)` run, pending
     /// on file.
     filtered_graph: bool,
@@ -688,13 +630,11 @@ fn window_probes() -> Vec<WindowProbe> {
         probe,
         index_eligible: false,
         predicate_and_object: false,
-        wide: false,
         filtered_graph: false,
     };
     vec![
         WindowProbe {
             index_eligible: true,
-            wide: true,
             ..named("P", Probe::new(None, Some(p1.clone()), None, None))
         },
         WindowProbe {
@@ -704,7 +644,6 @@ fn window_probes() -> Vec<WindowProbe> {
         },
         WindowProbe {
             index_eligible: true,
-            wide: true,
             ..named("O", Probe::new(None, None, Some(o3), None))
         },
         named("S", Probe::new(Some(s.clone()), None, None, None)),
@@ -724,9 +663,9 @@ fn window_probes() -> Vec<WindowProbe> {
 
 /// A window with no offset whose limit is at least the match's rows (the row
 /// count, one more, or every row) is the plain match: the same rows in the
-/// same order, the same serve plan, all the same statistics under an
-/// unbounded limit, and never a view pending without a plan, on every open
-/// and index set, in memory and on file. The exception is a filtered file
+/// same order, the same serve plan and the same ids left to the first read,
+/// all the same statistics under an unbounded limit, on every open and index
+/// set, in memory and on file. The exception is a filtered file
 /// match whose reads take its filter by the masks first: its window
 /// evaluates the filter whatever the limit, so the plain rows, in order, come
 /// with exact statistics.
@@ -750,7 +689,7 @@ async fn test_window_that_cannot_cut_is_the_plain_view() {
             assert!(n > 0, "{label}: the fixture matches");
             let rows = row_list(&plain).await;
             assert_eq!(rows.len(), n, "{label}");
-            let stats = plain.view_statistics().unwrap();
+            let stats = plain.view_statistics();
             // Each shape is what it is named for: the copy index serves the
             // index-eligible ones, and on file the graph's filter is left
             // pending beside the located run. A mapped file reads a pending
@@ -780,11 +719,12 @@ async fn test_window_that_cannot_cut_is_the_plain_view() {
                     .run_probe(&probe.clone().window(0, Some(limit)))
                     .await
                     .unwrap();
-                assert!(
-                    !windowed.debug_pending_without_plan(),
-                    "{label} limit {limit}: readable"
+                assert_eq!(
+                    windowed.debug_pending_without_plan(),
+                    plain.debug_pending_without_plan(),
+                    "{label} limit {limit}: its ids left to the first read as the match's"
                 );
-                let got = windowed.view_statistics().unwrap();
+                let got = windowed.view_statistics();
                 assert_eq!(
                     got.served_component, stats.served_component,
                     "{label} limit {limit}: the plan"
@@ -830,8 +770,7 @@ async fn test_window_that_cuts_slices_the_match_order() {
             }
             let component = served_component(&plain);
             served += usize::from(component.is_some());
-            file_served +=
-                usize::from(component.is_some() && plain.view_statistics().unwrap().file_backed);
+            file_served += usize::from(component.is_some() && plain.view_statistics().file_backed);
             // The match's rows, in the order it reads them.
             let rows = if component.is_some() {
                 row_list(&plain).await
@@ -864,137 +803,6 @@ async fn test_window_that_cuts_slices_the_match_order() {
     }
     assert!(served > 0, "a served match is among those cut");
     assert!(file_served > 0, "a served file match is among them");
-}
-
-/// Under tombstones and an appended tail, a window that cannot cut a row is
-/// still the plain match, rows and order, the tail's rows after the base's,
-/// and the copy index still serves its shapes. Its bound is the one the
-/// view's statistics report for a fresh match: the base's live rows, exact
-/// wherever they are known without reading (in memory always), plus the
-/// tail's rows, so a limit of exactly that cuts nothing, while the live base
-/// rows alone cut the tail. On file, a served run whose ids are unread is
-/// bounded by its width, tombstones included, and once they are read by its
-/// live rows.
-#[tokio::test]
-async fn test_window_that_cannot_cut_spans_tombstones_and_tail() {
-    let _cap = ForcedPointCap::set(WIDE_CAP);
-    let quads = fixture_quads();
-    // Every 11th row up to row 649: rows of `p1`, of `"o3"` and of both are
-    // among them, and row 42, which `S`, `SP` and `SPG` match, is not.
-    let doomed: Vec<Quad> = quads.iter().step_by(11).take(60).cloned().collect();
-    assert!(!doomed.contains(&quads[42]));
-    // Twenty rows that `P`, `PO` and `O` match, and three that `S`, `SP` and
-    // `SPG` match.
-    let appended: Vec<Quad> = (0..20)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/tail{i:02}"),
-                "http://example.org/p1",
-                "o3",
-                GraphName::DefaultGraph,
-            )
-        })
-        .chain((0..3).map(|i| {
-            make_quad(
-                "http://example.org/s0042",
-                "http://example.org/p2",
-                &format!("late{i}"),
-                GraphName::DefaultGraph,
-            )
-        }))
-        .collect();
-    for fixture in window_stores().await {
-        let tag = fixture.tag();
-        let store = delete_all(&fixture.store, &doomed)
-            .await
-            .add_quads(appended.clone())
-            .await
-            .unwrap();
-        for WindowProbe {
-            shape,
-            probe,
-            index_eligible,
-            wide,
-            ..
-        } in window_probes()
-        {
-            let label = format!("{tag} {shape}");
-            let plain = store.run_probe(&probe).await.unwrap();
-            // Taken before any read, as a fresh match knows itself.
-            let stats = plain.view_statistics().unwrap();
-            let rows = plain.quads_vec().await.unwrap();
-            let n = rows.len();
-            assert_eq!(plain.size().await.unwrap(), n, "{label}");
-            assert!(stats.tombstones > 0, "{label}");
-            let tail_rows = if index_eligible { 20 } else { 3 };
-            assert_eq!(stats.tail_rows, tail_rows, "{label}");
-            assert_eq!(
-                stats.served_component.is_some(),
-                fixture.index == IndexConfig::Copy && index_eligible,
-                "{label}: served"
-            );
-            let bound = stats.rows.upper_bound;
-            assert!(bound >= n, "{label}: a bound");
-            if !stats.file_backed {
-                assert_eq!(stats.rows.exact, Some(n), "{label}: the live rows");
-            }
-            if fixture.index == IndexConfig::Copy && fixture.mapped() && wide {
-                assert_eq!(stats.rows.exact, None, "{label}: the run's ids unread");
-                assert!(bound > n, "{label}: the run's width");
-                // The size above read the run's ids into the view: its live
-                // rows now bound it, so a window of exactly its rows is the
-                // served view as it is.
-                assert_eq!(
-                    plain.view_statistics().unwrap().rows,
-                    RowCountHint::exact(n),
-                    "{label}: the ids read"
-                );
-                let windowed = plain.window(0, n).await.unwrap();
-                assert_eq!(
-                    served_component(&windowed),
-                    stats.served_component,
-                    "{label}: the ids read, the plan"
-                );
-                assert_eq!(
-                    windowed.quads_vec().await.unwrap(),
-                    rows,
-                    "{label}: the ids read, the plain rows, in order"
-                );
-            }
-            for limit in [bound, bound + 1, usize::MAX] {
-                let windowed = store
-                    .run_probe(&probe.clone().window(0, Some(limit)))
-                    .await
-                    .unwrap();
-                assert!(
-                    !windowed.debug_pending_without_plan(),
-                    "{label} limit {limit}: readable"
-                );
-                assert_eq!(
-                    served_component(&windowed),
-                    stats.served_component,
-                    "{label} limit {limit}: the plan"
-                );
-                assert_eq!(
-                    windowed.quads_vec().await.unwrap(),
-                    rows,
-                    "{label} limit {limit}: the plain rows, in order"
-                );
-            }
-            // The live base rows alone cut the tail's.
-            let base_rows = n - tail_rows;
-            let cut = store
-                .run_probe(&probe.clone().window(0, Some(base_rows)))
-                .await
-                .unwrap();
-            assert_eq!(cut.size().await.unwrap(), base_rows, "{label}: no tail");
-            assert_eq!(
-                view_strings(&cut).await,
-                quad_strings(&rows[..base_rows]),
-                "{label}: the base's rows"
-            );
-        }
-    }
 }
 
 /// On file, a subject and predicate located to a run whose graph is left to
@@ -1032,7 +840,7 @@ async fn test_window_that_the_run_width_cannot_clear_evaluates_the_filter() {
         let plain = store.run_probe(&probe).await.unwrap();
         let rows = row_list(&plain).await;
         assert_eq!(rows.len(), 2);
-        let stats = plain.view_statistics().unwrap();
+        let stats = plain.view_statistics();
         let on_file = stats.file_backed;
         if on_file {
             assert!(stats.pending_filter);
@@ -1052,7 +860,7 @@ async fn test_window_that_the_run_width_cannot_clear_evaluates_the_filter() {
                 .await
                 .unwrap();
             assert_eq!(row_list(&windowed).await, rows, "limit {limit}");
-            let got = windowed.view_statistics().unwrap();
+            let got = windowed.view_statistics();
             if on_file && short_of_width {
                 assert!(!got.pending_filter, "limit {limit}: the filter evaluated");
                 assert_eq!(got.rows, RowCountHint::exact(2), "limit {limit}");
@@ -1066,33 +874,39 @@ async fn test_window_that_the_run_width_cannot_clear_evaluates_the_filter() {
 /// `run_probe` hands back the matched view itself when the probe's window
 /// cannot cut a row (no offset, a limit at least the view's bound): no window
 /// is built, and the view reads the plain probe's codes in its order, with
-/// its statistics, readable. Over every store but the reference ones, whose
-/// windowed match holds its run pending for the window: copy-index served
-/// matches, located runs with a pending filter and in-memory views. A
-/// filtered file view read by its filter's masks first (the no-index file's
-/// index-eligible shapes) builds its window, which evaluates the filter: the
-/// plain rows, in order, known exactly.
+/// its statistics, its ids left to the first read where the plain match's
+/// are (a reference index's run). Over every store: copy-index served
+/// matches, located runs with a pending filter, reference runs and
+/// in-memory views. A filtered file view read by its filter's masks first
+/// (the no-index file's index-eligible shapes, and the predicate the
+/// reference index leaves beside the object's run) builds its window, which
+/// evaluates the filter: the plain rows, in order, known exactly.
 #[tokio::test]
 async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
     let stores = window_stores().await;
-    for fixture in stores.iter().filter(|f| f.index != IndexConfig::Reference) {
+    for fixture in &stores {
         let (tag, store) = (fixture.tag(), &fixture.store);
         for WindowProbe {
             shape,
             probe,
             index_eligible,
+            predicate_and_object,
             ..
         } in window_probes()
         {
             let label = format!("{tag} {shape}");
             let plain = store.run_probe(&probe).await.unwrap();
-            let stats = plain.view_statistics().unwrap();
+            let stats = plain.view_statistics();
             let rows = row_list(&plain).await;
             let bound = stats.rows.upper_bound;
             let masks_first = plain.debug_reads_masks_first();
+            let expected = match (fixture.index, fixture.mapped()) {
+                (IndexConfig::NoIndex, true) => index_eligible,
+                (IndexConfig::Reference, true) => predicate_and_object,
+                _ => false,
+            };
             assert_eq!(
-                masks_first,
-                fixture.index == IndexConfig::NoIndex && fixture.mapped() && index_eligible,
+                masks_first, expected,
                 "{label}: read by the filter's masks first"
             );
             for limit in [bound, bound + 1, usize::MAX] {
@@ -1101,11 +915,12 @@ async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
                     .run_probe(&probe.clone().window(0, Some(limit)))
                     .await
                     .unwrap();
-                assert!(
-                    !windowed.debug_pending_without_plan(),
-                    "{label} limit {limit}: readable"
+                assert_eq!(
+                    windowed.debug_pending_without_plan(),
+                    plain.debug_pending_without_plan(),
+                    "{label} limit {limit}: its ids left to the first read as the match's"
                 );
-                let got = windowed.view_statistics().unwrap();
+                let got = windowed.view_statistics();
                 if masks_first {
                     assert_eq!(
                         rec.count(&Event::Window),
@@ -1145,8 +960,7 @@ async fn test_run_probe_window_that_cannot_cut_is_the_matched_view() {
 /// the view's plan), leaving the view's ids unread, and cuts the run in the
 /// index's order, a located range from then on, whether or not the limit
 /// cuts: under a limit they fit (the match's rows, or one more) it holds the
-/// whole run. Under tombstones the cut counts live rows. `run_probe` takes
-/// the same route.
+/// whole run. `run_probe` takes the same route.
 #[tokio::test]
 async fn test_window_over_an_unlocated_served_run_reads_its_rows_once() {
     use crate::store::IdsNeed;
@@ -1157,102 +971,90 @@ async fn test_window_over_an_unlocated_served_run_reads_its_rows_once() {
         .into_iter()
         .filter(|quad| quad.predicate == p1)
         .collect();
-    // Five of the run's rows, spread over it.
-    let doomed: Vec<Quad> = matching.iter().step_by(120).cloned().collect();
-    assert_eq!(doomed.len(), 5);
     for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
         let (_dir, path) =
             write_store_file(fixture_quads(), layout, vec![IndexType::SecondaryByCopy]).await;
-        let tombstoned =
-            delete_all(&VortexRdfStore::from_file(&path).await.unwrap(), &doomed).await;
-        let written = VortexRdfStore::from_file(&path).await.unwrap();
-        for (variant, store) in [("as written", written), ("tombstoned", tombstoned)] {
-            let label = format!("{layout:?} {variant}");
-            let plain = store.run_probe(&probe).await.unwrap();
-            assert_eq!(served_component(&plain), Some("index:posg"), "{label}");
-            assert_eq!(plain.debug_serve_row_range(), None, "{label}: unlocated");
-            assert_eq!(plain.debug_pending_len(), Some(None), "{label}: unread");
-            let rows = plain.quads_vec().await.unwrap();
-            let n = rows.len();
-            let deleted = if variant == "tombstoned" {
-                doomed.len()
-            } else {
-                0
-            };
-            assert_eq!(n, matching.len() - deleted, "{label}: the live rows");
-            // The plain match's rows in base order, the store's own: not the
-            // index's.
-            let matched: std::collections::HashSet<&Quad> = rows.iter().collect();
-            let base: Vec<Quad> = store
-                .quads_vec()
+        let store = VortexRdfStore::from_file(&path).await.unwrap();
+        let label = format!("{layout:?}");
+        let plain = store.run_probe(&probe).await.unwrap();
+        assert_eq!(served_component(&plain), Some("index:posg"), "{label}");
+        assert_eq!(plain.debug_serve_row_range(), None, "{label}: unlocated");
+        assert_eq!(plain.debug_pending_len(), Some(None), "{label}: unread");
+        let rows = plain.quads_vec().await.unwrap();
+        let n = rows.len();
+        assert_eq!(n, matching.len(), "{label}: the run's rows");
+        // The plain match's rows in base order, the store's own: not the
+        // index's.
+        let matched: std::collections::HashSet<&Quad> = rows.iter().collect();
+        let base: Vec<Quad> = store
+            .quads_vec()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|quad| matched.contains(quad))
+            .collect();
+        assert_ne!(base, rows, "{label}: the index's order is not base order");
+        for limit in [n - 1, n, n + 1] {
+            let label = format!("{label} limit {limit}");
+            let want = &rows[..limit.min(n)];
+            let view = store
+                .match_pattern_for(
+                    None,
+                    Some(&p1),
+                    None,
+                    None,
+                    IdsNeed::CountOrWindow { reach: usize::MAX },
+                )
                 .await
-                .unwrap()
-                .into_iter()
-                .filter(|quad| matched.contains(quad))
-                .collect();
-            assert_ne!(base, rows, "{label}: the index's order is not base order");
-            for limit in [n - 1, n, n + 1] {
-                let label = format!("{label} limit {limit}");
-                let want = &rows[..limit.min(n)];
-                let view = store
-                    .match_pattern_for(
-                        None,
-                        Some(&p1),
-                        None,
-                        None,
-                        IdsNeed::CountOrWindow { reach: usize::MAX },
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(view.debug_pending_len(), Some(None), "{label}: unread");
-                let rec = Recorder::start();
-                let windowed = view.window(0, limit).await.unwrap();
-                assert_eq!(
-                    rec.count(&Event::ServedRunLocated),
-                    1,
-                    "{label}: one read by row index"
-                );
-                assert_eq!(rec.count(&Event::RidScan), 0, "{label}: no id read");
-                assert_eq!(
-                    view.debug_pending_len(),
-                    Some(None),
-                    "{label}: the view's ids stay unread"
-                );
-                assert_eq!(
-                    served_component(&windowed),
-                    Some("index:posg"),
-                    "{label}: the plan"
-                );
-                assert!(
-                    windowed.debug_serve_row_range().is_some(),
-                    "{label}: located from then on"
-                );
-                assert_eq!(
-                    windowed.quads_vec().await.unwrap(),
-                    want,
-                    "{label}: the rows"
-                );
-                let rec = Recorder::start();
-                let probed = store
-                    .run_probe(&probe.clone().window(0, Some(limit)))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    rec.count(&Event::ServedRunLocated),
-                    1,
-                    "{label}: run_probe reads by row index once"
-                );
-                assert_eq!(
-                    served_component(&probed),
-                    Some("index:posg"),
-                    "{label}: run_probe's plan"
-                );
-                assert_eq!(
-                    probed.quads_vec().await.unwrap(),
-                    want,
-                    "{label}: run_probe's rows"
-                );
-            }
+                .unwrap();
+            assert_eq!(view.debug_pending_len(), Some(None), "{label}: unread");
+            let rec = Recorder::start();
+            let windowed = view.window(0, limit).await.unwrap();
+            assert_eq!(
+                rec.count(&Event::ServedRunLocated),
+                1,
+                "{label}: one read by row index"
+            );
+            assert_eq!(rec.count(&Event::RidScan), 0, "{label}: no id read");
+            assert_eq!(
+                view.debug_pending_len(),
+                Some(None),
+                "{label}: the view's ids stay unread"
+            );
+            assert_eq!(
+                served_component(&windowed),
+                Some("index:posg"),
+                "{label}: the plan"
+            );
+            assert!(
+                windowed.debug_serve_row_range().is_some(),
+                "{label}: located from then on"
+            );
+            assert_eq!(
+                windowed.quads_vec().await.unwrap(),
+                want,
+                "{label}: the rows"
+            );
+            let rec = Recorder::start();
+            let probed = store
+                .run_probe(&probe.clone().window(0, Some(limit)))
+                .await
+                .unwrap();
+            assert_eq!(
+                rec.count(&Event::ServedRunLocated),
+                1,
+                "{label}: run_probe reads by row index once"
+            );
+            assert_eq!(
+                served_component(&probed),
+                Some("index:posg"),
+                "{label}: run_probe's plan"
+            );
+            assert_eq!(
+                probed.quads_vec().await.unwrap(),
+                want,
+                "{label}: run_probe's rows"
+            );
         }
     }
 }

@@ -1,6 +1,5 @@
 //! Secondary indexes on in-memory stores: the layout × index-family matrix,
-//! index survival across views, deletes and compaction, and the copy
-//! family's serving path.
+//! index survival across views, and the copy family's serving path.
 
 use super::*;
 
@@ -130,78 +129,30 @@ async fn test_in_memory_derived_view_keeps_indexes() {
     );
 }
 
-/// `compact_with_indexes` carries exactly the requested index set, whatever
-/// the source had: an empty set drops the index while keeping every live
-/// row, the source is left untouched, and a store built without indexes
-/// gains one it never had. (The rebuild over the fresh row order is pinned
-/// per layout by `run_compact_with_indexes_layout`.)
-#[tokio::test]
-async fn test_compact_with_indexes_rebuilds() {
+/// A store built from the rows a match selects — the six of 24 modular
+/// quads with object 1 — answers through either index family under
+/// `layout`: the reference index routes object and predicate matches
+/// through its own columns, and the copy index serves a predicate match
+/// from its sorted copy.
+async fn run_indexed_subset_layout(layout: LayoutStrategy) {
     let quads = modular_quads(24, 3, 4);
+    let object = plain_literal("object 1");
+    let selected: Vec<Quad> = quads
+        .iter()
+        .filter(|quad| quad.object == object)
+        .cloned()
+        .collect();
 
-    let store = built_store(
-        quads.clone(),
-        LayoutStrategy::Default,
+    let indexed = built_store(
+        selected.clone(),
+        layout,
         vec![IndexType::SecondaryByReference],
     )
     .await;
-
-    // A view over the object index: i = 1, 5, 9, 13, 17, 21 ⇒ 6 rows.
-    let object = plain_literal("object 1");
-    let view = matched_view(&store, None, None, Some(&object), None).await;
-    assert_eq!(view.size().await.unwrap(), 6);
-
-    // An empty index set drops the index and keeps exactly the view's rows.
-    let sorted = view.compact_with_indexes(vec![]).await.unwrap();
-    assert!(sorted.indexes().is_empty());
-    assert_eq!(sorted.size().await.unwrap(), 6);
-    assert_eq!(
-        subjects_of(&sorted).await,
-        [1, 5, 9, 13, 17, 21]
-            .map(|i| format!("<http://example.org/s{i:02}>"))
-            .to_vec()
-    );
-    assert_eq!(store.size().await.unwrap(), 24, "source untouched");
-
-    // Re-indexing from nothing: an empty set drops every index,
-    // and a store built without indexes gains one it never had.
-    let bare = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
-    assert!(bare.indexes().is_empty());
-    assert!(
-        bare.compact_with_indexes(vec![])
-            .await
-            .unwrap()
-            .indexes()
-            .is_empty()
-    );
-    let reindexed = bare
-        .compact_with_indexes(vec![IndexType::SecondaryByReference])
-        .await
-        .unwrap();
-    assert_eq!(reindexed.indexes(), &[IndexType::SecondaryByReference]);
-    let routed = matched_view(&reindexed, None, None, Some(&object), None).await;
-    assert_eq!(routed.size().await.unwrap(), 6);
-}
-
-/// The index rebuild reads its value columns from the materialized array in
-/// each layout's own representation: `o`/`p` strings (Default), codes
-/// (Dictionary), and the object term recomposed from typed sub-columns
-/// (TypedObject). Exercise all three end-to-end.
-async fn run_compact_with_indexes_layout(layout: LayoutStrategy) {
-    let quads = modular_quads(24, 3, 4);
-
-    let store = built_store(quads.clone(), layout, vec![IndexType::SecondaryByReference]).await;
-
-    let object = plain_literal("object 1");
-    let indexed = matched_view(&store, None, None, Some(&object), None)
-        .await
-        .compact_with_indexes(vec![IndexType::SecondaryByReference])
-        .await
-        .unwrap();
     assert_eq!(indexed.indexes(), &[IndexType::SecondaryByReference]);
     assert_eq!(indexed.size().await.unwrap(), 6);
 
-    // Route through both the rebuilt object and predicate columns.
+    // Route through both the object and predicate columns.
     let predicate = iri("p1");
     assert_eq!(
         subjects_of(&matched_view(&indexed, None, Some(&predicate), None, None).await).await,
@@ -215,20 +166,15 @@ async fn run_compact_with_indexes_layout(layout: LayoutStrategy) {
         6,
     );
 
-    // The copy family rebuilds the same way: its sorted copies are cut from
-    // the gathered rows, and a predicate match is then served from them.
-    let by_copy = matched_view(&store, None, None, Some(&object), None)
-        .await
-        .compact_with_indexes(vec![IndexType::SecondaryByCopy])
-        .await
-        .unwrap();
+    // The copy family: a predicate match is served from its sorted copies.
+    let by_copy = built_store(selected, layout, vec![IndexType::SecondaryByCopy]).await;
     assert_eq!(by_copy.indexes(), &[IndexType::SecondaryByCopy]);
     assert_eq!(by_copy.size().await.unwrap(), 6);
     let served = matched_view(&by_copy, None, Some(&predicate), None, None).await;
     assert_eq!(
         served_component(&served),
         Some("index:posg"),
-        "{layout:?}: a rebuilt copy index must serve the predicate match"
+        "{layout:?}: a copy index must serve the predicate match"
     );
     assert_eq!(
         view_strings(&served).await,
@@ -237,67 +183,32 @@ async fn run_compact_with_indexes_layout(layout: LayoutStrategy) {
 }
 
 #[tokio::test]
-async fn test_compact_with_indexes_default() {
-    run_compact_with_indexes_layout(LayoutStrategy::Default).await;
-}
-
-/// Compacting down to nothing still builds the requested indexes: a store
-/// whose rows all went away keeps the roster (and, under the Dictionary
-/// layout, its children's code dtypes) a non-empty compaction would have
-/// given it, so the result is a usable indexed store rather than one that
-/// silently lost its indexes.
-async fn run_compact_to_empty_keeps_indexes(layout: LayoutStrategy) {
-    let quads = modular_quads(8, 3, 4);
-    let store = built_store(quads.clone(), layout, vec![IndexType::SecondaryByReference]).await;
-
-    // A pattern nothing matches: the view is empty, and so is its compaction.
-    let absent = plain_literal("no such object");
-    let empty = matched_view(&store, None, None, Some(&absent), None)
-        .await
-        .compact_with_indexes(vec![IndexType::SecondaryByReference])
-        .await
-        .unwrap();
-    assert_eq!(empty.size().await.unwrap(), 0);
-    assert_eq!(empty.indexes(), &[IndexType::SecondaryByReference]);
-
-    // The empty children are still routable — a probe answers empty rather
-    // than erroring or falling back.
-    let object = plain_literal("object 1");
-    assert_eq!(
-        matched_size(&empty, None, None, Some(&object), None).await,
-        0,
-    );
+async fn test_indexed_subset_default() {
+    run_indexed_subset_layout(LayoutStrategy::Default).await;
 }
 
 #[tokio::test]
-async fn test_compact_to_empty_keeps_indexes_default() {
-    run_compact_to_empty_keeps_indexes(LayoutStrategy::Default).await;
+async fn test_indexed_subset_dictionary() {
+    run_indexed_subset_layout(LayoutStrategy::Dictionary).await;
 }
 
 #[tokio::test]
-async fn test_compact_to_empty_keeps_indexes_dictionary() {
-    run_compact_to_empty_keeps_indexes(LayoutStrategy::Dictionary).await;
+async fn test_indexed_subset_typed_object() {
+    run_indexed_subset_layout(LayoutStrategy::TypedObject).await;
 }
 
+/// Under the TypedObject layout a reference index routes every object kind
+/// — IRI, blank node, plain, language-tagged and typed literals — to
+/// exactly its row.
 #[tokio::test]
-async fn test_compact_to_empty_keeps_indexes_typed_object() {
-    run_compact_to_empty_keeps_indexes(LayoutStrategy::TypedObject).await;
-}
-
-/// The TypedObject rebuild recomposes every object kind from the typed
-/// sub-columns — IRI, blank node, plain, language-tagged and typed literals
-/// — so a reference index built by compaction routes each of them to exactly
-/// its row.
-#[tokio::test]
-async fn test_compact_with_indexes_typed_object_routes_every_object_kind() {
+async fn test_typed_object_reference_index_routes_every_object_kind() {
     let quads = term_kind_quads();
-    let store = built_store(quads.clone(), LayoutStrategy::TypedObject, vec![]).await;
-    assert!(store.indexes().is_empty());
-
-    let indexed = store
-        .compact_with_indexes(vec![IndexType::SecondaryByReference])
-        .await
-        .unwrap();
+    let indexed = built_store(
+        quads.clone(),
+        LayoutStrategy::TypedObject,
+        vec![IndexType::SecondaryByReference],
+    )
+    .await;
     assert_eq!(indexed.indexes(), &[IndexType::SecondaryByReference]);
     assert_eq!(view_strings(&indexed).await, quad_strings(&quads));
     for quad in &quads {
@@ -309,60 +220,6 @@ async fn test_compact_with_indexes_typed_object_routes_every_object_kind() {
             quad.object
         );
     }
-}
-
-#[tokio::test]
-async fn test_compact_with_indexes_dictionary() {
-    run_compact_with_indexes_layout(LayoutStrategy::Dictionary).await;
-}
-
-#[tokio::test]
-async fn test_compact_with_indexes_typed_object() {
-    run_compact_with_indexes_layout(LayoutStrategy::TypedObject).await;
-}
-
-/// Deleting tombstones rows instead of rewriting them, so base row ids —
-/// and the secondary index built against them — survive the delete.
-#[tokio::test]
-async fn test_delete_keeps_indexes_usable() {
-    let quads = modular_quads(12, 2, 3);
-
-    let store = built_store(
-        quads.clone(),
-        LayoutStrategy::Default,
-        vec![IndexType::SecondaryByReference],
-    )
-    .await;
-
-    // Drop one quad: subject s0, which also carries object "object 0".
-    let after = store.delete_quad(&quads[0]).await.unwrap();
-    assert_eq!(after.size().await.unwrap(), 11);
-    assert_eq!(
-        after.indexes(),
-        &vec![IndexType::SecondaryByReference],
-        "tombstoning must not invalidate the index"
-    );
-    // The source store is untouched — mutations return a new store.
-    assert_eq!(store.size().await.unwrap(), 12);
-
-    // "object 0" is on i = 0, 3, 6, 9; the index still routes the lookup,
-    // and the tombstoned row must not come back.
-    let object = plain_literal("object 0");
-    let matched = matched_view(&after, None, None, Some(&object), None).await;
-    assert_eq!(matched.size().await.unwrap(), 3);
-    assert_eq!(
-        subjects_of(&matched).await,
-        vec![
-            "<http://example.org/s03>".to_string(),
-            "<http://example.org/s06>".to_string(),
-            "<http://example.org/s09>".to_string()
-        ]
-    );
-
-    // A sort-only compaction reclaims the tombstoned row (and drops the index).
-    let compacted = after.compact_with_indexes(vec![]).await.unwrap();
-    assert_eq!(compacted.size().await.unwrap(), 11);
-    assert!(compacted.indexes().is_empty());
 }
 
 /// One cell of the layout × index matrix: build, check which carrier the
@@ -609,8 +466,8 @@ pub(super) struct ServeExpectations {
 /// [`copy_index_script_dataset`]) with `SecondaryByCopy`: predicate / object
 /// / predicate+object matches read the matched quads straight from the copy
 /// family's contiguous run, a residual graph constraint and a chained match
-/// still answer exactly, appended and tombstoned rows reach the served
-/// stream, and a delete by a served pattern lands its tombstones.
+/// still answer exactly, and terms the store lacks as a predicate find
+/// nothing.
 pub(super) async fn run_copy_index_serving_script(
     store: VortexRdfStore,
     quads: &[Quad],
@@ -700,47 +557,6 @@ pub(super) async fn run_copy_index_serving_script(
     assert_eq!(selection_pending(&zero), expect.never_predicate_pending);
     assert_eq!(view_strings(&zero).await, Vec::<String>::new());
     assert_eq!(zero.size().await.unwrap(), 0);
-
-    // An appended quad rides the tail beside the served base run: the
-    // served predicate match still engages for the base and the tail row
-    // joins its rows, on a view that keeps the index.
-    let appended = make_quad(
-        "http://example.org/s99",
-        "http://example.org/p1",
-        "o1",
-        graphs[0].clone(),
-    );
-    let tailed = store.add_quad(appended.clone()).await.unwrap();
-    assert_eq!(tailed.indexes(), &[IndexType::SecondaryByCopy]);
-    let by_p_tailed = matched_view(&tailed, None, Some(&p1), None, None).await;
-    assert_eq!(served_component(&by_p_tailed), Some("index:posg"));
-    assert_eq!(by_p_tailed.size().await.unwrap(), 11);
-    let mut want = expected_strings(quads, |i| i % 3 == 1);
-    want.push(appended.to_string());
-    want.sort();
-    assert_eq!(view_strings(&by_p_tailed).await, want);
-
-    // A tombstoned row vanishes from served streams too: the read takes copy
-    // rows, so the delete reaches it through the family's rid column.
-    let deleted = store.delete_quad(&quads[4]).await.unwrap();
-    let by_p_after = matched_view(&deleted, None, Some(&p1), None, None).await;
-    assert_eq!(served_component(&by_p_after), Some("index:posg"));
-    assert_eq!(by_p_after.size().await.unwrap(), 9);
-    assert_eq!(
-        view_strings(&by_p_after).await,
-        expected_strings(quads, |i| i % 3 == 1 && i != 4)
-    );
-
-    // Deleting by a served pattern: the matcher's doomed view carries the
-    // resolution's ids, which the delete materializes into tombstones.
-    let wiped = deleted
-        .delete_matching(None, Some(&p1), None, None)
-        .await
-        .unwrap();
-    assert_eq!(wiped.size().await.unwrap(), 20);
-    let by_p_wiped = matched_view(&wiped, None, Some(&p1), None, None).await;
-    assert_eq!(by_p_wiped.size().await.unwrap(), 0);
-    assert_eq!(view_strings(&by_p_wiped).await, Vec::<String>::new());
 }
 
 /// The serving script over an in-memory store: every served run answers
@@ -839,9 +655,9 @@ async fn test_in_memory_copy_index_serving() {
 
     // Over code columns a served run within the point-read cap is read point
     // by point through the component's probes, and a wider one is sliced;
-    // both read the matched quads, tombstones dropped. Their code read takes
-    // the same path: the codes of the rows `quads()` reads, in its order, the
-    // run's ids left pending.
+    // both read the matched quads. Their code read takes the same path: the
+    // codes of the rows `quads()` reads, in its order, the run's ids left
+    // pending.
     let quads = graph_modular_quads(3_600, 4, 3, 7, &[GraphName::DefaultGraph]);
     let store = built_store(
         quads.clone(),
@@ -849,45 +665,36 @@ async fn test_in_memory_copy_index_serving() {
         vec![IndexType::SecondaryByCopy],
     )
     .await;
-    // Quad 1 binds `p1` and `o1`: it is in both runs.
-    let tombstoned = store.delete_quad(&quads[1]).await.unwrap();
     let o1 = plain_literal("o1");
     for (object, width, point_read) in [(Some(&o1), 172, true), (None, 1_200, false)] {
-        for (store, deleted) in [(&store, None), (&tombstoned, Some(1))] {
-            let tag = format!("{width} rows, deleted {deleted:?}");
-            let by_p = matched_view(store, None, Some(&p1), object, None).await;
-            let rec = Recorder::start();
-            let served: Vec<Quad> = by_p.quads().try_collect().await.unwrap();
-            assert_eq!(
-                rec.count(&Event::ServePointRead),
-                usize::from(point_read),
-                "{tag}"
-            );
-            let keep = |i| deleted != Some(i) && i % 3 == 1 && (object.is_none() || i % 7 == 1);
-            assert_eq!(
-                quad_strings(&served),
-                expected_strings(&quads, keep),
-                "{tag}"
-            );
-            assert_eq!(
-                served.len(),
-                width - usize::from(deleted.is_some()),
-                "{tag}"
-            );
+        let tag = format!("{width} rows");
+        let by_p = matched_view(&store, None, Some(&p1), object, None).await;
+        let rec = Recorder::start();
+        let served: Vec<Quad> = by_p.quads().try_collect().await.unwrap();
+        assert_eq!(
+            rec.count(&Event::ServePointRead),
+            usize::from(point_read),
+            "{tag}"
+        );
+        let keep = |i| i % 3 == 1 && (object.is_none() || i % 7 == 1);
+        assert_eq!(
+            quad_strings(&served),
+            expected_strings(&quads, keep),
+            "{tag}"
+        );
+        assert_eq!(served.len(), width, "{tag}");
 
-            let codes = by_p
-                .code_columns()
-                .unwrap()
-                .expect("a served Dictionary view reads codes");
-            assert_eq!(by_p.debug_row_ids_materialized(), Some(false), "{tag}");
-            assert_eq!(
-                decoded_rows(&codes, &by_p.dict_reader().unwrap()).await,
-                tuple_rows(&served),
-                "{tag}: the codes of the rows `quads()` reads, in its order"
-            );
-            // Asked last: a tombstoned view's statistics decode its ids.
-            assert_eq!(served_component(&by_p), Some("index:posg"), "{tag}");
-        }
+        let codes = by_p
+            .code_columns()
+            .unwrap()
+            .expect("a served Dictionary view reads codes");
+        assert_eq!(by_p.debug_row_ids_materialized(), Some(false), "{tag}");
+        assert_eq!(
+            decoded_rows(&codes, &by_p.dict_reader().unwrap()).await,
+            tuple_rows(&served),
+            "{tag}: the codes of the rows `quads()` reads, in its order"
+        );
+        assert_eq!(served_component(&by_p), Some("index:posg"), "{tag}");
     }
 }
 
@@ -1019,13 +826,14 @@ async fn test_code_columns_serves_from_the_answering_index() {
 /// A window of an in-memory reference index's located run decodes exactly its
 /// own rows of the run (rows of one value are in row id order, so a window of
 /// the run is a window of its ids): none for an empty window — no limit, or an
-/// offset at or past the run's end — and never more than the run. The window
+/// offset at or past the run's end — and never more than the run; a window
+/// that cannot cut the run (no offset, a limit reaching its end) is the run as
+/// the match left it, decoding none until a read needs them. The window
 /// holds the same rows as the slice of the whole run read in base order, and
 /// the pending view it is taken beside keeps its ids undecoded. A copy
-/// index's window stays served, its slice of the index's order: one that
-/// cuts the run decodes the run's ids once, in the index's order, and one
-/// that holds no row, or cannot cut one (the served match as it is),
-/// decodes nothing.
+/// index's window stays served, its slice of the index's order, and reads
+/// none of its rows' ids until a read needs them, decoding none of the
+/// run's.
 #[tokio::test]
 async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
     use crate::store::{IdsNeed, Probe};
@@ -1048,7 +856,7 @@ async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
         (5, usize::MAX),
     ];
 
-    for (index, decoded_whole) in [
+    for (index, copy) in [
         (IndexType::SecondaryByReference, false),
         (IndexType::SecondaryByCopy, true),
     ] {
@@ -1078,22 +886,20 @@ async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
 
         for (offset, limit) in windows {
             let (from, to) = span(offset, limit);
-            let served = decoded_whole && from < to;
-            let cuts = !(offset == 0 && limit >= width);
-            let expected = if !decoded_whole {
-                to - from
-            } else if served && cuts {
-                width
-            } else {
-                0
-            };
+            let served = copy && from < to;
+            let cuts = offset != 0 || limit < width;
+            let decodes = if copy || !cuts { 0 } else { to - from };
             let rec = Recorder::start();
             let window = store
                 .run_probe(&probe.clone().window(offset, Some(limit)))
                 .await
                 .unwrap();
-            let decoded = rids_decoded(&rec);
-            assert_eq!(decoded, expected, "{index:?} ({offset}, {limit}) decodes");
+            assert_eq!(
+                rids_decoded(&rec),
+                decodes,
+                "{index:?} ({offset}, {limit}) decodes"
+            );
+            assert_eq!(rids_read(&rec), 0, "{index:?} ({offset}, {limit}) reads");
             assert_eq!(
                 served_component(&window).is_some(),
                 served,
@@ -1101,14 +907,27 @@ async fn test_in_memory_window_decodes_only_its_rows_of_a_located_run() {
             );
 
             let beside = pending.window(offset, limit).await.unwrap();
-            if !decoded_whole {
+            if !copy {
                 assert_eq!(
                     pending.debug_row_ids_materialized(),
                     Some(false),
                     "{index:?} ({offset}, {limit}) leaves the run's ids undecoded"
                 );
             }
-            for view in [&window, &beside] {
+            // A reference window that cannot cut the run is the pending view
+            // itself: reading it would decode the ids every later window is
+            // taken beside.
+            let views = if copy || cuts {
+                vec![&window, &beside]
+            } else {
+                assert_eq!(
+                    window.debug_row_ids_materialized(),
+                    Some(false),
+                    "{index:?} ({offset}, {limit}) leaves its ids to the first read"
+                );
+                vec![&window]
+            };
+            for view in views {
                 assert_eq!(
                     view.size().await.unwrap(),
                     to - from,

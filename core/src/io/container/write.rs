@@ -14,11 +14,6 @@ use super::layout::{RdfStoreLayout, RdfStoreLayoutData, RdfStoreLayoutVTable};
 use super::sources::NativeComponentWrite;
 use super::wire::{StoreComponentDescriptor, validate_components};
 
-/// How many component children compress concurrently beside the quad source.
-/// Sources cost nothing until polled, so the window bounds writer-buffered
-/// memory.
-const COMPONENT_WRITE_CONCURRENCY: usize = 2;
-
 /// One descriptor paired with its written child layout.
 #[derive(Clone)]
 struct StoreComponent {
@@ -87,10 +82,14 @@ impl RdfStoreWriteStrategy {
 
 #[async_trait::async_trait]
 impl LayoutStrategy for RdfStoreWriteStrategy {
-    /// All children compress concurrently through one segment sink. The quad
-    /// subtree's segment ids come first, so a component's compressed segments
-    /// wait in the sink until the quad table finishes: peak memory includes
-    /// the in-flight components' compressed size.
+    /// The quad table is written first, then each component in turn, all
+    /// through one segment sink. Segment ids follow that order (the quad
+    /// subtree's first, then each component's), so a component's segments
+    /// never wait in the sink for an earlier child's, and the sink writes
+    /// every segment in id order, so the file's bytes do not depend on when
+    /// a child ran. A component's source is opened only when its turn comes:
+    /// a spill-run merger reads its run files only once the quad table's
+    /// merge has closed its own.
     async fn write_stream(
         &self,
         ctx: LayoutWriterContext,
@@ -99,11 +98,11 @@ impl LayoutStrategy for RdfStoreWriteStrategy {
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        use futures::{StreamExt as _, TryStreamExt as _};
         use vortex_layout::sequence::SequentialArrayStreamExt as _;
 
         // The input stream already occupies the first sequence subtree;
         // reserve its boundary, then ordered sibling subtrees per component.
+        // Each component's job runs only when awaited, after the quad table.
         let quad_eof = eof.split_off();
         let mut jobs = Vec::with_capacity(self.components.len());
         for component in self.components.iter().cloned() {
@@ -129,26 +128,21 @@ impl LayoutStrategy for RdfStoreWriteStrategy {
                         &child_session,
                     )
                     .await?;
-                Ok(StoreComponent {
+                VortexResult::Ok(StoreComponent {
                     descriptor: component.descriptor,
                     layout,
                 })
             });
         }
 
-        let quad_future = self.quad_source.write_stream(
-            ctx,
-            Arc::clone(&segment_sink),
-            stream,
-            quad_eof,
-            session,
-        );
-        let concurrency = jobs.len().clamp(1, COMPONENT_WRITE_CONCURRENCY);
-        let components_future = futures::stream::iter(jobs)
-            .buffered(concurrency)
-            .try_collect::<Vec<_>>();
-        let (quad_source, components) =
-            futures::future::try_join(quad_future, components_future).await?;
+        let quad_source = self
+            .quad_source
+            .write_stream(ctx, Arc::clone(&segment_sink), stream, quad_eof, session)
+            .await?;
+        let mut components = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            components.push(job.await?);
+        }
         Ok(
             new_store_layout_with_components(quad_source, self.quads_sorted, components)?
                 .into_layout(),

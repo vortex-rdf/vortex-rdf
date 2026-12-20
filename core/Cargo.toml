@@ -125,6 +125,3 @@ name = "bench_dataset"
 
 [[test]]
 name = "replace_mapped_store"
-
-[[test]]
-name = "relative_path_compaction"

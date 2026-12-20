@@ -233,8 +233,8 @@ pub(crate) fn js_to_quad(val: &JsValue) -> Option<Quad> {
     ))
 }
 
-/// The quad argument of `has`, `addQuad` and `deleteQuad`, or the
-/// `Invalid quad object` `TypeError` each reports for a malformed one.
+/// The quad argument of `has`, or the `Invalid quad object` `TypeError` it
+/// reports for a malformed one.
 pub(crate) fn quad_arg(val: &JsValue) -> Result<Quad, JsValue> {
     js_to_quad(val).ok_or_else(|| js_type_err("Invalid quad object"))
 }

@@ -135,6 +135,51 @@ async fn streams_ask_statistics_once() {
     assert_eq!(got, want);
 }
 
+/// A window taking no row reads none of the run and asks nothing of the
+/// file: `(? type ? g1)` by copy on alternating graphs, a long checked run
+/// whose first page is read from its first block, windowed to no row from
+/// its first row or past it, counts none, reads no row and streams no
+/// chunk, reading no block and asking no statistics.
+#[tokio::test]
+async fn a_window_taking_no_row_reads_nothing() {
+    use crate::CodePattern;
+    use crate::store::test_hooks::ForcedZones;
+
+    if !locate_enabled() {
+        return;
+    }
+
+    let (_dir, path) = zone_file(ZoneFile::new(Graphs::Alternating, IndexConfig::Copy)).await;
+    let store = &VortexRdfStore::from_file(&path).await.unwrap();
+    let ty = code_of(store, "<http://example.org/type>").await;
+    let g1 = code_of(store, "<http://example.org/g1>").await;
+    let pattern = CodePattern::new(None, Some(ty), None, Some(g1));
+    let _on = ForcedZones::set(true);
+    for offset in [0, 3] {
+        let what = format!("offset {offset}");
+        let window = Probe::from(pattern).window(offset, Some(0));
+        let rec = Recorder::start();
+        let count = store.count_probe(&window).await.unwrap();
+        assert_eq!(count, 0, "{what}: count");
+        let rows = store.probe_codes(&window).await.unwrap();
+        assert!(rows.iter().all(|codes| codes.is_empty()), "{what}: rows");
+        let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = store
+            .probe_code_chunks(&window, &QuadColumn::ALL, 4096)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(chunks.is_empty(), "{what}: chunks");
+        let read = (
+            rec.count(&Event::ProbeLocated),
+            rec.count_where(|event| matches!(event, Event::LocatedBlock(_))),
+            statistics_asked(&rec),
+        );
+        assert_eq!(read, (3, 0, 0), "{what}: located, blocks, statistics");
+    }
+}
+
 /// The footer settles a checked slot for the whole file before any zone map
 /// is read: on a one-graph store a graph check needs no reading at all, and a
 /// graph code no row holds (here the `type` predicate's) matches nothing,
@@ -417,5 +462,114 @@ async fn first_page_reads_the_first_block_before_statistics() {
                 assert_eq!(statistics_asked(&rec), 1, "{tag}: a count asks");
             }
         }
+    }
+}
+
+/// A run whose keeps are tested has its checks and its keeps decided by
+/// the statistics: the zones class its rows against both, and a zone's
+/// count is of the checks and keeps it leaves unsettled. `(hub ? ? g1)`, a
+/// gap run of 40,000 rows checked on `g`, with a keep on its objects (not
+/// the `p` it sorts), a range the general match does not look up: its
+/// count is the general match's, and its pages and rows are the unkept
+/// run's that the keep admits, zones on and off. Where every row is in
+/// `g1` the footer settles the check, and no row is read for it; where
+/// `g1` holds the run's first half the zones settle all but the zones it
+/// shares, and fewer than half the rows are read; where the graphs
+/// alternate every zone is mixed on `g`, but the keep's zones rule out
+/// those past its range and take whole those within it, counted from their
+/// records, so the check is read only in the two zones the keep leaves
+/// mixed: the one holding the range's end, and the run's last, which the
+/// quad table's next rows (`"Taxon"`'s) share.
+#[tokio::test]
+async fn tested_runs_decide_their_checks_by_statistics() {
+    use crate::{CodePattern, Keep, QuadColumn};
+
+    if !locate_enabled() {
+        return;
+    }
+    for (graphs, admitted) in [
+        (Graphs::One, RUN / 2),
+        (Graphs::Long, RUN / 2),
+        (Graphs::Alternating, RUN / 8),
+    ] {
+        let tag = format!("{graphs:?}");
+        let (_dir, path) = zone_file(ZoneFile::new(graphs, IndexConfig::NoIndex)).await;
+        let store = &VortexRdfStore::from_file(&path).await.unwrap();
+        let hub = code_of(store, "<http://example.org/hub>").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let first = code_of(store, "\"o00000\"").await;
+        let middle = code_of(store, &format!("\"o{:05}\"", RUN / 2)).await;
+        let pattern = CodePattern::new(Some(hub), None, None, Some(g1));
+        let keep = Keep::range(first..middle);
+        let probe = &Probe::from(pattern).keep(QuadColumn::O, keep.clone());
+        let unkept = code_rows::<4>(
+            &store
+                .probe_codes(&Probe::from(pattern).window(0, None))
+                .await
+                .unwrap(),
+        );
+        let want: Vec<[TermCode; 4]> = unkept
+            .into_iter()
+            .filter(|row| keep.admits(row[2]))
+            .collect();
+        assert_eq!(want.len(), admitted, "{tag}: the rows the keep admits");
+        let general = store.run_probe(probe).await.unwrap().size().await.unwrap();
+        assert_eq!(general, want.len(), "{tag}: the general match's count");
+
+        let count = || async { store.count_probe(probe).await.unwrap() };
+        let (got, rec) = zones_agree(&format!("{tag}: the count"), count).await;
+        assert_eq!(got, want.len(), "{tag}: the count");
+        assert_eq!(
+            rec.count(&Event::ProbeLocated),
+            1,
+            "{tag}: the count reads the run"
+        );
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: the count asks the statistics"
+        );
+        let read = zone_work(&rec).1;
+        match graphs {
+            Graphs::One => assert_eq!(read, 0, "{tag}: the footer settles the check"),
+            Graphs::Long => assert!(
+                read < RUN as u64 / 2,
+                "{tag}: the zones settle most rows, {read} read"
+            ),
+            _ => assert_eq!(
+                read,
+                (2 * ZONE_ROWS - (5 * ZONE_ROWS - RUN)) as u64,
+                "{tag}: the zones the keep leaves mixed"
+            ),
+        }
+        drop(rec);
+        for offset in [0, 64, want.len() - 10] {
+            let page = || async {
+                code_rows::<4>(
+                    &store
+                        .probe_codes(&probe.clone().window(offset, Some(64)))
+                        .await
+                        .unwrap(),
+                )
+            };
+            let (rows, _) = zones_agree(&format!("{tag}: the page at {offset}"), page).await;
+            let end = (offset + 64).min(want.len());
+            assert_eq!(rows, want[offset..end], "{tag}: the page at {offset}");
+        }
+        let rows = || async {
+            code_rows::<4>(
+                &store
+                    .probe_codes(&probe.clone().window(0, None))
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (rows, rec) = zones_agree(&format!("{tag}: the rows"), rows).await;
+        assert_eq!(rows, want, "{tag}: the rows");
+        assert_eq!(
+            statistics_asked(&rec),
+            1,
+            "{tag}: the rows ask the statistics"
+        );
     }
 }

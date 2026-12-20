@@ -3,21 +3,24 @@
 //! index answered, over more rows than one piece holds, compared only when a
 //! read needs them ([`residual_selection`], [`ResidualCompare`]). A read of
 //! rows compares the whole selection once and keeps the matches; a count or
-//! a window compares only as far as it reaches. Where the base keeps zone
-//! maps, a count or a window goes zone by zone, from the zones' counts where
-//! they settle them; with zones off, or without zone maps, the selection is
-//! compared in pieces, a zone's rows first and four times as many each
-//! after. The bindings' ASK (`count_probe` at a limit of one) and `LIMIT`
-//! (`run_probe` with a limit) over a pattern no index serves stop at the
-//! first zone or piece that holds their rows, instead of comparing every row
-//! the pattern's other roles leave.
+//! a window compares only as far as it reaches, as does a probe's keep pass
+//! under a window or a capped count, which tests each part as it is compared
+//! ([`walk`](PendingResidual::walk)). Where the base keeps zone maps, a count
+//! goes zone by zone, from the zones' counts where they settle them, and a
+//! window or a pass reads the zones in runs that grow alike in the rows they
+//! read, past the zones a window's offset skips by their counts; with zones
+//! off, or without zone maps, the selection is compared in pieces, a zone's
+//! rows first and four times as many each after. The bindings' ASK
+//! (`count_probe` at a limit of one) and `LIMIT` (`run_probe` with a limit)
+//! over a pattern no index serves stop at the first zone, run or piece that
+//! holds their rows, instead of comparing every row the pattern's other
+//! roles leave.
 //!
 //! [`ViewSelection::Residual`]: super::selection::ViewSelection::Residual
 
 use std::sync::{Arc, OnceLock};
 
 use vortex_array::scalar::Scalar;
-use vortex_mask::Mask;
 use web_time::Instant;
 
 use crate::debug;
@@ -25,10 +28,10 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::MemoryBase;
 use crate::store::indexes::get_or_try_init;
-use crate::store::read::live::Live;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
 use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::zone_stats::zone_set::ZoneSet;
 
 /// `rows` (of `memory`'s base) narrowed to the rows where every equality of
 /// `eqs` holds, walked as `classes` say: compared now when the rows fit the
@@ -52,7 +55,6 @@ pub(crate) fn residual_selection(
         selection: &rows,
         eqs: &eqs,
         classes: &classes,
-        deleted: None,
         t,
     }
     .rows()?;
@@ -99,14 +101,13 @@ impl PendingResidual {
         self.memory.base.len()
     }
 
-    /// The walk of the compare, `deleted` tombstoned.
-    fn compare<'a>(&'a self, deleted: Option<&'a Mask>) -> ResidualCompare<'a> {
+    /// The walk of the compare.
+    fn compare(&self) -> ResidualCompare<'_> {
         ResidualCompare {
             table: ResidualTable::base(&self.memory),
             selection: &self.rows,
             eqs: &self.eqs,
             classes: &self.classes,
-            deleted,
             t: None,
         }
     }
@@ -131,22 +132,22 @@ impl PendingResidual {
     /// Every match: the whole selection compared at once on first need,
     /// the compare's own selection kept.
     pub(crate) fn materialized(&self) -> Result<RowSelection> {
-        get_or_try_init(&self.matches, || self.compare(None).rows())
+        get_or_try_init(&self.matches, || self.compare().rows())
     }
 
-    /// How many live rows match (`deleted` tombstoned): by zones, with no
-    /// match materialized unless the count compares the whole selection to
-    /// find them, when it keeps them ([`ResidualCompare::full_count`]); in
-    /// pieces, every match compared once and kept.
-    pub(crate) fn count(&self, deleted: Option<&Mask>) -> Result<usize> {
+    /// How many rows match: by zones, with no match materialized unless the
+    /// count compares the whole selection to find them, when it keeps them
+    /// ([`ResidualCompare::full_count`]); in pieces, every match compared
+    /// once and kept.
+    pub(crate) fn count(&self) -> Result<usize> {
         if self.matches.get().is_none() && matches!(self.classes, Classes::Zoned(_)) {
-            let (count, matches) = self.compare(deleted).full_count()?;
+            let (count, matches) = self.compare().full_count()?;
             if let Some(matches) = matches {
                 self.matches.get_or_init(|| matches);
             }
             return Ok(count);
         }
-        Ok(self.every_match()?.live_len(deleted, self.base_len()))
+        Ok(self.every_match()?.len(self.base_len()))
     }
 
     /// The rows the compare still has to compare: `None` once every match
@@ -162,14 +163,19 @@ impl PendingResidual {
     }
 
     /// This compare over `rows`, part of the rows it still has to compare
-    /// (those a keep located): left pending again, or compared now where
-    /// they fit the first piece ([`residual_selection`]).
-    pub(crate) fn narrowed(&self, rows: RowSelection) -> Result<ViewSelection> {
+    /// (those a keep located, or those from the first zone a keep's zone
+    /// checks leave), the zones `vetoes` rule out skipped as well where it
+    /// goes zone by zone ([`Classes::vetoed_by`]): left pending again, or
+    /// compared now where they fit the first piece
+    /// ([`residual_selection`]). Its matches lack those in the zones the
+    /// vetoes rule out, so they stand for this compare's only once the keeps
+    /// whose checks the vetoes are have narrowed them.
+    pub(crate) fn narrowed(&self, rows: RowSelection, vetoes: &[ZoneSet]) -> Result<ViewSelection> {
         residual_selection(
             &self.memory,
             rows,
             self.eqs.clone(),
-            self.classes.clone(),
+            self.classes.vetoed_by(vetoes),
             None,
         )
     }
@@ -181,39 +187,49 @@ impl PendingResidual {
             .map(|matches| matches.len(self.base_len()))
     }
 
-    /// `min(live matches, limit)`, `deleted` tombstoned: walked part by part
-    /// only until `limit` live rows are counted, or the whole
-    /// [`count`](Self::count) where `limit` reaches every selected row.
-    pub(crate) fn count_capped(&self, limit: usize, deleted: Option<&Mask>) -> Result<usize> {
+    /// `min(matches, limit)`: walked part by part only until `limit` rows
+    /// are counted, or the whole [`count`](Self::count) where `limit`
+    /// reaches every selected row.
+    pub(crate) fn count_capped(&self, limit: usize) -> Result<usize> {
         if self.matches.get().is_none() && !self.reaches_every_row(limit) {
-            return Ok(self.compare(deleted).count(Some(limit))?.min(limit));
+            return Ok(self.compare().count(Some(limit))?.min(limit));
         }
-        Ok(self.count(deleted)?.min(limit))
+        Ok(self.count()?.min(limit))
     }
 
-    /// The live rows `offset..offset + limit` of the matches (`deleted`
-    /// tombstoned), in base row order, beside the base's live matches as far
-    /// as they are known ([`Live`]): walked part by part only until the
-    /// window's last row, or taken from every match where the window reaches
-    /// every selected row or the matches are kept. A window of no rows walks
-    /// wherever it starts, so it reads nothing: its offset alone may reach
-    /// every selected row, but it takes no row there.
-    pub(crate) fn window(
-        &self,
-        offset: usize,
-        limit: usize,
-        deleted: Option<&Mask>,
-    ) -> Result<(RowSelection, Live)> {
+    /// The rows `offset..offset + limit` of the matches, in base row order:
+    /// walked part by part only until the window's last row, or taken from
+    /// every match where the window reaches every selected row or the matches
+    /// are kept. A window of no rows walks wherever it starts, so it reads
+    /// nothing: its offset alone may reach every selected row, but it takes
+    /// no row there.
+    pub(crate) fn window(&self, offset: usize, limit: usize) -> Result<RowSelection> {
         if self.matches.get().is_none()
             && (limit == 0 || !self.reaches_every_row(offset.saturating_add(limit)))
         {
-            let (ids, live) = self.compare(deleted).window(offset, limit)?;
-            return Ok((RowSelection::from_ids(ids), live));
+            let ids = self.compare().window(offset, limit)?;
+            return Ok(RowSelection::from_ids(ids));
         }
         let matches = self.every_match()?;
-        let base_len = self.base_len();
-        let live = Live::Exact(matches.live_len(deleted, base_len));
-        Ok((matches.window(offset, limit, deleted, base_len), live))
+        Ok(matches.window(offset, limit, self.base_len()))
+    }
+
+    /// The matches part by part, in base row order, each handed to `take`
+    /// until it answers `false`, for a read of `want` rows: walked as a
+    /// window of them walks the compare ([`ResidualCompare::walk`]), or
+    /// handed whole as one part where they are known or `want` reaches
+    /// every selected row ([`every_match`](Self::every_match)), kept for
+    /// every clone of the view.
+    pub(crate) fn walk(
+        &self,
+        want: usize,
+        mut take: impl FnMut(RowSelection) -> Result<bool>,
+    ) -> Result<()> {
+        if self.matches.get().is_some() || self.reaches_every_row(want) {
+            take(self.every_match()?)?;
+            return Ok(());
+        }
+        self.compare().walk(want, take)
     }
 
     /// Test-only hook: whether every match has been computed, so a test can

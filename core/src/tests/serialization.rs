@@ -1,8 +1,7 @@
 //! The vortex-rdf.store.v2 wire contract. The round-trips assert it from
-//! different starting states (tailed, tombstoned, file-backed, dictionary):
-//! `to_bytes` / `from_bytes` must carry the
-//! store's index components and its sortedness provenance faithfully —
-//! rebuilt where a mutation invalidated them, never silently dropped, never
+//! different starting states (narrowed, unstamped, file-backed, dictionary):
+//! `to_bytes` / `from_bytes` must carry the store's index components and its
+//! sortedness provenance faithfully — never silently dropped, never
 //! over-claimed. Every writer stamps its index children with the version the
 //! open-time ceiling check reads, and a Dictionary-layout primary streams only
 //! beside its dictionary; what an open refuses is in `open_errors.rs`.
@@ -12,92 +11,6 @@ use crate::io::container;
 use crate::store::schema;
 
 // ─── Wire round-trips ──────────────────────────────────────────────────
-
-/// A mutated owner's serialization keeps BOTH provenance channels: tombstones
-/// must not silently drop the index children (they are rebuilt over the
-/// surviving rows) nor the subject sortedness (a gather preserves row
-/// order).
-#[tokio::test]
-async fn test_tombstoned_store_serialization_keeps_indexes_and_sortedness() {
-    let quads = modular_quads(12, 3, 4);
-    let store = built_store(
-        quads.clone(),
-        LayoutStrategy::Default,
-        vec![IndexType::SecondaryByCopy],
-    )
-    .await;
-    let s0 = iri_subject("s00");
-    let deleted = store
-        .delete_matching(Some(&s0), None, None, None)
-        .await
-        .unwrap();
-    assert_eq!(deleted.size().await.unwrap(), 11);
-
-    let bytes = deleted.to_bytes().await.unwrap();
-    // Sortedness provenance survives the tombstoned gather on the wire.
-    let (quads_sorted, _) = container::store_metadata_of_bytes(&bytes);
-    assert!(
-        quads_sorted,
-        "tombstoned sorted store must keep quads_sorted"
-    );
-    let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-    assert_eq!(
-        reread.indexes(),
-        &[IndexType::SecondaryByCopy],
-        "tombstoned serialization must rebuild, not drop, the indexes"
-    );
-    assert_eq!(reread.size().await.unwrap(), 11);
-    let p0 = iri("p0");
-    // p0 was on rows 0, 3, 6, 9; row 0 was deleted.
-    assert_eq!(matched_size(&reread, None, Some(&p0), None, None).await, 3);
-}
-
-/// A store whose every row is gone — deleted, or never in the base at all
-/// (tail only) — still serializes its index roster: the components are
-/// rebuilt over the empty row set, so the round-tripped store keeps the
-/// index set it was built with.
-#[tokio::test]
-async fn test_serialize_to_empty_keeps_indexes() {
-    let indexes = ALL_INDEX_TYPES.to_vec();
-    for layout in [LayoutStrategy::Dictionary, LayoutStrategy::Default] {
-        let store = built_store(modular_quads(6, 3, 4), layout, indexes.clone()).await;
-        assert_eq!(store.indexes(), indexes.as_slice());
-
-        // Every row tombstoned: the rebuild runs over no rows at all.
-        let emptied = store.delete_matching(None, None, None, None).await.unwrap();
-        assert_eq!(emptied.size().await.unwrap(), 0);
-        let reread = VortexRdfStore::from_bytes(&emptied.to_bytes().await.unwrap())
-            .await
-            .unwrap();
-        assert_eq!(reread.size().await.unwrap(), 0, "{layout:?}");
-        assert_eq!(
-            reread.indexes(),
-            indexes.as_slice(),
-            "{layout:?}: an emptied store's serialization must keep its indexes"
-        );
-
-        // Every base row tombstoned and a tail appended: the rebuild runs
-        // over the tail alone.
-        let tailed = emptied
-            .add_quad(make_quad(
-                "http://example.org/s99",
-                "http://example.org/p1",
-                "fresh object",
-                GraphName::DefaultGraph,
-            ))
-            .await
-            .unwrap();
-        let reread = VortexRdfStore::from_bytes(&tailed.to_bytes().await.unwrap())
-            .await
-            .unwrap();
-        assert_eq!(reread.size().await.unwrap(), 1, "{layout:?}");
-        assert_eq!(
-            reread.indexes(),
-            indexes.as_slice(),
-            "{layout:?}: a tail-only store's serialization must keep its indexes"
-        );
-    }
-}
 
 /// A narrowed view serializes its rows alone: the round-tripped store holds
 /// exactly the matched quads and declares no indexes, whatever the source
@@ -129,11 +42,11 @@ async fn test_narrowed_view_serializes_rows_only() {
     );
 }
 
-/// An unstamped owner passes its rows through untouched, so the wire
-/// records `quads_sorted == false` and a reader neither stamps the base nor
-/// loses the rows to a subject-bound match.
+/// An unstamped store passes its rows through in their own order, so the
+/// wire records `quads_sorted == false` and a reader neither stamps the base
+/// nor loses the rows to a subject-bound match.
 #[tokio::test]
-async fn test_unstamped_owner_to_bytes_records_unsorted() {
+async fn test_unstamped_store_to_bytes_records_unsorted() {
     let mut quads = modular_quads(12, 3, 4);
     quads.reverse();
     let store = unstamped_store(&quads);
@@ -142,11 +55,11 @@ async fn test_unstamped_owner_to_bytes_records_unsorted() {
     let (quads_sorted, _) = container::store_metadata_of_bytes(&bytes);
     assert!(
         !quads_sorted,
-        "an unstamped owner's serialization must not claim sorted order"
+        "an unstamped store's serialization must not claim sorted order"
     );
 
     let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-    assert_eq!(reread.view_statistics().unwrap().sort_order, None);
+    assert_eq!(reread.view_statistics().sort_order, None);
     assert_eq!(reread.size().await.unwrap(), 12);
     let s07 = subject_node(7, 2);
     assert_eq!(
@@ -274,7 +187,7 @@ async fn index_children_are_read_sorted_whatever_their_descriptor_says() {
                     dtype: dtype.clone(),
                 },
                 vec![rows],
-                container::child_strategy(&dtype),
+                container::child_strategy(&dtype, None),
             ));
         }
         let bytes = unstamped_store_bytes(vec![built.array.clone()], components).await;
@@ -292,7 +205,7 @@ async fn index_children_are_read_sorted_whatever_their_descriptor_says() {
             ),
         ] {
             let view = matched_view(&store, None, Some(&p1), None, None).await;
-            let stats = view.view_statistics().unwrap();
+            let stats = view.view_statistics();
             assert_eq!(
                 stats.served_component,
                 Some("index:posg"),
@@ -431,7 +344,7 @@ async fn test_from_parts_adopts_searchable_children() {
         "from_parts must leave every sorted column probe-bindable"
     );
     assert_eq!(
-        store.view_statistics().unwrap().sort_order,
+        store.view_statistics().sort_order,
         Some(SortOrder::Spog),
         "the sorted build's subject stamp must survive the re-encoding"
     );
@@ -460,10 +373,7 @@ async fn test_from_parts_adopts_searchable_children() {
         VortexRdfStore::from_parts(pco_coded_build("s").await, Default::default()).unwrap();
     assert!(decoded.debug_base_probe_resolvable());
     assert_eq!(decoded.debug_base_child_int_canonical("s"), Some(true));
-    assert_eq!(
-        decoded.view_statistics().unwrap().sort_order,
-        Some(SortOrder::Spog)
-    );
+    assert_eq!(decoded.view_statistics().sort_order, Some(SortOrder::Spog));
     let reference = built_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
     for i in [0, 17, 2_999] {
         let subject = subject_node(i, 4);
@@ -494,102 +404,10 @@ async fn test_from_parts_adopts_searchable_children() {
         )
         .unwrap()
         .view_statistics()
-        .unwrap()
         .sort_order,
         None,
         "rows with no sorted provenance must stay unstamped through adoption"
     );
-}
-
-/// Serializing a store that carries an append tail emits its rows in sorted
-/// order: the artifact claims `quads_sorted`, and a reader keeps the subject
-/// fast path without compacting first. The index components are rebuilt over
-/// the merged rows, so the round-tripped store keeps its index set under the
-/// Dictionary layout (fresh dictionary, code components) and the string
-/// layouts alike, and the rebuilt components answer for the base rows and the
-/// tail's.
-#[tokio::test]
-async fn test_tailed_serialization_sorts_and_keeps_indexes() {
-    for layout in LAYOUTS {
-        for indexes in index_sets() {
-            // `front` has a subject that sorts BEFORE the tail's own position
-            // in the base, so an appended-at-the-end row must move to claim
-            // order; its predicate and object are new to the base. `back`
-            // sorts after every base row, under a predicate the base carries,
-            // with a brand-new object (no code in the cached dictionary).
-            let front = make_quad(
-                "http://example.org/s00",
-                "http://example.org/p9",
-                "object 9",
-                GraphName::DefaultGraph,
-            );
-            let back = make_quad(
-                "http://example.org/s99",
-                "http://example.org/p1",
-                "fresh object",
-                GraphName::DefaultGraph,
-            );
-            let tailed = built_store(modular_quads(12, 3, 4), layout, indexes.clone())
-                .await
-                .add_quads([front, back])
-                .await
-                .unwrap();
-            assert_eq!(tailed.size().await.unwrap(), 14);
-
-            let bytes = tailed.to_bytes().await.unwrap();
-            let (quads_sorted, _) = container::store_metadata_of_bytes(&bytes);
-            assert!(
-                quads_sorted,
-                "{layout:?}/{indexes:?}: a tailed store's serialization must claim sorted order"
-            );
-
-            let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-            assert_eq!(reread.size().await.unwrap(), 14);
-            assert_eq!(
-                reread.indexes(),
-                indexes.as_slice(),
-                "{layout:?}/{indexes:?}: a tailed store's serialization must keep its indexes"
-            );
-            let subjects: Vec<String> = reread
-                .quads()
-                .try_collect::<Vec<Quad>>()
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|q| q.subject.to_string())
-                .collect();
-            let mut expected = subjects.clone();
-            expected.sort();
-            assert_eq!(
-                subjects, expected,
-                "{layout:?}/{indexes:?}: rewritten rows must be in subject order"
-            );
-            // The appended row is reachable through the subject fast path the
-            // stamp unlocks, not just through a scan.
-            let s = iri_subject("s00");
-            let p = iri("p9");
-            assert_eq!(
-                matched_size(&reread, Some(&s), Some(&p), None, None).await,
-                1,
-                "{layout:?}/{indexes:?}: the appended row survives the reorder"
-            );
-            // The rebuilt components actually answer: p1 is on base rows 1,
-            // 4, 7, 10 plus the appended s99, and the tail's fresh object
-            // survives the round-trip.
-            let p1 = iri("p1");
-            assert_eq!(
-                matched_size(&reread, None, Some(&p1), None, None).await,
-                5,
-                "{layout:?}/{indexes:?}"
-            );
-            let fresh = plain_literal("fresh object");
-            assert_eq!(
-                matched_size(&reread, None, None, Some(&fresh), None).await,
-                1,
-                "{layout:?}/{indexes:?}: the tail row survives the round-trip"
-            );
-        }
-    }
 }
 
 /// A lean `from_bytes` store — wire-encoded base, deferred components — must
@@ -725,9 +543,9 @@ async fn test_from_parts_retains_dict_children() {
 
 /// Every writer stamps its index children with `INDEX_VERSION`, the number
 /// the open-time ceiling check reads: the streaming file writer behind
-/// `serialize_rdf`, the streaming writer into a sink, compaction of a file
-/// store, and `to_bytes`. Each child carries its own stamp, so each layout
-/// writes the index set that holds both families' children.
+/// `serialize_rdf`, the streaming writer into a sink, and `to_bytes`. Each
+/// child carries its own stamp, so each layout writes the index set that
+/// holds both families' children.
 #[tokio::test]
 async fn test_every_writer_stamps_index_children_with_the_index_version() {
     let index_versions = |bytes: &[u8]| -> Vec<(String, u32)> {
@@ -754,13 +572,6 @@ async fn test_every_writer_stamps_index_children_with_the_index_version() {
         )
         .await
         .unwrap();
-        let compacted = VortexRdfStore::from_file(&path)
-            .await
-            .unwrap()
-            .compact()
-            .await
-            .unwrap();
-        drop(compacted);
         let built = streamed_store(quads, layout, indexes.clone())
             .await
             .to_bytes()
@@ -770,7 +581,6 @@ async fn test_every_writer_stamps_index_children_with_the_index_version() {
         for (writer, bytes) in [
             ("quads_stream_to_vortex_file", written),
             ("quads_stream_to_vortex_writer", sink),
-            ("compact", std::fs::read(&path).unwrap()),
             ("to_bytes", built),
         ] {
             let versions = index_versions(&bytes);
@@ -807,11 +617,10 @@ fn test_parts_stream_requires_dictionary_beside_code_rows() {
     let _ = parts.into_stream();
 }
 
-/// A store opened from a file and left as it is serializes as that file: its
-/// `to_bytes`, and an unconstrained match's, is the file's bytes, copied with
-/// nothing read or written, under every layout. Once a narrowing, a tail or a
-/// tombstone changes what the store holds, `to_bytes` writes it again, and
-/// each reads back with its own rows.
+/// A store opened from a file serializes as that file: its `to_bytes`, and
+/// an unconstrained match's, is the file's bytes, copied with nothing read or
+/// written, under every layout. A narrowed view holds other rows: its
+/// `to_bytes` writes them again, and they read back as its own.
 #[tokio::test]
 async fn test_untouched_file_store_to_bytes_copies_its_file() {
     let quads = modular_quads(60, 3, 4);
@@ -830,18 +639,10 @@ async fn test_untouched_file_store_to_bytes_copies_its_file() {
 
         let p1 = iri("p1");
         let narrowed = matched_view(&store, None, Some(&p1), None, None).await;
-        let tailed = store.add_quad(extra_quad()).await.unwrap();
-        let tombstoned = store.delete_quad(&quads[0]).await.unwrap();
-        for (tag, view, rows) in [
-            ("narrowed", &narrowed, 20),
-            ("tailed", &tailed, 61),
-            ("tombstoned", &tombstoned, 59),
-        ] {
-            let bytes = view.to_bytes().await.unwrap();
-            assert_ne!(bytes, file_bytes, "{layout:?} {tag}");
-            let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
-            assert_eq!(reread.size().await.unwrap(), rows, "{layout:?} {tag}");
-        }
+        let bytes = narrowed.to_bytes().await.unwrap();
+        assert_ne!(bytes, file_bytes, "{layout:?}");
+        let reread = VortexRdfStore::from_bytes(&bytes).await.unwrap();
+        assert_eq!(reread.size().await.unwrap(), 20, "{layout:?}");
         assert_eq!(rec.count(&Event::BytesCopied), 2, "{layout:?}");
     }
 }

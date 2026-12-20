@@ -1,90 +1,45 @@
 //! A window over a filtered file view that cuts no row evaluates the filter
 //! and keeps what it found: the masks, where they are smaller than the
 //! matches' ids, or the ids. Its rows and counts are exact, every view
-//! derived from it starts without the masks, under tombstones it counts no
-//! live rows, and the streams over it read the rows it kept by their ids,
-//! with no filter.
+//! derived from it starts without the masks, and the streams over it read
+//! the rows it kept by their ids, with no filter.
 
 use super::*;
 
 /// A window over a filtered file view that finds fewer matches than its limit
 /// cuts no base row: it reads the plain rows and knows its size and
 /// statistics exactly, no filter left pending, without evaluating a split
-/// again. Under tombstones its counts are the live rows'; under a tail longer
-/// than the rest of the limit it reads the base's rows, then the tail's first
-/// rows up to the limit. Under a string layout, whose filter compares strings
-/// that no read by id checks, the window keeps the matches' ids, not masks.
+/// again. Under a string layout, whose filter compares strings that no read
+/// by id checks, the window keeps the matches' ids, not masks.
 #[tokio::test]
 async fn test_window_that_finds_it_cuts_nothing_keeps_the_view() {
     let (_dir, path) = masks_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let tombstoned = masks_deleted(&store).await;
-    for (variant, store) in [("as written", &store), ("tombstoned", &tombstoned)] {
-        for MasksProbe { shape, probe, .. } in masks_probes() {
-            let label = format!("{variant} {shape}");
-            let plain = store.run_probe(&probe).await.unwrap();
-            let rows = row_list(&plain).await;
-            let n = rows.len();
-            let bound = plain.view_statistics().unwrap().rows.upper_bound;
-            assert!(n + 1 < bound, "{label}: {n} rows under a bound of {bound}");
-            let windowed = store
-                .run_probe(&probe.clone().window(0, Some(n + 1)))
-                .await
-                .unwrap();
-            let rec = Recorder::start();
-            let stats = windowed.view_statistics().unwrap();
-            assert!(!stats.pending_filter, "{label}: no filter pending");
-            assert_eq!(stats.rows, RowCountHint::exact(n), "{label}: exact rows");
-            assert_eq!(windowed.size().await.unwrap(), n, "{label}: size");
-            assert_eq!(
-                windowed.size_capped(n + 1).await.unwrap(),
-                n,
-                "{label}: capped"
-            );
-            assert_eq!(row_list(&windowed).await, rows, "{label}: the plain rows");
-            assert_eq!(
-                rec.count(&Event::SplitEvaluated),
-                0,
-                "{label}: no split evaluated again"
-            );
-        }
-    }
-    let tailed = store.add_quads(masks_tail()).await.unwrap();
     for MasksProbe { shape, probe, .. } in masks_probes() {
-        let label = format!("tailed {shape}");
-        let quads = tailed
-            .run_probe(&probe)
-            .await
-            .unwrap()
-            .quads_vec()
-            .await
-            .unwrap();
-        let base = quads
-            .iter()
-            .take_while(|q| {
-                !q.subject
-                    .to_string()
-                    .starts_with("<http://example.org/tail")
-            })
-            .count();
-        assert!(quads.len() - base > 2, "{label}: a tail past the limit");
-        let limit = base + 2;
-        let windowed = tailed
-            .run_probe(&probe.clone().window(0, Some(limit)))
+        let plain = store.run_probe(&probe).await.unwrap();
+        let rows = row_list(&plain).await;
+        let n = rows.len();
+        let bound = plain.view_statistics().rows.upper_bound;
+        assert!(n + 1 < bound, "{shape}: {n} rows under a bound of {bound}");
+        let windowed = store
+            .run_probe(&probe.clone().window(0, Some(n + 1)))
             .await
             .unwrap();
-        let stats = windowed.view_statistics().unwrap();
-        assert!(!stats.pending_filter, "{label}: no filter pending");
+        let rec = Recorder::start();
+        let stats = windowed.view_statistics();
+        assert!(!stats.pending_filter, "{shape}: no filter pending");
+        assert_eq!(stats.rows, RowCountHint::exact(n), "{shape}: exact rows");
+        assert_eq!(windowed.size().await.unwrap(), n, "{shape}: size");
         assert_eq!(
-            stats.rows,
-            RowCountHint::exact(limit),
-            "{label}: exact rows"
+            windowed.size_capped(n + 1).await.unwrap(),
+            n,
+            "{shape}: capped"
         );
-        assert_eq!(windowed.size().await.unwrap(), limit, "{label}: size");
+        assert_eq!(row_list(&windowed).await, rows, "{shape}: the plain rows");
         assert_eq!(
-            windowed.quads_vec().await.unwrap(),
-            quads[..limit],
-            "{label}: the base's rows, then the tail's first"
+            rec.count(&Event::SplitEvaluated),
+            0,
+            "{shape}: no split evaluated again"
         );
     }
     // The fixture's graph `g1`, on every third row: dense enough for masks.
@@ -97,7 +52,7 @@ async fn test_window_that_finds_it_cuts_nothing_keeps_the_view() {
         let plain = store.run_probe(&probe).await.unwrap();
         let quads = plain.quads_vec().await.unwrap();
         let n = quads.len();
-        let stats = plain.view_statistics().unwrap();
+        let stats = plain.view_statistics();
         assert!(stats.pending_filter, "{label}: a pending filter");
         let bound = stats.rows.upper_bound;
         assert!(n + 1 < bound, "{label}: {n} rows under a bound of {bound}");
@@ -106,7 +61,7 @@ async fn test_window_that_finds_it_cuts_nothing_keeps_the_view() {
             .await
             .unwrap();
         assert_eq!(windowed.debug_evaluated_len(), None, "{label}: no masks");
-        let stats = windowed.view_statistics().unwrap();
+        let stats = windowed.view_statistics();
         assert!(!stats.pending_filter, "{label}: the filter evaluated");
         assert_eq!(stats.rows, RowCountHint::exact(n), "{label}: exact rows");
         assert_eq!(
@@ -136,7 +91,7 @@ async fn test_window_over_a_column_without_chunk_probes_keeps_ids() {
     for MasksProbe { shape, probe, .. } in dense {
         let plain = store.run_probe(&probe).await.unwrap();
         assert!(
-            plain.view_statistics().unwrap().pending_filter,
+            plain.view_statistics().pending_filter,
             "{shape}: a pending filter"
         );
         assert!(!plain.debug_reads_masks_first(), "{shape}: no masks first");
@@ -148,7 +103,7 @@ async fn test_window_over_a_column_without_chunk_probes_keeps_ids() {
             .await
             .unwrap();
         assert_eq!(windowed.debug_evaluated_len(), None, "{shape}: no masks");
-        let stats = windowed.view_statistics().unwrap();
+        let stats = windowed.view_statistics();
         assert!(!stats.pending_filter, "{shape}: the filter evaluated");
         assert_eq!(stats.selection, SelectionKind::Ids, "{shape}: the ids");
         assert_eq!(stats.rows, RowCountHint::exact(n), "{shape}: exact rows");
@@ -162,48 +117,41 @@ async fn test_window_over_a_column_without_chunk_probes_keeps_ids() {
 /// otherwise: the dense predicate and graph keep their masks, while the sparse
 /// object and predicate-object pair, spread over the splits, keep their ids
 /// and drop the filter. Either way the view knows its rows exactly and reads
-/// the plain read's rows in base order, with and without a tail.
+/// the plain read's rows in base order.
 #[tokio::test]
 async fn test_window_keeps_masks_only_when_smaller_than_ids() {
     let (_dir, path) = masks_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let tailed = store.add_quads(masks_tail()).await.unwrap();
-    for (variant, store) in [("plain", &store), ("tailed", &tailed)] {
-        for MasksProbe {
-            shape,
-            probe,
-            dense,
-            ..
-        } in masks_probes()
-        {
-            let label = format!("{variant} {shape}");
-            let plain = store.run_probe(&probe).await.unwrap();
-            let want = read_rows(&plain).await;
-            let n = plain.size().await.unwrap();
-            let tail = plain.view_statistics().unwrap().tail_rows;
-            let windowed = store
-                .run_probe(&probe.clone().window(0, Some(n + 1)))
-                .await
-                .unwrap();
-            assert_eq!(
-                windowed.debug_evaluated_len(),
-                dense.then_some(n - tail),
-                "{label}: masks kept only where smaller than the ids"
-            );
-            let stats = windowed.view_statistics().unwrap();
-            assert!(!stats.pending_filter, "{label}: no filter pending");
-            assert_eq!(stats.rows, RowCountHint::exact(n), "{label}: exact rows");
-            assert_eq!(read_rows(&windowed).await, want, "{label}: the plain rows");
-        }
+    for MasksProbe {
+        shape,
+        probe,
+        dense,
+        ..
+    } in masks_probes()
+    {
+        let plain = store.run_probe(&probe).await.unwrap();
+        let want = row_list(&plain).await;
+        let n = plain.size().await.unwrap();
+        let windowed = store
+            .run_probe(&probe.clone().window(0, Some(n + 1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            windowed.debug_evaluated_len(),
+            dense.then_some(n),
+            "{shape}: masks kept only where smaller than the ids"
+        );
+        let stats = windowed.view_statistics();
+        assert!(!stats.pending_filter, "{shape}: no filter pending");
+        assert_eq!(stats.rows, RowCountHint::exact(n), "{shape}: exact rows");
+        assert_eq!(row_list(&windowed).await, want, "{shape}: the plain rows");
     }
 }
 
 /// The masks a window keeps belong to its view alone: every view derived from
 /// it (a located subject keep, a streamed one, an object keep, a chained
-/// match, windows that cut or skip, pieces, an owned copy) starts without
-/// them and answers what the same derivation of an in-memory twin answers.
-/// An owner's later delete leaves the view's own rows as they were, and the
-/// probe run again sees it, as the twin's owner does.
+/// match, windows that cut or skip, pieces) starts without them and answers
+/// what the same derivation of an in-memory twin answers.
 #[tokio::test]
 async fn test_kept_masks_never_outlive_a_derivation() {
     use crate::store::Keep;
@@ -239,6 +187,8 @@ async fn test_kept_masks_never_outlive_a_derivation() {
         let located_view = view.keep(QuadColumn::S, &located).await.unwrap();
         assert_eq!(streams(), before, "{shape}: the sparse subject set located");
         let streamed_view = view.keep(QuadColumn::S, &streamed).await.unwrap();
+        // The keep waits for the view's first read, which runs it.
+        streamed_view.size().await.unwrap();
         assert!(
             streams() > before,
             "{shape}: the dense subject set streamed"
@@ -279,8 +229,9 @@ async fn test_kept_masks_never_outlive_a_derivation() {
             let label = format!("{shape} {tag}");
             let want = row_list(twin_derived).await;
             assert!(!want.is_empty(), "{label}: rows to check");
-            assert_eq!(derived.debug_evaluated_len(), None, "{label}: no masks");
+            // Read first: a kept view's keep runs at its first read.
             assert_eq!(row_list(derived).await, want, "{label}: the twin's rows");
+            assert_eq!(derived.debug_evaluated_len(), None, "{label}: no masks");
             assert_eq!(derived.size().await.unwrap(), want.len(), "{label}: size");
         }
         let pieces = view
@@ -294,139 +245,52 @@ async fn test_kept_masks_never_outlive_a_derivation() {
             pieced.extend(row_list(piece).await);
         }
         assert_eq!(pieced, rows, "{shape}: the pieces' rows");
-        let quads = twin.quads_vec().await.unwrap();
-        let owned = view.owned().await.unwrap();
-        assert_eq!(owned.debug_evaluated_len(), None, "{shape}: the owned copy");
-        assert_eq!(
-            owned.quads_vec().await.unwrap(),
-            quads,
-            "{shape}: owned quads"
-        );
-        // The store, the view's owner, deletes three of the view's rows, and
-        // so does the twin's.
-        let owner = delete_all(&store, &quads[..3]).await;
-        let twin_owner = delete_all(&memory, &quads[..3]).await;
-        assert_eq!(row_list(&view).await, rows, "{shape}: the view's own rows");
-        let again = owner.run_probe(&windowed).await.unwrap();
-        let twin_again = twin_owner.run_probe(&windowed).await.unwrap();
-        let want = twin_again.quads_vec().await.unwrap();
-        assert_eq!(want.len(), quads.len() - 3, "{shape}: three rows deleted");
-        assert_eq!(
-            again.quads_vec().await.unwrap(),
-            want,
-            "{shape}: the probe after the delete"
-        );
     }
 }
 
 /// A window of a view whose window kept its filter's masks cuts those masks:
-/// cutting the base's rows, skipping some, or cutting only the tail's, the
-/// window and the reads and counts of what it leaves evaluate no split of the
-/// filter again, and answer what the same window of an in-memory twin
-/// answers. A window that cuts only the tail keeps the masks.
+/// cutting the rows or skipping some, the window and the reads and counts of
+/// what it leaves evaluate no split of the filter again, and answer what the
+/// same window of an in-memory twin answers.
 #[tokio::test]
 async fn test_window_of_a_kept_masks_view_cuts_its_masks() {
     let (_dir, path) = masks_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
-    let tailed = store.add_quads(masks_tail()).await.unwrap();
-    let memory_tailed = memory.add_quads(masks_tail()).await.unwrap();
-    let stores = [
-        ("as written", &store, &memory),
-        ("tailed", &tailed, &memory_tailed),
-    ];
-    for (variant, store, memory) in stores {
-        let dense = masks_probes().into_iter().filter(|p| p.dense);
-        for MasksProbe { shape, probe, .. } in dense {
-            let label = format!("{variant} {shape}");
-            let n = store.run_probe(&probe).await.unwrap().size().await.unwrap();
-            let windowed = probe.clone().window(0, Some(n + 1));
-            let view = store.run_probe(&windowed).await.unwrap();
-            let twin = memory.run_probe(&windowed).await.unwrap();
-            let Some(kept) = view.debug_evaluated_len() else {
-                panic!("{label}: kept masks");
-            };
-            assert!(
-                kept > 4 && kept <= n,
-                "{label}: {kept} of {n} rows in the base"
+    let dense = masks_probes().into_iter().filter(|p| p.dense);
+    for MasksProbe { shape, probe, .. } in dense {
+        let n = store.run_probe(&probe).await.unwrap().size().await.unwrap();
+        let windowed = probe.clone().window(0, Some(n + 1));
+        let view = store.run_probe(&windowed).await.unwrap();
+        let twin = memory.run_probe(&windowed).await.unwrap();
+        assert_eq!(view.debug_evaluated_len(), Some(n), "{shape}: kept masks");
+        assert!(n > 4, "{shape}: {n} rows");
+        for (offset, limit) in [
+            (0, 1),
+            (0, n / 2),
+            (1, n / 3),
+            (n / 2, usize::MAX),
+            (n - 1, 5),
+        ] {
+            let label = format!("{shape} window({offset}, {limit})");
+            let rec = Recorder::start();
+            let cut = view.window(offset, limit).await.unwrap();
+            let twin_cut = twin.window(offset, limit).await.unwrap();
+            let want = twin_cut.quads_vec().await.unwrap();
+            assert!(!want.is_empty(), "{label}: rows to check");
+            assert_eq!(
+                cut.quads_vec().await.unwrap(),
+                want,
+                "{label}: the twin's rows"
             );
-            let tail_only = (0, kept + (n - kept) / 2);
-            for (offset, limit) in [
-                (0, 1),
-                (0, kept / 2),
-                (1, kept / 3),
-                (kept / 2, usize::MAX),
-                (n - 1, 5),
-                tail_only,
-            ] {
-                let label = format!("{label} window({offset}, {limit})");
-                let rec = Recorder::start();
-                let cut = view.window(offset, limit).await.unwrap();
-                let twin_cut = twin.window(offset, limit).await.unwrap();
-                let want = twin_cut.quads_vec().await.unwrap();
-                assert!(!want.is_empty(), "{label}: rows to check");
-                assert_eq!(
-                    cut.quads_vec().await.unwrap(),
-                    want,
-                    "{label}: the twin's rows"
-                );
-                assert_eq!(cut.size().await.unwrap(), want.len(), "{label}: size");
-                assert_eq!(
-                    rec.count(&Event::SplitEvaluated),
-                    0,
-                    "{label}: no split evaluated again"
-                );
-                if (offset, limit) == tail_only && kept < n {
-                    assert_eq!(
-                        cut.debug_evaluated_len(),
-                        Some(kept),
-                        "{label}: the masks kept"
-                    );
-                }
-            }
+            assert_eq!(cut.size().await.unwrap(), want.len(), "{label}: size");
+            assert_eq!(
+                rec.count(&Event::SplitEvaluated),
+                0,
+                "{label}: no split evaluated again"
+            );
         }
     }
-}
-
-/// Under tombstones, a window over a file view whose reads take its pending
-/// filter by the masks first counts none of the view's live rows: its window
-/// evaluates the filter whatever the bound, so a count for the bound would
-/// go unused. The window still reads the plain rows, known exactly.
-#[tokio::test]
-async fn test_masks_first_window_under_tombstones_counts_no_live_rows() {
-    let quads = fixture_quads();
-    let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
-    let store = delete_all(
-        &VortexRdfStore::from_file(&path).await.unwrap(),
-        quads.iter().step_by(11).take(40),
-    )
-    .await;
-    let p1 = iri("p1");
-    let probe = Probe::new(None, Some(p1), None, None);
-    let plain = store.run_probe(&probe).await.unwrap();
-    assert!(
-        plain.debug_reads_masks_first(),
-        "read by the filter's masks first"
-    );
-    let rows = row_list(&plain).await;
-    let n = rows.len();
-    // A limit short of the selected rows: the bound would count the live
-    // rows.
-    assert!(
-        n + 1 < quads.len(),
-        "{n} rows under a base of {}",
-        quads.len()
-    );
-    let rec = Recorder::start();
-    let windowed = store
-        .run_probe(&probe.window(0, Some(n + 1)))
-        .await
-        .unwrap();
-    assert_eq!(rec.count(&Event::LiveCount), 0, "no live rows counted");
-    let stats = windowed.view_statistics().unwrap();
-    assert!(!stats.pending_filter, "the filter evaluated");
-    assert_eq!(stats.rows, RowCountHint::exact(n), "exact rows");
-    assert_eq!(row_list(&windowed).await, rows, "the plain rows");
 }
 
 // ─── The streams over a window that kept what it found ──────────────────
@@ -464,14 +328,14 @@ impl ReadCounts {
     }
 }
 
-/// A whole-base read (an owned copy of a view, which a compaction rebuilds
-/// from the view's rows) takes the view's filter as a one-shot read does: a
-/// pending filter the reads by id leave to the masks is evaluated to its
-/// masks first and the rows they keep read after, and the masks a window
-/// kept are read as they are, the filter not evaluated again. Neither builds
-/// a scan with the filter, and either copy holds the in-memory twin's quads.
+/// A whole-base read (the serialization of a view, which writes the view's
+/// rows) takes the view's filter as a one-shot read does: a pending filter
+/// the reads by id leave to the masks is evaluated to its masks first and the
+/// rows they keep read after, and the masks a window kept are read as they
+/// are, the filter not evaluated again. Neither builds a scan with the
+/// filter, and either serialization reopens to the in-memory twin's quads.
 #[tokio::test]
-async fn test_owned_copy_reads_the_filter_by_its_masks() {
+async fn test_serializing_a_view_reads_the_filter_by_its_masks() {
     let (_dir, path) = masks_file().await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
@@ -496,7 +360,7 @@ async fn test_owned_copy_reads_the_filter_by_its_masks() {
         for (state, view) in views {
             let label = format!("{shape} {state}");
             let mut rec = Recorder::start();
-            let owned = view.owned().await.unwrap();
+            let bytes = view.to_bytes().await.unwrap();
             let did = ReadCounts::taken(&mut rec);
             assert_eq!(did.masked, 1, "{label}: one masked read");
             assert_eq!(did.filtered_scans, 0, "{label}: no scan with the filter");
@@ -505,8 +369,9 @@ async fn test_owned_copy_reads_the_filter_by_its_masks() {
             } else {
                 assert!(did.evaluated > 0, "{label}: masks evaluated");
             }
+            let reopened = VortexRdfStore::from_bytes(&bytes).await.unwrap();
             assert_eq!(
-                owned.quads_vec().await.unwrap(),
+                reopened.quads_vec().await.unwrap(),
                 want,
                 "{label}: the twin's quads"
             );
@@ -597,7 +462,7 @@ async fn test_fitting_window_over_a_masks_first_view_reads_ids() {
     for MasksProbe { shape, probe, .. } in shapes {
         let plain = store.run_probe(&probe).await.unwrap();
         assert!(plain.debug_reads_masks_first(), "{shape}: masks first");
-        let stats = plain.view_statistics().unwrap();
+        let stats = plain.view_statistics();
         assert!(stats.pending_filter, "{shape}: the plain view's filter");
         let codes = row_list(&plain).await;
         let quads = plain.quads_vec().await.unwrap();
@@ -613,7 +478,7 @@ async fn test_fitting_window_over_a_masks_first_view_reads_ids() {
                 .run_probe(&probe.clone().window(0, Some(limit)))
                 .await
                 .unwrap();
-            let got = windowed.view_statistics().unwrap();
+            let got = windowed.view_statistics();
             assert!(!got.pending_filter, "{label}: evaluated");
             assert_eq!(got.rows, RowCountHint::exact(n), "{label}: exact rows");
             let mut rec = Recorder::start();

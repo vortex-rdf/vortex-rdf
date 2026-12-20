@@ -23,7 +23,7 @@ pub type TermCode = u64;
 /// store's term dictionary, which a caller holding codes (a join's bindings)
 /// probes with as they are, no term spelled out and searched for. A code
 /// binds only a store whose rows are all in its dictionary (a Dictionary
-/// layout without a tail); a code past the dictionary, or one no quad holds
+/// layout); a code past the dictionary, or one no quad holds
 /// at its position, matches nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot<T> {
@@ -71,9 +71,9 @@ pub(crate) const CODE_DTYPE: DType = DType::Primitive(CODE_PTYPE, Nullability::N
 
 /// A row id: a quad's position in the quad table, the value of every index
 /// child's `rid` column (how an index names the rows it matched) and the
-/// currency a match's row selection, tombstones and further matches share
-/// without renumbering anything. 64 bits wide, so a store with secondary
-/// indexes may hold more quads than a `u32` can count.
+/// currency a match's row selection and further matches share without
+/// renumbering anything. 64 bits wide, so a store with secondary indexes may
+/// hold more quads than a `u32` can count.
 pub type RowId = u64;
 
 /// The primitive type of a row-id column on the wire: non-nullable `u64`

@@ -50,52 +50,34 @@ impl BuiltArray {
             chunks: futures::stream::once(async move { Ok(array) }).boxed(),
             components,
             quads_sorted,
-            dict,
+            dict: dict.map(crate::store::builders::BuiltDict::Resident),
+            write_concurrency: None,
         })
     }
 }
 
 impl VortexRdfStore {
     /// This store's serializable parts, as a [`BuiltArray`]: the rows this
-    /// view covers, base and tail combined, as one array of primary columns,
-    /// their sortedness traveling as their `s` column's stamp, the index
-    /// components describing them and, under the Dictionary layout, the term
-    /// dictionary their codes address. `to_bytes` writes them
+    /// view covers, as one array of primary columns, their sortedness
+    /// traveling as their `s` column's stamp, the index components
+    /// describing them and, under the Dictionary layout, the term dictionary
+    /// their codes address. `to_bytes` writes them
     /// ([`BuiltArray::into_stream`]) and the in-memory open
     /// (`from_file_in_memory`) adopts them back
     /// ([`from_parts`](Self::from_parts)).
     ///
     /// Components come only when their `rid`s address the returned rows: an
-    /// unrefined, untombstoned view without a tail passes its components
-    /// through (in memory) or lifts its index children (file); a view with a
-    /// tail, or an unrefined tombstoned one with indexes, rebuilds them over
-    /// the surviving rows (the held components' rids predate the mutation);
-    /// any other narrowed view returns none, its gathered rows being
-    /// renumbered (re-indexing a view is compaction's job).
+    /// unrefined view passes its components through (in memory) or lifts its
+    /// index children (file); a narrowed view returns none, its gathered rows
+    /// being renumbered.
     ///
-    /// A rebuild re-emits the surviving rows in `(s, p, o, g)` order, each
-    /// once (`sorted_live_raw_quads`, as compaction does), so the output
-    /// carries the subject stamp: serialization preserves the store's quads,
-    /// not their row numbering. Under the Dictionary layout it re-encodes them
-    /// against a fresh dictionary, which the parts carry (the cached one
-    /// predates the tail). A view that does not rebuild carries the store's
-    /// own dictionary, a file-backed one lifted resident for the write, and
-    /// its rows are read alone (`base_read`), which never materializes
-    /// components.
+    /// The parts carry the store's own dictionary, a file-backed one lifted
+    /// resident for the write, and the rows are read alone (`base_read`),
+    /// which never materializes components.
     pub(crate) async fn to_serializable_parts(&self) -> Result<BuiltArray> {
         let owner_shaped = self.quads.is_unrefined();
-        let tombstoned = self.quads.deleted.is_some();
-        let rebuild =
-            self.tail.is_some() || (owner_shaped && tombstoned && !self.indexes.is_empty());
-        if rebuild {
-            // A rebuild re-emits every surviving row in (s, p, o, g) order,
-            // each once, as every builder's output is, so the written
-            // artifact carries the subject stamp and readers keep the
-            // subject binary search and, on a file, the subject chunk probe.
-            return self.rebuilt_parts(&self.indexes).await;
-        }
         let base = self.base_selected_rows().await?;
-        let components = if owner_shaped && !tombstoned {
+        let components = if owner_shaped {
             match &self.quads.backend {
                 Backend::InMemory(memory) => memory.components.to_vec(),
                 // An unrefined file view reads its index children
@@ -123,10 +105,12 @@ impl VortexRdfStore {
     /// children as auxiliary children. Read back with
     /// [`from_bytes`](Self::from_bytes), or written as a `.vortex` file.
     ///
-    /// A store opened from a file it has not changed since (no tail, no
-    /// tombstone, no narrowing) is that file: its mapped bytes are copied as
-    /// they are, with no row read or written.
+    /// A store opened from a file it has not narrowed is that file: its
+    /// mapped bytes are copied as they are, with no row read or written.
     pub async fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.to_bytes()).await;
+        }
         #[cfg(feature = "file-io")]
         if let Some(bytes) = self.untouched_file_bytes() {
             observe!(BytesCopied);
@@ -145,15 +129,17 @@ impl VortexRdfStore {
 
     /// The bytes of the file this store was opened from, while the store is
     /// still exactly that file's: a mapped file's base with no pushed-down
-    /// filter, an all-rows selection, no tombstone and no tail. `None`
-    /// otherwise, and for a file not mapped.
+    /// filter and an all-rows selection. `None` otherwise, and for a file not
+    /// mapped.
     #[cfg(feature = "file-io")]
     fn untouched_file_bytes(&self) -> Option<&vortex_buffer::ByteBuffer> {
         let Backend::File(FileBase { file, .. }) = &self.quads.backend else {
             return None;
         };
-        let untouched =
-            self.quads.is_unrefined() && self.quads.deleted.is_none() && self.tail.is_none();
-        if untouched { file.bytes() } else { None }
+        if self.quads.is_unrefined() {
+            file.bytes()
+        } else {
+            None
+        }
     }
 }

@@ -9,7 +9,6 @@ use std::sync::Arc;
 use futures::stream::BoxStream;
 use futures::stream::{self, StreamExt};
 use vortex_buffer::Buffer;
-use vortex_mask::Mask;
 
 #[cfg(feature = "file-io")]
 use super::chunks::cut_each;
@@ -45,7 +44,7 @@ pub(crate) enum ReadShape {
 /// order, decided once per read ([`VortexRdfStore::memory_read`]) for chunk
 /// streams and one-shot code reads alike.
 pub(super) enum MemoryRead<'a> {
-    /// The base gathered at the view's live row ids in the index's order
+    /// The base gathered at the view's row ids in the index's order
     /// (the ids a narrowing of the view holds, else the plan's): a base whose
     /// code columns decode once ([`CodeAccess::Resident`]), or a string
     /// layout's.
@@ -53,16 +52,12 @@ pub(super) enum MemoryRead<'a> {
         memory: &'a MemoryBase,
         ids: Buffer<RowId>,
     },
-    /// The serving component's own columns at the view's live rows (the
-    /// `deleted` tombstones left out): a Dictionary base whose code columns
-    /// are encoded ([`CodeAccess::Encoded`]), which a gather at the view's
-    /// scattered ids would decode again, or a whole read of a view that
-    /// holds no ids, which reads the plan's run once rather than computing
-    /// them.
-    Component {
-        plan: &'a InMemoryServePlan,
-        deleted: Option<&'a Mask>,
-    },
+    /// The serving component's own columns at the view's rows: a Dictionary
+    /// base whose code columns are encoded ([`CodeAccess::Encoded`]), which a
+    /// gather at the view's scattered ids would decode again, or a whole read
+    /// of a view that holds no ids, which reads the plan's run once rather
+    /// than computing them.
+    Component { plan: &'a InMemoryServePlan },
 }
 
 /// How a chunk stream takes a served view's rows in its index's order,
@@ -70,13 +65,11 @@ pub(super) enum MemoryRead<'a> {
 pub(super) enum ServedRead<'a> {
     /// In memory, as a chunk read takes the rows ([`MemoryRead`]).
     Memory(MemoryRead<'a>),
-    /// On file, the plan's rows as it reads them ([`FileServePlan::read`]),
-    /// the view's `deleted` tombstones dropped.
+    /// On file, the plan's rows as it reads them ([`FileServePlan::read`]).
     #[cfg(feature = "file-io")]
     File {
         file: &'a Arc<NativeStoreFile>,
         plan: &'a FileServePlan,
-        deleted: Option<&'a Mask>,
     },
 }
 
@@ -92,7 +85,6 @@ impl VortexRdfStore {
             return Ok(base.serve.as_ref().map(|plan| ServedRead::File {
                 file: &base.file,
                 plan,
-                deleted: self.quads.deleted.as_ref(),
             }));
         }
         Ok(self.memory_read(ReadShape::Chunks)?.map(ServedRead::Memory))
@@ -102,10 +94,11 @@ impl VortexRdfStore {
     /// in its index's order: the one place an in-memory read, a chunk stream
     /// or the one-shot code read, asks whether and how a plan serves the
     /// view. A Dictionary view reads the serving component's columns when
-    /// its base's code columns are encoded, and in a whole read of a view
-    /// that holds no ids (the plan's run read once, its ids never computed);
-    /// any other read gathers the base at the view's ids, those a narrowing
-    /// holds, else the plan's. `None` for a view no in-memory plan serves.
+    /// its base's code columns are encoded (no row id read), and in a whole
+    /// read of a view no narrowing holds ids of (the plan's run read once,
+    /// its ids never computed); any other read gathers the base at the
+    /// view's ids, those a narrowing holds (read at its rows), else the
+    /// plan's. `None` for a view no in-memory plan serves.
     #[inline]
     pub(super) fn memory_read(&self, shape: ReadShape) -> Result<Option<MemoryRead<'_>>> {
         let Some(memory) = self.quads.in_memory() else {
@@ -114,17 +107,17 @@ impl VortexRdfStore {
         let Some(plan) = &memory.serve else {
             return Ok(None);
         };
-        let deleted = self.quads.deleted.as_ref();
-        let held = self.quads.selection.held_index_order();
-        if plan.decoder().decodes_codes()
-            && (memory.code_access == CodeAccess::Encoded
-                || (shape == ReadShape::Whole && held.is_none()))
-        {
-            return Ok(Some(MemoryRead::Component { plan, deleted }));
+        let decodes = plan.decoder().decodes_codes();
+        if decodes && memory.code_access == CodeAccess::Encoded {
+            return Ok(Some(MemoryRead::Component { plan }));
+        }
+        let held = self.quads.selection.index_order_ids()?;
+        if decodes && shape == ReadShape::Whole && held.is_none() {
+            return Ok(Some(MemoryRead::Component { plan }));
         }
         let ids = match held {
-            Some(ids) => ids.clone(),
-            None => plan.live_rids(deleted)?,
+            Some(ids) => ids,
+            None => plan.span_rids()?,
         };
         Ok(Some(MemoryRead::Gather { memory, ids }))
     }
@@ -133,9 +126,9 @@ impl VortexRdfStore {
 impl ServedRead<'_> {
     /// The view's code chunks of `columns`, `batch_rows` rows each, in its
     /// index's order: in memory the base's code columns gathered at each
-    /// window of its ids, or each window of its live rows read off the
+    /// window of its ids, or each window of its rows read off the
     /// component; on file each batch of points read straight into code
-    /// buffers, or each scanned chunk's codes, tombstoned rows dropped.
+    /// buffers, or each scanned chunk's codes.
     pub(super) fn code_chunks(
         self,
         store: &VortexRdfStore,
@@ -154,8 +147,8 @@ impl ServedRead<'_> {
                 })?;
                 gathered_code_chunks(all, asked, columns, id_windows(ids, batch_rows))
             }
-            ServedRead::Memory(MemoryRead::Component { plan, deleted }) => {
-                let rows = plan.live(deleted)?;
+            ServedRead::Memory(MemoryRead::Component { plan }) => {
+                let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| {
@@ -165,28 +158,21 @@ impl ServedRead<'_> {
                     .boxed()
             }
             #[cfg(feature = "file-io")]
-            ServedRead::File {
-                file,
-                plan,
-                deleted,
-            } => {
-                let (read, deleted) = plan.read(deleted)?;
-                let (plan, file, deleted) = (plan.clone(), Arc::clone(file), deleted.cloned());
+            ServedRead::File { file, plan } => {
+                let read = plan.read()?;
+                let (plan, file) = (plan.clone(), Arc::clone(file));
                 let codes = match read {
                     // Kept rows, or a point-sized run: each batch's codes
                     // point by point, straight into code buffers.
                     PlanRead::Points(positions) => {
                         point_batches(positions, batch_rows, move |batch| {
-                            let (plan, file, deleted) =
-                                (plan.clone(), Arc::clone(&file), deleted.clone());
-                            async move { plan.codes_at(&file, &batch, deleted.as_ref()).await }
+                            let (plan, file) = (plan.clone(), Arc::clone(&file));
+                            async move { plan.codes_at(&file, &batch).await }
                         })
                     }
                     PlanRead::Scan(scan) => stream_rows(scan)?
                         .map(move |chunk| {
-                            chunk.and_then(|chunk| {
-                                plan.decoder().chunk_code_columns(&chunk, deleted.as_ref())
-                            })
+                            chunk.and_then(|chunk| plan.decoder().chunk_code_columns(&chunk))
                         })
                         .boxed(),
                 };
@@ -199,10 +185,10 @@ impl ServedRead<'_> {
 
     /// The view's base rows of at least `columns` (primary column names),
     /// `batch_rows` rows each, in its index's order: in memory the base's
-    /// rows gathered at each window of its ids, or each window of its live
-    /// rows read off the component; on file each of the plan's chunks as the
-    /// primary columns, tombstoned rows dropped, or for a TypedObject
-    /// `store` each batch of its ids taken from the base.
+    /// rows gathered at each window of its ids, or each window of its rows
+    /// read off the component; on file each of the plan's chunks as the
+    /// primary columns, or for a TypedObject `store` each batch of its ids
+    /// taken from the base.
     pub(super) async fn row_chunks(
         self,
         #[cfg_attr(not(feature = "file-io"), allow(unused_variables))] store: &VortexRdfStore,
@@ -214,26 +200,22 @@ impl ServedRead<'_> {
             ServedRead::Memory(MemoryRead::Gather { memory, ids }) => {
                 gathered_row_chunks(memory, columns, id_windows(ids, batch_rows))?
             }
-            ServedRead::Memory(MemoryRead::Component { plan, deleted }) => {
-                let rows = plan.live(deleted)?;
+            ServedRead::Memory(MemoryRead::Component { plan }) => {
+                let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
                     .map(move |window| plan.window_rows(&rows, window))
                     .boxed()
             }
             #[cfg(feature = "file-io")]
-            ServedRead::File {
-                file,
-                plan,
-                deleted,
-            } => {
+            ServedRead::File { file, plan } => {
                 // A TypedObject view's copies hold string objects, not the
                 // layout's typed ones.
                 if store.layout.strategy() == LayoutStrategy::TypedObject {
-                    return typed_rows(plan, file, deleted, columns, batch_rows).await;
+                    return typed_rows(plan, file, columns, batch_rows).await;
                 }
-                let (read, deleted) = plan.read(deleted)?;
-                let (plan, file, deleted) = (plan.clone(), Arc::clone(file), deleted.cloned());
+                let read = plan.read()?;
+                let (plan, file) = (plan.clone(), Arc::clone(file));
                 // Kept rows, or a point-sized run: each batch's rows point by
                 // point; else the plan's scan, split by split.
                 let chunks = match read {
@@ -246,9 +228,8 @@ impl ServedRead<'_> {
                     }
                     PlanRead::Scan(scan) => stream_rows(scan)?,
                 };
-                let rows = chunks.map(move |chunk| {
-                    chunk.and_then(|chunk| plan.decoder().chunk_rows(&chunk, deleted.as_ref()))
-                });
+                let rows = chunks
+                    .map(move |chunk| chunk.and_then(|chunk| plan.decoder().chunk_rows(&chunk)));
                 cut_each(rows, move |rows| rechunk(rows, batch_rows))
             }
         })
@@ -257,17 +238,16 @@ impl ServedRead<'_> {
 
 /// A served TypedObject file view's base rows in its index's order, at least
 /// `columns`: each batch of `batch_rows` of the view's ids in the index's
-/// order ([`FileServePlan::live_rows`], the `deleted` tombstones left out)
-/// taken from the base ([`file_rows_in_order`]), one batch a chunk.
+/// order ([`FileServePlan::served_rows`]) taken from the base
+/// ([`file_rows_in_order`]), one batch a chunk.
 #[cfg(feature = "file-io")]
 async fn typed_rows(
     plan: &FileServePlan,
     file: &Arc<NativeStoreFile>,
-    deleted: Option<&Mask>,
     columns: &[&'static str],
     batch_rows: usize,
 ) -> Result<RowChunkStream> {
-    let ids = plan.live_rows(file, deleted).await?.rids;
+    let ids = plan.served_rows(file).await?.rids;
     let (file, columns): (_, Arc<[&'static str]>) = (Arc::clone(file), Arc::from(columns));
     Ok(stream::iter(id_windows(ids, batch_rows))
         .then(move |window| {

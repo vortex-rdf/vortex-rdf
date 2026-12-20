@@ -1,7 +1,6 @@
 package org.vortexrdf.bench.rdf4j;
 
 import java.nio.file.Path;
-import java.util.List;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -22,12 +21,11 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.vortexrdf.bench.Adapter;
 import org.vortexrdf.bench.Obtained;
 import org.vortexrdf.bench.Pattern;
-import org.vortexrdf.bench.Quad;
 import org.vortexrdf.bench.Sink;
 import org.vortexrdf.bench.Terms;
 
 /**
- * One of RDF4J's stores behind a {@link SailRepository}, read and written through a {@link RepositoryConnection},
+ * One of RDF4J's stores behind a {@link SailRepository}, loaded and read through a {@link RepositoryConnection},
  * as an RDF4J program does. A pattern without a graph searches every graph; one with a graph, that graph alone.
  *
  * <p>The on-disk store, LMDB, gets the triple indexes {@value #TRIPLE_INDEXES}. Its default, spoc and posc, leaves
@@ -126,25 +124,6 @@ public final class Rdf4jAdapter implements Adapter<Rdf4jAdapter.Handle, Rdf4jAda
 			}
 		}
 		return rows;
-	}
-
-	@Override
-	public void add(Handle h, List<Quad> quads) {
-		h.conn().begin();
-		for (Quad q : quads) {
-			h.conn().add((Resource) value(q.s()), (IRI) value(q.p()), value(q.o()), (Resource) value(q.g()));
-		}
-		h.conn().commit();
-	}
-
-	@Override
-	public void delete(Handle h, List<Quad> quads) {
-		h.conn().begin();
-		for (Quad q : quads) {
-			// One context, null for the default graph: no context at all would remove from every graph.
-			h.conn().remove((Resource) value(q.s()), (IRI) value(q.p()), value(q.o()), (Resource) value(q.g()));
-		}
-		h.conn().commit();
 	}
 
 	@Override

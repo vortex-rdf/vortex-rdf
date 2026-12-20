@@ -418,6 +418,39 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
         }
     }
 
+    // A conjunction reads the candidates its members leave to their
+    // spellings once, and a `STR()` prefix among its members reads the
+    // IRIs: the file-backed reader answers as the resident snapshot does.
+    let str_prefix = TermPredicate::parse_with(
+        "str_prefix",
+        "http://example.org/s0",
+        &TextOptions {
+            as_str: true,
+            ..TextOptions::default()
+        },
+    )
+    .unwrap();
+    for predicate in [
+        TermPredicate::All(vec![
+            TermPredicate::parse("num_lt", "10").unwrap(),
+            TermPredicate::parse("num_ne", "42").unwrap(),
+        ]),
+        TermPredicate::All(vec![
+            str_prefix,
+            TermPredicate::parse("is_iri", "").unwrap(),
+        ]),
+    ] {
+        let all: Vec<TermCode> = (0..oracle.len() as TermCode).collect();
+        let every_third: Vec<TermCode> = all.iter().copied().step_by(3).collect();
+        for codes in [&all, &every_third] {
+            assert_eq!(
+                reader.filter_codes(&predicate, codes).await.unwrap(),
+                oracle.filter_codes(&predicate, codes).unwrap(),
+                "{tag}: filter_codes {predicate}"
+            );
+        }
+    }
+
     // Candidates must be ascending, unique and inside the dictionary, under
     // either residency, else invalid input; none at all is two empty answers.
     let is_iri = TermPredicate::parse("is_iri", "").unwrap();
@@ -447,7 +480,7 @@ async fn assert_reader_matches_snapshot(reader: &DictReader, oracle: &DictSnapsh
 #[tokio::test]
 async fn test_dict_reader_resident_matches_snapshot() {
     let store = streamed_store(mixed_kind_quads(), LayoutStrategy::Dictionary, vec![]).await;
-    let reader = store.dict_reader().expect("Dictionary layout, no tail");
+    let reader = store.dict_reader().expect("a Dictionary layout");
     assert!(!reader.is_file_backed());
     let snapshot = reader
         .snapshot()
@@ -456,43 +489,21 @@ async fn test_dict_reader_resident_matches_snapshot() {
     assert_reader_matches_snapshot(&reader, &snapshot, "resident").await;
 }
 
-/// The handle is gated on the layout and the tail: never on a string layout,
-/// and not while a tail holds quads outside the dictionary, though the
-/// resident dictionary stays held; compaction restores it.
+/// The handle is gated on the layout: never on a string layout, always on
+/// the Dictionary layout.
 #[tokio::test]
-async fn test_dict_reader_gates_on_layout_and_tail() {
-    let strings = streamed_store(mixed_kind_quads(), LayoutStrategy::Default, vec![]).await;
-    assert!(
-        strings.dict_reader().is_none(),
-        "string layouts have no dictionary"
-    );
-
+async fn test_dict_reader_gates_on_layout() {
+    for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
+        let strings = streamed_store(mixed_kind_quads(), layout, vec![]).await;
+        assert!(
+            strings.dict_reader().is_none(),
+            "{layout:?}: string layouts have no dictionary"
+        );
+    }
     let store = streamed_store(mixed_kind_quads(), LayoutStrategy::Dictionary, vec![]).await;
-    let tailed = store
-        .add_quad(make_quad(
-            "http://example.org/new",
-            "http://example.org/p0",
-            "object 0",
-            GraphName::DefaultGraph,
-        ))
-        .await
-        .unwrap();
-    assert_ne!(tailed.tail_len(), 0);
     assert!(
-        tailed.debug_dictionary_snapshot().is_some(),
-        "the resident dictionary stays held behind the closed gate"
-    );
-    assert!(tailed.dict_reader().is_none(), "a tail disables the handle");
-    let compacted = tailed.compact().await.unwrap();
-    let reader = compacted
-        .dict_reader()
-        .expect("compaction re-encodes the tail");
-    assert!(
-        reader
-            .encode("http://example.org/new")
-            .await
-            .unwrap()
-            .is_some()
+        store.dict_reader().is_some(),
+        "the Dictionary layout's handle"
     );
 }
 

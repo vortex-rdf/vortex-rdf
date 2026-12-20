@@ -19,8 +19,6 @@
 //! index modules own those columns and their names (see
 //! [`IndexType`](crate::store::indexes::IndexType)).
 
-use std::sync::Arc;
-
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 
@@ -39,7 +37,6 @@ pub(crate) use self::dictionary::DictAccess;
 pub(crate) use self::pattern::{
     Constraints, OwnedQuadPattern, PatternCodes, Prepared, QuadPattern, TermRef,
 };
-pub(crate) use self::strings::StringLayout;
 use crate::store::schema::{CODE_PTYPE, COL_O_KIND, COL_S, PRIMARY_COLUMNS};
 
 /// The columnar schema a store's quads are stored in.
@@ -218,15 +215,6 @@ pub(crate) enum ResolvedLayout {
 }
 
 impl ResolvedLayout {
-    /// The term dictionary, when it is in memory: `None` for the string
-    /// layouts and for a dictionary left in its file.
-    pub(crate) fn resident_dictionary(&self) -> Option<&Arc<dictionary::TermDictionary>> {
-        match self {
-            ResolvedLayout::Dictionary(access) => access.resident(),
-            _ => None,
-        }
-    }
-
     /// The build-time strategy tag this layout was resolved from.
     pub(crate) fn strategy(&self) -> LayoutStrategy {
         match self {

@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 from datasets import Pat
 
@@ -98,17 +98,14 @@ def rdflib_term(t: Optional[str]):
 class Adapter:
     """A library under test.
 
-    `supports_quads` and `mutation_unsupported` drive the dashboard's
-    "unsupported" cells. They record a fact about the library's API, not a gap
-    in the harness, and each one is justified on the subclass.
+    `supports_quads` and `has_distinct_open` drive the dashboard's
+    "unsupported" cells. They record a fact about the library, not a gap in
+    the harness, and each one is justified on the subclass that sets it.
     """
 
     slug: str = ""
     label: str = ""
     supports_quads: bool = True
-    #: The reason the library cannot add/delete, shown as the cell's tooltip;
-    #: `None` when it can.
-    mutation_unsupported: Optional[str] = None
     #: Whether opening the built artifact is a distinct operation from building
     #: it. False for stores that live only in memory and must re-parse the
     #: source file every process start; those get no Open measurement, because
@@ -155,12 +152,6 @@ class Adapter:
         COUNT/ASK shape of the workload."""
         raise NotImplementedError
 
-    def add(self, handle: Any, quads: Iterable[tuple]) -> None:
-        raise NotImplementedError
-
-    def delete(self, handle: Any, quads: Iterable[tuple]) -> None:
-        raise NotImplementedError
-
     def dispose(self, handle: Any) -> None:
         pass
 
@@ -182,13 +173,7 @@ class Adapter:
 
 
 class VortexAdapter(Adapter):
-    """`serialize_rdf` to build a .vortex file, then open and match it.
-
-    mutation_unsupported: the Python bindings expose no add/delete API
-    (`VortexRdfStore` is open / match / to_bytes).
-    """
-
-    mutation_unsupported = "the Python bindings expose no add/delete API"
+    """`serialize_rdf` to build a .vortex file, then open and match it."""
 
     def __init__(
         self,
@@ -314,34 +299,14 @@ class PyoxigraphAdapter(Adapter):
         # store's floor for a count; their term strings stay unbuilt.
         return sum(1 for _ in handle.quads_for_pattern(*query))
 
-    def _quad(self, q: tuple):
-        import pyoxigraph as ox
-
-        s, p, o = self._term(q[0]), self._term(q[1]), self._term(q[2])
-        g = self._term(q[3]) if len(q) > 3 and q[3] else ox.DefaultGraph()
-        return ox.Quad(s, p, o, g)
-
-    def add(self, handle: Any, quads: Iterable[tuple]) -> None:
-        for q in quads:
-            handle.add(self._quad(q))
-
-    def delete(self, handle: Any, quads: Iterable[tuple]) -> None:
-        for q in quads:
-            handle.remove(self._quad(q))
-
 
 # ─── pycottas ───────────────────────────────────────────────────────────────
 
 
 class PycottasAdapter(Adapter):
-    """`rdf2cottas` builds a Parquet-backed .cottas file; queries are DuckDB SQL.
-
-    mutation_unsupported on the library's own authority: every write method on
-    `pycottas.COTTASStore` raises `TypeError('The COTTAS store is read only!')`.
-    """
+    """`rdf2cottas` builds a Parquet-backed .cottas file; queries are DuckDB SQL."""
 
     slug, label = "pycottas", "pycottas"
-    mutation_unsupported = "COTTASStore raises: 'The COTTAS store is read only!'"
     # `opened`, not `mapped` or `loaded`: DuckDB reads the Parquet file per query.
     obtained = "opened"
 
@@ -463,17 +428,6 @@ class RdflibAdapter(Adapter):
         if isinstance(handle, Dataset):
             return sum(1 for _ in handle.quads((s, p, o, g)))
         return sum(1 for _ in handle.triples((s, p, o)))
-
-    def _rdflib_triple(self, q: tuple):
-        return (rdflib_term(q[0]), rdflib_term(q[1]), rdflib_term(q[2]))
-
-    def add(self, handle: Any, quads: Iterable[tuple]) -> None:
-        for q in quads:
-            handle.add(self._rdflib_triple(q))
-
-    def delete(self, handle: Any, quads: Iterable[tuple]) -> None:
-        for q in quads:
-            handle.remove(self._rdflib_triple(q))
 
 
 # ─── Registry ───────────────────────────────────────────────────────────────

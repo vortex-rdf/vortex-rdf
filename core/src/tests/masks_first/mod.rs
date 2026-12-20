@@ -2,9 +2,8 @@
 //! first: the filter evaluated split by split into masks, and the rows they
 //! keep read as the masks choose — point by point, by one take, or each split
 //! projected at its mask. The fixtures are a file of sixteen splits whose
-//! patterns match at three densities, with a tail to append and deletes that
-//! keep each pattern's read, and a file of more splits than a scan keeps in
-//! flight. [`reads`] holds the one-shot reads and the drivers under them,
+//! patterns match at three densities, and a file of more splits than a scan
+//! keeps in flight. [`reads`] holds the one-shot reads and the drivers under them,
 //! [`streams`] the chunk streams that read a pending filter's masks a split at
 //! a time, and [`windows`] the windows that keep what the filter found and the
 //! streams over them.
@@ -60,8 +59,6 @@ struct MasksProbe {
     /// keeps some rows of, against 64 a match), so a window that cuts none of
     /// its rows keeps them.
     dense: bool,
-    /// How many of [`masks_tail`]'s twelve rows it matches.
-    tail_rows: usize,
 }
 
 /// The probes of [`masks_quads`], each beside the read its masks choose: the
@@ -79,28 +76,24 @@ fn masks_probes() -> Vec<MasksProbe> {
             probe: Probe::new(None, None, Some(plain_literal("sparse")), None),
             read: MaskedRead::Points,
             dense: false,
-            tail_rows: 6,
         },
         MasksProbe {
             shape: "PO",
             probe: Probe::new(None, Some(pm.clone()), Some(plain_literal("o0")), None),
             read: MaskedRead::Points,
             dense: false,
-            tail_rows: 6,
         },
         MasksProbe {
             shape: "P",
             probe: Probe::new(None, Some(pm), None, None),
             read: MaskedRead::Take,
             dense: true,
-            tail_rows: 12,
         },
         MasksProbe {
             shape: "G",
             probe: Probe::new(None, None, None, Some(gd)),
             read: MaskedRead::Project,
             dense: true,
-            tail_rows: 12,
         },
     ]
 }
@@ -136,49 +129,6 @@ async fn masks_file_with(flat_dictionary: bool) -> (tempfile::TempDir, std::path
     temp_store_file(bytes)
 }
 
-/// Twelve quads to append into a tail, each with the predicate `pm` and the
-/// graph `gd`, and the object `"sparse"` and `"o0"` by turns: of the
-/// [`masks_probes`] patterns, `P` and `G` match all twelve, `O` and `PO` half
-/// (each probe's `tail_rows`).
-fn masks_tail() -> Vec<Quad> {
-    let gd = iri_graph("gd");
-    (0..12)
-        .map(|k| {
-            let o = if k % 2 == 0 { "sparse" } else { "o0" };
-            make_quad(
-                &format!("http://example.org/tail{k:02}"),
-                "http://example.org/pm",
-                o,
-                gd.clone(),
-            )
-        })
-        .collect()
-}
-
-/// `store` with some of every [`masks_probes`] pattern's rows deleted, each
-/// pattern keeping its read: the predicate's rows whose object is `"o3"`, the
-/// graph's whose object is `"o5"`, the object's whose predicate is `p1`, and
-/// three of the rows of `pm` with `"o0"`.
-async fn masks_deleted(store: &VortexRdfStore) -> VortexRdfStore {
-    let gd = iri_graph("gd");
-    let store = store
-        .delete_matching(None, Some(&iri("pm")), Some(&plain_literal("o3")), None)
-        .await
-        .unwrap()
-        .delete_matching(None, None, Some(&plain_literal("o5")), Some(&gd))
-        .await
-        .unwrap()
-        .delete_matching(None, Some(&iri("p1")), Some(&plain_literal("sparse")), None)
-        .await
-        .unwrap();
-    let po: Vec<Quad> = masks_quads()
-        .into_iter()
-        .filter(|q| q.predicate == iri("pm") && q.object == plain_literal("o0"))
-        .take(3)
-        .collect();
-    delete_all(&store, &po).await
-}
-
 /// The rows of one leaf, and so of one split, of [`many_splits_file`].
 const MANY_SPLIT_ROWS: usize = 32;
 /// The splits of [`many_splits_file`]: more than a spawned scan keeps in
@@ -205,23 +155,6 @@ pub(super) async fn many_splits_file() -> (tempfile::TempDir, std::path::PathBuf
     })
     .await;
     temp_store_file(bytes)
-}
-
-/// A view's rows in read order, as the bindings' one-shot reads return them:
-/// its code columns, or the quads of a view with a tail, whose rows have no
-/// codes.
-#[derive(Debug, PartialEq)]
-enum ReadRows {
-    Codes(Vec<[TermCode; 4]>),
-    Quads(Vec<Quad>),
-}
-
-async fn read_rows(view: &VortexRdfStore) -> ReadRows {
-    if view.dict_reader().is_some() {
-        ReadRows::Codes(code_rows(&view.code_columns_gathered().await.unwrap()))
-    } else {
-        ReadRows::Quads(view.quads_vec().await.unwrap())
-    }
 }
 
 /// The masked reads `rec` saw since its last take, in order.

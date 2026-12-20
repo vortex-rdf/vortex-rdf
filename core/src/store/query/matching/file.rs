@@ -7,7 +7,7 @@ use std::ops::Range;
 use vortex_expr::{Expression, and};
 use web_time::Instant;
 
-use super::{INDEX_ROUTING_MIN_ROWS, IdsNeed, fold_row_ids};
+use super::{INDEX_ROUTING_MIN_ROWS, fold_row_ids};
 use crate::debug;
 use crate::error::Result;
 use crate::store::indexes::{IndexResolution, ResolvedRowIds, resolve_indexes_file};
@@ -33,7 +33,6 @@ impl VortexRdfStore {
         base: &FileBase,
         pattern: QuadPattern<'_>,
         codes: &mut PatternCodes,
-        need: IdsNeed,
         t: Option<Instant>,
     ) -> Result<Self> {
         let file = &base.file;
@@ -89,22 +88,22 @@ impl VortexRdfStore {
                 serve,
             } => {
                 let pat = resolves.clear(pat);
-                // Built before the ids fold: a run held for a count needs
-                // nothing residual left to filter.
+                // Built before the ids fold: a run whose ids stay pending
+                // needs nothing residual left to filter.
                 let residual = file_exprs::build_file_filter(pat, codes)?;
                 let serve = keep_serve.then_some(serve).flatten();
                 // With the plan kept, the resolution is the view's sole id
                 // restriction, so its deferred ids are the selection, pending
                 // until a consumer needs them (a count, a chained match, a
-                // delete, a base-order gather) while reads stream through the
-                // plan. So are a located run's ids when the caller only
-                // counts or windows the view, nothing else restricts it and
-                // nothing residual is left: its width is the count, and a
-                // window reads only its own rows. Any other lazy resolution
-                // is read now and folds as an eager one's ids do.
+                // base-order gather) while reads stream through the plan. So
+                // are a located run's ids with no plan (a by-reference
+                // index's) when nothing else restricts the view and nothing
+                // residual is left: its width is the count, a window reads
+                // only its own rows, and the first read that needs the ids
+                // reads them. Any other lazy resolution is read now and folds
+                // as an eager one's ids do.
                 let defer = serve.is_some()
-                    || (need.counts_or_windows()
-                        && keep_serve
+                    || (keep_serve
                         && residual.is_none()
                         && match &row_ids {
                             ResolvedRowIds::Lazy(lazy) => lazy.len_if_known().is_some(),
@@ -206,12 +205,10 @@ impl VortexRdfStore {
         );
         // The more-restricted file view, whose rows the next scan reads. It
         // shares the file, and so the index children further chained matches
-        // use; the tombstones carry over unchanged, and the reads apply them
-        // (see `restrict_scan`).
+        // use.
         Ok(self.derived(
             self.quads
                 .file_with(base, FileFilter::pending(filter), selection, serve),
-            self.tail.clone(),
         ))
     }
 

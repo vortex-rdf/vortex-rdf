@@ -338,7 +338,6 @@
     <a href="#overview">Overview</a>
     <a href="#compare">Build &amp; open</a>
     <a href="#compare-query">Query</a>
-    <a href="#compare-mutations">Mutations</a>
     <a href="#compare-footprint">Footprint</a>
     <a href="#internals">Internals</a>
     <a href="#data">Raw data</a>
@@ -400,21 +399,6 @@
       <span class="mono">unsupported</span>.
     </p>
     <div class="panel-grid" id="compare-query-panels"></div>
-  </section>
-
-  <section id="compare-mutations" class="group">
-    <div class="group-head">
-      <span class="chan-tag mono">MUTATE</span>
-      <h2>Add &amp; delete</h2>
-    </div>
-    <p class="group-desc">
-      Per-quad addition into an empty store and per-quad deletion from the full store
-      (reopened or rebuilt per iteration, untimed), over a batch of
-      <span id="rc-mut-batch">—</span> quads. Vortex checks presence on every add (set semantics)
-      and tombstones deletes; its <code>add_quads</code> batch column is the recommended
-      path. hdt is immutable once built.
-    </p>
-    <div class="panel-grid" id="compare-mut-panels"></div>
   </section>
 
   <section id="compare-footprint" class="group">
@@ -509,7 +493,6 @@
     <a href="#js-overview">Overview</a>
     <a href="#js-ingest">Build &amp; open</a>
     <a href="#js-query">Query</a>
-    <a href="#js-mutations">Mutations</a>
     <a href="#js-memory">Footprint</a>
     <a href="#js-data">Raw data</a>
   </nav>
@@ -522,7 +505,7 @@
       <a href="https://github.com/oxigraph/oxigraph/tree/main/js">oxigraph-js</a> and
       <a href="https://github.com/KonradHoeffner/hdt#web-assembly">hdt-wasm</a> (the Rust crate's read-only
       wasm bindings), on a
-      synthetic dataset generated in-process of named-graph quads (triples for hdt), across build, open, query in both cache regimes, full scan, add and delete.
+      synthetic dataset generated in-process of named-graph quads (triples for hdt), across build, open, query in both cache regimes and full scan.
       A query (a match or count, the full scan included) whose first run takes longer
       than 30 s is not measured, and reads <span class="mono">timeout</span>, that run's time as its
       tooltip.
@@ -562,15 +545,6 @@
       <strong>Count-only</strong> is the the same pattern resolved, and only how many rows matched — no value read at all.
     </p>
     <div class="panel-grid" id="js-query-panels"></div>
-  </section>
-
-  <section id="js-mutations" class="group">
-    <div class="group-head">
-      <span class="chan-tag mono">MUTATE</span>
-      <h2>Add &amp; delete</h2>
-    </div>
-    <p class="group-desc">Incremental per-quad additions and deletions of a fixed batch.</p>
-    <div class="panel-grid" id="js-mut-panels"></div>
   </section>
 
   <section id="js-memory" class="group">
@@ -626,7 +600,6 @@
     <a href="#py-overview">Overview</a>
     <a href="#py-ingest">Build &amp; open</a>
     <a href="#py-query">Query</a>
-    <a href="#py-mutations">Mutations</a>
     <a href="#py-footprint">Footprint</a>
     <a href="#py-data">Raw data</a>
   </nav>
@@ -637,7 +610,7 @@
       against <a href="https://pypi.org/project/pyoxigraph/">pyoxigraph</a>,
       <a href="https://pypi.org/project/pycottas/">pycottas</a> and
       <a href="https://pypi.org/project/rdflib/">rdflib</a>, across
-      build, open, query in both cache regimes, full scan, add and delete.
+      build, open, query in both cache regimes and full scan.
       Vortex appears with variant build configurations, all using the <em>Dictionary</em>
       layout and different source and indexes.
       A query (a match or count, the full scan included) whose first run takes longer
@@ -684,19 +657,6 @@
       Vortex <em>(memory)</em>, pyoxigraph and rdflib answer from memory.
     </p>
     <div class="panel-grid" id="py-query-panels"></div>
-  </section>
-
-  <section id="py-mutations" class="group">
-    <div class="group-head">
-      <span class="chan-tag mono">MUTATE</span>
-      <h2>Add &amp; delete</h2>
-    </div>
-    <p class="group-desc">
-      Per-quad addition and deletion of a fixed batch. Only two of the four libraries support mutations:
-      the Vortex <em>Python</em> bindings expose no mutation API so far, and pycottas's store raises
-      <span class="mono">“The COTTAS store is read only!”</span>.
-    </p>
-    <div class="panel-grid" id="py-mut-panels"></div>
   </section>
 
   <section id="py-footprint" class="group">
@@ -765,7 +725,6 @@
     <a href="#java-overview">Overview</a>
     <a href="#java-ingest">Build &amp; open</a>
     <a href="#java-query">Query</a>
-    <a href="#java-mutations">Mutations</a>
     <a href="#java-footprint">Footprint</a>
     <a href="#java-data">Raw data</a>
   </nav>
@@ -777,7 +736,7 @@
       <a href="https://github.com/the-qa-company/qEndpoint">qEndpoint</a>'s HDT library,
       <a href="https://jena.apache.org/">Apache Jena</a> (its in-memory dataset and TDB2) and
       <a href="https://rdf4j.org/">Eclipse RDF4J</a> (MemoryStore and LMDB), across
-      build, open, query in both cache regimes, full scan, add and delete.
+      build, open, query in both cache regimes and full scan.
       Vortex appears with the Python tab's six build configurations, all using the <em>Dictionary</em>
       layout. Each adapter runs in its own JVM, on its own library's classpath.
       A query (a match or count, the full scan included) whose first run takes longer
@@ -829,22 +788,6 @@
       <span class="mono">SPOG</span> cells read <span class="mono">unsupported</span>.
     </p>
     <div class="panel-grid" id="java-query-panels"></div>
-  </section>
-
-  <section id="java-mutations" class="group">
-    <div class="group-head">
-      <span class="chan-tag mono">MUTATE</span>
-      <h2>Add &amp; delete</h2>
-    </div>
-    <p class="group-desc">
-      Per-quad addition and deletion of a fixed batch, the batch in one transaction, each store
-      committing with its library's default durability: TDB2's commits are durable, RDF4J's LMDB store
-      does not force a sync at commit, and Jena's in-memory dataset and the MemoryStore keep nothing on
-      disk. Four of the seven stores support mutations: the Vortex <em>Java</em> bindings are
-      read-only, and an HDT file cannot change — qEndpoint's updates live in its store layer, which this
-      tab does not measure.
-    </p>
-    <div class="panel-grid" id="java-mut-panels"></div>
   </section>
 
   <section id="java-footprint" class="group">
@@ -1574,23 +1517,6 @@ function renderRustCompare(){
     rows: RC_ADAPTERS.map(a => ({ labels:[a.label], ids:patternCellIds(a.slug, RC_PATTERNS) })),
   }, rcById);
 
-  const q2 = document.getElementById("rc-mut-batch");
-  if (q2 && RC_CONFIG.mutBatch) q2.textContent = RC_CONFIG.mutBatch.toLocaleString();
-
-  renderMatrixPanel(document.getElementById("compare-mut-panels"), {
-    title:"Mutations: add & delete",
-    note:"Per-quad add into an empty store, each library's one-call batch path (Vortex <code>add_quads</code>, oxigraph's bulk loader), and per-quad delete from the full store (setup untimed).",
-    rowHeaders:["Library"], columns:["Add (per-quad)","Add (batch)","Delete (per-quad)"],
-    rows:[
-      {labels:["Vortex (empty store; delete from Dict file)"],
-       ids:["add::vortex_dict","add_batch::vortex_dict","delete::vortex_dict"]},
-      {labels:["oxigraph (memory)"], ids:["add::oxigraph","add_batch::oxigraph","delete::oxigraph"]},
-      {labels:["oxigraph (rocksdb)"], ids:["add::oxigraph_rocksdb","add_batch::oxigraph_rocksdb","delete::oxigraph_rocksdb"]},
-      {labels:["sophia (memory)"], ids:["add::sophia","add_batch::sophia","delete::sophia"]},
-      {labels:["hdt (memory)"], ids:["add::hdt","add_batch::hdt","delete::hdt"]},
-    ],
-  }, rcById);
-
   // Footprint: the same pair of panels the Python tab carries, in the same order.
   const rcFoot = document.getElementById("compare-footprint-panels");
   renderStoreMemoryPanel(rcFoot, RC_MEMORY, RC_ADAPTERS, STORE_COLUMNS, "Library");
@@ -1663,19 +1589,6 @@ function renderJs(){
       break: a.slug === "rdfstores_default" })),
   }, jsById);
 
-  // Mutations — add & delete in one table
-  renderMatrixPanel(document.getElementById("js-mut-panels"), {
-    title:"Mutations: add & delete",
-    note:"Per-quad add/delete of a fixed batch, plus Vortex's recommended addQuads batch path (batch has no per-quad equivalent in the other stores).",
-    rowHeaders:["Store"], columns:["Add (per-quad)","Add (batch)","Delete (per-quad)"],
-    rows:[
-      {labels:["Vortex"],     ids:["add::vortex","add_batch::vortex","delete::vortex"]},
-      {labels:["rdf-stores"], ids:["add::rdfstores_default",null,"delete::rdfstores_default"], break:true},
-      {labels:["oxigraph"],   ids:["add::oxigraph",null,"delete::oxigraph"]},
-      {labels:["hdt"], ids:["add::hdt","add_batch::hdt","delete::hdt"]},
-    ],
-  }, jsById);
-
   // Memory: each adapter's store, from the separate memory runs.
   renderStoreMemoryPanel(document.getElementById("js-memory-panels"), JS_MEMORY, JS_ADAPTERS, JS_STORE_COLUMNS, "Store");
 
@@ -1731,7 +1644,7 @@ function renderJs(){
 // One renderer for the tabs that measure a language's bindings against that
 // language's libraries: the same panels, each tab with its own rows and words.
 // t: { key (the pane's id prefix), data, memory, sizes, config, provenance,
-//      failures, vortex / others / libraries: [{slug, label}], libraryCount,
+//      failures, vortex / others: [{slug, label}], libraryCount,
 //      librariesSub, emptyLabel, emptyHint, notes: { size } }
 function renderBindingsTab(t){
   const byId = new Map(t.data.map(d => [byKey(d), d]));
@@ -1780,16 +1693,6 @@ function renderBindingsTab(t){
     subSubColumns:["count-only","materialized"],
     note:"Median time to resolve each pattern (and materialize the results). <b>Warm</b> is a repeat query on an open store; <b>cold</b> is the first query on a freshly reopened artifact. <span class=\"best-key\">Green</span> = fastest configuration in each leaf column.",
     rows: adapters.map(a => ({ labels:[a.label], ids:patternCellIds(a.slug, BINDING_PATTERNS) })),
-  }, byId);
-
-  // Mutations — one row per library, not per configuration: whether an
-  // add/delete API exists is a property of the bindings, so every Vortex build
-  // reports the same absence.
-  renderMatrixPanel(pane("mut-panels"), {
-    title:"Mutations: add & delete",
-    note:`Per-quad add and delete of ${(t.config.mutBatch||0).toLocaleString()} quads.`,
-    rowHeaders:["Library"], columns:["Add","Delete"],
-    rows: t.libraries.map(a => ({ labels:[a.label], ids:[`add::${a.slug}`, `delete::${a.slug}`] })),
   }, byId);
 
   // Footprint — each store's memory, then on-disk artifact size.
@@ -1893,14 +1796,11 @@ const PY_OTHER_LIBS = [
   { slug:"pycottas",   label:"pycottas (file)" },
   { slug:"rdflib",     label:"rdflib (memory)" },
 ];
-// One row per library, for the facts that are about a library rather than a
-// build: whether it has a mutation API, and how many libraries there are.
-const PY_LIBRARIES = [{ slug:PY_VORTEX[0].slug, label:"vortex-rdf" }, ...PY_OTHER_LIBS];
 const PY_TAB = {
   key:"py", data:PY_DATA, memory:PY_MEMORY, sizes:PY_SIZES, config:PY_CONFIG, provenance:PY_PROVENANCE,
   host:PY_HOST, scanCall:"iter_quads",
-  failures:[], vortex:PY_VORTEX, others:PY_OTHER_LIBS, libraries:PY_LIBRARIES,
-  libraryCount:PY_LIBRARIES.length, librariesSub:"vortex · pyoxigraph · pycottas · rdflib",
+  failures:[], vortex:PY_VORTEX, others:PY_OTHER_LIBS,
+  libraryCount:1 + PY_OTHER_LIBS.length, librariesSub:"vortex · pyoxigraph · pycottas · rdflib",
   emptyLabel:"No Python results",
   emptyHint:"run <code>python3 python/bench/run.py</code>, then re-render with <code>--python</code>",
   notes:{
@@ -1924,8 +1824,6 @@ const JAVA_TAB = {
   key:"java", data:JAVA_DATA, memory:JAVA_MEMORY, sizes:JAVA_SIZES, config:JAVA_CONFIG,
   provenance:JAVA_PROVENANCE, host:JAVA_HOST, scanCall:"iterateQuads",
   failures:JAVA_FAILURES, vortex:PY_VORTEX, others:JAVA_OTHER_LIBS,
-  // One row per store for the mutation panel: each Java store is its own library here.
-  libraries:[{ slug:PY_VORTEX[0].slug, label:"vortex-rdf" }, ...JAVA_OTHER_LIBS],
   libraryCount:5, librariesSub:"vortex · hdt-java · qEndpoint · Jena · RDF4J",
   emptyLabel:"No Java results",
   emptyHint:"run <code>scripts/refresh.sh --only java,render</code>",

@@ -2,7 +2,7 @@
 
 import os
 import sys
-from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -176,6 +176,24 @@ class TermDict:
         argument or an option that does not apply to the kind raises
         ``ValueError``. No verdict is memoized."""
         ...
+    def filter_codes_all(
+        self, predicates: Iterable["TermPredicate"], codes: _U64s
+    ) -> Tuple[U64Column, U64Column]:
+        """The conjunction of `predicates` over the candidate `codes`, as
+        `filter_codes` answers one predicate: ``(passed, undecided)``, a
+        candidate every predicate passes passing, one a predicate fails
+        failing, the rest undecided (the three-valued ``&&`` of SPARQL).
+        One GIL-released call reads each candidate the kinds leave open
+        once for all the predicates, so a range such as
+        ``[TermPredicate("num_gt", "5"), TermPredicate("num_lt", "10")]``
+        costs one read of its candidates, where a `filter_codes` call per
+        bound reads them twice.
+
+        `predicates` is an iterable of `TermPredicate` (a list, a tuple, a
+        generator), not empty, else ``ValueError``; a str, or anything in
+        it that is no `TermPredicate`, raises ``TypeError``. `codes` is
+        taken and checked as `filter_codes` takes it."""
+        ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
         N-Triples spelling starts with `prefix`: codes rank spellings in
@@ -207,6 +225,46 @@ class TermDict:
         decoded again as an equal, separate string."""
         ...
     def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+class TermPredicate:
+    """A predicate of `TermDict.filter_codes_all`: `filter_codes`' `kind`,
+    `arg` and options, checked when it is built. Immutable; it keeps its
+    arguments as given, readable, so a recorded call can be built again."""
+
+    @property
+    def kind(self) -> str:
+        """The predicate's kind, as given."""
+        ...
+    @property
+    def arg(self) -> str:
+        """Its argument, as given."""
+        ...
+    @property
+    def flags(self) -> str:
+        """Its REGEX flags, as given."""
+        ...
+    @property
+    def case(self) -> Optional[str]:
+        """``"lower"``, ``"upper"`` or ``None``, as given."""
+        ...
+    @property
+    def as_str(self) -> bool:
+        """Whether its text is ``STR()`` of the term, as given."""
+        ...
+    def __init__(
+        self,
+        kind: str,
+        arg: str,
+        *,
+        flags: str = "",
+        case: Optional[str] = None,
+        as_str: bool = False,
+    ) -> None:
+        """`kind` of `arg` under the options, as `TermDict.filter_codes`
+        reads them (its docstring has the kinds and their rules): what
+        `filter_codes` refuses raises the same ``ValueError``."""
+        ...
     def __repr__(self) -> str: ...
 
 class U64Column:
@@ -463,18 +521,19 @@ class VortexRdfStore:
         code range (a ``range`` with step 1, or a 2-tuple ``(lo, hi)``, the
         half-open codes ``lo <= code < hi``; a 2-tuple is never a set).
         `offset` and `limit` window the rows: a window that cuts rows takes
-        them in the match's order (a `secondary-by-copy` index's for a
-        pattern it serves, else base order), and a filtered file scan stops at
-        the first block that fills it, while a `limit` that cannot cut a row
-        (no `offset`, and at least the match's row count, or a bound on it,
-        known without reading its rows: an index-served file match of unknown
-        width reads its rows once to know it) returns the match's rows in the
-        order the call without a limit returns. With no `offset`, a `limit` that a
-        filtered file match's rows turn out to fall short of returns the match
-        as it is too, read from the window's evaluation of the filter, which a
-        match whose reads evaluate the filter before reading a row makes even
-        when its bound fits the limit. With a `cancel` token the match races
-        it (`CancelToken`)."""
+        them in the match's order (a `secondary-by-copy` index's for a pattern
+        it serves, else base order, as for a set of subjects kept of such a
+        pattern that the store locates in its base), and a filtered file scan
+        stops at the first block that fills it, while a `limit` that cannot
+        cut a row (no `offset`, and at least the match's row count, or a bound
+        on it, known without reading its rows: an index-served file match of
+        unknown width reads its rows once to know it) returns the match's rows
+        in the order the call without a limit returns. With no `offset`, a
+        `limit` that a filtered file match's rows turn out to fall short of
+        returns the match as it is too, read from the window's evaluation of
+        the filter, which a match whose reads evaluate the filter before
+        reading a row makes even when its bound fits the limit. With a `cancel`
+        token the match races it (`CancelToken`)."""
         ...
     def match_code_chunks(
         self,
@@ -487,7 +546,7 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> Optional[CodeChunks]:
         """`match_codes` in chunks: an iterator (`CodeChunks`) of at most
@@ -571,7 +630,7 @@ class VortexRdfStore:
         keep: Optional[_KeepSpec] = None,
         limit: Optional[int] = None,
         offset: int = 0,
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> QuadIterator:
         """`get_quads` as an iterator (`QuadIterator`): the same rows, order and spelling, read
@@ -625,7 +684,7 @@ class VortexRdfStore:
         limit: Optional[int] = None,
         offset: int = 0,
         columns: Sequence[str] = ("s", "p", "o", "g"),
-        batch_rows: int = 65536,
+        batch_rows: int = 8192,
         cancel: Optional[CancelToken] = None,
     ) -> ColumnChunks:
         """`match_columns` in chunks: an iterator (`ColumnChunks`) of at most
@@ -634,8 +693,7 @@ class VortexRdfStore:
         (``"s"``, ``"p"``, ``"o"``, ``"g"``, in the order given; a name given
         twice is read once, into two lists of the same strings). A chunk's
         lists keep all its strings until the chunk is let go, so at the same
-        `batch_rows` a read peaks up to about twice as high as `iter_quads`';
-        ``batch_rows=16384`` peaks below `iter_quads` at its default.
+        `batch_rows` a read peaks up to about twice as high as `iter_quads`'.
         Available on every layout, as `match_columns` is. `keep`, `limit`
         and `offset` narrow the match as for `match_columns`. This call
         matches the pattern; each chunk is read when the iteration reaches

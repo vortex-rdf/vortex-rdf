@@ -28,6 +28,11 @@ use super::{NumOp, Verdict};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Number {
     value: Num,
+    /// `value`'s [fixed](Num::fixed) form, which
+    /// [`compare_spelling`](Self::compare_spelling) compares a numeral's
+    /// against: `None` for a float, a double, or a value past the decided
+    /// range.
+    fixed: Option<i128>,
 }
 
 /// A value of the model: an integer of any integer type as an `i128`, a
@@ -64,61 +69,78 @@ impl std::hash::Hash for Num {
     }
 }
 
-/// The XSD numeric datatypes, by local name, with the inclusive bounds of
-/// the bounded integer types (`None` = unbounded). `unsignedLong` and
-/// `long` are bounded too, by `u64`/`i64`.
-const NUMERIC_TYPES: &[(&str, NumKind)] = &[
-    ("integer", NumKind::Int(None, None)),
-    ("nonPositiveInteger", NumKind::Int(None, Some(0))),
-    ("negativeInteger", NumKind::Int(None, Some(-1))),
-    ("nonNegativeInteger", NumKind::Int(Some(0), None)),
-    ("positiveInteger", NumKind::Int(Some(1), None)),
-    (
-        "long",
-        NumKind::Int(Some(i64::MIN as i128), Some(i64::MAX as i128)),
-    ),
-    (
-        "int",
-        NumKind::Int(Some(i32::MIN as i128), Some(i32::MAX as i128)),
-    ),
-    (
-        "short",
-        NumKind::Int(Some(i16::MIN as i128), Some(i16::MAX as i128)),
-    ),
-    (
-        "byte",
-        NumKind::Int(Some(i8::MIN as i128), Some(i8::MAX as i128)),
-    ),
-    (
-        "unsignedLong",
-        NumKind::Int(Some(0), Some(u64::MAX as i128)),
-    ),
-    ("unsignedInt", NumKind::Int(Some(0), Some(u32::MAX as i128))),
-    (
-        "unsignedShort",
-        NumKind::Int(Some(0), Some(u16::MAX as i128)),
-    ),
-    ("unsignedByte", NumKind::Int(Some(0), Some(u8::MAX as i128))),
-    ("decimal", NumKind::Decimal),
-    ("float", NumKind::Float),
-    ("double", NumKind::Double),
-];
-
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum NumKind {
-    Int(Option<i128>, Option<i128>),
+    /// An integer type, with its inclusive bounds (`None` = unbounded), by
+    /// reference: a kind is small enough to pass in registers.
+    Int(&'static (Option<i128>, Option<i128>)),
     Decimal,
     Float,
     Double,
 }
 
+impl NumKind {
+    /// Whether `value` is within the kind's bounds, which only an integer
+    /// type has.
+    fn holds(self, value: i128) -> bool {
+        match self {
+            NumKind::Int(&(lo, hi)) => {
+                lo.is_none_or(|lo| lo <= value) && hi.is_none_or(|hi| value <= hi)
+            }
+            NumKind::Decimal | NumKind::Float | NumKind::Double => true,
+        }
+    }
+}
+
+/// `xsd:integer`'s kind: unbounded.
+const INTEGER: NumKind = NumKind::Int(&(None, None));
+
+/// `iri` without the local name of the numeric XSD datatype it ends with,
+/// and that datatype's kind, or `None` if it ends with none. `iri` is read
+/// from its end only, so it may be a datatype IRI or a longer spelling that
+/// ends with one; the caller checks that [`XSD`] comes before the name.
+/// The name's last two bytes pick the names it may be: an IRI that ends with
+/// no numeric name is declined at once, and the one or two names a numeric
+/// one may end with (five for the `Integer`s) are compared whole. No name
+/// ends another, so the first that matches is the local name. `long` and
+/// `unsignedLong` are bounded too, by `i64` and `u64`.
+fn strip_numeric_local(iri: &str) -> Option<(&str, NumKind)> {
+    use NumKind::{Decimal, Double, Float, Int};
+    let named = |name: &str, kind| Some((iri.strip_suffix(name)?, kind));
+    match iri.as_bytes().last_chunk()? {
+        b"er" => named("integer", INTEGER)
+            .or_else(|| named("nonPositiveInteger", Int(&(None, Some(0)))))
+            .or_else(|| named("negativeInteger", Int(&(None, Some(-1)))))
+            .or_else(|| named("nonNegativeInteger", Int(&(Some(0), None))))
+            .or_else(|| named("positiveInteger", Int(&(Some(1), None)))),
+        b"ng" => named(
+            "long",
+            Int(&(Some(i64::MIN as i128), Some(i64::MAX as i128))),
+        )
+        .or_else(|| named("unsignedLong", Int(&(Some(0), Some(u64::MAX as i128))))),
+        b"nt" => named(
+            "int",
+            Int(&(Some(i32::MIN as i128), Some(i32::MAX as i128))),
+        )
+        .or_else(|| named("unsignedInt", Int(&(Some(0), Some(u32::MAX as i128))))),
+        b"rt" => named(
+            "short",
+            Int(&(Some(i16::MIN as i128), Some(i16::MAX as i128))),
+        )
+        .or_else(|| named("unsignedShort", Int(&(Some(0), Some(u16::MAX as i128))))),
+        b"te" => named("byte", Int(&(Some(i8::MIN as i128), Some(i8::MAX as i128))))
+            .or_else(|| named("unsignedByte", Int(&(Some(0), Some(u8::MAX as i128))))),
+        b"al" => named("decimal", Decimal),
+        b"at" => named("float", Float),
+        b"le" => named("double", Double),
+        _ => None,
+    }
+}
+
 /// The numeric kind of a datatype IRI, or `None` for a non-numeric one.
 fn numeric_kind(datatype: &str) -> Option<NumKind> {
-    let local = datatype.strip_prefix(XSD)?;
-    NUMERIC_TYPES
-        .iter()
-        .find(|(name, _)| *name == local)
-        .map(|(_, kind)| *kind)
+    let (namespace, kind) = strip_numeric_local(datatype)?;
+    (namespace == XSD).then_some(kind)
 }
 
 /// A lexical form read under a numeric datatype.
@@ -140,12 +162,8 @@ enum Parsed {
 /// Read an XSD numeric lexical form of `kind` into the model.
 fn parse_number(lexical: &str, kind: NumKind) -> Parsed {
     match kind {
-        NumKind::Int(lo, hi) => match parse_integer(lexical) {
-            Parsed::Value(Num::Int(v))
-                if lo.is_some_and(|lo| v < lo) || hi.is_some_and(|hi| v > hi) =>
-            {
-                Parsed::Unheld
-            }
+        NumKind::Int(..) => match parse_integer(lexical) {
+            Parsed::Value(Num::Int(v)) if !kind.holds(v) => Parsed::Unheld,
             parsed => parsed,
         },
         NumKind::Decimal => parse_decimal(lexical),
@@ -265,6 +283,17 @@ const POW10_F64: [f64; MAX_DECIDED_SCALE as usize + 1] = [
     1e17, 1e18,
 ];
 
+/// 10^0 to 10^18, each within 64 bits.
+const POW10: [i64; MAX_DECIDED_SCALE as usize + 1] = {
+    let mut pow = [1; MAX_DECIDED_SCALE as usize + 1];
+    let mut i = 1;
+    while i < pow.len() {
+        pow[i] = pow[i - 1] * 10;
+        i += 1;
+    }
+    pow
+};
+
 impl Num {
     fn is_finite(self) -> bool {
         match self {
@@ -291,6 +320,20 @@ impl Num {
             }
             Num::Float(_) | Num::Double(_) => true,
         }
+    }
+
+    /// A decided integer or decimal as Oxigraph holds a decimal, an `i128`
+    /// multiple of 10^-18, in which any two compare exactly; `None` for a
+    /// float, and past the decided range. The decided integers and decimals
+    /// are exactly those with this form.
+    fn fixed(self) -> Option<i128> {
+        let (mantissa, scale) = match self {
+            Num::Int(i) => (i128::from(i64::try_from(i).ok()?), 0),
+            Num::Dec { mantissa, scale } => (mantissa, scale),
+            Num::Float(_) | Num::Double(_) => return None,
+        };
+        let unit = POW10.get(MAX_DECIDED_SCALE.checked_sub(scale)? as usize)?;
+        mantissa.checked_mul(i128::from(*unit))
     }
 
     /// An integer or a decimal as `(mantissa, scale)`.
@@ -429,10 +472,16 @@ fn operand(lit: &LiteralView<'_>) -> Operand {
     let Some(lexical) = lit.lexical() else {
         return Operand::Undecided;
     };
-    match parse_number(&lexical, kind) {
-        Parsed::Value(value) if value.decided() => Operand::Number(value),
-        Parsed::Value(_) | Parsed::Unheld => Operand::Undecided,
-        Parsed::IllTyped => Operand::NoValue,
+    parse_number(&lexical, kind).into()
+}
+
+impl From<Parsed> for Operand {
+    fn from(parsed: Parsed) -> Self {
+        match parsed {
+            Parsed::Value(value) if value.decided() => Operand::Number(value),
+            Parsed::Value(_) | Parsed::Unheld => Operand::Undecided,
+            Parsed::IllTyped => Operand::NoValue,
+        }
     }
 }
 
@@ -451,10 +500,13 @@ impl Number {
         } else if arg.contains('.') {
             (Cow::Borrowed(arg), NumKind::Decimal)
         } else {
-            (Cow::Borrowed(arg), NumKind::Int(None, None))
+            (Cow::Borrowed(arg), INTEGER)
         };
         match parse_number(&lexical, kind) {
-            Parsed::Value(value) => Some(Self { value }),
+            Parsed::Value(value) => Some(Self {
+                value,
+                fixed: value.fixed(),
+            }),
             Parsed::Unheld | Parsed::IllTyped => None,
         }
     }
@@ -486,7 +538,36 @@ impl Number {
 
     /// `lit <op> self` under SPARQL 1.1.
     pub(super) fn compare(&self, op: NumOp, lit: &LiteralView<'_>) -> Verdict {
-        match operand(lit) {
+        self.verdict(op, operand(lit))
+    }
+
+    /// [`compare`](Self::compare) on the spelling of an XSD numeric literal,
+    /// `"LEX"^^<xsd:T>`, read without the literal parser: the datatype once,
+    /// from the spelling's end ([`split_numeric`]). An integer type's or
+    /// `xsd:decimal`'s numeral of up to [`FAST_DIGITS`] digits meets a
+    /// constant with a [fixed](Num::fixed) form exactly, in 64 bits
+    /// ([`fixed_numeral`]); any other lexical form is parsed and compared as
+    /// `compare` does. `None` for any other spelling, and for a lexical form
+    /// outside `T`'s grammar, which an escape may decode into one: `compare`
+    /// reads both.
+    pub(super) fn compare_spelling(&self, op: NumOp, spelling: &str) -> Option<Verdict> {
+        let (lexical, kind) = split_numeric(spelling)?;
+        if let Some(constant) = self.fixed
+            && let Some(value) = fixed_numeral(lexical, kind)
+        {
+            return Some(op.apply(value.cmp(&constant)));
+        }
+        match parse_number(lexical, kind) {
+            Parsed::IllTyped => None,
+            // Within the grammar, `LEX` holds no escape: it is the lexical
+            // form `compare` reads.
+            parsed => Some(self.verdict(op, parsed.into())),
+        }
+    }
+
+    /// `operand <op> self` under SPARQL 1.1.
+    fn verdict(&self, op: NumOp, operand: Operand) -> Verdict {
+        match operand {
             Operand::Number(value) => match compare_nums(value, self.value) {
                 // Where the engines' roundings part, a verdict both give.
                 Some([p, q]) if op.apply(p) == op.apply(q) => op.apply(p),
@@ -506,9 +587,197 @@ impl Number {
     }
 }
 
+/// The spelling of an XSD numeric literal, `"LEX"^^<xsd:T>`, split from its
+/// end: `LEX` as written, escapes undecoded, and `T`'s kind. The datatype is
+/// read in a step or two, however long `LEX` is: `xsd:integer`, the datatype
+/// of a bare integer in Turtle and SPARQL, by its whole local name first, and
+/// any other by [`strip_numeric_local`]. `None` for any other spelling: a
+/// literal without a datatype, another datatype, or one spelled with escapes.
+fn split_numeric(spelling: &str) -> Option<(&str, NumKind)> {
+    let body = spelling.strip_prefix('"')?.strip_suffix('>')?;
+    let (namespaced, kind) = match body.strip_suffix("integer") {
+        Some(namespaced) => (namespaced, INTEGER),
+        None => strip_numeric_local(body)?,
+    };
+    let lexical = namespaced.strip_suffix(XSD)?.strip_suffix("\"^^<")?;
+    Some((lexical, kind))
+}
+
+/// The [fixed](Num::fixed) form of an integer type's or `xsd:decimal`'s
+/// lexical form, read in 64 bits: an integer type's `[+-]?[0-9]+` within the
+/// type's bounds, or a decimal's `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)`, of 1
+/// to [`FAST_DIGITS`] digits. Every such value is decided. `None` for any
+/// other lexical form or kind, which [`parse_number`] reads.
+fn fixed_numeral(lexical: &str, kind: NumKind) -> Option<i128> {
+    let point_allowed = match kind {
+        NumKind::Int(..) => false,
+        NumKind::Decimal => true,
+        NumKind::Float | NumKind::Double => return None,
+    };
+    let (neg, body) = split_sign(lexical);
+    if body.len() > FAST_DIGITS + usize::from(point_allowed) {
+        return None;
+    }
+    let mut magnitude = 0i64;
+    let mut point = None;
+    for (at, &byte) in body.as_bytes().iter().enumerate() {
+        let digit = i64::from(byte) - i64::from(b'0');
+        if (0..10).contains(&digit) {
+            // A decimal's 19th digit, without a point, wraps: it is refused
+            // below.
+            magnitude = magnitude.wrapping_mul(10).wrapping_add(digit);
+        } else if byte == b'.' && point_allowed && point.is_none() {
+            point = Some(at);
+        } else {
+            return None;
+        }
+    }
+    let digits = body.len() - usize::from(point.is_some());
+    if !(1..=FAST_DIGITS).contains(&digits) {
+        return None;
+    }
+    let value = if neg { -magnitude } else { magnitude };
+    if !kind.holds(value.into()) {
+        return None;
+    }
+    // A numeral without a point is an integer, in units of 1.
+    let unit = match point {
+        None => POW10[MAX_DECIDED_SCALE as usize],
+        Some(at) => POW10[MAX_DECIDED_SCALE as usize - (body.len() - at - 1)],
+    };
+    Some(i128::from(value) * i128::from(unit))
+}
+
+/// The most digits [`fixed_numeral`] reads: 18 are within 64 bits
+/// (10^18 < 2^63), and a scale of at most 18 is one a decided decimal has
+/// ([`MAX_DECIDED_SCALE`]).
+const FAST_DIGITS: usize = 18;
+
 #[cfg(test)]
 mod tests {
-    use super::halfway_between_floats;
+    use super::{INTEGER, Num, NumKind, XSD, halfway_between_floats, numeric_kind};
+
+    /// Each numeric XSD datatype is read from its whole IRI, and no other
+    /// IRI is: not its local name in another namespace, within a longer local
+    /// name or capitalized, and no other XSD datatype.
+    #[test]
+    fn numeric_kinds_are_read_from_the_whole_iri() {
+        use NumKind::{Decimal, Double, Float, Int};
+        let kinds = [
+            ("integer", INTEGER),
+            ("nonPositiveInteger", Int(&(None, Some(0)))),
+            ("negativeInteger", Int(&(None, Some(-1)))),
+            ("nonNegativeInteger", Int(&(Some(0), None))),
+            ("positiveInteger", Int(&(Some(1), None))),
+            (
+                "long",
+                Int(&(
+                    Some(-9_223_372_036_854_775_808),
+                    Some(9_223_372_036_854_775_807),
+                )),
+            ),
+            ("int", Int(&(Some(-2_147_483_648), Some(2_147_483_647)))),
+            ("short", Int(&(Some(-32_768), Some(32_767)))),
+            ("byte", Int(&(Some(-128), Some(127)))),
+            (
+                "unsignedLong",
+                Int(&(Some(0), Some(18_446_744_073_709_551_615))),
+            ),
+            ("unsignedInt", Int(&(Some(0), Some(4_294_967_295)))),
+            ("unsignedShort", Int(&(Some(0), Some(65_535)))),
+            ("unsignedByte", Int(&(Some(0), Some(255)))),
+            ("decimal", Decimal),
+            ("float", Float),
+            ("double", Double),
+        ];
+        for (local, kind) in kinds {
+            assert_eq!(
+                numeric_kind(&format!("{XSD}{local}")),
+                Some(kind),
+                "{local}"
+            );
+            let capitalized = local[..1].to_uppercase() + &local[1..];
+            for other in [
+                format!("http://example.org/ns#{local}"),
+                format!("{XSD}x{local}"),
+                format!("{XSD}{local}s"),
+                format!("{XSD}{capitalized}"),
+                local.to_owned(),
+            ] {
+                assert_eq!(numeric_kind(&other), None, "{other}");
+            }
+        }
+        for local in [
+            "", "dateTime", "date", "string", "boolean", "gYear", "anyURI",
+        ] {
+            assert_eq!(numeric_kind(&format!("{XSD}{local}")), None, "{local}");
+        }
+        assert_eq!(numeric_kind(""), None);
+    }
+
+    /// The integers within 64 bits and the decimals in units of 10^-18 within
+    /// `i128` have a fixed form, as `decided` has them, and no others.
+    #[test]
+    fn fixed_forms_are_the_decided_integers_and_decimals() {
+        let e18 = 10i128.pow(18);
+        let widest = i128::MAX / e18;
+        for (value, fixed) in [
+            (Num::Int(-3), Some(-3 * e18)),
+            (Num::Int(i64::MAX.into()), Some(i128::from(i64::MAX) * e18)),
+            (Num::Int(i64::MIN.into()), Some(i128::from(i64::MIN) * e18)),
+            (Num::Int(i128::from(i64::MAX) + 1), None),
+            (Num::Int(i128::from(i64::MIN) - 1), None),
+            (
+                Num::Dec {
+                    mantissa: 15,
+                    scale: 1,
+                },
+                Some(15 * e18 / 10),
+            ),
+            (
+                Num::Dec {
+                    mantissa: -1,
+                    scale: 18,
+                },
+                Some(-1),
+            ),
+            (
+                Num::Dec {
+                    mantissa: 1,
+                    scale: 19,
+                },
+                None,
+            ),
+            (
+                Num::Dec {
+                    mantissa: widest,
+                    scale: 0,
+                },
+                Some(widest * e18),
+            ),
+            (
+                Num::Dec {
+                    mantissa: -widest - 1,
+                    scale: 0,
+                },
+                None,
+            ),
+            (
+                Num::Dec {
+                    mantissa: (widest + 1) * 10 - 1,
+                    scale: 1,
+                },
+                None,
+            ),
+            (Num::Double(1.5), None),
+            (Num::Float(1.5), None),
+        ] {
+            assert_eq!(value.fixed(), fixed, "{value:?}");
+            if let Num::Int(_) | Num::Dec { .. } = value {
+                assert_eq!(fixed.is_some(), value.decided(), "{value:?}");
+            }
+        }
+    }
 
     /// A double halfway between two adjacent floats is one on either side of
     /// a binade's edge, where the gap between floats halves, and of zero; a

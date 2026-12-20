@@ -20,7 +20,7 @@ use vortex_session::VortexSession;
 /// `u64` literal, and not while `VORTEX_RDF_ZONES=0` ([`zones_switch`]).
 /// A located run and the in-memory residual apply the same records
 /// themselves, decoded once
-/// ([`ColumnZones::eq_holds`](crate::zone_stats::zone_map::ColumnZones::eq_holds)).
+/// ([`ColumnZones::holds`](crate::zone_stats::zone_map::ColumnZones::holds)).
 #[derive(Debug)]
 pub(crate) struct ValueCountsFalsifier;
 

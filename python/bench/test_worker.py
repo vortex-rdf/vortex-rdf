@@ -276,8 +276,7 @@ def test_only_memory_workers_run_with_the_malloc_allocator(monkeypatch):
     assert "PYTHONMALLOC" not in run.worker_env("vortex", "query")
     monkeypatch.setenv("PYTHONMALLOC", "pymalloc")
     monkeypatch.setenv("PYTHONTRACEMALLOC", "1")
-    for role in ("query", "mutate"):
-        assert "PYTHONMALLOC" not in run.worker_env("vortex", role)
+    assert "PYTHONMALLOC" not in run.worker_env("vortex", "query")
     memory = run.worker_env("vortex", "memory")
     assert memory["PYTHONMALLOC"] == "malloc"
     assert "PYTHONTRACEMALLOC" not in memory

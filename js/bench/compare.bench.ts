@@ -7,7 +7,7 @@
 // which write pkg/bench, bench/hdt-pkg and bench/oxigraph-pkg; `scripts/refresh.sh
 // --only js` runs all three and writes the HDT file the hdt adapter opens):
 //   npm run bench                         # full run (1,048,576 triples by default)
-//   BENCH_DIM=25 MUT_BATCH=2000 npm run bench   # quick local check (25³ rows)
+//   BENCH_DIM=25 npm run bench            # quick local check (25³ rows)
 //
 // The dataset is synthetic but realistic in the dimension that matters for a store
 // comparison: distinct terms scale with rows (ten triples per subject, a small closed
@@ -37,8 +37,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import {
-    ADAPTERS, MUT_ADAPTERS, N_TRIPLES, GRAPHS, MUT_BATCH,
-    QUERY_OPTS, HEAVY_OPTS, FULL_SCAN_OPTS, moduli, unsupportedRow,
+    ADAPTERS, N_TRIPLES, GRAPHS,
+    QUERY_OPTS, HEAVY_OPTS, FULL_SCAN_OPTS, moduli,
     type Obtained, type Row, type WorkerOutput,
 } from './shared.js';
 import {
@@ -64,7 +64,7 @@ const MEMORY_RUNS = Number(process.env.BENCH_MEMORY_RUNS ?? 3);
 /** One entry of the results file's `memory` list. */
 type MemoryRow =
     | {
-        slug: string; label: string; role: 'query' | 'mutate';
+        slug: string; label: string; role: 'query';
         /** The timed run's whole-process high-water mark, which the page's
          *  memory-pressure note reads, and its peak table when the file has
          *  no memory runs. */
@@ -79,7 +79,7 @@ type MemoryRow =
         runs: JsMemoryRun[];
     };
 
-type Role = 'query' | 'querycold' | 'fullscan' | 'mutate' | 'memory';
+type Role = 'query' | 'querycold' | 'fullscan' | 'memory';
 
 /** One adapter, one role, one process. A worker that cannot finish is skipped:
  *  the remaining adapters still run and still produce their rows. The caller
@@ -198,11 +198,6 @@ async function main(): Promise<void> {
         mergeMatched(a.label, out);
     });
 
-    runRole(MUT_ADAPTERS, 'mutate', (a, out) => {
-        memory.push({ slug: a.slug, label: a.label, role: 'mutate', peakRssMb: out.peakRssMb });
-        console.log(`[${a.label}] peak RSS: ${out.peakRssMb ?? 'unknown'} MB`);
-    });
-
     // The memory runs: MEMORY_RUNS fresh processes per adapter, each measuring
     // the store alone (see runMemory in compare.worker.ts). An adapter's runs
     // stop at its first failed worker, and at its first run whose counts
@@ -258,16 +253,6 @@ async function main(): Promise<void> {
         }
     }
 
-    // A library whose model rules mutation out entirely (hdt: the file is
-    // immutable once built) is not in MUT_ADAPTERS, but its cells should still
-    // say why, so they read as unsupported, not as benchmarks nobody ran.
-    for (const a of ADAPTERS) {
-        if (!a.mutationUnsupported) continue;
-        for (const id of ['add', 'add_batch', 'delete']) {
-            results.push(unsupportedRow(`${id}::${a.slug}`, a.mutationUnsupported));
-        }
-    }
-
     const config = {
         triplesCount: N_TRIPLES,
         // Term cardinality is an explicit property of the dataset, and
@@ -276,7 +261,6 @@ async function main(): Promise<void> {
         cardinality: SHAPE,
         matchedRows: matched,
         countWarnings,
-        mutBatch: MUT_BATCH,
         queryIterations: QUERY_OPTS.iterations,
         heavyIterations: HEAVY_OPTS.iterations,
         fullScanIterations: FULL_SCAN_OPTS.iterations,
@@ -310,8 +294,8 @@ function provenance(oxigraphVersion: string): string {
     return (
         `Measured ${measured} · node ${process.version} · ${cpu}, ${cpus().length} threads · ` +
         `${N_TRIPLES.toLocaleString()} quads over ${SHAPE.nGraph} named graphs ` +
-        `(${SHAPE.terms.toLocaleString()} terms; hdt reads their triples projection), ` +
-        `MUT_BATCH=${MUT_BATCH.toLocaleString()} · tinybench ${depVersion('tinybench')}, wall-clock · ` +
+        `(${SHAPE.terms.toLocaleString()} terms; hdt reads their triples projection) · ` +
+        `tinybench ${depVersion('tinybench')}, wall-clock · ` +
         `vortex-rdf-store ${require('../package.json').version}, rdf-stores ${depVersion('rdf-stores')}, oxigraph ${oxigraphVersion} (built from source), hdt 0.8 (wasm, read-only) · ` +
         `one adapter per process, isolated`
     );

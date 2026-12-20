@@ -162,8 +162,10 @@ impl NumOp {
 }
 
 /// A single-variable term predicate, parsed from `(kind, arg)` and, for the
-/// string kinds, [`TextOptions`].
+/// string kinds, [`TextOptions`]. New kinds may come in a minor release, so a
+/// `match` on it needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TermPredicate {
     /// `isLITERAL(?x)`.
     IsLiteral,
@@ -196,7 +198,49 @@ pub enum TermPredicate {
     /// (and `regex`), read on the term's text under the [`TextOptions`] it
     /// was parsed with.
     Text(TextPredicate),
+    /// The conjunction of its members, `A && B && …` in SPARQL's
+    /// three-valued logic: false when a member is false, else undecided
+    /// when a member is, else true (the empty conjunction holds on every
+    /// term). A range such as `?x > 5 && ?x < 10` as one predicate, which
+    /// [`filter_codes`](crate::DictSnapshot::filter_codes) answers reading
+    /// each candidate once, where a call per member reads again the
+    /// candidates the first passes. Built, never parsed.
+    All(Vec<TermPredicate>),
 }
+
+/// A `match` on a `TermPredicate` outside this crate needs a wildcard arm,
+/// so that a new kind of predicate is not a breaking change. With one, a
+/// match naming every kind compiles:
+///
+/// ```
+/// use vortex_rdf_core::TermPredicate::{self, *};
+///
+/// fn every_kind(predicate: &TermPredicate) {
+///     match predicate {
+///         IsLiteral | IsIri | IsBlank => {}
+///         Datatype(..) | Lang(..) | LangMatches(..) => {}
+///         Num(..) | Text(..) | All(..) => {}
+///         _ => {}
+///     }
+/// }
+/// ```
+///
+/// and without, it does not. A stable rustdoc does not check the error code,
+/// so the example above is what shows the patterns themselves compile.
+///
+/// ```compile_fail,E0004
+/// use vortex_rdf_core::TermPredicate::{self, *};
+///
+/// fn every_kind(predicate: &TermPredicate) {
+///     match predicate {
+///         IsLiteral | IsIri | IsBlank => {}
+///         Datatype(..) | Lang(..) | LangMatches(..) => {}
+///         Num(..) | Text(..) | All(..) => {}
+///     }
+/// }
+/// ```
+#[cfg(doctest)]
+struct TermPredicateIsNonExhaustive;
 
 /// `f` on the literal `spelling` parses to; `False` for a spelling of
 /// another kind (a type error), `Unknown` for a literal that does not parse.
@@ -334,9 +378,22 @@ impl TermPredicate {
                         _ => Verdict::False,
                     };
                 }
-                on_literal(kind, spelling, |lit| number.compare(*op, lit))
+                number
+                    .compare_spelling(*op, spelling)
+                    .unwrap_or_else(|| on_literal(kind, spelling, |lit| number.compare(*op, lit)))
             }
             TermPredicate::Text(text) => text.eval(spelling, kind, scratch),
+            TermPredicate::All(members) => {
+                let mut verdict = Verdict::True;
+                for member in members {
+                    match member.eval_with(spelling, scratch) {
+                        Verdict::False => return Verdict::False,
+                        Verdict::Unknown => verdict = Verdict::Unknown,
+                        Verdict::True => {}
+                    }
+                }
+                verdict
+            }
         }
     }
 
@@ -346,6 +403,20 @@ impl TermPredicate {
     pub(crate) fn kind_verdict(&self, kind: Kind) -> Option<Verdict> {
         match (self, kind) {
             (_, Kind::Other) => Some(Verdict::Unknown),
+            // A member failing the kind fails the conjunction; otherwise
+            // the spelling decides it when it decides a member.
+            (TermPredicate::All(members), kind) => {
+                let mut verdict = Some(Verdict::True);
+                for member in members {
+                    match member.kind_verdict(kind) {
+                        Some(Verdict::False) => return Some(Verdict::False),
+                        Some(Verdict::Unknown) => verdict = verdict.and(Some(Verdict::Unknown)),
+                        Some(Verdict::True) => {}
+                        None => verdict = None,
+                    }
+                }
+                verdict
+            }
             (TermPredicate::IsLiteral, kind) => Some(Verdict::from(kind == Kind::Literal)),
             (TermPredicate::IsIri, kind) => Some(Verdict::from(kind == Kind::Iri)),
             (TermPredicate::IsBlank, kind) => Some(Verdict::from(kind == Kind::Blank)),
@@ -367,9 +438,28 @@ impl TermPredicate {
         }
     }
 
+    /// [`Self::kind_verdict`] of each code's kind, read off `kinds`. The
+    /// four kinds' verdicts are taken once: a verdict depends on the kind
+    /// alone, so a call over many candidates asks the predicate (and a
+    /// conjunction each member) once per kind, not once per candidate.
+    pub(crate) fn code_kind_verdicts<'k>(
+        &self,
+        kinds: &'k KindRanges,
+    ) -> impl Fn(TermCode) -> Option<Verdict> + use<'k> {
+        let [literal, iri, blank, other] = [Kind::Literal, Kind::Iri, Kind::Blank, Kind::Other]
+            .map(|kind| self.kind_verdict(kind));
+        move |code| match kinds.kind_of_code(code) {
+            Kind::Literal => literal,
+            Kind::Iri => iri,
+            Kind::Blank => blank,
+            Kind::Other => other,
+        }
+    }
+
     /// The prefix an IRI's `STR()` text must start with to pass, when that
     /// is the whole test ([`TextPredicate::iri_prefix`]); `None` for any
-    /// other predicate.
+    /// other predicate, a conjunction included, whose other members may
+    /// fail an IRI the prefix passes.
     pub(super) fn iri_prefix(&self) -> Option<&str> {
         match self {
             TermPredicate::Text(text) => text.iri_prefix(),
@@ -380,7 +470,9 @@ impl TermPredicate {
     /// The `(kind, arg)` pair [`Display`](fmt::Display) prints. The kind
     /// and numeric predicates print a pair `parse` accepts back; a string
     /// kind's `arg` also names its options (` [lower]`, ` [upper]`,
-    /// ` [str]`) and quotes its constant for reading, not for parsing.
+    /// ` [str]`) and quotes its constant for reading, not for parsing; a
+    /// conjunction prints `all` and its members, which `parse` does not
+    /// read.
     fn canonical(&self) -> (&'static str, String) {
         match self {
             TermPredicate::IsLiteral => ("is_literal", String::new()),
@@ -391,6 +483,10 @@ impl TermPredicate {
             TermPredicate::LangMatches(range) => ("lang_matches", range.clone()),
             TermPredicate::Num(op, number) => (op.kind(), number.canonical()),
             TermPredicate::Text(text) => text.canonical(),
+            TermPredicate::All(members) => {
+                let members: Vec<String> = members.iter().map(ToString::to_string).collect();
+                ("all", members.join(", "))
+            }
         }
     }
 }

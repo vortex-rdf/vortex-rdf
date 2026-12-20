@@ -5,8 +5,7 @@ import { Quad, Term, Stream } from '@rdfjs/types';
  * - 'default': all four terms stored as N-Triples strings.
  * - 'typed-object': the object is split into kind/value/datatype/language columns.
  * - 'dictionary': every term is replaced by a code (a u64, handed to JS as a
- *   number) into a global sorted term dictionary. Added quads live in an in-memory string tail until the store
- *   is serialized or compacted.
+ *   number) into a global sorted term dictionary.
  *
  * These kebab-case names are the canonical vocabulary shared by every
  * vortex-rdf frontend; `layout()` reports them.
@@ -85,9 +84,11 @@ export type CodeKeep = {
  * `matchCodes`, `matchCodeChunks`) narrows its match: `keep` first, then a
  * window of the kept rows. A window that cuts rows takes them in the
  * match's order: a `secondary-by-copy` index's for a pattern it serves, else
- * base row order. A `limit` that cannot cut a row (no `offset`, and at least
- * the match's row count, or a bound on it, known without reading) leaves the
- * match as it is, read in the order the read without a limit reads it. A
+ * base row order, as for a set of subjects kept of such a pattern that the
+ * store locates in its base. A `limit` that cannot cut a row (no `offset`,
+ * and at least the match's row count, or a bound on it, known without
+ * reading) leaves the match as it is, read in the order the read without a
+ * limit reads it. A
  * value of the wrong type or an unknown key throws a `TypeError`, a number
  * outside its range a `RangeError`.
  */
@@ -165,7 +166,7 @@ export type Probe =
  * The read family — `match`, `getQuads`, `countQuads`, `countQuadsMany`,
  * `matchCodes`, `matchCodeChunks`, `matchCodesMany`, `size` and `has` — is
  * synchronous: no read path performs I/O, so there is nothing to await. The
- * builders, mutations and serializers return promises.
+ * builders and serializers return promises. A store never changes once built.
  *
  * A pattern position (`PatternTerm`) is a wildcard when it is
  * `null`/`undefined` or an RDF/JS `Variable` term; a number is the code of the
@@ -174,21 +175,21 @@ export type Probe =
  * lacks), matches nothing; a bare string is read as a NamedNode IRI; any other
  * value that is not a valid term of that position's kind throws
  * `Invalid <position> term`.
- * A code needs code-addressable rows (Dictionary layout, no pending appends):
- * on a store without them a read with one throws, `match`'s stream errors,
+ * A code needs code-addressable rows (the Dictionary layout): on a store
+ * without them a read with one throws, `match`'s stream errors,
  * and the code reads (`matchCodes`, `matchCodeChunks`, `matchCodesMany`)
  * answer `null` as always.
  *
- * A quad given to `has`, `addQuad`, `addQuads`, `deleteQuad` or `fromQuads`
- * holds RDF/JS term objects only: a bare string is a NamedNode in a pattern,
- * never in a quad. All five validate a quad's terms by one rule, and a quad is
+ * A quad given to `has` or `fromQuads` holds RDF/JS term objects only: a
+ * bare string is a NamedNode in a pattern, never in a quad. Both validate a
+ * quad's terms by one rule, and a quad is
  * malformed (`Invalid quad object`) when a term is not of its position's kind
  * or its IRI, blank-node label, language tag or datatype IRI is invalid. A
  * literal is language-tagged when its `language` is non-empty, else typed when
  * its `datatype.value` is, else simple. A literal's `datatype`, when present,
  * is a NamedNode object: a non-object such as a bare IRI string is malformed,
  * in a quad and in a pattern alike. An absent graph is the default graph.
- * `addQuads` and `fromQuads` name a malformed quad by its index in the array
+ * `fromQuads` names a malformed quad by its index in the array
  * (`Invalid quad object at index 70000`), or by its position in a stream.
  */
 export class VortexRdfStore {
@@ -199,7 +200,6 @@ export class VortexRdfStore {
      * it matches nothing and `encode`'s answer can be bound as it is.
      */
     static readonly ABSENT: number;
-    static empty(): VortexRdfStore;
     /**
      * Open the exchange format `toBytes` writes. Trusts its input as any
      * `.vortex` reader does: stored terms are taken as UTF-8 and their
@@ -228,16 +228,8 @@ export class VortexRdfStore {
     indexes(): IndexType[];
     /** Number of quads in the store. */
     size(): number;
-    /** Whether the quad is in the store. Throws on a malformed quad object (addQuad/deleteQuad reject it). */
+    /** Whether the quad is in the store. Throws on a malformed quad object. */
     has(quad: Quad): boolean;
-    /** Add one quad in place (a quad already present is ignored, per RDF/JS). */
-    addQuad(quad: Quad): Promise<void>;
-    /**
-     * Add many quads in one call: the batch is built into one column set and
-     * stored as one value. Use it for bulk inserts instead of repeated addQuad.
-     */
-    addQuads(quads: Quad[]): Promise<void>;
-    deleteQuad(quad: Quad): Promise<void>;
     /**
      * Stream the quads matching a pattern (the RDF/JS `Source.match` contract).
      * Pass `null`/`undefined` for a variable position. Returns **synchronously**
@@ -247,9 +239,8 @@ export class VortexRdfStore {
      * incremental: it hands the match out 8,192 rows at a time, in `getQuads`'
      * order, the next chunk only once the last one's quads are taken (by
      * `data` events, `read()` or `for await`), from the store as it was when
-     * `match` was called; each chunk is read when it is handed out, but for a
-     * Dictionary store with pending appends, whose match is read whole at the
-     * first. `options` narrow the match (`ReadOptions`). A read that fails is
+     * `match` was called; each chunk is read when it is handed out.
+     * `options` narrow the match (`ReadOptions`). A read that fails is
      * the stream's `error` event; leaving a `for await` early releases the
      * stream. `end` arrives once the quads are
      * consumed, through `data` events, `read()` or `for await`, so a stream
@@ -289,7 +280,7 @@ export class VortexRdfStore {
      * materialized. Codes are u64 and every one is an exact integer number;
      * a code past `Number.MAX_SAFE_INTEGER` (2^53 - 1) throws rather than
      * rounding. `null` unless the store's rows are code-addressable
-     * (Dictionary layout, no pending appends); decode codes through
+     * (Dictionary layout); decode codes through
      * `termDict()`. `options` narrow the match (`ReadOptions`). An invalid
      * pattern position or option throws whether or not the rows are
      * code-addressable.
@@ -328,9 +319,9 @@ export class VortexRdfStore {
     /**
      * Low-level. An immutable handle on this store's term dictionary — the one
      * door to code↔term translation. `undefined` unless the store's rows are
-     * code-addressable (Dictionary layout, no pending appends). The handle
-     * keeps decoding correctly after the store is mutated or freed: it
-     * retains the dictionary its codes address.
+     * code-addressable (Dictionary layout). The handle keeps decoding
+     * correctly after the store is freed: it retains the dictionary its codes
+     * address.
      */
     termDict(): TermDict | undefined;
     /** Serialize to Vortex file bytes; read back with `VortexRdfStore.fromBytes` or write to disk as a `.vortex` file. */

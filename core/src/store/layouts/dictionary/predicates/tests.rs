@@ -655,6 +655,258 @@ fn lexical_forms_are_read_unescaped() {
     );
 }
 
+/// The XSD integer types, each with its own bounds.
+const INTEGER_TYPES: [&str; 13] = [
+    "integer",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "nonNegativeInteger",
+    "positiveInteger",
+    "long",
+    "int",
+    "short",
+    "byte",
+    "unsignedLong",
+    "unsignedInt",
+    "unsignedShort",
+    "unsignedByte",
+];
+
+/// The fast path reads `"LEX"^^<xsd:T>` for every numeric `T` without the
+/// literal parser, against any constant, wherever `LEX` is in `T`'s grammar
+/// (a float's special values included). It leaves the rest to the general
+/// path: a lexical form outside the grammar, which an escape may decode into
+/// one, another datatype, and a literal without one.
+#[test]
+fn numeric_spellings_take_the_fast_path() {
+    let eighteen = "9".repeat(18);
+    let taken = [
+        typed("+007", INT),
+        typed(&eighteen, INT),
+        // Past `i128`, and past an integer type's bounds: undecided.
+        typed(&"1".repeat(40), INT),
+        typed("256", &format!("{XSD}unsignedByte")),
+        typed("0", &format!("{XSD}positiveInteger")),
+        // The longest numeric local name.
+        typed("5", &format!("{XSD}nonNegativeInteger")),
+        typed("5.25", DEC),
+        typed("-.5", DEC),
+        typed("+5.", DEC),
+        typed(&format!("0.{eighteen}"), DEC),
+        typed("5", DBL),
+        typed("-1.5E-3", DBL),
+        typed("INF", DBL),
+        typed("NaN", FLT),
+    ];
+    let declined = [
+        typed("5.0", INT),
+        typed(".", DEC),
+        typed("1e2", DEC),
+        typed("\\u0035", INT),
+        typed(" 5", INT),
+        typed("", INT),
+        typed("-", INT),
+        typed("5", "http://example.org/ns#int"),
+        typed("5", "http://www.w3.org/2001/XMLSchema#\\u0069nteger"),
+        typed("5", "http://www.w3.org/2001/XMLSchema#x#integer"),
+        typed("5", &format!("{XSD}string")),
+        typed("5", &format!("http://example.org/{}", "é".repeat(10))),
+        "\"5\"".to_owned(),
+        "\"5\"@en".to_owned(),
+        "\">".to_owned(),
+    ];
+    for constant in ["5", "5.5", "5e0"] {
+        let number = Number::parse(constant).expect("numeric constant");
+        for spelling in &taken {
+            let verdict = number.compare_spelling(NumOp::Lt, spelling);
+            assert!(verdict.is_some(), "{spelling} {constant}");
+        }
+        for spelling in &declined {
+            let verdict = number.compare_spelling(NumOp::Lt, spelling);
+            assert_eq!(verdict, None, "{spelling} {constant}");
+        }
+    }
+}
+
+/// Spellings of every numeric datatype, of others and of none, against
+/// integer, decimal and double constants under every operator: the fast path
+/// answers exactly the numeric spellings whose lexical form is in their
+/// datatype's grammar, and as the general path does.
+#[test]
+fn the_fast_path_agrees_with_the_general_one() {
+    /// The narrowest XSD grammar a lexical form is in: the integer grammar
+    /// is within the decimal one, which is within the float one.
+    #[derive(Clone, Copy, PartialEq, PartialOrd)]
+    enum Grammar {
+        Integer,
+        Decimal,
+        Float,
+        Outside,
+    }
+    use Grammar::{Decimal, Float, Integer, Outside};
+    let lexicals = [
+        ("0", Integer),
+        ("+0", Integer),
+        ("-0", Integer),
+        ("5", Integer),
+        ("+5", Integer),
+        ("-3", Integer),
+        ("007", Integer),
+        ("-007", Integer),
+        ("4", Integer),
+        ("6", Integer),
+        ("-4", Integer),
+        ("-2", Integer),
+        ("1", Integer),
+        ("-1", Integer),
+        ("500", Integer),
+        ("501", Integer),
+        ("127", Integer),
+        ("128", Integer),
+        ("-128", Integer),
+        ("-129", Integer),
+        ("255", Integer),
+        ("256", Integer),
+        ("32767", Integer),
+        ("32768", Integer),
+        ("-32769", Integer),
+        ("65535", Integer),
+        ("65536", Integer),
+        ("2147483647", Integer),
+        ("2147483648", Integer),
+        ("-2147483649", Integer),
+        ("4294967295", Integer),
+        ("4294967296", Integer),
+        ("9007199254740993", Integer),
+        ("999999999999999999", Integer),
+        ("-999999999999999999", Integer),
+        ("1000000000000000000", Integer),
+        ("-1000000000000000000", Integer),
+        ("9223372036854775807", Integer),
+        ("-9223372036854775808", Integer),
+        ("9223372036854775808", Integer),
+        ("18446744073709551615", Integer),
+        ("18446744073709551616", Integer),
+        ("1180591620717411303424", Integer),
+        ("5.0", Decimal),
+        ("5.", Decimal),
+        (".5", Decimal),
+        ("-.5", Decimal),
+        ("+.5", Decimal),
+        ("-0.0", Decimal),
+        ("1.5", Decimal),
+        ("1.50", Decimal),
+        ("-0.25", Decimal),
+        ("500.5", Decimal),
+        ("500.50", Decimal),
+        ("500.49", Decimal),
+        ("-500.5", Decimal),
+        (".000000000000000001", Decimal),
+        ("-.000000000000000001", Decimal),
+        ("99999999.9999999999", Decimal),
+        ("0.000000000000000001", Decimal),
+        ("0.0000000000000000001", Decimal),
+        ("999999999999999999.0", Decimal),
+        ("99999999999999999999.5", Decimal),
+        ("999999999999999999999.5", Decimal),
+        ("1e2", Float),
+        ("5.0E0", Float),
+        ("-1.5E-3", Float),
+        ("1.5e+10", Float),
+        ("5.005E2", Float),
+        ("1E400", Float),
+        ("INF", Float),
+        ("-INF", Float),
+        ("inf", Float),
+        ("NaN", Float),
+        ("", Outside),
+        ("-", Outside),
+        ("+", Outside),
+        (".", Outside),
+        ("+-5", Outside),
+        ("5.5.5", Outside),
+        (" 5", Outside),
+        ("5 ", Outside),
+        ("1e", Outside),
+        (".e1", Outside),
+        ("\\u0035", Outside),
+        ("\u{ff15}", Outside),
+        ("0x5", Outside),
+        ("5\\\"^^<http://www.w3.org/2001/XMLSchema#integer>", Outside),
+    ];
+    let xsd_string = format!("{XSD}string");
+    let mut spellings: Vec<(String, bool)> = Vec::new();
+    for (lexical, grammar) in lexicals {
+        for local in INTEGER_TYPES {
+            spellings.push((typed(lexical, &format!("{XSD}{local}")), grammar <= Integer));
+        }
+        spellings.push((typed(lexical, DEC), grammar <= Decimal));
+        for datatype in [DBL, FLT] {
+            spellings.push((typed(lexical, datatype), grammar <= Float));
+        }
+        for datatype in [
+            xsd_string.as_str(),
+            "http://example.org/ns#integer",
+            "http://www.w3.org/2001/XMLSchema#\\u0069nteger",
+        ] {
+            spellings.push((typed(lexical, datatype), false));
+        }
+        spellings.push((format!("\"{lexical}\""), false));
+        spellings.push((format!("\"{lexical}\"@en"), false));
+    }
+    // Integer and decimal constants within and past the range Oxigraph
+    // holds as the spec does, and floats.
+    let constants = [
+        "0",
+        "5",
+        "-3",
+        "255",
+        "-129",
+        "2147483648",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "1000000000000000000",
+        "999999999999999999",
+        "1.5",
+        "-0.25",
+        "500.5",
+        "0.000000000000000001",
+        "99999999999999999999.5",
+        "\"127\"^^<http://www.w3.org/2001/XMLSchema#byte>",
+        "\"5.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+        "1e2",
+        "1.5E0",
+        "\"5\"^^<http://www.w3.org/2001/XMLSchema#float>",
+        "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+        "9223372036854775808",
+        "1180591620717411303424",
+        "0.0000000000000000001",
+        "999999999999999999999.5",
+    ];
+    let ops = [
+        NumOp::Lt,
+        NumOp::Le,
+        NumOp::Gt,
+        NumOp::Ge,
+        NumOp::Eq,
+        NumOp::Ne,
+    ];
+    for constant in constants {
+        let number = Number::parse(constant).expect("numeric constant");
+        for op in ops {
+            for (spelling, read) in &spellings {
+                let fast = number.compare_spelling(op, spelling);
+                assert_eq!(fast.is_some(), *read, "taken: {spelling} {op:?} {constant}");
+                if let Some(fast) = fast {
+                    let general =
+                        on_literal(Kind::Literal, spelling, |lit| number.compare(op, lit));
+                    assert_eq!(fast, general, "{spelling} {op:?} {constant}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn kind_verdicts_agree_with_eval() {
     let kinds = KindRanges {
@@ -871,6 +1123,196 @@ fn as_str_kind_verdicts_agree_with_eval() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// The members the conjunction tests combine: numeric comparisons (one
+/// passing IRIs, the others failing them), a kind, a language tag, a
+/// datatype and a regex outside the decided subset.
+fn conjunction_members() -> Vec<TermPredicate> {
+    vec![
+        p("num_lt", "10"),
+        p("num_gt", "5"),
+        p("num_ne", "5"),
+        p("is_iri", ""),
+        p("lang", "en"),
+        p("datatype", INT),
+        p("regex", "(?=h)"),
+    ]
+}
+
+/// The three-valued conjunction of `verdicts`: false when one is, else
+/// undecided when one is, else true.
+fn conjunction(verdicts: impl IntoIterator<Item = Verdict>) -> Verdict {
+    verdicts
+        .into_iter()
+        .fold(Verdict::True, |acc, verdict| match (acc, verdict) {
+            (Verdict::False, _) | (_, Verdict::False) => Verdict::False,
+            (Verdict::Unknown, _) | (_, Verdict::Unknown) => Verdict::Unknown,
+            (Verdict::True, Verdict::True) => Verdict::True,
+        })
+}
+
+#[test]
+fn all_is_the_three_valued_conjunction() {
+    let members = conjunction_members();
+    let mut corpus: Vec<String> = ["3", "5", "7", "12", "99999999999999999999", "x"]
+        .iter()
+        .map(|lex| typed(lex, INT))
+        .collect();
+    corpus.extend([
+        typed("7.5", DEC),
+        "\"a\"".to_owned(),
+        "\"h\"@en".to_owned(),
+        "\"a\"@fr".to_owned(),
+        "<http://x>".to_owned(),
+        "_:b".to_owned(),
+        String::new(),
+    ]);
+    let mut seen = Vec::new();
+    for a in &members {
+        for b in &members {
+            let pair = TermPredicate::All(vec![a.clone(), b.clone()]);
+            for spelling in &corpus {
+                let got = pair.eval(spelling);
+                let want = conjunction([a.eval(spelling), b.eval(spelling)]);
+                assert_eq!(got, want, "{pair} on {spelling:?}");
+                if !seen.contains(&got) {
+                    seen.push(got);
+                }
+            }
+            for c in &members {
+                let flat = TermPredicate::All(vec![a.clone(), b.clone(), c.clone()]);
+                let nested = TermPredicate::All(vec![pair.clone(), c.clone()]);
+                for spelling in &corpus {
+                    let want = conjunction([a, b, c].map(|m| m.eval(spelling)));
+                    assert_eq!(flat.eval(spelling), want, "{flat} on {spelling:?}");
+                    assert_eq!(nested.eval(spelling), want, "{nested} on {spelling:?}");
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3, "the corpus reaches every verdict: {seen:?}");
+    // The empty conjunction holds on every term; no predicate speaks of the
+    // default graph's name.
+    let empty = TermPredicate::All(Vec::new());
+    for spelling in &corpus {
+        let want = if spelling.is_empty() {
+            Verdict::Unknown
+        } else {
+            Verdict::True
+        };
+        assert_eq!(empty.eval(spelling), want, "all() on {spelling:?}");
+    }
+}
+
+#[test]
+fn all_kind_verdicts_agree_with_eval() {
+    let kinds = KindRanges {
+        start: 0,
+        default_graph: Some(0),
+        literals: 1..3,
+        iris: 3..4,
+        blanks: 4..5,
+        len: 5,
+    };
+    let spellings = [
+        "",
+        "\"a\"",
+        "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "<http://x>",
+        "_:b",
+    ];
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    let prefix = TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap();
+    let mut members = conjunction_members();
+    members.extend([prefix.clone(), p("is_blank", "")]);
+    for a in &members {
+        for b in &members {
+            let pair = TermPredicate::All(vec![a.clone(), b.clone()]);
+            for (code, spelling) in spellings.iter().enumerate() {
+                if let Some(verdict) = pair.kind_verdict(kinds.kind_of_code(code as TermCode)) {
+                    assert_eq!(verdict, pair.eval(spelling), "{pair} on {spelling}");
+                }
+            }
+        }
+    }
+    // A member failing a kind fails the conjunction there; members all
+    // decided by the kind decide it; any member reading the spelling reads
+    // it. A `STR()` prefix's code range decides no conjunction.
+    let all = |members: &[&TermPredicate]| {
+        TermPredicate::All(members.iter().map(|&m| m.clone()).collect())
+    };
+    let (num_lt, num_ne, is_iri) = (p("num_lt", "5"), p("num_ne", "5"), p("is_iri", ""));
+    for (conjunction, kind, want) in [
+        (
+            all(&[&is_iri, &num_lt]),
+            Kind::Literal,
+            Some(Verdict::False),
+        ),
+        (all(&[&num_ne, &is_iri]), Kind::Iri, Some(Verdict::True)),
+        (all(&[&num_ne, &num_lt]), Kind::Iri, Some(Verdict::False)),
+        (all(&[&is_iri, &prefix]), Kind::Iri, None),
+        (
+            all(&[&p("is_blank", ""), &prefix]),
+            Kind::Blank,
+            Some(Verdict::Unknown),
+        ),
+        (all(&[&num_lt]), Kind::Literal, None),
+        (all(&[]), Kind::Literal, Some(Verdict::True)),
+        (all(&[]), Kind::Other, Some(Verdict::Unknown)),
+    ] {
+        assert_eq!(
+            conjunction.kind_verdict(kind),
+            want,
+            "{conjunction} on {kind:?}"
+        );
+    }
+    assert_eq!(all(&[&prefix]).iri_prefix(), None);
+}
+
+#[test]
+fn all_displays_its_members() {
+    let pair = TermPredicate::All(vec![p("num_lt", "10"), p("is_iri", "")]);
+    assert_eq!(
+        pair.to_string(),
+        format!("all(num_lt(\"10\"^^<{INT}>), is_iri)")
+    );
+}
+
+#[test]
+fn code_kind_verdicts_are_each_codes_kind_verdict() {
+    // Every kind, the default graph's code and the gaps between the ranges.
+    let kinds = KindRanges {
+        start: 0,
+        default_graph: Some(0),
+        literals: 1..3,
+        iris: 4..6,
+        blanks: 7..8,
+        len: 9,
+    };
+    let as_str = TextOptions {
+        as_str: true,
+        ..TextOptions::default()
+    };
+    let mut predicates = conjunction_members();
+    predicates.extend([
+        TermPredicate::parse_with("str_prefix", "h", &as_str).unwrap(),
+        p("is_literal", ""),
+        p("is_blank", ""),
+    ]);
+    predicates.push(TermPredicate::All(predicates.clone()));
+    predicates.push(TermPredicate::All(vec![p("num_ne", "5"), p("lang", "en")]));
+    predicates.push(TermPredicate::All(vec![]));
+    for predicate in &predicates {
+        let verdict_of = predicate.code_kind_verdicts(&kinds);
+        for code in kinds.start..kinds.len {
+            let want = predicate.kind_verdict(kinds.kind_of_code(code));
+            assert_eq!(verdict_of(code), want, "{predicate} on code {code}");
         }
     }
 }

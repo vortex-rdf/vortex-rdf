@@ -27,11 +27,6 @@
 //!   never inside either measurement — it is its own benchmark (`open_file`).
 //! * **Decode/load (Group 3) and dictionary access (Group 4)** sweep only
 //!   the axis each path actually branches on.
-//! * **Mutate (Group 5)** sweeps a star of the same three axes, because an
-//!   append's presence check and a delete's pattern resolution both route
-//!   through `match_pattern` — and separates the three costs a mutation can
-//!   carry (accretion, tombstoning, and the compaction that folds a tail back
-//!   into the base) into cells of their own.
 //!
 //! Each group below documents its baseline and what it sweeps.
 //!
@@ -685,8 +680,12 @@ fn dict_decode_matched(bencher: divan::Bencher, residency: &DictResidency) {
 // The restrictions a query engine pushes below a pattern, on the Group 4
 // file (both dictionary residencies where the dictionary is what answers):
 // a `keep` applied inside a predicate-bound file view, a `LIMIT` window and
-// an `ASK` over the same filtered view, a term predicate partitioning the
-// dictionary, and a batch of subject probes.
+// an `ASK` over the same filtered view, a subject's probe kept to two of its
+// objects, a predicate-bound probe kept by a pass under `LIMIT 10` and a
+// count capped at ten, the predicate-bound view kept the same way under
+// `LIMIT 10`, and that view of the Group 2 by-copy store, which an index
+// serves, kept by a pass on its graph under `LIMIT 10`, a term predicate
+// partitioning the dictionary, and a batch of subject probes.
 // ══════════════════════════════════════════════════════════════════════════
 
 /// A predicate-bound file view narrowed by a `keep` on its subject column:
@@ -874,6 +873,351 @@ fn probe_window(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
+/// The store of `residency` beside subject 0's probe of codes (`s ? ? ?`,
+/// the subject's ten rows) kept to the objects of two of its rows, cut to
+/// `limit` rows: a join's per-binding probe under a `VALUES` block or a
+/// `FILTER` on the object, as a query engine holding codes sends it.
+fn subject_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let store = open_dict_store(residency, bench_size());
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let subject = dict
+            .encode(&format!("<{}>", dataset::subject_iri(0)))
+            .await
+            .unwrap()
+            .expect("subject 0's code");
+        let probe = Probe::from(CodePattern::new(Some(subject), None, None, None));
+        let rows = store.probe_codes(&probe).await.expect("subject 0's rows");
+        let objects = &rows[2];
+        assert!(objects.len() > 2, "subject 0 has rows to keep and to leave");
+        probe.keep(
+            QuadColumn::O,
+            Keep::set([objects[0], objects[objects.len() / 2]]),
+        )
+    });
+    (store, probe.window(0, limit))
+}
+
+/// `COUNT` of a per-binding probe with a keep ([`subject_keep_probe`]),
+/// through `count_probe`: the subject's located run, sorted by predicate,
+/// tests the keep on its ten rows, where the general match would build a
+/// view, match it and keep it.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = subject_keep_probe(*residency, None);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `LIMIT 64` of a per-binding probe with a keep ([`subject_keep_probe`]):
+/// its code columns through `probe_codes`, the read the bindings make.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = subject_keep_probe(*residency, Some(64));
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// A keep on the object of the predicate-bound pattern the probe benches
+/// run ([`predicate_probe`]): the objects of 64 of its rows spread evenly
+/// over them, a `VALUES` block on the object, which no index answers on this
+/// file, so the keep is one pass over the pattern's rows, whose tenth kept
+/// row is about a sixth of the way in. An object is in about one of a
+/// predicate's rows here, so the objects of fewer rows would keep fewer than
+/// ten, and a pass under `LIMIT 10` would reach every row.
+fn spread_objects(store: &VortexRdfStore, probe: &Probe) -> vortex_rdf_core::Keep {
+    use vortex_rdf_core::Keep;
+    rt().block_on(async {
+        let rows = store.probe_codes(probe).await.expect("the pattern's rows");
+        let objects = &rows[2];
+        let step = (objects.len() / 64).max(1);
+        let keep = Keep::set(objects.iter().step_by(step).take(64).copied());
+        let kept = probe.clone().keep(QuadColumn::O, keep.clone());
+        let kept = store.count_probe(&kept).await.expect("the kept rows");
+        assert!(
+            kept > 10,
+            "the keep holds more rows than the window: {kept}"
+        );
+        keep
+    })
+}
+
+/// The store of `residency` beside the predicate-bound probe the probe
+/// benches run ([`predicate_probe`]), kept to [`spread_objects`] and cut to
+/// ten rows: `LIMIT 10` under a `VALUES` block on the object, one pass over
+/// the pattern's rows that stops at the tenth kept row.
+fn predicate_kept_probe(residency: DictResidency) -> (VortexRdfStore, Probe) {
+    let (store, probe) = predicate_probe(residency, None);
+    let keep = spread_objects(&store, &probe);
+    (store, probe.keep(QuadColumn::O, keep).window(0, Some(10)))
+}
+
+/// `LIMIT 10` of a predicate-bound probe kept by a pass
+/// ([`predicate_kept_probe`]), through `probe_codes`: the pass stops at the
+/// tenth kept row, a piece or a zone of the pattern's rows in, where it once
+/// tested every row the pattern matches.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_kept_pass_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = predicate_kept_probe(*residency);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// A count capped at ten of a predicate-bound probe kept by a pass
+/// ([`predicate_kept_probe`]), through `count_probe`: the pass stops once
+/// ten rows are kept.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_kept_pass_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = predicate_kept_probe(*residency);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `LIMIT 10` of a predicate-bound view kept by a pass ([`spread_objects`]),
+/// read as rdf-fusion's first poll reads it: `match_pattern`, `keep_many` on
+/// the object, `window(0, 10)` and the window's code columns, run afresh
+/// each iteration. The keep waits on the view, and the window runs its pass
+/// only to the tenth kept row, a piece or a zone of the pattern's rows in,
+/// where the keep once tested every row the pattern matches.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_kept_pass_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = predicate_probe(*residency, None);
+    let keeps = [(QuadColumn::O, spread_objects(&store, &probe))];
+    let (_, p, ..) = terms_for(Pattern::P);
+    let p = p.unwrap();
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .expect("match P")
+                .keep_many(&keeps)
+                .await
+                .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// A range of the graphs' codes admitting about half the rows of `view`:
+/// the first half of its distinct graphs, each of which holds as many of
+/// its rows here, more rows than a `LIMIT 10` window.
+fn half_the_graphs(view: &VortexRdfStore) -> vortex_rdf_core::Keep {
+    use vortex_rdf_core::{Keep, TermCode};
+    rt().block_on(async {
+        let columns = view.code_columns_gathered().await.expect("gather");
+        let mut graphs: Vec<TermCode> = columns[3].iter().copied().collect();
+        graphs.sort_unstable();
+        graphs.dedup();
+        assert!(graphs.len() > 1, "the view's rows are in several graphs");
+        let keep = Keep::range(graphs[0]..graphs[graphs.len() / 2]);
+        let kept = view.keep(QuadColumn::G, &keep).await.expect("keep");
+        let kept = kept.size().await.expect("the kept rows");
+        let rows = view.size().await.expect("the view's rows");
+        assert!(
+            10 < kept && kept < rows,
+            "the keep holds more rows than the window, not every row: {kept} of {rows}"
+        );
+        keep
+    })
+}
+
+/// [`view_kept_pass_window`] over a view an index serves: the
+/// predicate-bound view of the Group 2 by-copy Dictionary store, one run of
+/// `index:posg`, opened under `residency` and kept by [`half_the_graphs`],
+/// read as rdf-fusion's first poll reads it, run afresh each iteration. The
+/// run is sorted on the object, so no lookup answers the graph: the keep
+/// waits on the view, and the window runs its pass in the index's order
+/// only as far as the piece of the run that holds the tenth kept row, where
+/// the keep once tested every row of the run.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn served_view_kept_pass_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());
+    let store = rt().block_on(residency.open(&path));
+    let (_, p, ..) = terms_for(Pattern::P);
+    let p = p.unwrap();
+    let view = rt().block_on(store.match_pattern(None, Some(&p), None, None));
+    let keeps = [(QuadColumn::G, half_the_graphs(&view.expect("match P")))];
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .expect("match P")
+                .keep_many(&keeps)
+                .await
+                .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// A range of the subjects' codes admitting fewer rows of `view` than a
+/// `LIMIT 10` window: five of its subjects, from the middle of their codes.
+fn five_subjects(view: &VortexRdfStore) -> vortex_rdf_core::Keep {
+    use vortex_rdf_core::{Keep, TermCode};
+    rt().block_on(async {
+        let columns = view.code_columns_gathered().await.expect("gather");
+        let mut subjects: Vec<TermCode> = columns[0].iter().copied().collect();
+        subjects.sort_unstable();
+        subjects.dedup();
+        let at = subjects.len() / 2;
+        let keep = Keep::range(subjects[at]..subjects[at + 5]);
+        let kept = view.keep(QuadColumn::S, &keep).await.expect("keep");
+        let kept = kept.size().await.expect("the kept rows");
+        assert!(
+            0 < kept && kept < 10,
+            "the keep holds some rows, fewer than the window: {kept}"
+        );
+        keep
+    })
+}
+
+/// [`served_view_kept_pass_window`] kept by [`five_subjects`]: the keep
+/// admits fewer rows than the window, so the window runs its pass over
+/// every row of the run, as a keep run whole does.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn served_view_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictResidency) {
+    let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());
+    let store = rt().block_on(residency.open(&path));
+    let (_, p, ..) = terms_for(Pattern::P);
+    let p = p.unwrap();
+    let view = rt().block_on(store.match_pattern(None, Some(&p), None, None));
+    let keeps = [(QuadColumn::S, five_subjects(&view.expect("match P")))];
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .expect("match P")
+                .keep_many(&keeps)
+                .await
+                .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// Nodes of the by-reference tree ([`tree_file`]).
+const TREE_NODES: usize = 20_000;
+
+/// The by-reference tree's IRI named `name`.
+fn tree_iri(name: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("http://example.org/tree/{name}"))
+}
+
+/// A tree of [`TREE_NODES`] nodes with `index:ref-p` and `index:ref-o`,
+/// written once under `target/bench_vortex_files`: every node a label and a
+/// type, and each but the root `sub` its parent, node `(i - 1) / 5`.
+fn tree_file() -> PathBuf {
+    use oxrdf::{GraphName, Literal, Quad};
+    use vortex_rdf_core::RawQuad;
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let node = |i: usize| tree_iri(&format!("n{i:05}"));
+        let quad =
+            |s, p, o: oxrdf::Term| RawQuad::from_quad(&Quad::new(s, p, o, GraphName::DefaultGraph));
+        let quads = (0..TREE_NODES).flat_map(move |i| {
+            let parent = (i > 0).then(|| quad(node(i), tree_iri("sub"), node((i - 1) / 5).into()));
+            let label = quad(
+                node(i),
+                tree_iri("label"),
+                Literal::new_simple_literal(format!("n{i}")).into(),
+            );
+            let kind = quad(node(i), tree_iri("type"), tree_iri("Node").into());
+            parent.into_iter().chain([label, kind])
+        });
+        let dir = PathBuf::from("target/bench_vortex_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tree_by_reference.vortex");
+        rt().block_on(async {
+            io::quads_stream_to_vortex_file(
+                stream::iter(quads.map(Ok)),
+                &path,
+                LayoutStrategy::Dictionary,
+                Index::ByReference.types(),
+            )
+            .await
+            .expect("write the tree bench file");
+        });
+        path
+    })
+    .clone()
+}
+
+/// The tree's store of `residency` beside `(? sub ?)`'s probe, its 19,999
+/// rows kept to the 40 children of eight parents spread over the tree, cut
+/// to `limit` rows: the `VALUES` of a nested loop's parents, which the
+/// run of `sub` in `index:ref-p` lists from `index:ref-o` (eight searches
+/// and 40 rows) rather than testing its every row. A bench cannot see the
+/// path it times: the core test `the_listed_keep_benches_list` holds that
+/// this probe lists, counted and read to 64 rows.
+fn listed_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let store = rt().block_on(residency.open(&tree_file()));
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let names =
+            std::iter::once("sub".to_owned()).chain((0..8).map(|i| format!("n{:05}", i * 500)));
+        let mut codes = Vec::new();
+        for name in names {
+            let spelling = format!("<{}>", tree_iri(&name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a tree term's code"),
+            );
+        }
+        let probe = Probe::from(CodePattern::new(None, Some(codes[0]), None, None))
+            .keep(QuadColumn::O, Keep::set(codes[1..].iter().copied()));
+        let kept = store.count_probe(&probe).await.expect("the kept children");
+        assert_eq!(kept, 40, "five children of each of eight parents");
+        probe
+    });
+    (store, probe.window(0, limit))
+}
+
+/// `COUNT` of a set keep a reference run lists ([`listed_keep_probe`]),
+/// through `count_probe`.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_listed_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_keep_probe(*residency, None);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `LIMIT 64` of a set keep a reference run lists ([`listed_keep_probe`]):
+/// its code columns through `probe_codes`, the read the bindings make.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_keep_probe(*residency, Some(64));
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
+            black_box(columns[0].len())
+        })
+    });
+}
+
 /// A term predicate over 4,096 candidate codes spread across the dictionary:
 /// the per-query FILTER evaluation (resident: a cursor read per code read;
 /// file-backed: the windows holding them).
@@ -927,6 +1271,37 @@ fn narrow_filter_codes_text(bencher: divan::Bencher, kind: &str) {
         .step_by(step)
         .take(4_096)
         .collect();
+    bencher.bench(|| {
+        rt().block_on(async {
+            let (passed, undecided) = dict.filter_codes(&predicate, &codes).await.expect("filter");
+            black_box((passed.len(), undecided.len()))
+        })
+    });
+}
+
+/// `?x < c` over the literals of an in-memory store of one datatype
+/// ([`cached_numeric_store`]), each read once: `xsd:integer`, `xsd:int`,
+/// `xsd:decimal` and `xsd:double` spellings against the integer `500`, and
+/// `xsd:integer` spellings against the decimal `500.5`. BSBM's numbers are
+/// all `xsd:integer`, compared with integers. `xsd:dateTime` spellings and
+/// `USD` ones, a datatype outside XSD as BSBM's prices have, hold no number:
+/// every numeric fast path declines them.
+#[divan::bench(
+    args = ["integer", "int", "decimal", "double", "integer_vs_decimal", "dateTime", "USD"],
+    sample_count = QUERY_SAMPLES
+)]
+fn narrow_filter_codes_numeric(bencher: divan::Bencher, case: &str) {
+    use vortex_rdf_core::{TermCode, TermPredicate};
+    let (datatype, constant) = match case {
+        "integer_vs_decimal" => ("integer", "500.5"),
+        datatype => (datatype, "500"),
+    };
+    let store = cached_numeric_store(datatype);
+    let predicate = TermPredicate::parse("num_lt", constant).unwrap();
+    let dict = store.dict_reader().expect("dictionary handle");
+    let ranges = rt().block_on(dict.kind_ranges()).expect("kind ranges");
+    let codes: Vec<TermCode> = ranges.literals.collect();
+    assert_eq!(codes.len(), NUMERIC_VALUES, "one literal a value");
     bencher.bench(|| {
         rt().block_on(async {
             let (passed, undecided) = dict.filter_codes(&predicate, &codes).await.expect("filter");
@@ -1469,9 +1844,10 @@ served_reads!(
 // One parameterized group, its cells listed and documented in `located/`: a
 // checked run's code reads (`countCodes`, `matchCodes`, `matchCodeChunks`),
 // by copy or by reference, which a located run answers on a mapped file and
-// on the file loaded in memory alike; and a graph-bound general match's
-// counts, rows and middle page over zones that each hold a few graphs, or one
-// graph whole.
+// on the file loaded in memory alike; the count of a by-copy run's view, its
+// graph left to the serve plan, on a mapped file; and a graph-bound general
+// match's counts, rows and middle page over zones that each hold a few
+// graphs, or one graph whole.
 // ══════════════════════════════════════════════════════════════════════════
 
 #[divan::bench(args = located::cells(), sample_count = QUERY_SAMPLES)]
@@ -1564,221 +1940,4 @@ fn served_strings(bencher: divan::Bencher, cell: &str, read: StringRead) {
 #[divan::bench(args = STRING_READS, sample_count = QUERY_SAMPLES)]
 fn served_strings_file(bencher: divan::Bencher, read: &StringRead) {
     served_strings(bencher, "served_strings_file", *read);
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// Group 5 — MUTATE (append / delete / compact)
-//
-// Mutations are copy-on-write: appends accrete in an in-memory tail, deletes
-// tombstone, and neither rewrites the base — so what each arm costs is a
-// different thing, and they are timed as three.
-//
-// * The `add_*` pair starts from an empty store, which no layout or index knob
-//   reaches, so it is one cell per call shape (per-quad loop vs one batched
-//   call) rather than a sweep.
-// * The `append_*` and `delete_*` arms run against a populated store, where the
-//   axes do matter: every add checks presence and every delete resolves a fully
-//   bound pattern, both through `match_pattern` — so layout, index and source
-//   decide the routing they pay for.
-// * `mutate_compact` times the fold of a tail back into the base on its own.
-//   The batch is kept under the auto-compaction thresholds (see [`mut_batch`]),
-//   so the append arms measure accretion only and the rebuild they would
-//   eventually trigger is a cell of its own instead of landing in whichever
-//   iteration crossed the line.
-// ══════════════════════════════════════════════════════════════════════════
-
-/// Quads per mutation batch (`MUT_BATCH`), clamped below the store's
-/// auto-compaction floor.
-///
-/// The ceiling is what keeps the arms separable: an append that crosses the
-/// floor folds the tail into the base, which is a rebuild rather than an append
-/// — `mutate_compact` times that — and for a file-backed store the fold rewrites
-/// its source file in place, which is the shared artifact every other file
-/// benchmark here opens. The comparative suite's `MUT_BATCH`
-/// (`bench-compare/benches/compare.rs`) is not clamped: its add row
-/// deliberately includes the auto-compaction.
-fn mut_batch() -> usize {
-    /// One below `AUTO_COMPACT_TAIL_FLOOR`, the smallest tail the store will
-    /// fold (the ratio trigger only raises that bar).
-    const MAX: usize = 4_095;
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("MUT_BATCH")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(512)
-            .clamp(1, MAX)
-    })
-}
-
-/// Deletes per [`mutate_delete_loop`], capped well below [`mut_batch`]. Nothing
-/// accumulates across a delete loop the way an append's tail does — each delete
-/// resolves its pattern and unions a mask, so the count only averages — and a
-/// file-backed delete costs a materialization, which at the append batch's size
-/// would make that one cell dominate the suite's instrumented runtime.
-fn delete_batch() -> usize {
-    const CAP: usize = 64;
-    mut_batch().min(CAP)
-}
-
-#[derive(Copy, Clone)]
-struct MutCfg {
-    layout: Layout,
-    index: Index,
-    source: Source,
-}
-
-impl fmt::Debug for MutCfg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}_{}_{}",
-            self.layout.short(),
-            self.index.short(),
-            self.source.short()
-        )
-    }
-}
-
-/// A star around `default / no_index / in_memory`, one factor at a time — the
-/// three ways the presence check and the delete's pattern resolution route:
-/// against a secondary index, against dictionary codes (where a fresh quad's
-/// terms have no code at all), and against a file.
-const MUT_CONFIGS: &[MutCfg] = &[
-    MutCfg {
-        layout: Layout::Default,
-        index: Index::None,
-        source: Source::InMemory,
-    }, // baseline
-    MutCfg {
-        layout: Layout::Default,
-        index: Index::ByCopy,
-        source: Source::InMemory,
-    },
-    MutCfg {
-        layout: Layout::Dictionary,
-        index: Index::None,
-        source: Source::InMemory,
-    },
-    MutCfg {
-        layout: Layout::Default,
-        index: Index::None,
-        source: Source::File,
-    },
-];
-
-/// `add_quad` in a loop, into an empty store: one tail rebuild and one presence
-/// check per quad, the shape a per-quad ingest API takes.
-#[divan::bench(sample_count = HEAVY_SAMPLES)]
-fn mutate_add_loop(bencher: divan::Bencher) {
-    let fresh = dataset::fresh_quads(mut_batch());
-    bencher.bench(|| {
-        rt().block_on(async {
-            let mut store = VortexRdfStore::empty();
-            for quad in &fresh {
-                store = store.add_quad(quad.clone()).await.expect("add_quad");
-            }
-            black_box(store)
-        })
-    });
-}
-
-/// The same batch through one `add_quads` call: the presence checks are still
-/// per quad, but the tail is built once.
-#[divan::bench(sample_count = HEAVY_SAMPLES)]
-fn mutate_add_batch(bencher: divan::Bencher) {
-    let fresh = dataset::fresh_quads(mut_batch());
-    bencher.bench(|| {
-        rt().block_on(async {
-            let store = VortexRdfStore::empty()
-                .add_quads(fresh.iter().cloned())
-                .await
-                .expect("add_quads");
-            black_box(store)
-        })
-    });
-}
-
-/// `add_quad` in a loop against a *populated* store — the append the empty-store
-/// arms cannot show: each quad's presence check resolves a fully bound pattern
-/// against the base, which is where layout, index and source diverge. The store
-/// is rebuilt per iteration (untimed), so every iteration appends to the same
-/// base with the same cold caches.
-#[divan::bench(args = MUT_CONFIGS, sample_count = HEAVY_SAMPLES)]
-fn mutate_append_loop(bencher: divan::Bencher, cfg: &MutCfg) {
-    let cfg = *cfg;
-    let fresh = dataset::fresh_quads(mut_batch());
-    bencher
-        .with_inputs(|| make_store(cfg.source, cfg.layout, cfg.index, bench_size()))
-        .bench_values(|store| {
-            rt().block_on(async {
-                let mut store = store;
-                for quad in &fresh {
-                    store = store.add_quad(quad.clone()).await.expect("add_quad");
-                }
-                black_box(store)
-            })
-        });
-}
-
-/// [`mutate_append_loop`]'s batch counterpart: one `add_quads` call, so the
-/// difference against the loop is the tail rebuilds it avoids.
-#[divan::bench(args = MUT_CONFIGS, sample_count = HEAVY_SAMPLES)]
-fn mutate_append_batch(bencher: divan::Bencher, cfg: &MutCfg) {
-    let cfg = *cfg;
-    let fresh = dataset::fresh_quads(mut_batch());
-    bencher
-        .with_inputs(|| make_store(cfg.source, cfg.layout, cfg.index, bench_size()))
-        .bench_values(|store| {
-            rt().block_on(async {
-                let store = store
-                    .add_quads(fresh.iter().cloned())
-                    .await
-                    .expect("add_quads");
-                black_box(store)
-            })
-        });
-}
-
-/// `delete_quad` in a loop over rows the store holds: each one resolves a fully
-/// bound pattern and unions its rows into the tombstone mask, leaving the base
-/// and its indexes untouched. Rebuilding (or reopening) the store is untimed
-/// per-iteration setup — otherwise the cell measures the setup, since each
-/// iteration deletes the rows the next one has to find again.
-#[divan::bench(args = MUT_CONFIGS, sample_count = HEAVY_SAMPLES)]
-fn mutate_delete_loop(bencher: divan::Bencher, cfg: &MutCfg) {
-    let cfg = *cfg;
-    let doomed = dataset::dataset_prefix(bench_size(), bench_moduli(), delete_batch());
-    bencher
-        .with_inputs(|| make_store(cfg.source, cfg.layout, cfg.index, bench_size()))
-        .bench_values(|store| {
-            rt().block_on(async {
-                let mut store = store;
-                for quad in &doomed {
-                    store = store.delete_quad(quad).await.expect("delete_quad");
-                }
-                black_box(store)
-            })
-        });
-}
-
-/// Fold a tail into the base: gather the live rows, re-sort by (s, p, o, g) and
-/// rebuild — the O(n log n) step `add_quads` reaches for on its own once a tail
-/// outgrows the thresholds, and the amortized half of an append's cost. Only the
-/// in-memory source: a file-backed compaction rewrites its source file, which
-/// the rest of the suite reads. Dictionary is swept beside Default because
-/// compaction re-encodes the rows against a fresh term dictionary.
-#[divan::bench(args = [Layout::Default, Layout::Dictionary], sample_count = HEAVY_SAMPLES)]
-fn mutate_compact(bencher: divan::Bencher, layout: &Layout) {
-    let layout = *layout;
-    let fresh = dataset::fresh_quads(mut_batch());
-    bencher
-        .with_inputs(|| {
-            let store = make_store(Source::InMemory, layout, Index::None, bench_size());
-            rt().block_on(store.add_quads(fresh.iter().cloned()))
-                .expect("build tail")
-        })
-        .bench_refs(|store| {
-            rt().block_on(async { black_box(store.compact().await.expect("compact")) })
-        });
 }

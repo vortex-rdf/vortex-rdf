@@ -1,7 +1,7 @@
 //! A served view's streams, one-shot reads and export read its rows off the
-//! index, in the index's order: on every layout, in memory and on file, under
-//! tombstones, over an encoded base, for a TypedObject view and for runs small
-//! enough to read point by point. What does not depend on order reads as
+//! index, in the index's order: on every layout, in memory and on file, over
+//! an encoded base, for a TypedObject view and for runs small enough to read
+//! point by point. What does not depend on order reads as
 //! before, and `sort_order` reports the order the reads follow.
 
 use super::*;
@@ -97,8 +97,8 @@ async fn streams_follow_index_order() {
 /// inside the run, as on file: its rows are the run's rows of the graph, in
 /// the index's order, read one-shot and in chunks off the plan, counted (in
 /// memory with no sort), and a window and an object keep of it stay served;
-/// a graph keep takes its pinned code. So too under tombstones inside the
-/// run. Built in memory, read into memory and on file.
+/// a graph keep takes its pinned code. Built in memory, read into memory and
+/// on file.
 #[tokio::test]
 async fn graph_checked_runs_are_served() {
     let quads = graphed_quads(5_000);
@@ -109,116 +109,59 @@ async fn graph_checked_runs_are_served() {
     )
     .await;
     let (p2, default) = (iri("p2"), GraphName::DefaultGraph);
-    // Every third quad of the view, deleted when tombstoned.
-    let doomed: Vec<Quad> = quads
-        .iter()
-        .filter(|quad| quad.predicate == p2 && quad.graph_name == default)
-        .step_by(3)
-        .cloned()
-        .collect();
-    for (residency, store) in stores {
-        let tombstoned = delete_all(&store, &doomed).await;
-        for (written, store) in [("as written", store), ("tombstoned", tombstoned)] {
-            let tag = format!("{residency}, {written}");
-            let dict = store.dict_reader().unwrap();
-            let default_code = dict.encode("").await.unwrap().unwrap();
-            // The predicate's rows of every graph, in the index's order, those
-            // of the default graph kept.
-            let (_, every_graph) = p2_view(&store).await;
-            let want: Vec<[TermCode; 4]> = every_graph
-                .iter()
-                .copied()
-                .filter(|row| row[3] == default_code)
-                .collect();
-            assert!(
-                !want.is_empty() && want.len() < every_graph.len(),
-                "{tag}: some of the run"
-            );
-            let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
-            assert_eq!(served_component(&view), Some("index:posg"), "{tag}");
-            assert_eq!(row_list(&view).await, want, "{tag}: in the index's order");
-            let rec = Recorder::start();
-            assert_eq!(view.size().await.unwrap(), want.len(), "{tag}: size");
-            // A file run read under the graph's filter sorts its ids to
-            // count them.
-            if residency != "on file" {
-                assert_eq!(ids_sorted(&rec), 0, "{tag}: counted without a sort");
-            }
-            for batch in [1, 64, 65_536] {
-                let rec = Recorder::start();
-                assert_eq!(
-                    collect_code_chunks(&view, &QuadColumn::ALL, batch).await.0,
-                    want,
-                    "{tag} at {batch}"
-                );
-                assert_eq!(served_streams(&rec), 1, "{tag} at {batch}: off the plan");
-            }
-            let window = view.window(5, 100).await.unwrap();
-            assert_eq!(served_component(&window), Some("index:posg"), "{tag}");
-            assert_eq!(row_list(&window).await, want[5..105], "{tag}: a window");
-            let objects = objects_of(&want);
-            let keep = Keep::set([objects[1], objects[4]]);
-            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
-            let expected: Vec<[TermCode; 4]> = want
-                .iter()
-                .copied()
-                .filter(|row| keep.admits(row[2]))
-                .collect();
-            assert!(!expected.is_empty(), "{tag}");
-            assert_eq!(served_component(&kept), Some("index:posg"), "{tag}");
-            assert_eq!(row_list(&kept).await, expected, "{tag}: an object keep");
-            let graph = view
-                .keep(QuadColumn::G, &Keep::set([default_code]))
-                .await
-                .unwrap();
-            assert_eq!(row_list(&graph).await, want, "{tag}: a graph keep");
-        }
-    }
-}
-
-/// The view of [`graph_checked_runs_are_served`] with every one of its
-/// rows deleted: no live row of the run holds the graph, so it is empty,
-/// read, read in chunks, counted and windowed, while the predicate's rows of
-/// the other graph stay. Built in memory, read into memory and on file.
-#[tokio::test]
-async fn a_checked_run_of_deleted_rows_is_empty() {
-    let quads = graphed_quads(5_000);
-    let (_dir, stores) = residencies(
-        &quads,
-        LayoutStrategy::Dictionary,
-        IndexConfig::Copy.types(),
-    )
-    .await;
-    let (p2, default, g1) = (iri("p2"), GraphName::DefaultGraph, iri_graph("g1"));
-    let of_p2_in = |graph: &GraphName| -> Vec<Quad> {
-        quads
+    for (tag, store) in stores {
+        let dict = store.dict_reader().unwrap();
+        let default_code = dict.encode("").await.unwrap().unwrap();
+        // The predicate's rows of every graph, in the index's order, those
+        // of the default graph kept.
+        let (_, every_graph) = p2_view(&store).await;
+        let want: Vec<[TermCode; 4]> = every_graph
             .iter()
-            .filter(|quad| quad.predicate == p2 && quad.graph_name == *graph)
-            .cloned()
-            .collect()
-    };
-    let (doomed, other) = (of_p2_in(&default), of_p2_in(&g1).len());
-    assert!(!doomed.is_empty() && other > 0);
-    for (residency, store) in stores {
-        let store = delete_all(&store, &doomed).await;
+            .copied()
+            .filter(|row| row[3] == default_code)
+            .collect();
+        assert!(
+            !want.is_empty() && want.len() < every_graph.len(),
+            "{tag}: some of the run"
+        );
         let view = matched_view(&store, None, Some(&p2), None, Some(&default)).await;
-        assert!(
-            view.quads_vec().await.unwrap().is_empty(),
-            "{residency}: rows"
-        );
-        let (chunked, _) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
-        assert!(chunked.is_empty(), "{residency}: chunks");
-        assert_eq!(view.size().await.unwrap(), 0, "{residency}: size");
-        let window = view.window(0, 10).await.unwrap();
-        assert!(
-            window.quads_vec().await.unwrap().is_empty(),
-            "{residency}: a window"
-        );
-        assert_eq!(
-            matched_size(&store, None, Some(&p2), None, Some(&g1)).await,
-            other,
-            "{residency}: the other graph's"
-        );
+        assert_eq!(served_component(&view), Some("index:posg"), "{tag}");
+        assert_eq!(row_list(&view).await, want, "{tag}: in the index's order");
+        let rec = Recorder::start();
+        assert_eq!(view.size().await.unwrap(), want.len(), "{tag}: size");
+        // A file run read under the graph's filter sorts its ids to
+        // count them.
+        if tag != "on file" {
+            assert_eq!(ids_sorted(&rec), 0, "{tag}: counted without a sort");
+        }
+        for batch in [1, 64, 65_536] {
+            let rec = Recorder::start();
+            assert_eq!(
+                collect_code_chunks(&view, &QuadColumn::ALL, batch).await.0,
+                want,
+                "{tag} at {batch}"
+            );
+            assert_eq!(served_streams(&rec), 1, "{tag} at {batch}: off the plan");
+        }
+        let window = view.window(5, 100).await.unwrap();
+        assert_eq!(served_component(&window), Some("index:posg"), "{tag}");
+        assert_eq!(row_list(&window).await, want[5..105], "{tag}: a window");
+        let objects = objects_of(&want);
+        let keep = Keep::set([objects[1], objects[4]]);
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let expected: Vec<[TermCode; 4]> = want
+            .iter()
+            .copied()
+            .filter(|row| keep.admits(row[2]))
+            .collect();
+        assert!(!expected.is_empty(), "{tag}");
+        assert_eq!(served_component(&kept), Some("index:posg"), "{tag}");
+        assert_eq!(row_list(&kept).await, expected, "{tag}: an object keep");
+        let graph = view
+            .keep(QuadColumn::G, &Keep::set([default_code]))
+            .await
+            .unwrap();
+        assert_eq!(row_list(&graph).await, want, "{tag}: a graph keep");
     }
 }
 
@@ -268,18 +211,13 @@ async fn export_follows_index_order() {
     }
 }
 
-/// On file too, a served view's streams drop its tombstoned rows and keep
-/// the index's order, and a string layout's row chunks decode, in order, to
-/// the quads `quads_vec` reads.
+/// On file too, a served view's code and row streams keep the index's
+/// order, and a string layout's row chunks decode, in order, to the quads
+/// `quads_vec` reads.
 #[tokio::test]
-async fn file_streams_under_tombstones_and_strings() {
+async fn file_streams_of_codes_and_strings() {
     let (_dir, store) = file_store().await;
-    let store = store
-        .delete_matching(None, None, Some(&plain_literal("object 3")), None)
-        .await
-        .unwrap();
     let (p, want) = p2_view(&store).await;
-    assert!(want.len() < 20_000 / 7, "tombstones fall inside the run");
     assert_eq!(collect_code_chunks(&p, &QuadColumn::ALL, 100).await.0, want);
     assert_eq!(struct_chunk_codes(&collect_row_chunks(&p, 100).await), want);
 
@@ -330,10 +268,9 @@ async fn typed_object_row_chunks_follow_index_order() {
 /// in the index's order, would decode them out of order. Its served code and
 /// row streams read each chunk off the index component instead, chunks
 /// exactly `batch_rows` long but the last, in the index's order: a slice of
-/// the run for a plain view and a window, and the live rows read point by
-/// point at their positions for a keep and under tombstones, as a file view
-/// reads them. A built store, whose code columns its shared cache hands out,
-/// keeps gathering the base.
+/// the run for a plain view and a window, and the rows read point by point
+/// at their positions for a keep, as a file view reads them. A built store,
+/// whose code columns its shared cache hands out, keeps gathering the base.
 #[tokio::test]
 async fn encoded_memory_streams_read_off_the_component() {
     // The chunks read off the component point by point (`pointed`), else
@@ -349,16 +286,6 @@ async fn encoded_memory_streams_read_off_the_component() {
     let p2 = iri("p2");
     let p = matched_view(&store, None, Some(&p2), None, None).await;
     let want = posg(base_ordered_codes(&p).await);
-    let doomed: Vec<Quad> = p
-        .quads_vec()
-        .await
-        .unwrap()
-        .into_iter()
-        .step_by(7)
-        .collect();
-    let tombstoned = delete_all(&store, &doomed).await;
-    let t = matched_view(&tombstoned, None, Some(&p2), None, None).await;
-    let t_want = posg(base_ordered_codes(&t).await);
     let window = p.window(100, 2_000).await.unwrap();
     let kept = p
         .keep(
@@ -369,7 +296,6 @@ async fn encoded_memory_streams_read_off_the_component() {
         .unwrap();
     let mut views = vec![
         ("plain", p.clone(), want.clone(), false),
-        ("tombstoned", t, t_want, true),
         ("window", window, slice_of(&want, 100, 2_000), false),
     ];
     let kept_want = row_list(&kept).await;
@@ -587,14 +513,14 @@ async fn order_free_consumers_unchanged() {
 /// `view_statistics().sort_order` reports the order a served view's reads
 /// follow: `Posg` for `?p2??`, whose object is unbound, and for its window,
 /// keep, partitions and a pattern chained on its window; `Spog` where the
-/// index's order is base order (`?p2 "object 3"`, `??"object 3"`); `None`
-/// once tail rows follow the base's, in both residencies.
+/// index's order is base order (`?p2 "object 3"`, `??"object 3"`). In both
+/// residencies.
 #[tokio::test]
 async fn sort_order_reports_the_reads_order() {
     let (_memory_dir, memory) = memory_store(LayoutStrategy::Dictionary).await;
     let (_file_dir, file) = file_store().await;
     let (p2, o3) = (iri("p2"), plain_literal("object 3"));
-    let order = |view: &VortexRdfStore| view.view_statistics().unwrap().sort_order;
+    let order = |view: &VortexRdfStore| view.view_statistics().sort_order;
     for (tag, store) in [("memory", memory), ("file", file)] {
         let p = matched_view(&store, None, Some(&p2), None, None).await;
         assert_eq!(served_component(&p), Some("index:posg"), "{tag}");
@@ -629,18 +555,6 @@ async fn sort_order_reports_the_reads_order() {
         let o = matched_view(&store, None, None, Some(&o3), None).await;
         assert_eq!(served_component(&o), Some("index:ospg"), "{tag}");
         assert_eq!(order(&o), Some(SortOrder::Spog), "{tag} ??o3");
-        let tailed = store
-            .add_quads(vec![make_quad(
-                "http://example.org/t0",
-                "http://example.org/p2",
-                "tail",
-                GraphName::DefaultGraph,
-            )])
-            .await
-            .unwrap();
-        let p = matched_view(&tailed, None, Some(&p2), None, None).await;
-        assert_eq!(served_component(&p), Some("index:posg"), "{tag}");
-        assert_eq!(order(&p), None, "{tag}: tail rows follow");
     }
 }
 
@@ -683,76 +597,175 @@ async fn point_sized_served_reads_bind_nothing() {
 /// A point-sized served file run (`??o?`, `?po?`) reads its codes point by
 /// point straight into code buffers, for the one-shot gather and the chunk
 /// stream alike: the columns its terms pin are filled with their codes, not
-/// read, and the row id is read only under tombstones. The codes are the
-/// view's rows in its order (base order, for these shapes).
+/// read, and neither is the row id. The codes are the view's rows in its
+/// order (base order, for these shapes).
 #[tokio::test]
 async fn point_sized_served_runs_read_only_their_unpinned_codes() {
-    let quads = modular_quads(2_000, 7, 11);
     let (_dir, path) = write_store_file(
-        quads.clone(),
+        modular_quads(2_000, 7, 11),
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByCopy],
     )
     .await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let (p2, o3) = (iri("p2"), plain_literal("object 3"));
-    // Every fourth quad of the object's.
-    let doomed: Vec<Quad> = quads
-        .iter()
-        .filter(|quad| quad.object == o3)
-        .step_by(4)
-        .cloned()
-        .collect();
-    let tombstoned = delete_all(&store, &doomed).await;
     let codes_read = |rec: &Recorder| {
         rec.picked(|e| match e {
             Event::ServedCodesRead(columns) => Some(columns.clone()),
             _ => None,
         })
     };
-    for (variant, store) in [("as written", store), ("tombstoned", tombstoned)] {
-        for (shape, view, mut read) in [
-            (
-                "??o?",
-                matched_view(&store, None, None, Some(&o3), None).await,
-                vec!["s", "p", "g"],
-            ),
-            (
-                "?po?",
-                matched_view(&store, None, Some(&p2), Some(&o3), None).await,
-                vec!["s", "g"],
-            ),
-        ] {
-            let tag = format!("{variant} {shape}");
-            if variant == "tombstoned" {
-                read.push("rid");
+    for (tag, view, read) in [
+        (
+            "??o?",
+            matched_view(&store, None, None, Some(&o3), None).await,
+            vec!["s", "p", "g"],
+        ),
+        (
+            "?po?",
+            matched_view(&store, None, Some(&p2), Some(&o3), None).await,
+            vec!["s", "g"],
+        ),
+    ] {
+        assert!(served_component(&view).is_some(), "{tag}: served");
+        let want = base_ordered_codes(&view).await;
+        assert!(
+            !want.is_empty() && point_sized(want.len() as u64),
+            "{tag}: a point-sized run"
+        );
+        let rec = Recorder::start();
+        assert_eq!(row_list(&view).await, want, "{tag}: gathered");
+        assert_eq!(
+            codes_read(&rec),
+            vec![read.clone()],
+            "{tag}: gathered reads"
+        );
+        // One read a batch of the run's rows.
+        let run = view.debug_serve_row_range().expect("a located run");
+        let batches = ((run.end - run.start) as usize).div_ceil(64);
+        let rec = Recorder::start();
+        let (rows, _) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
+        assert_eq!(rows, want, "{tag}: chunks");
+        assert_eq!(
+            codes_read(&rec),
+            vec![read.clone(); batches],
+            "{tag}: chunk reads, one a batch"
+        );
+    }
+}
+
+/// An in-memory copy component projects its quad columns once, on the first
+/// match it serves, and every later match's plan shares them: a served match
+/// pays no projection of its own, whether or not it reads a chunk.
+#[tokio::test]
+async fn a_component_projects_its_quads_once() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let rec = Recorder::start();
+    for object in ["object 3", "object 4", "object 5"] {
+        let o = plain_literal(object);
+        let view = matched_view(&store, None, Some(&iri("p2")), Some(&o), None).await;
+        assert_eq!(served_component(&view), Some("index:posg"), "{object}");
+    }
+    assert_eq!(rec.count(&Event::ServedQuadsProjected), 1);
+}
+
+/// A served read takes the quad's four columns off the copy, not the row id,
+/// wherever it reads the copy's rows as chunks: on file, a Dictionary run
+/// wider than the point-read cap by one scan, and a Default-layout run (a
+/// string key is never located) by its filtered scan, or, narrowed, at its
+/// positions (`rows_at`), a window's range and a chained match's kept rows
+/// alike; in memory, the component sliced to a run or a window, or taken at
+/// a chained match's kept rows. Every read reads the quads of the store
+/// built without the index; the window and the chain cut them in the
+/// index's order. (A narrowed Dictionary view reads its rows point by point
+/// as codes, taking no chunk.)
+#[tokio::test]
+async fn a_served_read_takes_no_row_id() {
+    let (p2, default) = (iri("p2"), GraphName::DefaultGraph);
+    for (layout, rows) in [
+        (LayoutStrategy::Dictionary, 20_000),
+        (LayoutStrategy::Default, 5_000),
+    ] {
+        let quads = graphed_quads(rows);
+        let unindexed = built_store(quads.clone(), layout, vec![]).await;
+        let mut want: Vec<[String; 4]> = matched_view(&unindexed, None, Some(&p2), None, None)
+            .await
+            .quads_vec()
+            .await
+            .unwrap()
+            .iter()
+            .map(spellings)
+            .collect();
+        want.sort();
+        let (_dir, path) = write_store_file(quads, layout, vec![IndexType::SecondaryByCopy]).await;
+        for in_memory in [false, true] {
+            let store = if in_memory {
+                VortexRdfStore::from_file_in_memory(&path).await
+            } else {
+                VortexRdfStore::from_file(&path).await
             }
-            assert!(served_component(&view).is_some(), "{tag}: served");
-            let want = base_ordered_codes(&view).await;
+            .unwrap();
+            let tag = format!("{layout:?}, in memory: {in_memory}");
+            let view = matched_view(&store, None, Some(&p2), None, None).await;
+            let full = served_quads(&view, &tag).await;
+            let mut sorted = full.clone();
+            sorted.sort();
+            assert_eq!(sorted, want, "{tag}: the unindexed store's quads");
+            if layout == LayoutStrategy::Dictionary {
+                assert!(!point_sized(full.len() as u64), "{tag}: a wide run");
+                continue;
+            }
+            let rec = Recorder::start();
+            let window = view.window(10, 500).await.unwrap();
+            let rows = served_quads(&window, &format!("{tag}, a window")).await;
+            assert_eq!(rows, full[10..510], "{tag}: a window");
+            let chained = window
+                .match_pattern(None, None, None, Some(&default))
+                .await
+                .unwrap();
+            let kept = served_quads(&chained, &format!("{tag}, a chained graph")).await;
+            let want_kept: Vec<[String; 4]> = rows
+                .iter()
+                .filter(|quad| quad[3].is_empty())
+                .cloned()
+                .collect();
             assert!(
-                !want.is_empty() && point_sized(want.len() as u64),
-                "{tag}: a point-sized run"
+                !want_kept.is_empty() && want_kept.len() < rows.len(),
+                "{tag}: the chain keeps scattered rows"
             );
-            let rec = Recorder::start();
-            assert_eq!(row_list(&view).await, want, "{tag}: gathered");
-            assert_eq!(
-                codes_read(&rec),
-                vec![read.clone()],
-                "{tag}: gathered reads"
-            );
-            // One read a batch of the run's rows, tombstoned ones included.
-            let run = view.debug_serve_row_range().expect("a located run");
-            let batches = ((run.end - run.start) as usize).div_ceil(64);
-            let rec = Recorder::start();
-            let (rows, _) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
-            assert_eq!(rows, want, "{tag}: chunks");
-            assert_eq!(
-                codes_read(&rec),
-                vec![read.clone(); batches],
-                "{tag}: chunk reads, one a batch"
-            );
+            assert_eq!(kept, want_kept, "{tag}: a chained graph");
+            if !in_memory {
+                assert!(
+                    rec.count_where(|e| matches!(e, Event::ServedPositionsScanned(_))) >= 2,
+                    "{tag}: the narrowed reads take their positions (`rows_at`)"
+                );
+            }
         }
     }
+}
+
+/// `view`'s quads, spelled, in its order, read while recording that every
+/// chunk the read took off its copy holds the quad's four columns, and that
+/// it took one.
+async fn served_quads(view: &VortexRdfStore, tag: &str) -> Vec<[String; 4]> {
+    assert_eq!(served_component(view), Some("index:posg"), "{tag}: served");
+    let rec = Recorder::start();
+    let quads = view
+        .quads_vec()
+        .await
+        .unwrap()
+        .iter()
+        .map(spellings)
+        .collect();
+    let read = rec.picked(|e| match e {
+        Event::ServedColumnsRead(columns) => Some(columns.clone()),
+        _ => None,
+    });
+    assert!(!read.is_empty(), "{tag}: a chunk read off the copy");
+    for columns in read {
+        assert_eq!(columns, ["s", "p", "o", "g"], "{tag}");
+    }
+    quads
 }
 
 /// A view's code-chunk stream at `batch_rows`, drained, and whether it was read off its serving index's run.
@@ -764,11 +777,11 @@ async fn drain_served(view: &VortexRdfStore, batch_rows: usize) -> (Vec<[TermCod
     (rows, served == 1)
 }
 
-/// A served file run of any width streams off the index, whatever the batch, and its tombstoned rows are dropped.
+/// A served file run of any width streams off the index, whatever the batch.
 #[tokio::test]
-async fn served_runs_of_any_width_and_with_tombstones() {
+async fn served_runs_of_any_width() {
     // p0 holds every even row: a run of 4,096 rows, which chunks of 256 divide and chunks of 255 leave a short last
-    // one of; its objects cycle 0, 2, 1, so "object 0" is every third of its rows.
+    // one of.
     let (_dir, path) = write_store_file(
         modular_quads(8_192, 2, 3),
         LayoutStrategy::Dictionary,
@@ -785,32 +798,6 @@ async fn served_runs_of_any_width_and_with_tombstones() {
         assert!(served, "at {batch_rows}: read off the index");
         assert_eq!(rows, expected, "at {batch_rows}: the run in read order");
     }
-
-    let tombstoned = store
-        .delete_matching(None, None, Some(&plain_literal("object 0")), None)
-        .await
-        .unwrap();
-    let deleted = store
-        .dict_reader()
-        .unwrap()
-        .encode("\"object 0\"")
-        .await
-        .unwrap()
-        .unwrap();
-    let view = matched_view(&tombstoned, None, Some(&p0), None, None).await;
-    let (rows, served) = drain_served(&view, 256).await;
-    assert!(served, "tombstones keep the index path");
-    assert_eq!(
-        rows.len(),
-        4_096 - 1_366,
-        "every third row of the run deleted"
-    );
-    assert!(rows.iter().all(|row| row[2] != deleted), "no deleted row");
-    assert_eq!(
-        rows,
-        read_order_codes(&view).await,
-        "tombstoned: in read order"
-    );
 }
 
 /// Which runs stream off their index: an in-memory copy's, off its plan, and a point-sized file run, point by point

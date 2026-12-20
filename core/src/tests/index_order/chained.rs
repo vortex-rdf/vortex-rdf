@@ -8,22 +8,15 @@ use super::*;
 /// the window's rows its bound terms match, compared on the copy's own
 /// columns (codes or strings), in the window's order, and stays served: in
 /// both residencies, on every layout (TypedObject's copies hold the object as
-/// a string, its base as a typed value), as written and under tombstones.
-/// The object chain keeps one object's rows; the graph chain keeps rows of
-/// every object, so its order is the index's, not base order. The window's
-/// own predicate keeps every row; another, none.
+/// a string, its base as a typed value). The object chain keeps one object's
+/// rows; the graph chain keeps rows of every object, so its order is the
+/// index's, not base order. The window's own predicate keeps every row;
+/// another, none.
 #[tokio::test]
 async fn chained_match_on_a_window_filters_in_index_order() {
     let quads = graphed_quads(5_000);
     let (p2, o3) = (iri("p2"), plain_literal("object 3"));
     let default = GraphName::DefaultGraph;
-    // Every fifth of the predicate's quads.
-    let doomed: Vec<Quad> = quads
-        .iter()
-        .filter(|quad| quad.predicate == p2)
-        .step_by(5)
-        .cloned()
-        .collect();
     for layout in [
         LayoutStrategy::Dictionary,
         LayoutStrategy::Default,
@@ -33,13 +26,8 @@ async fn chained_match_on_a_window_filters_in_index_order() {
             write_store_file(quads.clone(), layout, vec![IndexType::SecondaryByCopy]).await;
         let file = VortexRdfStore::from_file(&path).await.unwrap();
         let memory = built_store(quads.clone(), layout, vec![IndexType::SecondaryByCopy]).await;
-        let mut stores = Vec::new();
         for (residency, store) in [("file", file), ("memory", memory)] {
-            stores.push((format!("{layout:?} {residency} as written"), store.clone()));
-            let tombstoned = delete_all(&store, &doomed).await;
-            stores.push((format!("{layout:?} {residency} tombstoned"), tombstoned));
-        }
-        for (tag, store) in stores {
+            let tag = format!("{layout:?} {residency}");
             let window = matched_view(&store, None, Some(&p2), None, None)
                 .await
                 .window(10, 500)
@@ -153,41 +141,6 @@ async fn chained_match_on_an_unnarrowed_view_is_unchanged() {
             chained.quads_vec().await.unwrap(),
             merged,
             "{tag}: the rows"
-        );
-    }
-}
-
-/// A window that keeps every row of its view's run but cuts the append tail
-/// is a narrowing like any other: a pattern chained on it is matched over
-/// the copy's columns and stays served, its rows in the index's order (the
-/// default graph's, every base row's, in `index:posg`'s (o, s) order).
-#[tokio::test]
-async fn chained_match_on_a_window_of_the_whole_run_stays_served() {
-    let (p2, default) = (iri("p2"), GraphName::DefaultGraph);
-    for (residency, _dir, store) in served_stores().await {
-        let want = matched_view(&store, None, Some(&p2), None, None)
-            .await
-            .quads_vec()
-            .await
-            .unwrap();
-        let store = store.add_quads(tail_quads()).await.unwrap();
-        let p = matched_view(&store, None, Some(&p2), None, None).await;
-        let whole_run = p.window(0, want.len()).await.unwrap();
-        assert_eq!(
-            whole_run.quads_vec().await.unwrap(),
-            want,
-            "{residency}: the run"
-        );
-        let chained = matched_view(&whole_run, None, None, None, Some(&default)).await;
-        assert_eq!(
-            served_component(&chained),
-            Some("index:posg"),
-            "{residency}: served"
-        );
-        assert_eq!(
-            chained.quads_vec().await.unwrap(),
-            want,
-            "{residency}: index order"
         );
     }
 }

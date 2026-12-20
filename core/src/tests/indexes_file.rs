@@ -1,7 +1,6 @@
-//! Secondary indexes on file-backed stores: tombstoning over a file, the
-//! copy family's served reads by layout, run location through
-//! dictionary-coded index children, and the reference family's file
-//! resolution.
+//! Secondary indexes on file-backed stores: the copy family's served reads
+//! by layout, run location through dictionary-coded index children, and the
+//! reference family's file resolution.
 
 use super::indexes::{ServeExpectations, copy_index_script_dataset, run_copy_index_serving_script};
 use super::matching::{above_gate_quads, run_subject_range_then_index_routing_above_gate};
@@ -15,72 +14,6 @@ use crate::store::test_hooks::ForcedPointCap;
 /// is wider than any of their runs.
 pub(super) const NARROW_CAP: usize = 256;
 
-// ─── Deletes over a file ───────────────────────────────────────────────
-
-/// A file's rows are tombstoned in place too, so deleting from a file-backed
-/// store keeps its secondary indexes usable and never rewrites the file —
-/// covering both the index-resolved delete path and the filter-scan one.
-#[tokio::test]
-async fn test_file_backed_delete_keeps_indexes() {
-    let (_dir, path) = write_store_file(
-        modular_quads(12, 2, 3),
-        LayoutStrategy::Default,
-        vec![IndexType::SecondaryByReference],
-    )
-    .await;
-
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-
-    // Index-resolved delete: "object 0" is indexed, so this resolves to
-    // exact file row ids (i = 0, 3, 6, 9) without a filter scan.
-    let object0 = plain_literal("object 0");
-    let after = store
-        .delete_matching(None, None, Some(&object0), None)
-        .await
-        .unwrap();
-    assert_eq!(after.size().await.unwrap(), 8);
-    assert_eq!(
-        after.indexes(),
-        &vec![IndexType::SecondaryByReference],
-        "tombstoning a file row must not invalidate its index"
-    );
-    // The source view is untouched — it still sees all 12.
-    assert_eq!(store.size().await.unwrap(), 12);
-
-    // The index still routes the lookup after the delete, and the
-    // tombstoned rows must not come back.
-    assert_eq!(
-        matched_size(&after, None, None, Some(&object0), None).await,
-        0
-    );
-    // Predicate p0 (i even: 0,2,4,6,8,10) had rows 0 and 6 tombstoned.
-    let p0 = iri("p0");
-    let by_p0 = matched_view(&after, None, Some(&p0), None, None).await;
-    assert_eq!(by_p0.size().await.unwrap(), 4);
-    assert_eq!(by_p0.quads().count().await, 4);
-
-    // Filter-scan delete: a subject isn't index-resolved, so this exercises
-    // the pruning + filter evaluation path that resolves the doomed rows.
-    let s05 = iri_subject("s05");
-    let after2 = after
-        .delete_matching(Some(&s05), None, None, None)
-        .await
-        .unwrap();
-    assert_eq!(after2.size().await.unwrap(), 7);
-    // s05 is object "object 2" (5 % 3); that lookup now returns one fewer.
-    let object2 = plain_literal("object 2");
-    assert_eq!(
-        matched_size(&after2, None, None, Some(&object2), None).await,
-        3,
-    );
-
-    // A sort-only compaction reclaims every tombstone and drops the index.
-    let compacted = after2.compact_with_indexes(vec![]).await.unwrap();
-    assert_eq!(compacted.size().await.unwrap(), 7);
-    assert!(compacted.indexes().is_empty());
-    assert_eq!(compacted.quads().count().await, 7);
-}
-
 // ─── SecondaryByCopy on a file ─────────────────────────────────────────
 
 /// The copy index's serving script over a file of `layout`. A residual
@@ -92,8 +25,8 @@ async fn test_file_backed_delete_keeps_indexes() {
 ///
 /// Graph-bound patterns first: a bound predicate, or predicate and object,
 /// with a graph is still served by the copy family, the graph riding the
-/// plan's filter instead of a located range; unknown graphs and tombstones
-/// inside a served graph run answer exactly.
+/// plan's filter instead of a located range; a served graph run and an
+/// unknown graph answer exactly.
 async fn run_copy_index_file_test(layout: LayoutStrategy, located: bool) {
     let (quads, graphs) = copy_index_script_dataset();
     let (_dir, path) =
@@ -110,6 +43,12 @@ async fn run_copy_index_file_test(layout: LayoutStrategy, located: bool) {
         by_pg.debug_serve_row_range(),
         None,
         "a graph term keeps the located run off the plan"
+    );
+    assert_eq!(served_component(&by_pg), Some("index:posg"));
+    assert_eq!(by_pg.size().await.unwrap(), 5);
+    assert_eq!(
+        view_strings(&by_pg).await,
+        expected_strings(&quads, |i| i % 3 == 1 && i % 2 == 1)
     );
 
     // Predicate, object and graph: i ≡ 1 (mod 15) in g0 (even i) → 16.
@@ -129,16 +68,6 @@ async fn run_copy_index_file_test(layout: LayoutStrategy, located: bool) {
     let none = matched_view(&store, None, Some(&p1), None, Some(&unknown)).await;
     assert_eq!(none.size().await.unwrap(), 0);
     assert_eq!(view_strings(&none).await, Vec::<String>::new());
-
-    // A tombstone inside the served graph run leaves it.
-    let deleted = store.delete_quad(&quads[7]).await.unwrap();
-    let after = matched_view(&deleted, None, Some(&p1), None, Some(&graphs[1])).await;
-    assert_eq!(served_component(&after), Some("index:posg"));
-    assert_eq!(after.size().await.unwrap(), 4);
-    assert_eq!(
-        view_strings(&after).await,
-        expected_strings(&quads, |i| i % 3 == 1 && i % 2 == 1 && i != 7)
-    );
 
     // A located run inside the point-read cap is read point by point through
     // the component's chunk probes, with no row scan; an unlocated one scans
@@ -198,8 +127,7 @@ async fn test_copy_index_file_match_reads_ids_of_runs_up_to_256_rows() {
 /// A located run wider than the point-read cap keeps the deferred contract:
 /// the rid scan stays pending until a consumer needs the selection, and the
 /// served stream reads the run by range in several row-count splits — one
-/// decoded chunk each — agreeing row for row with the primary read,
-/// tombstones inside the run included.
+/// decoded chunk each — agreeing row for row with the primary read.
 #[tokio::test]
 async fn test_copy_index_file_serving_wide_located_run_stays_pending() {
     // 10,000 rows per predicate: several served splits on any host (the
@@ -233,13 +161,11 @@ async fn test_copy_index_file_serving_wide_located_run_stays_pending() {
         view_strings(&by_p).await,
         expected_strings(&quads, |i| i % 3 == 1)
     );
-    // The served stream arrives one chunk per row-count split of the run
-    // (plus the empty tail item), never as the single chunk the child's own
-    // split would make of it.
+    // The served stream arrives one chunk per row-count split of the run,
+    // never as the single chunk the child's own split would make of it.
     let chunks: Vec<usize> = by_p
         .shared_quad_chunks()
         .map(|chunk| chunk.len())
-        .filter(|len| futures::future::ready(*len > 0))
         .collect()
         .await;
     // The splits share one width, the last taking the remainder (`file.rs`'s
@@ -256,17 +182,6 @@ async fn test_copy_index_file_serving_wide_located_run_stays_pending() {
         "{chunks:?}"
     );
     assert_eq!(chunks.iter().sum::<usize>(), 10_000);
-
-    // A tombstone inside the run leaves every served split through the
-    // family's rid column, and the count agrees.
-    let deleted = store.delete_quad(&quads[1_501]).await.unwrap();
-    let by_p_after = matched_view(&deleted, None, Some(&p1), None, None).await;
-    assert_eq!(served_component(&by_p_after), Some("index:posg"));
-    assert_eq!(by_p_after.size().await.unwrap(), 9_999);
-    assert_eq!(
-        view_strings(&by_p_after).await,
-        expected_strings(&quads, |i| i % 3 == 1 && i != 1_501)
-    );
 }
 
 /// Index-child columns the writer dictionary-encodes at the layout level —
@@ -342,23 +257,13 @@ async fn test_copy_index_file_locates_dictionary_coded_columns() {
     let zero = matched_view(&store, None, Some(&subject_as_p), None, None).await;
     assert!(!selection_pending(&zero));
     assert_eq!(zero.size().await.unwrap(), 0);
-
-    // A tombstone inside a served run leaves every split through the rid
-    // column.
-    let deleted = store.delete_quad(&quads[1_501]).await.unwrap();
-    let by_p_after = matched_view(&deleted, None, Some(&p1), None, None).await;
-    assert_eq!(by_p_after.size().await.unwrap(), 2_999);
-    assert_eq!(
-        view_strings(&by_p_after).await,
-        expected_strings(&quads, |i| i % 3 == 1 && i != 1_501)
-    );
 }
 
 /// A served file view whose row ids are still deferred — a located run past
 /// the 256 ids a match reads at once — answers its code columns from the copy
 /// family's run: the ids stay unread and no primary row is gathered. A
 /// smaller run, whose ids the match read, gathers its rows. Both answer the
-/// in-memory store's codes, tombstoned rows dropped. A run within the
+/// in-memory store's codes. A run within the
 /// point-read cap serves its quads by point reads, wherever it sits in the
 /// child, whether the match read its ids or not; a wider one by a scan of
 /// the run.
@@ -372,15 +277,13 @@ async fn test_copy_index_file_serves_code_columns_from_the_run() {
     for rows in [24_000, 3_600] {
         let quads = graph_modular_quads(rows, 4, 3, 7, &[GraphName::DefaultGraph]);
         let (_dir, path) = write_store_file(
-            quads.clone(),
+            quads,
             LayoutStrategy::Dictionary,
             vec![IndexType::SecondaryByCopy],
         )
         .await;
         let file = VortexRdfStore::from_file(&path).await.unwrap();
         let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
-        let deleted = file.delete_quad(&quads[1]).await.unwrap();
-        let memory_deleted = memory.delete_quad(&quads[1]).await.unwrap();
         let patterns: [(Option<&NamedNode>, Option<&Term>, &str); 3] = [
             (Some(&p1), None, "index:posg"),
             (Some(&p1), Some(&o1), "index:posg"),
@@ -396,45 +299,43 @@ async fn test_copy_index_file_serves_code_columns_from_the_run() {
                 .size()
                 .await
                 .unwrap();
-            for (store, in_memory) in [(&file, &memory), (&deleted, &memory_deleted)] {
-                let served = matched_view(store, None, p, o, None).await;
-                assert_eq!(
-                    served_component(&served),
-                    Some(component),
-                    "{rows} {p:?} {o:?}"
-                );
-                let pending = selection_pending(&served);
-                assert_eq!(
-                    pending,
-                    width > 256,
-                    "{rows} {p:?} {o:?}: only a run past 256 rows defers its ids"
-                );
-                let rec = Recorder::start();
-                let strings = view_strings(&served).await;
-                assert_eq!(
-                    rec.count(&Event::RowScan),
-                    usize::from(width > 1_024),
-                    "{rows} {p:?} {o:?}: a run within the cap is served without a scan"
-                );
-                assert_eq!(
-                    strings,
-                    view_strings(&matched_view(in_memory, None, p, o, None).await).await,
-                    "{rows} {p:?} {o:?}"
-                );
-                let reads = file.debug_located_rid_reads().unwrap();
-                let codes = sorted_rows(&served).await;
-                assert_eq!(
-                    file.debug_located_rid_reads().unwrap(),
-                    reads,
-                    "{rows} {p:?} {o:?}: no row id is read"
-                );
-                if pending {
-                    assert_eq!(served.debug_row_ids_materialized(), Some(false));
-                }
-                let want = sorted_rows(&matched_view(in_memory, None, p, o, None).await).await;
-                assert_eq!(codes, want, "{rows} {p:?} {o:?}");
-                assert_eq!(codes.len(), served.size().await.unwrap());
+            let served = matched_view(&file, None, p, o, None).await;
+            assert_eq!(
+                served_component(&served),
+                Some(component),
+                "{rows} {p:?} {o:?}"
+            );
+            let pending = selection_pending(&served);
+            assert_eq!(
+                pending,
+                width > 256,
+                "{rows} {p:?} {o:?}: only a run past 256 rows defers its ids"
+            );
+            let rec = Recorder::start();
+            let strings = view_strings(&served).await;
+            assert_eq!(
+                rec.count(&Event::RowScan),
+                usize::from(width > 1_024),
+                "{rows} {p:?} {o:?}: a run within the cap is served without a scan"
+            );
+            assert_eq!(
+                strings,
+                view_strings(&matched_view(&memory, None, p, o, None).await).await,
+                "{rows} {p:?} {o:?}"
+            );
+            let reads = file.debug_located_rid_reads().unwrap();
+            let codes = sorted_rows(&served).await;
+            assert_eq!(
+                file.debug_located_rid_reads().unwrap(),
+                reads,
+                "{rows} {p:?} {o:?}: no row id is read"
+            );
+            if pending {
+                assert_eq!(served.debug_row_ids_materialized(), Some(false));
             }
+            let want = sorted_rows(&matched_view(&memory, None, p, o, None).await).await;
+            assert_eq!(codes, want, "{rows} {p:?} {o:?}");
+            assert_eq!(codes.len(), served.size().await.unwrap());
         }
     }
 }
@@ -595,15 +496,6 @@ async fn run_reference_index_file_test(layout: LayoutStrategy, located: bool) {
     assert_eq!(view_strings(&zero).await, Vec::<String>::new());
     assert_eq!(zero.size().await.unwrap(), 0);
 
-    // Tombstones ride the resolved ids: a deleted row leaves the run.
-    let deleted = store.delete_quad(&quads[2]).await.unwrap();
-    let after = matched_view(&deleted, None, None, Some(&o2), None).await;
-    assert_eq!(after.size().await.unwrap(), 128);
-    assert_eq!(
-        view_strings(&after).await,
-        expected_strings(&quads, |i| i % 7 == 2 && i != 2)
-    );
-
     // Chaining composes the resolutions the same way either path resolves
     // them.
     let chained = matched_view(&by_p, None, None, Some(&o2), None).await;
@@ -631,12 +523,11 @@ async fn test_reference_index_file_typed_object() {
 /// A reference-index count over a located run (predicate-only or
 /// object-only, nothing residual) is the run's width: no row id is read — on
 /// file the located-rid-read hook stays at 0. `limit` caps it; a window reads
-/// only the rows it takes, in base order; a residual or tombstones send the
-/// count through the ids, and under a tombstone a file view's statistics
-/// bound it by the run's width until they are read.
+/// only the rows it takes, in base order; a residual sends the count
+/// through the ids. The public match leaves the run's ids to its first read.
 #[tokio::test]
 async fn test_reference_index_counts_located_runs_from_width() {
-    use crate::store::{IdsNeed, Probe, RowCountHint};
+    use crate::store::{IdsNeed, Probe};
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_store_file(
         quads.clone(),
@@ -702,10 +593,20 @@ async fn test_reference_index_counts_located_runs_from_width() {
             no_rid_reads,
             "the count of a window(0, 10) probe reads no row id"
         );
-        // The public match still computes its ids: its rows may be streamed.
+        // The public match leaves its ids to the read of its rows.
         let matched = matched_view(&store, None, Some(&p1), None, None).await;
-        assert!(!selection_pending(&matched));
+        assert!(selection_pending(&matched));
+        assert_eq!(
+            matched.debug_row_ids_materialized(),
+            Some(false),
+            "the match reads no row id"
+        );
         let all = matched.code_columns_gathered().await.unwrap();
+        assert_eq!(
+            matched.debug_row_ids_materialized(),
+            Some(true),
+            "its first read reads them"
+        );
         for (offset, limit) in [(0usize, 5usize), (7, 20), (295, 10), (300, 3)] {
             let windowed = store
                 .run_probe(&by_p.clone().window(offset, Some(limit)))
@@ -724,29 +625,6 @@ async fn test_reference_index_counts_located_runs_from_width() {
             store.count_many(&[both]).await.unwrap(),
             vec![expected_strings(&quads, |i| i % 21 == 16).len()]
         );
-        let deleted = store.delete_quad(&quads[1]).await.unwrap();
-        assert_eq!(deleted.count_many(&[by_p]).await.unwrap(), vec![299]);
-        // The counted run under the tombstone: on file its width bounds its
-        // rows until its ids are read; in memory they decode to count them.
-        let counted = deleted
-            .match_pattern_for(
-                None,
-                Some(&p1),
-                None,
-                None,
-                IdsNeed::CountOrWindow { reach: usize::MAX },
-            )
-            .await
-            .unwrap();
-        let rows = |view: &VortexRdfStore| view.view_statistics().unwrap().rows;
-        let unread = if on_file {
-            RowCountHint::at_most(300)
-        } else {
-            RowCountHint::exact(299)
-        };
-        assert_eq!(rows(&counted), unread);
-        assert_eq!(counted.size().await.unwrap(), 299);
-        assert_eq!(rows(&counted), RowCountHint::exact(299));
     }
 }
 
@@ -776,7 +654,7 @@ async fn test_reference_index_file_checks_sparse_residual_by_point_reads() {
         assert!(!want.is_empty(), "{rows}");
 
         let matched = matched_view(&file, None, Some(&p1), Some(&o2), None).await;
-        let stats = matched.view_statistics().unwrap();
+        let stats = matched.view_statistics();
         assert_eq!(
             (stats.file_backed, stats.pending_filter),
             (true, !sparse),
@@ -795,22 +673,6 @@ async fn test_reference_index_file_checks_sparse_residual_by_point_reads() {
             );
         }
 
-        // A tombstoned match leaves the count and the rows.
-        let doomed = quads
-            .iter()
-            .enumerate()
-            .find(|(i, _)| i % 3 == 1 && i % o_mod == 2)
-            .map(|(i, _)| i)
-            .unwrap();
-        let deleted = file.delete_quad(&quads[doomed]).await.unwrap();
-        let after = matched_view(&deleted, None, Some(&p1), Some(&o2), None).await;
-        assert_eq!(after.size().await.unwrap(), want.len() - 1, "{rows}");
-        assert_eq!(
-            view_strings(&after).await,
-            expected_strings(&quads, |i| i % 3 == 1 && i % o_mod == 2 && i != doomed),
-            "{rows}"
-        );
-
         // A residual no located row satisfies — a known term, never a
         // predicate — leaves an empty view.
         let subject_as_p = iri("s00000");
@@ -826,6 +688,9 @@ async fn test_reference_index_file_checks_sparse_residual_by_point_reads() {
 /// - the row ids requested from the located run (the read counter) grow by
 ///   exactly the window's size — so by none for an empty window, which is no
 ///   limit, or an offset at or past the run's end;
+/// - a window that cannot cut the run (no offset, a limit reaching its end)
+///   is the run as the match left it, reading none of its ids until a read
+///   needs them;
 /// - a read within the point-read cap ([`point_sized`], which a test may
 ///   force smaller) takes the run's ids by point reads, a wider one by one
 ///   rid-only scan, wherever the run sits in its child;
@@ -886,6 +751,7 @@ pub(super) async fn assert_windows_read_only_their_rows(
     assert_eq!(pending.debug_row_ids_materialized(), Some(false));
     for &(offset, limit) in windows {
         let (from, to) = span(offset, limit);
+        let cuts = offset != 0 || limit < width;
         let (before, scans_before) = (reads(), scans());
         let window = store
             .run_probe(&probe.clone().window(offset, Some(limit)))
@@ -893,12 +759,12 @@ pub(super) async fn assert_windows_read_only_their_rows(
             .unwrap();
         assert_eq!(
             reads() - before,
-            to - from,
+            if cuts { to - from } else { 0 },
             "({offset}, {limit}) reads exactly its own rows"
         );
         assert_eq!(
             scans() - scans_before,
-            usize::from(!point_sized((to - from) as u64)),
+            usize::from(cuts && !point_sized((to - from) as u64)),
             "({offset}, {limit}) scans only past the point-read cap"
         );
         // The same window taken beside the pending view leaves its ids unread.
@@ -908,7 +774,19 @@ pub(super) async fn assert_windows_read_only_their_rows(
             Some(false),
             "({offset}, {limit}) leaves the run's ids unread"
         );
-        for view in [&window, &beside] {
+        // A window that cannot cut the run is the pending view itself:
+        // reading it would read the ids every later window is taken beside.
+        let views = if cuts {
+            vec![&window, &beside]
+        } else {
+            assert_eq!(
+                window.debug_row_ids_materialized(),
+                Some(false),
+                "({offset}, {limit}) leaves its ids to the first read"
+            );
+            vec![&window]
+        };
+        for view in views {
             assert_eq!(view.size().await.unwrap(), to - from, "({offset}, {limit})");
             let cols = view.code_columns_gathered().await.unwrap();
             for (col, whole) in cols.iter().zip(&all) {
@@ -927,15 +805,15 @@ pub(super) async fn assert_windows_read_only_their_rows(
 /// its rows, and an empty one (no limit, or an offset at or past the end)
 /// none — point-read inside the point-read cap and taken by a range scan
 /// beyond it, under a cap of [`NARROW_CAP`] rows, which the fixture's runs
-/// straddle. What the run's width cannot answer (a residual term, a
-/// tombstone) reads the run in the general match.
+/// straddle. What the run's width cannot answer (a residual term) reads the
+/// run in the general match.
 #[tokio::test]
 async fn test_reference_index_window_reads_only_its_rows() {
     use crate::store::Probe;
     let _cap = ForcedPointCap::set(NARROW_CAP);
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_store_file(
-        quads.clone(),
+        quads,
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByReference],
     )
@@ -998,8 +876,7 @@ async fn test_reference_index_window_reads_only_its_rows() {
     // What the run's width cannot answer reads the run in the general match:
     // a residual term leaves the object's 129 ids to be filtered by the
     // predicate (the probe itself takes the located run, as a probe with no
-    // keep does), and a tombstone, on which no located run answers, sends
-    // the predicate's 300 through the ids.
+    // keep does).
     let reads = || store.debug_located_rid_reads().unwrap();
     let both = Probe::new(None, Some(p1.clone()), Some(o2.clone()), None);
     assert_eq!(
@@ -1009,16 +886,11 @@ async fn test_reference_index_window_reads_only_its_rows() {
     let before = reads();
     assert_eq!(store.matched_count(&both).await.unwrap(), 43);
     assert_eq!(reads() - before, 129);
-    let deleted = store.delete_quad(&quads[1]).await.unwrap();
-    let before = reads();
-    let by_p = Probe::new(None, Some(p1.clone()), None, None);
-    assert_eq!(deleted.count_many(&[by_p]).await.unwrap(), vec![299]);
-    assert_eq!(reads() - before, 300);
 }
 
 /// A pending located run resolves wherever a consumer needs its ids: a keep
-/// and a chained match first read the run, and an appended tail's rows follow
-/// the base's in a count and across a window's end — every answer agreeing
+/// and a chained match first read the run, and a view that is already
+/// restricted intersects the run with its own rows — every answer agreeing
 /// with the exact view.
 #[tokio::test]
 async fn test_reference_index_pending_run_composes() {
@@ -1122,77 +994,32 @@ async fn test_reference_index_pending_run_composes() {
             view_strings(&window).await,
             expected_strings(&quads, |i| [58, 79, 100].contains(&i))
         );
-
-        // An appended tail follows the base: its row counts after the run's
-        // 300, and a window across the boundary takes both sides.
-        let appended = make_quad(
-            "http://example.org/s9999",
-            "http://example.org/p1",
-            "o9",
-            GraphName::DefaultGraph,
-        );
-        let tailed = store.add_quad(appended.clone()).await.unwrap();
-        let by_p = Probe::new(None, Some(p1.clone()), None, None);
-        assert_eq!(
-            tailed
-                .count_many(&[
-                    by_p.clone(),
-                    by_p.clone().window(295, Some(10)),
-                    by_p.clone().window(0, Some(5)),
-                    by_p.clone().window(300, Some(5)),
-                ])
-                .await
-                .unwrap(),
-            vec![301, 6, 5, 1]
-        );
-        let base_rows: Vec<&Quad> = quads.iter().skip(1).step_by(3).collect();
-        assert_eq!(base_rows.len(), 300);
-        let strings = |rows: Vec<&Quad>| {
-            let mut strings: Vec<String> = rows.iter().map(|q| q.to_string()).collect();
-            strings.sort();
-            strings
-        };
-        for (offset, limit, want) in [
-            (
-                295usize,
-                10usize,
-                [&base_rows[295..], &[&appended][..]].concat(),
-            ),
-            (0, 5, base_rows[..5].to_vec()),
-            (300, 5, vec![&appended]),
-            (298, 1, vec![base_rows[298]]),
-        ] {
-            let window = tailed
-                .run_probe(&by_p.clone().window(offset, Some(limit)))
-                .await
-                .unwrap();
-            assert_eq!(
-                view_strings(&window).await,
-                strings(want),
-                "({offset}, {limit})"
-            );
-        }
     }
 }
 
-/// A view built only to be counted or windowed is pending without a serve
-/// plan — the one state nothing that reads rows may hold — and no view a
-/// caller gets back is: not the row path's, nor a window, a keep, or a
-/// probe's, windowed or not, with keeps or without.
+/// A reference run's ids stay pending on whatever view its match leaves,
+/// one built to be counted as much as one built for its rows: no plan reads
+/// the run, so its width counts it, and the first read that needs its ids
+/// takes them. Every read answers the rows the ids name, as do the windows,
+/// keeps and probes of the view, windowed or not, with keeps or without.
 #[tokio::test]
-async fn test_only_a_counted_view_is_pending_without_a_plan() {
+async fn test_a_reference_run_leaves_its_ids_to_the_first_read() {
     use crate::store::{IdsNeed, Probe};
     let quads = graph_modular_quads(900, 4, 3, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_store_file(
-        quads,
+        quads.clone(),
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByReference],
     )
     .await;
     let p1 = iri("p1");
-    for store in [
-        VortexRdfStore::from_file(&path).await.unwrap(),
-        VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+    let by_p = expected_strings(&quads, |i| i % 3 == 1);
+    for (residency, store) in [
+        ("file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
     ] {
         let counted = store
             .match_pattern_for(
@@ -1204,72 +1031,69 @@ async fn test_only_a_counted_view_is_pending_without_a_plan() {
             )
             .await
             .unwrap();
-        assert!(counted.debug_pending_without_plan());
-        // Resolving it leaves none behind, and the row path never builds one.
-        let admit_all = Keep::range(0..TermCode::MAX);
-        let window = counted.window(3, 10).await.unwrap();
-        assert!(!window.debug_pending_without_plan());
-        let kept = counted.keep(QuadColumn::O, &admit_all).await.unwrap();
-        assert!(!kept.debug_pending_without_plan());
         let rows = matched_view(&store, None, Some(&p1), None, None).await;
-        assert!(!rows.debug_pending_without_plan());
+        for (tag, view) in [("counted", &counted), ("rows", &rows)] {
+            let tag = format!("{residency}, {tag}");
+            assert!(view.debug_pending_without_plan(), "{tag}");
+            assert_eq!(view.size().await.unwrap(), 300, "{tag}");
+            assert_eq!(
+                view.debug_row_ids_materialized(),
+                Some(false),
+                "{tag}: counted by the run's width"
+            );
+            assert_eq!(view_strings(view).await, by_p, "{tag}");
+            assert_eq!(
+                view.debug_row_ids_materialized(),
+                Some(true),
+                "{tag}: read through the run's ids"
+            );
+        }
 
-        let by_p = Probe::new(None, Some(p1.clone()), None, None);
+        // What reads the view takes the ids it needs, and leaves none
+        // pending behind: a keep of `"o0"` to `"o2"`, which the objects'
+        // bounds (`"o0"` to `"o6"`) leave to the rows.
+        let window = rows.window(3, 10).await.unwrap();
+        assert_eq!(view_strings(&window).await, by_p[3..13], "{residency}");
+        let (o0, _) = store
+            .dict_reader()
+            .unwrap()
+            .prefix_range("\"o")
+            .await
+            .unwrap();
+        let kept = rows
+            .keep(QuadColumn::O, &Keep::range(o0..o0 + 3))
+            .await
+            .unwrap();
+        // The keep waits for the view's first read, which runs it.
+        let by_p_and_o = expected_strings(&quads, |i| i % 3 == 1 && i % 7 < 3);
+        assert_eq!(view_strings(&kept).await, by_p_and_o, "{residency}");
+        assert!(!kept.debug_pending_without_plan(), "{residency}");
+        let admit_all = Keep::range(0..TermCode::MAX);
+
+        let probe = Probe::new(None, Some(p1.clone()), None, None);
         let probes = [
-            by_p.clone(),
-            by_p.clone().window(0, Some(5)),
-            by_p.clone().window(5, None),
-            by_p.clone().window(0, Some(0)),
-            by_p.clone().keep(QuadColumn::O, admit_all.clone()),
-            by_p.clone()
-                .keep(QuadColumn::O, admit_all.clone())
-                .window(1, Some(2)),
+            (probe.clone(), 0..300),
+            (probe.clone().window(0, Some(5)), 0..5),
+            (probe.clone().window(5, None), 5..300),
+            (probe.clone().window(0, Some(0)), 0..0),
+            (probe.clone().keep(QuadColumn::O, admit_all.clone()), 0..300),
+            (
+                probe
+                    .clone()
+                    .keep(QuadColumn::O, admit_all.clone())
+                    .window(1, Some(2)),
+                1..3,
+            ),
         ];
-        for probe in &probes {
+        for (probe, expected) in &probes {
             let view = store.run_probe(probe).await.unwrap();
-            assert!(!view.debug_pending_without_plan(), "{probe:?}");
+            assert_eq!(
+                view_strings(&view).await,
+                by_p[expected.clone()],
+                "{residency} {probe:?}"
+            );
         }
     }
-}
-
-/// Streaming the rows of a view built only to be counted is refused loudly,
-/// not answered from a selection nobody read.
-async fn stream_a_counted_view(open: impl AsyncFnOnce(&std::path::Path) -> VortexRdfStore) {
-    use crate::store::IdsNeed;
-    let quads = graph_modular_quads(60, 3, 3, 7, &[GraphName::DefaultGraph]);
-    let (_dir, path) = write_store_file(
-        quads,
-        LayoutStrategy::Dictionary,
-        vec![IndexType::SecondaryByReference],
-    )
-    .await;
-    let store = open(&path).await;
-    let p1 = iri("p1");
-    let counted = store
-        .match_pattern_for(
-            None,
-            Some(&p1),
-            None,
-            None,
-            IdsNeed::CountOrWindow { reach: usize::MAX },
-        )
-        .await
-        .unwrap();
-    assert!(counted.debug_pending_without_plan());
-    let _ = counted.quads_vec().await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "count/window view")]
-async fn test_a_counted_file_view_cannot_be_streamed() {
-    stream_a_counted_view(async |path| VortexRdfStore::from_file(path).await.unwrap()).await;
-}
-
-#[tokio::test]
-#[should_panic(expected = "count/window view")]
-async fn test_a_counted_in_memory_view_cannot_be_streamed() {
-    stream_a_counted_view(async |path| VortexRdfStore::from_file_in_memory(path).await.unwrap())
-        .await;
 }
 
 /// The reference children's columns written as several flat leaves — as a
@@ -1523,7 +1347,7 @@ async fn test_reference_index_counts_with_named_graphs() {
 /// split by split under a string layout, whose columns have no chunk probes.
 /// The `quads` stream and the N-Quads export's raw stream take them as
 /// `quads_vec` does, none of them runs a row scan, and the export lifts no
-/// dictionary. The rows are the in-memory store's, tombstoned rows dropped.
+/// dictionary. The rows are the in-memory store's.
 #[tokio::test]
 async fn test_reference_index_file_takes_sparse_ids() {
     /// `view`'s N-Quads export, as sorted lines.
@@ -1543,7 +1367,7 @@ async fn test_reference_index_file_takes_sparse_ids() {
 
     let quads = graph_modular_quads(100_000, 6, 3, 333, &[GraphName::DefaultGraph]);
     let o5 = plain_literal("o5");
-    let doomed = 5 + 333 * 7;
+    let want = expected_strings(&quads, |i| i % 333 == 5);
     for (layout, through_chunks) in [
         (LayoutStrategy::Dictionary, true),
         (LayoutStrategy::Default, false),
@@ -1552,46 +1376,41 @@ async fn test_reference_index_file_takes_sparse_ids() {
             write_store_file(quads.clone(), layout, vec![IndexType::SecondaryByReference]).await;
         let file = VortexRdfStore::from_file(&path).await.unwrap();
         let memory = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
-        let deleted = file.delete_quad(&quads[doomed]).await.unwrap();
-        let memory_deleted = memory.delete_quad(&quads[doomed]).await.unwrap();
-        for (store, in_memory, rows) in [(&file, &memory, 301), (&deleted, &memory_deleted, 300)] {
-            let matched = matched_view(store, None, None, Some(&o5), None).await;
-            let want = expected_strings(&quads, |i| i % 333 == 5 && (rows == 301 || i != doomed));
-            let in_memory_matched = matched_view(in_memory, None, None, Some(&o5), None).await;
-            let want_lines = export_lines(&in_memory_matched).await;
-            assert_eq!(want_lines.len(), rows, "{layout:?} {rows}");
-            for read in ["quads_vec", "quads", "export"] {
-                let label = format!("{layout:?} {rows} {read}");
-                let rec = Recorder::start();
-                let (got, expected) = match read {
-                    "quads_vec" => (view_strings(&matched).await, &want),
-                    "quads" => {
-                        let decoded: Vec<Quad> = matched.quads().try_collect().await.unwrap();
-                        (quad_strings(&decoded), &want)
-                    }
-                    _ => (export_lines(&matched).await, &want_lines),
-                };
-                let takes = |through_chunks| rec.count(&Event::Take { through_chunks });
-                if through_chunks {
-                    assert!(takes(true) > 0, "{label}: taken through the chunk probes");
-                    assert_eq!(takes(false), 0, "{label}");
-                } else {
-                    assert!(takes(false) > 0, "{label}: taken split by split");
-                    assert_eq!(takes(true), 0, "{label}");
+        let matched = matched_view(&file, None, None, Some(&o5), None).await;
+        let in_memory_matched = matched_view(&memory, None, None, Some(&o5), None).await;
+        let want_lines = export_lines(&in_memory_matched).await;
+        assert_eq!(want_lines.len(), 301, "{layout:?}");
+        for read in ["quads_vec", "quads", "export"] {
+            let label = format!("{layout:?} {read}");
+            let rec = Recorder::start();
+            let (got, expected) = match read {
+                "quads_vec" => (view_strings(&matched).await, &want),
+                "quads" => {
+                    let decoded: Vec<Quad> = matched.quads().try_collect().await.unwrap();
+                    (quad_strings(&decoded), &want)
                 }
-                assert_eq!(rec.count(&Event::RowScan), 0, "{label}: no row scan");
-                assert_eq!(&got, expected, "{label}");
-            }
-            let label = format!("{layout:?} {rows}");
+                _ => (export_lines(&matched).await, &want_lines),
+            };
+            let takes = |through_chunks| rec.count(&Event::Take { through_chunks });
             if through_chunks {
-                assert_eq!(matched.debug_dict_lifts(), Some(0), "{label}: no lift");
+                assert!(takes(true) > 0, "{label}: taken through the chunk probes");
+                assert_eq!(takes(false), 0, "{label}");
+            } else {
+                assert!(takes(false) > 0, "{label}: taken split by split");
+                assert_eq!(takes(true), 0, "{label}");
             }
-            assert_eq!(view_strings(&in_memory_matched).await, want, "{label}");
-            if through_chunks {
-                let codes = sorted_rows(&matched).await;
-                assert_eq!(codes.len(), rows, "{label}");
-                assert_eq!(codes, sorted_rows(&in_memory_matched).await, "{label}");
-            }
+            assert_eq!(rec.count(&Event::RowScan), 0, "{label}: no row scan");
+            assert_eq!(&got, expected, "{label}");
+        }
+        let label = format!("{layout:?}");
+        if through_chunks {
+            assert_eq!(matched.debug_dict_lifts(), Some(0), "{label}: no lift");
+        }
+        assert_eq!(view_strings(&in_memory_matched).await, want, "{label}");
+        if through_chunks {
+            let codes = sorted_rows(&matched).await;
+            assert_eq!(codes.len(), 301, "{label}");
+            assert_eq!(codes, sorted_rows(&in_memory_matched).await, "{label}");
         }
     }
 }

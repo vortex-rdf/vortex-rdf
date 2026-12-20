@@ -216,8 +216,7 @@ impl ObjectTerm {
 // ── rows ────────────────────────────────────────────────────────────────────
 
 /// Row `i` of the generated dataset, under moduli `m`: one definition of what a
-/// row *is*, shared by the in-process generator and by the mutation benchmarks,
-/// whose delete batch has to name rows the store actually holds.
+/// row *is*, shared by the in-process generator and the golden-value tests.
 pub fn dataset_quad(i: usize, m: Moduli) -> Quad {
     Quad::new(
         NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(subject_iri(i % m.n_subj))),
@@ -225,32 +224,6 @@ pub fn dataset_quad(i: usize, m: Moduli) -> Quad {
         object_term(i % m.n_obj).into_oxrdf(),
         GraphName::NamedNode(NamedNode::new_unchecked(graph_iri(i % m.n_graph))),
     )
-}
-
-/// The first `take` rows of an `n`-row dataset generated under moduli `m` —
-/// the delete batch of every mutation bench, so each delete tombstones a row
-/// the store holds.
-pub fn dataset_prefix(n: usize, m: Moduli, take: usize) -> Vec<Quad> {
-    (0..take.min(n)).map(|i| dataset_quad(i, m)).collect()
-}
-
-/// A batch in a namespace disjoint from the dataset's, so every add is a
-/// genuine insert. Same spelling as `fresh_quads` in `python/bench/datasets.py`,
-/// down to the default graph, so an add cell on every tab inserts the same
-/// terms.
-pub fn fresh_quads(n: usize) -> Vec<Quad> {
-    (0..n)
-        .map(|i| {
-            Quad::new(
-                NamedNode::new_unchecked(format!("{BASE}/fresh/2026/subject/{i:09}")),
-                NamedNode::new_unchecked(format!("{BASE}/fresh/2026/property/0000")),
-                Term::NamedNode(NamedNode::new_unchecked(format!(
-                    "{BASE}/fresh/2026/object/{i:09}"
-                ))),
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect()
 }
 
 // ── probe patterns ──────────────────────────────────────────────────────────

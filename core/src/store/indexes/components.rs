@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::{DType, FieldName, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::{Buffer, BufferMut};
@@ -36,8 +36,9 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{into_struct_array, make_string_array, named_struct};
 use crate::store::probes::StructProbes;
-use crate::store::schema::{ROW_ID_PTYPE, RowId, TermCode};
-use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS};
+use crate::store::schema::{PRIMARY_COLUMNS, ROW_ID_PTYPE, RowId, TermCode};
+use crate::zone_stats::quad_zones::QuadZones;
+use crate::zone_stats::zone_map::ColumnZones;
 
 use super::{ALL_INDEX_TYPES, IndexType, Indexes};
 
@@ -102,9 +103,10 @@ pub(crate) fn adopt_component(
         rows: Arc::new(ComponentRows {
             cell: OnceLock::new(),
             pending: Some(reader),
+            quads: OnceLock::new(),
         }),
         probes: StructProbes::new(),
-        graph_zones: None,
+        zones: Arc::default(),
     }
 }
 
@@ -135,24 +137,30 @@ pub(crate) struct IndexComponent {
     /// guard holds for the component's lifetime; [`rebuilt`](Self::rebuilt)
     /// takes a fresh cache.
     probes: Arc<StructProbes>,
-    /// The zone map of the component's graph column (`g`), with each zone's
-    /// recorded graphs, when that column is a code column zoned in
-    /// [`ZONE_ROWS`]-row zones covering the component's rows: taken while a
-    /// build compresses the component, or read from its child's zone table
-    /// at load. A run bound to a graph checks it inside the component, zone
-    /// by zone. `None` for a string column, a reference child written
-    /// without a graph column, and parts that carry none. Every rebuild of
-    /// the same rows keeps it.
-    graph_zones: Option<Arc<ColumnZones>>,
+    /// The zone maps of the component's code columns ([`QuadZones`]): `s`,
+    /// `p`, `o` and `g` of a copy child, `g` of a reference child that holds
+    /// one, each zoned in [`ZONE_ROWS`]-row zones covering the component's
+    /// rows, the graph column's with each zone's recorded graphs: taken while
+    /// a build compresses the component, or read from its child's zone tables
+    /// at load. A located run of the component classes its checks and keeps
+    /// against them zone by zone, and a run bound to a graph checks it inside
+    /// the component ([`graph_zones`](Self::graph_zones)). None for string
+    /// columns and parts that carry none. Every rebuild of the same rows
+    /// keeps them.
+    ///
+    /// [`ZONE_ROWS`]: crate::zone_stats::zone_map::ZONE_ROWS
+    zones: Arc<QuadZones>,
 }
 
 /// An [`IndexComponent`]'s rows: `cell` holds them as one struct in child
-/// schema once canonical (from construction, for a builder's emission), and
+/// schema once canonical (from construction, for a builder's emission),
 /// `pending` is the reader a deferred adoption scans to fill it (`None` for
-/// rows built in memory).
+/// rows built in memory), and `quads` a copy component's quad columns once
+/// projected off them ([`IndexComponent::quads`]).
 struct ComponentRows {
     cell: OnceLock<StructArray>,
     pending: Option<vortex_layout::LayoutReaderRef>,
+    quads: OnceLock<ArrayRef>,
 }
 
 impl IndexComponent {
@@ -164,9 +172,10 @@ impl IndexComponent {
             rows: Arc::new(ComponentRows {
                 cell: OnceLock::from(array),
                 pending: None,
+                quads: OnceLock::new(),
             }),
             probes: StructProbes::new(),
-            graph_zones: None,
+            zones: Arc::default(),
         }
     }
 
@@ -184,6 +193,22 @@ impl IndexComponent {
         };
         let executed = into_struct_array(crate::io::read::scan_all_reader_sync(reader.clone())?)?;
         Ok(self.rows.cell.get_or_init(|| executed))
+    }
+
+    /// A copy component's quad columns, `(s, p, o, g)` under the primary
+    /// names ([`PRIMARY_COLUMNS`]), projected off its rows (no copy) on first
+    /// use and shared by every clone, as its probes are: what an in-memory
+    /// serve plan slices or takes, leaving the row id out. Materializes a
+    /// deferred component, like [`rows`](Self::rows); two consumers racing on
+    /// first touch may both project, and both read the stored struct.
+    pub(crate) fn quads(&self) -> Result<ArrayRef> {
+        if let Some(quads) = self.rows.quads.get() {
+            return Ok(quads.clone());
+        }
+        let names: Vec<FieldName> = PRIMARY_COLUMNS.into_iter().map(FieldName::from).collect();
+        let quads = self.rows()?.project(&names)?.into_array();
+        observe!(ServedQuadsProjected);
+        Ok(self.rows.quads.get_or_init(|| quads).clone())
     }
 
     /// This component as a [`ChildStream`] over its rows: how a store's
@@ -204,7 +229,7 @@ impl IndexComponent {
     /// the tests that assemble store files by hand.
     #[cfg(test)]
     pub(crate) fn to_write(&self) -> Result<NativeComponentWrite> {
-        self.to_stream()?.into_write()
+        self.to_stream()?.into_write(None)
     }
 
     /// The inverse of [`to_stream`](Self::to_stream): the child's streamed
@@ -245,6 +270,7 @@ impl IndexComponent {
             rows: Arc::new(ComponentRows {
                 cell: OnceLock::from(array),
                 pending: None,
+                quads: OnceLock::new(),
             }),
             probes: StructProbes::new(),
             ..self
@@ -275,42 +301,43 @@ impl IndexComponent {
     ///
     /// [`resident::with_compressed_int_children`]: crate::store::resident::with_compressed_int_children
     ///
-    /// The pass that compresses the graph column takes its zone map, with
-    /// each zone's recorded graphs ([`graph_zones`](Self::graph_zones)).
+    /// The pass that compresses the code columns takes their zone maps, the
+    /// graph column's with each zone's recorded graphs
+    /// ([`zones`](Self::zones)).
     pub(crate) fn into_compressed(self) -> Result<Self> {
-        let mut graph = None;
+        let mut zones = QuadZones::default();
         let component = self.rebuilt(|rows| {
-            let (rows, zones) = crate::store::resident::with_compressed_int_children(
+            let (rows, built) = crate::store::resident::with_compressed_int_children(
                 rows,
                 crate::store::resident::CodeTable::Component,
             )?;
-            graph = zones.of_column(crate::store::schema::COL_G).cloned();
+            zones = built;
             Ok(rows)
         })?;
-        Ok(component.with_graph_zones(graph))
+        Ok(component.with_zones(zones))
+    }
+
+    /// The zone maps of the component's code columns, those it keeps.
+    pub(crate) fn zones(&self) -> &Arc<QuadZones> {
+        &self.zones
     }
 
     /// The zone map of the component's graph column, with each zone's
     /// recorded graphs, if it keeps one.
     pub(crate) fn graph_zones(&self) -> Option<&Arc<ColumnZones>> {
-        self.graph_zones.as_ref()
+        self.zones.get(crate::store::schema::GRAPH_SLOT)
     }
 
-    /// This component keeping `zones` as its graph column's zone map, or none
-    /// when they do not cover its rows in [`ZONE_ROWS`]-row zones: a map of
-    /// other zones or rows would not line up with them. Reads no row, a
-    /// deferred adoption's count coming from its reader.
-    pub(crate) fn with_graph_zones(self, zones: Option<Arc<ColumnZones>>) -> Self {
-        let rows = self.row_count();
-        let graph_zones = zones.filter(|zones| {
-            zones.zone_len() == ZONE_ROWS as u64
-                && zones.zones() == rows.div_ceil(ZONE_ROWS as u64)
-                && zones.row_count() == rows
-        });
-        Self {
-            graph_zones,
-            ..self
-        }
+    /// This component keeping `zones` as its code columns' zone maps, each
+    /// only where it covers the component's rows in [`ZONE_ROWS`]-row zones
+    /// ([`QuadZones::covering`]): a map of other zones or rows would not line
+    /// up with them. Reads no row, a deferred adoption's count coming from
+    /// its reader.
+    ///
+    /// [`ZONE_ROWS`]: crate::zone_stats::zone_map::ZONE_ROWS
+    pub(crate) fn with_zones(self, zones: QuadZones) -> Self {
+        let zones = Arc::new(zones.covering(self.row_count()));
+        Self { zones, ..self }
     }
 
     /// How many rows the component holds: its rows' length, or a deferred
@@ -431,12 +458,14 @@ impl ChildStream {
     /// component and its slug, says `sorted: true` (an index child is in its
     /// key order by definition; the term resolvers of 0.14 and earlier search
     /// a child only when its descriptor says so) and carries the source's
-    /// dtype, and
-    /// the child is written through [`child_strategy`]. The one spelling of
-    /// an index child's descriptor.
-    pub(crate) fn into_write(self) -> Result<NativeComponentWrite> {
+    /// dtype, and the child is written through [`child_strategy`] at
+    /// `concurrency`. The one spelling of an index child's descriptor.
+    pub(crate) fn into_write(
+        self,
+        concurrency: Option<std::num::NonZeroUsize>,
+    ) -> Result<NativeComponentWrite> {
         let dtype = self.source.dtype().clone();
-        let strategy = child_strategy(&dtype);
+        let strategy = child_strategy(&dtype, concurrency);
         Ok(NativeComponentWrite::new(
             StoreComponentDescriptor {
                 name: self.identity.name.into(),
@@ -545,6 +574,60 @@ pub(crate) fn run_order_row_ids(row_id_column: ArrayRef) -> Result<Buffer<RowId>
     let ids = decoded_row_ids(row_id_column)?;
     check_all_addressable(&ids)?;
     Ok(ids)
+}
+
+/// The rows `runs` (ascending, disjoint) of a row-id column read through
+/// its probe into the base rows their ids name ([`base_row`]), in the
+/// column's order: those rows alone, a run a read, where a decode takes the
+/// column whole ([`run_order_row_ids`]). Ids past what a `usize` holds are
+/// refused.
+///
+/// [`base_row`]: super::base_row
+pub(crate) fn probed_row_ids(
+    probe: &vortex_rdf_encoded_search::SortedProbe<'_>,
+    runs: &[Range<u64>],
+) -> Result<Buffer<RowId>> {
+    let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+    observe!(RidsRead(len));
+    let mut ids = BufferMut::<RowId>::zeroed(len);
+    let mut at = 0;
+    for run in runs {
+        let rows = (run.end - run.start) as usize;
+        probe.read_into(run.start as usize, &mut ids.as_mut_slice()[at..at + rows]);
+        at += rows;
+    }
+    probed_base_rows(ids)
+}
+
+/// The rows at `positions` (ascending) of a row-id column read through its
+/// probe into the base rows their ids name, in order: [`probed_row_ids`]
+/// for scattered rows, read in one batched pass.
+pub(crate) fn probed_row_ids_at(
+    probe: &vortex_rdf_encoded_search::SortedProbe<'_>,
+    positions: &[u64],
+) -> Result<Buffer<RowId>> {
+    observe!(RidsRead(positions.len()));
+    let indices: Vec<usize> = positions.iter().map(|&row| row as usize).collect();
+    let mut ids = BufferMut::<RowId>::zeroed(positions.len());
+    probe.read_at(&indices, ids.as_mut_slice());
+    probed_base_rows(ids)
+}
+
+/// Ids a probe read off a row-id column as the base rows they name
+/// ([`base_row`]), refused past what a `usize` holds.
+///
+/// [`base_row`]: super::base_row
+fn probed_base_rows(ids: BufferMut<RowId>) -> Result<Buffer<RowId>> {
+    #[cfg(test)]
+    let ids = {
+        let mut ids = ids;
+        for id in ids.as_mut_slice() {
+            *id = super::base_row(*id);
+        }
+        ids
+    };
+    check_all_addressable(&ids)?;
+    Ok(ids.freeze())
 }
 
 /// `ids`, unique row ids in any order, sorted ascending into a buffer of

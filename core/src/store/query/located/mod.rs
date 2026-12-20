@@ -7,25 +7,29 @@
 //! quad-table rows to read. A nested-loop join's per-binding probe is the
 //! caller: it holds codes, and its result is a few rows.
 //!
-//! A [`Probe`] with no keep is answered from a located run when one answers
-//! its pattern ([`count_probe`](VortexRdfStore::count_probe),
+//! A [`Probe`] is answered from a located run when one answers its pattern
+//! ([`count_probe`](VortexRdfStore::count_probe),
 //! [`probe_codes`](VortexRdfStore::probe_codes),
-//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)), its terms
-//! looked up as codes first, one dictionary search each, on a store whose
-//! rows are all in its term dictionary; and through the general match of
-//! its codes otherwise. A located run's rows that the
-//! other bound slots are checked at are checked as they are read, and
-//! nothing is kept on the store between calls: a window checks its run
-//! again, where a stream holds its position in the run and reads each row
-//! once.
+//! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
+//! keeps: by a bound slot's code, by a search of the slot the run sorts, by
+//! the rows a set's codes list in their own reference index, or by a test
+//! of a short run's rows. Its terms are looked up as codes first, one
+//! dictionary search each, on a store whose rows are all in its term
+//! dictionary; any other probe is answered through the general match of its
+//! codes. A located run's rows that the other bound slots are checked at,
+//! and its keeps tested at, are checked as they are read, and nothing is
+//! kept on the store between calls: a window checks its run again, where a
+//! stream holds its position in the run and reads each row once.
 //!
-//! The run itself lives in four modules: [`plan`] chooses the run that
-//! answers a pattern, [`run`] reads it, [`column`] searches and reads its
-//! tables' columns, a file's or an in-memory base's alike, and
-//! [`statistics`] asks the base's whole-column bounds and zone maps which
-//! of its rows its checks keep. Only their file variants need the
-//! `file-io` feature: without it (wasm) an in-memory store locates runs as
-//! a native one does.
+//! The run itself lives in seven modules: [`plan`] chooses the run that
+//! answers a pattern, [`keep`] applies a probe's keeps to it, [`listed`]
+//! reads a reference run's set keep from its codes' own runs, [`run`] reads
+//! it, [`zoned`] by the zones its statistics class, [`column`] searches and
+//! reads its tables' columns, a file's or an in-memory base's alike, and
+//! [`statistics`] asks the base's whole-column bounds and zone maps which of
+//! its rows its checks and keeps leave. Only their file
+//! variants need the `file-io` feature: without it (wasm) an in-memory
+//! store locates runs as a native one does.
 
 use vortex_buffer::Buffer;
 
@@ -90,28 +94,29 @@ pub struct LocatedCodes {
 impl VortexRdfStore {
     /// Whether a located run can answer any probe of this view: locating is
     /// on ([`locate_enabled`]), every row is in the term dictionary
-    /// ([`is_code_view`](Self::is_code_view)), no row is deleted, and the
-    /// view selects every row (a narrowed or pending selection is the
-    /// general match's to read). Whether one answers a given pattern is then
+    /// ([`is_code_view`](Self::is_code_view)), and the view selects every row
+    /// (a narrowed or pending selection is the general match's to read).
+    /// Whether one answers a given pattern is then
     /// [`located_run`](Self::located_run)'s to say.
     pub(in crate::store::query) fn can_locate(&self) -> bool {
-        locate_enabled()
-            && self.is_code_view()
-            && self.quads.deleted.is_none()
-            && self.quads.selection.is_all()
+        locate_enabled() && self.is_code_view() && self.quads.selection.is_all()
     }
 
-    /// The located run answering `probe`: a probe binding codes alone (the
-    /// reads look its terms up first, [`coded`](Self::coded)), with no keep,
-    /// whose pattern a run answers ([`locate_codes`](Self::locate_codes)
-    /// says when one does); `None` for any other probe.
+    /// The located run of `probe`'s pattern: a probe binding codes alone
+    /// (the reads look its terms up first, [`coded`](Self::coded)) whose
+    /// pattern a run answers ([`locate_codes`](Self::locate_codes) says when
+    /// one does); `None` for any other probe.
+    ///
+    /// Its reader narrows it by the probe's keeps in place
+    /// ([`LocatedRun::keep`]), and leaves the probe to the general match
+    /// where the run declines one. Narrowed here instead, the run would be
+    /// copied on its way to its reader on every probe, keeps or none, rather
+    /// than built where its reader keeps it.
     async fn probe_run(&self, probe: &Probe) -> Result<Option<LocatedRun>> {
-        let run = match probe.code_pattern() {
-            Some(pattern) if probe.keeps.is_empty() => self.located_run(pattern).await?,
-            _ => None,
-        };
-        observe!(when run.is_some(), ProbeLocated);
-        Ok(run)
+        match probe.code_pattern() {
+            Some(pattern) => self.located_run(pattern).await,
+            None => Ok(None),
+        }
     }
 
     /// [`count_probe`](Self::count_probe) of a probe a located run answers
@@ -122,10 +127,14 @@ impl VortexRdfStore {
         &self,
         probe: &Probe,
     ) -> Result<Option<usize>> {
-        match self.probe_run(probe).await? {
-            Some(mut run) => Ok(Some(run.count(probe.offset, probe.limit).await? as usize)),
-            None => Ok(None),
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
+            return Ok(None);
         }
+        observe!(ProbeLocated);
+        Ok(Some(run.count(probe.offset, probe.limit).await? as usize))
     }
 
     /// [`probe_codes`](Self::probe_codes) of a probe a located run answers
@@ -137,10 +146,14 @@ impl VortexRdfStore {
         &self,
         probe: &Probe,
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
-        match self.probe_run(probe).await? {
-            Some(mut run) => run.window_rows(probe.offset, probe.limit).await.map(Some),
-            None => Ok(None),
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
+            return Ok(None);
         }
+        observe!(ProbeLocated);
+        run.window_rows(probe.offset, probe.limit).await.map(Some)
     }
 
     /// [`probe_code_chunks`](Self::probe_code_chunks) of a probe a located
@@ -158,10 +171,19 @@ impl VortexRdfStore {
         columns: &[QuadColumn],
         batch_rows: usize,
     ) -> Result<Option<CodeChunkStream>> {
-        Ok(self
-            .probe_run(probe)
-            .await?
-            .map(|run| run.chunks(columns.to_vec(), batch_rows, probe.offset, probe.limit)))
+        let Some(mut run) = self.probe_run(probe).await? else {
+            return Ok(None);
+        };
+        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
+            return Ok(None);
+        }
+        observe!(ProbeLocated);
+        Ok(Some(run.chunks(
+            columns.to_vec(),
+            batch_rows,
+            probe.offset,
+            probe.limit,
+        )))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed
@@ -170,24 +192,24 @@ impl VortexRdfStore {
     /// [`run_probe`] instead, as a [`Probe`] of codes does.
     ///
     /// A run answers on a whole Dictionary-layout store, file-backed or in
-    /// memory (no tail, tombstones or narrowing), the same run on either, so
-    /// a store answers alike however it was opened, in any build. The bound
-    /// slots are searched as a prefix of a sorted table's key order: the
-    /// quad table's `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s
-    /// `(p, o, s, g)` or `index:ospg`'s `(o, s, p, g)`, and rows come in
-    /// that table's order. Bound slots past a free one (`s ? ? g`,
-    /// `? p ? g`) are checked on the run of the longest bound prefix: by the
-    /// quad table's whole-column bounds (a file's footer, an in-memory
-    /// base's zone maps) for the whole table, then zone by zone where the
-    /// checked columns have zone maps (in memory, the quad table's and an
-    /// index's `g`), and row by row otherwise, up to [`GAP_ROWS`]. A bound
-    /// `p` or `o` has a run in its reference index too (`index:ref-p`,
-    /// `index:ref-o`), which answers in the prefix run's place when it is
-    /// strictly shorter (a hub subject's many quads give way to its rare
-    /// object's few, `s ? o`), or alone when no prefix run does: its rows are
-    /// read from the quad table, a bound graph checked on the child's own `g`
-    /// where it holds one, zone by zone at any length, and the other slots at
-    /// the quad table's rows, up to [`GAP_ROWS`].
+    /// memory (no narrowing), the same run on either, so a store answers
+    /// alike however it was opened, in any build. The bound slots are
+    /// searched as a prefix of a sorted table's key order: the quad table's
+    /// `(s, p, o, g)` (a `quads_sorted` store), `index:posg`'s `(p, o, s, g)`
+    /// or `index:ospg`'s `(o, s, p, g)`, and rows come in that table's order.
+    /// Bound slots past a free one (`s ? ? g`, `? p ? g`) are checked on the
+    /// run of the longest bound prefix: by the quad table's whole-column
+    /// bounds (a file's footer, an in-memory base's zone maps) for the whole
+    /// table, then zone by zone where the checked columns have zone maps (in
+    /// memory, the quad table's and an index's `g`), and row by row
+    /// otherwise, up to [`GAP_ROWS`]. A bound `p` or `o` has a run in its
+    /// reference index too (`index:ref-p`, `index:ref-o`), which answers in
+    /// the prefix run's place when it is strictly shorter (a hub subject's
+    /// many quads give way to its rare object's few, `s ? o`), or alone when
+    /// no prefix run does: its rows are read from the quad table, a bound
+    /// graph checked on the child's own `g` where it holds one, zone by zone
+    /// at any length, and the other slots at the quad table's rows, up to
+    /// [`GAP_ROWS`].
     ///
     /// A code past the dictionary, or in a position no quad holds, matches
     /// nothing. Whether a run answers depends on the store and `pattern`
@@ -206,6 +228,10 @@ impl VortexRdfStore {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Option<LocatedCodes>> {
+        if self.has_pending_keeps() {
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.locate_codes(pattern, offset, limit)).await;
+        }
         match self.located_run(pattern).await? {
             Some(mut run) => run.window(offset, limit).await.map(Some),
             None => Ok(None),
@@ -214,8 +240,11 @@ impl VortexRdfStore {
 }
 
 mod column;
+mod keep;
+mod listed;
 mod plan;
 mod run;
 mod statistics;
+mod zoned;
 
 pub(crate) use plan::LocatedTables;

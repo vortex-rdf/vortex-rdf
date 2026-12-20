@@ -69,14 +69,6 @@ pub(crate) fn js_array_to_dictionary_array(
     sink.finish().map_err(core_err)
 }
 
-/// Mutation form: quads as `oxrdf::Quad`, which `add_quads` needs because its
-/// duplicate check goes through `match_pattern` on the parsed terms. Bounded by
-/// the batch size, so the extra owned copy is not the ingest concern that
-/// [`js_array_to_raw_quads`] avoids.
-pub(crate) fn js_array_to_quads(quads: &Array) -> Result<Vec<Quad>, JsValue> {
-    js_array_collect(quads, |q| q)
-}
-
 /// Decode the buffer [`pack_quads`] produced for the quads from array index
 /// `first` on, handing each quad to `emit` as it is decoded. Each term is
 /// built by its position's validated constructor in [`crate::terms`], the

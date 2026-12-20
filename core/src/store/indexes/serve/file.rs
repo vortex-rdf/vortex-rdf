@@ -14,21 +14,25 @@ use vortex_functions::expr::select;
 use vortex_layout::layouts::row_idx::row_idx;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
-use vortex_mask::Mask;
+use vortex_mask::{AllOr, Mask};
 
-use super::{LiveRows, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, is_live};
+use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
-use crate::store::indexes::copy::CHILD_COLUMNS;
+use crate::store::array::bool_array_to_mask;
 use crate::store::indexes::{COL_RID, LazyRowIds, base_row, get_or_try_init};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
 use crate::store::scan::file_reads::{component_point_rows, component_point_values};
 use crate::store::scan::file_scans::read_all_rows;
-use crate::store::schema::{QuadColumn, RowId, TermCode};
+use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
+use crate::store::scan::residual::mask_for;
+use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
+
+mod keep;
 
 /// An index's serving plan for a file-backed view: the matched rows are those
 /// where every `(column, value)` term equality holds, a contiguous run of
@@ -68,6 +72,11 @@ pub(crate) struct FileServePlan {
     /// filtered. `None` when unlocated, or when a constraint the location did
     /// not cover would make the range over-approximate.
     run: Option<Range<u64>>,
+    /// The keys' run an unlocated run lies in, when the resolution located
+    /// it but a residual term filters it ([`RunBound`]): what finds the
+    /// run's rows reads only these. `None` when the location declined, or
+    /// when `run` is known.
+    bound: Option<RunBound>,
     /// The rows of the run a narrowing (a window, keep, partition or chained
     /// match) left the view; `None` for the match's own plan.
     narrowed: Option<ServedSpan>,
@@ -99,19 +108,28 @@ struct PlanCells {
     /// applies it, so a located read never binds it.
     filter: OnceLock<BoundExpression>,
     /// An unlocated run's rows as its first narrowing locates them
-    /// ([`located_span`](FileServePlan::located_span)), read once by row
-    /// index for every narrowing after. Its kept rows are the live ones under
-    /// the first caller's tombstones, which every caller shares: a plan's
-    /// views keep the tombstones of the view it was resolved for, as only an
-    /// owner's source, which holds no plan, takes new ones
-    /// ([`with_tombstones`](crate::store::QuadsSource::with_tombstones)).
+    /// ([`located_span`](FileServePlan::located_span)), or a window of its
+    /// first rows whose pieces reached its end
+    /// ([`window_span`](FileServePlan::window_span)), read once by row index
+    /// for every narrowing after.
     located: OnceLock<ServedSpan>,
+    /// An unlocated run's rows as a count found them inside its bound
+    /// ([`count`](FileServePlan::count), or a capped count whose pieces
+    /// reached its end), for every count after.
+    count: OnceLock<usize>,
 }
 
-/// The child rows `range` beside the base row id each mirrors, `rids` being
-/// the range's rid column.
-fn child_rows(range: Range<u64>, rids: &Buffer<u64>) -> impl Iterator<Item = (u64, RowId)> + '_ {
-    range.zip(rids.iter().map(|&rid| base_row(rid)))
+/// The child rows an unlocated run lies in: the run of the plan's keys,
+/// located by them, when a residual term (never a searched key) filters it.
+/// Every row of it holds the keys, so a row of it is in the run when it
+/// holds the residual terms.
+#[derive(Clone)]
+struct RunBound {
+    /// The keys' run of child rows.
+    rows: Range<u64>,
+    /// How many of the plan's constraints lead as its keys: those after are
+    /// its residual terms.
+    keys: usize,
 }
 
 /// The fewest rows a located run's scan split carries: below this the
@@ -128,36 +146,86 @@ fn run_split_rows(range: &Range<u64>, workers: u64) -> usize {
         .max(SERVE_SPLIT_MIN_ROWS) as usize
 }
 
+/// The span of a run's rows at the child rows `positions` (ascending), each
+/// beside its rid: the range they cover when contiguous in the child, else
+/// the rows kept, each beside its base row id, built in one pass.
+fn run_span(positions: &[u64], rids: &[u64]) -> ServedSpan {
+    match (positions.first(), positions.last()) {
+        (Some(&first), Some(&last)) if last - first + 1 == positions.len() as u64 => {
+            ServedSpan::Range(first..last + 1)
+        }
+        _ => {
+            let rows = positions
+                .iter()
+                .copied()
+                .zip(rids.iter().map(|&rid| base_row(rid)));
+            ServedSpan::Kept(Arc::new(ServedRows::collect(rows, positions.len(), Some)))
+        }
+    }
+}
+
 impl FileServePlan {
-    /// A plan serving a file's index columns, decoded through `decode`, by a
-    /// pushed-down scan filtered to the rows where every `constraints`
-    /// equality holds, or, over a located `row_range`, by point reads (a
-    /// small run) or a range-restricted scan split across the workers (a wide
-    /// one; see [`Self::read`]).
+    /// A plan serving a file's index columns, decoded through `decode`, the
+    /// rows where every `constraints` equality holds: its `searched` leading
+    /// keys, whose run of child rows the resolution `located` unless it
+    /// declined, then its residual terms. A located run no residual term
+    /// filters is exactly the plan's rows, read by point reads (a small run)
+    /// or a range-restricted scan split across the workers (a wide one; see
+    /// [`Self::read`]); any other run is unlocated, read by a pushed-down
+    /// scan filtered to the equalities, over the keys' run when located
+    /// ([`RunBound`]).
     pub(in crate::store::indexes) fn new(
         decode: ServeDecode,
         child: ChildReader,
         constraints: Vec<(&'static str, Scalar)>,
-        row_range: Option<Range<u64>>,
+        searched: usize,
+        located: Option<Range<u64>>,
     ) -> Self {
         let keys = ServedKeys::new(decode.keys, &constraints);
+        let (run, bound) = match located {
+            Some(rows) if searched < constraints.len() => (
+                None,
+                Some(RunBound {
+                    rows,
+                    keys: searched,
+                }),
+            ),
+            run => (run, None),
+        };
         Self {
             decode,
             child,
             constraints: constraints.into(),
             keys,
             cells: Arc::default(),
-            run: row_range,
+            run,
+            bound,
             narrowed: None,
         }
     }
 
-    /// The rows of an unlocated run in the child's order, which is the
-    /// index's: one scan of the child under the plan's filter, projecting
-    /// each row's child position (vortex's `#row_idx`) beside its rid
-    /// column's value.
-    async fn read_run_rows(&self) -> Result<(Buffer<u64>, Buffer<u64>)> {
-        observe!(ServedRunLocated);
+    /// The child rows an unlocated run lies in: its [`bound`](Self::bound)'s,
+    /// else the whole child.
+    fn run_bound(&self) -> Range<u64> {
+        match &self.bound {
+            Some(bound) => bound.rows.clone(),
+            None => 0..self.child.reader.row_count(),
+        }
+    }
+
+    /// The rows of an unlocated run among the child rows `rows` (of its
+    /// bound), in the child's order, which is the index's: each row's child
+    /// position beside its rid. Within a [`RunBound`], whose rows hold the
+    /// keys, those rows' residual columns and rids are read by row range and
+    /// the residual terms compared in them ([`mask_for`]), no filter pushed
+    /// down: a filter's zone maps cost more to consult than a piece of the
+    /// run costs to read. Without one, one scan of those rows under the
+    /// plan's filter, its zones pruned by every term, projecting each row's
+    /// child position (vortex's `#row_idx`) beside its rid.
+    async fn run_rows_in(&self, rows: Range<u64>) -> Result<(Buffer<u64>, Buffer<u64>)> {
+        if self.bound.is_some() {
+            return self.residual_rows_in(self.tested(), rows).await;
+        }
         let filter = self.filter()?;
         let projection = self.child.bind(&pack(
             [("position", row_idx()), ("rid", col(COL_RID))],
@@ -166,7 +234,8 @@ impl FileServePlan {
         let rows = read_all_rows(
             self.child_scan()
                 .with_projection(projection)
-                .with_filter(filter),
+                .with_filter(filter)
+                .with_row_range(rows),
         )
         .await?;
         let mut columns = extract_codes(rows, &["position", "rid"])?;
@@ -174,7 +243,81 @@ impl FileServePlan {
         Ok((columns.remove(0), rids))
     }
 
-    /// The decode the plan's reads take, tombstones included.
+    /// The child rows among `rows` holding every `residual` equality, each
+    /// beside its rid: the residual columns and the rid column read over
+    /// `rows` by row range, the equalities compared in them
+    /// ([`residual_read`](Self::residual_read)), and the rids of the rows
+    /// holding them taken off the read.
+    async fn residual_rows_in(
+        &self,
+        residual: &[(&'static str, Scalar)],
+        rows: Range<u64>,
+    ) -> Result<(Buffer<u64>, Buffer<u64>)> {
+        let (read, holds) = self
+            .residual_read(residual, &[COL_RID], rows.clone())
+            .await?;
+        let positions = match holds.indices() {
+            AllOr::All => rows.collect(),
+            AllOr::None => Buffer::empty(),
+            AllOr::Some(at) => at.iter().map(|&at| rows.start + at as u64).collect(),
+        };
+        let rids = extract_codes(read.filter(holds)?, &[COL_RID])?.remove(0);
+        Ok((positions, rids))
+    }
+
+    /// The child's `residual` columns, then its `also` columns, over the
+    /// child rows `rows`, read by row range, beside which of those rows hold
+    /// every `residual` equality, compared in the read ([`mask_for`]).
+    async fn residual_read(
+        &self,
+        residual: &[(&'static str, Scalar)],
+        also: &[&'static str],
+        rows: Range<u64>,
+    ) -> Result<(ArrayRef, Mask)> {
+        let columns: Vec<&'static str> = residual
+            .iter()
+            .map(|&(column, _)| column)
+            .chain(also.iter().copied())
+            .collect();
+        let read = read_all_rows(self.child.scan(&columns)?.with_row_range(rows)).await?;
+        let holds = bool_array_to_mask(mask_for(&read, residual)?)?;
+        Ok((read, holds))
+    }
+
+    /// The first `limit` rows of an unlocated run: its rows read as
+    /// [`located_span`](Self::located_span) reads them, but in growing pieces
+    /// of its bound ([`growing_pieces`]), stopping at the piece that brings
+    /// them to `limit`, so a window of a wide run's first rows reads about
+    /// as many of its rows as it holds. Pieces that reach the bound's end
+    /// have located the run: it is kept as `located_span` keeps it. `None`
+    /// when the window holds no row; a limit of none reads nothing.
+    async fn first_rows(&self, limit: usize) -> Result<Option<ServedSpan>> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        let bound = self.run_bound();
+        let (mut positions, mut rids) = (Vec::new(), Vec::new());
+        for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
+            observe!(ServedRunPiece(piece.clone()));
+            let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
+            positions.extend_from_slice(&found);
+            rids.extend_from_slice(&found_rids);
+            if piece.end == bound.end {
+                observe!(ServedRunLocated);
+                let span = self
+                    .cells
+                    .located
+                    .get_or_init(|| run_span(&positions, &rids));
+                return Ok(span.window(0, limit));
+            }
+            if positions.len() >= limit {
+                return Ok(Some(run_span(&positions[..limit], &rids[..limit])));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The decode the plan's reads take.
     pub(crate) fn decoder(&self) -> &ServeDecode {
         &self.decode
     }
@@ -195,31 +338,132 @@ impl FileServePlan {
             .or_else(|| self.run.clone().map(ServedSpan::Range))
     }
 
+    /// The most rows the view may hold, known without reading: its
+    /// [`span`](Self::span)'s, an unlocated run's once a narrowing located
+    /// it, else its bound's ([`run_bound`](Self::run_bound)).
+    pub(crate) fn rows_at_most(&self) -> usize {
+        match self.span() {
+            Some(span) => span.len(),
+            None => match self.cells.located.get() {
+                Some(located) => located.len(),
+                None => {
+                    let bound = self.run_bound();
+                    (bound.end - bound.start) as usize
+                }
+            },
+        }
+    }
+
     /// What a narrowing cuts: [`span`](Self::span), or an unlocated run
     /// located on the first call and kept for every clone of the plan. The
-    /// run's rows are read once by row index; they are the range they span
+    /// run's rows are read once by row index, over its bound
+    /// ([`run_rows_in`](Self::run_rows_in)); they are the range they span
     /// when contiguous in the child (a run no residual term filters, such as
-    /// a string layout's), else kept rows, less the `deleted` tombstones.
-    pub(crate) async fn located_span(&self, deleted: Option<&Mask>) -> Result<ServedSpan> {
+    /// a string layout's), else kept rows ([`run_span`]).
+    pub(crate) async fn located_span(&self) -> Result<ServedSpan> {
         if let Some(span) = self.span().or_else(|| self.cells.located.get().cloned()) {
             return Ok(span);
         }
-        let (positions, rids) = self.read_run_rows().await?;
-        let span = match (positions.first(), positions.last()) {
-            (Some(&first), Some(&last)) if last - first + 1 == positions.len() as u64 => {
-                ServedSpan::Range(first..last + 1)
-            }
-            // Scattered: its live rows, each beside its base row id, built
-            // in one pass.
-            _ => {
-                let rows = positions
-                    .iter()
-                    .copied()
-                    .zip(rids.iter().map(|&rid| base_row(rid)));
-                ServedSpan::Kept(Arc::new(ServedRows::live(rows, positions.len(), deleted)))
-            }
+        observe!(ServedRunLocated);
+        let (positions, rids) = self.run_rows_in(self.run_bound()).await?;
+        Ok(self
+            .cells
+            .located
+            .get_or_init(|| run_span(&positions, &rids))
+            .clone())
+    }
+
+    /// How many rows the view holds, when the plan counts them: unread where
+    /// they are known ([`known_count`](Self::known_count)), else, for an
+    /// unlocated run within a [`RunBound`], inside the keys' run, in one
+    /// read ([`rows_holding`](Self::rows_holding)), and the count kept for
+    /// every count after. `None` for an unlocated run with no bound that no
+    /// narrowing has located, which the general count answers.
+    pub(crate) async fn count(&self) -> Result<Option<usize>> {
+        if let Some(rows) = self.known_count() {
+            return Ok(Some(rows));
+        }
+        let Some(bound) = &self.bound else {
+            return Ok(None);
         };
-        Ok(self.cells.located.get_or_init(|| span).clone())
+        let rows = self.rows_holding(bound.rows.clone()).await?;
+        Ok(Some(*self.cells.count.get_or_init(|| rows)))
+    }
+
+    /// `min(rows, limit)` exactly, when the plan counts the view: a count
+    /// known unread, capped; else, for an unlocated run within a
+    /// [`RunBound`], the growing pieces of the keys' run a window of its
+    /// first rows reads ([`growing_pieces`]) counted in order
+    /// ([`rows_holding`](Self::rows_holding)), stopping at the piece that
+    /// brings the count to `limit`. Pieces that reach the bound's end have
+    /// counted the run: the count is kept as [`count`](Self::count) keeps
+    /// it. A limit of at least the bound's rows, which no piece meets before
+    /// its end, is the run counted whole, as `count` counts it. `None` where
+    /// `count` is.
+    pub(crate) async fn count_capped(&self, limit: usize) -> Result<Option<usize>> {
+        if limit == 0 {
+            return Ok(Some(0));
+        }
+        if let Some(rows) = self.known_count() {
+            return Ok(Some(rows.min(limit)));
+        }
+        let Some(bound) = &self.bound else {
+            return Ok(None);
+        };
+        if bound.rows.end - bound.rows.start <= limit as u64 {
+            return self.count().await;
+        }
+        let mut rows = 0;
+        for (_, piece) in growing_pieces([bound.rows.clone()], FIRST_PIECE_ROWS as u64) {
+            let end = piece.end;
+            rows += self.rows_holding(piece).await?;
+            if rows >= limit && end < bound.rows.end {
+                return Ok(Some(limit));
+            }
+        }
+        Ok(Some((*self.cells.count.get_or_init(|| rows)).min(limit)))
+    }
+
+    /// How many of the child rows `rows`, inside the plan's keys' run, hold
+    /// its residual terms: their residual columns read by row range and
+    /// compared ([`residual_read`](Self::residual_read)), no row id read.
+    async fn rows_holding(&self, rows: Range<u64>) -> Result<usize> {
+        observe!(ServedRunCounted(rows.clone()));
+        let (_, holds) = self.residual_read(self.tested(), &[], rows).await?;
+        Ok(holds.true_count())
+    }
+
+    /// The view's rows when known without reading: what a narrowing left of
+    /// the run (whose plan shares its cells with the match's, so they never
+    /// answer for it), the run the resolution located, an unlocated run's
+    /// rows a narrowing located, or a count kept.
+    fn known_count(&self) -> Option<usize> {
+        if let Some(span) = &self.narrowed {
+            return Some(span.len());
+        }
+        if let Some(run) = &self.run {
+            return Some((run.end - run.start) as usize);
+        }
+        let located = self.cells.located.get().map(ServedSpan::len);
+        located.or_else(|| self.cells.count.get().copied())
+    }
+
+    /// Rows `offset..offset + limit` of the view in the index's order, `None`
+    /// when the window holds none. A window of an unlocated run's first rows
+    /// reads only the pieces of the run that hold them
+    /// ([`first_rows`](Self::first_rows)); any other is cut from the
+    /// [`located_span`](Self::located_span), an unlocated run located once
+    /// for every narrowing after, so paging by repeated windows reads the
+    /// run once.
+    pub(crate) async fn window_span(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<ServedSpan>> {
+        if offset == 0 && self.span().is_none() && self.cells.located.get().is_none() {
+            return self.first_rows(limit).await;
+        }
+        Ok(self.located_span().await?.window(offset, limit))
     }
 
     /// Whether a narrowing (a window, keep, partition or chained match) left
@@ -236,13 +480,21 @@ impl FileServePlan {
         }
     }
 
-    /// The base row ids of the child rows `range` (a part of the run), read
-    /// on first need off those rows of the child's rid column: what a window
-    /// or partition of a range holds. A copy child's rids follow its own sort
-    /// order, which nothing ties to base row order: they are not taken to
-    /// ascend.
-    pub(crate) fn range_ids(&self, file: &Arc<NativeStoreFile>, range: Range<u64>) -> LazyRowIds {
-        LazyRowIds::from_located_run(Arc::clone(file), self.child.clone(), range, false)
+    /// The base row ids of the child rows `runs` (ascending runs of the run),
+    /// read on first need off those rows of the child's rid column: what a
+    /// narrowing of a range or of runs holds, counted without them. A copy
+    /// child's rids follow its own sort order, which nothing ties to base
+    /// row order: they are not taken to ascend.
+    pub(crate) fn runs_ids(&self, file: &Arc<NativeStoreFile>, runs: &[Range<u64>]) -> LazyRowIds {
+        match runs {
+            [run] => LazyRowIds::from_located_run(
+                Arc::clone(file),
+                self.child.clone(),
+                run.clone(),
+                false,
+            ),
+            _ => LazyRowIds::from_located_runs(Arc::clone(file), self.child.clone(), runs),
+        }
     }
 
     /// The child's `columns` at the child rows `positions` (strictly
@@ -278,14 +530,16 @@ impl FileServePlan {
         .await
     }
 
-    /// The child's rows at `positions` (strictly ascending, not empty), every
-    /// child column, in that order ([`columns_at`](Self::columns_at)).
+    /// The child's rows at `positions` (strictly ascending, not empty), in
+    /// that order: the quad's columns under the primary names
+    /// ([`PRIMARY_COLUMNS`]), not the row id
+    /// ([`columns_at`](Self::columns_at)).
     pub(crate) async fn rows_at(
         &self,
         file: &NativeStoreFile,
         positions: &Buffer<u64>,
     ) -> Result<ArrayRef> {
-        self.columns_at(file, &CHILD_COLUMNS, positions).await
+        self.columns_at(file, &PRIMARY_COLUMNS, positions).await
     }
 
     /// The child's `columns` at the rows `read` takes (not none), in the
@@ -309,180 +563,96 @@ impl FileServePlan {
         }
     }
 
-    /// The code columns `columns` over the child rows `range`, read as
-    /// [`RowsRead::range`] decides ([`read_columns`](Self::read_columns)), as
-    /// `u64` buffers.
-    async fn range_columns(
+    /// The view's rows (`span`) in the child's order, each beside its base
+    /// row id, and the child's `columns` at them: kept rows carry their ids,
+    /// the columns read at their positions ([`columns_at`](Self::columns_at));
+    /// a range's or runs' rows have their rid column read beside the columns,
+    /// as the span reads them ([`ServedSpan::read`]).
+    async fn span_columns(
         &self,
         file: &NativeStoreFile,
-        range: Range<u64>,
+        span: &ServedSpan,
         columns: &[&'static str],
-    ) -> Result<Vec<Buffer<u64>>> {
-        if range.is_empty() {
-            return Ok(columns.iter().map(|_| Buffer::empty()).collect());
-        }
+    ) -> Result<(ServedRows, ArrayRef)> {
+        let runs = match span.rows() {
+            SpanRows::Listed(kept) => {
+                let read = self.columns_at(file, columns, &kept.positions).await?;
+                return Ok((kept.clone(), read));
+            }
+            SpanRows::Runs(runs) => runs,
+        };
+        let with_rids = [columns, &[COL_RID]].concat();
         let read = self
-            .read_columns(file, RowsRead::range(range), columns)
+            .read_columns(file, span.read(0..span.len()), &with_rids)
             .await?;
-        extract_codes(read, columns)
+        let rids = extract_codes(read.clone(), &[COL_RID])?.remove(0);
+        observe!(RidsRead(rids.len()));
+        let rows = runs
+            .iter()
+            .flat_map(Range::clone)
+            .zip(rids.iter().map(|&rid| base_row(rid)));
+        Ok((ServedRows::collect(rows, rids.len(), Some), read))
     }
 
-    /// The view's live rows in the child's order, each with its base row id:
-    /// the kept rows, or a range's (its rid column read) less the `deleted`
-    /// tombstones, an unlocated run located first
-    /// ([`located_span`](Self::located_span)).
-    pub(crate) async fn live_rows(
-        &self,
-        file: &NativeStoreFile,
-        deleted: Option<&Mask>,
-    ) -> Result<ServedRows> {
-        match self.located_span(deleted).await? {
-            ServedSpan::Kept(kept) => Ok((*kept).clone()),
-            ServedSpan::Range(range) => self.range_rows(file, range, deleted).await,
+    /// The view's rows in the child's order, each with its base row id: the
+    /// kept rows, or a range's or runs' (their rid column read), an
+    /// unlocated run located first ([`located_span`](Self::located_span)).
+    pub(crate) async fn served_rows(&self, file: &NativeStoreFile) -> Result<ServedRows> {
+        let span = self.located_span().await?;
+        match span.rows() {
+            SpanRows::Listed(kept) => Ok(kept.clone()),
+            SpanRows::Runs(_) => Ok(self.span_columns(file, &span, &[]).await?.0),
         }
     }
 
-    /// The view's live rows in the child's order ([`LiveRows`]): a range with
-    /// nothing tombstoned as it is, else the live rows listed, each beside
-    /// its base row id (a range's rid column read), an unlocated run located
-    /// first ([`located_span`](Self::located_span)). What a narrowing of the
-    /// view cuts.
-    pub(crate) async fn live(
-        &self,
-        file: &NativeStoreFile,
-        deleted: Option<&Mask>,
-    ) -> Result<LiveRows> {
-        Ok(match self.located_span(deleted).await? {
-            ServedSpan::Kept(kept) => LiveRows::Kept((*kept).clone()),
-            ServedSpan::Range(range) if deleted.is_none() => LiveRows::Range(range),
-            ServedSpan::Range(range) => {
-                LiveRows::Spanned(self.range_rows(file, range, deleted).await?)
-            }
-        })
-    }
-
-    /// The child rows `range` with their base row ids (the range's rid
-    /// column read), less the `deleted` tombstones, in the child's order.
-    pub(crate) async fn range_rows(
-        &self,
-        file: &NativeStoreFile,
-        range: Range<u64>,
-        deleted: Option<&Mask>,
-    ) -> Result<ServedRows> {
-        let rids = self
-            .range_columns(file, range.clone(), &[COL_RID])
-            .await?
-            .remove(0);
-        let len = (range.end - range.start) as usize;
-        Ok(ServedRows::live(child_rows(range, &rids), len, deleted))
-    }
-
-    /// The view's live rows whose `column` code `admits`, in the child's
-    /// order: what a keep of the view keeps. Kept rows, which are live, have
-    /// the column read at their positions; a range has it read beside its
-    /// rid column, its tombstoned rows left out. An unlocated run is located
-    /// first ([`located_span`](Self::located_span)); the view covers a row.
-    pub(crate) async fn kept_rows(
-        &self,
-        file: &NativeStoreFile,
-        deleted: Option<&Mask>,
-        column: &'static str,
-        admits: impl Fn(TermCode) -> bool,
-    ) -> Result<ServedRows> {
-        Ok(match self.located_span(deleted).await? {
-            ServedSpan::Kept(kept) => {
-                let read = self.columns_at(file, &[column], &kept.positions).await?;
-                let codes = extract_codes(read, &[column])?.remove(0);
-                let rows = kept.positions_and_rids().zip(codes.iter());
-                ServedRows::collect(rows, kept.len(), |(row, &code)| admits(code).then_some(row))
-            }
-            ServedSpan::Range(range) => {
-                let mut columns = self
-                    .range_columns(file, range.clone(), &[column, COL_RID])
-                    .await?;
-                let (rids, codes) = (columns.remove(1), columns.remove(0));
-                let rows = child_rows(range, &rids).zip(codes.iter());
-                ServedRows::collect(rows, codes.len(), |(row, &code)| {
-                    (admits(code) && is_live(deleted, row.1)).then_some(row)
-                })
-            }
-        })
-    }
-
-    /// The child rows `runs` (ascending runs of the run) listed, each beside
-    /// its base row id read off the child's rid column at them, point by
-    /// point where the chunks allow ([`columns_at`](Self::columns_at)), less
-    /// the `deleted` tombstones, in the child's order: a narrowing's rows
-    /// where they are listed ([`ServedSpan::in_runs`]).
-    pub(crate) async fn runs_rows(
-        &self,
-        file: &NativeStoreFile,
-        deleted: Option<&Mask>,
-        runs: &[Range<u64>],
-    ) -> Result<ServedRows> {
-        let positions: Buffer<u64> = runs.iter().flat_map(Range::clone).collect();
-        let read = self.columns_at(file, &[COL_RID], &positions).await?;
-        let rids = extract_codes(read, &[COL_RID])?.remove(0);
-        let rows = positions
-            .iter()
-            .copied()
-            .zip(rids.iter().map(|&rid| base_row(rid)));
-        Ok(ServedRows::live(rows, positions.len(), deleted))
-    }
-
-    /// The view's live rows where `holds` holds, in the child's order: what a
+    /// The view's rows where `holds` holds, in the child's order: what a
     /// pattern chained on the view keeps. `holds` tests the child's `columns`
-    /// over every row the view covers, read once: a range's beside its rid
-    /// column (its tombstoned rows among them, then left out), kept rows' at
-    /// their positions. An unlocated run is located first
-    /// ([`located_span`](Self::located_span)).
+    /// over every row the view covers, read once
+    /// ([`span_columns`](Self::span_columns)). An unlocated run is located
+    /// first ([`located_span`](Self::located_span)).
     pub(crate) async fn rows_where(
         &self,
         file: &NativeStoreFile,
-        deleted: Option<&Mask>,
         columns: &[&'static str],
         holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
     ) -> Result<ServedRows> {
-        Ok(match self.located_span(deleted).await? {
-            ServedSpan::Kept(kept) => {
-                let holding = holds(&self.columns_at(file, columns, &kept.positions).await?)?;
-                ServedRows::collect(
-                    kept.positions_and_rids().zip(0..),
-                    kept.len(),
-                    |(row, i)| holding.value(i).then_some(row),
-                )
-            }
-            ServedSpan::Range(range) => {
-                let with_rids = [columns, &[COL_RID]].concat();
-                let read = RowsRead::range(range.clone());
-                let read = self.read_columns(file, read, &with_rids).await?;
-                let holding = holds(&read)?;
-                let rids = extract_codes(read, &[COL_RID])?.remove(0);
-                let rows = child_rows(range, &rids).zip(0..);
-                ServedRows::collect(rows, rids.len(), |(row, i)| {
-                    (holding.value(i) && is_live(deleted, row.1)).then_some(row)
-                })
-            }
-        })
+        let span = self.located_span().await?;
+        let (rows, read) = self.span_columns(file, &span, columns).await?;
+        let holding = holds(&read)?;
+        let tested = rows.positions_and_rids().zip(0..);
+        Ok(ServedRows::collect(tested, rows.len(), |(row, i)| {
+            holding.value(i).then_some(row)
+        }))
     }
 
-    /// The plan's projection, the copy family's child schema (the quad
-    /// columns, and the row-id column for tombstones), bound through the
-    /// handle's memo on first use and shared across clones thereafter.
+    /// The plan's projection, the quad's columns under the primary names
+    /// ([`PRIMARY_COLUMNS`]), not the row id: a view's quads need none, and
+    /// its ids are read where it needs them (a keep, a partition, a chained
+    /// match). Bound through the handle's memo on first use and shared
+    /// across clones thereafter.
     fn projection(&self) -> Result<BoundExpression> {
         get_or_try_init(&self.cells.projection, || {
-            self.child.bind(&select(CHILD_COLUMNS, root()))
+            self.child.bind(&select(PRIMARY_COLUMNS, root()))
         })
     }
 
-    /// The plan's filter, the conjunction of its term equalities, bound as
+    /// The term equalities a row of the run's bound must hold to be in the
+    /// run: within a [`RunBound`], whose rows hold the keys, its residual
+    /// terms; else every one.
+    fn tested(&self) -> &[(&'static str, Scalar)] {
+        let keys = self.bound.as_ref().map_or(0, |bound| bound.keys);
+        &self.constraints[keys..]
+    }
+
+    /// The plan's filter, the conjunction of the equalities its run's rows
+    /// are tested on ([`tested`](Self::tested)), bound as
     /// [`projection`](Self::projection) is. A serve plan always carries at
-    /// least one constraint (the resolved lead component), so the
-    /// conjunction is never empty.
+    /// least one constraint (the resolved lead component), and a bound at
+    /// least one residual term, so the conjunction is never empty.
     fn filter(&self) -> Result<BoundExpression> {
         get_or_try_init(&self.cells.filter, || {
-            let filter = eq_conjunction(self.constraints.iter().cloned())
-                .expect("a serve plan constrains at least one column");
+            let filter = eq_conjunction(self.tested().iter().cloned())
+                .expect("a serve plan tests at least one column");
             self.child.bind(&filter)
         })
     }
@@ -498,12 +668,10 @@ impl FileServePlan {
     }
 
     /// How the plan reads the view's rows, decided once from what it covers
-    /// ([`RowsRead`]), beside the tombstones the read still drops of the
-    /// view's `deleted` (none for kept rows, which are live): the kept rows,
-    /// or a located range a point read takes, point by point; a wider
-    /// located range by row range, split across the workers
-    /// (`run_split_rows`); an unlocated run under the plan's filter. A
-    /// scan's plan is bound before the read starts, so a bind failure fails
+    /// ([`RowsRead`]): the kept rows, or a located range a point read takes,
+    /// point by point; a wider located range by row range, split across the
+    /// workers (`run_split_rows`); an unlocated run under the plan's filter.
+    /// A scan's plan is bound before the read starts, so a bind failure fails
     /// this call rather than the read; rows read point by point bind nothing
     /// of the plan's.
     ///
@@ -521,16 +689,13 @@ impl FileServePlan {
     /// more workers. No filter rides along a located run: its range is
     /// exactly the constrained rows (the same fact `size` and the point reads
     /// rely on).
-    pub(crate) fn read<'a>(
-        &self,
-        deleted: Option<&'a Mask>,
-    ) -> Result<(PlanRead, Option<&'a Mask>)> {
+    pub(crate) fn read(&self) -> Result<PlanRead> {
         let Some(span) = self.span() else {
-            return Ok((PlanRead::Scan(self.filtered_scan()?), deleted));
+            return Ok(PlanRead::Scan(self.filtered_scan()?));
         };
         Ok(match span.read(0..span.len()) {
-            RowsRead::Listed(positions) => (PlanRead::Points(positions), None),
-            RowsRead::PointRange(range) => (PlanRead::Points(range.collect()), deleted),
+            RowsRead::Listed(positions) => PlanRead::Points(positions),
+            RowsRead::PointRange(range) => PlanRead::Points(range.collect()),
             RowsRead::VortexRange(range) => {
                 let projection = self.projection()?;
                 let workers = crate::io::read::available_parallelism() as u64;
@@ -540,7 +705,7 @@ impl FileServePlan {
                     .with_projection(projection)
                     .with_row_range(range)
                     .with_split_by(SplitBy::RowCount(split_rows));
-                (PlanRead::Scan(scan), deleted)
+                PlanRead::Scan(scan)
             }
         })
     }
@@ -552,12 +717,15 @@ impl FileServePlan {
     }
 
     /// [`Self::child_scan`] with the plan's projection and pushed-down
-    /// filter (bound on first use) applied: an unlocated run's scan.
+    /// filter (bound on first use) applied over the run's bound
+    /// ([`run_bound`](Self::run_bound)): an unlocated run's scan, which
+    /// within a [`RunBound`] filters on its residual terms alone.
     fn filtered_scan(&self) -> Result<ScanBuilder<ArrayRef>> {
         Ok(self
             .child_scan()
             .with_projection(self.projection()?)
-            .with_filter(self.filter()?))
+            .with_filter(self.filter()?)
+            .with_row_range(self.run_bound()))
     }
 
     /// The served rows' four [`TermCode`] columns, read off the index child's
@@ -566,8 +734,7 @@ impl FileServePlan {
     /// ([`read`](Self::read)): rows taken point by point straight into code
     /// buffers ([`point_codes`](Self::point_codes)), else their chunk, or
     /// the plan's scan read whole. Rows come back in the index's order, as
-    /// the served streams read them, tombstoned rows dropped via the row-id
-    /// column.
+    /// the served streams read them.
     ///
     /// Under a Dictionary decode layout only ([`ServeDecode::decodes_codes`]):
     /// the string layouts' copies hold terms, not codes.
@@ -576,89 +743,59 @@ impl FileServePlan {
     pub(crate) async fn code_columns(
         &self,
         file: &NativeStoreFile,
-        deleted: Option<&Mask>,
     ) -> Result<[Buffer<TermCode>; 4]> {
-        match self.read(deleted)? {
-            (PlanRead::Points(positions), deleted) => {
-                self.codes_at(file, &positions, deleted).await
-            }
-            (PlanRead::Scan(scan), deleted) => self
-                .decode
-                .chunk_code_columns(&read_all_rows(scan).await?, deleted),
+        match self.read()? {
+            PlanRead::Points(positions) => self.codes_at(file, &positions).await,
+            PlanRead::Scan(scan) => self.decode.chunk_code_columns(&read_all_rows(scan).await?),
         }
     }
 
     /// The four code columns of the child rows `positions` (ascending, rows
-    /// of the view's run, not empty), in that order, the `deleted` tombstones
-    /// dropped: point by point straight into code buffers
-    /// ([`point_codes`](Self::point_codes)), else off the rows' chunk.
+    /// of the view's run, not empty), in that order: point by point straight
+    /// into code buffers ([`point_codes`](Self::point_codes)), else off the
+    /// rows' chunk.
     pub(crate) async fn codes_at(
         &self,
         file: &NativeStoreFile,
         positions: &Buffer<u64>,
-        deleted: Option<&Mask>,
     ) -> Result<[Buffer<TermCode>; 4]> {
-        if let Some(codes) = self.point_codes(file, positions, deleted).await? {
+        if let Some(codes) = self.point_codes(file, positions).await? {
             return Ok(codes);
         }
         self.decode
-            .chunk_code_columns(&self.rows_at(file, positions).await?, deleted)
+            .chunk_code_columns(&self.rows_at(file, positions).await?)
     }
 
     /// The four code columns of the child rows `positions` (ascending, rows
     /// of the view's run), in that order, read point by point through the
     /// child's chunk probes straight into code buffers, with no chunk built:
-    /// a column the plan's terms pin filled with its code, not read, and the
-    /// row id read only under `deleted` tombstones, to drop those rows.
-    /// `None` declines (a column or chunk without a probe): the caller reads
-    /// the rows' chunk.
+    /// a column the plan's terms pin filled with its code, not read. `None`
+    /// declines (a column or chunk without a probe): the caller reads the
+    /// rows' chunk.
     async fn point_codes(
         &self,
         file: &NativeStoreFile,
         positions: &[u64],
-        deleted: Option<&Mask>,
     ) -> Result<Option<[Buffer<TermCode>; 4]>> {
         // Each quad column's code where the plan's terms pin it: every row
         // of the run holds it.
         let pinned = QuadColumn::ALL.map(|column| self.keys.pinned(column));
-        let mut read: Vec<&'static str> = QuadColumn::ALL
+        let read: Vec<&'static str> = QuadColumn::ALL
             .into_iter()
             .filter(|column| pinned[column.index()].is_none())
             .map(QuadColumn::name)
             .collect();
-        if deleted.is_some() {
-            read.push(COL_RID);
-        }
-        let Some(mut values) =
-            component_point_values(file, self.child.name, &read, positions).await?
+        let Some(values) = component_point_values(file, self.child.name, &read, positions).await?
         else {
             return Ok(None);
         };
         observe!(ServedCodesRead(read));
-        let live: Option<Vec<bool>> = deleted.map(|deleted| {
-            let rids = values.pop().expect("the row id column was read");
-            rids.iter()
-                .map(|&rid| !deleted.value(base_row(rid) as usize))
-                .collect()
-        });
-        let rows = live
-            .as_ref()
-            .map_or(positions.len(), |live| live.iter().filter(|&&l| l).count());
+        let rows = positions.len();
         observe!(PointCodesRead(rows));
         let mut values = values.into_iter();
         Ok(Some(std::array::from_fn(|k| match pinned[k] {
             Some(code) => Buffer::from(vec![code; rows]),
-            None => {
-                let column = values.next().expect("every unpinned column was read");
-                match &live {
-                    None => Buffer::from(column),
-                    Some(live) => column
-                        .into_iter()
-                        .zip(live)
-                        .filter_map(|(value, &live)| live.then_some(value))
-                        .collect(),
-                }
-            }
+            None => Buffer::from(values.next().expect("every unpinned column was read")),
         })))
     }
 }

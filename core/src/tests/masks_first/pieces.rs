@@ -87,7 +87,7 @@ async fn pieces_store() -> (tempfile::TempDir, VortexRdfStore) {
 async fn a_capped_count_stops_at_the_piece_that_reaches_it() {
     let (_dir, store) = pieces_store().await;
     let view = matched_view(&store, None, None, None, Some(&iri_graph("gd"))).await;
-    assert!(view.view_statistics().unwrap().pending_filter);
+    assert!(view.view_statistics().pending_filter);
     // `gd` is on every other row.
     let per_zone = (FIRST_PIECE / 2) as usize;
     let rest = FIRST_PIECE..PIECES_SPLIT_ROWS;

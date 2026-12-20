@@ -12,6 +12,19 @@ pub enum BuilderError {
     ArrowBuilder(#[from] ArrowError),
 }
 
+impl BuilderError {
+    /// A copy of this error: the same variant and message. An Arrow error
+    /// becomes an external Arrow error carrying the original's message.
+    pub(crate) fn copied(&self) -> Self {
+        match *self {
+            #[cfg(feature = "arrow")]
+            Self::ArrowBuilder(ref e) => Self::ArrowBuilder(ArrowError::ExternalError(Box::new(
+                std::io::Error::other(e.to_string()),
+            ))),
+        }
+    }
+}
+
 #[cfg(feature = "arrow")]
 impl From<ArrowError> for VortexRdfError {
     fn from(value: ArrowError) -> Self {

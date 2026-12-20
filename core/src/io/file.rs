@@ -1,39 +1,9 @@
 //! Opening a native store file at a path, memory-mapped or read through
-//! Vortex's file reader ([`open_vortex_file`]), and the identity of the file
-//! a path named when it was opened ([`FileIdentity`]).
+//! Vortex's file reader ([`open_vortex_file`]).
 
 use crate::error::Result;
 use crate::io::read::{open_failure, open_store_buffer};
 use crate::observe::observe;
-
-/// Which file a path named when it was opened: the device and inode on Unix.
-/// A store keeps it to tell, before it rewrites its source file, whether the
-/// path still names the file it opened. Off Unix there is none.
-#[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileIdentity {
-    dev: u64,
-    ino: u64,
-}
-
-impl FileIdentity {
-    /// The identity of the file `meta` describes, where the platform has one.
-    pub(crate) fn of(meta: &std::fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Some(Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = meta;
-            None
-        }
-    }
-}
 
 /// How an opened store file's bytes are reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,30 +20,22 @@ pub(crate) enum FileAccess {
 }
 
 /// A store file opened by [`open_vortex_file`], with how its bytes are
-/// reached and where from. `mapped` and `identity` describe what the open
-/// did, not what was asked for.
+/// reached. `mapped` describes what the open did, not what was asked for.
 pub(crate) struct OpenedFile {
     pub(crate) file: vortex_file::VortexFile,
     /// Whether the bytes are a memory mapping of the file.
     pub(crate) mapped: bool,
-    /// The identity of the mapped file; none where the bytes are not a mapping.
-    pub(crate) identity: Option<FileIdentity>,
-    /// The absolute path the file was opened from, so that a later change of
-    /// the working directory does not move it; none for a buffer.
-    pub(crate) path: Option<std::path::PathBuf>,
     /// The whole file's bytes, where the open holds them: the mapping. None
     /// where the file is read through Vortex's reader, and for a buffer.
     pub(crate) bytes: Option<vortex_buffer::ByteBuffer>,
 }
 
-/// A file opened over a buffer: no mapping, no identity, no path.
+/// A file opened over a buffer: no mapping.
 impl From<vortex_file::VortexFile> for OpenedFile {
     fn from(file: vortex_file::VortexFile) -> Self {
         Self {
             file,
             mapped: false,
-            identity: None,
-            path: None,
             bytes: None,
         }
     }
@@ -124,18 +86,14 @@ pub(crate) async fn open_vortex_file<P: AsRef<std::path::Path>>(
         ));
     }
     let file = std::fs::File::open(path).map_err(|e| path_error("open", path, e))?;
-    let absolute = std::path::absolute(path).map_err(|e| path_error("resolve", path, e))?;
     match access {
         FileAccess::Mapped => {
-            let identity = file.metadata().ok().as_ref().and_then(FileIdentity::of);
             let mmap = map_file(&file).map_err(|e| path_error("map", path, e))?;
             let bytes = vortex_buffer::ByteBuffer::from(mmap);
             let opened = open_store_buffer(bytes.clone())?;
             Ok(OpenedFile {
                 file: opened,
                 mapped: true,
-                identity,
-                path: Some(absolute),
                 bytes: Some(bytes),
             })
         }
@@ -146,10 +104,7 @@ pub(crate) async fn open_vortex_file<P: AsRef<std::path::Path>>(
                 .open_path(path)
                 .await
             {
-                Ok(opened) => Ok(OpenedFile {
-                    path: Some(absolute),
-                    ..opened.into()
-                }),
+                Ok(opened) => Ok(opened.into()),
                 Err(error) => Err(open_failure(
                     error,
                     super::container::newer_root_id_at(path).await,

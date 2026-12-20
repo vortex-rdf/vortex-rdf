@@ -6,7 +6,9 @@
 //! `quads`). A window that cannot cut a row is the view as it is; any other
 //! over a file view with a pending filter evaluates its splits in file order
 //! and stops at the first split that fills it, and one that finds it cuts no
-//! row keeps the view, the filter's evaluation with it.
+//! row keeps the view, the filter's evaluation with it. A window over a view
+//! whose keeps wait ([`keep`](VortexRdfStore::keep)) runs them only as far
+//! as its last row.
 
 #[cfg(feature = "file-io")]
 use std::sync::Arc;
@@ -17,13 +19,12 @@ use vortex_buffer::Buffer;
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::read::live::Live;
+use crate::store::VortexRdfStore;
 #[cfg(feature = "file-io")]
 use crate::store::scan::{file_filter, read_plan};
 use crate::store::view::selection::{RowSelection, ViewSelection};
 #[cfg(feature = "file-io")]
 use crate::store::{FileBase, FileFilter};
-use crate::store::{Tail, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The view's rows after skipping `offset` and taking at most `limit`.
@@ -43,22 +44,38 @@ impl VortexRdfStore {
     /// a limit) and holds the window's ids.
     ///
     /// A window of a view a by-copy index serves is served too: rows
-    /// `offset..offset + limit` of the view in its index's order, then the
-    /// tail's, read off the index as the view's are. A served file run whose
-    /// width is unknown (a string layout's, or one a residual term filters)
-    /// is read once by row index first, kept on the view for every narrowing
-    /// of it, and windowed whether or not the limit cuts. Any other window is
-    /// a position range over base order: base rows in base row order, then
-    /// the tail's, with no serve plan. Either order is the same on every
-    /// call, so paging by repeated windows reads each row once. A pending
-    /// file filter is resolved only as far as the window reaches (its splits
-    /// evaluated in file order, stopping at the first that fills the window),
-    /// so `LIMIT` over a filtered scan costs the matching prefix of the file.
-    /// A window with no `offset` whose filter matches fewer rows than its
-    /// limit finds that it cuts no base row: the view keeps its rows, known
-    /// exactly from then on, its reads and counts taking them from the
-    /// filter's evaluation, which is never run again, and its tail is
-    /// windowed to the rest of the limit.
+    /// `offset..offset + limit` of the view in its index's order, read off
+    /// the index as the view's are, found only as far as the window reaches
+    /// where the run's rows are not known yet: an in-memory run whose graph
+    /// check is pending checks only the zones up to the window's last row,
+    /// and a window of the first rows of a file run whose width is unknown (a
+    /// string layout's, or one a residual term filters) reads the run by row
+    /// index in growing pieces, stopping at the piece that holds its last
+    /// row. Any other window of such a file run reads it once by row index
+    /// first, kept on the view for every narrowing of it. Either is windowed
+    /// whether or not the limit cuts. Any other window is a position
+    /// range over base order, with no serve plan. Either order is the same on
+    /// every call, so paging by repeated windows reads each row once. A
+    /// pending file filter is resolved only as far as the window reaches (its
+    /// splits evaluated in file order, stopping at the first that fills the
+    /// window), so `LIMIT` over a filtered scan costs the matching prefix of
+    /// the file. A window with no `offset` whose filter matches fewer rows
+    /// than its limit finds that it cuts no row: the view keeps its rows,
+    /// known exactly from then on, its reads and counts taking them from the
+    /// filter's evaluation, which is never run again.
+    ///
+    /// A window of a view whose keeps wait ([`keep`](Self::keep)) runs them
+    /// only as far as its last row: one pass over the view's rows that stops
+    /// once `offset + limit` are kept, and a window of the rows it kept. On
+    /// a view a by-copy index serves the pass runs in the index's order,
+    /// reading the run only as far as it reaches, and the window is served;
+    /// on any other it runs in base order, on file over the splits in file
+    /// order, in memory part by part, and the window is a position range. A
+    /// window of no row reads nothing, one that cannot cut a row (as above)
+    /// is the view as it is, its keeps still waiting, and one whose
+    /// `offset + limit` saturates, or of a view whose keeps a read has run,
+    /// is a window of their run over every row, kept for the view and its
+    /// clones.
     pub async fn window(&self, offset: usize, limit: usize) -> Result<Self> {
         Ok(self
             .window_cutting(offset, limit)
@@ -75,11 +92,16 @@ impl VortexRdfStore {
         limit: usize,
     ) -> Result<Option<Self>> {
         let t = debug::timer();
-        let WindowCheck::MayCut { base_live } = self.window_check(offset, limit)? else {
+        if !self.window_may_cut(offset, limit)? {
             debug::step!(t, "[window] limit {limit} cuts no row: the view as it is");
             return Ok(None);
-        };
+        }
         observe!(Window);
+        // Keeps that wait on the view run only as far as the window reaches.
+        if let Some(windowed) = self.pending_window(offset, limit).await? {
+            debug::step!(t, "[window] offset {offset} limit {limit} of waiting keeps");
+            return Ok(Some(windowed));
+        }
         // A served view's window is served too, in its index's order.
         if let Some(windowed) = self.served_window_in_memory(offset, limit)? {
             debug::step!(t, "[window] offset {offset} limit {limit} of a served run");
@@ -100,18 +122,20 @@ impl VortexRdfStore {
             debug::step!(t, "[window] limit {limit} over the filter's masks");
             return Ok(Some(windowed));
         }
-        // A located run held pending for this window reads only the window's
-        // own rows, and its width is the base's live size; any other view
-        // windows its materialized selection.
-        let (windowed, base_live) = match self.quads.located_window(offset, limit).await? {
+        // A located run left pending reads only the window's own rows; any
+        // other view windows its materialized selection.
+        let windowed = match self.quads.located_window(offset, limit).await? {
             Some(located) => located,
             None => {
                 let selection = self.quads.materialized_selection().await?;
-                self.base_window(&selection, offset, limit, base_live)
-                    .await?
+                self.base_window(&selection, offset, limit).await?
             }
         };
-        let base_taken = windowed.len(self.quads.base_len());
+        debug::step!(
+            t,
+            "[window] offset {offset} limit {limit}: {} rows",
+            windowed.len(self.quads.base_len())
+        );
         // The window is a position range over base order with the filter it
         // resolved applied, so the view carries exact ids, no filter and no
         // plan, only the codes the filter pinned, for its reads by id.
@@ -119,88 +143,36 @@ impl VortexRdfStore {
             .quads
             .with_selection(ViewSelection::Exact(windowed))
             .with_filter_resolved();
-        let tail = self.windowed_tail(offset, limit, base_live, base_taken);
-        debug::step!(
-            t,
-            "[window] offset {offset} limit {limit}: {base_taken} base rows"
-        );
-        Ok(Some(self.derived(quads, tail)))
-    }
-
-    /// The tail of a window of this view whose base held `base_live` rows
-    /// ([`Live`]) and gave `base_taken` of them: whatever the base could not
-    /// fill falls to the tail, the offset it did not consume, the limit it
-    /// did not take. A base that counted its rows only at least so far
-    /// filled the window, so the tail gives none.
-    #[inline]
-    pub(in crate::store) fn windowed_tail(
-        &self,
-        offset: usize,
-        limit: usize,
-        base_live: Live,
-        base_taken: usize,
-    ) -> Option<Tail> {
-        debug_assert!(
-            matches!(base_live, Live::Exact(_)) || base_taken == limit,
-            "a base window that stopped counting filled the window"
-        );
-        self.tail.as_ref().map(|tail| {
-            tail.window(
-                offset.saturating_sub(base_live.at_least()),
-                limit.saturating_sub(base_taken),
-            )
-        })
+        Ok(Some(self.derived(quads)))
     }
 
     /// Whether a window of `limit` rows after `offset` can cut a row of this
     /// view, known without reading one. It cannot with no offset and a limit
     /// at least the `rows.upper_bound` of
-    /// [`view_statistics`](Self::view_statistics), the base's rows plus the
-    /// tail's live rows, both from [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows):
-    /// the selected rows (a pending run's width, or every base row while that
-    /// is unknown), tested first, which decodes nothing, then, only under
-    /// tombstones and when those do not fit, their live rows where known
-    /// without I/O, which in memory decodes a pending run's ids, counted once
-    /// for the window to take. A view whose window kept its filter's masks
-    /// knows the base's live rows exactly from them. A view pending without
-    /// a serve plan always may cut: its window takes its rows into exact
-    /// ids, the rows and order of the plain match, and where
-    /// [`QuadsSource::located_window`](crate::store::QuadsSource::located_window)
-    /// answers (an in-memory residual compare left pending, compared only as
-    /// far as the window reaches; with no tombstones, an in-memory run whose
-    /// rids ascend or a file run with no filter) it reads them without the
-    /// selection's other ids. So does a
-    /// file view whose reads take its pending filter by the masks first
-    /// ([`reads_masks_first`](Self::reads_masks_first)), whatever its bound:
-    /// its window evaluates the filter, which its reads would evaluate
-    /// anyway, so its one-shot reads take the rows from that evaluation, its
-    /// streams read the matches' ids, and its statistics are exact. That test
-    /// runs after the bound's, which costs less, but under tombstones before
-    /// it, as the bound may count live rows such a window never takes.
-    fn window_check(&self, offset: usize, limit: usize) -> Result<WindowCheck> {
-        if offset != 0 || self.quads.is_pending_without_plan() {
-            return Ok(WindowCheck::MayCut { base_live: None });
+    /// [`view_statistics`](Self::view_statistics), the base's rows from
+    /// [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows): the
+    /// selected rows (a pending run's width, or every base row while that is
+    /// unknown), which decodes nothing. A view whose window kept its filter's
+    /// masks knows its rows exactly from them. An in-memory compare left
+    /// pending always may cut: its window
+    /// ([`QuadsSource::located_window`](crate::store::QuadsSource::located_window))
+    /// compares only as far as it reaches, every row under a limit past them,
+    /// and holds the window's exact ids. So does a file view whose reads take its pending filter by the
+    /// masks first ([`reads_masks_first`](Self::reads_masks_first)), whatever
+    /// its bound: its window evaluates the filter, which its reads would
+    /// evaluate anyway, so its one-shot reads take the rows from that
+    /// evaluation, its streams read the matches' ids, and its statistics are
+    /// exact. That test runs after the bound's, which costs less.
+    fn window_may_cut(&self, offset: usize, limit: usize) -> Result<bool> {
+        if offset != 0 || self.quads.selection.rows_to_compare().is_some() {
+            return Ok(true);
         }
+        let cut = self.quads.base_rows().upper_bound() > limit;
         #[cfg(feature = "file-io")]
-        let tombstoned = self.quads.deleted.is_some();
-        #[cfg(feature = "file-io")]
-        if tombstoned && self.reads_masks_first()? {
-            return Ok(WindowCheck::MayCut { base_live: None });
+        if !cut {
+            return self.reads_masks_first();
         }
-        let tail = self.tail_size();
-        let fits = |base: usize| base.saturating_add(tail) <= limit;
-        let base = self.quads.base_rows(|selected| !fits(selected))?;
-        let may_cut = WindowCheck::MayCut {
-            base_live: base.live,
-        };
-        if !fits(base.upper_bound()) {
-            return Ok(may_cut);
-        }
-        #[cfg(feature = "file-io")]
-        if !tombstoned && self.reads_masks_first()? {
-            return Ok(may_cut);
-        }
-        Ok(WindowCheck::CannotCut)
+        Ok(cut)
     }
 
     /// Whether this view's one-shot reads take its pending filter by the
@@ -234,13 +206,12 @@ impl VortexRdfStore {
     /// `None` for any other view.
     ///
     /// With `limit` matches the window is their ids, in base order, with no
-    /// filter (only the codes its equalities pin, for the reads by id) and
-    /// the tail cut off. With fewer it cuts no base row: the view keeps its
-    /// filter with the masks kept for its reads ([`FileFilter::Kept`]) where
-    /// the masks are smaller than the matches' ids
-    /// ([`SplitMasks::smaller_than_ids`]) and the filter is one the reads by
-    /// id check ([`read_plan::point_readable`]), else holds those ids the
-    /// same way, and its tail is windowed to the rest of the limit.
+    /// filter (only the codes its equalities pin, for the reads by id). With
+    /// fewer it cuts no row: the view keeps its filter with the masks kept
+    /// for its reads ([`FileFilter::Kept`]) where the masks are smaller than
+    /// the matches' ids ([`SplitMasks::smaller_than_ids`]) and the filter is
+    /// one the reads by id check ([`read_plan::point_readable`]), else holds
+    /// those ids the same way.
     #[cfg(feature = "file-io")]
     async fn filter_window(&self, limit: usize) -> Result<Option<Self>> {
         let (Some(base), ViewSelection::Exact(selection)) =
@@ -252,12 +223,12 @@ impl VortexRdfStore {
             base.serve.is_none(),
             "a served view's window is cut in its index's order first"
         );
-        let (file, deleted) = (&base.file, self.quads.deleted.as_ref());
+        let file = &base.file;
         let masks = match &base.filter {
             FileFilter::Kept { masks, .. } => Arc::clone(masks),
-            FileFilter::Pending(filter) => Arc::new(
-                file_filter::split_masks_until(file, filter, selection, deleted, limit).await?,
-            ),
+            FileFilter::Pending(filter) => {
+                Arc::new(file_filter::split_masks_until(file, filter, selection, limit).await?)
+            }
             FileFilter::None | FileFilter::Resolved(_) => return Ok(None),
         };
         let found = masks.kept();
@@ -265,81 +236,44 @@ impl VortexRdfStore {
         let keep_masks = found < limit
             && masks.smaller_than_ids()
             && read_plan::point_readable(file, primary, base.filter.over_selection());
-        let (quads, tail_limit) = if keep_masks {
-            (self.quads.with_evaluated_masks(masks), limit - found)
+        let quads = if keep_masks {
+            self.quads.with_evaluated_masks(masks)
         } else {
             // The matches' ids, the filter resolved into them: no filter
             // left, only the codes it pinned, for the reads by id.
-            let taken = found.min(limit);
-            let ids = Buffer::from(masks.first_ids(taken));
+            let ids = Buffer::from(masks.first_ids(found.min(limit)));
             let selection = ViewSelection::Exact(RowSelection::from_ids(ids));
-            (
-                self.quads.with_selection(selection).with_filter_resolved(),
-                limit - taken,
-            )
+            self.quads.with_selection(selection).with_filter_resolved()
         };
-        let tail = self.tail.as_ref().map(|tail| tail.window(0, tail_limit));
-        Ok(Some(self.derived(quads, tail)))
+        Ok(Some(self.derived(quads)))
     }
 
-    /// The base's window over its exact `selection`, and the base's live row
-    /// count as far as the window needs it ([`Live`]): a position range over
-    /// the selection, stepping over tombstones, with the selection's live
-    /// row count (`live`, when the window's check counted it); or, under a
-    /// file filter, the window of the first matches with their count,
-    /// exact when fewer than `offset + limit` and else at least that: a
-    /// pending filter's evaluated only as far as the window reaches, a
-    /// window's kept masks' read off their bits.
+    /// The base's window over its exact `selection`: a position range over
+    /// the selection; or, under a file filter, the window of the first
+    /// matches: a pending filter's evaluated only as far as the window
+    /// reaches, a window's kept masks' read off their bits.
     async fn base_window(
         &self,
         selection: &RowSelection,
         offset: usize,
         limit: usize,
-        live: Option<usize>,
-    ) -> Result<(RowSelection, Live)> {
+    ) -> Result<RowSelection> {
         let base_len = self.quads.base_len();
-        let deleted = self.quads.deleted.as_ref();
         #[cfg(feature = "file-io")]
         if let Some(base) = self.quads.file() {
-            // Only the matches the window can reach are read; fewer than
-            // asked means the base is exhausted and their count is its live
-            // size.
+            // Only the matches the window can reach are read.
             let want = offset.saturating_add(limit);
             let found = match &base.filter {
                 FileFilter::Kept { masks, .. } => Some(Buffer::from(masks.first_ids(want))),
                 FileFilter::Pending(filter) => Some(
-                    file_filter::first_matching_rows(&base.file, filter, selection, deleted, want)
-                        .await?,
+                    file_filter::first_matching_rows(&base.file, filter, selection, want).await?,
                 ),
                 FileFilter::None | FileFilter::Resolved(_) => None,
             };
             if let Some(found) = found {
-                let live = if found.len() < want {
-                    Live::Exact(found.len())
-                } else {
-                    Live::AtLeast(want)
-                };
-                return Ok((
-                    RowSelection::Ids(found).window(offset, limit, None, base_len),
-                    live,
-                ));
+                return Ok(RowSelection::Ids(found).window(offset, limit, base_len));
             }
         }
-        let live = live.unwrap_or_else(|| selection.live_len(deleted, base_len));
-        Ok((
-            selection.window(offset, limit, deleted, base_len),
-            Live::Exact(live),
-        ))
+        Ok(selection.window(offset, limit, base_len))
     }
-}
-
-/// What a window's check ([`window_check`](VortexRdfStore::window_check))
-/// found.
-enum WindowCheck {
-    /// The window cannot cut a row: it is the view as it is.
-    CannotCut,
-    /// The window may cut a row. `base_live` is the base's live row count
-    /// when the check counted it, which the window takes instead of
-    /// counting again.
-    MayCut { base_live: Option<usize> },
 }

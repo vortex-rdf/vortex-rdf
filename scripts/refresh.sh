@@ -31,13 +31,11 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 # The dashboard scale — the indicative-overview default every suite shares
-# (all of them read BENCH_SIZE): 2^20 rows, one dataset. MUT_BATCH is the
-# comparative suites' add/delete batch; the internals suite keeps its own
-# (see the rust stage). Same numbers .github/workflows/bench-dashboard.yml pins.
-# BENCH_MEMORY_RUNS is how many memory runs every comparative suite makes per
-# adapter, each in a fresh process.
+# (all of them read BENCH_SIZE): 2^20 rows, one dataset. Same numbers
+# .github/workflows/bench-dashboard.yml pins. BENCH_MEMORY_RUNS is how many
+# memory runs every comparative suite makes per adapter, each in a fresh
+# process.
 export BENCH_SIZE="${BENCH_SIZE:-1048576}"
-export MUT_BATCH="${MUT_BATCH:-10000}"
 export BENCH_MEMORY_RUNS="${BENCH_MEMORY_RUNS:-3}"
 OUT=target/bench
 
@@ -137,9 +135,8 @@ hdt_artifact() {
 if has rust; then
   stage "Rust internals (benchmark + match_lazy → $OUT/rust.txt, BENCH_SIZE=$BENCH_SIZE)"
   mkdir -p "$OUT"
-  # The internals suite keeps its own clamped mutate batch, not MUT_BATCH.
-  env -u MUT_BATCH cargo bench --bench benchmark | tee "$OUT/rust.txt"
-  env -u MUT_BATCH cargo bench --bench match_lazy | tee -a "$OUT/rust.txt"
+  cargo bench --bench benchmark | tee "$OUT/rust.txt"
+  cargo bench --bench match_lazy | tee -a "$OUT/rust.txt"
   # The host the suite ran on, which the tab's provenance line names: the page
   # may be rendered on another one (see render_bench_dashboard.py's
   # parse_machine).

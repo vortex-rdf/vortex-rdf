@@ -1,5 +1,5 @@
 //! Chunked exports — `row_chunks` and `code_chunks` — against the whole-view
-//! reads, on every backend, over narrowed, served, tombstoned and tailed views.
+//! reads, on every backend, over narrowed and served views.
 
 use super::masks_first::{MANY_SPLITS, many_splits_file};
 use super::*;
@@ -17,7 +17,7 @@ use crate::store::{QuadColumn, TermCode};
 /// the view, count its rows exactly or bound them. Returns whether the count
 /// is exact.
 async fn assert_chunks_match(view: &VortexRdfStore, tag: &str) -> bool {
-    let hint = view.view_statistics().unwrap().rows;
+    let hint = view.view_statistics().rows;
     let expected = read_order_codes(view).await;
     let n = expected.len();
     let uncut: Vec<usize> = collect_row_chunks(view, n.max(1))
@@ -373,8 +373,8 @@ async fn test_chunks_in_memory_match_gathered() {
 /// contiguous run: at one row a chunk the first pull of its code chunks, and
 /// of its row chunks, cuts one chunk, and each stream one per row; at the
 /// run's length its one row chunk is the run itself, cut nowhere. A stream
-/// dropped early cuts only the chunks it pulled — the store's, a file scan's
-/// split, a tailed store's before its tail.
+/// dropped early cuts only the chunks it pulled — the store's, and a file
+/// scan's split.
 #[tokio::test]
 async fn test_chunks_cut_a_run_per_pull() {
     let store = built_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -415,22 +415,11 @@ async fn test_chunks_cut_a_run_per_pull() {
             "a file scan's split, two pulled"
         );
     }
-    let tailed = built_store(fixture_quads(), LayoutStrategy::Default, vec![])
-        .await
-        .add_quads(appended_quads(40))
-        .await
-        .unwrap();
-    assert_eq!(
-        cuts_pulling(tailed.row_chunks(7).unwrap(), 1).await,
-        1,
-        "a tailed store's first chunk, the tail uncut"
-    );
 }
 
 /// A slice that fails to cut is its chunk's error item, after the chunks
 /// before it, wherever rows are cut into chunks: an in-memory store's row
-/// chunks, a file scan's split through both exports, and a tailed store's
-/// tail.
+/// chunks, and a file scan's split through both exports.
 #[tokio::test]
 async fn test_chunks_surface_a_failed_cut() {
     let hooked = |(chunks, message): (usize, String)| {
@@ -456,38 +445,6 @@ async fn test_chunks_surface_a_failed_cut() {
             2,
             "a file scan's code chunks"
         );
-    }
-    let tailed = built_store(fixture_quads(), LayoutStrategy::Default, vec![])
-        .await
-        .add_quads(appended_quads(40))
-        .await
-        .unwrap();
-    {
-        // 3,000 base rows make 150 chunks of 20, the tail's 40 two more.
-        let _fail = FailingCut::after(151);
-        let before = hooked(chunks_before_error(tailed.row_chunks(20).unwrap()).await);
-        assert_eq!(before, 151, "the tail's second chunk fails");
-    }
-}
-
-/// In memory, over every index set, the views of a store with tombstones:
-/// the exports skip the deleted rows, and the statistics count the live ones
-/// exactly. Every view, the whole store's included, gathers one window of its
-/// live ids per chunk, of only the columns read.
-#[tokio::test]
-async fn test_chunks_skip_tombstones() {
-    let quads = fixture_quads();
-    for indexes in IndexConfig::ALL.map(IndexConfig::types) {
-        let store = built_store(quads.clone(), LayoutStrategy::Dictionary, indexes.clone()).await;
-        let deleted = delete_all(&store, quads.iter().step_by(7).take(50)).await;
-        assert_eq!(deleted.size().await.unwrap(), quads.len() - 50);
-        for (name, view) in views_of(&deleted).await {
-            let tag = format!("tombstoned {indexes:?} {name}");
-            let exact = assert_chunks_match(&view, &tag).await;
-            assert!(exact, "{tag}: exact in memory");
-            let rows = view.size().await.unwrap();
-            assert_gathers(&view, 7, rows.div_ceil(7), &tag).await;
-        }
     }
 }
 
@@ -709,20 +666,17 @@ async fn test_chunks_read_a_file_outside_a_tokio_runtime() {
     assert_eq!(rows, expected, "row_chunks");
 }
 
-/// The string layouts stream their native struct rows, the tail last, in the
-/// order `quads()` decodes them, through the chunks: the base's rows and the
-/// tail's cut apart, each to the batch, from one row a chunk to the view's
-/// length.
+/// The string layouts stream their native struct rows in the order `quads()`
+/// decodes them, through the chunks: the store's one run cut to the batch,
+/// from one row a chunk to the view's length. They have no code chunks, an
+/// invalid operation. A file-backed Default store streams its rows in the
+/// same order.
 #[tokio::test]
-async fn test_chunks_string_layouts_include_tail() {
+async fn test_chunks_string_layouts_stream_struct_rows() {
     let quads = fixture_quads();
-    let appended = appended_quads(40);
     for layout in [LayoutStrategy::Default, LayoutStrategy::TypedObject] {
         let store = built_store(quads.clone(), layout, vec![]).await;
-        let base_rows = store.size().await.unwrap();
-        let tailed = store.add_quads(appended.clone()).await.unwrap();
-        assert_eq!(tailed.tail_len(), 40);
-        let expected: Vec<String> = tailed
+        let expected: Vec<String> = store
             .quads_vec()
             .await
             .unwrap()
@@ -730,57 +684,43 @@ async fn test_chunks_string_layouts_include_tail() {
             .map(|q| q.subject.to_string())
             .collect();
         for batch in [1, 7, 64, expected.len(), 100_000] {
-            let chunks = collect_row_chunks(&tailed, batch).await;
+            let chunks = collect_row_chunks(&store, batch).await;
             assert_eq!(
                 chunk_subjects(&chunks),
                 expected,
                 "{layout:?} at batch {batch}"
             );
-            // The base's rows and the tail's are cut apart, each to the cap.
-            let lengths: Vec<usize> = cut_lengths(base_rows, batch)
-                .chain(cut_lengths(tailed.tail_len(), batch))
-                .collect();
+            let lengths: Vec<usize> = cut_lengths(expected.len(), batch).collect();
             assert_eq!(
                 chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
                 lengths,
-                "{layout:?} at batch {batch}: the base's chunks, then the tail's"
+                "{layout:?} at batch {batch}: the run cut to the batch"
             );
         }
         assert!(
             matches!(
-                tailed.code_chunks(&QuadColumn::ALL, 10),
+                store.code_chunks(&QuadColumn::ALL, 10),
                 Err(VortexRdfError::InvalidOperation(_))
             ),
             "no codes under {layout:?}"
         );
     }
     {
-        let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Default, vec![]).await;
-        let tailed = VortexRdfStore::from_file(&path)
-            .await
-            .unwrap()
-            .add_quads(appended.clone())
-            .await
-            .unwrap();
-        let expected: Vec<String> = tailed
+        let (_dir, path) = write_store_file(quads, LayoutStrategy::Default, vec![]).await;
+        let store = VortexRdfStore::from_file(&path).await.unwrap();
+        let expected: Vec<String> = store
             .quads_vec()
             .await
             .unwrap()
             .iter()
             .map(|q| q.subject.to_string())
             .collect();
-        let chunks = collect_row_chunks(&tailed, 500).await;
-        assert_eq!(
-            chunk_subjects(&chunks),
-            expected,
-            "file-backed Default with a tail"
-        );
+        let chunks = collect_row_chunks(&store, 500).await;
+        assert_eq!(chunk_subjects(&chunks), expected, "file-backed Default");
     }
 }
 
-/// The gates: a zero batch and no columns are invalid input; a Dictionary
-/// view whose tail holds terms without codes has no chunks, an invalid
-/// operation.
+/// The gates: a zero batch and no columns are invalid input.
 #[tokio::test]
 async fn test_chunks_gates() {
     let store = built_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -789,16 +729,6 @@ async fn test_chunks_gates() {
     assert!(invalid(store.row_chunks(0).map(drop)));
     assert!(invalid(store.code_chunks(&QuadColumn::ALL, 0).map(drop)));
     assert!(invalid(store.code_chunks(&[], 10).map(drop)));
-    let refused = |result: crate::error::Result<_>| {
-        matches!(result, Err(VortexRdfError::InvalidOperation(_)))
-    };
-    let tailed = store.add_quads(appended_quads(3)).await.unwrap();
-    assert_eq!(tailed.tail_len(), 3);
-    assert!(
-        refused(tailed.row_chunks(10).map(drop)),
-        "a tailed Dictionary view has no single dtype"
-    );
-    assert!(refused(tailed.code_chunks(&QuadColumn::ALL, 10).map(drop)));
 }
 
 /// `stream` pulled once and then drained: the splits its first pull spawned,
@@ -833,7 +763,7 @@ async fn test_chunk_stream_over_filtered_file_stays_lazy() {
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
-    assert!(view.view_statistics().unwrap().pending_filter);
+    assert!(view.view_statistics().pending_filter);
     let n = view.size().await.unwrap();
     let window = crate::store::scan::file_scans::split_window();
     let _limit = ForcedLimit::set(0);
@@ -902,7 +832,7 @@ async fn test_chunk_stream_stopped_early_evaluates_only_the_splits_it_reached() 
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let p0 = iri("p0");
     let view = matched_view(&store, None, Some(&p0), None, None).await;
-    assert!(view.view_statistics().unwrap().pending_filter);
+    assert!(view.view_statistics().pending_filter);
     let reach = available_parallelism().min(MANY_SPLITS);
     // Inline whatever the split count, so the window a first pull fills is
     // the host's parallelism.

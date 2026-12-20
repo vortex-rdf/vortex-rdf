@@ -2,11 +2,17 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::quads::{QUAD_RECORD_BYTES, SpilledQuads};
 use super::*;
 use crate::error::VortexRdfError;
+use crate::observe::{Event, Recorder};
 use crate::store::RawQuad;
+use crate::store::builders::DEFAULT_FAN_IN;
 use crate::store::builders::interner::{FrozenTerms, TermInterner};
 use crate::store::builders::spill::TempRunsGuard;
+use crate::store::schema::RowId;
+use crate::store::test_hooks::ForcedRankWidth;
+use crate::tests::heap::peak_growth;
 
 /// Twelve distinct quads: every subject differs, objects include a
 /// non-ASCII literal, graphs alternate with the default graph.
@@ -47,17 +53,63 @@ fn spilled(dir: &Path, quads: &[RawQuad], capacity: usize) -> (SpilledQuads, Fro
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(dir, capacity);
     for quad in quads {
-        let ids = terms.intern_quad(quad.clone()).unwrap();
+        let ids = terms.intern_quad(quad.clone());
         spiller.push(ids, &terms).unwrap();
     }
     let spilled = spiller.finish(&terms).unwrap();
     (spilled, terms.finish())
 }
 
-/// [`spilled`], ranked by the build's own table.
+/// A run's sort collects the ids it ranks only while they number at most
+/// half its quads, and sorts by comparing terms past that: a run of all
+/// distinct terms holds two bytes a quad of scratch, not four ids a quad.
+#[test]
+fn a_run_sort_collects_at_most_half_a_run_of_ids() {
+    let n = 16_384;
+    let dir = tempfile::tempdir().unwrap();
+    let mut terms = TermInterner::new();
+    let quads: Vec<[u32; 4]> = (0..n)
+        .map(|i| {
+            terms.intern_quad(RawQuad {
+                s: format!("<http://x/s{i}>"),
+                p: format!("<http://x/p{i}>"),
+                o: format!("\"o{i}\""),
+                g: format!("<http://x/g{i}>"),
+            })
+        })
+        .collect();
+    let mut spiller = QuadSpiller::new(dir.path(), n);
+    // The first run's sort sizes the per-term scratch the interner counts;
+    // the second run's is measured.
+    for &ids in quads.iter().chain(&quads) {
+        spiller.push(ids, &terms).unwrap();
+    }
+    let ((), growth) = peak_growth(|| spiller.push(quads[0], &terms).unwrap());
+    assert!(
+        growth <= 2 * n + (16 << 10),
+        "sorting a run of {n} quads grew {growth} B"
+    );
+}
+
+/// [`spilled`], ranked by the build's own table at the default width and
+/// fan-in.
 fn spill(dir: &Path, quads: &[RawQuad], capacity: usize) -> (QuadRuns, FrozenTerms) {
+    spill_ranked(dir, quads, capacity, RankWidth::Four, DEFAULT_FAN_IN)
+}
+
+/// [`spilled`], ranked by the build's own table, runs past `fan_in`
+/// pre-merged at `width`.
+fn spill_ranked(
+    dir: &Path,
+    quads: &[RawQuad],
+    capacity: usize,
+    width: RankWidth,
+    fan_in: usize,
+) -> (QuadRuns, FrozenTerms) {
     let (spilled, frozen) = spilled(dir, quads, capacity);
-    let runs = spilled.ranked(Arc::new(frozen.rank_of.clone())).unwrap();
+    let runs = spilled
+        .ranked(Arc::new(frozen.rank_of.clone()), width, fan_in)
+        .unwrap();
     (runs, frozen)
 }
 
@@ -66,8 +118,8 @@ fn spill(dir: &Path, quads: &[RawQuad], capacity: usize) -> (QuadRuns, FrozenTer
 type Row = (String, String, String, String);
 
 /// Rank quads as the terms they name.
-fn decode(frozen: &FrozenTerms, ranks: &[[u32; 4]]) -> Vec<Row> {
-    let term = |rank: u32| frozen.sorted[rank as usize].to_string();
+fn decode(frozen: &FrozenTerms, ranks: &[[Rank; 4]]) -> Vec<Row> {
+    let term = |rank: Rank| frozen.sorted[rank as usize].to_string();
     ranks
         .iter()
         .map(|&[s, p, o, g]| (term(s), term(p), term(o), term(g)))
@@ -87,6 +139,34 @@ fn sorted_distinct(quads: Vec<RawQuad>) -> Vec<Row> {
 
 fn file_len(dir: &Path, name: &str) -> u64 {
     std::fs::metadata(dir.join(name)).unwrap().len()
+}
+
+/// The names of the files in `dir`, sorted.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Cut the run `name` in `dir` to its first `keep` bytes.
+fn cut(dir: &Path, name: &str, keep: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(name))
+        .unwrap()
+        .set_len(keep)
+        .unwrap();
+}
+
+/// The runs each merge `rec` saw opened, in order.
+fn merges_opened(rec: &Recorder) -> Vec<usize> {
+    rec.picked(|event| match event {
+        Event::MergeOpened(runs) => Some(*runs),
+        _ => None,
+    })
 }
 
 #[test]
@@ -195,7 +275,7 @@ fn quad_run_id_past_the_table_is_a_deserialization_error() {
     let (spilled, frozen) = spilled(guard.path(), &distinct_quads(), 3);
     let short = Arc::new(frozen.rank_of[..2].to_vec());
     let read = spilled
-        .ranked(short)
+        .ranked(short, RankWidth::Four, DEFAULT_FAN_IN)
         .and_then(|runs| runs.merger())
         .and_then(|mut merger| merger.next_batch(usize::MAX));
     assert!(
@@ -204,77 +284,177 @@ fn quad_run_id_past_the_table_is_a_deserialization_error() {
     );
 }
 
+/// `rank` held as an entry of rank type `R` holds it.
+fn held<R: EntryRank>(rank: Rank) -> R {
+    R::narrow(rank).unwrap()
+}
+
+/// Ten reference entries at rows `base`…: values cycling through ten
+/// ranks from `rank`, graphs through three.
+fn ref_entries<R: EntryRank>(base: RowId, rank: Rank) -> Vec<RefEntry<R>> {
+    (0..10u64)
+        .map(|i| (held(rank + (i * 7) % 10), base + i, held(rank + i % 3)))
+        .collect()
+}
+
+/// Ten copy entries at rows `base`…, their keys' ranks counted from `rank`.
+fn copy_entries<R: EntryRank>(base: RowId, rank: Rank) -> Vec<CopyEntry<R>> {
+    (0..10u64)
+        .map(|i| {
+            let key = [rank + (i * 3) % 10, rank + i % 2, rank + (i * 7) % 10, rank];
+            (key.map(held), base + i)
+        })
+        .collect()
+}
+
+/// `entries` spilled under `name` in runs of `capacity` (their ranks at
+/// the width their rank type holds), runs past `fan_in` pre-merged, and
+/// merged back.
+fn round_trip<E: IndexEntry>(
+    dir: &Path,
+    name: &'static str,
+    entries: &[E],
+    capacity: usize,
+    fan_in: usize,
+) -> Vec<E> {
+    let mut spiller = EntrySpiller::<E>::new(dir, name, capacity).unwrap();
+    for entry in entries {
+        spiller.push(*entry).unwrap();
+    }
+    spiller
+        .finish(fan_in)
+        .unwrap()
+        .merger()
+        .unwrap()
+        .next_batch(usize::MAX)
+        .unwrap()
+}
+
+/// `entries` in their merged order.
+fn sorted<E: Ord + Clone>(entries: &[E]) -> Vec<E> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_unstable();
+    sorted
+}
+
+/// The byte lengths of `{name}_run_0.bin` to `{name}_run_{runs - 1}.bin`.
+fn run_lens(dir: &Path, name: &str, runs: usize) -> Vec<u64> {
+    (0..runs)
+        .map(|n| file_len(dir, &format!("{name}_run_{n}.bin")))
+        .collect()
+}
+
 #[test]
 fn entry_runs_round_trip_row_ids_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
     let base = u64::from(u32::MAX) + 10;
+    let refs = ref_entries::<u32>(base, 0);
+    let merged = round_trip(guard.path(), "idx_o", &refs, 3, DEFAULT_FAN_IN);
+    assert_eq!(merged, sorted(&refs));
+    assert_eq!(run_lens(guard.path(), "idx_o", 4), [44, 44, 44, 20]);
+    let copies = copy_entries::<u32>(base, 0);
+    let merged = round_trip(guard.path(), "idx_posg", &copies, 3, DEFAULT_FAN_IN);
+    assert_eq!(merged, sorted(&copies));
+    assert_eq!(run_lens(guard.path(), "idx_posg", 4), [68, 68, 68, 28]);
+}
 
-    let refs: Vec<RefEntry> = (0..10u64)
-        .map(|i| (((i * 7) % 10) as u32, base + i, (i % 3) as u32))
-        .collect();
-    let mut spiller = EntrySpiller::<RefEntry>::new(guard.path(), "idx_o", 3).unwrap();
-    for entry in &refs {
-        spiller.push(*entry).unwrap();
-    }
-    let merged = spiller
-        .into_merger()
-        .unwrap()
-        .next_batch(usize::MAX)
-        .unwrap();
-    let mut want = refs.clone();
-    want.sort_unstable();
-    assert_eq!(merged, want);
-    let lens: Vec<u64> = (0..4)
-        .map(|n| file_len(guard.path(), &format!("idx_o_run_{n}.bin")))
-        .collect();
-    assert_eq!(lens, [44, 44, 44, 20]);
+/// At width eight, ranks past `u32::MAX` round-trip, eight bytes each: a
+/// reference record is 20 bytes and a copy record 36, beside each run's
+/// 8-byte header.
+#[test]
+fn entry_runs_at_width_eight_round_trip_ranks_past_u32() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let base = u64::from(u32::MAX) + 10;
+    let refs = ref_entries::<u64>(base, 1 << 33);
+    let merged = round_trip(guard.path(), "idx_o", &refs, 3, DEFAULT_FAN_IN);
+    assert_eq!(merged, sorted(&refs));
+    assert_eq!(run_lens(guard.path(), "idx_o", 4), [68, 68, 68, 28]);
+    let copies = copy_entries::<u64>(base, 1 << 33);
+    let merged = round_trip(guard.path(), "idx_posg", &copies, 3, DEFAULT_FAN_IN);
+    assert_eq!(merged, sorted(&copies));
+    assert_eq!(run_lens(guard.path(), "idx_posg", 4), [116, 116, 116, 44]);
+}
 
-    let copies: Vec<CopyEntry> = (0..10u64)
-        .map(|i| {
-            let key = [
-                ((i * 3) % 10) as u32,
-                (i % 2) as u32,
-                ((i * 7) % 10) as u32,
-                0,
-            ];
-            (key, base + i)
-        })
-        .collect();
-    let mut spiller = EntrySpiller::<CopyEntry>::new(guard.path(), "idx_posg", 3).unwrap();
-    for entry in &copies {
-        spiller.push(*entry).unwrap();
+/// Four bytes cannot hold a rank past `u32::MAX`: an index entry of a
+/// width-four build refuses to hold one, and a width-four rank-quad record
+/// to store one, each with a `Serialization` error instead of truncating it.
+#[test]
+fn a_rank_past_u32_at_width_four_is_refused() {
+    let narrowed = <u32 as EntryRank>::narrow(1 << 32);
+    assert!(
+        matches!(narrowed, Err(VortexRdfError::Serialization(_))),
+        "{narrowed:?}"
+    );
+    assert_eq!(held::<u32>(u64::from(u32::MAX)), u32::MAX);
+    let mut record = [0u8; 16];
+    let written = write_ranks(&[0, 0, 1 << 32, 0], RankWidth::Four, &mut record);
+    assert!(
+        matches!(written, Err(VortexRdfError::Serialization(_))),
+        "{written:?}"
+    );
+}
+
+/// An index entry holds its ranks at the build's width, in memory as in its
+/// run's records: at width four a family's buffer costs what it did before
+/// ranks widened, 16 bytes a reference entry and 24 a copy entry, keys of 8
+/// and 16 bytes; at width eight, 24 and 40, keys of 16 and 32.
+#[test]
+fn entries_hold_their_ranks_at_the_build_width() {
+    use std::mem::size_of;
+    assert_eq!(
+        (size_of::<RefEntry<u32>>(), size_of::<CopyEntry<u32>>()),
+        (16, 24)
+    );
+    assert_eq!(
+        (size_of::<RefEntry<u64>>(), size_of::<CopyEntry<u64>>()),
+        (24, 40)
+    );
+    assert_eq!(
+        (
+            <RefEntry<u32> as IndexEntry>::KEY_BYTES,
+            <CopyEntry<u32> as IndexEntry>::KEY_BYTES
+        ),
+        (8, 16)
+    );
+    assert_eq!(
+        (
+            <RefEntry<u64> as IndexEntry>::KEY_BYTES,
+            <CopyEntry<u64> as IndexEntry>::KEY_BYTES
+        ),
+        (16, 32)
+    );
+}
+
+/// A build spills its ranks in four bytes while every rank fits a `u32`
+/// (at most 2^32 terms, ranked from 0) and in eight past that, unless a
+/// `ForcedRankWidth` on its thread says otherwise.
+#[test]
+fn rank_widths_follow_the_term_count() {
+    assert_eq!(RankWidth::for_terms(0), RankWidth::Four);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(RankWidth::for_terms(1 << 32), RankWidth::Four);
+        assert_eq!(RankWidth::for_terms((1 << 32) + 1), RankWidth::Eight);
     }
-    let merged = spiller
-        .into_merger()
-        .unwrap()
-        .next_batch(usize::MAX)
-        .unwrap();
-    let mut want = copies.clone();
-    want.sort_unstable();
-    assert_eq!(merged, want);
-    let lens: Vec<u64> = (0..4)
-        .map(|n| file_len(guard.path(), &format!("idx_posg_run_{n}.bin")))
-        .collect();
-    assert_eq!(lens, [68, 68, 68, 28]);
+    assert_eq!((RankWidth::Four.bytes(), RankWidth::Eight.bytes()), (4, 8));
+    let _wide = ForcedRankWidth::set(RankWidth::Eight);
+    assert_eq!(RankWidth::for_terms(3), RankWidth::Eight);
 }
 
 #[test]
 fn a_cut_off_header_or_record_is_a_deserialization_error() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let entries: Vec<RefEntry> = (0..10u64).map(|i| ((i % 4) as u32, i, 0)).collect();
-    // Runs 0..2 are written by the pushes; the last at `into_merger`.
+    let entries: Vec<RefEntry<u32>> = (0..10u32).map(|i| (i % 4, u64::from(i), 0)).collect();
+    // Runs 0..2 are written by the pushes; the last at `finish`.
     for (name, keep) in [("idx_h", 4u64), ("idx_r", 8 + 3)] {
-        let mut spiller = EntrySpiller::<RefEntry>::new(guard.path(), name, 3).unwrap();
+        let mut spiller = EntrySpiller::<RefEntry<u32>>::new(guard.path(), name, 3).unwrap();
         for entry in &entries {
             spiller.push(*entry).unwrap();
         }
-        let run = std::fs::OpenOptions::new()
-            .write(true)
-            .open(guard.path().join(format!("{name}_run_1.bin")))
-            .unwrap();
-        run.set_len(keep).unwrap();
+        cut(guard.path(), &format!("{name}_run_1.bin"), keep);
         let read = spiller
-            .into_merger()
+            .finish(DEFAULT_FAN_IN)
+            .and_then(EntryRuns::merger)
             .and_then(|mut merger| merger.next_batch(usize::MAX));
         assert!(
             matches!(read, Err(VortexRdfError::Deserialization(_))),
@@ -285,18 +465,14 @@ fn a_cut_off_header_or_record_is_a_deserialization_error() {
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(guard.path(), 3);
     for quad in distinct_quads() {
-        let ids = terms.intern_quad(quad).unwrap();
+        let ids = terms.intern_quad(quad);
         spiller.push(ids, &terms).unwrap();
     }
-    let run = std::fs::OpenOptions::new()
-        .write(true)
-        .open(guard.path().join("quads_run_0.bin"))
-        .unwrap();
-    run.set_len(10).unwrap();
+    cut(guard.path(), "quads_run_0.bin", 10);
     let spilled = spiller.finish(&terms).unwrap();
     let rank_of = Arc::new(terms.finish().rank_of);
     let read = spilled
-        .ranked(rank_of)
+        .ranked(rank_of, RankWidth::Four, DEFAULT_FAN_IN)
         .and_then(|runs| runs.merger())
         .and_then(|mut merger| merger.next_batch(usize::MAX));
     assert!(
@@ -305,10 +481,127 @@ fn a_cut_off_header_or_record_is_a_deserialization_error() {
     );
 }
 
+/// Twenty runs of one quad, past a fan-in of three, are pre-merged until
+/// three remain: no merge opens more than three runs, every pass's inputs
+/// are gone from the spill directory, and the merge of what remains yields
+/// each quad once, in order.
+#[test]
+fn quad_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let rec = Recorder::start();
+    let (runs, frozen) = spill_ranked(guard.path(), &pushes(), 1, RankWidth::Four, 3);
+    assert!(runs.run_count() <= 3, "{} runs", runs.run_count());
+    assert_eq!(file_names(guard.path()).len(), runs.run_count());
+    let merged = runs.merger().unwrap().next_batch(usize::MAX).unwrap();
+    assert_eq!(decode(&frozen, &merged), sorted_distinct(distinct_quads()));
+    let opened = merges_opened(&rec);
+    assert!(opened.iter().all(|&runs| runs <= 3), "{opened:?}");
+}
+
+/// A pass merges only the runs past the fan-in, oldest first: four runs at
+/// a fan-in of three merge their two oldest into one and keep the other
+/// two as they were spilled, and a merge of the three reads both kinds.
+#[test]
+fn a_pre_merge_merges_only_the_runs_past_the_fan_in() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let quads = &distinct_quads()[..10];
+    let (spilled, frozen) = spilled(guard.path(), quads, 3);
+    assert_eq!(spilled.run_count(), 4);
+    let rec = Recorder::start();
+    let runs = spilled
+        .ranked(Arc::new(frozen.rank_of.clone()), RankWidth::Four, 3)
+        .unwrap();
+    assert_eq!(merges_opened(&rec), [2]);
+    assert_eq!(runs.run_count(), 3);
+    assert_eq!(
+        file_names(guard.path()),
+        ["quads_merged_0.bin", "quads_run_2.bin", "quads_run_3.bin"]
+    );
+    let merged = runs.merger().unwrap().next_batch(usize::MAX).unwrap();
+    assert_eq!(decode(&frozen, &merged), sorted_distinct(quads.to_vec()));
+}
+
+/// A pre-merged quad run holds its quads as ranks at the build's width:
+/// at width eight each run is twice as long as at width four (32 bytes a
+/// quad against 16), and merges back the same quads.
+#[test]
+fn rank_quad_runs_at_width_eight_round_trip() {
+    let merged_lens = |width: RankWidth| {
+        let guard = TempRunsGuard::create(None, None).unwrap();
+        let (runs, frozen) = spill_ranked(guard.path(), &pushes(), 1, width, 2);
+        let merged = runs.merger().unwrap().next_batch(usize::MAX).unwrap();
+        assert_eq!(
+            decode(&frozen, &merged),
+            sorted_distinct(distinct_quads()),
+            "{width:?}"
+        );
+        let names = file_names(guard.path());
+        assert!(
+            names.iter().all(|name| name.starts_with("quads_merged_")),
+            "{width:?}: {names:?}"
+        );
+        names
+            .iter()
+            .map(|name| file_len(guard.path(), name))
+            .collect::<Vec<_>>()
+    };
+    let narrow = merged_lens(RankWidth::Four);
+    assert!(narrow.iter().all(|len| len % 16 == 0), "{narrow:?}");
+    let doubled: Vec<u64> = narrow.iter().map(|len| len * 2).collect();
+    assert_eq!(merged_lens(RankWidth::Eight), doubled);
+}
+
+/// Ten reference runs of one entry, past a fan-in of two, are pre-merged
+/// until two remain, no merge opening more than two runs, and merge back
+/// every entry in order.
+#[test]
+fn entry_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let refs = ref_entries::<u32>(u64::from(u32::MAX) + 10, 0);
+    let rec = Recorder::start();
+    let merged = round_trip(guard.path(), "idx_o", &refs, 1, 2);
+    assert_eq!(merged, sorted(&refs));
+    assert_eq!(file_names(guard.path()).len(), 2);
+    let opened = merges_opened(&rec);
+    assert!(opened.iter().all(|&runs| runs <= 2), "{opened:?}");
+}
+
+/// A pre-merged entry run holds whole row ids, not offsets from its first:
+/// the pass that merges rows 7 and 2^32 + 10 into one run keeps both.
+#[test]
+fn merged_entry_runs_hold_row_ids_past_a_u32_span() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let refs: Vec<RefEntry<u32>> = vec![(0, 7, 0), (1, 7 + (1 << 32) + 3, 0), (2, 9, 1)];
+    let merged = round_trip(guard.path(), "idx_o", &refs, 1, 2);
+    assert_eq!(merged, sorted(&refs));
+}
+
+/// A run cut off partway through a record fails the pre-merge that reads
+/// it with the `Deserialization` error the merges give.
+#[test]
+fn a_cut_off_run_fails_its_pre_merge() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let mut terms = TermInterner::new();
+    let mut spiller = QuadSpiller::new(guard.path(), 1);
+    for quad in distinct_quads() {
+        let ids = terms.intern_quad(quad);
+        spiller.push(ids, &terms).unwrap();
+    }
+    cut(guard.path(), "quads_run_0.bin", 10);
+    let spilled = spiller.finish(&terms).unwrap();
+    let ranked = spilled
+        .ranked(Arc::new(terms.finish().rank_of), RankWidth::Four, 2)
+        .map(|runs| runs.run_count());
+    assert!(
+        matches!(ranked, Err(VortexRdfError::Deserialization(_))),
+        "{ranked:?}"
+    );
+}
+
 #[test]
 fn an_entry_spiller_refuses_a_capacity_past_u32() {
     let guard = TempRunsGuard::create(None, None).unwrap();
-    let made = EntrySpiller::<RefEntry>::new(guard.path(), "idx_o", u32::MAX as usize + 1);
+    let made = EntrySpiller::<RefEntry<u32>>::new(guard.path(), "idx_o", u32::MAX as usize + 1);
     assert!(
         matches!(made, Err(VortexRdfError::InvalidInput(_))),
         "a run of more entries than a u32 offset reaches is refused"

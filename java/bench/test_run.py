@@ -26,35 +26,26 @@ sys.modules[_spec.name] = run
 _spec.loader.exec_module(run)
 
 
-def test_rows_write_triples_and_quads(tmp_path):
-    rows = [("<s>", "<p>", '"v w"', None), ("<s>", "<p>", "<o>", "<g>"), ("<a>", "<b>", "<c>")]
-
-    path = run.write_rows(tmp_path / "rows.nq", rows)
-
-    assert path.read_text(encoding="utf-8") == '<s> <p> "v w" .\n<s> <p> <o> <g> .\n<a> <b> <c> .\n'
-
-
-def test_worker_inputs_are_keyed_by_dataset_and_batch(tmp_path):
+def test_worker_inputs_are_keyed_by_dataset(tmp_path):
     from suite import prepare_dataset
 
     ds = prepare_dataset(tmp_path, 64, 8)
 
-    inputs = run.write_worker_inputs(tmp_path, ds, 16)
+    inputs = run.write_worker_inputs(tmp_path, ds)
 
     assert inputs.probes == tmp_path / f"probes_{ds.key}.tsv"
-    assert inputs.fresh == tmp_path / "fresh_16.nt"
-    assert inputs.prefix == tmp_path / f"prefix_{ds.key}_16.nq"
-    assert inputs.empty.read_text(encoding="utf-8") == ""
-    assert len(inputs.fresh.read_text(encoding="utf-8").splitlines()) == 16
-    # The delete batch must be rows the store holds: the dataset file's first 16.
-    first_rows = ds.quads.read_text(encoding="utf-8").splitlines()[:16]
-    assert inputs.prefix.read_text(encoding="utf-8").splitlines() == first_rows
+    # One line per probe: the triple patterns, the graph ones and the full scan.
+    probes = [line.split("\t") for line in inputs.probes.read_text(encoding="utf-8").splitlines()]
+    assert [(p[0], p[-1]) for p in probes] == [
+        ("S", "triples"), ("P", "triples"), ("O", "triples"), ("SP", "triples"), ("PO", "triples"),
+        ("SPO", "triples"), ("G", "quads"), ("SPOG", "quads"), ("full", "full"),
+    ]
 
 
 def test_fixture_reproduces_the_committed_files(tmp_path):
     run.write_fixture(tmp_path)
 
-    for name in ("quads.nq", "triples.nt", "probes.tsv", "fresh.nt", "prefix.nq"):
+    for name in ("quads.nq", "triples.nt", "probes.tsv"):
         assert (tmp_path / name).read_bytes() == (FIXTURE / name).read_bytes(), name
 
 
@@ -72,7 +63,7 @@ def result(**overrides):
     base = {
         "slug": "x", "label": "X", "role": "query", "rows": [{"id": "ingest::x"}], "counts": {"S": 1},
         "iters": {"query": 10, "queryWarmup": 5, "heavy": 3, "fullScan": 3}, "artifact": None, "failures": [],
-        "skippedRole": False, "supportsQuads": True, "jdk": "25.0.4.1 (Ubuntu)",
+        "supportsQuads": True, "jdk": "25.0.4.1 (Ubuntu)",
     }
     return {**base, **overrides}
 
@@ -120,18 +111,9 @@ def test_a_crashed_worker_is_reported_and_the_run_continues(driver, monkeypatch)
 
     outcome = run_roles(["a", "b"], driver.run_java_worker)
 
-    assert [(c["slug"], c["role"], c["error"]) for c in driver.CRASHES] == [
-        ("a", "query", "worker exited with 3"),
-        ("a", "mutate", "worker exited with 3"),
-    ]
+    assert [(c["slug"], c["role"], c["error"]) for c in driver.CRASHES] == [("a", "query", "worker exited with 3")]
     assert all(c["label"] == "a" and c["phase"] == "worker" and c["keys"] == [] for c in driver.CRASHES)
-    assert [r["id"] for r in outcome.rows] == ["query::b", "mutate::b"]
-
-
-def test_a_skipped_role_reports_no_memory(driver, monkeypatch):
-    monkeypatch.setattr(driver, "worker_command", lambda slug, role, out, files: stub(out, result(skippedRole=True)))
-
-    assert driver.run_java_worker("x", "mutate")["peak_rss_mb"] is None
+    assert [r["id"] for r in outcome.rows] == ["query::b"]
 
 
 def test_artifact_size_comes_from_the_store_location(driver, tmp_path, monkeypatch):
@@ -180,16 +162,20 @@ def test_worker_failures_carry_their_slug_label_and_role(driver, monkeypatch):
 
 
 def test_a_worker_runs_on_its_own_library_classpath(driver, tmp_path):
-    files = driver.RunFiles(tmp_path / "q.nq", tmp_path / "t.nt", driver.WorkerInputs(
-        tmp_path / "p.tsv", tmp_path / "f.nt", tmp_path / "x.nq", tmp_path / "e.nt"))
+    files = driver.RunFiles(tmp_path / "q.nq", tmp_path / "t.nt", driver.WorkerInputs(tmp_path / "p.tsv"))
 
     cmd = driver.worker_command("jena_tdb2", "query", tmp_path / "out.json", files)
 
     assert cmd[cmd.index("-cp") + 1] == driver.classpath("jena")
     # The Store figure reads the JVM's own native allocations from its tracking.
     assert "-XX:NativeMemoryTracking=summary" in cmd
-    assert cmd[cmd.index("--slug") + 1] == "jena_tdb2"
-    assert cmd[cmd.index("--workdir") + 1] == str(tmp_path / "data" / "work" / "jena_tdb2")
-    assert cmd[-2:] == ["--out", str(tmp_path / "out.json")]
+    # Every flag the worker reads, after its class name.
+    assert cmd[cmd.index(driver.WORKER) + 1:] == [
+        "--slug", "jena_tdb2", "--role", "query",
+        "--quads", str(tmp_path / "q.nq"), "--triples", str(tmp_path / "t.nt"),
+        "--probes", str(tmp_path / "p.tsv"),
+        "--workdir", str(tmp_path / "data" / "work" / "jena_tdb2"),
+        "--out", str(tmp_path / "out.json"),
+    ]
     baseline = driver.worker_command("", "baseline", tmp_path / "b.json", None)
     assert baseline[baseline.index("-cp") + 1].endswith("harness/target/harness.jar")

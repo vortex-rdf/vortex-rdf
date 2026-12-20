@@ -3,14 +3,20 @@
 //! consumes), the primary chunk build ([`build_struct_array`]) and the
 //! globally sorted index emission ([`build_components`]). `sorted_in_memory`
 //! and `sorted_stream` are the two pipelines; `interner` (the term ids),
-//! `runs` (the sort runs and their merge), `spill` (the run directory) and
-//! `stream_indexes` (the index children) back the out-of-core one.
+//! `budget` (the build's memory budget and how it is split), `batches` (the
+//! terms' batches and their merge), `runs` (the sort runs and their merge),
+//! `spill` (the run directory) and `stream_indexes` (the index children)
+//! back the out-of-core one.
 //!
 //! Which pipeline runs is a property of the target, never a caller's choice:
-//! the out-of-core global sort (`SortedStreamBuilder`), whose peak memory
-//! scales with the dataset's distinct terms, not its quads, wherever a
-//! filesystem exists; the in-memory one ([`SortedInMemoryBuilder`]) on
-//! `wasm32-unknown-unknown`, the only one compiled there.
+//! the out-of-core global sort (`SortedStreamBuilder`) wherever a filesystem
+//! exists, which keeps its working memory within the build's memory budget
+//! (1 GiB unless `VORTEX_RDF_BUILD_MEMORY` says otherwise) by closing its
+//! terms in batches once they fill the budget's term share, so no cap binds
+//! its distinct terms; the in-memory one ([`SortedInMemoryBuilder`]) on
+//! `wasm32-unknown-unknown`, the only one compiled there, which holds the
+//! dataset and its terms in memory and caps the Dictionary layout's terms
+//! at `i32::MAX`.
 //!
 //! A builder emits primary-only quad rows plus one *component* per requested
 //! index's persisted child, the one form index data takes: the in-memory sort
@@ -18,15 +24,13 @@
 //! one streams each family off its own spill-run merger. Both sort globally,
 //! as every index child must be: a reader binary-searches them without
 //! checking. The rows' own subject sortedness travels as the `s` column's
-//! `IsSorted` stamp and is re-read rather than assumed: an append loses it.
+//! `IsSorted` stamp and is re-read rather than assumed.
 //!
 //! Quads are unique and terms canonical in what a build emits. The input
 //! arrives as canonical [`RawQuad`]s, one spelling per RDF term, so interning
 //! a spelling interns the term; and both sorts drop repeated quads right after
 //! sorting, before any column, row id or index child is derived, so the rows
-//! and every child describe the same deduplicated dataset. The rebuilds
-//! (compaction, a mutated store's serialization) do the same in one place
-//! (`sorted_live_raw_quads`) before they call [`build_parts_from_raws`].
+//! and every child describe the same deduplicated dataset.
 
 use crate::error::Result;
 use crate::store::RawQuad;
@@ -43,40 +47,71 @@ use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
 
 /// Number of quads per StructArray chunk in streaming/chunked builders.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DEFAULT_CHUNK_ROWS: usize = 100_000;
 
 /// Entries per spill run of the out-of-core build: quads per quad run, and
 /// entries per run of each index family. A run's records are term ids and
-/// ranks (16 bytes a quad, 8 or 20 an index entry), so a run of ten chunks'
-/// worth is buffered in a few megabytes and a build opens a tenth as many
+/// ranks (16 bytes a quad, 12 or 20 an index entry at four bytes a rank), so
+/// a run of ten chunks' worth is buffered in a few megabytes and a build opens a tenth as many
 /// run files as runs of a chunk would.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DEFAULT_RUN_ROWS: usize = 1 << 20;
 
+/// Most spill runs one merge of the out-of-core build reads at once. A
+/// merge of more runs first pre-merges the oldest until this many remain,
+/// so however large the dataset, a build holds at most this many runs open
+/// for reading (and one for writing), under the common soft open-file
+/// limits (1,024 on Linux, 256 on macOS).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) const DEFAULT_FAN_IN: usize = 128;
+
 /// The out-of-core build's sizes: rows per emitted chunk (quad chunks and
-/// index-child chunks alike) and entries per spill run.
+/// index-child chunks alike), entries per spill run, the most runs one merge
+/// reads at once, and the memory budget the build splits
+/// ([`budget::MemoryPlan`]).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildSizes {
     pub(crate) chunk_rows: usize,
     pub(crate) run_rows: usize,
+    pub(crate) fan_in: usize,
+    pub(crate) memory: u64,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl BuildSizes {
-    /// [`DEFAULT_CHUNK_ROWS`] and [`DEFAULT_RUN_ROWS`]: every build's.
+    /// [`DEFAULT_CHUNK_ROWS`], [`DEFAULT_RUN_ROWS`], [`DEFAULT_FAN_IN`] and
+    /// [`budget::DEFAULT_BUILD_MEMORY`]: every build's, but for the budget
+    /// [`from_env`](Self::from_env) reads.
     pub(crate) const DEFAULT: Self = Self {
         chunk_rows: DEFAULT_CHUNK_ROWS,
         run_rows: DEFAULT_RUN_ROWS,
+        fan_in: DEFAULT_FAN_IN,
+        memory: budget::DEFAULT_BUILD_MEMORY,
     };
 
-    /// One size for both, so a test of a few quads cuts several runs and
-    /// several chunks.
+    /// The default sizes under the budget [`budget::BUILD_MEMORY_VAR`]
+    /// names, read once here by every build's entry point; unset, the
+    /// default budget. A value that is not a budget is an `InvalidInput`
+    /// error naming the variable.
+    pub(crate) fn from_env() -> Result<Self> {
+        let var = std::env::var_os(budget::BUILD_MEMORY_VAR);
+        let value = var.as_deref().map(std::ffi::OsStr::to_string_lossy);
+        Ok(Self {
+            memory: budget::build_memory(value.as_deref())?,
+            ..Self::DEFAULT
+        })
+    }
+
+    /// One size for chunks and runs, so a test of a few quads cuts several
+    /// runs and several chunks; the default fan-in and budget.
     #[cfg(test)]
     pub(crate) const fn uniform(rows: usize) -> Self {
         Self {
             chunk_rows: rows,
             run_rows: rows,
+            ..Self::DEFAULT
         }
     }
 }
@@ -120,7 +155,14 @@ pub(crate) struct BuiltStream {
     pub(crate) quads_sorted: bool,
     /// The Dictionary layout's terms: the `dictionary` child, or the
     /// dictionary of the [`BuiltArray`] the stream is materialized into.
-    pub(crate) dict: Option<Arc<TermDictionary>>,
+    pub(crate) dict: Option<BuiltDict>,
+    /// The chunks each column pipeline of the writer compresses at once, and
+    /// the root chunks it takes ahead of the quad table held at
+    /// [`ROOT_CHUNKS_AHEAD`](crate::io::container::gate::ROOT_CHUNKS_AHEAD):
+    /// a build's, sized to its memory budget's writer share
+    /// (`MemoryPlan::write_concurrency`). `None`, a store's parts, writes as
+    /// Vortex does by default: a chunk a core, nothing held back.
+    pub(crate) write_concurrency: Option<std::num::NonZeroUsize>,
 }
 
 #[cfg(feature = "arrow")]
@@ -128,6 +170,58 @@ pub(crate) mod arrow_builder;
 pub mod error;
 // wasm32-unknown-unknown has no filesystem to spill to; compiling the
 // external sort out keeps rkyv and uuid out of the wasm artifact.
+/// The Dictionary layout's term dictionary as a build hands it on: in
+/// memory, or, from a build of several batches (#224), spilled window by
+/// window, which the writer streams back and an in-memory store reads in.
+#[derive(Clone)]
+pub(crate) enum BuiltDict {
+    Resident(Arc<TermDictionary>),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Spilled(Arc<dictionary::spilled::SpilledDictionary>),
+}
+
+impl BuiltDict {
+    /// Its terms.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            BuiltDict::Resident(dict) => dict.len(),
+            BuiltDict::Spilled(dict) => dict.len(),
+        }
+    }
+
+    /// The code of the term at `rank`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn code_at(&self, rank: usize) -> crate::store::schema::TermCode {
+        match self {
+            BuiltDict::Resident(dict) => dict.code_at(rank),
+            BuiltDict::Spilled(dict) => dict.code_at(rank),
+        }
+    }
+
+    /// The root's `dictionary` component.
+    pub(crate) fn to_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
+        match self {
+            BuiltDict::Resident(dict) => dict.to_write(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            BuiltDict::Spilled(dict) => dict.to_write(),
+        }
+    }
+
+    /// The dictionary in memory: a spilled one read back.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn into_resident(self) -> Result<Arc<TermDictionary>> {
+        match self {
+            BuiltDict::Resident(dict) => Ok(dict),
+            BuiltDict::Spilled(dict) => dict.to_resident().map(Arc::new),
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod batches;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod budget;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod interner;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -222,10 +316,9 @@ pub(crate) fn build_components(
 /// the requested indexes' components over them and, under the Dictionary
 /// layout, a fresh term dictionary derived from `raws` (empty for no rows,
 /// with the components over empty codes, so the index roster and its code
-/// dtypes survive). Every compaction and every mutated store's serialization
-/// runs it, and so does the in-memory builder under the string layouts.
-/// `raws` must be SPOG-sorted with each quad once (as `sorted_live_raw_quads`
-/// and the in-memory builder's sort hand them over): the `s` column is
+/// dtypes survive). The in-memory builder runs it under the string layouts.
+/// `raws` must be SPOG-sorted with each quad once (as the in-memory
+/// builder's sort hands them over): the `s` column is
 /// stamped sorted and the index children are numbered by these rows.
 pub(crate) fn build_parts_from_raws(
     raws: &[RawQuad],

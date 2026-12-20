@@ -158,11 +158,11 @@ describe('graph and blank-node terms', () => {
             expect(store.countQuads(df.blankNode('b1'), null, null, null)).toBe(1);
             expect(store.countQuads(null, null, df.blankNode('b2'), null)).toBe(1);
 
-            // A blank-node quad added through the RDF/JS boundary round-trips.
-            const added = df.quad(df.blankNode('b3'), ex('p5'), df.blankNode('b4'));
-            await store.addQuad(added);
-            expect(await store.has(added)).toBe(true);
-            expect(store.countQuads(null, ex('p5'), null, null)).toBe(2);
+            // A blank-node quad built through the RDF/JS boundary round-trips.
+            const built = df.quad(df.blankNode('b3'), ex('p5'), df.blankNode('b4'));
+            const fromQuads = await VortexRdfStore.fromQuads([built], { layout });
+            expect(fromQuads.has(built)).toBe(true);
+            expect(fromQuads.countQuads(df.blankNode('b3'), ex('p5'), df.blankNode('b4'), null)).toBe(1);
         });
     }
 });

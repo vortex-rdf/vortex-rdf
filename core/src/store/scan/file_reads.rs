@@ -30,7 +30,7 @@ use crate::store::scan::read_plan::{Footprint, MaskedRead, POINT_READ_ROWS, ids_
 use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::RowSelection;
 
-/// The rows of `columns` at `rows`, the live rows
+/// The rows of `columns` at `rows`, the rows
 /// [`ExactRead`](super::read_plan::ExactRead) chose to read point by point,
 /// read through the file's cached wire-encoded chunk probes
 /// instead of a scan: the file analogue of the in-memory
@@ -54,7 +54,7 @@ pub(crate) async fn file_point_rows(
     let Some(values) = points.columns(file, columns).await? else {
         return Ok(None);
     };
-    u64_struct(&points.handles, columns, values, points.live.len())
+    u64_struct(&points.handles, columns, values, points.rows.len())
 }
 
 /// [`file_point_rows`] as one code buffer per column of `columns`, in that
@@ -72,7 +72,7 @@ pub(crate) async fn file_point_codes(
         return Ok(None);
     };
     let values = points.columns(file, columns).await?;
-    observe!(when values.is_some(), PointCodesRead(points.live.len()));
+    observe!(when values.is_some(), PointCodesRead(points.rows.len()));
     Ok(values.map(|values| values.into_iter().map(Buffer::from).collect()))
 }
 
@@ -84,7 +84,7 @@ struct PointRows<'a> {
     eqs: CodeEqs,
     /// The rows read: those a filtered read's checks passed, or a served
     /// read's positions, borrowed.
-    live: Cow<'a, [u64]>,
+    rows: Cow<'a, [u64]>,
 }
 
 impl PointRows<'_> {
@@ -123,17 +123,17 @@ impl PointRows<'_> {
         else {
             return Ok(None);
         };
-        let Some(live) = rows_reading(file, &checks, rows).await? else {
+        let Some(rows) = rows_reading(file, &checks, rows).await? else {
             return Ok(None);
         };
         Ok(Some(Self {
             handles,
             eqs,
-            live: Cow::Owned(live),
+            rows: Cow::Owned(rows),
         }))
     }
 
-    /// The live rows' values of `columns`, the columns `handles` read, in
+    /// The rows' values of `columns`, the columns `handles` read, in
     /// their order, one value column each: a column the filter pins filled
     /// with its code, every other read point by point ([`values_at`]), so no
     /// column is read twice. `None` when a chunk the reads reach has no probe.
@@ -145,8 +145,8 @@ impl PointRows<'_> {
         let mut out = Vec::with_capacity(columns.len());
         for (handle, column) in self.handles.iter().zip(columns) {
             let values = match self.eqs.code(column) {
-                Some(code) => vec![code; self.live.len()],
-                None => match values_at(file, handle, &self.live).await? {
+                Some(code) => vec![code; self.rows.len()],
+                None => match values_at(file, handle, &self.rows).await? {
                     Some(values) => values,
                     None => return Ok(None),
                 },
@@ -183,19 +183,19 @@ async fn rows_reading(
     checks: &[CodeCheck],
     rows: Vec<u64>,
 ) -> Result<Option<Vec<u64>>> {
-    let mut live = rows;
+    let mut passed = rows;
     for (handle, code) in checks {
-        if live.is_empty() {
+        if passed.is_empty() {
             break;
         }
-        let Some(values) = values_at(file, handle, &live).await? else {
+        let Some(values) = values_at(file, handle, &passed).await? else {
             return Ok(None);
         };
-        live = (live.into_iter().zip(values))
+        passed = (passed.into_iter().zip(values))
             .filter_map(|(row, value)| (value == *code).then_some(row))
             .collect();
     }
-    Ok(Some(live))
+    Ok(Some(passed))
 }
 
 /// The ids of `ids` whose rows satisfy `filter`, a conjunction of term
@@ -246,12 +246,12 @@ async fn eqs_at_points(
 
 /// The ids of `ids` (ascending) whose `column` value `admits`, after the
 /// pending `filter`, every one read point by point through the file's chunk
-/// probes: what [`kept_file_rows`](file_filter::kept_file_rows) answers by
+/// probes: what [`kept_file_rows`](super::file_keeps::kept_file_rows) answers by
 /// evaluating each split that holds them, without building a split task,
 /// mask and decode per split; the caller bounds how many. `None` declines
 /// (ids denser than one per [`POINT_READ_ROWS`] rows of their splits, a
 /// filter point reads cannot test, or a column without chunk probes), and
-/// the caller makes the pass. Tombstones are not applied, as by the pass.
+/// the caller makes the pass.
 pub(crate) async fn kept_point_ids(
     file: &NativeStoreFile,
     filter: Option<&PushedFilter>,
@@ -292,7 +292,7 @@ pub(crate) async fn kept_point_ids(
     ))
 }
 
-/// The rows of `columns` at `ids`, the live ids
+/// The rows of `columns` at `ids`, the ids
 /// [`ExactRead`](super::read_plan::ExactRead) chose to take: taken at the
 /// ids, so only what the take kernels touch is decoded, as in
 /// the in-memory gather, where the scan would run a row mask over every split
@@ -476,41 +476,37 @@ pub(crate) fn masked_split_tasks(
 /// The reads of the rows `filter` keeps in `selection`, the filter's masks
 /// first, one future per split the selection touches, in file order: each
 /// evaluates the filter over its split
-/// ([`split_filter_tasks`](file_filter::split_filter_tasks), tombstoned rows
-/// cleared), then reads `columns` at the rows its mask keeps, as
-/// [`MaskedRead`] chooses for that split alone, filling the columns the
-/// filter's equalities pin rather than reading them, and hands them on as
-/// `R` ([`KeptRead`]); a split the filter keeps nothing of reads nothing.
-/// Nothing is evaluated until a future is polled, so a stream of them
-/// evaluates only the splits it reaches.
+/// ([`split_filter_tasks`](file_filter::split_filter_tasks)), then reads
+/// `columns` at the rows its mask keeps, as [`MaskedRead`] chooses for that
+/// split alone, filling the columns the filter's equalities pin rather than
+/// reading them, and hands them on as `R` ([`KeptRead`]); a split the filter
+/// keeps nothing of reads nothing. Nothing is evaluated until a future is
+/// polled, so a stream of them evaluates only the splits it reaches.
 pub(crate) fn masks_first_split_reads<R: KeptRead>(
     file: &Arc<NativeStoreFile>,
     filter: &PushedFilter,
     selection: &RowSelection,
-    deleted: Option<&Mask>,
     columns: &[&'static str],
 ) -> Result<Vec<SplitRead<R>>> {
     let columns: Arc<[&'static str]> = Arc::from(columns);
     let pinned = filter.eqs().cloned().unwrap_or_default();
-    Ok(
-        file_filter::split_filter_tasks(file, filter, selection, deleted)?
-            .into_iter()
-            .map(|evaluate| {
-                let (file, columns) = (Arc::clone(file), Arc::clone(&columns));
-                let pinned = pinned.clone();
-                async move {
-                    let (mask, range) = evaluate.await?;
-                    if mask.all_false() {
-                        return Ok(None);
-                    }
-                    let masks = Arc::new(SplitMasks::of_split(mask, range));
-                    R::read(MaskedRows::of(&file, &columns, masks, &pinned)?).await
+    Ok(file_filter::split_filter_tasks(file, filter, selection)?
+        .into_iter()
+        .map(|evaluate| {
+            let (file, columns) = (Arc::clone(file), Arc::clone(&columns));
+            let pinned = pinned.clone();
+            async move {
+                let (mask, range) = evaluate.await?;
+                if mask.all_false() {
+                    return Ok(None);
                 }
-                .map(|rows| rows.map_err(VortexError::from))
-                .boxed()
-            })
-            .collect(),
-    )
+                let masks = Arc::new(SplitMasks::of_split(mask, range));
+                R::read(MaskedRows::of(&file, &columns, masks, &pinned)?).await
+            }
+            .map(|rows| rows.map_err(VortexError::from))
+            .boxed()
+        })
+        .collect())
 }
 
 /// A read of `columns` at the rows a filter's split masks keep, as
@@ -707,7 +703,7 @@ fn component_points<'a>(
     Some(PointRows {
         handles,
         eqs: CodeEqs::default(),
-        live: Cow::Borrowed(positions),
+        rows: Cow::Borrowed(positions),
     })
 }
 
@@ -737,11 +733,11 @@ pub(crate) async fn component_point_rows(
     columns: &[&'static str],
     positions: &[u64],
 ) -> Result<Option<ArrayRef>> {
-    let Some(rows) = component_points(file, component, columns, positions) else {
+    let Some(points) = component_points(file, component, columns, positions) else {
         return Ok(None);
     };
-    let Some(values) = rows.columns(file, columns).await? else {
+    let Some(values) = points.columns(file, columns).await? else {
         return Ok(None);
     };
-    u64_struct(&rows.handles, columns, values, rows.live.len())
+    u64_struct(&points.handles, columns, values, points.rows.len())
 }

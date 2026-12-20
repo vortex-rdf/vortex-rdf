@@ -107,15 +107,14 @@ const QUERY_WARMUP: usize = 5;
 // this suite writes an N-Triples file, because every external library ingests
 // from one.
 //
-// Items the file exposes for the in-process suites (the pattern list, the
-// `#dataset` shape line and its selectivity check) have no use here.
+// Items the file exposes for the in-process suites (the row as an `oxrdf`
+// quad, the pattern list, the `#dataset` shape line and its selectivity
+// check) have no use here.
 #[path = "../../core/benches/support/dataset.rs"]
 #[allow(dead_code)]
 mod dataset;
 
-use dataset::{
-    Pattern, dataset_prefix, fresh_quads, graph_iri, predicate_iri, subject_iri, terms_for,
-};
+use dataset::{Pattern, graph_iri, predicate_iri, subject_iri, terms_for};
 
 /// Moduli for the comparative dataset. `WANT_GRAPHS` is nudged to a count
 /// coprime with the other roles, so the graph column does not track them; the
@@ -376,8 +375,8 @@ fn split_id(id: &str) -> (String, Option<String>) {
 /// The time limit for query cells, the same for every library in every suite:
 /// a match or count cell, warm or cold, the full scan included, whose first
 /// run, warmup or sample, takes longer than this is not measured, and reads
-/// "timeout" with that run's time as its tooltip; `0` disables it. Builds,
-/// opens and mutations are always measured (see [`measure_query`]).
+/// "timeout" with that run's time as its tooltip; `0` disables it. Builds and
+/// opens are always measured (see [`measure_query`]).
 ///
 /// A query that takes tens of seconds per run is orders of magnitude slower
 /// than the rest of its column, and its repetitions would cost minutes for one
@@ -395,10 +394,9 @@ fn timeout_ns() -> f64 {
 
 /// Time `f` `iters` times after `warmup` untimed runs, and record the samples as
 /// `id`'s row. Each run gets a fresh `setup()` product, made before its clock
-/// starts — the shape of the cold query arms (a per-iteration `open`) and of the
-/// mutation phases (a store rebuilt or cleared per iteration). Only `f(target)`
-/// is timed; whatever it returns is dropped after the clock stops. The cell is
-/// measured however long it takes: a build, an open or a mutation.
+/// starts — the shape of the cold query arms (a per-iteration `open`). Only
+/// `f(target)` is timed; whatever it returns is dropped after the clock
+/// stops. The cell is measured however long it takes: a build or an open.
 fn measure<T, R>(
     id: &str,
     setup: impl FnMut() -> T,
@@ -506,10 +504,9 @@ fn peak_rss_mb() -> Option<f64> {
 
 // ─── Adapters ───────────────────────────────────────────────────────────────
 
-/// One adapter's run: the dataset's row count, the dataset file the library
-/// reads, and the artifact its build writes.
+/// One adapter's run: the dataset file the library reads, and the artifact
+/// its build writes.
 struct Run {
-    n: usize,
     src: PathBuf,
     artifact: PathBuf,
 }
@@ -546,10 +543,6 @@ trait Adapter {
     fn handles_graphs(&self) -> bool {
         true
     }
-
-    /// The add and delete phases: [`run_mutations`] over the library's
-    /// [`Mutable`] primitives. The default measures nothing.
-    fn mutate(&self, _run: &Run, _rows: &mut Vec<Row>) {}
 }
 
 /// Which RDF format a source path carries: the dataset is N-Quads, its
@@ -655,106 +648,6 @@ fn sophia_term_bytes<T: sophia::api::term::Term>(t: T) -> usize {
     }
 }
 
-// ─── Mutations ──────────────────────────────────────────────────────────────
-
-/// Quads per mutation batch (`MUT_BATCH`), unclamped: the add row includes
-/// whatever auto-compaction the batch triggers.
-fn mut_batch() -> usize {
-    std::env::var("MUT_BATCH")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10_000)
-}
-
-/// Memory runs per adapter (`BENCH_MEMORY_RUNS`); `0` runs none.
-fn memory_runs() -> usize {
-    std::env::var("BENCH_MEMORY_RUNS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3)
-}
-
-/// The primitives of a library that can mutate, which [`run_mutations`] times
-/// as the add and delete phases. Each takes and returns the store, the shape of
-/// Vortex's consuming API.
-trait Mutable: Adapter {
-    /// A store being mutated.
-    type Store;
-    /// A batch of quads in the library's own term form.
-    type Batch;
-    /// Why the `add_batch` cell is unsupported, for a library with no one-call
-    /// insert distinct from its per-quad loop; `add_batch` is then never called.
-    const NO_ADD_BATCH: Option<&'static str> = None;
-
-    /// The batch in the library's term form; untimed.
-    fn batch(&self, quads: Vec<Quad>) -> Self::Batch;
-    /// Removes what an add iteration left on disk; untimed, before each add
-    /// iteration and after the last phase.
-    fn clear(&self, _run: &Run) {}
-    /// A new empty store; timed, as creating one is part of what an add costs.
-    fn empty(&self, run: &Run) -> Self::Store;
-    /// Inserts the batch one quad per call.
-    fn add(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store;
-    /// Inserts the batch in one call. Only a library with such a path implements
-    /// it; the others set `NO_ADD_BATCH`.
-    fn add_batch(&self, _store: Self::Store, _batch: &Self::Batch) -> Self::Store {
-        unreachable!("NO_ADD_BATCH is set")
-    }
-    /// A fresh store holding the whole dataset, which the deletes run against;
-    /// untimed, per iteration, as each iteration removes rows the next one must
-    /// find again.
-    fn loaded(&self, run: &Run) -> Self::Store;
-    /// Deletes the batch one quad per call.
-    fn delete(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store;
-}
-
-/// The add and delete phases over one library's [`Mutable`] primitives. Add:
-/// `MUT_BATCH` per-quad inserts into an empty store, and `add_batch` the
-/// one-call path. Delete: `MUT_BATCH` deletes against the full store. Each
-/// timed region ends with the store dropped.
-fn run_mutations<M: Mutable>(m: &M, run: &Run, rows: &mut Vec<Row>) {
-    let slug = m.slug();
-    let batch = mut_batch();
-    let log = |phase: &str| eprintln!("  [{slug}] {phase}…");
-    let fresh = m.batch(fresh_quads(batch));
-    log("add (per-quad)");
-    measure(
-        &format!("add::{slug}"),
-        || m.clear(run),
-        |()| drop(m.add(m.empty(run), &fresh)),
-        rows,
-        HEAVY_ITERS,
-        0,
-        None,
-    );
-    if let Some(reason) = M::NO_ADD_BATCH {
-        rows.push(unsupported_row(&format!("add_batch::{slug}"), reason));
-    } else {
-        log("add (batch)");
-        measure(
-            &format!("add_batch::{slug}"),
-            || m.clear(run),
-            |()| drop(m.add_batch(m.empty(run), &fresh)),
-            rows,
-            HEAVY_ITERS,
-            0,
-            None,
-        );
-    }
-    log("delete");
-    let del = m.batch(dataset_prefix(run.n, moduli(run.n), batch));
-    measure(
-        &format!("delete::{slug}"),
-        || m.loaded(run),
-        |store| drop(m.delete(store, &del)),
-        rows,
-        HEAVY_ITERS,
-        0,
-        None,
-    );
-    m.clear(run);
-}
-
 // ── Vortex ──
 
 /// One Vortex configuration. Dictionary is the only layout here: the layout
@@ -815,51 +708,6 @@ impl Adapter for VortexAdapter {
         } else {
             Obtained::Mapped
         }
-    }
-    /// One Vortex row runs the mutation phases: the add phase starts from an
-    /// empty store, which no index or residency knob reaches.
-    fn mutate(&self, run: &Run, rows: &mut Vec<Row>) {
-        if self.indexes.is_empty() && !self.in_memory {
-            run_mutations(self, run, rows);
-        }
-    }
-}
-
-impl Mutable for VortexAdapter {
-    type Store = VortexRdfStore;
-    type Batch = Vec<Quad>;
-
-    fn batch(&self, quads: Vec<Quad>) -> Self::Batch {
-        quads
-    }
-    fn empty(&self, _run: &Run) -> Self::Store {
-        VortexRdfStore::empty()
-    }
-    fn add(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        rt().block_on(async {
-            let mut store = store;
-            for q in batch {
-                store = store.add_quad(q.clone()).await.expect("add_quad");
-            }
-            store
-        })
-    }
-    fn add_batch(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        rt().block_on(store.add_quads(batch.iter().cloned()))
-            .expect("add_quads")
-    }
-    fn loaded(&self, run: &Run) -> Self::Store {
-        rt().block_on(VortexRdfStore::from_file(&run.artifact))
-            .expect("reopen")
-    }
-    fn delete(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        rt().block_on(async {
-            let mut store = store;
-            for q in batch {
-                store = store.delete_quad(q).await.expect("delete_quad");
-            }
-            store
-        })
     }
 }
 
@@ -949,9 +797,7 @@ impl Adapter for OxigraphAdapter {
                 let store = load_oxigraph(&run.src);
                 std::fs::write(&run.artifact, format!("{}", store.len().unwrap())).ok();
             }
-            Self::RocksDb => {
-                build_oxigraph_rocksdb(&run.artifact, &run.src);
-            }
+            Self::RocksDb => build_oxigraph_rocksdb(&run.artifact, &run.src),
         }
     }
     fn open(&self, run: &Run) -> Box<dyn Queryable> {
@@ -968,64 +814,6 @@ impl Adapter for OxigraphAdapter {
             Self::RocksDb => Obtained::Opened,
         }
     }
-    fn mutate(&self, run: &Run, rows: &mut Vec<Row>) {
-        run_mutations(self, run, rows);
-    }
-}
-
-/// On RocksDB, each add iteration writes a scratch database beside the
-/// artifact. Clearing it is untimed, but creating the store is part of what an
-/// add costs on this backend, so `empty` is timed there as `Store::new` is in
-/// memory. A delete iteration rebuilds the scratch database from the source,
-/// the same per-iteration reload the memory store does.
-impl Mutable for OxigraphAdapter {
-    type Store = OxigraphStore;
-    type Batch = Vec<Quad>;
-
-    fn batch(&self, quads: Vec<Quad>) -> Self::Batch {
-        quads
-    }
-    fn clear(&self, run: &Run) {
-        if let Self::RocksDb = self {
-            let _ = std::fs::remove_dir_all(scratch_rocksdb(run));
-        }
-    }
-    fn empty(&self, run: &Run) -> Self::Store {
-        match self {
-            Self::Memory => OxigraphStore::new().expect("new store"),
-            Self::RocksDb => OxigraphStore::open(scratch_rocksdb(run)).expect("open rocksdb"),
-        }
-    }
-    fn add(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        for q in batch {
-            store.insert(q.as_ref()).expect("insert");
-        }
-        store
-    }
-    fn add_batch(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        let mut loader = store.bulk_loader();
-        loader.load_quads(batch.iter().cloned()).expect("bulk load");
-        loader.commit().expect("commit");
-        store
-    }
-    fn loaded(&self, run: &Run) -> Self::Store {
-        match self {
-            Self::Memory => load_oxigraph(&run.src),
-            Self::RocksDb => build_oxigraph_rocksdb(&scratch_rocksdb(run), &run.src),
-        }
-    }
-    fn delete(&self, store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        for q in batch {
-            store.remove(q.as_ref()).expect("remove");
-        }
-        store
-    }
-}
-
-/// The read-write database the RocksDB mutation phases write, beside the
-/// artifact.
-fn scratch_rocksdb(run: &Run) -> PathBuf {
-    run.artifact.with_file_name("mut_tmp.rocksdb")
 }
 
 fn load_oxigraph(src: &Path) -> OxigraphStore {
@@ -1041,7 +829,7 @@ fn load_oxigraph(src: &Path) -> OxigraphStore {
 /// in SSTs rather than the WAL — which is what a read-only open reads. Removes
 /// any previous database first: each build iteration must pay the whole cost,
 /// not a re-insert of rows RocksDB already holds.
-fn build_oxigraph_rocksdb(dir: &Path, src: &Path) -> OxigraphStore {
+fn build_oxigraph_rocksdb(dir: &Path, src: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     let store = OxigraphStore::open(dir).expect("open rocksdb read-write");
     let mut loader = store.bulk_loader();
@@ -1051,7 +839,6 @@ fn build_oxigraph_rocksdb(dir: &Path, src: &Path) -> OxigraphStore {
         .expect("bulk load");
     loader.commit().expect("commit bulk load");
     store.flush().expect("flush");
-    store
 }
 
 struct OxStore(OxigraphStore);
@@ -1120,53 +907,6 @@ impl Adapter for SophiaAdapter {
     }
     fn obtained(&self) -> Obtained {
         Obtained::Built
-    }
-    fn mutate(&self, run: &Run, rows: &mut Vec<Row>) {
-        run_mutations(self, run, rows);
-    }
-}
-
-impl Mutable for SophiaAdapter {
-    type Store = FastDataset;
-    /// Each quad's subject, predicate and object, and its graph: `None` for the
-    /// default graph.
-    type Batch = Vec<([SimpleTerm<'static>; 3], Option<SimpleTerm<'static>>)>;
-    const NO_ADD_BATCH: Option<&'static str> =
-        Some("no batch-insert API distinct from the per-quad loop");
-
-    fn batch(&self, quads: Vec<Quad>) -> Self::Batch {
-        quads
-            .iter()
-            .map(|q| {
-                let spo = [
-                    q.subject.as_ref().into(),
-                    q.predicate.as_ref().into(),
-                    q.object.as_ref(),
-                ];
-                let g = graph_term(q.graph_name.as_ref());
-                (spo.map(sophia_term), g.map(sophia_term))
-            })
-            .collect()
-    }
-    fn empty(&self, _run: &Run) -> Self::Store {
-        FastDataset::new()
-    }
-    fn add(&self, mut store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        use sophia::api::dataset::MutableDataset;
-        for ([s, p, o], g) in batch {
-            store.insert(s, p, o, g.as_ref()).expect("insert");
-        }
-        store
-    }
-    fn loaded(&self, run: &Run) -> Self::Store {
-        load_sophia_dataset(&run.src)
-    }
-    fn delete(&self, mut store: Self::Store, batch: &Self::Batch) -> Self::Store {
-        use sophia::api::dataset::MutableDataset;
-        for ([s, p, o], g) in batch {
-            store.remove(s, p, o, g.as_ref()).expect("remove");
-        }
-        store
     }
 }
 
@@ -1322,14 +1062,6 @@ impl Adapter for HdtAdapter {
     fn obtained(&self) -> Obtained {
         Obtained::Loaded
     }
-    fn mutate(&self, _run: &Run, rows: &mut Vec<Row>) {
-        for phase in ["add", "add_batch", "delete"] {
-            rows.push(unsupported_row(
-                &format!("{phase}::{}", self.slug()),
-                "an HDT file is immutable once built",
-            ));
-        }
-    }
 }
 
 struct HdtStore(hdt::Hdt);
@@ -1449,7 +1181,6 @@ fn adapter_run(a: &dyn Adapter, n: usize) -> Run {
         .join(a.slug());
     std::fs::create_dir_all(&workdir).expect("create workdir");
     Run {
-        n,
         src,
         artifact: a.artifact(&workdir),
     }
@@ -1579,10 +1310,6 @@ fn run_adapter(a: &dyn Adapter, n: usize) -> WorkerOut {
         }
     }
 
-    drop(handle);
-
-    a.mutate(&run, &mut rows);
-
     WorkerOut {
         slug: slug.to_string(),
         label: a.label().to_string(),
@@ -1594,6 +1321,14 @@ fn run_adapter(a: &dyn Adapter, n: usize) -> WorkerOut {
 }
 
 // ─── Memory runs ────────────────────────────────────────────────────────────
+
+/// Memory runs per adapter (`BENCH_MEMORY_RUNS`); `0` runs none.
+fn memory_runs() -> usize {
+    std::env::var("BENCH_MEMORY_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3)
+}
 
 /// Bytes the C and C++ allocator holds live (RocksDB's), which the counting
 /// allocator cannot see: glibc's `uordblks` (heap) plus `hblkhd` (mmapped blocks).
@@ -1885,7 +1620,6 @@ fn main() {
         "config": {
             "triplesCount": n,
             "graphCount": moduli(n).n_graph,
-            "mutBatch": mut_batch(),
             "distinctTerms": distinct_terms,
             "queryIterations": QUERY_ITERS,
             "heavyIterations": HEAVY_ITERS,

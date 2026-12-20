@@ -65,7 +65,7 @@ async fn chunked_build(quads: Vec<Quad>) -> VortexRdfStore {
     VortexRdfStore::from_built(BuiltArray {
         array,
         components: Vec::new(),
-        dict: built.dict,
+        dict: built.dict.map(|dict| dict.into_resident().unwrap()),
     })
     .unwrap()
 }
@@ -103,9 +103,8 @@ async fn zoned_stores() -> (
 
 /// Every in-memory Dictionary store has zone bounds on its four code
 /// columns, the same whether taken from the build's codes (in one chunk or
-/// in chunks that zones cross) or read from the file's zone maps, and a
-/// compaction's rebuild has them too; a Default-layout store, whose columns
-/// hold strings, has none.
+/// in chunks that zones cross) or read from the file's zone maps; a
+/// Default-layout store, whose columns hold strings, has none.
 #[tokio::test]
 async fn in_memory_stores_carry_the_zone_bounds_of_their_code_columns() {
     let (_dir, _file, stores) = zoned_stores().await;
@@ -121,24 +120,6 @@ async fn in_memory_stores_carry_the_zone_bounds_of_their_code_columns() {
                 "{label} {column}"
             );
         }
-        let extra = make_quad(
-            "http://example.org/tail",
-            "http://example.org/p0",
-            "o1",
-            GraphName::DefaultGraph,
-        );
-        let compacted = store
-            .add_quads([extra])
-            .await
-            .unwrap()
-            .compact()
-            .await
-            .unwrap();
-        assert_eq!(
-            compacted.debug_zone_columns(),
-            ["s", "p", "o", "g"],
-            "{label}: compacted"
-        );
     }
     let default = built_store(zoned_quads(), LayoutStrategy::Default, vec![]).await;
     assert!(default.debug_zone_columns().is_empty());
@@ -218,8 +199,8 @@ async fn zones_off_skips_only_by_bounds() {
     }
 }
 
-/// The zone-narrowed answer over a window of the base (a range), a chained
-/// match's rows (an id list), tombstones and a tail is the full compare's.
+/// The zone-narrowed answer over a window of the base (a range) and a
+/// chained match's rows (an id list) is the full compare's.
 #[tokio::test]
 async fn zone_narrowing_answers_every_selection_as_the_full_compare() {
     let (_dir, _file, stores) = zoned_stores().await;
@@ -256,31 +237,6 @@ async fn zone_narrowing_answers_every_selection_as_the_full_compare() {
             subjects,
             [format!("<http://example.org/s{:06}>", RARE[1])],
             "{label}: chained"
-        );
-        // Tombstones: the first rare row deleted.
-        let deleted = store
-            .delete_matching(None, Some(&iri("p1")), Some(&rare), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            matched_size(&deleted, None, None, Some(&rare), None).await,
-            1,
-            "{label}: tombstoned"
-        );
-        // A tail holding the object too.
-        let tailed = store
-            .add_quads([make_quad(
-                "http://example.org/tail",
-                "http://example.org/p0",
-                "rare",
-                GraphName::DefaultGraph,
-            )])
-            .await
-            .unwrap();
-        assert_eq!(
-            matched_size(&tailed, None, None, Some(&rare), None).await,
-            3,
-            "{label}: tailed"
         );
     }
 }
@@ -429,8 +385,8 @@ async fn array_statistics_settle_a_whole_column() {
 /// bounds with their zone maps, the smallest and largest code of their
 /// zones: the same whether built (in one chunk or in chunks that zones
 /// cross), loaded from the file in memory, or adopted from its bytes, which
-/// read them off the file's zone maps, and a compaction's rebuild keeps its
-/// own; a Default-layout store, whose columns hold strings, keeps none.
+/// read them off the file's zone maps; a Default-layout store, whose columns
+/// hold strings, keeps none.
 #[tokio::test]
 async fn built_and_loaded_stores_keep_the_same_column_bounds() {
     let folded = |store: &VortexRdfStore, column: &str| {
@@ -451,27 +407,6 @@ async fn built_and_loaded_stores_keep_the_same_column_bounds() {
                 "{label} {column}"
             );
         }
-    }
-    let extra = make_quad(
-        "http://example.org/tail",
-        "http://example.org/p9",
-        "o1",
-        GraphName::DefaultGraph,
-    );
-    let compacted = built
-        .add_quads([extra])
-        .await
-        .unwrap()
-        .compact()
-        .await
-        .unwrap();
-    for column in ["s", "p", "o", "g"] {
-        let want = folded(&compacted, column).expect("compacted zones");
-        assert_eq!(
-            compacted.debug_column_bounds(column),
-            Some(want),
-            "compacted {column}"
-        );
     }
     let strings = built_store(zoned_quads(), LayoutStrategy::Default, vec![]).await;
     for column in ["s", "p", "o", "g"] {

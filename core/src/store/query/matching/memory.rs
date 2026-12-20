@@ -2,8 +2,6 @@
 //! sorted base, secondary-index routing, and the residual column filter,
 //! each narrowing the selection in base row ids.
 
-use std::sync::Arc;
-
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -34,17 +32,16 @@ impl VortexRdfStore {
     /// the residual column filter ([`residual_narrow`](Self::residual_narrow)),
     /// each narrowing the selection in base row ids. The ids are computed
     /// here, except that an index resolution that is the view's sole
-    /// restriction leaves them pending (`LazyRowIds`) when its plan serves
-    /// the view's reads, or when the caller only counts or windows the view
-    /// (`need`), and a residual compare over more rows than one piece holds
+    /// restriction leaves them pending (`LazyRowIds`), for its plan to serve
+    /// the view's reads or, with none, the first read that needs them to
+    /// compute, and a residual compare over more rows than one piece holds
     /// is left pending until a read needs it ([`residual_selection`]).
     ///
-    /// Tombstones are not consulted: every read applies them, so a match may
-    /// name deleted rows the result never shows, and the mask scan's
-    /// positions stay aligned with `selection.apply`, which `refine` maps
-    /// back through. A served run its graph check narrowed is the exception:
-    /// its plan serves only live rows, found here
-    /// ([`InMemoryServePlan::located`](crate::store::indexes::InMemoryServePlan::located)).
+    /// The mask scan's positions stay aligned with `selection.apply`, which
+    /// `refine` maps back through. A served run its graph check narrowed
+    /// keeps the check pending: its plan finds the rows it serves on its
+    /// first read, or a window's rows alone
+    /// ([`InMemoryServePlan::window_span`](crate::store::indexes::InMemoryServePlan::window_span)).
     pub(super) fn match_base_in_memory(
         &self,
         memory: &MemoryBase,
@@ -129,33 +126,25 @@ impl VortexRdfStore {
 
         // An in-memory resolution is always lazy. Its ids stay deferred when
         // it is the view's sole restriction (the view started unrestricted, no
-        // prefix narrowed it, nothing residual is left) and either its plan
-        // serves the reads or the caller only counts or windows the view (the
-        // run's width is the count); the pending ids are then the whole
-        // selection. Anything else needs them now.
+        // prefix narrowed it, nothing residual is left): the pending ids are
+        // then the whole selection, which a plan serves the reads of, and
+        // which the first read no plan serves takes. Anything else needs them
+        // now.
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
         // A run its graph check narrowed keeps only some of the rows its plan
         // covers: the plan serves a view read row by row, the run its sole
-        // restriction, once those rows are found; else the run's ids answer.
-        if let Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(checked))) = &resolved {
-            let checked = Arc::clone(checked);
-            serve = match serve.take() {
-                Some(plan) if sole && need == IdsNeed::Rows => {
-                    let Some((plan, ids)) = plan.located(&checked, self.quads.deleted.as_ref())?
-                    else {
-                        debug::step!(t, "[match_pattern] In-memory checked run held no live row");
-                        return Ok(self.empty_view());
-                    };
-                    resolved = Some(ResolvedRowIds::Lazy(ids));
-                    Some(plan)
-                }
-                _ => None,
-            };
+        // restriction, the check left pending for its first read or window
+        // to run as far as it reaches; else the run's ids answer.
+        if matches!(
+            &resolved,
+            Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(_)))
+        ) && !(sole && need == IdsNeed::Rows)
+        {
+            serve = None;
         }
         let selection = match resolved {
             Some(row_ids) => {
-                let defer = sole && (serve.is_some() || need.counts_or_windows());
-                let selection = fold_row_ids(selection, row_ids, defer)?;
+                let selection = fold_row_ids(selection, row_ids, sole)?;
                 debug::step!(t, "[match_pattern] In-memory index resolved");
                 selection
             }
@@ -194,10 +183,7 @@ impl VortexRdfStore {
             serve.is_some(),
             !matches!(selection, ViewSelection::Exact(_))
         );
-        Ok(self.derived(
-            self.quads.in_memory_with(memory, selection, serve),
-            self.tail.clone(),
-        ))
+        Ok(self.derived(self.quads.in_memory_with(memory, selection, serve)))
     }
 
     /// The prefix probe over the base's `(s, p, o, g)` order: `selection`
@@ -309,7 +295,7 @@ impl VortexRdfStore {
         // The statistics ladder's first levels, asked once, before the
         // compare is deferred or run. The base columns' whole bounds:
         // an equality no row holds leaves the selection no row (the view
-        // keeps its tail and indexes), one every row holds leaves the
+        // keeps its indexes), one every row holds leaves the
         // compare, and with none left the selection is the answer. Either way
         // the residual has narrowed the view, so a serve plan is dropped as a
         // compare drops it, and the rows read in base order. Then the zones

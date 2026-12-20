@@ -26,7 +26,6 @@ use vortex_buffer::Buffer;
 use vortex_expr::root;
 use vortex_functions::expr::select;
 use vortex_layout::scan::scan_builder::ScanBuilder;
-use vortex_mask::Mask;
 
 use crate::error::Result;
 use crate::observe::observe;
@@ -80,9 +79,7 @@ impl VortexRdfStore {
         }
         let (scope, read) = self.file_read(base, columns).await?;
         if let (ExactRead::Masks, Some(filter)) = (&read, scope.filter) {
-            let masks =
-                file_filter::split_masks(scope.file, filter, &scope.selection, scope.deleted)
-                    .await?;
+            let masks = file_filter::split_masks(scope.file, filter, &scope.selection).await?;
             let pins = scope.filter_eqs();
             let masked = MaskedRows::of(scope.file, columns, Arc::new(masks), pins)?;
             return Ok(CollectedPlan::Masked(masked));
@@ -104,13 +101,8 @@ impl VortexRdfStore {
         let (scope, read) = self.file_read(base, columns).await?;
         if let (ExactRead::Masks, Some(filter)) = (&read, scope.filter) {
             observe!(MasksFirstStream);
-            let reads = file_reads::masks_first_split_reads(
-                scope.file,
-                filter,
-                &scope.selection,
-                scope.deleted,
-                columns,
-            )?;
+            let reads =
+                file_reads::masks_first_split_reads(scope.file, filter, &scope.selection, columns)?;
             return Ok(StreamedPlan::SplitReads(reads));
         }
         Ok(StreamedPlan::Exact(scope, read))
@@ -118,8 +110,8 @@ impl VortexRdfStore {
 
     /// What a read of this file view's `base` rows covers, and the
     /// [`ExactRead`] that reads them, chosen once: its exact selection, a
-    /// served view's pending one materialized here (the plan orders the rows
-    /// by the index, and the read needs base order); the columns a read by id
+    /// pending one materialized here (a served view's plan orders the rows by
+    /// the index, and the read needs base order); the columns a read by id
     /// reads, every primary column while a filter is pending (the read checks
     /// it on the columns it reads), else `columns`; and the filter still to
     /// run. A view whose window kept its filter's masks ([`FileFilter::Kept`])
@@ -135,11 +127,8 @@ impl VortexRdfStore {
                 (Cow::Owned(RowSelection::from_ids(ids)), columns, None)
             }
             filter => {
-                let selection = match base.serve {
-                    // Runs the deferred index-child read once, cached on the view.
-                    Some(_) => Cow::Owned(self.quads.selection.materialized_async().await?),
-                    None => self.quads.selection.unserved_rows()?,
-                };
+                // Runs a deferred index-child read once, cached on the view.
+                let selection = self.quads.selection.rows_async().await?;
                 let filter = filter.to_evaluate();
                 let by_id_columns = match filter {
                     Some(_) => self.layout.strategy().primary_column_names(),
@@ -154,7 +143,6 @@ impl VortexRdfStore {
             by_id_columns,
             filter,
             selection,
-            deleted: self.quads.deleted.as_ref(),
             pins: base.filter.pins(),
         };
         let read = ExactRead::of(
@@ -162,7 +150,6 @@ impl VortexRdfStore {
             scope.by_id_columns,
             scope.filter,
             &scope.selection,
-            scope.deleted,
         )?;
         Ok((scope, read))
     }
@@ -170,9 +157,9 @@ impl VortexRdfStore {
 
 /// A file view's base read, as [`VortexRdfStore::file_read`] scopes it: the
 /// file, the columns the scan projects, the columns a read by id reads, the
-/// filter still to run, the exact selection, the tombstones, and the codes
-/// every selected row holds. The [`ExactRead`] chosen for it travels beside
-/// it, so its id list moves into the read that takes it.
+/// filter still to run, the exact selection, and the codes every selected row
+/// holds. The [`ExactRead`] chosen for it travels beside it, so its id list
+/// moves into the read that takes it.
 pub(in crate::store) struct FileReadScope<'a> {
     pub(in crate::store) file: &'a Arc<NativeStoreFile>,
     /// The primary columns the scan projects, in the order its chunks carry
@@ -183,7 +170,6 @@ pub(in crate::store) struct FileReadScope<'a> {
     pub(in crate::store) by_id_columns: &'a [&'static str],
     pub(in crate::store) filter: Option<&'a PushedFilter>,
     pub(in crate::store) selection: Cow<'a, RowSelection>,
-    pub(in crate::store) deleted: Option<&'a Mask>,
     /// The codes every selected row holds by a filter a window kept the
     /// masks of or resolved ([`FileFilter::pins`]): a read by id reads the
     /// columns they leave free and fills them, as
@@ -258,8 +244,8 @@ impl FileReadScope<'_> {
     /// The scan every unserved file read starts from: a projection of the
     /// scope's columns (index columns never surface), the view's pushed-down
     /// filter for the pattern components no index resolved, and its row
-    /// selection, with tombstoned rows excluded, for those one did. The scan
-    /// decodes the projected columns and the columns the filter references.
+    /// selection for those one did. The scan decodes the projected columns
+    /// and the columns the filter references.
     pub(in crate::store) fn scan(&self) -> Result<ScanBuilder<ArrayRef>> {
         let mut scan = self.file.scan()?;
         // Filters and projections bind against the scan's scope (the root
@@ -277,7 +263,7 @@ impl FileReadScope<'_> {
             observe!(FilteredScan);
             scan = scan.with_filter(memo.bind(file_exprs::QUAD_SCOPE, f.expr(), &scope)?);
         }
-        Ok(self.selection.restrict_scan(scan, self.deleted))
+        Ok(self.selection.restrict_scan(scan))
     }
 }
 

@@ -14,6 +14,8 @@ mod adoption;
 #[cfg(feature = "arrow")]
 mod arrow_builder;
 mod atomic_write;
+mod batches;
+mod build_memory;
 mod builders;
 mod chained;
 mod chunk_reads;
@@ -26,28 +28,31 @@ mod dictionary_handle;
 // shared escaped-literal case list.
 pub(crate) mod escaping;
 mod file_backed;
+pub(crate) mod heap;
 mod index_order;
 mod indexes;
 mod indexes_file;
+mod kept_passes;
 mod leaf_geometry;
 mod locate_codes;
+mod located_keeps;
 mod located_windows;
 mod mapping;
 mod masks_first;
 mod matching;
 mod metadata;
-mod mutation;
 mod names;
 mod narrowing;
 mod open_errors;
+mod pending_keeps;
 mod predicates;
-mod rebuild;
 mod roundtrip;
 mod row_limit;
 mod serialization;
+mod served_pending_keeps;
 mod small_reads;
+mod spill_runs;
 mod streaming;
-mod tail_keys;
 mod unique_quads;
 mod wide_codes;
 mod wide_row_ids;
@@ -534,34 +539,18 @@ async fn matched_size(
     matched_view(store, s, p, o, g).await.size().await.unwrap()
 }
 
-/// `store` with each quad of `doomed` deleted, in turn: a
-/// [`delete_quad`](VortexRdfStore::delete_quad) each, unwrapped.
-async fn delete_all<'a>(
-    store: &VortexRdfStore,
-    doomed: impl IntoIterator<Item = &'a Quad>,
-) -> VortexRdfStore {
-    let mut store = store.clone();
-    for quad in doomed {
-        store = store.delete_quad(quad).await.unwrap();
-    }
-    store
-}
-
 /// The index child that answers `view`'s reads from its own columns, if any:
 /// the [`served_component`](ViewStatistics::served_component) of its
-/// statistics. Taking the statistics of an in-memory view that carries
-/// tombstones decodes a pending run's row ids, so a test of laziness asks a
-/// view without any.
+/// statistics.
 fn served_component(view: &VortexRdfStore) -> Option<&'static str> {
-    view.view_statistics().unwrap().served_component
+    view.view_statistics().served_component
 }
 
 /// Whether `view`'s base selection is an index run whose row ids no consumer
 /// has needed yet: its statistics' [`selection`](ViewStatistics::selection)
-/// is [`SelectionKind::PendingIndexRun`]. The note on [`served_component`]
-/// about tombstones applies.
+/// is [`SelectionKind::PendingIndexRun`].
 fn selection_pending(view: &VortexRdfStore) -> bool {
-    view.view_statistics().unwrap().selection == SelectionKind::PendingIndexRun
+    view.view_statistics().selection == SelectionKind::PendingIndexRun
 }
 
 /// The probes the matches `rec` saw bind a column: `(the store's own,
@@ -577,6 +566,15 @@ fn probe_binds(rec: &Recorder) -> (usize, usize) {
 fn rids_decoded(rec: &Recorder) -> usize {
     rec.rows(|e| match e {
         Event::RidsDecoded(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// The `rid` rows of index components `rec` saw a served view's narrowings
+/// read at their rows.
+fn rids_read(rec: &Recorder) -> usize {
+    rec.rows(|e| match e {
+        Event::RidsRead(rows) => Some(*rows),
         _ => None,
     })
 }
@@ -801,7 +799,7 @@ fn dict_child_write(
     )
 }
 
-/// A component of the shape a future change set could write: an optional
+/// A component this reader does not know: an optional
 /// (unless `required`) index child named `name` under the implementation slug
 /// `slug`, holding three bare code rows.
 fn unknown_component(
@@ -1000,17 +998,6 @@ fn graph_modular_quads(
         .collect()
 }
 
-/// The quad `s99 p0 "object 9"` in the default graph: one to add to a store
-/// of a few [`modular_quads`], whose subjects stop short of it.
-fn extra_quad() -> Quad {
-    make_quad(
-        "http://example.org/s99",
-        "http://example.org/p0",
-        "object 9",
-        GraphName::DefaultGraph,
-    )
-}
-
 /// 3,000 quads `s{i:04} p{i % 5} "o{i % 7}"` cycling through the default
 /// graph, `g1` and `g2`: the dataset of the suites that check narrowed views
 /// and their exports against the gathered codes. Subjects are unique, so a
@@ -1023,21 +1010,6 @@ fn fixture_quads() -> Vec<Quad> {
         7,
         &[GraphName::DefaultGraph, iri_graph("g1"), iri_graph("g2")],
     )
-}
-
-/// `n` quads `tail{i} p9 "late"` in the default graph, terms
-/// [`fixture_quads`] lacks: rows to append into a tail.
-fn appended_quads(n: usize) -> Vec<Quad> {
-    (0..n)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/tail{i}"),
-                "http://example.org/p9",
-                "late",
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect()
 }
 
 /// One way to open a store's serialized form: from its bytes, borrowed or
@@ -1307,6 +1279,31 @@ async fn row_list(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
     code_rows(&cols)
 }
 
+/// A probe's code rows, as `probe_codes` reads them, in its order.
+async fn probe_rows(store: &VortexRdfStore, probe: &crate::Probe) -> Vec<[TermCode; 4]> {
+    code_rows(&store.probe_codes(probe).await.unwrap())
+}
+
+/// A probe's rows as `probe_code_chunks` streams them, `batch_rows` at a
+/// time, in its order.
+async fn chunked_rows(
+    store: &VortexRdfStore,
+    probe: &crate::Probe,
+    batch_rows: usize,
+) -> Vec<[TermCode; 4]> {
+    let chunks: Vec<Vec<vortex_buffer::Buffer<TermCode>>> = store
+        .probe_code_chunks(probe, &crate::QuadColumn::ALL, batch_rows)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    chunks
+        .iter()
+        .flat_map(|chunk| code_rows::<4>(chunk))
+        .collect()
+}
+
 /// The row tuples of a view's gathered codes, sorted — order-free, since a
 /// served view gathers in its index's order and a narrowed one in base
 /// order.
@@ -1335,7 +1332,7 @@ fn posg(mut rows: Vec<[TermCode; 4]>) -> Vec<[TermCode; 4]> {
 /// too, whose own order puts no unbound role ahead of the subject. Takes the
 /// view's statistics (see the note on [`served_component`]).
 async fn read_order_codes(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
-    let stats = view.view_statistics().unwrap();
+    let stats = view.view_statistics();
     let base = base_ordered_codes(view).await;
     match stats.served_component {
         Some("index:posg") => posg(base),

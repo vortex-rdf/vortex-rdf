@@ -48,7 +48,7 @@ pub(crate) use lazy_ids::{CheckedRun, ComponentRun, LazyRowIds};
 pub(crate) use serve::ServedSpan;
 #[cfg(feature = "file-io")]
 pub(crate) use serve::{FileServePlan, PlanRead};
-pub(crate) use serve::{InMemoryServePlan, KeyRole, LiveRows, ServedKeys, ServedRows, is_live};
+pub(crate) use serve::{InMemoryServePlan, KeyRole, ServedKeys, ServedRows};
 
 /// What `cell` holds, computed by `init` on the first call and kept; two
 /// callers racing on the first call may both compute, and whichever stores
@@ -93,6 +93,15 @@ impl StoreTable {
             StoreTable::RefO => reference::RefFamily::Object.identity(),
         };
         Some(identity.name)
+    }
+
+    /// The table of the index child `name` names, as its index names it
+    /// ([`component`](Self::component)); `None` for any other name.
+    #[cfg(feature = "file-io")]
+    pub(crate) fn of_component(name: &str) -> Option<Self> {
+        crate::zone_stats::file_maps::TABLES
+            .into_iter()
+            .find(|table| table.component() == Some(name))
     }
 }
 
@@ -441,11 +450,9 @@ pub(crate) enum IndexResolution<Plan> {
     /// this index covers, or (in memory) its value column isn't in a usable
     /// sorted form. The caller falls back to its non-indexed path.
     Declined,
-    /// The index applies and proved the pattern matches no live row: the
-    /// probed term is absent from the indexed column, say, or every row of a
-    /// run checked against its bound graph (in memory, read row by row) that
-    /// holds the graph is deleted. The caller short-circuits to an empty
-    /// result.
+    /// The index applies and proved the pattern matches no row: the probed
+    /// term is absent from the indexed column, say. The caller short-circuits
+    /// to an empty result.
     Empty,
     /// The index resolved `resolves`, yielding exactly `row_ids`: ascending,
     /// unique base row ids, eager or lazy ([`ResolvedRowIds`]). The caller
@@ -479,7 +486,7 @@ pub(crate) enum IndexResolution<Plan> {
 /// located run of known width on a view built for a count or a window
 /// (`IdsNeed::CountOrWindow`), whose width answers the count, and computes
 /// them at once otherwise. Pending ids are computed when a consumer needs the
-/// selection (a count the width cannot answer, a chained match, a delete, a
+/// selection (a count the width cannot answer, a chained match, a
 /// base-order gather), and may materialize to an *empty* set, which the
 /// view's pending selection handles like any other narrow selection.
 pub(crate) enum ResolvedRowIds {
@@ -570,6 +577,21 @@ mod tests {
         // A slug this version does not implement is skippable, not fatal.
         assert!(known_component("secondary-by-copy/spog").is_none());
         assert!(known_component("").is_none());
+    }
+
+    /// Each index child's table is found by the name its index gives the
+    /// child; the quad table, and any other name, by none.
+    #[cfg(feature = "file-io")]
+    #[test]
+    fn a_table_is_found_by_its_child_name() {
+        for table in crate::zone_stats::file_maps::TABLES {
+            match table.component() {
+                Some(name) => assert_eq!(StoreTable::of_component(name), Some(table), "{name}"),
+                None => assert_eq!(table, StoreTable::Quads),
+            }
+        }
+        assert_eq!(StoreTable::of_component("quads"), None);
+        assert_eq!(StoreTable::of_component(""), None);
     }
 
     #[test]

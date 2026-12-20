@@ -28,7 +28,7 @@ async fn run_chunk_boundary_builder(
     )
     .await
     .unwrap_or_else(|e| panic!("sorted_stream: {e}"));
-    let dict = built.dict.clone();
+    let dict = built.dict.clone().map(|dict| dict.into_resident().unwrap());
     let chunks: Vec<_> = built
         .chunks
         .collect::<Vec<_>>()
@@ -125,8 +125,8 @@ async fn test_sorted_streaming_spilled_indexes_match_in_memory() {
 
     for layout in [LayoutStrategy::Default, LayoutStrategy::Dictionary] {
         // The quad chunk stream is primary-only (index families stream as
-        // native components beside it); chunk sizes still follow the merge
-        // windows.
+        // native components of their own); chunk sizes still follow the
+        // merge windows.
         let built = sorted_stream::build_chunk_stream(
             Box::new(quad_stream(quads.clone())),
             layout,
@@ -276,7 +276,7 @@ async fn test_builders_agree_on_an_empty_dataset() {
             for (builder, built) in builds {
                 let store = VortexRdfStore::from_built(built).unwrap();
                 assert_eq!(
-                    store.view_statistics().unwrap().sort_order,
+                    store.view_statistics().sort_order,
                     Some(crate::store::SortOrder::Spog),
                     "{who}: {builder}"
                 );
@@ -452,7 +452,7 @@ async fn test_spilled_children_equal_in_memory_children() {
 #[tokio::test]
 async fn test_spilled_string_layouts_decode_terms_verbatim() {
     use crate::common::terms::parse_quads_from_reader;
-    use crate::store::layouts::ResolvedLayout;
+    use crate::store::layouts::{ChunkDecode as _, ResolvedLayout};
     use oxrdfio::RdfFormat;
 
     let text = concat!(
@@ -485,11 +485,9 @@ async fn test_spilled_string_layouts_decode_terms_verbatim() {
         )
         .await
         .unwrap();
-        let got: Vec<_> = resolved
-            .raw_quads(&built.array)
-            .unwrap()
-            .iter()
-            .map(row)
+        let got: Vec<_> = crate::store::RawQuad::decode(&resolved, &built.array)
+            .into_iter()
+            .map(|quad| row(&quad.unwrap()))
             .collect();
         assert_eq!(got, expected, "{layout:?}");
     }
@@ -596,7 +594,7 @@ async fn test_peak_spill_is_term_ids_and_compact_entries() {
                 })
                 .collect();
             assert!(
-                !files.iter().any(|(name, _)| name == "merged.bin"),
+                !files.iter().any(|(name, _)| name.contains("_merged_")),
                 "{who}: {files:?}"
             );
             let families = |index| if indexes.contains(&index) { 2 } else { 0 };

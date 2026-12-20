@@ -11,9 +11,11 @@
 //! from its recorded graphs when the run holds the whole zone, else on the
 //! graph column's encoding (`count_eq`), else by comparing its graphs; its
 //! matching rows are found on the encoding (`eq_offsets`). A window of a run
-//! whose ids ascend skips the zones before it by their counts and reads only
-//! the zones it spans. The matches' positions map to row ids through the
-//! run's slice of the `rid` column, each zone holding matches decoded once.
+//! whose ids ascend, or of a served run, read in the component's order,
+//! skips the zones before it by their counts, then reads the zones from the
+//! one holding its first match in runs that grow in the rows they read,
+//! until it fills. The matches' positions map to row ids through the run's
+//! slice of the `rid` column, each zone holding matches decoded once.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,13 +23,11 @@ use std::sync::Arc;
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::{Buffer, BufferMut};
-use vortex_mask::Mask;
 
 use super::components::{IndexComponent, run_order_row_ids};
-use super::serve::{LiveRows, ServedRows};
+use super::serve::{ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::store::probes::StructProbes;
-use crate::store::read::live::Live;
 use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
 use crate::store::schema::{COL_G, RowId};
 use crate::store::view::selection::{RowSelection, SelectedRows};
@@ -62,15 +62,8 @@ impl GraphCheck {
         code: u64,
         zones: Arc<ColumnZones>,
     ) -> Result<Self> {
-        let set = ZoneSet::new(
-            vec![ZoneCheck {
-                bit: 0,
-                code,
-                zones,
-            }],
-            0,
-        )
-        .expect("one check is of one geometry");
+        let set = ZoneSet::new(vec![ZoneCheck::eq(0, code, zones)], 0)
+            .expect("one check is of one geometry");
         Ok(Self {
             selection: RowSelection::Range(rows.start as u64..rows.end as u64),
             rows,
@@ -92,7 +85,6 @@ impl GraphCheck {
             selection: &self.selection,
             eqs: &self.eqs,
             classes: &self.classes,
-            deleted: None,
             t: None,
         }
     }
@@ -109,6 +101,19 @@ impl GraphCheck {
         self.compare().count(Some(limit))
     }
 
+    /// The run's matches part by part, in run order, each handed to `take`
+    /// as component rows until it answers `false`: the zones in runs that
+    /// grow in the rows they read ([`ResidualCompare::walk`]), so a pass
+    /// that stops early checks only the zones it reached. `want` is how many
+    /// matches the walk is for.
+    pub(crate) fn walk(
+        &self,
+        want: usize,
+        take: impl FnMut(RowSelection) -> Result<bool>,
+    ) -> Result<()> {
+        self.compare().walk(want, take)
+    }
+
     /// The ids of the run's rows that hold the graph, in run order, `rids`
     /// being the run's slice of the rid column: the zones of the graph alone
     /// decoded whole, the mixed ones' matching rows picked, and a zone
@@ -118,40 +123,65 @@ impl GraphCheck {
         self.ids_at(rids, &matched)
     }
 
-    /// The run's rows that hold the graph, less the `deleted` tombstones, in
-    /// run order, as a served view lists them ([`LiveRows`]), `rids` being
-    /// the run's slice of the rid column: one range of the component, its
-    /// ids unread, when they are contiguous and nothing is tombstoned; else
-    /// each live one's position in the component beside its row id. Found
-    /// as [`ids`](Self::ids) finds them.
-    pub(crate) fn live_rows(&self, rids: &ArrayRef, deleted: Option<&Mask>) -> Result<LiveRows> {
-        let matched = self.compare().rows()?;
+    /// The run's rows that hold the graph, in run order, as the span a
+    /// served view covers ([`ServedSpan`]), `rids` being the run's slice of
+    /// the rid column: one range of the component, its ids unread, when they
+    /// are contiguous; else each one's position in the component beside its
+    /// row id. Found as [`ids`](Self::ids) finds them.
+    pub(crate) fn served_span(&self, rids: &ArrayRef) -> Result<ServedSpan> {
+        self.span_of(rids, self.compare().rows()?)
+    }
+
+    /// The run's matches `offset..offset + limit`, in run order, as the span
+    /// a served window covers, `rids` being the run's slice of the rid
+    /// column: found as [`window`](Self::window) finds them, each beside its
+    /// row id. `None` for a window that holds no match.
+    pub(crate) fn window_span(
+        &self,
+        rids: &ArrayRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<ServedSpan>> {
+        let positions = self.compare().window(offset, limit)?;
+        if positions.is_empty() {
+            return Ok(None);
+        }
+        self.span_of(rids, RowSelection::Ids(positions)).map(Some)
+    }
+
+    /// The component rows `matched` (matches of the run, in run order) as
+    /// the span a served view covers: one range of the component, its ids
+    /// unread, for a run of them; else each one's position beside its row
+    /// id, `rids` being the run's slice of the rid column.
+    fn span_of(&self, rids: &ArrayRef, matched: RowSelection) -> Result<ServedSpan> {
         let positions: Buffer<u64> = match matched.as_rows(self.table.len()) {
-            SelectedRows::Run(run) if deleted.is_none() => {
-                return Ok(LiveRows::Range(run.start as u64..run.end as u64));
+            SelectedRows::Run(run) => {
+                return Ok(ServedSpan::Range(run.start as u64..run.end as u64));
             }
-            SelectedRows::Run(run) => (run.start as u64..run.end as u64).collect(),
             SelectedRows::Ids(positions) => positions.clone(),
         };
         let ids = self.ids_at(rids, &matched)?;
         let rows = positions.iter().copied().zip(ids.iter().copied());
-        Ok(LiveRows::Kept(ServedRows::live(rows, ids.len(), deleted)))
+        Ok(ServedSpan::Kept(Arc::new(ServedRows::collect(
+            rows,
+            ids.len(),
+            Some,
+        ))))
     }
 
     /// The ids of the run's matches `offset..offset + limit`, in run order,
-    /// `rids` being the run's slice of the rid column, beside the run's
-    /// matches as far as they are known ([`Live`]). The zones are counted in
-    /// run order only until the window fills, those before it skipped by
-    /// their counts, and only the zones it spans read; a window of no rows
+    /// `rids` being the run's slice of the rid column: the zones before the
+    /// window skipped by their counts, the rest read in growing runs only
+    /// until it fills ([`ResidualCompare::window`]); a window of no rows
     /// reads nothing.
     pub(crate) fn window(
         &self,
         rids: &ArrayRef,
         offset: usize,
         limit: usize,
-    ) -> Result<(Buffer<RowId>, Live)> {
-        let (positions, live) = self.compare().window(offset, limit)?;
-        Ok((self.ids_at(rids, &RowSelection::Ids(positions))?, live))
+    ) -> Result<Buffer<RowId>> {
+        let positions = self.compare().window(offset, limit)?;
+        self.ids_at(rids, &RowSelection::Ids(positions))
     }
 
     /// The row ids `rids` (the run's slice of the rid column) lists at the

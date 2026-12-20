@@ -35,12 +35,21 @@ async fn file_store() -> (tempfile::TempDir, VortexRdfStore) {
 }
 
 /// The by-copy Dictionary [`stock_file`] three ways, each beside its name, for
-/// a case that runs over all of them: built in memory (its code columns
-/// resident, so a served read gathers the base at the view's ids), read into
-/// memory (its code columns encoded, so a served read takes the index's own
-/// columns) and read off its file. Keep each `TempDir` alive while its store
-/// is used.
+/// a case that runs over all of them: the two in memory ([`memory_stores`])
+/// and read off its file. Keep each `TempDir` alive while its store is used.
 async fn served_stores() -> Vec<(&'static str, Option<tempfile::TempDir>, VortexRdfStore)> {
+    let mut stores = memory_stores().await;
+    let (file_dir, file) = file_store().await;
+    stores.push(("on file", Some(file_dir), file));
+    stores
+}
+
+/// The by-copy Dictionary [`stock_file`] in memory two ways, each beside its
+/// name: built there (its code columns resident, so a served read gathers
+/// the base at the view's ids) and read from its file (its code columns
+/// encoded, so a served read takes the index's own columns). Keep each
+/// `TempDir` alive while its store is used.
+async fn memory_stores() -> Vec<(&'static str, Option<tempfile::TempDir>, VortexRdfStore)> {
     let built = built_store(
         modular_quads(20_000, 7, 11),
         LayoutStrategy::Dictionary,
@@ -48,7 +57,27 @@ async fn served_stores() -> Vec<(&'static str, Option<tempfile::TempDir>, Vortex
     )
     .await;
     let (read_dir, read) = memory_store(LayoutStrategy::Dictionary).await;
-    let (file_dir, file) = file_store().await;
+    vec![
+        ("built in memory", None, built),
+        ("read into memory", Some(read_dir), read),
+    ]
+}
+
+/// The by-reference Dictionary [`stock_file`] three ways, as
+/// [`served_stores`] has the by-copy one: built in memory, read into memory
+/// and read off its file. No plan serves their views: a whole match leaves
+/// its run's ids pending. Keep each `TempDir` alive while its store is used.
+async fn reference_stores() -> Vec<(&'static str, Option<tempfile::TempDir>, VortexRdfStore)> {
+    let built = built_store(
+        modular_quads(20_000, 7, 11),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByReference],
+    )
+    .await;
+    let (read_dir, read) = stock_file(LayoutStrategy::Dictionary, IndexConfig::Reference).await;
+    let read = VortexRdfStore::from_file_in_memory(&read).await.unwrap();
+    let (file_dir, file) = stock_file(LayoutStrategy::Dictionary, IndexConfig::Reference).await;
+    let file = VortexRdfStore::from_file(&file).await.unwrap();
     vec![
         ("built in memory", None, built),
         ("read into memory", Some(read_dir), read),
@@ -75,20 +104,6 @@ fn graphed_quads(rows: usize) -> Vec<Quad> {
                 quad.graph_name = iri_graph("g1");
             }
             quad
-        })
-        .collect()
-}
-
-/// Three quads of `p2` whose object is `"tail"`: added to a store, its tail.
-fn tail_quads() -> Vec<Quad> {
-    (0..3)
-        .map(|k| {
-            make_quad(
-                &format!("http://example.org/t{k}"),
-                "http://example.org/p2",
-                "tail",
-                GraphName::DefaultGraph,
-            )
         })
         .collect()
 }
