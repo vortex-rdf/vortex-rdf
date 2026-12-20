@@ -21,9 +21,10 @@ use crate::io::container::{
     self, NativeComponentSource, NativeComponentWrite, StoreComponentDescriptor, StoreComponentRole,
 };
 use crate::session::VORTEX_SESSION;
-use crate::store::array::field_as;
+use crate::store::array::{field_as, subject_sorted};
 use crate::store::layouts::dictionary::QuadCodes;
-use crate::store::schema::TermCode;
+use crate::store::read::chunks::extract_codes;
+use crate::store::schema::{self, TermCode};
 
 /// One predicate's counts over the quads that hold it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,14 +58,44 @@ impl PredicateStats {
             let pair_starts = row == 0 || (s[row], p[row]) != (s[row - 1], p[row - 1]);
             tally.add_row(p[row], pair_starts);
         }
-        let mut pairs: Vec<(TermCode, TermCode)> =
-            p.iter().copied().zip(o.iter().copied()).collect();
-        pairs.sort_unstable();
-        pairs.dedup();
-        for run in pairs.chunk_by(|a, b| a.0 == b.0) {
-            tally.add_objects(run[0].0, run.len() as u64);
+        for (code, objects) in distinct_pairs(p, o) {
+            tally.add_objects(code, objects);
         }
         tally.finish()
+    }
+
+    /// The counts of the quads whose code columns are `s`, `p` and `o`, in
+    /// any order, each quad once: a predicate's subjects and objects are its
+    /// distinct `(p, s)` and `(p, o)` pairs, sorted out of them.
+    pub(crate) fn of_unsorted_codes(s: &[TermCode], p: &[TermCode], o: &[TermCode]) -> Self {
+        let mut tally = PredicateTally::default();
+        for &code in p {
+            tally.add_row(code, false);
+        }
+        for (code, subjects) in distinct_pairs(p, s) {
+            tally.add_subjects(code, subjects);
+        }
+        for (code, objects) in distinct_pairs(p, o) {
+            tally.add_objects(code, objects);
+        }
+        tally.finish()
+    }
+
+    /// The counts of `rows`, Dictionary-layout quad rows, each quad once:
+    /// [`of_sorted_codes`](Self::of_sorted_codes) when their `s` column's
+    /// stamp says they are in `(s, p, o, g)` order, else
+    /// [`of_unsorted_codes`](Self::of_unsorted_codes).
+    pub(crate) fn of_rows(rows: &ArrayRef) -> Result<Self> {
+        let sorted = subject_sorted(rows);
+        let [s, p, o]: [Buffer<TermCode>; 3] =
+            extract_codes(rows.clone(), &[schema::COL_S, schema::COL_P, schema::COL_O])?
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("one buffer per column"));
+        Ok(if sorted {
+            Self::of_sorted_codes(&s, &p, &o)
+        } else {
+            Self::of_unsorted_codes(&s, &p, &o)
+        })
     }
 
     /// The counts of a build's code columns, in `(s, p, o, g)` order
@@ -136,17 +167,27 @@ impl PredicateStats {
         )
     }
 
-    /// The counts a `stats:predicates` child holds, read whole through its
-    /// `reader`; `None` for a child of another shape
-    /// ([`from_array`](Self::from_array)).
+    /// The counts a `stats:predicates` child holds of a quad table of
+    /// `quad_rows` rows, read whole through its `reader`; `None` for a child
+    /// of another shape ([`from_array`](Self::from_array)) or that counts
+    /// other rows: each quad holds one predicate, so the predicates' rows sum
+    /// to the table's.
     pub(crate) async fn from_child_reader(
         reader: vortex_layout::LayoutReaderRef,
+        quad_rows: u64,
     ) -> Result<Option<Self>> {
         if reader.dtype() != &Self::dtype() {
             return Ok(None);
         }
         let chunks = crate::io::read::scan_reader_chunks(reader).await?;
-        Self::from_array(ChunkedArray::try_new(chunks, Self::dtype())?.into_array())
+        let stats = Self::from_array(ChunkedArray::try_new(chunks, Self::dtype())?.into_array())?;
+        Ok(stats.filter(|stats| {
+            let counted = stats
+                .counts
+                .iter()
+                .try_fold(0u64, |sum, counts| sum.checked_add(counts.rows));
+            counted == Some(quad_rows)
+        }))
     }
 
     /// The counts an array of [`to_array`](Self::to_array)'s shape holds;
@@ -183,10 +224,24 @@ impl PredicateStats {
 /// The columns of the `stats:predicates` child, in order.
 const COLUMNS: [&str; 4] = ["p", "rows", "subjects", "objects"];
 
+/// Each predicate's distinct `(p, x)` pairs among the quads whose `p` and
+/// `x` code columns these are, counted, in code order.
+fn distinct_pairs(p: &[TermCode], x: &[TermCode]) -> Vec<(TermCode, u64)> {
+    let mut pairs: Vec<(TermCode, TermCode)> = p.iter().copied().zip(x.iter().copied()).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|run| (run[0].0, run.len() as u64))
+        .collect()
+}
+
 /// A build's running counts, by predicate code: fed its rows in
 /// `(s, p, o, g)` order, each predicate's rows and the `(s, p)` pairs they
 /// start ([`add_row`](Self::add_row)), and its distinct `(p, o)` pairs as
-/// they are sorted out ([`add_objects`](Self::add_objects)).
+/// they are sorted out ([`add_objects`](Self::add_objects)); fed rows in any
+/// order, their distinct `(p, s)` pairs too
+/// ([`add_subjects`](Self::add_subjects)).
 #[derive(Default)]
 pub(crate) struct PredicateTally {
     counts: rustc_hash::FxHashMap<TermCode, PredicateCounts>,
@@ -199,6 +254,12 @@ impl PredicateTally {
         let counts = self.counts.entry(p).or_default();
         counts.rows += 1;
         counts.subjects += u64::from(pair_starts);
+    }
+
+    /// `subjects` more distinct subjects of predicate `p`: as many of its
+    /// distinct `(p, s)` pairs.
+    pub(crate) fn add_subjects(&mut self, p: TermCode, subjects: u64) {
+        self.counts.entry(p).or_default().subjects += subjects;
     }
 
     /// `objects` more distinct objects of predicate `p`: as many of its
@@ -259,6 +320,22 @@ mod tests {
             "a code no quad holds as its predicate"
         );
         assert_eq!(stats.get(0), None);
+    }
+
+    #[test]
+    fn unsorted_codes_count_as_sorted_ones_do() {
+        let [s, p, o] = sample();
+        let sorted = PredicateStats::of_sorted_codes(&s, &p, &o);
+        assert_eq!(PredicateStats::of_unsorted_codes(&s, &p, &o), sorted);
+        // `(1, 10)` and `(3, 12)` no longer adjacent.
+        let order = [0, 4, 1, 6, 2, 5, 3, 7];
+        let [s, p, o] = [s, p, o].map(|column| order.map(|row| column[row]));
+        assert_ne!(
+            PredicateStats::of_sorted_codes(&s, &p, &o),
+            sorted,
+            "rows out of order break the sorted count"
+        );
+        assert_eq!(PredicateStats::of_unsorted_codes(&s, &p, &o), sorted);
     }
 
     #[test]

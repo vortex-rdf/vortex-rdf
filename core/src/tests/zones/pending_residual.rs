@@ -546,13 +546,11 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
         let stats = view.view_statistics();
         (stats.rows, stats.selection, stats.pending_filter)
     };
-    // A built store counted each predicate's rows, which cap a match's.
+    // Each store counted each predicate's rows, built or read back from its
+    // file, which cap a match's.
     let p0_rows = ROWS.div_ceil(3);
+    let capped = |rows: usize| rows.min(p0_rows);
     for (label, store) in &stores {
-        let capped = |rows: usize| match *label {
-            "built" => rows.min(p0_rows),
-            _ => rows,
-        };
         let rec = Recorder::start();
         let view = matched_view(store, None, Some(&p0), None, None).await;
         assert_eq!(

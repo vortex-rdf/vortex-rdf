@@ -283,8 +283,9 @@ async fn test_view_statistics_file_backed() {
         "bounds that would need a read"
     );
     assert_eq!(whole.sort_order, Some(SortOrder::Spog), "a sorted file");
-    // Unindexed, a predicate match pushes a filter down: the rows it still
-    // has to test bound the count, and its code bounds the column.
+    // Unindexed, a predicate match pushes a filter down: the predicate's
+    // rows, which the file counted, bound the count, and its code bounds the
+    // column.
     let by_p = matched_view(&store, None, Some(&p1), None, None).await;
     let stats = by_p.view_statistics();
     let p_code = store
@@ -295,7 +296,7 @@ async fn test_view_statistics_file_backed() {
         .unwrap()
         .unwrap();
     assert!(stats.pending_filter);
-    assert_eq!(stats.rows, RowCountHint::at_most(quads.len()));
+    assert_eq!(stats.rows, RowCountHint::at_most(600));
     assert_eq!(
         stats.code_bounds,
         [None, Some((p_code, p_code)), None, None]
@@ -359,111 +360,127 @@ async fn assert_distinct_bounds(
 #[tokio::test]
 async fn test_view_statistics_distinct_counts_in_memory() {
     let quads = fixture_quads();
-    let (p1, o3) = (iri("p1"), plain_literal("o3"));
     for indexes in [vec![], vec![IndexType::SecondaryByCopy]] {
         let store = built_store(quads.clone(), LayoutStrategy::Dictionary, indexes.clone()).await;
-        let predicate = matched_view(&store, None, Some(&p1), None, None).await;
-        let stats = predicate.view_statistics();
-        let tag = format!("{indexes:?} ?s p1 ?o");
-        let (rows, s, o) = match stats.rows.exact {
-            Some(_) => (
-                RowCountHint::exact(600),
-                DistinctCountHint::exact(600),
-                DistinctCountHint::exact(7),
-            ),
-            None => (
-                RowCountHint::at_most(600),
-                DistinctCountHint::at_most(600),
-                DistinctCountHint::at_most(7),
-            ),
-        };
-        assert_eq!(stats.rows, rows, "{tag}");
-        assert_eq!(
-            stats.distinct_counts,
-            [Some(s), None, Some(o), None],
-            "{tag}"
-        );
-
-        // Narrowed or chained, a view's rows still hold `p1`: its counts
-        // bound theirs, and its own rows bound both.
-        let views = [
-            ("window", predicate.window(5, 40).await.unwrap()),
-            (
-                "chained",
-                matched_view(&predicate, None, None, Some(&o3), None).await,
-            ),
-            (
-                "both bound",
-                matched_view(&store, None, Some(&p1), Some(&o3), None).await,
-            ),
-            (
-                "kept",
-                predicate
-                    .keep(QuadColumn::S, &Keep::range(0..TermCode::MAX))
-                    .await
-                    .unwrap(),
-            ),
-            (
-                "chained window",
-                matched_view(
-                    &predicate.window(0, 100).await.unwrap(),
-                    None,
-                    None,
-                    Some(&o3),
-                    None,
-                )
-                .await,
-            ),
-        ];
-        for (name, view) in &views {
-            let tag = format!("{indexes:?} {name}");
-            let stats = view.view_statistics();
-            assert_rows_bound(view, &stats, &tag).await;
-            assert!(stats.rows.upper_bound <= 600, "{tag}: {:?}", stats.rows);
-            assert_distinct_bounds(view, &stats, &tag).await;
-        }
-        let window = views[0].1.view_statistics();
-        assert_eq!(
-            window.rows,
-            RowCountHint::exact(40),
-            "a window counts exactly"
-        );
-        assert_eq!(
-            window.distinct_counts[0],
-            Some(DistinctCountHint::at_most(40)),
-            "its rows bound its subjects"
-        );
-        assert_eq!(
-            window.distinct_counts[2],
-            Some(DistinctCountHint::at_most(7))
-        );
-
-        // A view no bound predicate narrowed knows no distinct count.
-        let unbound = [
-            ("whole", store.clone()),
-            (
-                "subject",
-                matched_view(&store, Some(&subject_node(17, 4)), None, None, None).await,
-            ),
-            (
-                "object",
-                matched_view(&store, None, None, Some(&o3), None).await,
-            ),
-            ("window", store.window(100, 250).await.unwrap()),
-        ];
-        for (name, view) in unbound {
-            assert_eq!(
-                view.view_statistics().distinct_counts,
-                [None; 4],
-                "{indexes:?} {name}"
-            );
-        }
+        assert_distinct_counts(&store, &format!("memory/{indexes:?}")).await;
     }
 
     // A string layout has no codes, so no counts.
     let strings = built_store(quads.clone(), LayoutStrategy::Default, vec![]).await;
-    let by_p = matched_view(&strings, None, Some(&p1), None, None).await;
+    let by_p = matched_view(&strings, None, Some(&iri("p1")), None, None).await;
     assert_eq!(by_p.view_statistics().distinct_counts, [None; 4]);
+}
+
+/// Every open of a store file reports the distinct counts its build wrote
+/// beside its rows, as a store built in memory does.
+#[tokio::test]
+async fn test_view_statistics_distinct_counts_on_file() {
+    for fixture in file_stores().await {
+        assert_distinct_counts(&fixture.store, &fixture.tag()).await;
+    }
+}
+
+/// The distinct counts of [`fixture_quads`]' views of `store`, a
+/// Dictionary-layout store of them: see
+/// [`test_view_statistics_distinct_counts_in_memory`].
+async fn assert_distinct_counts(store: &VortexRdfStore, tag: &str) {
+    let (p1, o3) = (iri("p1"), plain_literal("o3"));
+    let predicate = matched_view(store, None, Some(&p1), None, None).await;
+    let stats = predicate.view_statistics();
+    let (rows, s, o) = match stats.rows.exact {
+        Some(_) => (
+            RowCountHint::exact(600),
+            DistinctCountHint::exact(600),
+            DistinctCountHint::exact(7),
+        ),
+        None => (
+            RowCountHint::at_most(600),
+            DistinctCountHint::at_most(600),
+            DistinctCountHint::at_most(7),
+        ),
+    };
+    assert_eq!(stats.rows, rows, "{tag} ?s p1 ?o");
+    assert_eq!(
+        stats.distinct_counts,
+        [Some(s), None, Some(o), None],
+        "{tag} ?s p1 ?o"
+    );
+
+    // Narrowed or chained, a view's rows still hold `p1`: its counts bound
+    // theirs, and its own rows bound both.
+    let views = [
+        ("window", predicate.window(5, 40).await.unwrap()),
+        (
+            "chained",
+            matched_view(&predicate, None, None, Some(&o3), None).await,
+        ),
+        (
+            "both bound",
+            matched_view(store, None, Some(&p1), Some(&o3), None).await,
+        ),
+        (
+            "kept",
+            predicate
+                .keep(QuadColumn::S, &Keep::range(0..TermCode::MAX))
+                .await
+                .unwrap(),
+        ),
+        (
+            "chained window",
+            matched_view(
+                &predicate.window(0, 100).await.unwrap(),
+                None,
+                None,
+                Some(&o3),
+                None,
+            )
+            .await,
+        ),
+    ];
+    for (name, view) in &views {
+        let tag = format!("{tag} {name}");
+        let stats = view.view_statistics();
+        assert_rows_bound(view, &stats, &tag).await;
+        assert!(stats.rows.upper_bound <= 600, "{tag}: {:?}", stats.rows);
+        assert_distinct_bounds(view, &stats, &tag).await;
+    }
+    let window = views[0].1.view_statistics();
+    assert_eq!(
+        window.rows,
+        RowCountHint::exact(40),
+        "{tag}: a window counts exactly"
+    );
+    assert_eq!(
+        window.distinct_counts[0],
+        Some(DistinctCountHint::at_most(40)),
+        "{tag}: its rows bound its subjects"
+    );
+    assert_eq!(
+        window.distinct_counts[2],
+        Some(DistinctCountHint::at_most(7)),
+        "{tag}"
+    );
+
+    // A view no bound predicate narrowed knows no distinct count.
+    let unbound = [
+        ("whole", store.clone()),
+        (
+            "subject",
+            matched_view(store, Some(&subject_node(17, 4)), None, None, None).await,
+        ),
+        (
+            "object",
+            matched_view(store, None, None, Some(&o3), None).await,
+        ),
+        ("window", store.window(100, 250).await.unwrap()),
+    ];
+    for (name, view) in unbound {
+        assert_eq!(
+            view.view_statistics().distinct_counts,
+            [None; 4],
+            "{tag} {name}"
+        );
+    }
 }
 
 /// The children each index set holds, in the order a build emits them.

@@ -138,7 +138,9 @@ pub struct BuiltArray {
     /// The Dictionary layout's term dictionary.
     pub(crate) dict: Option<Arc<TermDictionary>>,
     /// The Dictionary layout's per-predicate counts of the rows
-    /// ([`PredicateStats`]).
+    /// ([`PredicateStats`]); `None` when nothing counted these rows (a
+    /// narrowed view's parts), which a write then counts
+    /// ([`into_stream`](Self::into_stream)).
     pub(crate) predicate_stats: Option<Arc<PredicateStats>>,
 }
 

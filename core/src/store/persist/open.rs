@@ -13,6 +13,7 @@ use crate::store::indexes::IndexComponent;
 use crate::store::indexes::{ComponentIdentity, adopt_component, check_component_rows};
 use crate::store::layouts::dictionary::TermDictionary;
 use crate::store::layouts::{DictAccess, LayoutStrategy};
+use crate::store::predicate_counts::PredicateStats;
 #[cfg(feature = "file-io")]
 use crate::store::{
     Backend, FileBase, FileFilter, QuadsSource, array::into_struct_array, indexes::Indexes,
@@ -72,6 +73,9 @@ enum ComponentKind {
     /// in-memory [`IndexComponent`](crate::store::indexes::IndexComponent)
     /// adopts and the index type it makes queryable.
     Index(&'static ComponentIdentity),
+    /// The `stats:predicates` child: each predicate's counts, which only a
+    /// view's statistics read.
+    Counts,
     /// An optional component this version does not interpret: ignoring it
     /// cannot change query results.
     Skip,
@@ -84,7 +88,10 @@ enum ComponentKind {
 /// [`INDEX_VERSION`](container::INDEX_VERSION) or with id columns of another
 /// width, and an *uninterpretable required* component, since skipping one
 /// would change query results. An index child is
-/// classified by its implementation slug alone, never by its name.
+/// classified by its implementation slug alone, never by its name, and so is
+/// the `stats:predicates` child; one newer than
+/// [`PREDICATE_COUNTS_VERSION`](container::PREDICATE_COUNTS_VERSION) is
+/// uninterpretable like any unknown component, so skipped while optional.
 fn classify_component(descriptor: &container::StoreComponentDescriptor) -> Result<ComponentKind> {
     if descriptor.name == container::DICT_COMPONENT_NAME {
         if descriptor.implementation != container::DICT_IMPLEMENTATION {
@@ -120,6 +127,11 @@ fn classify_component(descriptor: &container::StoreComponentDescriptor) -> Resul
         check_id_columns(&descriptor.name, &descriptor.dtype)?;
         return Ok(ComponentKind::Index(known));
     }
+    if descriptor.implementation == container::PREDICATE_COUNTS_IMPLEMENTATION
+        && descriptor.version <= container::PREDICATE_COUNTS_VERSION
+    {
+        return Ok(ComponentKind::Counts);
+    }
     if descriptor.required {
         return Err(VortexRdfError::Deserialization(format!(
             "this store carries a required component this version cannot \
@@ -141,8 +153,8 @@ pub(in crate::store) struct IndexChild {
 }
 
 /// A store's component roster as this version reads it, classified once at
-/// open: the slot of its dictionary child and its known index children, in
-/// inventory order. Skipped components are left out, so whatever reaches a
+/// open: the slots of its dictionary child, its known index children, in
+/// inventory order, and its predicate counts. Skipped components are left out, so whatever reaches a
 /// child through the roster (the resolvers, the listing, the adoptions)
 /// reaches only the children classified here.
 pub(super) struct ComponentRoster {
@@ -155,6 +167,10 @@ pub(super) struct ComponentRoster {
     pub(super) dict_bracketed_iris: bool,
     /// The known index children, in inventory order.
     pub(super) index_children: Vec<IndexChild>,
+    /// The slot of the first `stats:predicates` child. Only the Dictionary
+    /// layout has the codes it counts by, so one beside string columns is
+    /// left out like a skipped component.
+    pub(super) predicate_counts: Option<usize>,
 }
 
 impl ComponentRoster {
@@ -182,6 +198,7 @@ impl ComponentRoster {
             dict: None,
             dict_bracketed_iris: false,
             index_children: Vec::new(),
+            predicate_counts: None,
         };
         for (slot, descriptor) in descriptors.iter().enumerate() {
             match classify_component(descriptor)? {
@@ -192,7 +209,10 @@ impl ComponentRoster {
                 ComponentKind::Index(identity) => {
                     roster.index_children.push(IndexChild { identity, slot })
                 }
-                ComponentKind::Dict | ComponentKind::Skip => {}
+                ComponentKind::Counts if dictionary_layout => {
+                    roster.predicate_counts.get_or_insert(slot);
+                }
+                ComponentKind::Dict | ComponentKind::Counts | ComponentKind::Skip => {}
             }
         }
         for child in &roster.index_children {
@@ -250,7 +270,8 @@ impl VortexRdfStore {
     /// RAM is the kernel's page cache (file-backed, reclaimable) and the
     /// dictionary's bounded window cache, never a copy of the file on this
     /// process's heap. Only the footer is read up front, plus, under the
-    /// Dictionary layout, the dictionary child's per-window term bounds.
+    /// Dictionary layout, the dictionary child's per-window term bounds and
+    /// the predicate counts (a row per predicate).
     ///
     /// The file is read in place for the store's lifetime: it must not be
     /// truncated or rewritten while open. Replacing it by a rename (as the
@@ -345,6 +366,12 @@ impl VortexRdfStore {
             },
         };
         let layout = resolved_layout(dict, file.dtype())?;
+        // A few rows, one per predicate: read now, so the statistics read
+        // nothing.
+        let predicate_stats = match file.predicate_counts_reader()? {
+            Some(reader) => PredicateStats::from_child_reader(reader, file.row_count()).await?,
+            None => None,
+        };
         // No filter and no selection yet: this view covers all quad rows.
         // A file-backed store holds no in-memory components (a `FileBase`
         // has no place for them): resolution reaches the index children
@@ -354,7 +381,7 @@ impl VortexRdfStore {
             indexes,
             pending_keeps: None,
             generation: crate::store::next_generation(),
-            predicate_stats: None,
+            predicate_stats: predicate_stats.map(Arc::new),
             predicate_counts: None,
             quads: QuadsSource::new(Backend::File(FileBase {
                 file,
@@ -366,10 +393,11 @@ impl VortexRdfStore {
 
     /// Load a store from Vortex file bytes ([`to_bytes`](Self::to_bytes)'s
     /// output, or a `.vortex` file read into memory): the quad child is read
-    /// into an in-memory base, the dictionary child is lifted resident, and
-    /// the index children become in-memory components adopted *un-executed*
-    /// (buffer-backed) and canonicalized on their first use, so a load pays
-    /// only an index's zone tables for an index it never queries.
+    /// into an in-memory base, the dictionary child is lifted resident, the
+    /// predicate counts are read, and the index children become in-memory
+    /// components adopted *un-executed* (buffer-backed) and canonicalized on
+    /// their first use, so a load pays only an index's zone tables for an
+    /// index it never queries.
     ///
     /// The subject binary-search stamp is restored from the file's own
     /// provenance, never assumed: only when the root metadata records a
@@ -432,7 +460,19 @@ impl VortexRdfStore {
             let zones = QuadZones::read(&table, &source, CodeTable::Component).await?;
             components.push(adopt_component(child.identity, reader(child.slot)?).with_zones(zones));
         }
+        let predicate_stats = match roster.predicate_counts {
+            Some(slot) => {
+                PredicateStats::from_child_reader(reader(slot)?, file.row_count()).await?
+            }
+            None => None,
+        };
         let layout = resolved_layout(dict, quads.dtype())?;
-        Self::assemble_resident(quads, components, layout, zones, None)
+        Self::assemble_resident(
+            quads,
+            components,
+            layout,
+            zones,
+            predicate_stats.map(Arc::new),
+        )
     }
 }

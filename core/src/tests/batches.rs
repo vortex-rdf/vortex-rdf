@@ -244,10 +244,10 @@ async fn written_counts(bytes: Vec<u8>) -> crate::store::predicate_counts::Predi
         .open_buffer(vortex_buffer::ByteBuffer::from(bytes))
         .unwrap();
     let reader = container::component_reader(&file, slot).unwrap();
-    PredicateStats::from_child_reader(reader)
+    PredicateStats::from_child_reader(reader, file.row_count())
         .await
         .unwrap()
-        .expect("counts of the child's shape")
+        .expect("counts of the child's shape and the file's rows")
 }
 
 /// Every quad of the string-layout store `built` makes, in order, as its

@@ -467,6 +467,15 @@ impl NativeStoreFile {
             .transpose()
     }
 
+    /// The reader of the roster's `stats:predicates` child from the current
+    /// tree; `None` when the roster holds none.
+    pub(crate) fn predicate_counts_reader(&self) -> VortexResult<Option<LayoutReaderRef>> {
+        self.roster
+            .predicate_counts
+            .map(|slot| self.slot_reader(slot))
+            .transpose()
+    }
+
     /// A known index child's reader from the current tree.
     pub(super) fn index_child_reader(&self, child: &IndexChild) -> VortexResult<LayoutReaderRef> {
         self.slot_reader(child.slot)

@@ -88,9 +88,10 @@ pub struct VortexRdfStore {
     /// [`generation`](Self::generation).
     generation: u64,
     /// Each predicate's rows, distinct subjects and distinct objects
-    /// ([`PredicateStats`]), counted when the store was built and shared by
-    /// every view: `None` under a string layout, and for a store opened from
-    /// a file written without them.
+    /// ([`PredicateStats`]), counted when the store was built, read back
+    /// when it is opened, and shared by every view: `None` under a string
+    /// layout, and for a store opened from a file without them or with
+    /// counts an open skips.
     predicate_stats: Option<Arc<PredicateStats>>,
     /// The counts of the predicate every row of this view holds, which bound
     /// its rows and their distinct subjects and objects

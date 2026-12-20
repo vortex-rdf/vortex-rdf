@@ -19,13 +19,16 @@ impl BuiltArray {
     /// as the one chunk, each component as a write, the dictionary beside
     /// them, and the rows' subject stamp as the root's `quads_sorted`. A
     /// Dictionary-layout primary comes with its dictionary
-    /// (`to_serializable_parts` always pairs them).
+    /// (`to_serializable_parts` always pairs them) and its predicate counts:
+    /// the parts' own, or counted off the rows when the parts have none (a
+    /// narrowed view's rows, or a store's opened from a file without them).
     ///
     /// [`BuiltStream`]: crate::store::builders::BuiltStream
     pub(crate) fn into_stream(self) -> Result<crate::store::builders::BuiltStream> {
         use crate::store::array::subject_sorted;
         use crate::store::indexes::IndexComponent;
         use crate::store::layouts::LayoutStrategy;
+        use crate::store::predicate_counts::PredicateStats;
         use futures::StreamExt as _;
 
         let BuiltArray {
@@ -34,13 +37,15 @@ impl BuiltArray {
             dict,
             predicate_stats,
         } = self;
+        let codes = LayoutStrategy::from_dtype(array.dtype()) == LayoutStrategy::Dictionary;
         debug_assert!(
-            !matches!(
-                LayoutStrategy::from_dtype(array.dtype()),
-                LayoutStrategy::Dictionary
-            ) || dict.is_some(),
+            !codes || dict.is_some(),
             "to_serializable_parts always pairs a Dictionary primary with its dictionary"
         );
+        let predicate_stats = match predicate_stats {
+            None if codes => Some(std::sync::Arc::new(PredicateStats::of_rows(&array)?)),
+            stats => stats,
+        };
         let components = components
             .iter()
             .map(IndexComponent::to_stream)
@@ -71,7 +76,9 @@ impl VortexRdfStore {
     /// Components come only when their `rid`s address the returned rows: an
     /// unrefined view passes its components through (in memory) or lifts its
     /// index children (file); a narrowed view returns none, its gathered rows
-    /// being renumbered.
+    /// being renumbered. The store's predicate counts come the same way,
+    /// only for an unrefined view: a narrowed view's rows are counted when
+    /// they are written.
     ///
     /// The parts carry the store's own dictionary, a file-backed one lifted
     /// resident for the write, and the rows are read alone (`base_read`),
