@@ -100,19 +100,6 @@ async fn kept_rows(store: &VortexRdfStore, keeps: &[(QuadColumn, Keep)]) -> Vec<
     row_list(&view).await
 }
 
-/// What each keep pass `rec` saw classed by zone: its rows skipped, taken
-/// whole and tested, in order.
-fn keep_zones(rec: &Recorder) -> Vec<(u64, u64, u64)> {
-    rec.picked(|e| match e {
-        Event::KeepZones {
-            skipped,
-            taken,
-            tested,
-        } => Some((*skipped, *taken, *tested)),
-        _ => None,
-    })
-}
-
 /// The rows [`keep_zones`] saw, summed over its passes.
 fn keep_zone_rows(rec: &Recorder) -> (u64, u64, u64) {
     keep_zones(rec).into_iter().fold((0, 0, 0), |sum, pass| {

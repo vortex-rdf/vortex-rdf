@@ -45,24 +45,46 @@ impl Keep {
 }
 
 /// The zone checks of `keep` against `zones`, its column's zone map, for a
-/// pass over `rows` selected rows: `None` without a zone map, or for a pass
-/// of no more than a zone's rows, which no zone can narrow by much
-/// ([`asks_statistics`]); by the bounds alone with zones off
-/// ([`ZoneSet::bounds_only`]).
+/// pass over `rows` selected rows ([`keeps_zone_set`] of the one keep):
+/// `None` without a zone map, or for a pass of no more than a zone's rows,
+/// which no zone can narrow by much ([`asks_statistics`]); by the bounds
+/// alone with zones off ([`ZoneSet::bounds_only`]).
 pub(super) fn keep_zone_set(
     zones: Option<Arc<ColumnZones>>,
     keep: &Keep,
     rows: usize,
 ) -> Option<ZoneSet> {
+    keeps_zone_set([(keep, zones)], rows)
+}
+
+/// The zone checks of `keeps` passed together over `rows` rows, each keep
+/// beside its column's zone map (`None` for a column without one), bit `i`
+/// the `i`-th keep's: one set, in which a keep without a map leaves every
+/// zone unsettled, so no zone is taken whole while it waits. `None` where
+/// no keep has a map, for a pass of no more than a zone's rows
+/// ([`asks_statistics`]), for more keeps than a set has bits, or for maps
+/// of different zones; by the bounds alone with zones off
+/// ([`ZoneSet::bounds_only`]).
+pub(in crate::store::query) fn keeps_zone_set<'k>(
+    keeps: impl IntoIterator<Item = (&'k Keep, Option<Arc<ColumnZones>>)>,
+    rows: usize,
+) -> Option<ZoneSet> {
     if !asks_statistics(rows) {
         return None;
     }
-    let check = ZoneCheck {
-        bit: 0,
-        codes: keep.zone_codes(),
-        zones: zones?,
-    };
-    let set = ZoneSet::new(vec![check], 0)?;
+    let (mut checks, mut unzoned) = (Vec::new(), 0);
+    for (i, (keep, zones)) in keeps.into_iter().enumerate() {
+        let bit = u32::try_from(i).ok().filter(|&bit| bit < u32::BITS)?;
+        match zones {
+            Some(zones) => checks.push(ZoneCheck {
+                bit,
+                codes: keep.zone_codes(),
+                zones,
+            }),
+            None => unzoned |= 1 << bit,
+        }
+    }
+    let set = ZoneSet::new(checks, unzoned)?;
     Some(match zones_enabled() {
         true => set,
         false => set.bounds_only(),
@@ -250,7 +272,54 @@ fn rows(selection: &RowSelection, base_len: usize) -> impl Iterator<Item = RowId
 
 #[cfg(test)]
 mod tests {
+    use vortex_buffer::Buffer;
+
     use super::*;
+    use crate::zone_stats::zone_map::ZONE_ROWS;
+    use crate::zone_stats::zone_set::ZoneClass;
+
+    /// A zone map of three full zones of these bounds.
+    fn map(bounds: [(u64, u64); 3]) -> Option<Arc<ColumnZones>> {
+        let mins = bounds.iter().map(|bound| bound.0).collect();
+        let maxes = bounds.iter().map(|bound| bound.1).collect();
+        let zones = ColumnZones::from_bounds(mins, maxes, ZONE_ROWS as u64, 3 * ZONE_ROWS as u64);
+        Some(Arc::new(zones.unwrap()))
+    }
+
+    /// Several keeps' checks are one set, bit `i` the `i`-th keep's: a
+    /// zone none of them rules out is all only where every keep's map holds
+    /// only its codes, and a keep without a map is unsettled in every zone,
+    /// so then no zone is all. No map, or a pass of no more than a zone's
+    /// rows, asks no set.
+    #[test]
+    fn several_keeps_check_as_one_set() {
+        let rows = 3 * ZONE_ROWS;
+        let (s, g) = (Keep::Range(10, 20), Keep::Set(Buffer::from(vec![7])));
+        let s_map = || map([(10, 19), (0, 5), (10, 19)]);
+        let g_map = || map([(7, 7), (7, 7), (1, 9)]);
+        let classes = |set: ZoneSet| (0..3).map(|zone| set.class(zone)).collect::<Vec<_>>();
+        let both = keeps_zone_set([(&s, s_map()), (&g, g_map())], rows).unwrap();
+        assert_eq!(
+            classes(both),
+            [
+                ZoneClass::All,
+                ZoneClass::None,
+                ZoneClass::Mixed { unsettled: 1 << 1 }
+            ]
+        );
+        let unzoned = keeps_zone_set([(&s, s_map()), (&g, None)], rows).unwrap();
+        assert_eq!(
+            classes(unzoned),
+            [
+                ZoneClass::Mixed { unsettled: 1 << 1 },
+                ZoneClass::None,
+                ZoneClass::Mixed { unsettled: 1 << 1 }
+            ]
+        );
+        assert!(keeps_zone_set([(&s, None), (&g, None)], rows).is_none());
+        assert!(keeps_zone_set([(&s, s_map())], ZONE_ROWS).is_none());
+        assert!(keep_zone_set(s_map(), &s, rows).is_some());
+    }
 
     /// Two disjoint selections merge in base order, whatever their shapes;
     /// an empty one leaves the other as it is.
