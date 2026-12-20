@@ -146,22 +146,50 @@ fn run_split_rows(range: &Range<u64>, workers: u64) -> usize {
         .max(SERVE_SPLIT_MIN_ROWS) as usize
 }
 
-/// The span of a run's rows at the child rows `positions` (ascending), each
-/// beside its rid: the range they cover when contiguous in the child, else
-/// the rows kept, each beside its base row id, built in one pass.
-fn run_span(positions: &[u64], rids: &[u64]) -> ServedSpan {
-    match (positions.first(), positions.last()) {
-        (Some(&first), Some(&last)) if last - first + 1 == positions.len() as u64 => {
+/// A run's rows as reads of its bound found them, read by read: each read's
+/// child rows (ascending, past the read before's) beside their rids. The
+/// reads keep their buffers until the run's span is built from them, once
+/// ([`run_span`]).
+type FoundRows = [(Buffer<u64>, Buffer<u64>)];
+
+/// The span of the first `limit` rows `found` holds, in order: the range
+/// they cover when contiguous in the child, else the rows kept, each beside
+/// its base row id, copied once into buffers of their number.
+fn run_span(found: &FoundRows, limit: usize) -> ServedSpan {
+    let len = found
+        .iter()
+        .map(|(positions, _)| positions.len())
+        .sum::<usize>()
+        .min(limit);
+    let last = len.checked_sub(1).and_then(|last| position_at(found, last));
+    match (position_at(found, 0), last) {
+        (Some(first), Some(last)) if last - first + 1 == len as u64 => {
             ServedSpan::Range(first..last + 1)
         }
         _ => {
-            let rows = positions
-                .iter()
-                .copied()
-                .zip(rids.iter().map(|&rid| base_row(rid)));
-            ServedSpan::Kept(Arc::new(ServedRows::collect(rows, positions.len(), Some)))
+            let (mut positions, mut rids) = (Vec::with_capacity(len), Vec::with_capacity(len));
+            for (read_positions, read_rids) in found {
+                let take = read_positions.len().min(len - positions.len());
+                positions.extend_from_slice(&read_positions[..take]);
+                rids.extend(read_rids[..take].iter().map(|&rid| base_row(rid)));
+            }
+            ServedSpan::Kept(Arc::new(ServedRows {
+                positions: positions.into(),
+                rids: rids.into(),
+            }))
         }
     }
+}
+
+/// The child row of row `at` among the rows `found` holds, in order.
+fn position_at(found: &FoundRows, mut at: usize) -> Option<u64> {
+    for (positions, _) in found {
+        match positions.get(at) {
+            Some(&position) => return Some(position),
+            None => at -= positions.len(),
+        }
+    }
+    None
 }
 
 impl FileServePlan {
@@ -296,22 +324,22 @@ impl FileServePlan {
             return Ok(None);
         }
         let bound = self.run_bound();
-        let (mut positions, mut rids) = (Vec::new(), Vec::new());
+        let (mut found, mut rows) = (Vec::new(), 0);
         for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
             observe!(ServedRunPiece(piece.clone()));
-            let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
-            positions.extend_from_slice(&found);
-            rids.extend_from_slice(&found_rids);
+            let read = self.run_rows_in(piece.clone()).await?;
+            rows += read.0.len();
+            found.push(read);
             if piece.end == bound.end {
                 observe!(ServedRunLocated);
                 let span = self
                     .cells
                     .located
-                    .get_or_init(|| run_span(&positions, &rids));
+                    .get_or_init(|| run_span(&found, usize::MAX));
                 return Ok(span.window(0, limit));
             }
-            if positions.len() >= limit {
-                return Ok(Some(run_span(&positions[..limit], &rids[..limit])));
+            if rows >= limit {
+                return Ok(Some(run_span(&found, limit)));
             }
         }
         Ok(None)
@@ -365,11 +393,11 @@ impl FileServePlan {
             return Ok(span);
         }
         observe!(ServedRunLocated);
-        let (positions, rids) = self.run_rows_in(self.run_bound()).await?;
+        let found = [self.run_rows_in(self.run_bound()).await?];
         Ok(self
             .cells
             .located
-            .get_or_init(|| run_span(&positions, &rids))
+            .get_or_init(|| run_span(&found, usize::MAX))
             .clone())
     }
 
@@ -803,6 +831,49 @@ impl FileServePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run found in pieces spans the range of child rows its rows cover
+    /// where they are contiguous across the pieces (an empty piece among
+    /// them), and is kept rows otherwise, each beside its base row id; a
+    /// limit takes the run's first rows, cutting the piece it ends in.
+    #[test]
+    fn a_run_found_in_pieces_spans_its_rows() {
+        let piece = |positions: &[u64], rids: &[u64]| {
+            (
+                Buffer::from(positions.to_vec()),
+                Buffer::from(rids.to_vec()),
+            )
+        };
+        let range = |span: ServedSpan| match span {
+            ServedSpan::Range(rows) => rows,
+            _ => panic!("a contiguous run is a range"),
+        };
+        let kept = |span: ServedSpan| match span {
+            ServedSpan::Kept(rows) => (rows.positions.to_vec(), rows.rids.to_vec()),
+            _ => panic!("a scattered run is kept rows"),
+        };
+        let contiguous = [
+            piece(&[5, 6], &[50, 60]),
+            piece(&[], &[]),
+            piece(&[7, 8, 9], &[70, 80, 90]),
+        ];
+        assert_eq!(range(run_span(&contiguous, usize::MAX)), 5..10);
+        assert_eq!(range(run_span(&contiguous, 3)), 5..8);
+        let scattered = [piece(&[5, 7], &[50, 70]), piece(&[9, 12], &[90, 120])];
+        let rows = |positions: &[u64], rids: &[u64]| {
+            let rids = rids.iter().map(|&rid| base_row(rid)).collect();
+            (positions.to_vec(), rids)
+        };
+        assert_eq!(
+            kept(run_span(&scattered, usize::MAX)),
+            rows(&[5, 7, 9, 12], &[50, 70, 90, 120])
+        );
+        assert_eq!(
+            kept(run_span(&scattered, 3)),
+            rows(&[5, 7, 9], &[50, 70, 90])
+        );
+        assert_eq!(kept(run_span(&[], usize::MAX)), rows(&[], &[]));
+    }
 
     #[test]
     fn run_split_rows_floor_and_arithmetic() {

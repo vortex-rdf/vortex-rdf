@@ -185,7 +185,7 @@ impl FileServePlan {
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
         let bound = self.run_bound();
-        let (mut run_positions, mut run_rids) = (Vec::new(), Vec::new());
+        let mut run = Vec::new();
         let mut pass = ReachingRows::new(admits, reach, 0);
         for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
             observe!(ServedRunPiece(piece.clone()));
@@ -196,13 +196,12 @@ impl FileServePlan {
                     (found[k], base_row(found_rids[k]))
                 });
             }
-            run_positions.extend_from_slice(&found);
-            run_rids.extend_from_slice(&found_rids);
+            run.push((found, found_rids));
             if piece.end == bound.end {
                 observe!(ServedRunLocated);
                 self.cells
                     .located
-                    .get_or_init(|| run_span(&run_positions, &run_rids));
+                    .get_or_init(|| run_span(&run, usize::MAX));
                 break;
             }
             if pass.reached() {
