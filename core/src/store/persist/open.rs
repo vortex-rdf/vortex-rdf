@@ -206,12 +206,13 @@ impl ComponentRoster {
     }
 }
 
-/// The zone maps of a store file's index children's code columns, by
-/// component name, as an in-memory component keeps them
-/// ([`QuadZones::read`] of each child's table): read concurrently, each from
-/// its columns' zone tables through `source`. A column whose zone table is
-/// missing or shaped otherwise has no map; one that fails to decode fails
-/// the open, as the quad child's does.
+/// The zone maps of a store file's index children, by component name, as
+/// an in-memory component keeps them ([`QuadZones::read`] of each child's
+/// table): its code columns' and, under a string layout, its graph
+/// column's, read concurrently, each from its columns' zone tables through
+/// `source`. A column whose zone table is missing or shaped otherwise has
+/// no map; one that fails to decode fails the open, as the quad child's
+/// does.
 #[cfg(feature = "file-io")]
 async fn component_zones(
     file: &NativeStoreFile,
@@ -366,7 +367,7 @@ impl VortexRdfStore {
     /// into an in-memory base, the dictionary child is lifted resident, and
     /// the index children become in-memory components adopted *un-executed*
     /// (buffer-backed) and canonicalized on their first use, so a load pays
-    /// only its code columns' zone tables for an index it never queries.
+    /// only an index's zone tables for an index it never queries.
     ///
     /// The subject binary-search stamp is restored from the file's own
     /// provenance, never assumed: only when the root metadata records a
@@ -416,10 +417,11 @@ impl VortexRdfStore {
             ))),
             None => None,
         };
-        // Adopted by reader, nothing read but the code columns' zone tables:
-        // the child's scan and canonicalization wait for the component's
-        // first use (an index probe, serialization). Sound because each
-        // reader sits over the buffer the file was opened from (see
+        // Adopted by reader, nothing read but the zone tables of its code
+        // columns and, under a string layout, of its graph column: the
+        // child's scan and canonicalization wait for the component's first
+        // use (an index probe, serialization). Sound because each reader
+        // sits over the buffer the file was opened from (see
         // `adopt_component`).
         let source = file.segment_source();
         let mut components = Vec::with_capacity(roster.index_children.len());

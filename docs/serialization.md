@@ -839,7 +839,7 @@ The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L96)
 it keeps each integer child's existing encoding wherever a probe binds it and
 decodes only the ones that decline. Its zone maps are the file's own zone
 tables, the graph column's recorded graphs included, read at open
-([`QuadZones::read`](../core/src/zone_stats/quad_zones.rs#L139)), as `from_bytes` reads
+([`QuadZones::read`](../core/src/zone_stats/quad_zones.rs#L142)), as `from_bytes` reads
 them (under the string layouts, each string column's and the typed
 object's kind's, a column written as one constant mapped from its one
 segment), its components' the zone tables of their children's code columns
