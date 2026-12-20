@@ -30,10 +30,15 @@
 //!    reaches ([`served_passed`](VortexRdfStore::served_passed)), a run
 //!    whose graph check has not run walked a part of its matches at a time
 //!    and a file run not yet located found in growing pieces of its bound;
-//!    any other read tests every row ([`Served::admitted`]). A subject set
-//!    kept behind it waits too (3 would read it in base order), and in
-//!    memory a column no probe of the component reads is kept when called,
-//!    as an unserved view's keep is.
+//!    any other read tests every row ([`Served::admitted`]). The pass
+//!    classes the rows by the zones of the index rows they lie in, against
+//!    the index's zone maps ([`Served::keep_zones`]): it skips a zone holding
+//!    none of the kept codes and keeps a zone holding only kept codes
+//!    untested; a bounded pass classes none of a first piece of its rows,
+//!    and a run whose graph check or location is pending none at all. A
+//!    subject set kept behind it waits too (3 would read it in base order),
+//!    and in memory a column no probe of the component reads is kept when
+//!    called, as an unserved view's keep is.
 //!
 //! The rules that weigh a lookup against the pass are with every other
 //! keep's, in `query/keep/cost.rs`.
@@ -77,7 +82,12 @@ impl VortexRdfStore {
             return Ok(Some(self.empty_view()));
         }
         let test = keep.test(span.len());
-        let Some(kept) = served.admitted(column, |code| test.admits(code)).await? else {
+        let zones = served.keep_zones(&[(column, keep)], span.len()).await?;
+        // The test is moved into the closure, not borrowed: a pass then
+        // reads its bounds one load away at every row, rather than
+        // behind a reference it reloads there.
+        let admits = move |code| test.admits(code);
+        let Some(kept) = served.admitted(column, zones.as_ref(), admits).await? else {
             return Ok(None);
         };
         observe!(ServedKeepPass(span.len()));
@@ -175,7 +185,6 @@ impl VortexRdfStore {
         let t = debug::timer();
         let rows = served.rows_at_most();
         let mut tests: Vec<KeepTest> = passes.iter().map(|(_, keep)| keep.test(rows)).collect();
-        let columns: Vec<&'static str> = passes.iter().map(|(column, _)| column.name()).collect();
         // The first keep's test is held in the closure itself, the others
         // in the vector: the pass tests the first keep's column at every row
         // it reads, in a loop that reads a test the closure holds once, and
@@ -185,12 +194,13 @@ impl VortexRdfStore {
             Some(test) if i == 0 => test.admits(code),
             _ => tests[i - 1].admits(code),
         };
-        let Some((kept, tested)) = served.admitted_reaching(&columns, admits, reach).await? else {
+        let Some((kept, tested)) = served.admitted_reaching(passes, admits, reach).await? else {
             return Ok(None);
         };
         debug::step!(
             t,
-            "[keep] {columns:?} passed in the index's order until {} of {tested} rows were kept",
+            "[keep] {:?} passed in the index's order until {} of {tested} rows were kept",
+            passes.iter().map(|(column, _)| column).collect::<Vec<_>>(),
             kept.len()
         );
         observe!(ServedKeepReached {

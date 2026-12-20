@@ -25,13 +25,17 @@ use crate::store::array::batch_ranges;
 use crate::store::array::bool_array_to_mask;
 #[cfg(feature = "file-io")]
 use crate::store::indexes::FileServePlan;
+#[cfg(feature = "file-io")]
+use crate::store::indexes::StoreTable;
 use crate::store::indexes::{InMemoryServePlan, ServedKeys, ServedRows, ServedSpan};
 use crate::store::layouts::{PatternCodes, QuadPattern};
-use crate::store::query::keep::SortedColumn;
-use crate::store::scan::residual::mask_for;
+use crate::store::query::keep::{Keep, SortedColumn, keeps_zone_set};
+use crate::store::scan::residual::{asks_statistics, mask_for};
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, QuadsSource, VortexRdfStore};
+use crate::zone_stats::zone_map::ColumnZones;
+use crate::zone_stats::zone_set::ZoneSet;
 
 /// A served view's plan beside its base: what every narrowing of the view
 /// reads and builds through.
@@ -183,49 +187,101 @@ impl<'a> Served<'a> {
         }
     }
 
+    /// The zone checks of `keeps` (each beside its column) passed together
+    /// over `rows` of the view's rows, against the index's zone maps
+    /// ([`keeps_zone_set`]): the component's in memory, the child's on file,
+    /// read on first use and concurrently. `None` for a pass no zone can
+    /// narrow by much ([`asks_statistics`]), which reads no map, and where
+    /// no keep's column has one.
+    async fn keep_zones(
+        &self,
+        keeps: &[(QuadColumn, &Keep)],
+        rows: usize,
+    ) -> Result<Option<ZoneSet>> {
+        if !asks_statistics(rows) {
+            return Ok(None);
+        }
+        let maps = keeps.iter().map(|&(column, _)| self.column_zones(column));
+        let maps = futures::future::try_join_all(maps).await?;
+        let zoned = keeps.iter().map(|&(_, keep)| keep).zip(maps);
+        Ok(keeps_zone_set(zoned, rows))
+    }
+
+    /// The zone map of the index's `column`: the component's in memory, the
+    /// child's on file, read on first use. `None` for a column without one.
+    async fn column_zones(&self, column: QuadColumn) -> Result<Option<Arc<ColumnZones>>> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => Ok(plan.column_zones(column)),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => match StoreTable::of_component(plan.component()) {
+                Some(table) => base.file.zone_maps().get(table, column.index()).await,
+                None => Ok(None),
+            },
+        }
+    }
+
     /// The view's rows whose `column` code `admits`, in the index's
-    /// order: what a keep keeps. In memory the component's column is read
-    /// through its probe a piece of the rows at a time, and the ids of the
-    /// rows kept alone ([`rows_admitted`](InMemoryServePlan::rows_admitted));
-    /// on file the column is read over the range, or at the kept rows.
-    /// `None` for an in-memory column no probe reads.
+    /// order: what a keep keeps, its rows cut by `zones`, the keep's zone
+    /// checks (see [`keep_zones`](Self::keep_zones)). In memory the
+    /// component's column is read through its probe a piece of the rows at
+    /// a time, and the ids of the rows kept alone
+    /// ([`rows_admitted`](InMemoryServePlan::rows_admitted)); on file the
+    /// column is read over the rows, or at the kept rows
+    /// ([`kept_rows`](FileServePlan::kept_rows)). `None` for an in-memory
+    /// column no probe reads.
     async fn admitted(
         &self,
         column: QuadColumn,
+        zones: Option<&ZoneSet>,
         admits: impl Fn(TermCode) -> bool,
     ) -> Result<Option<ServedRows>> {
         match &self.backend {
-            Backend::Memory { plan, .. } => plan.rows_admitted(column.name(), admits),
+            Backend::Memory { plan, .. } => plan.rows_admitted(column.name(), zones, admits),
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => plan
-                .kept_rows(&base.file, column.name(), admits)
+                .kept_rows(&base.file, column.name(), zones, admits)
                 .await
                 .map(Some),
         }
     }
 
-    /// The first `reach` of the view's rows whose code in every one of
-    /// `columns` is admitted (`admits` takes the column's index among them
-    /// and the code), in the index's order, beside how many rows were
-    /// tested: in memory a piece of the rows at a time through the
+    /// The first `reach` of the view's rows whose code in the column of
+    /// every one of `passes` is admitted (`admits` takes the keep's index
+    /// among them and the code), in the index's order, beside how many rows
+    /// were tested: in memory a piece of the rows at a time through the
     /// component's probes, as
     /// [`rows_admitted_reaching`](InMemoryServePlan::rows_admitted_reaching)
     /// tests them; on file the run's rows in growing pieces
-    /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching)). `None`
-    /// for an in-memory column no probe reads.
+    /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching)). Past the
+    /// first piece the keeps' zone checks over the most rows the view may
+    /// hold cut the rows ([`keep_zones`](Self::keep_zones)), built then, so
+    /// a read the first piece answers builds none and reads no zone map.
+    /// `None` for an in-memory column no probe reads.
     async fn admitted_reaching(
         &self,
-        columns: &[&'static str],
+        passes: &[(QuadColumn, &Keep)],
         admits: impl Fn(usize, TermCode) -> bool,
         reach: usize,
     ) -> Result<Option<(ServedRows, usize)>> {
+        let columns: Vec<&'static str> = passes.iter().map(|(column, _)| column.name()).collect();
+        let rows = self.rows_at_most();
         match &self.backend {
-            Backend::Memory { plan, .. } => plan.rows_admitted_reaching(columns, admits, reach),
+            Backend::Memory { plan, .. } => {
+                let zones = || {
+                    let maps = passes
+                        .iter()
+                        .map(|&(column, keep)| (keep, plan.column_zones(column)));
+                    keeps_zone_set(maps, rows)
+                };
+                plan.rows_admitted_reaching(&columns, zones, admits, reach)
+            }
             #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => plan
-                .kept_rows_reaching(&base.file, columns, admits, reach)
-                .await
-                .map(Some),
+            Backend::File { base, plan } => {
+                let zones = self.keep_zones(passes, rows);
+                (plan.kept_rows_reaching(&base.file, &columns, zones, admits, reach))
+                    .await
+                    .map(Some)
+            }
         }
     }
 

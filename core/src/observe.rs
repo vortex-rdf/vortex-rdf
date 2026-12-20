@@ -188,9 +188,13 @@ pub(crate) enum Event {
     /// An in-memory keep's pass over this many selected rows, handed them as
     /// an id list (`listed`) or as a run of rows.
     KeepPassed { rows: usize, listed: bool },
-    /// An in-memory keep's pass classed its selected rows by its column's
-    /// zones: this many in zones holding none of its codes skipped, in zones
-    /// holding only its codes taken untested, and the rest tested.
+    /// A keep's pass classed its rows by its column's zones (an in-memory
+    /// view's selected rows, or a served view's index rows, the keeps a
+    /// bounded pass tests together classed together): this many in zones
+    /// holding none of its codes skipped, in zones holding only its codes
+    /// taken untested, and the rest tested, up to where a bounded pass
+    /// stopped. A served view's bounded pass tests its first piece whole,
+    /// uncounted here.
     KeepZones {
         skipped: u64,
         taken: u64,
@@ -217,8 +221,9 @@ pub(crate) enum Event {
     /// ids are unread): this many base rows of the kept subjects and the
     /// view's predicate located, in every graph.
     SubjectsLocated(usize),
-    /// A served view's keep that tested every row the view covers, this
-    /// many.
+    /// A served view's keep that passed every row the view covers, this
+    /// many: each tested, or skipped or taken by its zone
+    /// ([`KeepZones`](Self::KeepZones)).
     ServedKeepPass(usize),
     /// An in-memory served keep's pass read this many of the view's rows'
     /// codes at once off the index component, through the kept column's
@@ -306,9 +311,9 @@ pub(crate) enum Event {
     /// run's rows of a mixed zone counted on the checked column's encoding,
     /// this many rows.
     ZoneCounted(u64),
-    /// A located run's, an in-memory residual's or a checked in-memory index
-    /// run's mixed zone of this many rows counted from the checked column's
-    /// recorded values, unread.
+    /// A located run's, an in-memory residual's, a checked in-memory index
+    /// run's or a file filter's count's mixed zone of this many rows counted
+    /// from the checked column's recorded values, unread.
     ZoneRecorded(u64),
     /// A reference run read its child's own `g` at this many positions.
     ReferenceGraphRead(u64),

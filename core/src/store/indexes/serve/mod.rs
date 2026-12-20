@@ -49,6 +49,7 @@ use crate::store::view::selection::{point_sized, window_rows};
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
+mod zones;
 
 #[cfg(feature = "file-io")]
 pub(crate) use file::{FileServePlan, PlanRead};

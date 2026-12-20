@@ -56,8 +56,8 @@ use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZonePart, ZoneSet};
 
 /// Whether a residual over a selection of `rows` rows asks the statistics
 /// before it compares: past one zone's rows, as below them the compare
-/// costs less than the statistics' answer. A file filter's every-row step
-/// takes the same gate.
+/// costs less than the statistics' answer. A file filter of a string
+/// layout's terms takes the same gate.
 pub(crate) fn asks_statistics(rows: usize) -> bool {
     rows > ZONE_ROWS
 }

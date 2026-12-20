@@ -7,6 +7,8 @@
 //! the pushed-down filters, `file_scans` drives row scans and maps a
 //! [`RowSelection`] onto vortex's scan knobs, `file_filter` evaluates a
 //! filter split by split and computes statistics-only pruning envelopes,
+//! `file_zones` holds the zone steps of a filter of code equalities (the
+//! zones a split takes unread, the zone-aligned ranges a count evaluates),
 //! `file_keeps` passes keeps over a selection's splits, evaluating a
 //! pending filter in each,
 //! `subject_runs` locates runs of the sorted subject column, `read_plan`
@@ -32,6 +34,8 @@ pub(crate) mod file_keeps;
 pub(crate) mod file_reads;
 #[cfg(feature = "file-io")]
 pub(crate) mod file_scans;
+#[cfg(feature = "file-io")]
+pub(crate) mod file_zones;
 pub(crate) mod gather;
 pub(crate) mod pieces;
 #[cfg(feature = "file-io")]

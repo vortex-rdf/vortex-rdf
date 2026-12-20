@@ -60,7 +60,7 @@ pub(crate) struct KeptColumn {
 /// splits it took. The tests run on the values, never as
 /// expressions bound into the file's readers. The splits answer in file order,
 /// their evaluations spawned onto the runtime's workers from two up, as
-/// [`map_filter_splits`](super::file_filter::map_filter_splits) spawns its own,
+/// [`count_matching_rows`](super::file_filter::count_matching_rows) spawns its own,
 /// [`split_window`] in flight. Without a reach every split is evaluated. With
 /// one, the pass stops at the split that brings the kept rows to `reach`, as
 /// the early-exit fold
@@ -90,10 +90,8 @@ pub(crate) async fn kept_file_rows(
     } else {
         ranges
     };
-    let starts = split_starts(&mask_selection, ranges);
-    let rows = starts.iter().map(|(start, _)| start.true_count()).sum();
     let filter = filter
-        .map(|filter| SplitFilter::new(file, filter, rows))
+        .map(|filter| SplitFilter::new(file, filter, selection))
         .transpose()?;
     let reader = file.layout_reader()?;
     // Each tested column's projection, bound once for every split.
@@ -109,6 +107,7 @@ pub(crate) async fn kept_file_rows(
         })
         .collect::<Result<Vec<_>>>()?;
     let projections = Arc::new(projections);
+    let starts = split_starts(&mask_selection, ranges);
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, tests.len());
     let spawn = ScanDriver::for_filter_evaluation(starts.len()) == ScanDriver::Spawned;

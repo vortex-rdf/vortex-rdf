@@ -465,10 +465,11 @@ async fn long_flat_string_columns_are_left_unread() {
     assert_eq!(rec.count(&Event::ZoneMapRead), 0, "no zone map read");
 }
 
-/// A read whose rows to evaluate fit in one zone asks no zone, as an
-/// in-memory residual's selection does: `(s00007 ? ? ?)` on a Default and a
-/// Dictionary file, narrowed to the one zone the subject's statistics
-/// allow, reads no zone map and takes no zone whole.
+/// A read of terms whose rows to evaluate fit in one zone asks no zone, as
+/// an in-memory residual's selection does: `(s00007 ? ? ?)` on a Default
+/// file, narrowed to the one zone the subject's statistics allow, reads no
+/// zone map and takes no zone whole, as on a Dictionary file, whose subject
+/// probe locates the subject's rows.
 #[tokio::test]
 async fn point_reads_ask_no_every_row_zones() {
     for layout in [LayoutStrategy::Default, LayoutStrategy::Dictionary] {
