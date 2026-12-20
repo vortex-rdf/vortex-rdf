@@ -94,11 +94,12 @@ pub(crate) enum LazyRowIds {
         ascending: bool,
         sorted: Arc<OnceLock<Buffer<RowId>>>,
     },
-    /// File-backed: runs of an index child's rows a narrowing of a served
-    /// view kept (several, or one past the point-read cap), their rids read
-    /// on first need at those rows alone ([`read_located_runs_rids`]) and
-    /// kept in `sorted` for every clone; their count is known up front, so
-    /// a count reads none of them.
+    /// File-backed: runs of an index child's rows, ascending, that a
+    /// narrowing of a served view kept (several, or one past the point-read
+    /// cap) or that a reference child's own `g` narrowed a located run to
+    /// (several); their rids read on first need at those rows alone
+    /// ([`read_located_runs_rids`]) and kept in `sorted` for every clone;
+    /// their count is known up front, so a count reads none of them.
     #[cfg(feature = "file-io")]
     LocatedRuns {
         file: Arc<NativeStoreFile>,

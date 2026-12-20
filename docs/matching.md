@@ -872,10 +872,12 @@ read touches one zone rather than the file.
   zone-map pruning collapses the filter to, or the selection the view arrived
   with. An index's ids stay **`Pending`** — never computed — when the serve
   plan below survives, because the plan answers reads without them, and when
-  they cover a located run with nothing residual on an otherwise
-  unrestricted view (a by-reference run), because the run's width is the
-  count, a window reads only its own rows and the first read that needs
-  every id reads them; in every other case they materialize here.
+  they cover a located run (or the runs of it a bound graph left,
+  [§8.3](#83-secondarybyreference--sorted-val-rid-pairs)) with nothing
+  residual on an otherwise unrestricted view (a by-reference run), because
+  the run's width is the count, a window reads only its own rows and the
+  first read that needs every id reads them; in every other case they
+  materialize here.
 - **Serve plan** — kept only when this match is the view's sole restriction: no
   filter carried in, the incoming selection was `All`, and stage 1 found no
   subject range. The plan reads a contiguous run of the index's own columns,
@@ -946,7 +948,7 @@ comparator makes the second column sorted inside each lead run). It returns:
   re-sorted only on demand) and **always a serve plan** over the matched run.
 
 **On file:** locates the run by binary-searching the child's cached chunk probes
-([`locate_component_run`](../core/src/store/indexes/file.rs#L39): lead,
+([`locate_component_run`](../core/src/store/indexes/file.rs#L46): lead,
 then a windowed second-key search), integers only. Then:
 
 | Located run | Row ids |
@@ -1005,7 +1007,7 @@ in the base without them
 ([§15.1](#151-keep--a-code-set-or-range-per-column)). Declines when the
 component is absent or probe-incompatible.
 
-**On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L39)
+**On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L46)
 binary-searches the value column's chunk probes (an integer probe required;
 every index child is sorted by its keys). A located run's ids are `Lazy`
 ([`read_located_rids`](../core/src/store/indexes/rid_reads.rs#L100)): a count
@@ -1015,6 +1017,19 @@ and a wider one a rid-only scan restricted to the range — neither pays filter
 evaluation. Anything the probes decline falls back to
 [`scan_index_row_ids`](../core/src/store/indexes/rid_reads.rs#L66), an eager
 pushed-down `val == probe` scan that answers whatever the order.
+
+A bound graph (`?P?G` or `??OG` over a file of several graphs) narrows the
+located run first, to the runs of its rows whose own `g` holds the graph
+([`resolve_located_run`](../core/src/store/indexes/file.rs#L198)): with zones
+on, over a run wider than a zone (8,192 rows), the child's zone map of `g`
+skips the zones that rule the graph out and takes those of it alone whole,
+and the rest of the run's `g` is read and compared. The graph is resolved
+with the key, so no base row's graph is compared, and the runs' ids stay
+`Lazy` as one run's do: a count adds their widths, a keep of a few subjects
+locates them in the base ([§15.1](#151-keep--a-code-set-or-range-per-column)),
+and a window reads only its own rows when one run is left, else every run's
+ids. No run left, or a graph the dictionary lacks, is `Empty`; a child
+written without `g` leaves the graph to stage 5.
 
 **Example.** For the running example `index:ref-o` holds
 `(1→1) (2→3) (5→0) (5→2)` and `index:ref-p` `(4→0) (4→2) (6→3) (7→1)` —
