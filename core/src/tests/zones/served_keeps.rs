@@ -377,3 +377,99 @@ async fn a_window_over_kept_rows_takes_a_zone_with_their_row_ids() {
         assert_eq!(reached(&rec), [(8_192, 10)], "{residency}");
     }
 }
+
+/// A fresh `(? link ? g{graph})` view of `store` kept by `keep`, served off
+/// `index:posg` with the graph checked inside the run (in memory) or
+/// filtered in it (on file): no read has run its check or located it yet.
+async fn fresh_link_kept(store: &VortexRdfStore, graph: usize, keep: &Keep) -> VortexRdfStore {
+    let view = store
+        .match_pattern(None, Some(&iri("link")), None, Some(&numbered_graph(graph)))
+        .await
+        .unwrap();
+    assert_eq!(served_component(&view), Some("index:posg"));
+    view.keep(QuadColumn::S, keep).await.unwrap()
+}
+
+/// A window or capped count of a run checked against its graph, a keep
+/// waiting on it, checks the run only as far as it reaches: `(? link ? g1)`
+/// on [`Graphs::Long`], `index:posg`'s rows 0..40,000 with graph 1 the first
+/// half, so zones 0 and 1 hold graph 1 alone and the walk's first part, zone
+/// 0, is taken as one run of positions in memory, and on file the first
+/// pieces are taken whole. The keep, a range of subjects holding `hub`, is
+/// passed. Each read is of a fresh view, whose check no earlier read ran,
+/// and holds the rows of a brute force over the base at its positions, in
+/// the index's order.
+#[tokio::test]
+async fn windows_of_a_kept_graph_checked_run_take_its_parts_of_the_graph_whole() {
+    let _zones = ForcedZones::set(true);
+    let (_dir, stores) = copy_stores(Graphs::Long).await;
+    for (residency, store) in &stores {
+        let link = code_of(store, "<http://example.org/link>").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let hub = code_of(store, "<http://example.org/hub>").await;
+        let keep = Keep::range(hub..hub + 1);
+        let mut want: Vec<[TermCode; 4]> = row_list(store)
+            .await
+            .into_iter()
+            .filter(|r| r[1] == link && r[3] == g1 && keep.admits(r[0]))
+            .collect();
+        want.sort_unstable_by_key(|r| (r[2], r[0], r[3]));
+        assert_eq!(want.len(), RUN / 2, "{residency}");
+        for (offset, limit) in [(0, 10), (4_000, 64), (RUN / 2 - 10, 64)] {
+            let window = fresh_link_kept(store, 1, &keep)
+                .await
+                .window(offset, limit)
+                .await
+                .unwrap();
+            let end = (offset + limit).min(want.len());
+            assert_eq!(
+                row_list(&window).await,
+                want[offset..end],
+                "{residency}: window ({offset}, {limit})"
+            );
+        }
+        let capped = fresh_link_kept(store, 1, &keep)
+            .await
+            .size_capped(100)
+            .await;
+        assert_eq!(capped.unwrap(), 100, "{residency}");
+    }
+}
+
+/// A window of a run filtered against its graph on file, a keep waiting on
+/// it, steps over the pieces of the run's bound that hold no row of the
+/// graph: `(? link ? g2)` on [`Graphs::Long`], whose rows are the second
+/// half of `index:posg`'s rows 0..40,000, so the walk's first piece finds
+/// none of them and tests nothing. Each read is of a fresh view, whose run
+/// no earlier read checked or located, and holds the rows of a brute force
+/// over the base, in the index's order.
+#[tokio::test]
+async fn windows_of_a_kept_run_step_over_pieces_without_its_graph() {
+    let _zones = ForcedZones::set(true);
+    let (_dir, stores) = copy_stores(Graphs::Long).await;
+    for (residency, store) in &stores {
+        let link = code_of(store, "<http://example.org/link>").await;
+        let g2 = code_of(store, "<http://example.org/g2>").await;
+        let hub = code_of(store, "<http://example.org/hub>").await;
+        let keep = Keep::range(hub..hub + 1);
+        let mut want: Vec<[TermCode; 4]> = row_list(store)
+            .await
+            .into_iter()
+            .filter(|r| r[1] == link && r[3] == g2 && keep.admits(r[0]))
+            .collect();
+        want.sort_unstable_by_key(|r| (r[2], r[0], r[3]));
+        assert_eq!(want.len(), RUN / 2, "{residency}");
+        for (offset, limit) in [(0, 10), (3_000, 64)] {
+            let window = fresh_link_kept(store, 2, &keep)
+                .await
+                .window(offset, limit)
+                .await
+                .unwrap();
+            assert_eq!(
+                row_list(&window).await,
+                want[offset..offset + limit],
+                "{residency}: window ({offset}, {limit})"
+            );
+        }
+    }
+}

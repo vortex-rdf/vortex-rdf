@@ -24,24 +24,23 @@
 //!    view (a window, partition, keep or chained match) passes (4), since
 //!    the rows it covers are a part of the run the base does not know.
 //! 4. Any other keep, and a set too large for its lookups to cost less than
-//!    the pass ([`cheaper_than_pass`]), tests the rows the view covers in
-//!    the index's order. It waits on the view (`query/keep/pending.rs`): a
-//!    window or capped count tests them only until it has kept the rows it
-//!    reaches ([`served_passed`](VortexRdfStore::served_passed)), a run
-//!    whose graph check has not run walked a part of its matches at a time
-//!    and a file run not yet located found in growing pieces of its bound;
-//!    any other read tests every row ([`Served::admitted`]). The pass
-//!    classes the rows by the zones of the index rows they lie in, against
-//!    the index's zone maps ([`Served::keep_zones`]): it skips a zone holding
-//!    none of the kept codes and keeps a zone holding only kept codes
-//!    untested; a bounded pass classes none of a first piece of its rows,
-//!    and a run whose graph check or location is pending none at all. A
-//!    subject set kept behind it waits too (3 would read it in base order),
-//!    and in memory a column no probe of the component reads is kept when
-//!    called, as an unserved view's keep is.
+//!    the pass ([`Question::ServedSearch`], [`Question::ServedLocate`]), tests
+//!    the rows the view covers in the index's order. It waits on the view
+//!    (`query/keep/pending.rs`): a window or capped count tests them only
+//!    until it has kept the rows it reaches
+//!    ([`served_passed`](VortexRdfStore::served_passed)), a run whose graph
+//!    check has not run walked a part of its matches at a time and a file run
+//!    not yet located found in growing pieces of its bound; any other read
+//!    tests every row ([`Served::admitted`]). The pass classes the rows by the
+//!    zones of the index rows they lie in, against the index's zone maps
+//!    ([`Served::keep_zones`]): it skips a zone holding none of the kept codes
+//!    and keeps a zone holding only kept codes untested; a bounded pass
+//!    classes none of a first piece of its rows, and a run whose graph check
+//!    or location is pending none at all. A subject set kept behind it waits
+//!    too (3 would read it in base order), and in memory a column no probe of
+//!    the component reads is kept when called, as an unserved view's keep is.
 //!
-//! The rules that weigh a lookup against the pass are with every other
-//! keep's, in `query/keep/cost.rs`.
+//! The keep planner (`query/planner`) weighs each lookup against the pass.
 
 use std::sync::Arc;
 
@@ -51,8 +50,8 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::{KeyRole, ServedSpan};
-use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
 use crate::store::query::keep::{Keep, KeepTest};
+use crate::store::query::planner::{Question, decide};
 use crate::store::schema::QuadColumn;
 
 impl VortexRdfStore {
@@ -135,12 +134,20 @@ impl VortexRdfStore {
             _ => None,
         };
         let may_look_up = match (sorted, keep) {
-            (true, Keep::Set(codes)) => cheaper_than_pass(codes.len(), SEARCHED_CODE_ROWS, at_most),
+            (true, Keep::Set(codes)) => decide(Question::ServedSearch {
+                codes: codes.len(),
+                rows: at_most,
+            })
+            .is_lookup(),
             (true, Keep::Range(..)) => true,
             (false, _) => subjects.is_some_and(|codes| {
                 locate
                     && !served.is_narrowed()
-                    && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, at_most)
+                    && decide(Question::ServedLocate {
+                        subjects: codes.len(),
+                        rows: at_most,
+                    })
+                    .is_lookup()
             }),
         };
         if !may_look_up {
@@ -156,7 +163,11 @@ impl VortexRdfStore {
                 return self.served_kept(&served, kept).map(Some);
             }
         } else if let Some(codes) = subjects
-            && cheaper_than_pass(codes.len(), LOCATED_CODE_ROWS, span.len())
+            && decide(Question::ServedLocate {
+                subjects: codes.len(),
+                rows: span.len(),
+            })
+            .is_lookup()
             && let Some(rows) = self
                 .quads
                 .backend
@@ -221,7 +232,7 @@ impl Served<'_> {
     /// then the view's rows inside them, no row id read
     /// ([`ServedSpan::in_runs`]).
     /// `None` declines to the pass: a set whose searches would not cost less
-    /// than testing the view's rows ([`cheaper_than_pass`]), or a column
+    /// than testing the view's rows ([`Question::ServedSearch`]), or a column
     /// without probes.
     async fn searched(
         &self,
@@ -230,7 +241,11 @@ impl Served<'_> {
         span: &ServedSpan,
     ) -> Result<Option<ServedSpan>> {
         if let Keep::Set(codes) = keep
-            && !cheaper_than_pass(codes.len(), SEARCHED_CODE_ROWS, span.len())
+            && !decide(Question::ServedSearch {
+                codes: codes.len(),
+                rows: span.len(),
+            })
+            .is_lookup()
         {
             return Ok(None);
         }

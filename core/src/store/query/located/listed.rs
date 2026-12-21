@@ -10,11 +10,11 @@
 //! of the keep would, in the same order. Listing costs a search a code and
 //! the rows the codes list, against the test's read of the kept slot at
 //! every row of the run, or as far as a window's last row, and is taken
-//! only where it costs less ([`listing_pays`]). That estimate takes the rows
-//! the codes list for rows of the run, so a window it leaves to test lists
-//! the rest of the run once the test has cost as much as the listing
-//! ([`LocatedRun::relisted`]): a set the run rarely holds costs a window
-//! about twice the cheaper way at most, not a read of every row.
+//! only where it costs less ([`Question::Listing`]). That estimate takes
+//! the rows the codes list for rows of the run, so a window it leaves to
+//! test lists the rest of the run once the test has cost as much as the
+//! listing ([`LocatedRun::relisted`]): a set the run rarely holds costs a
+//! window about twice the cheaper way at most, not a read of every row.
 
 use std::ops::Range;
 
@@ -30,7 +30,7 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::StoreTable;
 use crate::store::query::keep::Keep;
-use crate::store::query::keep::cost::{listing_pays, relisting_pays};
+use crate::store::query::planner::{Question, decide};
 use crate::store::schema::TermCode;
 
 /// A set keep a reference run tests that a window may still list
@@ -57,11 +57,11 @@ impl LocatedRun {
     /// set, on the other reference slot of a reference run, whose codes and
     /// the rows they list cost less than the run's test for a window
     /// reaching `reach` of its matches (`usize::MAX`: all of them;
-    /// [`listing_pays`]), weighed before any search and again after each,
-    /// and list at most a checked run's rows ([`gap_rows`]). The run is then
-    /// the rows listed, merged by row id ([`listed_run`]). The first set a
-    /// window passes up, where a read of every row would list it, is left
-    /// for the window to list once its test costs more ([`Relisting`]).
+    /// [`Question::Listing`]), weighed before any search and again after
+    /// each, and list at most a checked run's rows ([`gap_rows`]). The run
+    /// is then the rows listed, merged by row id ([`listed_run`]). The first
+    /// set a window passes up, where a read of every row would list it, is
+    /// left for the window to list once its test costs more ([`Relisting`]).
     pub(super) async fn listed(
         &mut self,
         store: &VortexRdfStore,
@@ -79,10 +79,28 @@ impl LocatedRun {
             let Keep::Set(codes) = set else {
                 continue;
             };
-            let now = listing_pays(codes.len(), 0, 0, rows, reach, first);
+            let now = decide(Question::Listing {
+                codes: codes.len(),
+                searched: 0,
+                listed: 0,
+                rows,
+                reach,
+                first,
+                gap_rows: gap_rows(),
+            })
+            .is_lookup();
             let later = reach != usize::MAX
                 && self.relisting.is_none()
-                && listing_pays(codes.len(), 0, 0, rows, usize::MAX, every);
+                && decide(Question::Listing {
+                    codes: codes.len(),
+                    searched: 0,
+                    listed: 0,
+                    rows,
+                    reach: usize::MAX,
+                    first: every,
+                    gap_rows: gap_rows(),
+                })
+                .is_lookup();
             if !now && !later {
                 continue;
             }
@@ -113,10 +131,10 @@ impl LocatedRun {
     /// from its row at `at` on: its codes searched once the test has cost
     /// more rows than their searches, then listed once it has cost more
     /// than the whole listing, each while it costs less than the rest of
-    /// the test ([`relisting_pays`]). The rows before `at` are the test's,
-    /// so a window, count or stream of the run goes on where it was, the
-    /// rows listed checked by id as [`listed`](Self::listed) checks them.
-    /// A search that shows the listing costs more than the rest of the
+    /// the test ([`Question::Relisting`]). The rows before `at` are the
+    /// test's, so a window, count or stream of the run goes on where it was,
+    /// the rows listed checked by id as [`listed`](Self::listed) checks
+    /// them. A search that shows the listing costs more than the rest of the
     /// test, or that a file chunk declines, leaves the run to its test.
     pub(super) async fn relisted(&mut self, at: u64) -> Result<bool> {
         match self.relisting {
@@ -139,7 +157,16 @@ impl LocatedRun {
         let codes = listing.codes.len();
         let searched = match listing.searched.take() {
             Some(searched) => searched,
-            None if !relisting_pays(codes, None, at, rows) => return Ok(false),
+            None if !decide(Question::Relisting {
+                codes,
+                listed: None,
+                tested: at,
+                rows,
+            })
+            .is_lookup() =>
+            {
+                return Ok(false);
+            }
             None => match searched_runs(listing, rows - at, usize::MAX, every).await? {
                 Some(searched) => searched,
                 None => {
@@ -149,7 +176,13 @@ impl LocatedRun {
             },
         };
         let (runs, listed) = listing.searched.insert(searched);
-        if !relisting_pays(codes, Some(*listed), at, rows) {
+        let relist = Question::Relisting {
+            codes,
+            listed: Some(*listed),
+            tested: at,
+            rows,
+        };
+        if !decide(relist).is_lookup() {
             return Ok(false);
         }
         let mut ids = listed_ids(&listing.index[1], runs, *listed).await?;
@@ -200,10 +233,10 @@ impl Relisting {
 /// The runs `listing`'s codes (ascending) hold in its index's `val`, each
 /// searched once, and the rows they list between them, for a run of `rows`
 /// rows whose test reads `first` rows at least and a window reaching
-/// `reach` of its matches: weighed after each search ([`listing_pays`]), so
-/// a long run ends the listing at its own search. `None` where the listing
-/// costs more than the run's test, lists more rows than a checked run reads
-/// ([`gap_rows`]), or a file chunk declines a search.
+/// `reach` of its matches: weighed after each search ([`Question::Listing`]),
+/// so a long run ends the listing at its own search. `None` where the
+/// listing costs more than the run's test, lists more rows than a checked
+/// run reads ([`gap_rows`]), or a file chunk declines a search.
 async fn searched_runs(
     listing: &Relisting,
     rows: u64,
@@ -221,7 +254,16 @@ async fn searched_runs(
             return Ok(None);
         };
         listed += run.end - run.start;
-        if listed > gap_rows() || !listing_pays(codes.len(), searched, listed, rows, reach, first) {
+        let list = Question::Listing {
+            codes: codes.len(),
+            searched,
+            listed,
+            rows,
+            reach,
+            first,
+            gap_rows: gap_rows(),
+        };
+        if !decide(list).is_lookup() {
             return Ok(None);
         }
         if !run.is_empty() {

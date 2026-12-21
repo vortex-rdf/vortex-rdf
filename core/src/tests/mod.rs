@@ -46,6 +46,7 @@ mod pending_keeps;
 mod predicates;
 mod roundtrip;
 mod row_limit;
+mod same_path;
 mod serialization;
 mod served_pending_keeps;
 mod small_reads;
@@ -188,6 +189,26 @@ async fn write_unsorted_store_file(
     quads: &[Quad],
     rotate: usize,
 ) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_unsorted_store(quads, rotate, None).await
+}
+
+/// [`write_unsorted_store_file`] with the reference index built over the rows
+/// as written: a by-reference run over a base not sorted by subject.
+async fn write_unsorted_reference_store_file(
+    quads: &[Quad],
+    rotate: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_unsorted_store(quads, rotate, Some(IndexType::SecondaryByReference)).await
+}
+
+/// The file behind [`write_unsorted_store_file`] and
+/// [`write_unsorted_reference_store_file`], with `index`'s children, if any.
+async fn write_unsorted_store(
+    quads: &[Quad],
+    rotate: usize,
+    index: Option<IndexType>,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    use crate::store::indexes::IndexInput;
     use crate::store::layouts::dictionary::{self, TermDictionary};
 
     let mut raws: Vec<crate::store::RawQuad> =
@@ -196,9 +217,13 @@ async fn write_unsorted_store_file(
     let (dict, code_map) = TermDictionary::from_quads_with_map(&raws).unwrap();
     let codes = dictionary::encode_quads(&raws, &code_map).unwrap();
     let primary = dictionary::build_code_chunk(&codes, 0..raws.len(), false).unwrap();
+    let components = match index {
+        Some(index) => index.components(IndexInput::Codes(&codes)).unwrap(),
+        None => Vec::new(),
+    };
     let parts = crate::store::BuiltArray {
         array: primary,
-        components: Vec::new(),
+        components,
         dict: Some(std::sync::Arc::new(dict)),
     };
     let mut bytes: Vec<u8> = Vec::new();

@@ -684,6 +684,68 @@ async fn runs_longer_than_the_gap_rows_decline_tested_keeps() {
     }
 }
 
+/// A run longer than a checked run is read row by row declines before its
+/// keeps' lookups are weighed: `s`'s 12 rows, sorted by `p`, narrowed to the
+/// span of their first and last predicates and left to test that set, ask
+/// the planner the run's length and then the decline, both answered by the
+/// pass, within the gap rows; past them (forced to 8), only the length,
+/// which declines, and the general match counts the same rows.
+#[tokio::test]
+async fn a_run_past_the_gap_rows_asks_no_decline_question() {
+    use crate::store::query::planner::Pick;
+    use crate::store::test_hooks::ForcedGapRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads = keep_quads();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![]).await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let s = all[all.len() / 2][0];
+        let predicates: Vec<TermCode> = all
+            .iter()
+            .filter(|row| row[0] == s)
+            .map(|row| row[1])
+            .collect();
+        assert_eq!(predicates.len(), 12, "{residency}: s's rows");
+        let first = *predicates.iter().min().unwrap();
+        let last = *predicates.iter().max().unwrap();
+        let probe = Probe::from(CodePattern::new(Some(s), None, None, None))
+            .keep(QuadColumn::P, Keep::set([first, last]));
+        let rec = Recorder::start();
+        let count = store.count_probe(&probe).await.unwrap();
+        let planned = rec.planned();
+        assert!(
+            planned.contains(&("RunLength", Pick::Pass)),
+            "{residency}: within the gap rows: {planned:?}"
+        );
+        assert!(
+            planned.contains(&("RunDecline", Pick::Pass)),
+            "{residency}: tested: {planned:?}"
+        );
+        drop(rec);
+        let _gap = ForcedGapRows::set(8);
+        let rec = Recorder::start();
+        let past = store.count_probe(&probe).await.unwrap();
+        let planned = rec.planned();
+        assert!(
+            planned.contains(&("RunLength", Pick::Lookup)),
+            "{residency}: past the gap rows: {planned:?}"
+        );
+        assert!(
+            !planned.iter().any(|(kind, _)| *kind == "RunDecline"),
+            "{residency}: no decline asked: {planned:?}"
+        );
+        assert_eq!(past, count, "{residency}: count");
+        assert_eq!(
+            past,
+            general_rows(store, &probe).await.len(),
+            "{residency}: the general match's count"
+        );
+    }
+}
+
 /// The keeps a probe of `row`'s slots may carry, for the general match to
 /// answer alike: on each slot, bound or free, a range of the row's own
 /// code, one of every code past it, a set of its code alone and one of it

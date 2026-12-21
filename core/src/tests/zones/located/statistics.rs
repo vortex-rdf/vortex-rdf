@@ -15,6 +15,9 @@ async fn each_zone_map_reads_once_per_file() {
     use crate::CodePattern;
     use crate::store::test_hooks::ForcedZones;
 
+    if !locate_enabled() {
+        return;
+    }
     for index in [IndexConfig::Copy, IndexConfig::Reference] {
         let tag = index.name();
         let (_dir, path) = zone_file(ZoneFile::new(Graphs::Alternating, index)).await;

@@ -11,7 +11,7 @@ use super::*;
 /// a string, its base as a typed value). The object chain keeps one object's
 /// rows; the graph chain keeps rows of every object, so its order is the
 /// index's, not base order. The window's own predicate keeps every row;
-/// another, none.
+/// another, none; a pattern binding nothing leaves the window as it is.
 #[tokio::test]
 async fn chained_match_on_a_window_filters_in_index_order() {
     let quads = graphed_quads(5_000);
@@ -97,6 +97,16 @@ async fn chained_match_on_a_window_filters_in_index_order() {
             assert!(
                 other.quads_vec().await.unwrap().is_empty(),
                 "{tag}: its rows"
+            );
+            let unbound = window.match_pattern(None, None, None, None).await.unwrap();
+            assert!(
+                served_component(&unbound).is_some(),
+                "{tag}: unbound, served"
+            );
+            assert_eq!(
+                unbound.quads_vec().await.unwrap(),
+                rows,
+                "{tag}: unbound, the window's rows in its order"
             );
         }
     }
