@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::store::FileBase;
 use crate::store::indexes::copy::CopyFamily;
 use crate::store::indexes::{ComponentIdentity, IndexType};
+use crate::store::predicate_counts::PredicateCounts;
 use crate::store::read::count::BaseRows;
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
@@ -50,6 +51,35 @@ impl RowCountHint {
         Self {
             exact: None,
             upper_bound: rows,
+        }
+    }
+}
+
+/// How many distinct values a column of a view's rows holds: exactly, or at
+/// most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistinctCountHint {
+    /// The distinct count, when it is known without reading.
+    pub exact: Option<usize>,
+    /// A count the column's distinct values never exceed (`exact`, when that
+    /// is known).
+    pub upper_bound: usize,
+}
+
+impl DistinctCountHint {
+    /// A known count.
+    pub fn exact(values: usize) -> Self {
+        Self {
+            exact: Some(values),
+            upper_bound: values,
+        }
+    }
+
+    /// A bound only.
+    pub fn at_most(values: usize) -> Self {
+        Self {
+            exact: None,
+            upper_bound: values,
         }
     }
 }
@@ -98,6 +128,9 @@ pub struct ViewStatistics {
     /// subject run's first and last code), or `None` when nothing is known
     /// without reading. Only the Dictionary layout has codes.
     pub code_bounds: [Option<(TermCode, TermCode)>; 4],
+    /// Per column (`s`, `p`, `o`, `g`), how many distinct values the view's
+    /// rows hold, or `None` when nothing is known without reading.
+    pub distinct_counts: [Option<DistinctCountHint>; 4],
     /// The shape of the view's selection over its base rows.
     pub selection: SelectionKind,
     /// The index child that answered the match and serves every read of the
@@ -176,10 +209,13 @@ impl VortexRdfStore {
         // The base's rows when known without I/O; else at most the
         // selection's rows (a pending run's width), or the base's.
         let base = self.quads.base_rows();
+        let (rows, distinct_counts) =
+            predicate_bounds(row_count_hint(base, filtered), self.predicate_counts);
         ViewStatistics {
-            rows: row_count_hint(base, filtered),
+            rows,
             sort_order: self.quads.read_order(),
             code_bounds: self.code_bounds(),
+            distinct_counts,
             selection: match evaluated {
                 Some(_) => SelectionKind::Ids,
                 None => selection_kind(selection),
@@ -266,6 +302,35 @@ fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
         (Some(rows), false) => RowCountHint::exact(rows),
         _ => RowCountHint::at_most(base.upper_bound()),
     }
+}
+
+/// A view's `rows`, a bound of them capped by the quads with the predicate
+/// every row of the view holds (`counts`'), beside the
+/// [`distinct_counts`](ViewStatistics::distinct_counts) those quads'
+/// subjects and objects set: exact when `rows` is exact and counts every
+/// one of the quads, else at most theirs and the view's rows. Without such a
+/// predicate, no distinct count is known.
+fn predicate_bounds(
+    rows: RowCountHint,
+    counts: Option<PredicateCounts>,
+) -> (RowCountHint, [Option<DistinctCountHint>; 4]) {
+    let Some(counts) = counts else {
+        return (rows, [None; 4]);
+    };
+    let count = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+    let predicate_rows = count(counts.rows);
+    let rows = match rows.exact {
+        Some(_) => rows,
+        None => RowCountHint::at_most(rows.upper_bound.min(predicate_rows)),
+    };
+    let distinct = |values: u64| match rows.exact == Some(predicate_rows) {
+        true => DistinctCountHint::exact(count(values)),
+        false => DistinctCountHint::at_most(count(values).min(rows.upper_bound)),
+    };
+    let mut distinct_counts = [None; 4];
+    distinct_counts[QuadColumn::S.index()] = Some(distinct(counts.subjects));
+    distinct_counts[QuadColumn::O.index()] = Some(distinct(counts.objects));
+    (rows, distinct_counts)
 }
 
 fn selection_kind(selection: &ViewSelection) -> SelectionKind {

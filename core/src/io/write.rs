@@ -103,6 +103,9 @@ where
     if let Some(dict) = &built.dict {
         components.push(dict.to_write()?);
     }
+    if let Some(counts) = &built.predicate_counts {
+        components.push(counts.to_write(concurrency)?);
+    }
 
     let quad_strategy = child_strategy(&built.dtype, concurrency);
     let (chunks, quad_strategy) = match concurrency {

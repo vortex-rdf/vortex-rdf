@@ -97,6 +97,7 @@ async fn test_dictionary_streaming_chunk_boundaries() {
         array: arr,
         components: Vec::new(),
         dict,
+        predicate_stats: None,
     })
     .unwrap();
     assert_eq!(store.layout(), LayoutStrategy::Dictionary, "sorted_stream");
