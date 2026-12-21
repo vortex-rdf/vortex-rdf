@@ -19,7 +19,10 @@
 //! codes. A located run's rows that the other bound slots are checked at,
 //! and its keeps tested at, are checked as they are read, and nothing is
 //! kept on the store between calls: a window checks its run again, where a
-//! stream holds its position in the run and reads each row once.
+//! stream holds its position in the run and reads each row once. A
+//! by-reference view's waiting keeps are read from the same run, that of
+//! the pattern its pending ids are the matches of
+//! ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
 //!
 //! The run itself lives in seven modules: [`plan`] chooses the run that
 //! answers a pattern, [`keep`] applies a probe's keeps to it, [`listed`]
@@ -37,8 +40,8 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::schema::TermCode;
-use crate::{CodeChunkStream, Probe, QuadColumn};
-use run::LocatedRun;
+use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
+use run::{LocatedRun, RunTable};
 
 /// Whether [`VortexRdfStore::locate_codes`] answers at all, and a probe
 /// reads a located run: `VORTEX_RDF_LOCATE=0` (an ablation switch, read
@@ -184,6 +187,48 @@ impl VortexRdfStore {
             probe.offset,
             probe.limit,
         )))
+    }
+
+    /// The base rows, ascending, of the first `reach` matches (`usize::MAX`:
+    /// every one) of `pattern` that every keep of `keeps` admits, read from
+    /// the pattern's located run where a reference index holds it, whose
+    /// rows are the quad table's: the keeps applied as a probe's are
+    /// ([`LocatedRun::keep`]), the run walked from its start only as far as
+    /// its `reach`th kept row. `None` declines, for the caller's pass over
+    /// the rows the pattern matches: no reference run answers the pattern,
+    /// the run declines its keeps for the general match, or a read of every
+    /// row would test a keep at every row of a run no set listed.
+    pub(in crate::store::query) async fn located_pattern_rows(
+        &self,
+        pattern: CodePattern,
+        keeps: &[(QuadColumn, &Keep)],
+        reach: usize,
+    ) -> Result<Option<Vec<u64>>> {
+        let Some(mut run) = self.located_run(pattern).await? else {
+            return Ok(None);
+        };
+        // A sorted table's positions are its own rows, in its own order.
+        if !matches!(run.table, RunTable::Reference { .. }) {
+            return Ok(None);
+        }
+        let limit = (reach != usize::MAX).then_some(reach);
+        let mut probe = Probe::from(pattern).window(0, limit);
+        for (column, keep) in keeps {
+            probe = probe.keep(*column, (*keep).clone());
+        }
+        if !run.keep(self, &probe).await? {
+            return Ok(None);
+        }
+        // A read of every row takes the run only where it lists a set or
+        // tests no keep: in memory, testing every row by id costs more than
+        // the pass over the run's ids (about 1.6 times, a 200,000-row run).
+        if limit.is_none()
+            && matches!(run.table, RunTable::Reference { .. })
+            && !run.keeps.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(run.window_ids(0, limit).await?.into_ids()))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed

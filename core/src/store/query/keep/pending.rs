@@ -8,7 +8,10 @@
 //! over every row, once for the view and its clones, which share the run in
 //! their [`PendingKeeps`]; a window or capped count, only as far as it
 //! reaches ([`pending_reaching`]). Every view a read derives starts from
-//! that run, so no path below the public reads meets a waiting keep.
+//! that run, so no path below the public reads meets a waiting keep. A
+//! by-reference view's keeps run over every row on the located run of its
+//! pattern, none of its ids read, where that run lists a set or tests no
+//! keep at every row (`reference.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
@@ -33,6 +36,16 @@ pub(in crate::store) struct PendingKeeps {
     /// The view the keeps leave over every row, run by the first read that
     /// needs it and read by every clone after it.
     whole: OnceCell<VortexRdfStore>,
+}
+
+impl PendingKeeps {
+    /// The keeps, by reference, in the order they were called.
+    fn passes(&self) -> Vec<(QuadColumn, &Keep)> {
+        self.keeps
+            .iter()
+            .map(|(column, keep)| (*column, keep))
+            .collect()
+    }
 }
 
 impl VortexRdfStore {
@@ -119,12 +132,7 @@ impl VortexRdfStore {
         if reach == 0 {
             return Ok(unkept.empty_view());
         }
-        let passes: Vec<(QuadColumn, &Keep)> = pending
-            .keeps
-            .iter()
-            .map(|(column, keep)| (*column, keep))
-            .collect();
-        let reached = unkept.passed(&passes, reach).await?;
+        let reached = unkept.passed(&pending.passes(), reach).await?;
         // Fewer kept rows than the pass reached for: it went through every
         // row.
         // A cell already set, or a run in flight, keeps its own.
@@ -190,15 +198,19 @@ impl VortexRdfStore {
 
     /// This view's waiting keeps run over its every row, in order: the view
     /// they leave, with no keep waiting, in base order or, served, in its
-    /// index's order.
+    /// index's order. A by-reference view's run on the located run of its
+    /// pattern where that run lists a set or tests no keep at every row
+    /// ([`pattern_kept`](Self::pattern_kept)), none of its ids read.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
         let Some(pending) = &self.pending_keeps else {
             return Ok(self.clone());
         };
         observe!(PendingKeepsRun(pending.keeps.len()));
-        self.without_pending_keeps()
-            .keep_many_now(&pending.keeps)
-            .await
+        let unkept = self.without_pending_keeps();
+        if let Some(kept) = unkept.pattern_kept(&pending.passes(), usize::MAX).await? {
+            return Ok(kept);
+        }
+        unkept.keep_many_now(&pending.keeps).await
     }
 }
 

@@ -1,0 +1,79 @@
+//! A by-reference view's keeps, read through the located run of its
+//! pattern. A match over every row that a by-reference index answers
+//! (`?p??` by `index:ref-p`, `??o?` by `index:ref-o`) leaves its run's ids
+//! unread and names its pattern (`query/matching`): its rows are those the
+//! pattern's located run holds, the run a probe of the same pattern reads
+//! (`query/located`). A keep on `p`, `o` or `g` of the view waits, the ids
+//! still unread ([`keep`]), and a read runs the waiting keeps on that run
+//! as a probe's keeps run: a set on the other reference slot listed from
+//! that slot's own index where its codes and rows cost less than the run's
+//! test, a keep on a slot the pattern binds decided by the bound code, and
+//! any other tested at the run's rows as its blocks are read. The kept rows
+//! are a view on the base, in base order ([`located_view`]), as a subject
+//! set located in the base leaves (`subjects.rs`).
+//!
+//! [`keep`]: VortexRdfStore::keep
+//! [`located_view`]: VortexRdfStore::located_view
+
+use super::Keep;
+use crate::CodePattern;
+use crate::error::Result;
+use crate::observe::observe;
+use crate::store::VortexRdfStore;
+use crate::store::layouts::OwnedQuadPattern;
+use crate::store::query::located::locate_enabled;
+use crate::store::schema::QuadColumn;
+use crate::store::view::selection::ViewSelection;
+
+impl VortexRdfStore {
+    /// The pattern this view's pending ids are the matches of, where its
+    /// keeps read through that pattern's located run
+    /// ([`pattern_kept`](Self::pattern_kept)): an unserved view whose match
+    /// over every row left its run's ids unread and named its pattern, as a
+    /// by-reference index's whole run does, binding no subject (whose run
+    /// may be the subject-sorted base's own), on a store whose runs locate
+    /// ([`locate_enabled`]). `None` for any other view. Decided without a
+    /// read.
+    pub(super) fn run_pattern(&self) -> Option<&OwnedQuadPattern> {
+        if !locate_enabled() || !self.is_code_view() || self.quads.served_component().is_some() {
+            return None;
+        }
+        let ViewSelection::Pending {
+            matches: Some(pattern),
+            ..
+        } = &self.quads.selection
+        else {
+            return None;
+        };
+        let pattern: &OwnedQuadPattern = pattern;
+        pattern.as_pattern().subject.is_none().then_some(pattern)
+    }
+
+    /// The view `keeps` leave of this by-reference view's first `reach` rows
+    /// (`usize::MAX`: every row), none of its ids read: the rows its
+    /// pattern's located run keeps, read as a probe's keeps are
+    /// ([`located_pattern_rows`](Self::located_pattern_rows)), as a view on
+    /// the base in base order ([`located_view`](Self::located_view)). `None`
+    /// for any other view ([`run_pattern`](Self::run_pattern)), or where the
+    /// run declines, for the caller's pass.
+    pub(super) async fn pattern_kept(
+        &self,
+        keeps: &[(QuadColumn, &Keep)],
+        reach: usize,
+    ) -> Result<Option<Self>> {
+        let Some(pattern) = self.run_pattern() else {
+            return Ok(None);
+        };
+        let Some(pins) = self.pattern_pins(pattern.as_pattern()).await? else {
+            return Ok(None);
+        };
+        let [subject, predicate, object, graph] = pins;
+        let codes = CodePattern::new(subject, predicate, object, graph);
+        let every_row = self.derived(self.quads.unrestricted());
+        let Some(rows) = every_row.located_pattern_rows(codes, keeps, reach).await? else {
+            return Ok(None);
+        };
+        observe!(PendingKeepsLocated(rows.len()));
+        Ok(Some(self.located_view(rows)))
+    }
+}

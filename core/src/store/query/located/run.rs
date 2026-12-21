@@ -548,7 +548,7 @@ impl LocatedRun {
     /// one they leave short asks them once its walk has read
     /// [`FIRST_GAP_BLOCK`] rows ([`window_of_matches`](Self::window_of_matches)).
     /// A window taking no row reads none and asks nothing.
-    async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
+    pub(super) async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
         if limit == Some(0) {
             return Ok(Rows::Ids(Vec::new()));
         }

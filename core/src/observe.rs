@@ -240,12 +240,17 @@ pub(crate) enum Event {
     /// tested this many of the view's rows, in the index's order, and kept
     /// this many, at most the read's reach.
     ServedKeepReached { tested: usize, kept: usize },
-    /// An unserved view's keep that only a pass over its rows answers, left
-    /// waiting on the view for its first read.
+    /// An unserved view's keep left waiting on the view for its first read:
+    /// one only a pass over its rows answers, or one on `p`, `o` or `g` of
+    /// a by-reference view, its run's ids unread.
     KeepPending,
     /// A read ran this many keeps waiting on a view over its every row, the
     /// view's run, cached for the view and its clones.
     PendingKeepsRun(usize),
+    /// Keeps waiting on a by-reference view run on the located run of the
+    /// view's pattern, as a probe's keeps run: this many base rows kept, at
+    /// most the read's reach.
+    PendingKeepsLocated(usize),
 
     // ── Reading ──────────────────────────────────────────────────────────
     /// A chunk stream built.

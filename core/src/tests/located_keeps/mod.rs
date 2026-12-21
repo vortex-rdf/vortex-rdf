@@ -20,6 +20,7 @@ use crate::{CodePattern, Keep, Probe, QuadColumn};
 
 mod gap;
 mod listed;
+mod views;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the
 /// default graph, then `g1` to `g3`): a subject's 12 rows hold every
