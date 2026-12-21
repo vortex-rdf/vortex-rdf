@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod statistics;
+
 /// A set keep on the other reference slot of a reference run (`o` of
 /// `index:ref-p`'s run, `p` of `index:ref-o`'s) is read from its codes' own
 /// runs in that slot's index, merged by row id and checked by id against
