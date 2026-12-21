@@ -364,16 +364,14 @@ fn set_is_located(codes: usize, rows: usize) -> bool {
 /// Whether listing a set keep's `codes` codes, whose runs list `listed`
 /// rows between them, costs less than the run's test of the `tested` rows
 /// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
-/// row listed, or what a test forced on this thread). At 1.1 to 1.6 times
-/// what a code was measured to cost in rows of the cheapest test (1.9 to
-/// 2.5 of the median one), and 2 to 4 times what a row cost, the rule
-/// could list 208 of 484 measured reads (counts, whole reads and windows
-/// of 1 to 1,000 rows, in memory and on file), each faster listed than
-/// tested, at 0.69 of the test's time at most; together the 484 took 249
-/// ms by the rule, 400 ms tested, and 240 ms each read the faster way. It
-/// passes up a code's long run, whose rows list cheaper than that: one
-/// class's 100,000 rows of 336,255 counted listed in 0.24 of the test's
-/// time.
+/// row listed, or what a test forced on this thread). Over 604 reads
+/// (counts, whole reads and windows of 1 to 1,000 rows, in memory and on
+/// file) of a tree's, BSBM's and a generated store's predicate runs of
+/// 10,000 to 336,255 rows, kept to 1 to 16,384 of their objects, each at
+/// its fastest of five runs, the rule took 328 ms, and 362 ms weighing a
+/// row listed at 8 rows of the test, which tests sets this rule lists: one
+/// class's 100,000 rows of BSBM's 336,255, counted, listed in a fifth to a
+/// quarter of the test's time, and 16 classes' 100,602 rows in 0.6 to 0.8.
 fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
     let (per_code, per_row) = (LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS);
     #[cfg(test)]

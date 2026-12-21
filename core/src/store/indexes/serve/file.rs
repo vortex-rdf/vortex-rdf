@@ -14,12 +14,12 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_mask::Mask;
 
-use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows};
+use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, positions_of};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
-use crate::store::indexes::{COL_RID, LazyRowIds, base_row, get_or_try_init};
+use crate::store::indexes::{COL_RID, LazyRowIds, base_rows, get_or_try_init};
 use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_exprs::eq_conjunction;
@@ -329,11 +329,13 @@ impl FileServePlan {
             .await?;
         let rids = extract_codes(read.clone(), &[COL_RID])?.remove(0);
         observe!(RidsRead(rids.len()));
-        let rows = runs
-            .iter()
-            .flat_map(Range::clone)
-            .zip(rids.iter().map(|&rid| base_row(rid)));
-        Ok((ServedRows::collect(rows, rids.len(), Some), read))
+        let rows = ServedRows {
+            positions: positions_of(runs),
+            rids: base_rows(rids),
+        };
+        // The read covers the span's rows, which are its runs'.
+        debug_assert_eq!(rows.positions.len(), rows.rids.len());
+        Ok((rows, read))
     }
 
     /// The view's rows in the child's order, each with its base row id: the
