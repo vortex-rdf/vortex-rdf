@@ -2,6 +2,7 @@
 #![deny(missing_docs)]
 
 mod bitpacked;
+mod bounded;
 mod delta;
 mod dict;
 mod node;
@@ -154,20 +155,18 @@ impl<'a> SortedProbe<'a> {
 
     /// [`Self::bounds`] restricted to `range`, in absolute indices: only the
     /// window must be sorted ascending (as in a column sorted per run of a
-    /// leading key), and rows outside it are never read, because every probe
-    /// point-reads through [`Self::value_at`].
+    /// leading key), and the values of rows outside it are never read. A
+    /// run-end column, or a dictionary over run-end codes, finds the runs
+    /// the window reaches in its ends, which ascend whatever its values do,
+    /// and searches those runs' values; a chunked column searches the chunks
+    /// holding the bounds; any other column is bisected through the window's
+    /// values.
     ///
     /// # Panics
     /// Panics if `range.end > self.len()`.
     pub fn bounds_in(&self, range: std::ops::Range<usize>, needle: u64) -> (usize, usize) {
         assert!(range.end <= self.len(), "window out of bounds");
-        let width = range.end.saturating_sub(range.start);
-        let value = |i: usize| self.value_at(range.start + i);
-        // The lower bound's probes cap the needle's rows: the first row past
-        // them lies between the bound and the nearest probe above the needle.
-        let (lo, past) = search::search_ascending_capped(width, value, needle);
-        let hi = lo + search::partition(past - lo, |i| value(lo + i) <= needle);
-        (range.start + lo, range.start + hi)
+        self.root.bounds_in(range, needle)
     }
 
     /// Exact value at `index`, widened to `u64`.

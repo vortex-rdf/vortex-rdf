@@ -208,25 +208,63 @@ impl<'a> RunEndNode<'a> {
         self.run_start(first + k)
     }
 
-    /// `(lower_bound, upper_bound)` of `needle`: the needle's first run by
-    /// one search of the window's run values, both bounds from `ends`.
-    pub(crate) fn bounds(&self, needle: u64) -> (usize, usize) {
-        let values = &*self.values;
+    /// `(lower_bound, upper_bound)` of `needle` among the values
+    /// `value_of` makes of the runs' stored values (the stored values
+    /// themselves, or the dictionary values a run-end column of codes
+    /// names): the needle's first run by one search of the window's runs,
+    /// both bounds from `ends`.
+    pub(crate) fn bounds(&self, needle: u64, value_of: impl Fn(u64) -> u64) -> (usize, usize) {
         let (first, span) = self.window_runs();
-        let k = search_ascending(span, |k| values.value_at(first + k), needle);
+        let (lo, hi) = self.run_bounds(first, span, needle, value_of);
+        (self.run_start(lo), self.run_start(hi))
+    }
+
+    /// [`Self::bounds`] among the positions `range`, which must not be empty
+    /// and must ascend while the node's others need not: the runs the
+    /// window reaches, found by two searches of the ends, are searched by
+    /// their values, and the bounds clipped to the window, which its first
+    /// and last runs may reach past. A bisection by position would search
+    /// the ends again at every step.
+    pub(crate) fn bounds_in(
+        &self,
+        range: Range<usize>,
+        needle: u64,
+        value_of: impl Fn(u64) -> u64,
+    ) -> (usize, usize) {
+        let ends = &*self.ends;
+        let first = run_from(ends, 0, (self.offset + range.start) as u64);
+        let last = run_from(ends, first, (self.offset + range.end - 1) as u64);
+        // Ends that no run carries to the window's end (a corrupt file's)
+        // leave the runs they lack out of the search.
+        let span = (last + 1).min(ends.len()).saturating_sub(first);
+        let (lo, hi) = self.run_bounds(first, span, needle, value_of);
+        let clip = |run: usize| self.run_start(run).clamp(range.start, range.end);
+        (clip(lo), clip(hi))
+    }
+
+    /// Among the `span` runs from `first`, whose values (as `value_of`
+    /// makes them) ascend, the first run holding a value `>= needle` and the
+    /// first holding one `> needle` (`first + span` where none does), by one
+    /// search of their values.
+    fn run_bounds(
+        &self,
+        first: usize,
+        span: usize,
+        needle: u64,
+        value_of: impl Fn(u64) -> u64,
+    ) -> (usize, usize) {
+        let value = |k: usize| value_of(self.values.value_at(first + k));
+        let k = search_ascending(span, value, needle);
         // Adjacent runs may repeat a value, so the run past the needle's is
         // searched for unless the next run already holds a larger value.
-        let past = if k == span || values.value_at(first + k) != needle {
+        let past = if k == span || value(k) != needle {
             k
-        } else if k + 1 == span || values.value_at(first + k + 1) > needle {
+        } else if k + 1 == span || value(k + 1) > needle {
             k + 1
         } else {
-            k + 1
-                + partition(span - k - 1, |j| {
-                    values.value_at(first + k + 1 + j) <= needle
-                })
+            k + 1 + partition(span - k - 1, |j| value(k + 1 + j) <= needle)
         };
-        (self.run_start(first + k), self.run_start(first + past))
+        (first + k, first + past)
     }
 
     pub(crate) fn collect_kinds(&self, out: &mut Vec<crate::NodeKind>) {
@@ -459,6 +497,55 @@ mod tests {
         let nested = Node::window(node, 600, 900).expect("a window of the window");
         assert_eq!(nested.bounds(700), (500, 503));
         assert_eq!((nested.lower_bound(0), nested.upper_bound(2_048)), (0, 900));
+    }
+
+    /// A bounded search of a run-end column finds the runs its window reaches
+    /// with two searches of the ends, then searches their values: a bisection
+    /// by position searches the ends again at each of its steps. The bounds
+    /// are clipped to the window where the needle's run, or the window's
+    /// first or last run, reaches past it.
+    #[test]
+    fn a_bounded_search_finds_the_runs_of_its_window_once() {
+        use crate::bitpacked::{packed_16, unpacked_by};
+        // 2,048 runs of three rows, each valued by its run's number: value
+        // `v` holds rows `3v..3v + 3`.
+        let runs = 2_048u32;
+        let ends: Vec<u32> = (1..=runs).map(|run| 3 * run).collect();
+        let values: Vec<u64> = (0..u64::from(runs)).collect();
+        let mut words = Vec::new();
+        let probe = crate::SortedProbe {
+            root: run_end(
+                Node::BitPacked(packed_16(&ends, &mut words)),
+                Node::Primitive(Words::U64(&values)),
+                0,
+                3 * runs as usize,
+            ),
+        };
+        // A search of the ends reads at most 12 of them (2,048 runs), and
+        // each bound one more.
+        let most = 2 * 12 + 2;
+        for (window, needle, want) in [
+            (1_000..4_000, 500, (1_500, 1_503)),
+            (1_000..4_000, 333, (1_000, 1_002)),
+            (1_000..4_000, 1_333, (3_999, 4_000)),
+            (1_000..4_000, 0, (1_000, 1_000)),
+            (1_000..4_000, 2_000, (4_000, 4_000)),
+            (6_000..6_001, 2_000, (6_000, 6_001)),
+            (0..6_144, 2_047, (6_141, 6_144)),
+            (5..5, 1, (5, 5)),
+        ] {
+            let reads = unpacked_by(|| {
+                assert_eq!(
+                    probe.bounds_in(window.clone(), needle),
+                    want,
+                    "window {window:?}, needle {needle}"
+                );
+            });
+            assert!(
+                reads <= most,
+                "window {window:?}, needle {needle}: {reads} reads of the ends"
+            );
+        }
     }
 
     /// Reads sparse over a run-end column's runs take the galloping search
