@@ -350,6 +350,53 @@ async fn listing_projects_its_rows_from_the_sixteenth_search() {
     }
 }
 
+/// `<p>`'s run of 1,000 quads: 300 of object `<a>`, 600 of `<b>` and 100
+/// of `<c>`, every subject its own.
+fn share_quads() -> Vec<Quad> {
+    let objects = std::iter::repeat_n("a", 300)
+        .chain(std::iter::repeat_n("b", 600))
+        .chain(std::iter::repeat_n("c", 100));
+    objects
+        .enumerate()
+        .map(|(i, object)| {
+            Quad::new(
+                NamedOrBlankNode::NamedNode(iri(&format!("s{i:04}"))),
+                iri("p"),
+                Term::NamedNode(iri(object)),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// At the measured costs, 64 rows of the test a code and 2 a row listed, a
+/// code lists while its rows are fewer than about half its run's: on
+/// `<p>`'s run of 1,000 rows ([`share_quads`]), `<a>`'s 300 rows list for
+/// 64 + 300 × 2 = 664 rows of the test, and `<b>`'s 600, at 1,264, are
+/// tested, each after its search.
+#[tokio::test]
+async fn a_code_lists_under_half_its_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = share_quads();
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let p = code_of(store, "<http://example.org/p>").await;
+        let probe = Probe::from(CodePattern::new(None, Some(p), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 1_000, "{residency}: `<p>`'s run");
+        for (object, listed) in [("a", true), ("b", false)] {
+            let code = code_of(store, &format!("<http://example.org/{object}>")).await;
+            let kept = probe.clone().keep(QuadColumn::O, Keep::set([code]));
+            let want = admitted(&unkept, &kept.keeps);
+            let what = format!("{residency}: `<{object}>`");
+            assert_listing(store, &kept, &want, (listed, 1), &what).await;
+        }
+    }
+}
+
 /// A window weighs the listing against the test of the rows it reaches:
 /// the test stops at the window's last kept row, having read at least the
 /// run's first block (4,096 rows). 48 parents of `sub`'s 9,999 rows, 240

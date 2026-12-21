@@ -208,6 +208,20 @@ pub(crate) fn base_row(rid: RowId) -> RowId {
     }
 }
 
+/// [`base_row`] of each of an index child's row ids as read: the buffer
+/// itself, mapped only under the tests' `RowIdBase` hook.
+#[cfg(feature = "file-io")]
+pub(crate) fn base_rows(rids: Buffer<RowId>) -> Buffer<RowId> {
+    #[cfg(test)]
+    {
+        rids.iter().map(|&rid| base_row(rid)).collect()
+    }
+    #[cfg(not(test))]
+    {
+        rids
+    }
+}
+
 /// The base row `row` as an `I` position, refused when `I` cannot hold it:
 /// a row past what the index type addresses is past every row any base of
 /// that width holds, so it is out of range, never narrowed onto another row.

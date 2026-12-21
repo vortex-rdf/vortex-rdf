@@ -46,12 +46,12 @@ no-index | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cos
 no-index | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | file | all: FileLocate lookup
 no-index | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | memory | all: MemorySearch lookup
 no-index | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | file | all: FileLocate lookup
-no-index | ?p?? o-set of 35; reference: listed for a count | memory | all: nothing
-no-index | ?p?? o-set of 35; reference: listed for a count | file | all: FilePoints pass
-no-index | ?p?? o-set of 36; reference: tested, listing costs more | memory | all: nothing
-no-index | ?p?? o-set of 36; reference: tested, listing costs more | file | all: FilePoints pass
-no-index | ?p?? o-set of 36, listing free; reference: listed | memory | all: nothing
-no-index | ?p?? o-set of 36, listing free; reference: listed | file | all: FilePoints pass
+no-index | ?p?? o-set of 76; reference: listed for a count | memory | all: nothing
+no-index | ?p?? o-set of 76; reference: listed for a count | file | all: FilePoints pass
+no-index | ?p?? o-set of 77; reference: tested, listing costs more | memory | all: nothing
+no-index | ?p?? o-set of 77; reference: tested, listing costs more | file | all: FilePoints pass
+no-index | ?p?? o-set of 77, listing free; reference: listed | memory | all: nothing
+no-index | ?p?? o-set of 77, listing free; reference: listed | file | all: FilePoints pass
 no-index | ?po? s-set of 10 | memory | all: MemorySearch lookup
 no-index | ?po? s-set of 10 | file | all: FileLocate lookup
 no-index | ?po? s-range | memory | all: MemorySearch lookup
@@ -94,12 +94,12 @@ copy | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost le
 copy | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | file | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
 copy | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths
 copy | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths
-copy | ?p?? o-set of 35; reference: listed for a count | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 35; reference: listed for a count | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 36; reference: tested, listing costs more | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 36; reference: tested, listing costs more | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 36, listing free; reference: listed | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 36, listing free; reference: listed | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 76; reference: listed for a count | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 76; reference: listed for a count | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 77; reference: tested, listing costs more | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 77; reference: tested, listing costs more | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 77, listing free; reference: listed | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 77, listing free; reference: listed | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
 copy | ?po? s-set of 10 | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-set of 10 | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-range | memory | all: nothing
@@ -142,12 +142,12 @@ reference | ?p?? s-set of 7; indexed probes: the run declines it, its lookups co
 reference | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | file | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
 reference | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | memory | probes: Listing lookup, RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths
 reference | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | file | probes: Listing lookup, RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths
-reference | ?p?? o-set of 35; reference: listed for a count | memory | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: nothing | known difference: paths, reach
-reference | ?p?? o-set of 35; reference: listed for a count | file | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: FilePoints pass | known difference: paths, reach
-reference | ?p?? o-set of 36; reference: tested, listing costs more | memory | probe count: Listing lookup, Listing pass, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: nothing | known difference: paths, reach
-reference | ?p?? o-set of 36; reference: tested, listing costs more | file | probe count: Listing lookup, Listing pass, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: FilePoints pass | known difference: paths, reach
-reference | ?p?? o-set of 36, listing free; reference: listed | memory | probes: Listing lookup, RunLength pass; probe match, views: nothing | known difference: paths
-reference | ?p?? o-set of 36, listing free; reference: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass | known difference: paths
+reference | ?p?? o-set of 76; reference: listed for a count | memory | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: nothing | known difference: paths, reach
+reference | ?p?? o-set of 76; reference: listed for a count | file | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: FilePoints pass | known difference: paths, reach
+reference | ?p?? o-set of 77; reference: tested, listing costs more | memory | probe count: Listing lookup, Listing pass, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: nothing | known difference: paths, reach
+reference | ?p?? o-set of 77; reference: tested, listing costs more | file | probe count: Listing lookup, Listing pass, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, views: FilePoints pass | known difference: paths, reach
+reference | ?p?? o-set of 77, listing free; reference: listed | memory | probes: Listing lookup, RunLength pass; probe match, views: nothing | known difference: paths
+reference | ?p?? o-set of 77, listing free; reference: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass | known difference: paths
 reference | ?po? s-set of 10 | memory | probes: Listing pass, RunDecline pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 reference | ?po? s-set of 10 | file | probes: Listing pass, RunDecline pass, RunLength pass; probe match, views: FileLocate lookup | known difference: paths
 reference | ?po? s-range | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths

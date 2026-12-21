@@ -276,7 +276,7 @@ a predicate's run in `index:ref-p`, `p` of an object's in `index:ref-o`)
 becomes the rows its codes' runs list in that slot's own reference index,
 merged by row id and checked against the pattern, where its codes, at 64
 rows of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list,
-at 8 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
+at 2 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
 taken as spread evenly over the run. A window that estimate leaves to the
 test lists the rest of the run once its test has read more rows than the

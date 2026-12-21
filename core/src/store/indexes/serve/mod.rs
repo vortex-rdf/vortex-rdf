@@ -531,8 +531,13 @@ impl SpanRuns {
 /// What a narrowing kept of `offered` rows (their positions, or their base
 /// row ids), pushed to `kept` (reserved for every row offered), as a buffer.
 /// Keeping fewer than a quarter of them gives the rest back: the buffer lives
-/// as long as the narrowed view and every window of it.
+/// as long as the narrowed view and every window of it. Keeping none is the
+/// empty buffer, which allocates nothing, where `Buffer::from` would
+/// allocate a backing even for an empty list.
 pub(crate) fn kept_buffer(mut kept: Vec<u64>, offered: usize) -> Buffer<u64> {
+    if kept.is_empty() {
+        return Buffer::empty();
+    }
     if kept.len() < offered / 4 {
         kept.shrink_to_fit();
     }

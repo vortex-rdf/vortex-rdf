@@ -12,8 +12,6 @@
 use std::cell::LazyCell;
 use std::ops::Range;
 
-use vortex_buffer::Buffer;
-
 use super::{InMemoryServePlan, PlanSpan, PointRows};
 use crate::error::Result;
 use crate::observe::observe;
@@ -151,15 +149,15 @@ impl InMemoryServePlan {
                 listed.is_some()
             }
         };
-        if listed {
-            return Ok(Some(pass.kept_rows()));
+        let (mut rows, tested) = pass.kept();
+        if !listed {
+            rows.rids = self.ids.ids_at_positions(
+                self.run.start,
+                self.component_probe(COL_RID),
+                &rows.positions,
+            )?;
         }
-        let (positions, _, tested) = pass.kept();
-        let rids =
-            self.ids
-                .ids_at_positions(self.run.start, self.component_probe(COL_RID), &positions)?;
-        let positions = Buffer::from(positions);
-        Ok(Some((ServedRows { positions, rids }, tested)))
+        Ok(Some((rows, tested)))
     }
 }
 
@@ -254,7 +252,7 @@ struct ReachingKeep<'p, A> {
     /// The rows kept so far, in the component's order, beside their base
     /// row ids where the rows taken carry theirs, and how many rows were
     /// tested.
-    pass: PassRows,
+    kept: PassRows,
 }
 
 impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
@@ -265,7 +263,7 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
             probes,
             admits,
             scratch: PieceScratch::default(),
-            pass: PassRows::new(reach, 0),
+            kept: PassRows::new(reach, 0),
         }
     }
 
@@ -273,15 +271,15 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
     /// base row ids where `rids` lists them (one a row); whether the pass
     /// reads on: fewer than `reach` rows kept.
     fn take(&mut self, rows: &PointRows, rids: Option<&[RowId]>) -> bool {
-        self.pass.tested += rows.len();
+        self.kept.tested += rows.len();
         kept_in_piece(rows, &self.probes, &self.admits, &mut self.scratch);
         for &k in &self.scratch.kept {
-            self.pass.positions.push(rows.position(k));
+            self.kept.positions.push(rows.position(k));
             if let Some(rids) = rids {
-                self.pass.rids.push(rids[k]);
+                self.kept.rids.push(rids[k]);
             }
         }
-        !self.pass.reached()
+        !self.kept.reached()
     }
 
     /// Tests rows `rows` of `span`'s rows (indices among them) as
@@ -311,7 +309,7 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
             let handled = match pass {
                 PartPass::Skip => part.len(),
                 PartPass::Take => {
-                    let rows = part.start..part.start + part.len().min(self.pass.left());
+                    let rows = part.start..part.start + part.len().min(self.kept.left());
                     let read = PointRows::of(&span.read(rows.clone()));
                     self.take_untested(&read, rids.map(|rids| &rids[rows.clone()]));
                     rows.len()
@@ -322,7 +320,7 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
                 }
             };
             tally.add(*pass, handled);
-            if self.pass.reached() {
+            if self.kept.reached() {
                 return false;
             }
         }
@@ -332,11 +330,11 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
     /// Keeps `rows` untested, every one of them passing, beside their base
     /// row ids where `rids` lists them (one a row).
     fn take_untested(&mut self, rows: &PointRows, rids: Option<&[RowId]>) {
-        self.pass
+        self.kept
             .positions
             .extend((0..rows.len()).map(|k| rows.position(k)));
         if let Some(rids) = rids {
-            self.pass.rids.extend_from_slice(rids);
+            self.kept.rids.extend_from_slice(rids);
         }
     }
 
@@ -358,17 +356,11 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
         }
     }
 
-    /// The first `reach` rows kept, each beside the base row id its row
-    /// carried (every row taken listed rows), and how many rows were
-    /// tested.
-    fn kept_rows(self) -> (ServedRows, usize) {
-        self.pass.into_rows()
-    }
-
-    /// The first `reach` rows kept: their positions, their base row ids
-    /// where the rows taken carried them, and how many rows were tested.
-    fn kept(self) -> (Vec<u64>, Vec<RowId>, usize) {
-        self.pass.into_parts()
+    /// The first `reach` rows kept, beside how many rows were tested; the
+    /// rows carry their base row ids where the rows taken listed theirs,
+    /// and none where those were a run's.
+    fn kept(self) -> (ServedRows, usize) {
+        self.kept.into_rows()
     }
 }
 
