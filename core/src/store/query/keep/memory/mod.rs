@@ -2,8 +2,8 @@
 //! when the selected rows are a run of the sorted base that the column
 //! orders, else one pass over the column's selected rows, read in place from
 //! a canonical column, else a piece of a chunk at a time, decoded and
-//! compared where the selected rows are dense and read row by row through the
-//! column's probe where they are sparse or few. A compare left pending is
+//! compared where the selected rows are dense and read through the column's
+//! probe where they are sparse or few. A compare left pending is
 //! narrowed before it runs, by the binary search, else by the zones the
 //! keeps' codes rule out, which its walk skips
 //! ([`compare_narrowed_by_zones`]), and compared first for the pass, unless
@@ -467,14 +467,14 @@ fn survivors(selection: &RowSelection, base_len: usize, kept: Vec<RowId>) -> Row
 /// codes decoded at once stay bounded whatever the chunk's length.
 const KEEP_PIECE_ROWS: usize = 1 << 16;
 
-/// Selected rows a piece holds at most for the pass to read them one by one
-/// through the column's probe whatever their density: so few probe reads
-/// cost less than a decode's fixed part (a slice, an execution, a buffer).
+/// Selected rows a piece holds at most for the pass to read them through the
+/// column's probe whatever their density: reading so few costs less than a
+/// decode's fixed part (a slice, an execution, a buffer).
 const KEEP_POINT_IDS_PER_PIECE: usize = 16;
 
 /// Whether a piece with `selected` selected rows among the `span` rows from
 /// its first selected row to its last is decoded and compared rather than
-/// read row by row through the probe: more than
+/// have its selected rows read through the probe: more than
 /// [`KEEP_POINT_IDS_PER_PIECE`] selected rows, at least one per
 /// [`KEEP_DECODE_ROWS_PER_ID`] rows of the span.
 fn decodes_piece(selected: usize, span: usize) -> bool {
@@ -484,13 +484,14 @@ fn decodes_piece(selected: usize, span: usize) -> bool {
 /// The rows of `selection` (out of `base_len`) whose code in `column` the
 /// keep's `test` admits, as the selection they leave ([`survivors`]): the
 /// pass over a column with a probe and no canonical primitive. A selection
-/// of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows is read row by row
-/// through `probe`. Any other is taken a piece at a time, a piece being at
-/// most `piece_rows` rows of one of the column's chunks ([`code_chunks`]): a
-/// piece whose selected rows are dense ([`decodes_piece`]) has the rows from
-/// its first selected row to its last decoded at once and compared, any
-/// other reads its selected rows one by one through `probe`. A piece's
-/// decoded codes are dropped before the next piece is read.
+/// of at most [`SCATTERED_POINT_READ_MAX_ROWS`] rows is read through `probe`
+/// ([`PieceRows::admit_probed`]). Any other is taken a piece at a time, a
+/// piece being at most `piece_rows` rows of one of the column's chunks
+/// ([`code_chunks`]): a piece whose selected rows are dense
+/// ([`decodes_piece`]) has the rows from its first selected row to its last
+/// decoded at once and compared, any other has its selected rows read
+/// through `probe`. A piece's decoded codes are dropped before the next
+/// piece is read.
 fn keep_by_pieces(
     column: &ArrayRef,
     probe: &SortedProbe<'_>,
@@ -502,18 +503,21 @@ fn keep_by_pieces(
     use vortex_array::VortexSessionExecute as _;
     use vortex_array::arrays::PrimitiveArray;
 
-    if selection.holds_at_most(SCATTERED_POINT_READ_MAX_ROWS) {
-        observe!(KeepRowsProbed(selection.len(base_len)));
-        let kept = selection.filter_rows(base_len, |row| test.admits(probe.value_at(row)));
-        return Ok(survivors(selection, base_len, kept));
-    }
     // The selected rows: every row of one stretch, or an ascending id list.
     let (stretch, listed) = match selection.as_rows(base_len) {
         SelectedRows::Run(run) => (run, None),
         SelectedRows::Ids(ids) => (0..base_len, Some(ids.as_slice())),
     };
+    if selection.holds_at_most(SCATTERED_POINT_READ_MAX_ROWS) {
+        observe!(KeepRowsProbed(selection.len(base_len)));
+        let rows = listed.map_or_else(|| PieceRows::Stretch(stretch.clone()), PieceRows::Ids);
+        let mut kept = Vec::with_capacity(rows.selected());
+        rows.admit_probed(&mut kept, test, probe, &mut ProbeBuffers::default());
+        return Ok(survivors(selection, base_len, kept));
+    }
     let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
     let mut kept: Vec<RowId> = Vec::new();
+    let mut buffers = ProbeBuffers::default();
     // The first id of `listed` no piece has taken yet.
     let mut next = 0;
     'chunks: for (chunk_start, chunk) in code_chunks(column) {
@@ -543,7 +547,7 @@ fn keep_by_pieces(
                 rows.admit_decoded(&mut kept, test, codes.as_slice::<TermCode>(), span.start);
             } else {
                 observe!(KeepRowsProbed(rows.selected()));
-                rows.admit_probed(&mut kept, test, probe);
+                rows.admit_probed(&mut kept, test, probe, &mut buffers);
             }
         }
     }
@@ -608,21 +612,41 @@ impl PieceRows<'_> {
     }
 
     /// Push onto `kept` the selected rows whose code the keep's `test`
-    /// admits, reading it row by row through `probe`.
-    fn admit_probed(&self, kept: &mut Vec<RowId>, test: &KeepTest, probe: &SortedProbe<'_>) {
+    /// admits, reading their codes through `probe` in one batched read
+    /// ([`SortedProbe::read_at`]), which does once the work rows near one
+    /// another share (a run found, a chunk unpacked) where reading them one
+    /// by one repeats it; the rows and their codes are held in `buffers`.
+    fn admit_probed(
+        &self,
+        kept: &mut Vec<RowId>,
+        test: &KeepTest,
+        probe: &SortedProbe<'_>,
+        buffers: &mut ProbeBuffers,
+    ) {
+        let ProbeBuffers { rows, codes } = buffers;
+        rows.clear();
         match self {
-            PieceRows::Stretch(rows) => kept.extend(
-                rows.clone()
-                    .filter(|&row| test.admits(probe.value_at(row)))
-                    .map(|row| row as RowId),
-            ),
-            PieceRows::Ids(ids) => kept.extend(
-                ids.iter()
-                    .copied()
-                    .filter(|&id| test.admits(probe.value_at(id as usize))),
-            ),
+            PieceRows::Stretch(stretch) => rows.extend(stretch.clone()),
+            PieceRows::Ids(ids) => rows.extend(ids.iter().map(|&id| id as usize)),
+        }
+        codes.clear();
+        codes.resize(rows.len(), 0);
+        probe.read_at(rows, codes);
+        for (&row, &code) in rows.iter().zip(codes.iter()) {
+            if test.admits(code) {
+                kept.push(row as RowId);
+            }
         }
     }
+}
+
+/// The buffers a probed piece's batched read fills
+/// ([`PieceRows::admit_probed`]): its selected rows and their codes, kept
+/// from one piece to the next so that a pass allocates them once.
+#[derive(Default)]
+struct ProbeBuffers {
+    rows: Vec<usize>,
+    codes: Vec<TermCode>,
 }
 
 /// A code column's chunks, each beside the base row it starts at: a chunked

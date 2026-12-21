@@ -299,8 +299,8 @@ impl VortexRdfStore {
     /// found in the whole base and intersected with the ids), else one pass over the
     /// column's selected rows: read in place from a canonical column, else a
     /// piece of a chunk at a time, decoded and compared where the selected
-    /// rows are dense and read row by row through the column's probe where
-    /// they are sparse or few. A match's compare left pending is narrowed by
+    /// rows are dense and read through the column's probe where they are
+    /// sparse or few. A match's compare left pending is narrowed by
     /// that binary search to the rows it admits, and stays pending over them
     /// (compared at once where they fit one piece), as a file view's pending
     /// filter does; any other keep compares it first. On file, a keep on
