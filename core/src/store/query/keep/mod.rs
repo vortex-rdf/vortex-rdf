@@ -496,10 +496,10 @@ impl VortexRdfStore {
     /// [`keep_many`](Self::keep_many) for a probe's read that takes only the
     /// kept view's first `reach` rows (a window's `offset + limit`, a capped
     /// count's cap; `usize::MAX`: every row): the view it returns holds those
-    /// rows, the kept view's first, and none past them, but where a served
-    /// view's in-memory column has no probe for the pass: every kept row
-    /// then ([`passed`](Self::passed)), for the reader to cut. A read of
-    /// every row runs the keeps when called
+    /// rows, the kept view's first, and none past them, but where lookups
+    /// answer every keep, or a served view's in-memory column has no probe
+    /// for the pass ([`passed`](Self::passed)): every kept row then, for the
+    /// reader to cut. A read of every row runs the keeps when called
     /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
     /// keeps answered without a pass over the view's rows, in order
     /// ([`keep_without_pass`](Self::keep_without_pass); a served view's

@@ -464,6 +464,53 @@ async fn a_graph_bound_by_reference_views_keeps_keep_its_matches() {
     }
 }
 
+/// Where the pattern's run declines a view's waiting keeps and lookups
+/// answer each of them, a capped count stops at its cap, and the rows the
+/// lookups leave, every kept row, serve the reads after it: on file,
+/// `(? p1 ?)` over 310,000 quads of 300 predicates, `p1`'s 1,034 rows one
+/// in 300, kept to the objects from `o1` up to `o3`, a range no listing
+/// takes, its run longer than a gap forced to 1,000 rows, so its ids are
+/// read point by point. Catches a capped count of every row the lookups
+/// kept, and lookups run again by each read.
+#[tokio::test]
+async fn a_declined_views_lookups_cap_its_count_and_serve_later_reads() {
+    use crate::store::test_hooks::ForcedGapRows;
+
+    let _gap = ForcedGapRows::set(1_000);
+    let quads = graph_modular_quads(310_000, 6, 300, 7, &[GraphName::DefaultGraph]);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, indexes).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
+    assert!(selection_pending(&view), "the run's ids unread");
+    let o1 = code_of(&store, "\"o1\"").await;
+    let o3 = code_of(&store, "\"o3\"").await;
+    let keep = Keep::range(o1..o3);
+    let p1 = code_of(&store, "<http://example.org/p1>").await;
+    let matches = [
+        (QuadColumn::P, Keep::set([p1])),
+        (QuadColumn::O, keep.clone()),
+    ];
+    let want = admitted(&row_list(&store).await, &matches);
+    assert_eq!(want.len(), 295, "p1's rows of o1 or o2");
+    let points = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::KeepByPoints(_)));
+    let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+    let rec = Recorder::start();
+    assert_eq!(kept.size_capped(10).await.unwrap(), 10, "capped");
+    if locate_enabled() {
+        assert!(
+            rec.count_where(|e| matches!(e, Event::LocatedKeepDeclined)) >= 1,
+            "the run declined"
+        );
+        assert_eq!(points(&rec), 1, "read point by point");
+    }
+    let rec = Recorder::start();
+    assert_eq!(kept.size().await.unwrap(), want.len(), "every row");
+    let window = kept.clone().window(0, 64).await.unwrap();
+    assert_eq!(row_list(&window).await, want[..64], "window");
+    assert_eq!(points(&rec), 0, "looked up once");
+}
+
 /// A subject set waiting on a by-reference view of a base not sorted by
 /// subject, which no base search locates, before a keep on the object: the
 /// pattern's located run declines the subjects for the general match, so a

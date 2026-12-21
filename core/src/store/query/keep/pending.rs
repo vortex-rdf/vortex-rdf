@@ -118,8 +118,9 @@ impl VortexRdfStore {
     }
 
     /// The first `reach` rows of the view this view's waiting keeps leave,
-    /// and none past them. A by-reference view's are a walk of the located
-    /// run of its pattern that stops at its `reach`th kept row
+    /// and none past them, but where lookups answer every keep: every kept
+    /// row then, for the reader to cut. A by-reference view's are a walk of
+    /// the located run of its pattern that stops at its `reach`th kept row
     /// ([`pattern_kept`](Self::pattern_kept)), none of its ids read; where
     /// that run declines, the lookups its keeps allow, which `keep` left
     /// waiting with them, then a pass
@@ -127,9 +128,10 @@ impl VortexRdfStore {
     /// pass over its rows before the keeps, in their order (base order, or a
     /// served view's index's order), that stops once `reach` are kept
     /// ([`passed`](Self::passed)). A walk or pass that keeps fewer went
-    /// through every row, so its rows are the keeps' run: it is cached for
-    /// the view and its clones, as a read that runs them whole caches theirs.
-    /// The empty view for no row, which reads nothing.
+    /// through every row, and lookups that keep more kept every row, so
+    /// either's rows are the keeps' run: it is cached for the view and its
+    /// clones, as a read that runs them whole caches theirs. The empty view
+    /// for no row, which reads nothing.
     pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
         let unkept = self.without_pending_keeps();
         let Some(pending) = &self.pending_keeps else {
@@ -152,12 +154,13 @@ impl VortexRdfStore {
             unkept.passed(&passes, reach).await?
         };
         // Fewer kept rows than the walk or pass reached for: it went
-        // through every row.
+        // through every row. More: lookups, which stop at no reach, kept
+        // every row.
         // A cell already set, or a run in flight, keeps its own.
         if reached
             .quads
             .selection_count()?
-            .is_some_and(|rows| rows < reach)
+            .is_some_and(|rows| rows != reach)
         {
             let _ = pending.whole.set(reached.clone());
         }
@@ -199,7 +202,7 @@ impl VortexRdfStore {
     /// the count of the kept view's first `limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops once it has kept
-    /// `limit`.
+    /// `limit`, and the count of lookups that keep more stops there too.
     pub(in crate::store) async fn pending_count_capped(
         &self,
         limit: usize,
@@ -212,7 +215,7 @@ impl VortexRdfStore {
             return Box::pin(run.size_capped(limit)).await.map(Some);
         }
         let reached = self.pending_reaching(limit).await?;
-        Box::pin(reached.size()).await.map(Some)
+        Box::pin(reached.size_capped(limit)).await.map(Some)
     }
 
     /// This view's waiting keeps run over its every row, in order: the view
