@@ -5,6 +5,7 @@
 //! is one kept of a by-reference index's whole run, whose ids stay unread
 //! (`reference.rs`).
 
+mod reaching;
 mod reference;
 
 use super::*;
