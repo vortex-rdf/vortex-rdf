@@ -304,3 +304,215 @@ async fn a_capped_count_past_its_rows_runs_the_keeps_once_for_clones() {
         assert_eq!(ids_read(&rec), 0, "{residency}: no id read");
     }
 }
+
+/// `view` with each of `keeps` called on it, in order.
+async fn kept_view(view: &VortexRdfStore, keeps: &[(QuadColumn, Keep)]) -> VortexRdfStore {
+    let mut kept = view.clone();
+    for (column, keep) in keeps {
+        kept = kept.keep(*column, keep).await.unwrap();
+    }
+    kept
+}
+
+/// The cases of [`by_reference_view_keeps_answer_as_the_probe`] over
+/// `store`'s tree of 3,000 nodes, each named beside its keeps, in the order
+/// they are called on `(? sub ?)`: eight parents spread over the tree
+/// (`n{i * 70}`), a range of parents, the predicate the pattern binds and
+/// another, a set and a range together, three children located in the
+/// base behind the parents, and a set holding the bound predicate.
+async fn tree_cases(store: &VortexRdfStore) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
+    let node = |i: usize| format!("<http://example.org/n{i:04}>");
+    let mut parents = Vec::new();
+    for i in 0..8 {
+        parents.push(code_of(store, &node(i * 70)).await);
+    }
+    let parents = Keep::set(parents);
+    let mut children = Vec::new();
+    for i in [1, 352, 499] {
+        children.push(code_of(store, &node(i)).await);
+    }
+    let range = children_range(store).await;
+    let sub = code_of(store, "<http://example.org/sub>").await;
+    let label = code_of(store, "<http://example.org/label>").await;
+    let node_type = code_of(store, "<http://example.org/type>").await;
+    vec![
+        ("eight parents", vec![(QuadColumn::O, parents.clone())]),
+        ("a range of parents", vec![(QuadColumn::O, range.clone())]),
+        ("p sub", vec![(QuadColumn::P, Keep::set([sub]))]),
+        ("p label", vec![(QuadColumn::P, Keep::set([label]))]),
+        (
+            "a set and a range",
+            vec![(QuadColumn::O, parents.clone()), (QuadColumn::O, range)],
+        ),
+        (
+            "parents, then children located",
+            vec![
+                (QuadColumn::O, parents),
+                (QuadColumn::S, Keep::set(children)),
+            ],
+        ),
+        (
+            "p sub or type",
+            vec![(QuadColumn::P, Keep::set([sub, node_type]))],
+        ),
+    ]
+}
+
+/// Over `sub`'s 2,999 rows of a tree of 3,000 nodes by reference, every
+/// case of [`tree_cases`], under measured costs and with listing forced,
+/// answers brute force's rows, which the probe of the same keeps answers
+/// too: the kept view's rows, count, window of rows 5 to 15 and count
+/// capped at 7, each read on a fresh keep, and the rows of a keep of the
+/// first parent called once a count has run the waiting keeps. Catches
+/// rows out of base order, a lost keep, and a window cut from the wrong
+/// rows.
+#[tokio::test]
+async fn by_reference_view_keeps_answer_as_the_probe() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    let quads = tree_quads(3_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let (view, sub) = sub_view(store, residency).await;
+        let first = Keep::set([code_of(store, "<http://example.org/n0000>").await]);
+        for (case, keeps) in tree_cases(store).await {
+            let want = kept_sub_rows(store, sub, &keeps).await;
+            let cut =
+                |from: usize, to: usize| want[from.min(want.len())..to.min(want.len())].to_vec();
+            let again = admitted(&want, &[(QuadColumn::O, first.clone())]);
+            for forced in [false, true] {
+                let _costs = forced.then(|| ForcedListingTestRows::set((0, 0)));
+                let what = format!("{residency}, {case}, listing forced {forced}");
+                let mut probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+                for (column, keep) in &keeps {
+                    probe = probe.keep(*column, keep.clone());
+                }
+                assert_eq!(probe_rows(store, &probe).await, want, "{what}: probe");
+                let kept = kept_view(&view, &keeps).await;
+                assert_eq!(row_list(&kept).await, want, "{what}: rows");
+                let kept = kept_view(&view, &keeps).await;
+                assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: size");
+                let kept = kept_view(&view, &keeps).await;
+                let window = kept.window(5, 10).await.unwrap();
+                assert_eq!(row_list(&window).await, cut(5, 15), "{what}: window");
+                let kept = kept_view(&view, &keeps).await;
+                assert_eq!(
+                    kept.size_capped(7).await.unwrap(),
+                    want.len().min(7),
+                    "{what}: capped count"
+                );
+                let kept = kept_view(&view, &keeps).await;
+                kept.size().await.unwrap();
+                let kept = kept.keep(QuadColumn::O, &first).await.unwrap();
+                assert_eq!(row_list(&kept).await, again, "{what}: a keep after");
+            }
+        }
+    }
+}
+
+/// `(? p1 ? g1)`, a by-reference run of `p1`'s 4,000 rows whose match left
+/// its graph beside its unread ids (2,000 of them in `g1`), kept to the
+/// objects `o1` and `o3`, answers brute force's 572 rows of `p1` in `g1`,
+/// read whole and windowed to its first 64, under measured costs and with
+/// listing forced; the window walks the pattern's located run. Catches a
+/// graph check lost from the pattern's codes, and a filter left unresolved
+/// on the kept view.
+#[tokio::test]
+async fn a_graph_bound_by_reference_views_keeps_keep_its_matches() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    let graphs = [GraphName::DefaultGraph, iri_graph("g1")];
+    let quads = graph_modular_quads(20_000, 5, 5, 7, &graphs);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, Some(&iri("p1")), None, Some(&graphs[1])).await;
+        assert!(
+            selection_pending(&view),
+            "{residency}: the run's ids unread"
+        );
+        let p1 = code_of(store, "<http://example.org/p1>").await;
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let o1 = code_of(store, "\"o1\"").await;
+        let o3 = code_of(store, "\"o3\"").await;
+        let keep = Keep::set([o1, o3]);
+        let matches = [
+            (QuadColumn::P, Keep::set([p1])),
+            (QuadColumn::G, Keep::set([g1])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        let want = admitted(&row_list(store).await, &matches);
+        assert_eq!(want.len(), 572, "{residency}: i % 70 of 1 or 31");
+        for forced in [false, true] {
+            let _costs = forced.then(|| ForcedListingTestRows::set((0, 0)));
+            let what = format!("{residency}, listing forced {forced}");
+            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+            let window = kept.window(0, 64).await.unwrap();
+            assert_eq!(row_list(&window).await, want[..64], "{what}: window");
+            if locate_enabled() {
+                assert_eq!(
+                    rec.count(&Event::PendingKeepsLocated(64)),
+                    1,
+                    "{what}: the window walked the located run"
+                );
+            }
+        }
+    }
+}
+
+/// A subject set waiting on a by-reference view of a base not sorted by
+/// subject, which no base search locates, before a keep on the object: the
+/// pattern's located run declines the subjects for the general match, so a
+/// window and a count take the keeps' pass. In memory, `(? p1 ?)` over
+/// 10,000 quads written rotated, subjects 1, 2, 1,501 and 2,996 (2 not of
+/// `p1`), then the objects `o1` and `o3` (2,996's is `o2`): the first of
+/// brute force's rows, and 2 of them. Catches a run declined for the
+/// general match answering wrongly, or nothing.
+#[tokio::test]
+async fn a_waiting_subject_keep_the_run_declines_keeps_the_pass() {
+    let quads = graph_modular_quads(10_000, 5, 5, 7, &[GraphName::DefaultGraph]);
+    let (_dir, path) = write_unsorted_reference_store_file(&quads, 7).await;
+    let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
+    assert!(selection_pending(&view), "the run's ids unread");
+    let mut subjects = Vec::new();
+    for i in [1, 2, 1_501, 2_996] {
+        let spelling = format!("<http://example.org/s{i:05}>");
+        subjects.push(code_of(&store, &spelling).await);
+    }
+    let subjects = Keep::set(subjects);
+    let objects = Keep::set([
+        code_of(&store, "\"o1\"").await,
+        code_of(&store, "\"o3\"").await,
+    ]);
+    let p1 = code_of(&store, "<http://example.org/p1>").await;
+    let keeps = [
+        (QuadColumn::S, subjects.clone()),
+        (QuadColumn::O, objects.clone()),
+    ];
+    let mut matches = vec![(QuadColumn::P, Keep::set([p1]))];
+    matches.extend(keeps.iter().cloned());
+    let want = admitted(&row_list(&store).await, &matches);
+    assert_eq!(want.len(), 2, "subjects 1 and 1,501");
+    let rec = Recorder::start();
+    let kept = kept_view(&view, &keeps).await;
+    assert_eq!(rec.count(&Event::KeepPending), 2, "both keeps wait");
+    let window = kept.window(0, 1).await.unwrap();
+    assert_eq!(row_list(&window).await, want[..1], "the first row");
+    assert_eq!(kept.size().await.unwrap(), 2, "count");
+    assert_eq!(
+        rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
+        0,
+        "the run answered no read"
+    );
+    if locate_enabled() {
+        assert!(
+            rec.count(&Event::LocatedKeepDeclined) >= 2,
+            "the run declined both reads"
+        );
+    }
+}
