@@ -38,6 +38,7 @@ pub(crate) mod reference;
 mod resolve;
 #[cfg(feature = "file-io")]
 mod rid_reads;
+mod row_ids;
 pub(crate) mod serve;
 
 pub(crate) use components::{

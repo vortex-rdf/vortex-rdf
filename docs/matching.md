@@ -291,7 +291,7 @@ Each stage in the code, and where the details are below:
 |---|---|---|
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L200), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
-| 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L521), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L261) | [§6.2](#62-secondary-index-routing) |
+| 2 · secondary-index routing | [`memory.rs:82-152`](../core/src/store/query/matching/memory.rs#L82-L152 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L522), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L261) | [§6.2](#62-secondary-index-routing) |
 | 3 · residual column filtering | [`memory.rs:154-170`](../core/src/store/query/matching/memory.rs#L154-L170 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L281), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual/compare.rs#L139) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:171-178`](../core/src/store/query/matching/memory.rs#L171-L178 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
@@ -410,7 +410,7 @@ column ([`keeps`](../core/src/zone_stats/quad_zones.rs#L77): the Dictionary
 layout's components and a string layout's copy children, built or loaded).
 The run's rows are contiguous in the component, so the component's own `g`
 column decides them a zone at a time
-([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L43)) instead of
+([`GraphCheck`](../core/src/store/indexes/graph_check.rs#L44)) instead of
 stage 3 comparing the graph at the base rows the run lists:
 
 - a zone whose bounds or recorded graphs rule the graph out is skipped, and
@@ -437,7 +437,7 @@ finding every match first. A view read row by row (`match_pattern`:
 serve plan over the run with its check still pending, shared with the view's
 pending ids, so the match tests no row. A count adds the zones' counts; a
 window, in the component's order, checks only the zones up to its last row
-([`window_span`](../core/src/store/indexes/graph_check.rs#L144)); the first
+([`window_span`](../core/src/store/indexes/graph_check.rs#L145)); the first
 partition, keep or read of every row finds the run's matching rows once, for
 the plan and the ids alike: their positions in the component beside their row
 ids (one range of the component when they are contiguous), read in the
@@ -749,7 +749,7 @@ Each stage in the code, and where the details are below:
 |---|---|---|
 | Prelude | [`file.rs:41-43`](../core/src/store/query/matching/file.rs#L41-L43 "existing_filter") | [§7](#7-the-file-path) |
 | 1 · subject chunk probe and prefix | [`file.rs:44-50`](../core/src/store/query/matching/file.rs#L44-L50 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L221), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
-| 2 · secondary-index routing | [`file.rs:51-64`](../core/src/store/query/matching/file.rs#L51-L64 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L547) | [§8](#8-the-index-resolvers) |
+| 2 · secondary-index routing | [`file.rs:51-64`](../core/src/store/query/matching/file.rs#L51-L64 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L548) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:22-90`](../core/src/store/query/matching/file.rs#L22-L90 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
 | 4 · selection and serve plan | [`file.rs:69-70`](../core/src/store/query/matching/file.rs#L69-L70 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L261) and [`file.rs:154-168`](../core/src/store/query/matching/file.rs#L154-L168 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L249), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L690) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:170-185`](../core/src/store/query/matching/file.rs#L170-L185 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L207) | [§7.3](#73-what-ends-up-on-the-view) |
@@ -1081,7 +1081,7 @@ run's rids already ascend, so an in-memory run's decode is its base order as
 it is, neither copied nor checked
 ([`materialized`](../core/src/store/indexes/lazy_ids.rs)), and a file run's
 are checked, not sorted
-([`sorted_row_ids`](../core/src/store/indexes/components.rs)); a copy run's scatter
+([`sorted_row_ids`](../core/src/store/indexes/row_ids.rs)); a copy run's scatter
 over a window of the base, and while that window holds under 64 rows per
 rid they are set as bits of a bitmap over it and read back in order, two
 linear passes where a comparison sort costs `n log n`; only rids spread
