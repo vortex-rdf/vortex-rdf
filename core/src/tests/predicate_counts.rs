@@ -362,3 +362,75 @@ async fn a_written_view_counts_its_own_rows() {
         }
     }
 }
+
+/// `n` quads in `(s, p, o, g)` order over few terms (a subject for each
+/// hundred quads, a hundred objects, three predicates), so their codes, not
+/// their dictionary, set a build's peak.
+fn dense_raws(n: usize) -> Vec<crate::store::RawQuad> {
+    let mut raws: Vec<_> = (0..n)
+        .map(|i| {
+            crate::store::RawQuad::from_quad(&Quad::new(
+                iri(&format!("s{:06}", i / 100)),
+                iri(&format!("p{}", i % 3)),
+                iri(&format!("o{:03}", i % 100)),
+                GraphName::DefaultGraph,
+            ))
+        })
+        .collect();
+    raws.sort();
+    raws
+}
+
+#[test]
+fn counting_raises_no_peak_of_an_in_memory_build() {
+    use crate::store::builders::{build_components, build_parts_from_raws};
+    use crate::store::indexes::IndexInput;
+    use crate::store::layouts::dictionary::ingest::{InterningQuadBuilder, finish_interned};
+    use crate::store::layouts::dictionary::{TermDictionary, build_code_chunk, encode_quads};
+    use crate::tests::heap::peak_growth;
+
+    let raws = dense_raws(60_000);
+    // The predicate counts, a few dozen bytes, and the allocator's rounding.
+    let slack = 64 * 1024;
+    // The first build sets up what the process keeps (a pool's threads, a
+    // table it fills once): build once before metering, so every metered
+    // build starts from the same, settled process.
+    build_parts_from_raws(&raws, LayoutStrategy::Dictionary, &[]).unwrap();
+
+    // The sorted builder, against its stages without the count.
+    let (_, built) =
+        peak_growth(|| build_parts_from_raws(&raws, LayoutStrategy::Dictionary, &[]).unwrap());
+    let (_, stages) = peak_growth(|| {
+        let (dict, code_map) = TermDictionary::from_quads_with_map(&raws).unwrap();
+        let codes = encode_quads(&raws, &code_map).unwrap();
+        let array = build_code_chunk(&codes, 0..raws.len(), true).unwrap();
+        let components = build_components(&[], IndexInput::Codes(&codes)).unwrap();
+        (dict, array, components)
+    });
+    assert!(
+        built <= stages + slack,
+        "the sorted build peaked {built} bytes up, its stages {stages}"
+    );
+
+    // The interning builder, against its stages without the count.
+    let interned = || {
+        let mut interner = InterningQuadBuilder::new();
+        for raw in &raws {
+            interner.push(raw.clone());
+        }
+        interner
+    };
+    let interner = interned();
+    let (_, built) = peak_growth(move || finish_interned(interner, &vec![]).unwrap());
+    let interner = interned();
+    let (_, stages) = peak_growth(move || {
+        let (dict, codes) = interner.finish().unwrap();
+        let array = build_code_chunk(&codes, 0..codes.s.len(), true).unwrap();
+        let components = build_components(&[], IndexInput::Codes(&codes)).unwrap();
+        (dict, array, components)
+    });
+    assert!(
+        built <= stages + slack,
+        "the interning build peaked {built} bytes up, its stages {stages}"
+    );
+}

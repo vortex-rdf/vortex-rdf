@@ -185,7 +185,7 @@ of its adjacent repeats, and built into one struct of primary columns through
 index families are sorted over that same vector ([§8](#8-secondary-indexes-at-build-time)).
 
 **Dictionary layout.** Terms are interned as they arrive
-([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L180)):
+([`InterningQuadBuilder`](../core/src/store/layouts/dictionary/ingest.rs#L190)):
 each distinct term is held once (a `Box<str>`-keyed map under hashbrown's
 default hasher, seeded per map, so input crafted to collide under one fixed
 hash cannot make the ingest quadratic), and each quad is kept as four
@@ -201,7 +201,7 @@ predicate's quads and its distinct subjects, a new `(s, p)` pair starting
 each, as the rows pass in order, and its distinct objects from its `(p, o)`
 pairs, sorted and stripped of repeats apart. The string layouts count
 nothing.
-[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L111) is
+[`DictionaryQuadSink`](../core/src/store/layouts/dictionary/ingest.rs#L121) is
 the push-based form of the same ingest, for callers that produce quads one at a
 time (the wasm array path). Its `push_quad` takes a borrowed `oxrdf` quad and
 spells each term into one buffer it reuses, so a term already interned is

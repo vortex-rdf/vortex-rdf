@@ -392,12 +392,7 @@ pub(crate) fn build_parts_from_raws(
         LayoutStrategy::Dictionary => {
             let (dict, code_map) = TermDictionary::from_quads_with_map(raws)?;
             let codes = dictionary::encode_quads(raws, &code_map)?;
-            Ok(BuiltArray {
-                array: dictionary::build_code_chunk(&codes, 0..raws.len(), true)?,
-                components: build_components(indexes, IndexInput::Codes(&codes))?,
-                dict: Some(Arc::new(dict)),
-                predicate_stats: Some(Arc::new(PredicateStats::of_codes(&codes))),
-            })
+            dictionary::ingest::parts_of_codes(dict, &codes, indexes)
         }
         strategy => Ok(BuiltArray {
             array: build_struct_array(raws, strategy, true)?,

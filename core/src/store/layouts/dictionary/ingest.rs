@@ -24,7 +24,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::RawQuad;
 use crate::store::builders::{BuiltArray, build_components};
-use crate::store::indexes::{IndexInput, Indexes};
+use crate::store::indexes::{IndexInput, IndexType, Indexes};
 use crate::store::predicate_counts::PredicateStats;
 use crate::store::schema::TermCode;
 
@@ -90,15 +90,25 @@ pub(crate) fn finish_interned(
     indexes: &Indexes,
 ) -> Result<BuiltArray> {
     let (dict, codes) = interner.finish()?;
-    // The codes are in global (s, p, o, g) order, rows or none: `s` is
-    // stamped sorted.
-    let array = build_code_chunk(&codes, 0..codes.s.len(), true)?;
-    let components = build_components(indexes, IndexInput::Codes(&codes))?;
+    parts_of_codes(dict, &codes, indexes)
+}
+
+/// The single-chunk Dictionary-layout parts of `codes`, quads in global
+/// (s, p, o, g) order (rows or none: `s` is stamped sorted) whose terms
+/// `dict` holds, with the `indexes`' components beside them. The predicates
+/// are counted first, so their pairs are freed before the chunk and the
+/// components copy the codes: the count adds nothing to the build's peak.
+pub(crate) fn parts_of_codes(
+    dict: TermDictionary,
+    codes: &QuadCodes,
+    indexes: &[IndexType],
+) -> Result<BuiltArray> {
+    let predicate_stats = Arc::new(PredicateStats::of_codes(codes));
     Ok(BuiltArray {
-        array,
-        components,
+        array: build_code_chunk(codes, 0..codes.s.len(), true)?,
+        components: build_components(indexes, IndexInput::Codes(codes))?,
         dict: Some(Arc::new(dict)),
-        predicate_stats: Some(Arc::new(PredicateStats::of_codes(&codes))),
+        predicate_stats: Some(predicate_stats),
     })
 }
 
