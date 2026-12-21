@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use oxrdfio::RdfFormat;
 
 use super::kept_passes::{
-    ROWS, SPLIT_ROWS, admitted, consumed_ranges, kept_quads, kept_stores, pieces_and_parts,
+    ROWS, SPLIT_ROWS, consumed_ranges, kept_quads, kept_stores, pieces_and_parts,
 };
 use super::*;
 use crate::zone_stats::zone_map::ZONE_ROWS;
