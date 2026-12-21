@@ -613,6 +613,7 @@ fn test_parts_stream_requires_dictionary_beside_code_rows() {
         array: bare_code_quad_array(&[1, 2, 3]),
         components: Vec::new(),
         dict: None,
+        predicate_stats: None,
     };
     let _ = parts.into_stream();
 }
