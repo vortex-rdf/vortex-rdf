@@ -273,6 +273,9 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
             for &needle in &needles {
                 assert_eq_search(probe, &at, start, width, needle);
             }
+            if want.is_sorted() {
+                assert_window_bounds(probe, start, &want, &needles);
+            }
         }
     }
     for &needle in &needles {
@@ -292,6 +295,38 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
             want,
             "read_at {:?}..",
             &indices[..indices.len().min(6)]
+        );
+    }
+}
+
+/// `bounds_in` over the ascending `window` read from `start` against its own
+/// `partition_point`s, for `needles` and for needles inside the window: its
+/// first, middle and last values, and one either side of them.
+fn assert_window_bounds(
+    probe: &vortex_rdf_encoded_search::SortedProbe,
+    start: usize,
+    window: &[u64],
+    needles: &[u64],
+) {
+    let (first, middle, last) = (
+        window[0],
+        window[window.len() / 2],
+        window[window.len() - 1],
+    );
+    let inside = [
+        first.saturating_sub(1),
+        first,
+        middle,
+        middle.saturating_add(1),
+        last,
+    ];
+    for &needle in needles.iter().chain(&inside) {
+        let (lo, hi) = canonical_index_bounds(window, needle);
+        assert_eq!(
+            probe.bounds_in(start..start + window.len(), needle),
+            (start + lo, start + hi),
+            "bounds_in({start}..+{}, {needle})",
+            window.len()
         );
     }
 }

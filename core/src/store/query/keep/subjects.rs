@@ -155,17 +155,22 @@ impl Backend {
         {
             return Ok(None);
         }
-        let mut rows: Vec<u64> = runs.iter().flat_map(Range::clone).collect();
+        // Sized once: a list grown as it fills copies at each growth.
+        let mut rows: Vec<u64> = Vec::with_capacity(located);
+        for run in &runs {
+            rows.extend(run.clone());
+        }
         if !columns.is_empty() && !rows.is_empty() {
             let Some(values) = self.base_codes_at(&columns, &rows).await? else {
                 return Ok(None);
             };
-            rows = rows
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| past.iter().zip(&values).all(|(&code, at)| at[i] == code))
-                .map(|(_, &row)| row)
-                .collect();
+            // `retain` visits the rows once, in order: `i` is each one's index.
+            let mut i = 0;
+            rows.retain(|_| {
+                let kept = past.iter().zip(&values).all(|(&code, at)| at[i] == code);
+                i += 1;
+                kept
+            });
         }
         observe!(SubjectsLocated(located));
         Ok(Some(rows))

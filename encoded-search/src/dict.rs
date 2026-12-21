@@ -5,6 +5,7 @@
 
 use crate::bitpacked;
 use crate::node::{FL_CHUNK, Node};
+use crate::runend::RunEndNode;
 use crate::search::{EqSink, partition};
 use std::ops::Range;
 
@@ -118,6 +119,19 @@ impl<'a> DictNode<'a> {
             }
             CodeOf::Several => false,
         }
+    }
+
+    /// The codes as runs, with the dictionary value each code names: a
+    /// column whose codes are stored as runs is searched run by run, each
+    /// run's value read through the dictionary ([`RunEndNode::bounds`]).
+    /// `None` for codes of any other shape.
+    pub(crate) fn runs(&self) -> Option<(&RunEndNode<'a>, impl Fn(u64) -> u64 + '_)> {
+        let Node::RunEnd(runs) = &*self.codes else {
+            return None;
+        };
+        // A code is below the values' length (a construction invariant), so
+        // it fits a `usize`.
+        Some((runs, |code: u64| self.values.value_at(code as usize)))
     }
 
     /// First index whose value is `>= needle`, probing the composed values;
@@ -612,5 +626,65 @@ mod tests {
         assert_eq!((n.lower_bound(8), n.upper_bound(8)), (7, 7));
         assert_eq!(n.value_at(4), 5);
         assert_eq!(n.value_at(6), 7);
+    }
+
+    /// A dictionary whose codes are stored as runs is searched run by run,
+    /// each run's value read through the dictionary, whole or within a
+    /// window: a bisection of the composed values would search the codes'
+    /// run ends again at each of its steps. The dictionary's values need not
+    /// ascend, only the values the codes name in order.
+    #[test]
+    fn a_dictionary_over_run_codes_searches_its_runs() {
+        use crate::bitpacked::packed_16;
+        use crate::runend::RunEndNode;
+        // 2,048 runs of three rows, run `r` naming the value `10 * r` in a
+        // dictionary that holds its values out of order: code `c` names
+        // `10 * (7c mod 2,048)`, so run `r` takes the code `1,463r mod 2,048`
+        // (1,463 is 7's inverse mod 2,048).
+        let runs = 2_048u64;
+        let ends: Vec<u32> = (1..=runs as u32).map(|run| 3 * run).collect();
+        let codes: Vec<u64> = (0..runs).map(|run| run * 1_463 % runs).collect();
+        let dictionary: Vec<u64> = (0..runs).map(|code| 10 * (7 * code % runs)).collect();
+        let mut words = Vec::new();
+        let probe = crate::SortedProbe {
+            root: Node::Dict(DictNode::new(
+                Node::RunEnd(RunEndNode::new(
+                    Node::BitPacked(packed_16(&ends, &mut words)),
+                    Node::Primitive(Words::U64(&codes)),
+                    0,
+                    3 * runs as usize,
+                )),
+                Node::Primitive(Words::U64(&dictionary)),
+            )),
+        };
+        // A search of the ends reads at most 12 of them (2,048 runs), and
+        // each bound one more.
+        let most = 2 * 12 + 2;
+        let whole = 0..3 * runs as usize;
+        for (window, needle, want) in [
+            (whole.clone(), 5_000, (1_500, 1_503)),
+            (whole.clone(), 5_001, (1_503, 1_503)),
+            (whole.clone(), 20_470, (6_141, 6_144)),
+            (1_000..4_000, 5_000, (1_500, 1_503)),
+            (1_000..4_000, 3_330, (1_000, 1_002)),
+            (1_000..4_000, 0, (1_000, 1_000)),
+            (1_000..4_000, 20_000, (4_000, 4_000)),
+        ] {
+            let reads = unpacked_by(|| {
+                assert_eq!(
+                    probe.bounds_in(window.clone(), needle),
+                    want,
+                    "window {window:?}, needle {needle}"
+                );
+            });
+            assert!(
+                reads <= most,
+                "window {window:?}, needle {needle}: {reads} reads of the ends"
+            );
+            if window == whole {
+                let reads = unpacked_by(|| assert_eq!(probe.bounds(needle), want, "{needle}"));
+                assert!(reads <= most, "needle {needle}: {reads} reads of the ends");
+            }
+        }
     }
 }
