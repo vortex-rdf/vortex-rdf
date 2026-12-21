@@ -430,10 +430,12 @@ fn tested_then_listed(events: &[Event]) -> (u64, Option<u64>) {
 /// five of the run's first rows, the window fills in the first block,
 /// which searches nothing; beside `<Node>`, every node's type, the codes
 /// list more rows than the rest of the run costs tested, which the search
-/// of `<Node>` shows, and the window is tested to the run's end.
+/// of `<Node>` shows, and the window is tested to the run's end. All of it
+/// holds with zones off too, where the run asks no statistics and the run
+/// it lists has none to keep.
 #[tokio::test]
 async fn a_window_lists_the_rest_once_its_test_costs_the_listing() {
-    use crate::store::test_hooks::ForcedListingTestRows;
+    use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
 
     if !locate_enabled() {
         return;
@@ -442,7 +444,9 @@ async fn a_window_lists_the_rest_once_its_test_costs_the_listing() {
     let quads = tree_quads(20_000);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
-    for (residency, store) in &stores {
+    for ((residency, store), zones) in stores.iter().flat_map(|s| [(s, true), (s, false)]) {
+        let _zones = ForcedZones::set(zones);
+        let residency = format!("{residency}, zones {}", if zones { "on" } else { "off" });
         let sub = code_of(store, "<http://example.org/sub>").await;
         let mut labels = Vec::new();
         for i in 0..60 {

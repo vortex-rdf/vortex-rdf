@@ -79,8 +79,8 @@ async fn a_keep_of_a_few_located_rows_reads_points() {
 /// on an unindexed file): the filter is checked at the located rows before
 /// the keep reads its column, so a row the filter drops is not kept even
 /// where the keep admits its value, and a filter that drops every located
-/// row keeps none, reading no column. The in-memory store keeps the same
-/// rows.
+/// row keeps none, reading no column and leaving no pass to the read. The
+/// in-memory store keeps the same rows.
 #[tokio::test]
 async fn point_reads_check_a_pending_filter_before_the_keep() {
     let quads = modular_quads(2_000, 7, 11);
@@ -114,16 +114,19 @@ async fn point_reads_check_a_pending_filter_before_the_keep() {
             .keep(QuadColumn::O, &object_keep)
             .await
             .unwrap();
+        let waiting = rec.count(&Event::KeepPending);
         let points = rec.picked(|event| match event {
             Event::KeepByPoints(rows) => Some(*rows),
             _ => None,
         });
+        let rows = sorted_rows(&kept).await;
         let spawned = rec.count(&Event::SplitSpawned);
         drop(rec);
+        assert_eq!(waiting, 0, "{case}: both keeps answered when called");
         // Only the located rows the filter keeps are read for the object.
         let expected_points = if kept_rows == 0 { vec![] } else { vec![3] };
         assert_eq!(points, expected_points, "{case}: points read");
-        assert_eq!(spawned, 0, "{case}: nothing spawned");
+        assert_eq!(spawned, 0, "{case}: nothing spawned, the read included");
         let memory_kept = matched_view(&memory, None, Some(&p2), None, None)
             .await
             .keep(QuadColumn::S, &subject_keep)
@@ -132,7 +135,6 @@ async fn point_reads_check_a_pending_filter_before_the_keep() {
             .keep(QuadColumn::O, &object_keep)
             .await
             .unwrap();
-        let rows = sorted_rows(&kept).await;
         assert_eq!(rows.len(), kept_rows, "{case}");
         assert_eq!(rows, sorted_rows(&memory_kept).await, "{case}");
     }

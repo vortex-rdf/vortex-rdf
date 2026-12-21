@@ -766,3 +766,172 @@ async fn every_read_of_a_pending_compare_answers_as_the_eager_match() {
         );
     }
 }
+
+/// The pass a pending compare's search declines is weighed again over the
+/// compare's matches, at an id list's price: where they are most of the
+/// rows, searching them costs less than passing them. Over 40,000 rows, of
+/// which `p0` holds seven in eight, 200 subjects (16 probe reads a code, by
+/// ⌊log2 40,000⌋ + 1, past the pass's 40,000 / 16 = 2,500) compare first,
+/// then are searched among the 35,000 matches (8 a code, under their pass's
+/// 35,000 / 16 = 2,187).
+#[tokio::test]
+async fn dense_matches_of_a_pending_compare_are_searched() {
+    let rows = 40_000;
+    let quads: Vec<Quad> = (0..rows)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:06}"),
+                &format!("http://example.org/p{}", usize::from(i % 8 == 7)),
+                &format!("o{}", i % 50),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    let store = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let p0 = iri("p0");
+    // 199 is 7 mod 8: every eighth subject picked holds `p1`.
+    let picked: Vec<usize> = (0..200).map(|k| k * 199).collect();
+    let mut subjects = Vec::new();
+    for &i in &picked {
+        subjects.push(subject_code(&store, i).await);
+    }
+    let view = matched_view(&store, None, Some(&p0), None, None).await;
+    let rec = Recorder::start();
+    let kept = view
+        .keep(QuadColumn::S, &Keep::set(subjects))
+        .await
+        .unwrap();
+    // The keep waits for the view's first read, which runs it.
+    kept.size().await.unwrap();
+    assert_eq!(
+        compared_rows(&rec).iter().sum::<u64>(),
+        rows as u64,
+        "compared first"
+    );
+    assert_eq!(
+        rec.count(&Event::SortedRunKeep),
+        1,
+        "then the matches searched"
+    );
+    let want: Vec<Quad> = picked
+        .iter()
+        .map(|&i| quads[i].clone())
+        .filter(|quad| quad.predicate == p0)
+        .collect();
+    assert_eq!(want.len(), 175);
+    assert_eq!(kept.quads_vec().await.unwrap(), want);
+}
+
+/// `4 * ZONE_ROWS` quads, one per subject `s{i:06}`, so in row order, with
+/// the predicate `p{i % 2}` and the default graph: the objects `"a{i % 5}"`
+/// fill the first two zones and `"b{i % 5}"` the last two, so no zone holds
+/// both.
+fn objects_apart_quads() -> Vec<Quad> {
+    (0..4 * ZONE_ROWS)
+        .map(|i| {
+            let object = if i < 2 * ZONE_ROWS { 'a' } else { 'b' };
+            make_quad(
+                &format!("http://example.org/s{i:06}"),
+                &format!("http://example.org/p{}", i % 2),
+                &format!("{object}{}", i % 5),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// A keep whose zones rule out every zone a pending compare has left to
+/// compare keeps no row, compares none and passes none: `p0`'s compare,
+/// narrowed by a subject range to the first two zones, whose objects are all
+/// `"a…"`, meets a waiting keep of two `"b…"` objects. A full read narrows
+/// the compare by the keep's zones, every one vetoed, and has no row left to
+/// pass; a window or a capped count walks from the first zone no keep rules
+/// out, and there is none, so it leaves no compare pending.
+#[tokio::test]
+async fn a_keep_ruling_out_every_zone_left_to_compare_compares_nothing() {
+    let _zones = ForcedZones::set(true);
+    let store = built_store(objects_apart_quads(), LayoutStrategy::Dictionary, vec![]).await;
+    let p0 = iri("p0");
+    let subjects =
+        Keep::range(subject_code(&store, 0).await..subject_code(&store, 2 * ZONE_ROWS).await);
+    let objects = Keep::set([
+        code_of(&store, "\"b1\"").await,
+        code_of(&store, "\"b2\"").await,
+    ]);
+    let kept = || async {
+        let view = matched_view(&store, None, Some(&p0), None, None).await;
+        let rec = Recorder::start();
+        let narrowed = view.keep(QuadColumn::S, &subjects).await.unwrap();
+        let kept = narrowed.keep(QuadColumn::O, &objects).await.unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), 1, "the objects wait");
+        assert_eq!(
+            narrowed.debug_row_ids_materialized(),
+            Some(false),
+            "the compare pending over the range"
+        );
+        kept
+    };
+    for read in ["rows", "window", "capped count"] {
+        let kept = kept().await;
+        let rec = Recorder::start();
+        match read {
+            "rows" => assert!(row_list(&kept).await.is_empty(), "{read}"),
+            "window" => {
+                let window = kept.window(0, 10).await.unwrap();
+                assert!(row_list(&window).await.is_empty(), "{read}");
+            }
+            _ => assert_eq!(kept.size_capped(10).await.unwrap(), 0, "{read}"),
+        }
+        assert_eq!(
+            compared_rows(&rec).iter().sum::<u64>(),
+            0,
+            "{read}: no row compared"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::KeepPassed { .. })),
+            0,
+            "{read}: no row passed"
+        );
+        if read != "rows" {
+            assert_eq!(
+                rec.count(&Event::ResidualDeferred),
+                0,
+                "{read}: no compare left pending"
+            );
+        }
+    }
+}
+
+/// A window of a waiting keep that reaches every row a pending compare
+/// selects takes the compare whole, as a full read would, and keeps its
+/// matches for every clone of the view; a shorter one walks it part by
+/// part and keeps none. Over `p0`'s compare of 12,000 rows, zones off.
+#[tokio::test]
+async fn a_window_reaching_every_compared_row_keeps_the_matches() {
+    let quads = graph_modular_quads(12_000, 5, 2, 7, &[GraphName::DefaultGraph]);
+    let store = built_store(quads, LayoutStrategy::Dictionary, vec![]).await;
+    let p0 = iri("p0");
+    let codes = [
+        code_of(&store, "\"o1\"").await,
+        code_of(&store, "\"o2\"").await,
+    ];
+    let objects = Keep::set(codes);
+    let p0_code = code_of(&store, "<http://example.org/p0>").await;
+    let want: Vec<[TermCode; 4]> = row_list(&store)
+        .await
+        .into_iter()
+        .filter(|row| row[1] == p0_code && codes.contains(&row[2]))
+        .collect();
+    for (limit, kept_matches) in [(12_000, true), (10, false)] {
+        let view = matched_view(&store, None, Some(&p0), None, None).await;
+        let kept = view.keep(QuadColumn::O, &objects).await.unwrap();
+        let window = kept.window(0, limit).await.unwrap();
+        let rows = row_list(&window).await;
+        assert_eq!(rows, want[..limit.min(want.len())], "{limit}");
+        assert_eq!(
+            view.debug_row_ids_materialized(),
+            Some(kept_matches),
+            "{limit}: the matches kept"
+        );
+    }
+}
