@@ -123,12 +123,13 @@ impl QuadsSource {
         self.selection.count(self.base_len())
     }
 
-    /// The base's rows as far as they are known without I/O ([`BaseRows`]):
-    /// the bound `view_statistics` reports and a window tests, the selected
-    /// rows wherever those are known. An in-memory compare not yet run
-    /// counts as a pending filter does: the rows it compares, never running
-    /// it; a run checked against its graph and not yet counted, as an
-    /// unread run does: its width, never checking it.
+    /// The base's rows as far as they are known without I/O ([`BaseRows`]),
+    /// the bound a window tests and `view_statistics` reports before a bound
+    /// predicate's counts cap it: the selected rows wherever those are known.
+    /// An in-memory compare not yet run counts as a pending filter does: the
+    /// rows it compares, never running it; a run checked against its graph
+    /// and not yet counted, as an unread run does: its width, never checking
+    /// it.
     pub(crate) fn base_rows(&self) -> BaseRows {
         let base_len = self.base_len();
         if let Some(rows) = self.selection.rows_to_compare() {

@@ -34,7 +34,8 @@ impl VortexRdfStore {
     /// pending filter and row order included: one with no `offset` whose
     /// `limit` is at least the view's row count, or a bound on it, known
     /// without reading (the `rows.upper_bound` of
-    /// [`view_statistics`](Self::view_statistics)). Two views are never the
+    /// [`view_statistics`](Self::view_statistics) before a bound predicate's
+    /// counts cap it, as counts only inform statistics). Two views are never the
     /// view as it is, whatever the bound, as their windows read what their
     /// reads would anyway: a file view whose reads take a pending filter of
     /// code equalities by its masks first, whose window evaluates the filter,
@@ -148,11 +149,12 @@ impl VortexRdfStore {
 
     /// Whether a window of `limit` rows after `offset` can cut a row of this
     /// view, known without reading one. It cannot with no offset and a limit
-    /// at least the `rows.upper_bound` of
-    /// [`view_statistics`](Self::view_statistics), the base's rows from
+    /// at least the base's rows from
     /// [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows): the
     /// selected rows (a pending run's width, or every base row while that is
-    /// unknown), which decodes nothing. A view whose window kept its filter's
+    /// unknown), which decodes nothing. That is the `rows.upper_bound` of
+    /// [`view_statistics`](Self::view_statistics) before a bound predicate's
+    /// counts cap it: a file's counts are trusted for statistics only. A view whose window kept its filter's
     /// masks knows its rows exactly from them. An in-memory compare left
     /// pending always may cut: its window
     /// ([`QuadsSource::located_window`](crate::store::QuadsSource::located_window))
