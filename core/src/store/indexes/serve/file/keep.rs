@@ -220,12 +220,12 @@ struct ReachingRows<A> {
     /// Whether a code is admitted: the column's index among the keeps', the
     /// code.
     admits: A,
-    /// A read's rows kept by a keep's column, as indices among its rows, in
-    /// order.
-    kept: Vec<usize>,
+    /// A read's rows every keep's column tested so far admits, as indices
+    /// among its rows, in order.
+    admitted: Vec<usize>,
     /// The rows kept so far, in the child's order, each beside its base row
     /// id, and how many rows were tested.
-    pass: PassRows,
+    kept: PassRows,
 }
 
 impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
@@ -234,8 +234,8 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
     fn new(admits: A, reach: usize, capacity: usize) -> Self {
         Self {
             admits,
-            kept: Vec::new(),
-            pass: PassRows::new(reach, capacity),
+            admitted: Vec::new(),
+            kept: PassRows::new(reach, capacity),
         }
     }
 
@@ -252,7 +252,7 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
         codes: &[Buffer<TermCode>],
         row: impl Fn(usize) -> (u64, RowId),
     ) {
-        self.pass.tested += rows.len();
+        self.kept.tested += rows.len();
         let Some((first, rest)) = codes.split_first() else {
             rows.for_each(|k| self.push(row(k)));
             return;
@@ -265,20 +265,20 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
             }
             return;
         }
-        self.kept.clear();
+        self.admitted.clear();
         for (k, &code) in rows.clone().zip(&first[rows]) {
             if (self.admits)(0, code) {
-                self.kept.push(k);
+                self.admitted.push(k);
             }
         }
         for (i, column) in rest.iter().enumerate() {
-            self.kept.retain(|&k| (self.admits)(i + 1, column[k]));
+            self.admitted.retain(|&k| (self.admits)(i + 1, column[k]));
         }
-        let kept = std::mem::take(&mut self.kept);
-        for &k in &kept {
+        let admitted = std::mem::take(&mut self.admitted);
+        for &k in &admitted {
             self.push(row(k));
         }
-        self.kept = kept;
+        self.admitted = admitted;
     }
 
     /// Keeps the rows `rows` of a read (indices among its rows) untested,
@@ -286,24 +286,24 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
     /// its position and base row id (`row` of its index among the read's
     /// rows); how many it kept.
     fn take_untested(&mut self, rows: Range<usize>, row: impl Fn(usize) -> (u64, RowId)) -> usize {
-        let kept = rows.len().min(self.pass.left());
-        (rows.start..rows.start + kept).for_each(|k| self.push(row(k)));
-        kept
+        let taken = rows.len().min(self.kept.left());
+        (rows.start..rows.start + taken).for_each(|k| self.push(row(k)));
+        taken
     }
 
     /// Keeps the row at `position` of base row id `rid`.
     fn push(&mut self, (position, rid): (u64, RowId)) {
-        self.pass.positions.push(position);
-        self.pass.rids.push(rid);
+        self.kept.positions.push(position);
+        self.kept.rids.push(rid);
     }
 
     /// Whether `reach` rows are kept.
     fn reached(&self) -> bool {
-        self.pass.reached()
+        self.kept.reached()
     }
 
     /// The first `reach` rows kept, beside how many rows were tested.
     fn kept(self) -> (ServedRows, usize) {
-        self.pass.into_rows()
+        self.kept.into_rows()
     }
 }
