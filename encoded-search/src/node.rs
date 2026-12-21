@@ -50,7 +50,7 @@ impl<'a> Chunk<'a> {
     }
 
     /// The chunk's last value, read once.
-    fn last(&self) -> u64 {
+    pub(crate) fn last(&self) -> u64 {
         *self
             .last
             .get_or_init(|| self.node.value_at(self.node.len() - 1))
@@ -674,7 +674,10 @@ impl Node<'_> {
 
     /// `(lower_bound, upper_bound)` of `needle`; requires ascending order. A
     /// RunEnd node finds the needle's run once and reads both ends of it from
-    /// `ends`, where the two bounds would each search the runs again. A
+    /// `ends`, where the two bounds would each search the runs again, and a
+    /// dictionary over run-end codes does the same with each run's value read
+    /// through the dictionary, where a bisection of its positions would
+    /// search the codes' ends at every step. A
     /// frame of reference takes its child's bounds of the needle less the
     /// reference, and a bit-packed node searches once: the lower bound's
     /// probes cap the needle's rows at the first value they read above it,
@@ -682,7 +685,7 @@ impl Node<'_> {
     #[inline]
     pub(crate) fn bounds(&self, needle: u64) -> (usize, usize) {
         match self {
-            Node::RunEnd(r) => r.bounds(needle),
+            Node::RunEnd(r) => r.bounds(needle, |value| value),
             // Every stored value is `reference + encoded`, so none lies below
             // the reference.
             Node::FoR { reference, child } => match needle.checked_sub(*reference) {
@@ -696,6 +699,10 @@ impl Node<'_> {
                     lo + partition(past - lo, |i| p.value_at(lo + i) <= needle),
                 )
             }
+            Node::Dict(d) => match d.runs() {
+                Some((runs, value_of)) => runs.bounds(needle, value_of),
+                None => (self.lower_bound(needle), self.upper_bound(needle)),
+            },
             _ => (self.lower_bound(needle), self.upper_bound(needle)),
         }
     }
