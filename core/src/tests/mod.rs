@@ -43,6 +43,7 @@ mod names;
 mod narrowing;
 mod open_errors;
 mod pending_keeps;
+mod predicate_counts;
 mod predicates;
 mod roundtrip;
 mod row_limit;
@@ -225,6 +226,7 @@ async fn write_unsorted_store(
         array: primary,
         components,
         dict: Some(std::sync::Arc::new(dict)),
+        predicate_stats: None,
     };
     let mut bytes: Vec<u8> = Vec::new();
     crate::io::write::built_stream_to_vortex_writer(parts.into_stream().unwrap(), &mut bytes)
@@ -723,6 +725,7 @@ fn unstamped_store(quads: &[Quad]) -> VortexRdfStore {
         array,
         components: vec![],
         dict: None,
+        predicate_stats: None,
     })
     .unwrap()
 }

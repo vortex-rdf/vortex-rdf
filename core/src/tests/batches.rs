@@ -142,6 +142,114 @@ async fn dictionary_files_are_the_same_in_one_batch_or_many() {
     assert_eq!(built_rows(many).await, built_rows(one).await);
 }
 
+/// Quads whose predicates repeat their subjects and objects: twenty
+/// subjects of six rows each, a predicate on three of a subject's rows in a
+/// row (so a run of one subject and predicate can straddle two chunks of 16
+/// rows), thirteen objects, and every tenth triple again in a second named
+/// graph, a row more but no new subject or object.
+fn counted_quads() -> Vec<RawQuad> {
+    let mut quads = Vec::new();
+    for i in 0..120 {
+        let s = format!("<http://x/s{}>", i / 6);
+        let p = format!("<http://x/p{}>", (i / 3) % 2);
+        let o = format!("\"o{}\"", i % 13);
+        let g = if i % 5 == 0 { "<http://x/g>" } else { "" };
+        quads.push(raw(&s, &p, &o, g));
+        if i % 10 == 0 {
+            quads.push(raw(&s, &p, &o, "<http://x/h>"));
+        }
+    }
+    quads
+}
+
+/// However an out-of-core Dictionary build cuts its runs and splits its
+/// terms into batches, it counts each predicate's rows, distinct subjects
+/// and distinct objects as its own rows hold them, and the file it writes
+/// carries them: in one batch or many, its runs and pair runs pre-merged or
+/// not, its ranks at either width, beside every index set.
+#[tokio::test]
+async fn out_of_core_builds_count_each_predicate_of_their_rows() {
+    use crate::store::predicate_counts::PredicateStats;
+
+    let share = cost_of(&counted_quads()[..4]);
+    let cases = [
+        (None, DEFAULT_FAN_IN, None),
+        (Some(share), 2, None),
+        (Some(share), 2, Some(RankWidth::Eight)),
+    ];
+    for indexes in index_sets() {
+        for (forced_share, fan_in, forced_width) in cases {
+            let case = format!(
+                "{indexes:?}: share {forced_share:?}, fan-in {fan_in}, width {forced_width:?}"
+            );
+            let _width = forced_width.map(ForcedRankWidth::set);
+            let _share = forced_share.map(ForcedTermShare::set);
+            let rec = Recorder::start();
+            let built = sorted_stream::build_array(
+                raw_stream(counted_quads()),
+                LAYOUT,
+                indexes.clone(),
+                sizes(fan_in),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                closed(&rec).len() > 1,
+                forced_share.is_some(),
+                "{case}: batches"
+            );
+            let counted = built
+                .predicate_stats
+                .clone()
+                .unwrap_or_else(|| panic!("{case}: a Dictionary build counts its predicates"));
+            let store = VortexRdfStore::from_built(built).unwrap();
+            let all = store.match_pattern(None, None, None, None).await.unwrap();
+            let [s, p, o, _] = all.code_columns_gathered().await.unwrap();
+            let want = PredicateStats::of_sorted_codes(&s, &p, &o);
+            let first = want.get(p[0]).unwrap();
+            assert!(
+                first.subjects < first.rows && first.objects < first.rows,
+                "{case}: {first:?}"
+            );
+            assert_eq!(*counted, want, "{case}");
+            let written = raw_stream(counted_quads());
+            let bytes = store_bytes_from(written, LAYOUT, indexes.clone(), sizes(fan_in)).await;
+            assert_eq!(written_counts(bytes).await, want, "{case}: written");
+        }
+    }
+}
+
+/// The counts the store file `bytes` carries: its `stats:predicates`
+/// child, optional and last, after the dictionary.
+async fn written_counts(bytes: Vec<u8>) -> crate::store::predicate_counts::PredicateStats {
+    use crate::io::container::{self, StoreComponentDescriptor, StoreComponentRole};
+    use crate::store::predicate_counts::PredicateStats;
+    use vortex_file::OpenOptionsSessionExt as _;
+
+    let (_, components) = container::store_metadata_of_bytes(&bytes);
+    let slot = components.len() - 1;
+    let descriptor = StoreComponentDescriptor {
+        name: "stats:predicates".into(),
+        role: StoreComponentRole::Other,
+        implementation: "predicate-counts".into(),
+        version: 1,
+        required: false,
+        sorted: true,
+        bracketed_iris: false,
+        dtype: PredicateStats::dtype(),
+    };
+    assert_eq!(components[slot], descriptor);
+    let file = crate::session::VORTEX_SESSION
+        .open_options()
+        .open_buffer(vortex_buffer::ByteBuffer::from(bytes))
+        .unwrap();
+    let reader = container::component_reader(&file, slot).unwrap();
+    PredicateStats::from_child_reader(reader, file.row_count())
+        .await
+        .unwrap()
+        .expect("counts of the child's shape and the file's rows")
+}
+
 /// Every quad of the string-layout store `built` makes, in order, as its
 /// row chunks decode.
 async fn built_quads(built: BuiltArray) -> Vec<crate::store::SharedQuad> {

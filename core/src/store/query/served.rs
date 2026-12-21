@@ -29,9 +29,9 @@ use crate::store::indexes::FileServePlan;
 use crate::store::indexes::StoreTable;
 use crate::store::indexes::{InMemoryServePlan, ServedKeys, ServedRows, ServedSpan};
 use crate::store::layouts::{PatternCodes, QuadPattern};
-use crate::store::query::keep::{Keep, SortedColumn, keeps_zone_set};
+use crate::store::query::keep::{Keep, KeepTest, SortedColumn, keeps_zone_set};
 use crate::store::scan::residual::{asks_statistics, mask_for};
-use crate::store::schema::{QuadColumn, TermCode};
+use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, QuadsSource, VortexRdfStore};
 use crate::zone_stats::zone_map::ColumnZones;
@@ -220,35 +220,42 @@ impl<'a> Served<'a> {
         }
     }
 
-    /// The view's rows whose `column` code `admits`, in the index's
+    /// The view's rows whose `column` code `test` admits, in the index's
     /// order: what a keep keeps, its rows cut by `zones`, the keep's zone
     /// checks (see [`keep_zones`](Self::keep_zones)). In memory the
     /// component's column is read through its probe a piece of the rows at
-    /// a time, and the ids of the rows kept alone
+    /// a time, each code tested, and the ids of the rows kept alone
     /// ([`rows_admitted`](InMemoryServePlan::rows_admitted)); on file the
-    /// column is read over the rows, or at the kept rows
-    /// ([`kept_rows`](FileServePlan::kept_rows)). `None` for an in-memory
-    /// column no probe reads.
+    /// column is read over the rows, or at the kept rows, a read's rows
+    /// narrowed at once ([`kept_rows`](FileServePlan::kept_rows)). `None`
+    /// for an in-memory column no probe reads.
     async fn admitted(
         &self,
         column: QuadColumn,
         zones: Option<&ZoneSet>,
-        admits: impl Fn(TermCode) -> bool,
+        test: KeepTest,
     ) -> Result<Option<ServedRows>> {
         match &self.backend {
-            Backend::Memory { plan, .. } => plan.rows_admitted(column.name(), zones, admits),
+            Backend::Memory { plan, .. } => {
+                // The test is moved into the closure, not borrowed: a pass
+                // then reads its bounds one load away at every row, rather
+                // than behind a reference it reloads there.
+                plan.rows_admitted(column.name(), zones, move |code| test.admits(code))
+            }
             #[cfg(feature = "file-io")]
-            Backend::File { base, plan } => plan
-                .kept_rows(&base.file, column.name(), zones, admits)
-                .await
-                .map(Some),
+            Backend::File { base, plan } => {
+                let retain = move |kept: &mut _, codes: &[_]| test.retain(kept, |_, k| codes[k]);
+                (plan.kept_rows(&base.file, column.name(), zones, retain))
+                    .await
+                    .map(Some)
+            }
         }
     }
 
     /// The first `reach` of the view's rows whose code in the column of
-    /// every one of `passes` is admitted (`admits` takes the keep's index
-    /// among them and the code), in the index's order, beside how many rows
-    /// were tested: in memory a piece of the rows at a time through the
+    /// every one of `passes` is admitted (`tests` holds each keep's test, in
+    /// their order), in the index's order, beside how many rows were
+    /// tested: in memory a piece of the rows at a time through the
     /// component's probes, as
     /// [`rows_admitted_reaching`](InMemoryServePlan::rows_admitted_reaching)
     /// tests them; on file the run's rows in growing pieces
@@ -260,7 +267,7 @@ impl<'a> Served<'a> {
     async fn admitted_reaching(
         &self,
         passes: &[(QuadColumn, &Keep)],
-        admits: impl Fn(usize, TermCode) -> bool,
+        mut tests: Vec<KeepTest>,
         reach: usize,
     ) -> Result<Option<(ServedRows, usize)>> {
         let columns: Vec<&'static str> = passes.iter().map(|(column, _)| column.name()).collect();
@@ -273,12 +280,25 @@ impl<'a> Served<'a> {
                         .map(|&(column, keep)| (keep, plan.column_zones(column)));
                     keeps_zone_set(maps, rows)
                 };
+                // The first keep's test is held in the closure itself, the
+                // others in the vector: the pass tests the first keep's
+                // column at every row it reads, in a loop that reads a test
+                // the closure holds once, and one behind the vector again
+                // at every row.
+                let first = (!tests.is_empty()).then(|| tests.remove(0));
+                let admits = move |i: usize, code| match &first {
+                    Some(test) if i == 0 => test.admits(code),
+                    _ => tests[i - 1].admits(code),
+                };
                 plan.rows_admitted_reaching(&columns, zones, admits, reach)
             }
             #[cfg(feature = "file-io")]
             Backend::File { base, plan } => {
                 let zones = self.keep_zones(passes, rows);
-                (plan.kept_rows_reaching(&base.file, &columns, zones, admits, reach))
+                let retain = move |i: usize, kept: &mut _, codes: &[_]| {
+                    tests[i].retain(kept, |_, k| codes[k])
+                };
+                (plan.kept_rows_reaching(&base.file, &columns, zones, retain, reach))
                     .await
                     .map(Some)
             }

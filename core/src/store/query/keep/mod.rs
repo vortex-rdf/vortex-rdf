@@ -244,19 +244,77 @@ impl KeepTest {
     #[inline]
     pub(in crate::store::query) fn admits(&self, code: TermCode) -> bool {
         match self {
-            KeepTest::Range(lo, hi) => code.wrapping_sub(*lo) < hi.saturating_sub(*lo),
-            KeepTest::Bitmap { lo, hi, bits } => {
-                let offset = code.wrapping_sub(*lo);
-                if offset > hi - lo {
-                    return false;
-                }
-                // `offset <= hi - lo`, a span the bitmap was sized for.
-                let bit = offset as usize;
-                bits[bit / 64] & (1u64 << (bit % 64)) != 0
-            }
-            KeepTest::Sorted(codes) => codes.as_slice().binary_search(&code).is_ok(),
+            KeepTest::Range(lo, hi) => in_range(*lo, *hi)(code),
+            KeepTest::Bitmap { lo, hi, bits } => in_bitmap(*lo, *hi, bits)(code),
+            KeepTest::Sorted(codes) => in_set(codes)(code),
         }
     }
+
+    /// Narrows `items` in place to those whose code (`code_of` an item's
+    /// index and the item) the keep admits, in order. The test's kind is
+    /// matched once, not at every item, so each kind's loop holds its
+    /// bounds rather than reading the test again at every item.
+    pub(in crate::store::query) fn retain<T: Copy>(
+        &self,
+        items: &mut Vec<T>,
+        code_of: impl Fn(usize, T) -> TermCode,
+    ) {
+        match self {
+            KeepTest::Range(lo, hi) => retain_admitted(items, code_of, in_range(*lo, *hi)),
+            KeepTest::Bitmap { lo, hi, bits } => {
+                retain_admitted(items, code_of, in_bitmap(*lo, *hi, bits))
+            }
+            KeepTest::Sorted(codes) => retain_admitted(items, code_of, in_set(codes)),
+        }
+    }
+}
+
+/// A range's test ([`KeepTest::admits`]).
+#[inline]
+fn in_range(lo: TermCode, hi: TermCode) -> impl Fn(TermCode) -> bool {
+    let width = hi.saturating_sub(lo);
+    move |code| code.wrapping_sub(lo) < width
+}
+
+/// A bitmap's test over the span `lo..=hi` ([`KeepTest::admits`]).
+#[inline]
+fn in_bitmap(lo: TermCode, hi: TermCode, bits: &[u64]) -> impl Fn(TermCode) -> bool + '_ {
+    let width = hi - lo;
+    move |code| {
+        let offset = code.wrapping_sub(lo);
+        if offset > width {
+            return false;
+        }
+        // `offset <= hi - lo`, a span the bitmap was sized for.
+        let bit = offset as usize;
+        bits[bit / 64] & (1u64 << (bit % 64)) != 0
+    }
+}
+
+/// A sorted set's test, a binary search ([`KeepTest::admits`]).
+#[inline]
+fn in_set(codes: &Buffer<TermCode>) -> impl Fn(TermCode) -> bool + '_ {
+    let codes = codes.as_slice();
+    move |code| codes.binary_search(&code).is_ok()
+}
+
+/// [`KeepTest::retain`] by one kind's test, `admits`: a plain loop over the
+/// items, which a filtering iterator's collect is not always compiled to.
+#[inline]
+fn retain_admitted<T: Copy>(
+    items: &mut Vec<T>,
+    code_of: impl Fn(usize, T) -> TermCode,
+    admits: impl Fn(TermCode) -> bool,
+) {
+    let mut kept = 0;
+    for at in 0..items.len() {
+        let item = items[at];
+        if admits(code_of(at, item)) {
+            items[kept] = item;
+            kept += 1;
+        }
+    }
+    items.truncate(kept);
 }
 
 impl VortexRdfStore {
@@ -615,9 +673,24 @@ mod tests {
                 TermCode::MAX - 1,
                 TermCode::MAX,
             ];
-            for code in (0..1_100).chain(edges) {
+            let codes: Vec<TermCode> = (0..1_100).chain(edges).collect();
+            for &code in &codes {
                 assert_eq!(test.admits(code), keep.admits(code), "{keep:?} at {code}");
             }
+            // Narrowing a list, by each kind's own loop: to the items whose
+            // codes `admits` admits, in order, given by item or by index.
+            let mut kept = codes.clone();
+            test.retain(&mut kept, |_, code| code);
+            let admitted: Vec<TermCode> =
+                codes.iter().copied().filter(|&c| keep.admits(c)).collect();
+            assert_eq!(kept, admitted, "{keep:?}");
+            let mut at: Vec<usize> = (0..codes.len()).rev().collect();
+            test.retain(&mut at, |i, _| codes[codes.len() - 1 - i]);
+            let mut admitted_at: Vec<usize> = (0..codes.len())
+                .filter(|&k| keep.admits(codes[k]))
+                .collect();
+            admitted_at.reverse();
+            assert_eq!(at, admitted_at, "{keep:?}");
         }
         assert!(matches!(one.test(rows), KeepTest::Bitmap { .. }));
         assert!(matches!(last.test(rows), KeepTest::Bitmap { .. }));

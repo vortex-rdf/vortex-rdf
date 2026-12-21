@@ -90,11 +90,7 @@ impl VortexRdfStore {
         }
         let test = keep.test(span.len());
         let zones = served.keep_zones(&[(column, keep)], span.len()).await?;
-        // The test is moved into the closure, not borrowed: a pass then
-        // reads its bounds one load away at every row, rather than
-        // behind a reference it reloads there.
-        let admits = move |code| test.admits(code);
-        let Some(kept) = served.admitted(column, zones.as_ref(), admits).await? else {
+        let Some(kept) = served.admitted(column, zones.as_ref(), test).await? else {
             return Ok(None);
         };
         observe!(ServedKeepPass(span.len()));
@@ -208,17 +204,8 @@ impl VortexRdfStore {
         };
         let t = debug::timer();
         let rows = served.rows_at_most();
-        let mut tests: Vec<KeepTest> = passes.iter().map(|(_, keep)| keep.test(rows)).collect();
-        // The first keep's test is held in the closure itself, the others
-        // in the vector: the pass tests the first keep's column at every row
-        // it reads, in a loop that reads a test the closure holds once, and
-        // one behind the vector again at every row.
-        let first = (!tests.is_empty()).then(|| tests.remove(0));
-        let admits = move |i: usize, code| match &first {
-            Some(test) if i == 0 => test.admits(code),
-            _ => tests[i - 1].admits(code),
-        };
-        let Some((kept, tested)) = served.admitted_reaching(passes, admits, reach).await? else {
+        let tests: Vec<KeepTest> = passes.iter().map(|(_, keep)| keep.test(rows)).collect();
+        let Some((kept, tested)) = served.admitted_reaching(passes, tests, reach).await? else {
             return Ok(None);
         };
         debug::step!(

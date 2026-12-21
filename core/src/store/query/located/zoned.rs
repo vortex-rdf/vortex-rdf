@@ -6,7 +6,7 @@
 //! class is read only in the zones that leave it mixed.
 
 use super::keep::RowTest;
-use super::run::{Check, LocatedRun, Rows, checked_at};
+use super::run::{Check, LocatedRun, Rows};
 use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
@@ -132,8 +132,8 @@ impl LocatedRun {
     /// test the zones class unread; each test is read at the rows the tests
     /// before it left in the zones that leave it unsettled, one read a test
     /// across all of them, and at every row where the zones do not class it.
-    /// The rows are narrowed in place, so a test every zone leaves unsettled
-    /// costs the zones' classes beside its read, and no copy of the rows.
+    /// The rows a test passes among those it reads replace them in place, a
+    /// run of zones' at once ([`narrow`]).
     pub(super) async fn kept_by_zones(
         &self,
         zones: &ZoneSet,
@@ -163,31 +163,19 @@ impl LocatedRun {
             if read.is_empty() {
                 continue;
             }
-            match test {
-                RowTest::ById(check, other) => {
-                    if let Some(listed) = self.listed_by(check, other, read).await? {
-                        let mut listed = listed.into_iter().peekable();
-                        narrow(&mut ids, &mut runs, unsettled, |row| {
-                            listed.next_if_eq(&row).is_some()
-                        });
-                        continue;
-                    }
-                    let column = &self.table.columns()[check.slot];
-                    let values = checked_at(column, check, read).await?;
-                    let mut holds = values.iter().map(|&value| value == check.code);
-                    narrow(&mut ids, &mut runs, unsettled, |_| {
-                        holds.next() == Some(true)
-                    });
-                }
+            let passed = match test {
+                RowTest::ById(check, other) => self.by_id(check, other, read.to_vec()).await?,
                 RowTest::Keep(keep) => {
                     observe!(LocatedKeepRead(read.len() as u64));
                     let codes = self.table.columns()[keep.slot].take(read).await?;
-                    let mut admits = codes.iter().map(|&code| keep.test.admits(code));
-                    narrow(&mut ids, &mut runs, unsettled, |_| {
-                        admits.next() == Some(true)
-                    });
+                    let mut passed = read.to_vec();
+                    // One code a row, in the rows' order.
+                    passed.truncate(codes.len());
+                    keep.test.retain(&mut passed, |at, _| codes[at]);
+                    passed
                 }
-            }
+            };
+            narrow(&mut ids, &mut runs, unsettled, &passed);
         }
         Ok(Rows::Ids(ids))
     }
@@ -256,24 +244,26 @@ fn unsettled_rows(ids: &[u64], runs: &[(usize, u32)], unsettled: impl Fn(u32) ->
 }
 
 /// `ids` narrowed in place, as `runs` ([`zone_runs`]) cut them: of each run
-/// whose bits `unsettled` holds for, the rows `passes` passes, asked of each
-/// row in order, and every row of the others, each run's end moved with its
-/// rows.
+/// whose bits `unsettled` holds for, the rows of `passed` (the rows a test
+/// passed among those runs' rows, ascending as `ids` is), and every row of
+/// the others, each run's end moved with its rows. A run's passed rows are
+/// those of `passed` up to its last row, copied at once.
 fn narrow(
     ids: &mut Vec<u64>,
     runs: &mut [(usize, u32)],
     unsettled: impl Fn(u32) -> bool,
-    mut passes: impl FnMut(u64) -> bool,
+    mut passed: &[u64],
 ) {
     let (mut kept, mut start) = (0, 0);
     for (end, bits) in runs.iter_mut() {
         if unsettled(*bits) {
-            for at in start..*end {
-                let row = ids[at];
-                if passes(row) {
-                    ids[kept] = row;
-                    kept += 1;
-                }
+            // Read before the copy, which may reach it; a run the tests
+            // before emptied has none, and keeps none.
+            if let Some(&last) = ids[start..*end].last() {
+                let (run, rest) = passed.split_at(passed.partition_point(|&row| row <= last));
+                ids[kept..kept + run.len()].copy_from_slice(run);
+                kept += run.len();
+                passed = rest;
             }
         } else {
             if kept != start {
@@ -285,4 +275,23 @@ fn narrow(
         *end = kept;
     }
     ids.truncate(kept);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::narrow;
+
+    /// A narrowing keeps the rows passed of a run the test reads, every row
+    /// of one it leaves settled, and none of one the tests before emptied,
+    /// each run's end moved with its rows.
+    #[test]
+    fn narrow_keeps_passed_rows_settled_runs_and_emptied_runs_empty() {
+        // An emptied run first, then runs the test reads (bit 1) beside one
+        // it leaves settled (bit 0).
+        let mut ids = vec![10, 11, 12, 20, 21, 30, 31];
+        let mut runs = [(0, 1), (3, 1), (5, 0), (7, 1)];
+        narrow(&mut ids, &mut runs, |bits| bits & 1 != 0, &[11, 31]);
+        assert_eq!(ids, [11, 20, 21, 31]);
+        assert_eq!(runs, [(0, 1), (1, 1), (3, 0), (4, 1)]);
+    }
 }

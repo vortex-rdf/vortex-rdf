@@ -47,7 +47,7 @@ pub(super) struct RunBound {
 /// child rows (ascending, past the read before's) beside their rids. The
 /// reads keep their buffers until the run's span is built from them, once
 /// ([`run_span`]).
-pub(super) type FoundRows = [(Buffer<u64>, Buffer<u64>)];
+type FoundRows = [(Buffer<u64>, Buffer<u64>)];
 
 /// The span of the first `limit` rows `found` holds, in order: the range
 /// they cover when contiguous in the child, else the rows kept, each beside
