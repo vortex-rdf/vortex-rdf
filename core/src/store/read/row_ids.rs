@@ -3,6 +3,7 @@
 //! deletion vectors, say) needs to tie each quad it reads back to its base
 //! row. The store itself keeps no such state and never renumbers a row.
 
+use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
@@ -35,6 +36,38 @@ impl VortexRdfStore {
         let selection = self.quads.materialized_selection().await?;
         let rows = self.base_window(&selection, 0, usize::MAX).await?;
         Ok(rows.filter_rows(self.quads.base_len(), |_| true))
+    }
+
+    /// Every quad matching the pattern (`None` = free) with its base row
+    /// id: [`match_pattern`](Self::match_pattern) followed by
+    /// [`quads_with_row_ids`](Self::quads_with_row_ids). A quad's id is its
+    /// row's position in the file the store was built into, so a caller
+    /// keeping row-level state outside the store (a deletion vector, say)
+    /// can tell which matched quads that state covers.
+    pub async fn match_pattern_with_row_ids(
+        &self,
+        subject: Option<&NamedOrBlankNode>,
+        predicate: Option<&NamedNode>,
+        object: Option<&Term>,
+        graph: Option<&GraphName>,
+    ) -> Result<Vec<(RowId, Quad)>> {
+        self.match_pattern(subject, predicate, object, graph)
+            .await?
+            .quads_with_row_ids()
+            .await
+    }
+
+    /// Every quad this view covers paired with its base row id, in
+    /// [`quads_vec`](Self::quads_vec)' order: [`row_ids`](Self::row_ids)
+    /// zipped with `quads_vec`, which yield their rows in the same order. A
+    /// view with waiting keeps runs them once, before both reads.
+    pub async fn quads_with_row_ids(&self) -> Result<Vec<(RowId, Quad)>> {
+        if self.has_pending_keeps() {
+            return Box::pin(self.resolved().await?.quads_with_row_ids()).await;
+        }
+        let (ids, quads) = futures::try_join!(self.row_ids(), self.quads_vec())?;
+        debug_assert_eq!(ids.len(), quads.len(), "one row id a quad");
+        Ok(ids.into_iter().zip(quads).collect())
     }
 
     /// The base row ids of a served view's rows in its index's order, as its

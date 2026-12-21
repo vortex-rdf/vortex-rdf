@@ -1,4 +1,5 @@
-//! `row_ids` ties every row a view reads back to its base row: in the order
+//! `row_ids` (and `quads_with_row_ids`, `match_pattern_with_row_ids`, which
+//! pair it with the quads) ties every row a view reads back to its base row: in the order
 //! the view's reads yield its rows, whether an index serves the view (its
 //! index's order), a pending file filter or a residual narrows it, or a
 //! window, keep or chained match cuts it. In memory and on file, on every
@@ -31,6 +32,15 @@ async fn check(tag: &str, base: &[Quad], view: &VortexRdfStore) -> Vec<RowId> {
     for (i, (&id, quad)) in ids.iter().zip(&quads).enumerate() {
         assert_eq!(&base[id as usize], quad, "{tag}: row {i} is base row {id}");
     }
+    let pairs = view.quads_with_row_ids().await.unwrap();
+    assert!(
+        pairs.iter().map(|(id, _)| *id).eq(ids.iter().copied()),
+        "{tag}: quads_with_row_ids' ids are row_ids"
+    );
+    assert!(
+        pairs.iter().map(|(_, quad)| quad).eq(&quads),
+        "{tag}: quads_with_row_ids' quads are quads_vec"
+    );
     let mut unique = ids.clone();
     unique.sort_unstable();
     unique.dedup();
@@ -86,6 +96,17 @@ async fn row_ids_name_the_rows_read() {
                     let view = matched_view(store, bs, bp, bo, bg).await;
                     let ids = check(&tag, &base, &view).await;
                     assert_eq!(ids.is_empty(), name == "absent", "{tag}: matches");
+                    let pairs = store
+                        .match_pattern_with_row_ids(bs, bp, bo, bg)
+                        .await
+                        .unwrap();
+                    assert!(
+                        pairs.iter().map(|(id, _)| *id).eq(ids.iter().copied()),
+                        "{tag}: match_pattern_with_row_ids' ids are the match's row_ids"
+                    );
+                    for (id, quad) in &pairs {
+                        assert_eq!(&base[*id as usize], quad, "{tag}: quad of row {id}");
+                    }
                 }
             }
         }
