@@ -148,3 +148,67 @@ async fn test_s_keeps_of_a_reference_run_bound_to_every_quads_graph_read_no_colu
         assert_eq!(rows, want, "{residency}");
     }
 }
+
+/// A probe of a by-reference run's subjects (`(? p1 ? ?)`, 2,000 of 10,000
+/// quads, with a subject set) locates them in the base as its view does,
+/// whatever it reads: its count and a window of it each locate the
+/// subjects' rows, none of the run's ids read, and answer as brute force
+/// does, in base order. In memory and on file.
+#[tokio::test]
+async fn test_s_keeps_of_a_reference_probe_locate_its_subjects_as_its_view_does() {
+    let quads = graph_modular_quads(10_000, 5, 5, 7, &[GraphName::DefaultGraph]);
+    let indexes = IndexConfig::Reference.types();
+    let (_dir, path) =
+        write_store_file(quads.clone(), LayoutStrategy::Dictionary, indexes.clone()).await;
+    let stores = [
+        (
+            "built in memory",
+            built_store(quads, LayoutStrategy::Dictionary, indexes).await,
+        ),
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    let located = |rec: &Recorder| {
+        rec.picked(|e| match e {
+            Event::SubjectsLocated(rows) => Some(*rows),
+            _ => None,
+        })
+    };
+    // The questions a match asks where it reads the run's ids.
+    let ids_read = |rec: &Recorder| {
+        let planned = rec.planned();
+        planned
+            .into_iter()
+            .filter(|(kind, _)| ["MemorySearch", "FileLocate"].contains(kind))
+            .collect::<Vec<_>>()
+    };
+    for (residency, store) in &stores {
+        let dict = store.dict_reader().unwrap();
+        let (lo, _) = dict.prefix_range("<http://example.org/s").await.unwrap();
+        let p1 = dict
+            .encode("<http://example.org/p1>")
+            .await
+            .unwrap()
+            .unwrap();
+        // Subjects 1, 6 and 11 hold `p1` (i % 5 == 1), subject 2 `p2`.
+        let keep = Keep::set([lo + 1, lo + 2, lo + 6, lo + 11]);
+        let mut want = brute_keep(&row_list(store).await, QuadColumn::S, &keep);
+        want.retain(|row| row[1] == p1);
+        assert_eq!(want.len(), 3, "{residency}");
+        let probe = Probe::new(None, Some(iri("p1")), None, None).keep(QuadColumn::S, keep);
+
+        let rec = Recorder::start();
+        let count = store.count_probe(&probe).await.unwrap();
+        assert_eq!(located(&rec), vec![3], "{residency}: the count locates");
+        assert_eq!(ids_read(&rec), [], "{residency}: the count reads no id");
+        drop(rec);
+        assert_eq!(count, 3, "{residency}");
+
+        let rec = Recorder::start();
+        let window = store.run_probe(&probe.clone().window(1, Some(5))).await;
+        let rows = row_list(&window.unwrap()).await;
+        assert_eq!(located(&rec), vec![3], "{residency}: the window locates");
+        assert_eq!(ids_read(&rec), [], "{residency}: the window reads no id");
+        drop(rec);
+        assert_eq!(rows, want[1..], "{residency}");
+    }
+}
