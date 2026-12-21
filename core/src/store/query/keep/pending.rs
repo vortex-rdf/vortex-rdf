@@ -139,14 +139,17 @@ impl VortexRdfStore {
             return Ok(unkept.empty_view());
         }
         let passes = pending.passes();
-        let reached = match unkept.pattern_kept(&passes, reach).await? {
-            Some(kept) => kept,
+        // An `if let`, unlike a `match`, drops the walk's answer before the
+        // pass, whose future then holds no view it never reads; the
+        // lookups, rarer and larger than the pass, are boxed.
+        let reached = if let Some(kept) = unkept.pattern_kept(&passes, reach).await? {
+            kept
+        } else if unkept.run_pattern().is_some() {
             // Keeps `keep` left waiting before looking them up: their
             // lookups first, then the pass.
-            None if unkept.run_pattern().is_some() => {
-                unkept.keep_reaching(&pending.keeps, reach).await?
-            }
-            None => unkept.passed(&passes, reach).await?,
+            Box::pin(unkept.keep_reaching(&pending.keeps, reach)).await?
+        } else {
+            unkept.passed(&passes, reach).await?
         };
         // Fewer kept rows than the walk or pass reached for: it went
         // through every row.
@@ -236,7 +239,8 @@ mod tests {
 
     use oxrdf::Quad;
 
-    use crate::{CodePattern, Probe, VortexRdfStore};
+    use crate::error::Result;
+    use crate::{CodePattern, Indexes, LayoutStrategy, Probe, RawQuad, VortexRdfStore};
 
     /// The futures of a view's reads are `Send`, so a binding layer can await
     /// them on its runtime's workers.
@@ -262,5 +266,28 @@ mod tests {
             assert_send(&view.locate_codes(pattern, 0, None));
         }
         let _ = check;
+    }
+
+    /// While its pass runs, a window or capped count of a view whose keeps
+    /// wait holds the pass, the view the pass reads and a few words: no
+    /// by-reference walk's result and no lookups' future. Every read that
+    /// may run waiting keeps (a probe's count among them) holds this
+    /// future, and an executor moves a future whole, so a kilobyte more
+    /// here is paid by every such read, keeps or not.
+    #[tokio::test]
+    async fn a_pending_reads_future_holds_its_pass_and_little_more() {
+        let quads = futures::stream::iter(Vec::<Result<RawQuad>>::new());
+        let view =
+            VortexRdfStore::from_quads(quads, LayoutStrategy::Dictionary, Indexes::default())
+                .await
+                .expect("store");
+        let reaching = size_of_val(&view.pending_reaching(10));
+        let pass = size_of_val(&view.passed(&[], 10));
+        let unkept = size_of::<VortexRdfStore>();
+        let words = 16 * size_of::<usize>();
+        assert!(
+            reaching <= pass + unkept + words,
+            "{reaching} bytes: more than the pass's {pass}, a view's {unkept} and {words}"
+        );
     }
 }
