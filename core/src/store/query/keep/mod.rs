@@ -15,7 +15,8 @@
 //! by-reference view's whole run, its ids unread, is kept too
 //! (`subjects.rs`); its keeps on the other slots wait, the ids still
 //! unread, for a read to run them on the located run of its pattern, as a
-//! probe's keeps are run (`reference.rs`). Every keep on a view that
+//! probe's keeps are run, but on a file run few enough rows for point reads,
+//! which keep them when called (`reference.rs`). Every keep on a view that
 //! locates its rows by binary search searches through one handle,
 //! whichever backend holds the column ([`SortedColumn`]), and every rule
 //! that weighs a lookup against the pass, or a located run's listing
@@ -26,8 +27,9 @@
 //!
 //! A keep only a pass over a view's rows answers waits on the view
 //! (`pending.rs`), no row tested, as does a by-reference view's keep on
-//! another slot than the subject, while one a search, a location or point
-//! reads answer narrows its rows at once, beneath any keep waiting; on a
+//! another slot than the subject that no point reads answer, while one a
+//! search, a location or point reads answer narrows its rows at once,
+//! beneath any keep waiting; on a
 //! served view a subject set kept behind a waiting keep waits too, so its
 //! rows stay in the index's order. A window of the view runs the waiting
 //! keeps only as far as its last row, a capped count only until it reaches
@@ -335,7 +337,8 @@ impl VortexRdfStore {
     /// A keep that only a pass over the view's rows answers waits on the
     /// view, none of its rows tested (a pending view's deferred row ids still
     /// materialize first, as below, but for a by-reference view's keep on
-    /// `p`, `o` or `g`, which waits with them unread): the view `keep`
+    /// `p`, `o` or `g` (on file, of a run too wide to read point by point),
+    /// which waits with them unread): the view `keep`
     /// returns holds it, and a later keep that a binary search, a location or
     /// point reads answer narrows the rows beneath it at once, so the kept
     /// rows are those the keeps leave run when called, in the same order
@@ -394,7 +397,11 @@ impl VortexRdfStore {
     /// subject set of a by-reference index's whole run (`?p??`, `??o?`),
     /// whose ids the match leaves unread, is located in the base the same
     /// way, none of the run's ids read, and a keep on its `p`, `o` or `g` (of
-    /// a pattern binding no subject) waits with them unread. A read of every
+    /// a pattern binding no subject) waits with them unread, but on file
+    /// where the run counts few enough rows to read point by point (at most
+    /// 4,096), as a small selection's keep is read: such a keep reads the
+    /// run's ids and is kept when called, where waiting it would walk the run
+    /// again for every window, or else waits with them read. A read of every
     /// row runs the waiting keeps on the pattern's located run, as a probe's
     /// keeps run, where that run lists a set on the other reference slot from
     /// that slot's own index (its codes and rows costing less than the run's
@@ -427,8 +434,9 @@ impl VortexRdfStore {
             return Ok(self.carrying_pending_keeps(kept));
         }
         // A keep on another slot of a by-reference run waits, the run's ids
-        // unread, for a read to run it on the pattern's located run.
-        if column != QuadColumn::S && unkept.run_pattern().is_some() {
+        // unread, for a read to run it on the pattern's located run; on
+        // file, a run few enough to read point by point is kept now.
+        if column != QuadColumn::S && unkept.run_pattern().is_some() && !unkept.read_by_points()? {
             return Ok(self.with_pending_keep(column, keep));
         }
         let first = !self.has_pending_keeps();

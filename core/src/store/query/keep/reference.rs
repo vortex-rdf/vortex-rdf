@@ -4,27 +4,32 @@
 //! names its pattern (`query/matching`): its rows are those the pattern's
 //! located run holds, the run a probe of the same pattern reads
 //! (`query/located`). A keep on `p`, `o` or `g` of the view waits, the ids
-//! still unread ([`keep`]), and a read runs the waiting keeps on that run as
-//! a probe's keeps run: a set on the other reference slot listed from that
-//! slot's own index where its codes and rows cost less than the run's test, a
-//! keep on a slot the pattern binds decided by the bound code, and any other
-//! tested at the run's rows as its blocks are read, a window or capped count
-//! walking them only to its last row. A read of every row that would test a
-//! keep at every row of the run passes over the run's ids instead, which
-//! costs less in memory (`pending.rs`). The kept rows are a view on the base,
-//! in base order ([`located_view`]), as a subject set located in the base
-//! leaves (`subjects.rs`).
+//! still unread ([`keep`]), but on a file run few enough rows to read point
+//! by point ([`read_by_points`]), and a read runs the waiting keeps on that
+//! run as a probe's keeps run: a set on the other reference slot listed from
+//! that slot's own index where its codes and rows cost less than the run's
+//! test, a keep on a slot the pattern binds decided by the bound code, and
+//! any other tested at the run's rows as its blocks are read, a window or
+//! capped count walking them only to its last row. A read of every row that
+//! would test a keep at every row of the run passes over the run's ids
+//! instead, which costs less in memory (`pending.rs`). The kept rows are a
+//! view on the base, in base order ([`located_view`]), as a subject set
+//! located in the base leaves (`subjects.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`located_view`]: VortexRdfStore::located_view
+//! [`read_by_points`]: VortexRdfStore::read_by_points
 
 use super::Keep;
 use crate::CodePattern;
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::Backend;
 use crate::store::VortexRdfStore;
 use crate::store::layouts::OwnedQuadPattern;
 use crate::store::query::located::locate_enabled;
+#[cfg(feature = "file-io")]
+use crate::store::query::planner::{Question, decide};
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::ViewSelection;
 
@@ -50,6 +55,26 @@ impl VortexRdfStore {
         };
         let pattern: &OwnedQuadPattern = pattern;
         pattern.as_pattern().subject.is_none().then_some(pattern)
+    }
+
+    /// Whether this file view's rows, counted without a read (a
+    /// by-reference run's located width), are few enough that a keep reads
+    /// them point by point ([`Question::FilePoints`]): a keep on such a run
+    /// is then kept when called, as on any small file selection, where a
+    /// waiting keep would walk the run again for every window. `false` in
+    /// memory, where no lookup answers a keep on `p`, `o` or `g`, and for
+    /// rows not counted.
+    pub(super) fn read_by_points(&self) -> Result<bool> {
+        match &self.quads.backend {
+            Backend::InMemory(_) => Ok(false),
+            #[cfg(feature = "file-io")]
+            Backend::File(_) => {
+                let Some(selected) = self.quads.selection_count()? else {
+                    return Ok(false);
+                };
+                Ok(decide(Question::FilePoints { selected }).is_lookup())
+            }
+        }
     }
 
     /// The view `keeps` leave of this by-reference view's first `reach` rows

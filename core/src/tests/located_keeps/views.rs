@@ -1,9 +1,10 @@
 //! A by-reference view's keeps read through the located run of its pattern,
 //! as a probe's are: a keep on `p`, `o` or `g` of the view waits, its run's
-//! ids unread; a read of every row lists a set on the other reference slot
-//! from that slot's own index, decides a keep on a slot the pattern binds
-//! by its code, and keeps the pass over the run's ids where the run would
-//! test a keep at every row.
+//! ids unread, but on a file run few enough rows to read point by point; a
+//! read of every row lists a set on the other reference slot from that
+//! slot's own index, decides a keep on a slot the pattern binds by its code,
+//! and keeps the pass over the run's ids where the run would test a keep at
+//! every row.
 
 use super::*;
 
@@ -305,6 +306,55 @@ async fn a_capped_count_past_its_rows_runs_the_keeps_once_for_clones() {
     }
 }
 
+/// A window reaching past the rows its keeps keep walks the whole run, so
+/// its rows are the keeps' run, which the view's count and a clone's rows
+/// read without walking it again: the range on the object, tested at the
+/// run's rows (500 children in a window of 600), and the parents' set,
+/// listed (40 children in a window of 64). Catches a whole walk not kept
+/// for the view and its clones, which would walk the run a second time.
+#[tokio::test]
+async fn a_window_past_its_rows_runs_the_keeps_once_for_clones() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let (view, sub) = sub_view(store, residency).await;
+        let cases = [
+            ("tested", children_range(store).await, 600),
+            ("listed", parents(store).await, 64),
+        ];
+        for (how, keep, reach) in cases {
+            let what = format!("{residency}, {how}");
+            let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
+            assert!(want.len() < reach, "{what}: the window reaches past");
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+            let window = kept.window(0, reach).await.unwrap();
+            assert_eq!(row_list(&window).await, want, "{what}: window");
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(row_list(&kept.clone()).await, want, "{what}: clone");
+            assert_eq!(
+                rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
+                1,
+                "{what}: one walk"
+            );
+            let (tested, listed) = (
+                rec.count_where(|e| matches!(e, Event::LocatedKeepTested(_))),
+                rec.count_where(|e| matches!(e, Event::LocatedKeepListed(_))),
+            );
+            if how == "tested" {
+                assert!(tested >= 1, "{what}: tested at the run's rows");
+            } else {
+                assert_eq!(listed, 1, "{what}: listed once");
+            }
+            assert_eq!(ids_read(&rec), 0, "{what}: no id read");
+        }
+    }
+}
+
 /// `view` with each of `keeps` called on it, in order.
 async fn kept_view(view: &VortexRdfStore, keeps: &[(QuadColumn, Keep)]) -> VortexRdfStore {
     let mut kept = view.clone();
@@ -464,102 +514,149 @@ async fn a_graph_bound_by_reference_views_keeps_keep_its_matches() {
     }
 }
 
-/// Where the pattern's run declines a view's waiting keeps and lookups
-/// answer each of them, a capped count stops at its cap, and the rows the
-/// lookups leave, every kept row, serve the reads after it: on file,
-/// `(? p1 ?)` over 310,000 quads of 300 predicates, `p1`'s 1,034 rows one
-/// in 300, kept to the objects from `o1` up to `o3`, a range no listing
-/// takes, its run longer than a gap forced to 1,000 rows, so its ids are
-/// read point by point. Catches a capped count of every row the lookups
-/// kept, and lookups run again by each read.
+/// On file, a by-reference run few enough to read point by point, as a
+/// keep reads any small selection, has a keep on `p`, `o` or `g` read so
+/// when called, where a waiting keep would walk the run again for every
+/// window; in memory, where no lookup answers that keep, it waits and a
+/// window walks the run. `(? p1 ?)` over 310,000 quads of 300 predicates,
+/// `p1`'s 1,034 rows one in 300, kept to the objects from `o1` up to `o3`,
+/// read capped, page by page and whole. Catches a small file run's keep
+/// left waiting, a capped count past its cap, and reads that look the keep
+/// up again.
 #[tokio::test]
-async fn a_declined_views_lookups_cap_its_count_and_serve_later_reads() {
-    use crate::store::test_hooks::ForcedGapRows;
-
-    let _gap = ForcedGapRows::set(1_000);
+async fn a_small_by_reference_file_runs_keep_is_read_point_by_point_when_kept() {
     let quads = graph_modular_quads(310_000, 6, 300, 7, &[GraphName::DefaultGraph]);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, indexes).await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
-    assert!(selection_pending(&view), "the run's ids unread");
-    let o1 = code_of(&store, "\"o1\"").await;
-    let o3 = code_of(&store, "\"o3\"").await;
-    let keep = Keep::range(o1..o3);
-    let p1 = code_of(&store, "<http://example.org/p1>").await;
-    let matches = [
-        (QuadColumn::P, Keep::set([p1])),
-        (QuadColumn::O, keep.clone()),
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
     ];
-    let want = admitted(&row_list(&store).await, &matches);
-    assert_eq!(want.len(), 295, "p1's rows of o1 or o2");
     let points = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::KeepByPoints(_)));
-    let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
-    let rec = Recorder::start();
-    assert_eq!(kept.size_capped(10).await.unwrap(), 10, "capped");
-    if locate_enabled() {
+    let walks = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_)));
+    for (residency, store) in &stores {
+        let on_file = *residency == "on file";
+        let view = matched_view(store, None, Some(&iri("p1")), None, None).await;
         assert!(
-            rec.count_where(|e| matches!(e, Event::LocatedKeepDeclined)) >= 1,
-            "the run declined"
+            selection_pending(&view),
+            "{residency}: the run's ids unread"
         );
-        assert_eq!(points(&rec), 1, "read point by point");
+        let o1 = code_of(store, "\"o1\"").await;
+        let o3 = code_of(store, "\"o3\"").await;
+        let keep = Keep::range(o1..o3);
+        let p1 = code_of(store, "<http://example.org/p1>").await;
+        let matches = [
+            (QuadColumn::P, Keep::set([p1])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        let want = admitted(&row_list(store).await, &matches);
+        assert_eq!(want.len(), 295, "{residency}: p1's rows of o1 or o2");
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let read = (rec.count(&Event::KeepPending), points(&rec));
+        let when_kept = if on_file { (0, 1) } else { (1, 0) };
+        assert_eq!(
+            read, when_kept,
+            "{residency}: (waited, read point by point)"
+        );
+        let rec = Recorder::start();
+        assert_eq!(
+            kept.size_capped(10).await.unwrap(),
+            10,
+            "{residency}: capped"
+        );
+        let mut pages = Vec::new();
+        for page in 0..5 {
+            let window = kept.window(page * 64, 64).await.unwrap();
+            pages.extend(row_list(&window).await);
+        }
+        assert_eq!(pages, want, "{residency}: every page");
+        assert_eq!(
+            kept.size().await.unwrap(),
+            want.len(),
+            "{residency}: every row"
+        );
+        assert_eq!(points(&rec), 0, "{residency}: read point by point once");
+        if on_file {
+            assert_eq!(walks(&rec), 0, "{residency}: no walk");
+        } else if locate_enabled() {
+            assert!(walks(&rec) >= 1, "{residency}: the run walked");
+        }
     }
-    let rec = Recorder::start();
-    assert_eq!(kept.size().await.unwrap(), want.len(), "every row");
-    let window = kept.clone().window(0, 64).await.unwrap();
-    assert_eq!(row_list(&window).await, want[..64], "window");
-    assert_eq!(points(&rec), 0, "looked up once");
 }
 
 /// A subject set waiting on a by-reference view of a base not sorted by
 /// subject, which no base search locates, before a keep on the object: the
 /// pattern's located run declines the subjects for the general match, so a
-/// window and a count take the keeps' pass. In memory, `(? p1 ?)` over
-/// 10,000 quads written rotated, subjects 1, 2, 1,501 and 2,996 (2 not of
-/// `p1`), then the objects `o1` and `o3` (2,996's is `o2`): the first of
+/// window and a count take the keeps' pass, on file and in memory.
+/// `(? p1 ?)` over 25,000 quads written rotated (`p1`'s 5,000 rows, more
+/// than point reads take on file), subjects 1, 2, 1,501 and 2,996 (2 not of
+/// `p1`), then the objects `o1` and `o3` (2,996's is `o0`): the first of
 /// brute force's rows, and 2 of them. Catches a run declined for the
 /// general match answering wrongly, or nothing.
 #[tokio::test]
 async fn a_waiting_subject_keep_the_run_declines_keeps_the_pass() {
-    let quads = graph_modular_quads(10_000, 5, 5, 7, &[GraphName::DefaultGraph]);
+    let quads = graph_modular_quads(25_000, 5, 5, 7, &[GraphName::DefaultGraph]);
     let (_dir, path) = write_unsorted_reference_store_file(&quads, 7).await;
-    let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
-    let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
-    assert!(selection_pending(&view), "the run's ids unread");
-    let mut subjects = Vec::new();
-    for i in [1, 2, 1_501, 2_996] {
-        let spelling = format!("<http://example.org/s{i:05}>");
-        subjects.push(code_of(&store, &spelling).await);
-    }
-    let subjects = Keep::set(subjects);
-    let objects = Keep::set([
-        code_of(&store, "\"o1\"").await,
-        code_of(&store, "\"o3\"").await,
-    ]);
-    let p1 = code_of(&store, "<http://example.org/p1>").await;
-    let keeps = [
-        (QuadColumn::S, subjects.clone()),
-        (QuadColumn::O, objects.clone()),
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
     ];
-    let mut matches = vec![(QuadColumn::P, Keep::set([p1]))];
-    matches.extend(keeps.iter().cloned());
-    let want = admitted(&row_list(&store).await, &matches);
-    assert_eq!(want.len(), 2, "subjects 1 and 1,501");
-    let rec = Recorder::start();
-    let kept = kept_view(&view, &keeps).await;
-    assert_eq!(rec.count(&Event::KeepPending), 2, "both keeps wait");
-    let window = kept.window(0, 1).await.unwrap();
-    assert_eq!(row_list(&window).await, want[..1], "the first row");
-    assert_eq!(kept.size().await.unwrap(), 2, "count");
-    assert_eq!(
-        rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
-        0,
-        "the run answered no read"
-    );
-    if locate_enabled() {
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, Some(&iri("p1")), None, None).await;
         assert!(
-            rec.count(&Event::LocatedKeepDeclined) >= 2,
-            "the run declined both reads"
+            selection_pending(&view),
+            "{residency}: the run's ids unread"
         );
+        let mut subjects = Vec::new();
+        for i in [1, 2, 1_501, 2_996] {
+            let spelling = format!("<http://example.org/s{i:05}>");
+            subjects.push(code_of(store, &spelling).await);
+        }
+        let subjects = Keep::set(subjects);
+        let objects = Keep::set([
+            code_of(store, "\"o1\"").await,
+            code_of(store, "\"o3\"").await,
+        ]);
+        let p1 = code_of(store, "<http://example.org/p1>").await;
+        let keeps = [
+            (QuadColumn::S, subjects.clone()),
+            (QuadColumn::O, objects.clone()),
+        ];
+        let mut matches = vec![(QuadColumn::P, Keep::set([p1]))];
+        matches.extend(keeps.iter().cloned());
+        let want = admitted(&row_list(store).await, &matches);
+        assert_eq!(want.len(), 2, "{residency}: subjects 1 and 1,501");
+        let rec = Recorder::start();
+        let kept = kept_view(&view, &keeps).await;
+        assert_eq!(
+            rec.count(&Event::KeepPending),
+            2,
+            "{residency}: both keeps wait"
+        );
+        let window = kept.window(0, 1).await.unwrap();
+        assert_eq!(
+            row_list(&window).await,
+            want[..1],
+            "{residency}: the first row"
+        );
+        assert_eq!(kept.size().await.unwrap(), 2, "{residency}: count");
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
+            0,
+            "{residency}: the run answered no read"
+        );
+        if locate_enabled() {
+            assert!(
+                rec.count(&Event::LocatedKeepDeclined) >= 2,
+                "{residency}: the run declined both reads"
+            );
+        }
     }
 }
