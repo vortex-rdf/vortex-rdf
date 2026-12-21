@@ -10,6 +10,7 @@ use crate::store::builders::SortedStreamBuilder;
 use crate::store::builders::{BuiltArray, VortexArrayBuilder};
 use crate::store::indexes::{IndexComponent, Indexes};
 use crate::store::layouts::{DictAccess, LayoutStrategy, ResolvedLayout};
+use crate::store::predicate_counts::PredicateStats;
 use crate::store::resident::CodeAccess;
 use crate::store::{
     Backend, MemoryBase, QuadsSource, RawQuad, VortexRdfStore, next_generation, probes, resident,
@@ -135,7 +136,7 @@ impl VortexRdfStore {
             .into_iter()
             .map(encode_component)
             .collect::<Result<Vec<_>>>()?;
-        Self::assemble_resident(base, components, layout, zones)
+        Self::assemble_resident(base, components, layout, zones, built.predicate_stats)
     }
 
     /// Assemble an in-memory store from a primary base and its components,
@@ -147,12 +148,13 @@ impl VortexRdfStore {
     /// view decodes its rows without suspending, through that dictionary
     /// ([`in_memory_chunk`](Self::in_memory_chunk)). Of `zones`, the base
     /// keeps each column whose zones cover its rows
-    /// ([`QuadZones::covering`]).
+    /// ([`QuadZones::covering`]). `predicate_stats` must count `base`'s rows.
     pub(super) fn assemble_resident(
         base: ArrayRef,
         components: Vec<IndexComponent>,
         layout: ResolvedLayout,
         zones: QuadZones,
+        predicate_stats: Option<Arc<PredicateStats>>,
     ) -> Result<Self> {
         debug_assert!(
             !matches!(&layout, ResolvedLayout::Dictionary(access) if access.is_file_backed()),
@@ -176,6 +178,8 @@ impl VortexRdfStore {
             indexes,
             pending_keeps: None,
             generation: next_generation(),
+            predicate_stats,
+            predicate_counts: None,
             quads: QuadsSource::new(Backend::InMemory(MemoryBase {
                 base,
                 components,
