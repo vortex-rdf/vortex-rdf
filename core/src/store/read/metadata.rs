@@ -307,9 +307,9 @@ fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
 /// A view's `rows`, a bound of them capped by the quads with the predicate
 /// every row of the view holds (`counts`'), beside the
 /// [`distinct_counts`](ViewStatistics::distinct_counts) those quads'
-/// subjects and objects set: exact when the view holds every one of the
-/// quads, else at most theirs and the view's rows. Without such a predicate,
-/// no distinct count is known.
+/// subjects and objects set: exact when `rows` is exact and counts every
+/// one of the quads, else at most theirs and the view's rows. Without such a
+/// predicate, no distinct count is known.
 fn predicate_bounds(
     rows: RowCountHint,
     counts: Option<PredicateCounts>,

@@ -354,8 +354,9 @@ async fn assert_distinct_bounds(
 
 /// A view whose rows all hold one predicate — its match bound it, or a view
 /// it narrows did — bounds its distinct subjects and objects by that
-/// predicate's, exactly when it holds every quad with the predicate, and its
-/// rows by the predicate's quads; any other view knows no distinct count.
+/// predicate's, exactly when its rows are known to be every quad with the
+/// predicate, and its rows by the predicate's quads; any other view knows
+/// no distinct count.
 /// The fixture's `p1` has 600 quads, as many subjects and 7 objects.
 #[tokio::test]
 async fn test_view_statistics_distinct_counts_in_memory() {
