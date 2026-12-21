@@ -40,9 +40,7 @@ use crate::store::indexes::StoreTable;
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::query::planner::{Question, RunLookup, decide};
 use crate::store::schema::QuadColumn;
-use crate::store::schema::TermCode;
 use crate::zone_stats::codes::ZoneCodes;
-use vortex_buffer::Buffer;
 
 /// The general match's view of a located run's rows, as the run weighs
 /// declining a keep to it ([`declines`](LocatedRun::declines)): the rows it
@@ -257,7 +255,11 @@ impl LocatedRun {
                         Rows::Run(run) => column.read(run.clone()).await?,
                         Rows::Ids(ids) => column.take(ids).await?,
                     };
-                    admitted(rows.into_ids(), &codes, &keep.test)
+                    let mut ids = rows.into_ids();
+                    // One code a row, in the rows' order.
+                    ids.truncate(codes.len());
+                    keep.test.retain(&mut ids, |at, _| codes[at]);
+                    ids
                 }
             });
         }
@@ -398,19 +400,4 @@ impl LocatedRun {
         };
         Ok(Some(from.start..if past_last { to.end } else { to.start }))
     }
-}
-
-/// The rows of `ids` whose `codes`, read at them in order, `test` admits,
-/// in order: narrowed in place by a plain loop, which a filtering
-/// iterator's collect is not always compiled to.
-fn admitted(mut ids: Vec<u64>, codes: &Buffer<TermCode>, test: &KeepTest) -> Vec<u64> {
-    let mut kept = 0;
-    for (at, &code) in codes.iter().enumerate().take(ids.len()) {
-        if test.admits(code) {
-            ids[kept] = ids[at];
-            kept += 1;
-        }
-    }
-    ids.truncate(kept);
-    ids
 }

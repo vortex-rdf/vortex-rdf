@@ -449,14 +449,18 @@ impl LocatedRun {
 
     /// Of `rows` (ascending), those holding `check`'s code in `column`, read
     /// at them ([`checked_at`]).
-    async fn holding(&self, column: &Column, check: &Check, rows: Vec<u64>) -> Result<Vec<u64>> {
+    async fn holding(
+        &self,
+        column: &Column,
+        check: &Check,
+        mut rows: Vec<u64>,
+    ) -> Result<Vec<u64>> {
         let values = checked_at(column, check, &rows).await?;
-        Ok(rows
-            .into_iter()
-            .zip(values.iter())
-            .filter(|&(_, &value)| value == check.code)
-            .map(|(row, _)| row)
-            .collect())
+        // Narrowed in place: a collect of the rows that hold it would grow
+        // its list as it filled.
+        let mut values = values.iter();
+        rows.retain(|_| values.next() == Some(&check.code));
+        Ok(rows)
     }
 
     /// The `(s, p, o, g)` code columns of a block's `rows`
