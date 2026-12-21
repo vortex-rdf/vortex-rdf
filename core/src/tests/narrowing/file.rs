@@ -854,6 +854,40 @@ async fn test_s_keeps_on_an_unsorted_file_stream() {
     assert!(run.debug_selection_range().is_some());
 }
 
+/// The same unsorted file read into memory: its subject column carries no
+/// sorted stamp, so a subject keep searches no run of it, over every row or
+/// a window of them, and compares the column instead, agreeing with brute
+/// force.
+#[tokio::test]
+async fn test_s_keeps_on_an_unsorted_file_in_memory_compare() {
+    let (_dir, path) = write_unsorted_store_file(&fixture_quads(), 7).await;
+    let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let (lo, hi) = store
+        .dict_reader()
+        .unwrap()
+        .prefix_range("<http://example.org/s")
+        .await
+        .unwrap();
+    let mid = lo + (hi - lo) / 2;
+    let views = [
+        ("whole", store.clone()),
+        ("window", store.window(5, 2_000).await.unwrap()),
+    ];
+    let keeps = [
+        ("range", Keep::range(lo..mid)),
+        ("set", Keep::set([lo + 1, lo + 1501, lo + 2996])),
+    ];
+    for (tag, view) in &views {
+        let base = row_list(view).await;
+        for (name, keep) in &keeps {
+            let narrowed = view.keep(QuadColumn::S, keep).await.unwrap();
+            let want = brute_keep(&base, QuadColumn::S, keep);
+            assert!(!want.is_empty() && want.len() < base.len(), "{tag}: {name}");
+            assert_eq!(row_list(&narrowed).await, want, "{tag}: {name}");
+        }
+    }
+}
+
 /// The default writer's file past one scan split's worth of rows: subject
 /// keeps — ranges, small and mid-size sets looked up, a wide set streamed
 /// — over the whole file, a pending filter, a row window and an id list

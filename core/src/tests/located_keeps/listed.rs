@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod statistics;
+
 /// A set keep on the other reference slot of a reference run (`o` of
 /// `index:ref-p`'s run, `p` of `index:ref-o`'s) is read from its codes' own
 /// runs in that slot's index, merged by row id and checked by id against
@@ -430,10 +432,12 @@ fn tested_then_listed(events: &[Event]) -> (u64, Option<u64>) {
 /// five of the run's first rows, the window fills in the first block,
 /// which searches nothing; beside `<Node>`, every node's type, the codes
 /// list more rows than the rest of the run costs tested, which the search
-/// of `<Node>` shows, and the window is tested to the run's end.
+/// of `<Node>` shows, and the window is tested to the run's end. All of it
+/// holds with zones off too, where the run asks no statistics and the run
+/// it lists has none to keep.
 #[tokio::test]
 async fn a_window_lists_the_rest_once_its_test_costs_the_listing() {
-    use crate::store::test_hooks::ForcedListingTestRows;
+    use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
 
     if !locate_enabled() {
         return;
@@ -442,7 +446,9 @@ async fn a_window_lists_the_rest_once_its_test_costs_the_listing() {
     let quads = tree_quads(20_000);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
-    for (residency, store) in &stores {
+    for ((residency, store), zones) in stores.iter().flat_map(|s| [(s, true), (s, false)]) {
+        let _zones = ForcedZones::set(zones);
+        let residency = format!("{residency}, zones {}", if zones { "on" } else { "off" });
         let sub = code_of(store, "<http://example.org/sub>").await;
         let mut labels = Vec::new();
         for i in 0..60 {
@@ -732,6 +738,46 @@ async fn a_repeated_code_lists_its_rows_once() {
             2,
             "{residency}: each read searches the code once"
         );
+    }
+}
+
+/// A set built as `Keep::Set` with a code twice asks the listing question
+/// with both codes, as the rule counted them, though it searches the code
+/// once.
+#[tokio::test]
+async fn a_repeated_code_counts_in_the_listing_question() {
+    use crate::store::query::planner::Question;
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = tree_quads(400);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let parent = code_of(store, "<http://example.org/n0002>").await;
+        let twice = Probe::from(CodePattern::new(None, Some(sub), None, None)).keep(
+            QuadColumn::O,
+            Keep::Set(vortex_buffer::Buffer::from(vec![parent, parent])),
+        );
+        let rec = Recorder::start();
+        assert_eq!(
+            store.count_probe(&twice).await.unwrap(),
+            5,
+            "{residency}: count"
+        );
+        let codes = rec.picked(|event| match event {
+            Event::Planned {
+                question: Question::Listing { codes, .. },
+                ..
+            } => Some(*codes),
+            _ => None,
+        });
+        assert!(!codes.is_empty(), "{residency}: the listing was asked");
+        assert!(codes.iter().all(|&n| n == 2), "{residency}: {codes:?}");
     }
 }
 

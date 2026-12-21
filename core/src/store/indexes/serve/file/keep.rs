@@ -12,12 +12,14 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
-use super::{FileServePlan, run_span};
+use super::FileServePlan;
+use super::run::run_span;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::base_row;
+use crate::store::indexes::serve::pass::{PassRows, span_pieces};
 use crate::store::indexes::serve::zones::{PartPass, Parts, ZoneTally, read_runs};
-use crate::store::indexes::serve::{ServedRows, ServedSpan, SpanRows, kept_buffer};
+use crate::store::indexes::serve::{ServedRows, ServedSpan, SpanRows};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
@@ -55,7 +57,7 @@ impl FileServePlan {
     /// and the code), in the child's order, beside how many rows were
     /// tested: what a window or capped count of a view keeps wait on keeps.
     /// The rows of the view's span ([`located_span`](Self::located_span))
-    /// are read in pieces that grow from a zone's rows ([`growing_pieces`]),
+    /// are read in pieces that grow from a zone's rows ([`span_pieces`]),
     /// stopping at the piece that brings `reach`. The first piece is tested
     /// whole, so a read whose rows it holds reads no zone map; past it the
     /// keeps' zone checks (`zones`, awaited then) cut each piece
@@ -78,10 +80,7 @@ impl FileServePlan {
         }
         let span = self.located_span().await?;
         let mut pass = ReachingRows::new(admits, reach, 0);
-        let whole = std::iter::once(0..span.len() as u64);
-        let mut pieces = growing_pieces(whole, FIRST_PIECE_ROWS as u64)
-            .map(|(_, piece)| piece.start as usize..piece.end as usize)
-            .peekable();
+        let mut pieces = span_pieces(span.len()).peekable();
         if let Some(first) = pieces.next() {
             let parts = span.zone_parts(first, None);
             (self.pass_parts(file, &span, &parts, columns, &mut pass, None)).await?;
@@ -185,7 +184,7 @@ impl FileServePlan {
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
         let bound = self.run_bound();
-        let (mut run_positions, mut run_rids) = (Vec::new(), Vec::new());
+        let mut run = Vec::new();
         let mut pass = ReachingRows::new(admits, reach, 0);
         for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
             observe!(ServedRunPiece(piece.clone()));
@@ -196,13 +195,12 @@ impl FileServePlan {
                     (found[k], base_row(found_rids[k]))
                 });
             }
-            run_positions.extend_from_slice(&found);
-            run_rids.extend_from_slice(&found_rids);
+            run.push((found, found_rids));
             if piece.end == bound.end {
                 observe!(ServedRunLocated);
                 self.cells
                     .located
-                    .get_or_init(|| run_span(&run_positions, &run_rids));
+                    .get_or_init(|| run_span(&run, usize::MAX));
                 break;
             }
             if pass.reached() {
@@ -215,27 +213,19 @@ impl FileServePlan {
 
 /// A keep pass over a file plan's rows that stops once `reach` are kept
 /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching), and with no
-/// reach [`kept_rows`](FileServePlan::kept_rows)): the rows it kept so far,
-/// in the child's order, and how many it tested.
+/// reach [`kept_rows`](FileServePlan::kept_rows)): codes read off the
+/// child's columns tested here, the rows kept so far and how many were
+/// tested held in a [`PassRows`].
 struct ReachingRows<A> {
     /// Whether a code is admitted: the column's index among the keeps', the
     /// code.
     admits: A,
-    /// How many kept rows the pass stops at.
-    reach: usize,
-    /// How many kept rows the buffers are reserved for: a pass that may
-    /// keep every row it is offered reserves them all, and gives them back
-    /// where it keeps fewer than a quarter of them ([`kept_buffer`]).
-    capacity: usize,
     /// A read's rows kept by a keep's column, as indices among its rows, in
     /// order.
     kept: Vec<usize>,
-    /// The kept rows' positions in the child, in order.
-    positions: Vec<u64>,
-    /// The kept rows' base row ids.
-    rids: Vec<RowId>,
-    /// How many rows were tested.
-    tested: usize,
+    /// The rows kept so far, in the child's order, each beside its base row
+    /// id, and how many rows were tested.
+    pass: PassRows,
 }
 
 impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
@@ -244,12 +234,8 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
     fn new(admits: A, reach: usize, capacity: usize) -> Self {
         Self {
             admits,
-            reach,
-            capacity,
             kept: Vec::new(),
-            positions: Vec::with_capacity(capacity),
-            rids: Vec::with_capacity(capacity),
-            tested: 0,
+            pass: PassRows::new(reach, capacity),
         }
     }
 
@@ -266,7 +252,7 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
         codes: &[Buffer<TermCode>],
         row: impl Fn(usize) -> (u64, RowId),
     ) {
-        self.tested += rows.len();
+        self.pass.tested += rows.len();
         let Some((first, rest)) = codes.split_first() else {
             rows.for_each(|k| self.push(row(k)));
             return;
@@ -300,31 +286,24 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
     /// its position and base row id (`row` of its index among the read's
     /// rows); how many it kept.
     fn take_untested(&mut self, rows: Range<usize>, row: impl Fn(usize) -> (u64, RowId)) -> usize {
-        let left = self.reach.saturating_sub(self.positions.len());
-        let kept = rows.len().min(left);
+        let kept = rows.len().min(self.pass.left());
         (rows.start..rows.start + kept).for_each(|k| self.push(row(k)));
         kept
     }
 
     /// Keeps the row at `position` of base row id `rid`.
     fn push(&mut self, (position, rid): (u64, RowId)) {
-        self.positions.push(position);
-        self.rids.push(rid);
+        self.pass.positions.push(position);
+        self.pass.rids.push(rid);
     }
 
     /// Whether `reach` rows are kept.
     fn reached(&self) -> bool {
-        self.positions.len() >= self.reach
+        self.pass.reached()
     }
 
     /// The first `reach` rows kept, beside how many rows were tested.
-    fn kept(mut self) -> (ServedRows, usize) {
-        self.positions.truncate(self.reach);
-        self.rids.truncate(self.reach);
-        let rows = ServedRows {
-            positions: kept_buffer(self.positions, self.capacity),
-            rids: kept_buffer(self.rids, self.capacity),
-        };
-        (rows, self.tested)
+    fn kept(self) -> (ServedRows, usize) {
+        self.pass.into_rows()
     }
 }

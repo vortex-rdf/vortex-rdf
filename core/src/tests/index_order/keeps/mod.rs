@@ -8,7 +8,7 @@
 mod reference;
 
 use super::*;
-use crate::store::query::keep::cost::{LOCATED_CODE_ROWS, SEARCHED_CODE_ROWS, cheaper_than_pass};
+use crate::store::query::planner::{Question, decide};
 
 /// A keep of a served view filters its rows in the index's order and stays
 /// served: its count sorts no ids, its streams and quads read the kept rows
@@ -821,7 +821,7 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                     Keep::Set(codes) => codes.len(),
                     Keep::Range(..) => 0,
                 };
-                let searchable = cheaper_than_pass(codes, SEARCHED_CODE_ROWS, size);
+                let searchable = decide(Question::ServedSearch { codes, rows: size }).is_lookup();
                 let sorted = matches!(
                     (shape, column),
                     ("?s feature ?o", QuadColumn::O)
@@ -836,7 +836,11 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                 let located = column == QuadColumn::S
                     && !sorted
                     && codes > 0
-                    && cheaper_than_pass(codes, LOCATED_CODE_ROWS, size);
+                    && decide(Question::ServedLocate {
+                        subjects: codes,
+                        rows: size,
+                    })
+                    .is_lookup();
                 let expected = kept_of(if located { &in_base } else { &rows }, column, &keep);
                 assert_eq!(window_rows(&kept).await, expected, "{tag}");
                 if !expected.is_empty() {

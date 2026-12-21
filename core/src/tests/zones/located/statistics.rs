@@ -15,6 +15,9 @@ async fn each_zone_map_reads_once_per_file() {
     use crate::CodePattern;
     use crate::store::test_hooks::ForcedZones;
 
+    if !locate_enabled() {
+        return;
+    }
     for index in [IndexConfig::Copy, IndexConfig::Reference] {
         let tag = index.name();
         let (_dir, path) = zone_file(ZoneFile::new(Graphs::Alternating, index)).await;
@@ -243,6 +246,52 @@ async fn footer_settles_a_whole_file() {
             assert_eq!(zone_maps_read(&rec), 0, "{}: one graph", fixture.tag);
             assert_eq!(zone_work(&rec), (0, 0), "{}: one graph", fixture.tag);
             assert_eq!(rec.count_where(|e| matches!(e, Event::LocatedBlock(_))), 0);
+        }
+    }
+}
+
+/// A first window its run's statistics leave empty reads no more of the
+/// run: `(? type ? type)` by copy, its graph a code no row holds, reads its
+/// first block of 4,096 rows before asking them, finds no match there, asks
+/// them, and stops where the footer leaves the run empty. With zones off it
+/// asks nothing and reads the run to its end. Either way the window is
+/// empty.
+#[tokio::test]
+async fn a_first_window_its_statistics_empty_reads_no_more() {
+    use crate::CodePattern;
+    use crate::store::test_hooks::ForcedZones;
+
+    if !locate_enabled() {
+        return;
+    }
+    let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
+    for (tag, store) in &stores {
+        let ty = code_of(store, "<http://example.org/type>").await;
+        let pattern = CodePattern::new(None, Some(ty), None, Some(ty));
+        let window = Probe::from(pattern).window(0, Some(64));
+        for zones in [true, false] {
+            let _zones = ForcedZones::set(zones);
+            let what = format!("{tag}, zones {}", if zones { "on" } else { "off" });
+            let rec = Recorder::start();
+            let rows = store.probe_codes(&window).await.unwrap();
+            assert!(rows.iter().all(|codes| codes.is_empty()), "{what}: rows");
+            let blocks = rec.picked(|event| match event {
+                Event::LocatedBlock(rows) => Some(*rows),
+                _ => None,
+            });
+            assert_eq!(rec.count(&Event::ProbeLocated), 1, "{what}: located");
+            match zones {
+                true => assert_eq!(
+                    (blocks, statistics_asked(&rec)),
+                    (vec![4_096], 1),
+                    "{what}: blocks, statistics"
+                ),
+                false => assert_eq!(
+                    (blocks.iter().sum::<u64>(), statistics_asked(&rec)),
+                    (RUN as u64, 0),
+                    "{what}: rows read, statistics"
+                ),
+            }
         }
     }
 }

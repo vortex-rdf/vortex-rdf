@@ -245,6 +245,47 @@ async fn checked_run_limit_zero_windows_count_nothing() {
     }
 }
 
+/// Once a read has decoded a checked run's ids (by reference, `(? type ? g1)`
+/// on `Graphs::Alternating`), its windows are cut from those ids and its
+/// capped counts come from their number: each window holds the whole read's
+/// rows at its positions (none past the end), each capped count is
+/// `min(rows, limit)`.
+#[tokio::test]
+async fn decoded_checked_runs_cut_windows_and_capped_counts_from_their_ids() {
+    let _zones = ForcedZones::set(true);
+    let store = built_store(
+        zone_quads(Graphs::Alternating),
+        LayoutStrategy::Dictionary,
+        IndexConfig::Reference.types(),
+    )
+    .await;
+    let view = matched_view(
+        &store,
+        None,
+        Some(&iri("type")),
+        None,
+        Some(&numbered_graph(1)),
+    )
+    .await;
+    assert_eq!(view.debug_row_ids_materialized(), Some(false));
+    let rows = row_list(&view).await;
+    assert_eq!(view.debug_row_ids_materialized(), Some(true));
+    let n = rows.len();
+    assert_eq!(n, RUN / 4, "graph 1 every fourth row of the run");
+    for (offset, limit) in [(1, 7), (n / 2, 64), (n - 3, 10), (n + 5, 3)] {
+        let window = view.window(offset, limit).await.unwrap();
+        let want = &rows[offset.min(n)..(offset + limit).min(n)];
+        assert_eq!(row_list(&window).await, want, "window ({offset}, {limit})");
+    }
+    for limit in [1, 7, n, n + 3] {
+        assert_eq!(
+            view.size_capped(limit).await.unwrap(),
+            n.min(limit),
+            "capped at {limit}"
+        );
+    }
+}
+
 /// How many ids a checked run holds is known only once it is counted: before,
 /// its pending length reads nothing (no zone counted, no graph read) and is
 /// unknown; after a count, it is the count.

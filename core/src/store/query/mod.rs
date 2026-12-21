@@ -6,5 +6,6 @@ pub(crate) mod keep;
 pub(crate) mod located;
 pub(crate) mod matching;
 pub(crate) mod partitions;
+pub(crate) mod planner;
 pub(crate) mod served;
 pub(crate) mod window;

@@ -720,6 +720,46 @@ async fn test_chunks_string_layouts_stream_struct_rows() {
     }
 }
 
+/// A served TypedObject file view narrowed to a list of its index's rows (a
+/// window of `(? ? "object 3" ?)` served off `index:ospg`, then a chained
+/// match keeping the window's rows of `p1`) streams the listed rows' quads
+/// in the index's order, at one row a chunk, a size the rows do not divide
+/// and their number: the window's quads of `p1`, in order.
+#[tokio::test]
+async fn test_chunks_of_a_kept_typed_object_file_view_read_its_listed_rows() {
+    let (_dir, path) = write_store_file(
+        modular_quads(240, 4, 6),
+        LayoutStrategy::TypedObject,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let object = plain_literal("object 3");
+    let served = matched_view(&store, None, None, Some(&object), None).await;
+    assert!(served_component(&served).is_some(), "served");
+    let window = served.window(2, 30).await.unwrap();
+    let p1 = iri("p1");
+    let want: Vec<String> = window
+        .quads_vec()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|q| q.predicate == p1)
+        .map(|q| q.subject.to_string())
+        .collect();
+    assert!(
+        !want.is_empty() && want.len() < 30,
+        "{} of 30 rows",
+        want.len()
+    );
+    let chained = matched_view(&window, None, Some(&p1), None, None).await;
+    assert!(served_component(&chained).is_some(), "still served");
+    for batch in [1, 3, want.len()] {
+        let chunks = collect_row_chunks(&chained, batch).await;
+        assert_eq!(chunk_subjects(&chunks), want, "batch {batch}");
+    }
+}
+
 /// The gates: a zero batch and no columns are invalid input.
 #[tokio::test]
 async fn test_chunks_gates() {

@@ -939,3 +939,5 @@ async fn a_probe_over_a_served_view_stops_its_keep_pass() {
         assert_eq!(got, expected[..10], "{residency}");
     }
 }
+
+mod graph_apart;
