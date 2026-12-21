@@ -27,6 +27,22 @@ fn ids_read(rec: &Recorder) -> usize {
     })
 }
 
+/// The rows of the located run's blocks `rec` saw read.
+fn blocks_read(rec: &Recorder) -> u64 {
+    rec.rows(|e| match e {
+        Event::LocatedBlock(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// A range on the object, the parents `n0000` to `n0099`, whose 500
+/// children no listing reads: a listing takes a set.
+async fn children_range(store: &VortexRdfStore) -> Keep {
+    let lo = code_of(store, "<http://example.org/n0000>").await;
+    let hi = code_of(store, "<http://example.org/n0100>").await;
+    Keep::range(lo..hi)
+}
+
 /// The eight parents spread over the tree (`n{i * 500}`) whose 40 children
 /// the listed-keep benches keep.
 async fn parents(store: &VortexRdfStore) -> Keep {
@@ -98,6 +114,22 @@ async fn the_listed_keep_view_benches_list() {
             0,
             "{residency}: none of the run's 19,999 ids read"
         );
+        drop(rec);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let window = kept.window(0, 64).await.unwrap();
+        assert_eq!(row_list(&window).await, want, "{residency}: window");
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(40)),
+            1,
+            "{residency}: the window listed"
+        );
+        assert_eq!(
+            rec.count(&Event::ReferenceSearched { slot: 2 }),
+            8,
+            "{residency}: the window's eight searches"
+        );
+        assert_eq!(ids_read(&rec), 0, "{residency}: the window read no id");
     }
 }
 
@@ -115,9 +147,7 @@ async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
     for (residency, store) in &stores {
         let (view, sub) = sub_view(store, residency).await;
-        let lo = code_of(store, "<http://example.org/n0000>").await;
-        let hi = code_of(store, "<http://example.org/n0100>").await;
-        let keep = Keep::range(lo..hi);
+        let keep = children_range(store).await;
         let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
         assert_eq!(want.len(), 500, "{residency}: five children a parent");
         let rec = Recorder::start();
@@ -178,5 +208,99 @@ async fn a_keep_on_a_by_reference_views_predicate_is_decided_by_its_code() {
             "{residency}: label decided by the code"
         );
         assert_eq!(ids_read(&rec), 0, "{residency}: label reads no id");
+    }
+}
+
+/// Asserts that the read `rec` saw walked the run only to its 64th kept
+/// row: one located run of 64 rows, none of the run's ids read, and fewer
+/// rows of its blocks read than the run's 19,999.
+fn assert_walked_to_64(rec: &Recorder, what: &str) {
+    assert_eq!(ids_read(rec), 0, "{what}: no id read");
+    assert!(
+        blocks_read(rec) < 19_999,
+        "{what}: {} rows read",
+        blocks_read(rec)
+    );
+    assert_eq!(
+        rec.count(&Event::PendingKeepsLocated(64)),
+        1,
+        "{what}: one located run"
+    );
+}
+
+/// A window or capped count of the range on the object, which no listing
+/// reads, walks the run's blocks from its start only until it has its
+/// rows, as a probe's window does: the first 64 of the 500 children, each
+/// read on a fresh keep.
+#[tokio::test]
+async fn a_by_reference_views_window_walks_its_run_only_to_its_last_row() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let (view, sub) = sub_view(store, residency).await;
+        let keep = children_range(store).await;
+        let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
+        assert_eq!(want.len(), 500, "{residency}: five children a parent");
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let window = kept.window(0, 64).await.unwrap();
+        assert_eq!(row_list(&window).await, want[..64], "{residency}: window");
+        assert_walked_to_64(&rec, &format!("{residency}: window"));
+        drop(rec);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(
+            kept.size_capped(64).await.unwrap(),
+            64,
+            "{residency}: capped count"
+        );
+        assert_walked_to_64(&rec, &format!("{residency}: capped count"));
+    }
+}
+
+/// Waiting keeps run once for the view and its clones, a capped count that
+/// keeps fewer rows than its cap included: its walk went through the whole
+/// run, so the 40 children it lists are the keeps' run, which a clone's
+/// count and rows read.
+#[tokio::test]
+async fn a_capped_count_past_its_rows_runs_the_keeps_once_for_clones() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let (view, sub) = sub_view(store, residency).await;
+        let keep = parents(store).await;
+        let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(
+            kept.size_capped(100).await.unwrap(),
+            40,
+            "{residency}: capped count"
+        );
+        assert_eq!(
+            kept.clone().size().await.unwrap(),
+            40,
+            "{residency}: a clone's count"
+        );
+        assert_eq!(row_list(&kept.clone()).await, want, "{residency}: rows");
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
+            1,
+            "{residency}: one located run"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::LocatedKeepListed(_))),
+            1,
+            "{residency}: one listing"
+        );
+        assert_eq!(ids_read(&rec), 0, "{residency}: no id read");
     }
 }

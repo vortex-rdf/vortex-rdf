@@ -7,11 +7,12 @@
 //! back in base order. A read runs the waiting keeps first ([`resolved`]):
 //! over every row, once for the view and its clones, which share the run in
 //! their [`PendingKeeps`]; a window or capped count, only as far as it
-//! reaches ([`pending_reaching`]). Every view a read derives starts from
-//! that run, so no path below the public reads meets a waiting keep. A
-//! by-reference view's keeps run over every row on the located run of its
-//! pattern, none of its ids read, where that run lists a set or tests no
-//! keep at every row (`reference.rs`).
+//! reaches ([`pending_reaching`]). Every view a read derives starts from that
+//! run, so no path below the public reads meets a waiting keep. A
+//! by-reference view's keeps run on the located run of its pattern, none of
+//! its ids read: a window or capped count walks it only as far as it reaches,
+//! and a read of every row takes it where it lists a set or tests no keep at
+//! every row (`reference.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
@@ -117,13 +118,18 @@ impl VortexRdfStore {
     }
 
     /// The first `reach` rows of the view this view's waiting keeps leave,
-    /// and none past them: one pass over its rows before the keeps, in their
-    /// order (base order, or a served view's index's order), that stops once
-    /// `reach` are kept ([`passed`](Self::passed)).
-    /// A pass that keeps fewer went through every row, so its rows are the
-    /// keeps' run: it is cached for the view and its clones, as a read that
-    /// runs them whole caches theirs. The empty view for no row, which reads
-    /// nothing.
+    /// and none past them. A by-reference view's are a walk of the located
+    /// run of its pattern that stops at its `reach`th kept row
+    /// ([`pattern_kept`](Self::pattern_kept)), none of its ids read; where
+    /// that run declines, the lookups its keeps allow, which `keep` left
+    /// waiting with them, then a pass
+    /// ([`keep_reaching`](Self::keep_reaching)). Any other view's are one
+    /// pass over its rows before the keeps, in their order (base order, or a
+    /// served view's index's order), that stops once `reach` are kept
+    /// ([`passed`](Self::passed)). A walk or pass that keeps fewer went
+    /// through every row, so its rows are the keeps' run: it is cached for
+    /// the view and its clones, as a read that runs them whole caches theirs.
+    /// The empty view for no row, which reads nothing.
     pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
         let unkept = self.without_pending_keeps();
         let Some(pending) = &self.pending_keeps else {
@@ -132,9 +138,18 @@ impl VortexRdfStore {
         if reach == 0 {
             return Ok(unkept.empty_view());
         }
-        let reached = unkept.passed(&pending.passes(), reach).await?;
-        // Fewer kept rows than the pass reached for: it went through every
-        // row.
+        let passes = pending.passes();
+        let reached = match unkept.pattern_kept(&passes, reach).await? {
+            Some(kept) => kept,
+            // Keeps `keep` left waiting before looking them up: their
+            // lookups first, then the pass.
+            None if unkept.run_pattern().is_some() => {
+                unkept.keep_reaching(&pending.keeps, reach).await?
+            }
+            None => unkept.passed(&passes, reach).await?,
+        };
+        // Fewer kept rows than the walk or pass reached for: it went
+        // through every row.
         // A cell already set, or a run in flight, keeps its own.
         if reached
             .quads
@@ -152,8 +167,8 @@ impl VortexRdfStore {
     /// a read has run, is the window of their run, run over every row and
     /// cached for the view and its clones. Any other is the window of the
     /// kept view's first `offset + limit` rows
-    /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass stops
-    /// at its last row.
+    /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
+    /// by-reference view's walk of its pattern's run, stops at its last row.
     pub(in crate::store) async fn pending_window(
         &self,
         offset: usize,
@@ -174,13 +189,14 @@ impl VortexRdfStore {
         Box::pin(reached.window(offset, limit)).await.map(Some)
     }
 
-    /// [`size_capped`](Self::size_capped) of this view when keeps wait on
-    /// it, `None` when none does. A cap of every row (`usize::MAX`), or one
-    /// on a view whose keeps a read has run, is the capped count of their
-    /// run, run over every row and cached for the view and its clones. Any
-    /// other is the count of the kept view's first `limit` rows
-    /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass stops
-    /// once it has kept `limit`.
+    /// [`size_capped`](Self::size_capped) of this view when keeps wait on it,
+    /// `None` when none does. A cap of every row (`usize::MAX`), or one on a
+    /// view whose keeps a read has run, is the capped count of their run, run
+    /// over every row and cached for the view and its clones. Any other is
+    /// the count of the kept view's first `limit` rows
+    /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
+    /// by-reference view's walk of its pattern's run, stops once it has kept
+    /// `limit`.
     pub(in crate::store) async fn pending_count_capped(
         &self,
         limit: usize,

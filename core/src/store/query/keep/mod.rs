@@ -399,9 +399,12 @@ impl VortexRdfStore {
     /// keeps run, where that run lists a set on the other reference slot from
     /// that slot's own index (its codes and rows costing less than the run's
     /// test) or tests no keep at its rows (a keep on a slot the pattern binds
-    /// decided by its code); otherwise it passes over the run's ids. Any
-    /// other pending view's deferred row ids (a narrower run, a larger set of
-    /// subjects) materialize first.
+    /// decided by its code); otherwise it passes over the run's ids. A window
+    /// or capped count walks that run only to its last row, as a probe's
+    /// window does; where the run declines, the keeps are looked up, then
+    /// passed, as they would have been when called. Any other pending view's
+    /// deferred row ids (a narrower run, a larger set of subjects)
+    /// materialize first.
     ///
     /// [`match_pattern`]: Self::match_pattern
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
