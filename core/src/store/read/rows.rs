@@ -7,7 +7,7 @@ use crate::error::{Result, VortexRdfError};
 use crate::store::FileBase;
 use crate::store::array::{rechunk, with_subject_stamp};
 #[cfg(feature = "file-io")]
-use crate::store::read::chunks::cut_each;
+use crate::store::read::chunks::file::cut_each;
 use crate::store::read::chunks::{RowChunkStream, extract_codes};
 #[cfg(feature = "file-io")]
 use crate::store::read::file_plan::{CollectedPlan, masked_codes};
