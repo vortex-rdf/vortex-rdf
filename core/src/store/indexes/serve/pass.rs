@@ -19,8 +19,7 @@ use crate::store::schema::RowId;
 /// The rows a keep's pass over a view's rows has kept, in the index's
 /// order, beside how many rows it tested. A pass stops once `reach` rows
 /// are kept ([`reached`](Self::reached)); rows pushed past them are dropped
-/// when it finishes ([`into_rows`](Self::into_rows),
-/// [`into_parts`](Self::into_parts)).
+/// when it finishes ([`into_rows`](Self::into_rows)).
 pub(super) struct PassRows {
     /// How many kept rows the pass stops at.
     reach: usize,
@@ -59,25 +58,18 @@ impl PassRows {
         self.positions.len() >= self.reach
     }
 
-    /// The first `reach` rows kept, each beside its base row id, beside how
-    /// many rows were tested: in buffers of the rows kept where they are
-    /// fewer than a quarter of those reserved for ([`kept_buffer`]).
-    pub(super) fn into_rows(self) -> (ServedRows, usize) {
-        let capacity = self.capacity;
-        let (positions, rids, tested) = self.into_parts();
-        let rows = ServedRows {
-            positions: kept_buffer(positions, capacity),
-            rids: kept_buffer(rids, capacity),
-        };
-        (rows, tested)
-    }
-
-    /// The first `reach` rows kept: their positions, their base row ids
-    /// where the pass carried them, and how many rows were tested.
-    pub(super) fn into_parts(mut self) -> (Vec<u64>, Vec<RowId>, usize) {
+    /// The first `reach` rows kept, each beside its base row id where the
+    /// pass carried them, beside how many rows were tested: in buffers of
+    /// the rows kept where they are fewer than a quarter of those reserved
+    /// for ([`kept_buffer`]).
+    pub(super) fn into_rows(mut self) -> (ServedRows, usize) {
         self.positions.truncate(self.reach);
         self.rids.truncate(self.reach);
-        (self.positions, self.rids, self.tested)
+        let rows = ServedRows {
+            positions: kept_buffer(self.positions, self.capacity),
+            rids: kept_buffer(self.rids, self.capacity),
+        };
+        (rows, self.tested)
     }
 }
 
@@ -130,7 +122,19 @@ mod tests {
         pass.positions.extend([4, 9]);
         pass.tested += 7;
         assert!(!pass.reached());
-        assert_eq!(pass.into_parts(), (vec![4, 9], vec![], 7));
+        let (rows, tested) = pass.into_rows();
+        assert_eq!(rows.positions.as_slice(), [4, 9]);
+        assert!(rows.rids.is_empty());
+        assert_eq!(tested, 7);
+    }
+
+    /// A pass that may keep every row it is offered reserves both buffers
+    /// for all of them, so keeping them reallocates neither.
+    #[test]
+    fn a_full_pass_reserves_every_row_it_is_offered() {
+        let pass = PassRows::new(usize::MAX, 10_000);
+        assert!(pass.positions.capacity() >= 10_000, "positions");
+        assert!(pass.rids.capacity() >= 10_000, "row ids");
     }
 
     /// A pass reserved for every row offered that keeps few of them holds
