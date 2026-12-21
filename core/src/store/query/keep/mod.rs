@@ -7,7 +7,7 @@
 //! [`match_pattern`](VortexRdfStore::match_pattern) in either order and reads
 //! through the same paths (`size`, `code_columns_gathered`, `quads`). Keeps
 //! apply after the pattern and never as scan expressions: in memory
-//! (`memory.rs`) as a binary search inside a sorted run or a pass over the
+//! (`memory/`) as a binary search inside a sorted run or a pass over the
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
 //! the rows the pending filter leaves. A served view's keep stays served,

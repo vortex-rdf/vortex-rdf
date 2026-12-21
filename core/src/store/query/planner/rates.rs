@@ -73,7 +73,7 @@ pub(super) const LOCATED_TEST_ROWS: u64 = 64;
 /// the general match's on file, but a 64-row window half of it.
 pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
 
-// ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
+// ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
 /// Rows a decode reads per selected row, at most, for a piece to be decoded
 /// and compared rather than read row by row through the column's probe: one

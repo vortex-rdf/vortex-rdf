@@ -1488,7 +1488,7 @@ pattern cannot express — a `VALUES` block, a `FILTER` on a term predicate,
 so they compose with `match_pattern` in either order and read through the
 same paths (`size`, `code_columns_gathered`, `quads`). `keep` lives in
 [`core/src/store/query/keep/`](../core/src/store/query/keep/mod.rs) (its
-in-memory and file backends in `memory.rs` and `file.rs`), `window` in
+in-memory and file backends in `memory/` and `file.rs`), `window` in
 [`core/src/store/query/window.rs`](../core/src/store/query/window.rs),
 `size_capped` and `exists` with the other counts in
 [`core/src/store/read/count.rs`](../core/src/store/read/count.rs); the
@@ -1917,7 +1917,7 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | Split evaluation, pruning | [`core/src/store/scan/file_filter.rs`](../core/src/store/scan/file_filter.rs) |
 | The keep pass over a filter's splits | [`core/src/store/scan/file_keeps.rs`](../core/src/store/scan/file_keeps.rs) |
 | Typed residual equality loops | [`core/src/store/scan/typed_eq.rs`](../core/src/store/scan/typed_eq.rs) |
-| `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory.rs`](../core/src/store/query/keep/memory.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
+| `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory/mod.rs`](../core/src/store/query/keep/memory/mod.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs) |
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
