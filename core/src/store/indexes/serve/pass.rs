@@ -133,6 +133,15 @@ mod tests {
         assert_eq!(pass.into_parts(), (vec![4, 9], vec![], 7));
     }
 
+    /// A pass that may keep every row it is offered reserves both buffers
+    /// for all of them, so keeping them reallocates neither.
+    #[test]
+    fn a_full_pass_reserves_every_row_it_is_offered() {
+        let pass = PassRows::new(usize::MAX, 10_000);
+        assert!(pass.positions.capacity() >= 10_000, "positions");
+        assert!(pass.rids.capacity() >= 10_000, "row ids");
+    }
+
     /// A pass reserved for every row offered that keeps few of them holds
     /// buffers sized to the rows it kept.
     #[test]
