@@ -18,7 +18,8 @@ use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::ResolvedRowIds;
-use crate::store::layouts::{OwnedQuadPattern, Prepared, QuadPattern, TermRef};
+use crate::store::layouts::{OwnedQuadPattern, PatternCodes, Prepared, QuadPattern, TermRef};
+use crate::store::predicate_counts::PredicateCounts;
 use crate::store::query::served::Served;
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
@@ -134,11 +135,13 @@ impl VortexRdfStore {
             return Ok(self.empty_view());
         };
         debug::step!(t, "[match_pattern] Prepared pattern codes");
+        let predicate_counts = self.bound_predicate_counts(pattern, &codes)?;
         // A narrowed served view (a window, keep or partition of a served
         // match) keeps its rows the pattern matches, in its index's order.
         // Boxed, so every other match's future stays its own size.
         if let Some(served) = Served::of(&self.quads).filter(Served::is_narrowed) {
-            return Box::pin(self.served_chain(served, pattern, &mut codes)).await;
+            let chained = Box::pin(self.served_chain(served, pattern, &mut codes)).await?;
+            return Ok(chained.holding_predicate(predicate_counts));
         }
 
         // A graph every base quad is in constrains nothing. Kept, it is a
@@ -180,7 +183,33 @@ impl VortexRdfStore {
         {
             *matches = Some(Arc::new(OwnedQuadPattern::of(pattern)));
         }
-        Ok(matched)
+        Ok(matched.holding_predicate(predicate_counts))
+    }
+
+    /// The counts of the predicate `pattern` binds, which every row its
+    /// match keeps holds; `None` when it binds none, or the store has no
+    /// counts of it.
+    fn bound_predicate_counts(
+        &self,
+        pattern: QuadPattern<'_>,
+        codes: &PatternCodes,
+    ) -> Result<Option<PredicateCounts>> {
+        let (Some(stats), Some(predicate)) = (&self.predicate_stats, pattern.predicate) else {
+            return Ok(None);
+        };
+        Ok(codes
+            .probe_code(TermRef::Predicate(predicate))?
+            .and_then(|code| stats.get(code)))
+    }
+
+    /// This view, every row of which holds the predicate `counts` counts,
+    /// when they are known; else the view as it is, whose rows hold the
+    /// predicate its receiver's do.
+    fn holding_predicate(mut self, counts: Option<PredicateCounts>) -> Self {
+        if counts.is_some() {
+            self.predicate_counts = counts;
+        }
+        self
     }
 
     /// The base of a chained match whose view still holds the pending
