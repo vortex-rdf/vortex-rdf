@@ -16,6 +16,7 @@ fn test_from_parts_rejects_bare_dictionary_array() {
             array: bare_code_quad_array(&[1, 2, 3]),
             components: Vec::new(),
             dict: None,
+            predicate_stats: None,
         },
         Default::default(),
     )
@@ -237,6 +238,7 @@ async fn test_decode_chunk_reports_bad_row_at_its_position() {
         array: typed.0.clone(),
         components: Vec::new(),
         dict: None,
+        predicate_stats: None,
     })
     .unwrap();
     let cases = [

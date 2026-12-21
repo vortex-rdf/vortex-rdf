@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::pairs::PairSpiller;
 use super::quads::{QUAD_RECORD_BYTES, SpilledQuads};
 use super::*;
 use crate::error::VortexRdfError;
@@ -649,5 +650,146 @@ fn record_writer_reports_a_full_volume_at_finish() {
     assert!(
         message.ends_with("; set VORTEX_RDF_SPILL_DIR to a directory with more room"),
         "{message}"
+    );
+}
+
+/// `pairs` spilled in runs of `capacity` under `dir` at `width`, merged
+/// back at `fan_in`.
+fn merged_pairs(
+    dir: &Path,
+    pairs: &[[Rank; 2]],
+    capacity: usize,
+    width: RankWidth,
+    fan_in: usize,
+) -> Vec<[Rank; 2]> {
+    let mut spiller = PairSpiller::new(dir, capacity, width);
+    for &pair in pairs {
+        spiller.push(pair).unwrap();
+    }
+    let runs = spiller.finish(fan_in).unwrap();
+    runs.merger().unwrap().next_batch(usize::MAX).unwrap()
+}
+
+/// `pairs` sorted, each once.
+fn sorted_distinct_pairs(pairs: &[[Rank; 2]]) -> Vec<[Rank; 2]> {
+    let mut pairs = pairs.to_vec();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+/// Thirty pushes of eight distinct pairs, out of order: each pushed twice
+/// in a row (a repeat inside a run of four) and again later (a repeat
+/// across runs).
+fn repeated_pairs() -> Vec<[Rank; 2]> {
+    (0..30u64)
+        .map(|i| (i / 2) % 8)
+        .map(|j| [(j * 3) % 5, j % 3])
+        .collect()
+}
+
+/// Distinct pairs, as many as `n`, none repeated.
+fn distinct_pairs(n: u64) -> Vec<[Rank; 2]> {
+    (0..n).rev().map(|i| [i % 3, i]).collect()
+}
+
+/// Pairs spilled in several runs merge back sorted, each once, whether
+/// they repeat inside a run or across runs, and at either rank width.
+#[test]
+fn pair_runs_merge_each_pair_once_in_order() {
+    let pairs = distinct_pairs(9)
+        .into_iter()
+        .chain(repeated_pairs())
+        .collect::<Vec<_>>();
+    for width in [RankWidth::Four, RankWidth::Eight] {
+        let guard = TempRunsGuard::create(None, None).unwrap();
+        let got = merged_pairs(guard.path(), &pairs, 4, width, 128);
+        assert_eq!(got, sorted_distinct_pairs(&pairs), "{width:?}");
+        assert!(
+            file_names(guard.path()).len() > 1,
+            "{width:?}: several runs"
+        );
+    }
+}
+
+/// Pairs that fit one buffer stay in memory: no file is written.
+#[test]
+fn pairs_within_one_buffer_never_touch_the_disk() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let pairs = repeated_pairs();
+    let got = merged_pairs(guard.path(), &pairs, pairs.len(), RankWidth::Four, 128);
+    assert_eq!(got, sorted_distinct_pairs(&pairs));
+    assert!(file_names(guard.path()).is_empty());
+}
+
+/// A full buffer drops its repeats first and spills only when that
+/// leaves it more than half full: thousands of pushes of two pairs never
+/// spill, and pairs as distinct as the buffer is long spill run by run.
+#[test]
+fn a_full_buffer_of_repeats_compacts_instead_of_spilling() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let repeats: Vec<[Rank; 2]> = (0..5_000u64).map(|i| [1, i % 2]).collect();
+    assert_eq!(
+        merged_pairs(guard.path(), &repeats, 8, RankWidth::Four, 128),
+        [[1, 0], [1, 1]]
+    );
+    assert!(file_names(guard.path()).is_empty());
+
+    let pairs = distinct_pairs(40);
+    assert_eq!(
+        merged_pairs(guard.path(), &pairs, 8, RankWidth::Four, 128),
+        sorted_distinct_pairs(&pairs)
+    );
+    assert_eq!(file_names(guard.path()).len(), 5);
+}
+
+/// Runs past the fan-in pre-merge until that many remain, and no merge
+/// opens more; the merge still yields each pair once.
+#[test]
+fn pair_runs_past_the_fan_in_pre_merge_to_at_most_that_many() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let rec = Recorder::start();
+    let pairs = distinct_pairs(40);
+    let got = merged_pairs(guard.path(), &pairs, 2, RankWidth::Four, 3);
+    assert_eq!(got, sorted_distinct_pairs(&pairs));
+    let opened = merges_opened(&rec);
+    assert!(opened.iter().all(|&runs| runs <= 3), "{opened:?}");
+    assert!(opened.len() > 1, "pre-merged: {opened:?}");
+}
+
+/// A run holds a pair in two ranks at the build's width: 8 bytes at
+/// width four, 16 at width eight, which also round trips ranks past a
+/// `u32`.
+#[test]
+fn pair_runs_hold_two_ranks_at_the_build_width() {
+    let wide = u64::from(u32::MAX) + 5;
+    let pairs: Vec<[Rank; 2]> = (0..6u64).map(|i| [wide + i % 2, wide + i]).collect();
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    assert_eq!(
+        merged_pairs(guard.path(), &pairs, 2, RankWidth::Eight, 128),
+        sorted_distinct_pairs(&pairs)
+    );
+    assert_eq!(file_len(guard.path(), "pairs_run_0.bin"), 2 * 16);
+
+    let narrow = TempRunsGuard::create(None, None).unwrap();
+    let pairs = distinct_pairs(6);
+    merged_pairs(narrow.path(), &pairs, 2, RankWidth::Four, 128);
+    assert_eq!(file_len(narrow.path(), "pairs_run_0.bin"), 2 * 8);
+}
+
+/// A rank past `u32::MAX` at width four is a `Serialization` error when
+/// its run spills, never a rank cut short.
+#[test]
+fn a_rank_past_u32_at_width_four_fails_its_spill() {
+    let guard = TempRunsGuard::create(None, None).unwrap();
+    let mut spiller = PairSpiller::new(guard.path(), 2, RankWidth::Four);
+    let wide = u64::from(u32::MAX) + 1;
+    let pushed: Result<()> = [[0, wide], [1, wide], [2, wide]]
+        .into_iter()
+        .try_for_each(|pair| spiller.push(pair));
+    let spilled = pushed.and_then(|()| spiller.finish(128).map(|_| ()));
+    assert!(
+        matches!(&spilled, Err(VortexRdfError::Serialization(_))),
+        "{spilled:?}"
     );
 }

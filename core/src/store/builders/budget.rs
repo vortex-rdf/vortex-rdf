@@ -5,8 +5,9 @@
 //!
 //! The reserve is the build's own buffers, each part a constant here: the
 //! quad spiller's buffer and the ids its sort ranks, both spillers of each
-//! requested index family, the merges' read buffers, the FSST training
-//! sample and the keys it is drawn through, one dictionary window
+//! requested index family, the predicate-object pairs a Dictionary build
+//! counts each predicate's objects by, the merges' read buffers, the FSST
+//! training sample and the keys it is drawn through, one dictionary window
 //! (the dictionary layout) or the block store's cache (the string layouts),
 //! the root chunks the writer holds, and the writer's share of the budget,
 //! an eighth of it, which sets how many chunks each of the writer's column
@@ -53,6 +54,10 @@ const RUN_SORT_BYTES: u64 = size_of::<u32>() as u64 / 2;
 
 /// Spillers of each index family, one a sort order, each buffering a run.
 const SPILLERS_PER_FAMILY: u64 = 2;
+
+/// A predicate-object pair a Dictionary build buffers to count each
+/// predicate's distinct objects: two ranks, eight bytes each.
+const PAIR_BYTES: u64 = size_of::<[u64; 2]>() as u64;
 
 /// The read buffer of each run a merge reads (`BufReader`'s default).
 const RUN_READ_BYTES: u64 = 8 << 10;
@@ -280,17 +285,17 @@ fn buffers(layout: LayoutStrategy, indexes: &[IndexType], sizes: BuildSizes) -> 
     let merges = MERGE_BUFFER_SETS * sizes.fan_in as u64 * RUN_READ_BYTES;
     let sample =
         SAMPLE_BYTES as u64 + SAMPLE_TERMS as u64 * SAMPLED_TERM_BYTES + DRAWN_KEYS_BYTES as u64;
-    let (terms, cell) = match layout {
-        LayoutStrategy::Dictionary => (WINDOW_BYTES, CODE_CELL_BYTES),
+    let (terms, cell, pairs) = match layout {
+        LayoutStrategy::Dictionary => (WINDOW_BYTES, CODE_CELL_BYTES, run_rows * PAIR_BYTES),
         LayoutStrategy::Default | LayoutStrategy::TypedObject => {
-            (BLOCK_CACHE_BYTES as u64, STRING_CELL_BYTES)
+            (BLOCK_CACHE_BYTES as u64, STRING_CELL_BYTES, 0)
         }
     };
     let root_chunks = (ROOT_CHUNKS_AHEAD as u64 + ROOT_CHUNKS_BESIDE)
         * sizes.chunk_rows as u64
         * layout.primary_column_names().len() as u64
         * cell;
-    spills + merges + sample + terms + root_chunks
+    spills + pairs + merges + sample + terms + root_chunks
 }
 
 /// The columns of the widest table the writer holds at once, the quad
@@ -484,7 +489,8 @@ mod tests {
 
     /// A Dictionary build without indexes reserves, beside the writer's
     /// share: the quad spiller's run of 1,048,576 quads at 16 bytes and the
-    /// ids its sort ranks at 2 bytes a quad, 128 runs' read buffers twice,
+    /// ids its sort ranks at 2 bytes a quad, a run of as many predicate-object
+    /// pairs at 16 bytes, 128 runs' read buffers twice,
     /// the training sample's 16 MiB of terms at 64 bytes a term beside
     /// them and the 65,537 keys of 24 bytes that drawing it holds twice
     /// over, one 16 MiB dictionary window, and four root chunks of 100,000
@@ -492,6 +498,7 @@ mod tests {
     #[test]
     fn a_bare_reserve_is_its_parts() {
         let parts: u64 = (1 << 20) * (16 + 2)
+            + (1 << 20) * 16
             + 2 * 128 * (8 << 10)
             + (16 << 20)
             + 65_536 * 64
