@@ -8,17 +8,16 @@
 //! ([`DecodeRows`](super::dictionary::DecodeRows)).
 
 #[cfg(feature = "file-io")]
-use futures::FutureExt as _;
-#[cfg(feature = "file-io")]
-use futures::future::{self, BoxFuture};
+use futures::{
+    FutureExt as _,
+    future::{self, BoxFuture},
+};
 use oxrdf::Quad;
 use vortex_array::ArrayRef;
 use vortex_buffer::Buffer;
 
 use super::ResolvedLayout;
-#[cfg(feature = "file-io")]
-use super::dictionary::FileBackedDict;
-use super::dictionary::{self, DecodeRows, DictAccess, TermDictionary};
+use super::dictionary::{self, DecodeRows, DictAccess, FileBackedDict, TermDictionary};
 use super::strings::StringLayout;
 use crate::common::quad::{NQuadLines, SharedQuad};
 use crate::error::{Result, VortexRdfError};
@@ -34,7 +33,7 @@ pub(crate) enum LayoutSource<'a> {
     Resident(&'a TermDictionary),
     /// A Dictionary layout's codes, against its file-backed dictionary, whose
     /// terms are read through its windows.
-    #[cfg(feature = "file-io")]
+    #[cfg_attr(not(feature = "file-io"), expect(dead_code))]
     FileBacked(&'a FileBackedDict),
 }
 
@@ -51,7 +50,6 @@ impl ResolvedLayout {
             ResolvedLayout::Default => LayoutSource::Strings(StringLayout::Default),
             ResolvedLayout::TypedObject => LayoutSource::Strings(StringLayout::TypedObject),
             ResolvedLayout::Dictionary(DictAccess::Resident(dict)) => LayoutSource::Resident(dict),
-            #[cfg(feature = "file-io")]
             ResolvedLayout::Dictionary(DictAccess::FileBacked(fb)) => LayoutSource::FileBacked(fb),
         }
     }
@@ -79,7 +77,6 @@ pub(crate) trait ChunkDecode: DecodeRows + Sized + Send + 'static {
         match layout.source() {
             LayoutSource::Strings(strings) => Self::from_strings(strings, chunk),
             LayoutSource::Resident(dict) => dictionary::decode_resident(chunk, dict),
-            #[cfg(feature = "file-io")]
             LayoutSource::FileBacked(_) => vec![Err(file_backed_decodes_async())],
         }
     }
@@ -98,7 +95,6 @@ pub(crate) trait ChunkDecode: DecodeRows + Sized + Send + 'static {
                 observe!(CodesDecoded(codes[0].len()));
                 dictionary::decode_resident_codes(codes, dict)
             }
-            #[cfg(feature = "file-io")]
             LayoutSource::FileBacked(_) => vec![Err(file_backed_decodes_async())],
             LayoutSource::Strings(_) => vec![Err(VortexRdfError::InvalidOperation(
                 "a string layout's rows hold terms, not codes".to_string(),
@@ -142,7 +138,6 @@ pub(crate) trait ChunkDecode: DecodeRows + Sized + Send + 'static {
 }
 
 /// A synchronous decode's error against a file-backed dictionary.
-#[cfg(feature = "file-io")]
 fn file_backed_decodes_async() -> VortexRdfError {
     VortexRdfError::Deserialization(
         "a file-backed dictionary decodes chunks through the async read path".to_string(),
