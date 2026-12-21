@@ -27,9 +27,11 @@ use crate::store::schema::{RowId, TermCode};
 use crate::zone_stats::zone_set::ZoneSet;
 
 impl FileServePlan {
-    /// The view's rows whose `column` code `admits`, in the child's order:
-    /// what a keep of the view keeps. The rows are cut by `zones`, the
-    /// keep's zone checks ([`ServedSpan::zone_parts`]), and passed as
+    /// The view's rows whose `column` code a keep admits, in the child's
+    /// order: what a keep of the view keeps, `retain` narrowing a read's
+    /// rows (indices among them, in order) to those whose codes, the
+    /// column's at the read's rows, it admits. The rows are cut by `zones`,
+    /// the keep's zone checks ([`ServedSpan::zone_parts`]), and passed as
     /// [`pass_parts`](Self::pass_parts) passes them, the column read at the
     /// rows tested. An unlocated run is located first
     /// ([`located_span`](Self::located_span)); the view covers a row.
@@ -38,13 +40,12 @@ impl FileServePlan {
         file: &NativeStoreFile,
         column: &'static str,
         zones: Option<&ZoneSet>,
-        admits: impl Fn(TermCode) -> bool,
+        retain: impl Fn(&mut Vec<usize>, &[TermCode]),
     ) -> Result<ServedRows> {
         let span = self.located_span().await?;
         let parts = span.zone_parts(0..span.len(), zones);
-        // `admits` is moved in: borrowed, the pass would reach it through
-        // a reference read again at every row it tests.
-        let mut pass = ReachingRows::new(move |_, code| admits(code), usize::MAX, span.len());
+        let retain = move |_: usize, kept: &mut Vec<usize>, codes: &[TermCode]| retain(kept, codes);
+        let mut pass = ReachingRows::new(retain, usize::MAX, span.len());
         let mut tally = ZoneTally::default();
         let counted = zones.map(|_| &mut tally);
         (self.pass_parts(file, &span, &parts, &[column], &mut pass, counted)).await?;
@@ -53,8 +54,10 @@ impl FileServePlan {
     }
 
     /// The first `reach` of the view's rows whose code in every one of
-    /// `columns` is admitted (`admits` takes the column's index among them
-    /// and the code), in the child's order, beside how many rows were
+    /// `columns` is admitted (`retain` narrows a read's rows, indices among
+    /// them in order, to those whose codes in the column it is given the
+    /// index of among `columns` are, given that column's codes at the
+    /// read's rows), in the child's order, beside how many rows were
     /// tested: what a window or capped count of a view keeps wait on keeps.
     /// The rows of the view's span ([`located_span`](Self::located_span))
     /// are read in pieces that grow from a zone's rows ([`span_pieces`]),
@@ -70,16 +73,16 @@ impl FileServePlan {
         file: &NativeStoreFile,
         columns: &[&'static str],
         zones: impl Future<Output = Result<Option<ZoneSet>>>,
-        admits: impl Fn(usize, TermCode) -> bool,
+        retain: impl Fn(usize, &mut Vec<usize>, &[TermCode]),
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
         if self.span().is_none() && self.cells.located.get().is_none() {
             return self
-                .unlocated_rows_reaching(file, columns, admits, reach)
+                .unlocated_rows_reaching(file, columns, retain, reach)
                 .await;
         }
         let span = self.located_span().await?;
-        let mut pass = ReachingRows::new(admits, reach, 0);
+        let mut pass = ReachingRows::new(retain, reach, 0);
         let mut pieces = span_pieces(span.len()).peekable();
         if let Some(first) = pieces.next() {
             let parts = span.zone_parts(first, None);
@@ -110,13 +113,13 @@ impl FileServePlan {
     /// a run holding a tested part alone; then a taken part's rows kept
     /// untested, a tested part's tested. Each part handled is counted in
     /// `tally`, as far as the pass went.
-    async fn pass_parts<A: Fn(usize, TermCode) -> bool>(
+    async fn pass_parts<R: Fn(usize, &mut Vec<usize>, &[TermCode])>(
         &self,
         file: &NativeStoreFile,
         span: &ServedSpan,
         parts: &Parts,
         columns: &[&'static str],
-        pass: &mut ReachingRows<A>,
+        pass: &mut ReachingRows<R>,
         mut tally: Option<&mut ZoneTally>,
     ) -> Result<()> {
         for run in read_runs(parts) {
@@ -180,12 +183,12 @@ impl FileServePlan {
         &self,
         file: &NativeStoreFile,
         columns: &[&'static str],
-        admits: impl Fn(usize, TermCode) -> bool,
+        retain: impl Fn(usize, &mut Vec<usize>, &[TermCode]),
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
         let bound = self.run_bound();
         let mut run = Vec::new();
-        let mut pass = ReachingRows::new(admits, reach, 0);
+        let mut pass = ReachingRows::new(retain, reach, 0);
         for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
             observe!(ServedRunPiece(piece.clone()));
             let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
@@ -216,11 +219,12 @@ impl FileServePlan {
 /// reach [`kept_rows`](FileServePlan::kept_rows)): codes read off the
 /// child's columns tested here, the rows kept so far and how many were
 /// tested held in a [`PassRows`].
-struct ReachingRows<A> {
-    /// Whether a code is admitted: the column's index among the keeps', the
-    /// code.
-    admits: A,
-    /// A read's rows kept by a keep's column, as indices among its rows, in
+struct ReachingRows<R> {
+    /// Narrows a read's rows (indices among them, in order) to those whose
+    /// codes in a keep's column are admitted: the column's index among the
+    /// keeps', the rows, the column's codes at the read's rows.
+    retain: R,
+    /// A read's rows the keeps' columns keep, as indices among its rows, in
     /// order.
     kept: Vec<usize>,
     /// The rows kept so far, in the child's order, each beside its base row
@@ -228,12 +232,12 @@ struct ReachingRows<A> {
     pass: PassRows,
 }
 
-impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
+impl<R: Fn(usize, &mut Vec<usize>, &[TermCode])> ReachingRows<R> {
     /// A pass keeping the rows whose codes are admitted, which stops once
     /// `reach` are kept, its buffers reserved for `capacity` kept rows.
-    fn new(admits: A, reach: usize, capacity: usize) -> Self {
+    fn new(retain: R, reach: usize, capacity: usize) -> Self {
         Self {
-            admits,
+            retain,
             kept: Vec::new(),
             pass: PassRows::new(reach, capacity),
         }
@@ -242,10 +246,9 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
     /// Tests the rows `rows` of a read (indices among its rows), keeping
     /// those whose code in every one of `codes` (the keeps' columns read at
     /// the read's rows, in the keeps' order) is admitted, each beside its
-    /// position and base row id (`row` of its index among the read's rows).
-    /// One column is tested row by row as the rows are kept; the first of
-    /// several at every row in one loop, each later one at the rows still
-    /// kept. With no column every row is kept.
+    /// position and base row id (`row` of its index among the read's rows):
+    /// the rows narrowed by each column in turn, a later one tested at the
+    /// rows still kept. With no column every row is kept.
     fn take(
         &mut self,
         rows: Range<usize>,
@@ -253,28 +256,12 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
         row: impl Fn(usize) -> (u64, RowId),
     ) {
         self.pass.tested += rows.len();
-        let Some((first, rest)) = codes.split_first() else {
-            rows.for_each(|k| self.push(row(k)));
-            return;
-        };
-        if rest.is_empty() {
-            for (k, &code) in rows.clone().zip(&first[rows]) {
-                if (self.admits)(0, code) {
-                    self.push(row(k));
-                }
-            }
-            return;
+        let mut kept = std::mem::take(&mut self.kept);
+        kept.clear();
+        kept.extend(rows);
+        for (i, column) in codes.iter().enumerate() {
+            (self.retain)(i, &mut kept, column);
         }
-        self.kept.clear();
-        for (k, &code) in rows.clone().zip(&first[rows]) {
-            if (self.admits)(0, code) {
-                self.kept.push(k);
-            }
-        }
-        for (i, column) in rest.iter().enumerate() {
-            self.kept.retain(|&k| (self.admits)(i + 1, column[k]));
-        }
-        let kept = std::mem::take(&mut self.kept);
         for &k in &kept {
             self.push(row(k));
         }
