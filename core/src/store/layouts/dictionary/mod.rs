@@ -5,7 +5,7 @@
 //! [`storage`] holds a resident dictionary's terms and reads and writes the
 //! `dictionary` child, [`term_dict`] is the frozen dictionary,
 //! [`file_backed`] reads the terms from the file on demand (without
-//! `file-io`, [`absent`] stands in for it),
+//! `file-io`, `absent` stands in for it),
 //! [`window_search`] is the term lookup both residencies run, [`handles`]
 //! is the residency seam and the public handles, [`predicates`] evaluates
 //! term predicates on spellings, and [`sharing`] finds a run of codes'

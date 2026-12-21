@@ -53,10 +53,10 @@ impl<'a> TermSource for MappedTerms<'a> {
 }
 
 /// Term strings read in place from a file-backed dictionary's windows
-/// ([`HeldWindows`]), as [`DictTerms`] reads a resident dictionary's chunks:
-/// through one cursor per role, whose scratch a term decompresses into. When the hold gives up
-/// ([`TermSource::gave_up`]), the chunk decodes the resolved way
-/// ([`resolve_chunk_terms`]).
+/// ([`HeldWindows`]), as [`DictTerms`](super::DictTerms) reads a resident
+/// dictionary's chunks: through one cursor per role, whose scratch a term
+/// decompresses into. When the hold gives up ([`TermSource::gave_up`]), the
+/// chunk decodes the resolved way ([`resolve_chunk_terms`]).
 struct FileTerms<'a> {
     held: HeldWindows<'a>,
     cursors: [HeldCursor; 4],

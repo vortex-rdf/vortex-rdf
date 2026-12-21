@@ -167,10 +167,10 @@ pub(crate) trait TermSource {
     /// [`str_at`](Self::str_at) as a [`Shared`](Self::Shared) term.
     fn shared_at(&mut self, role: usize, code: TermCode) -> Result<Self::Shared>;
 
-    /// Whether the source gave up on the chunk
-    /// ([`FileTerms`](file::FileTerms)): the decode then ends at the row that
-    /// failed, and its caller decodes the chunk another way. Asked only after
-    /// a failed read.
+    /// Whether the source gave up on the chunk (`FileTerms`, in
+    /// [`file`](mod@file)): the decode then ends at the row that failed, and
+    /// its caller decodes the chunk another way. Asked only after a failed
+    /// read.
     fn gave_up(&self) -> bool {
         false
     }
