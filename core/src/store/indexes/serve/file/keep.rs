@@ -214,6 +214,12 @@ impl FileServePlan {
     }
 }
 
+/// How many of a read's rows a pass tests at a time ([`ReachingRows::take`]):
+/// the list of a piece's rows still kept then stays a few kilobytes, reused
+/// from read to read, where a list as long as a read of a large view would
+/// be allocated, and paged in, anew at every read.
+const TESTED_PIECE_ROWS: usize = 1024;
+
 /// A keep pass over a file plan's rows that stops once `reach` are kept
 /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching), and with no
 /// reach [`kept_rows`](FileServePlan::kept_rows)): codes read off the
@@ -224,8 +230,8 @@ struct ReachingRows<R> {
     /// codes in a keep's column are admitted: the column's index among the
     /// keeps', the rows, the column's codes at the read's rows.
     retain: R,
-    /// A read's rows the keeps' columns keep, as indices among its rows, in
-    /// order.
+    /// A piece of a read's rows the keeps' columns keep, as indices among
+    /// the read's rows, in order.
     kept: Vec<usize>,
     /// The rows kept so far, in the child's order, each beside its base row
     /// id, and how many rows were tested.
@@ -247,8 +253,9 @@ impl<R: Fn(usize, &mut Vec<usize>, &[TermCode])> ReachingRows<R> {
     /// those whose code in every one of `codes` (the keeps' columns read at
     /// the read's rows, in the keeps' order) is admitted, each beside its
     /// position and base row id (`row` of its index among the read's rows):
-    /// the rows narrowed by each column in turn, a later one tested at the
-    /// rows still kept. With no column every row is kept.
+    /// a piece of [`TESTED_PIECE_ROWS`] rows at a time, narrowed by each
+    /// column in turn, a later one tested at the rows still kept. With no
+    /// column every row is kept.
     fn take(
         &mut self,
         rows: Range<usize>,
@@ -257,13 +264,15 @@ impl<R: Fn(usize, &mut Vec<usize>, &[TermCode])> ReachingRows<R> {
     ) {
         self.pass.tested += rows.len();
         let mut kept = std::mem::take(&mut self.kept);
-        kept.clear();
-        kept.extend(rows);
-        for (i, column) in codes.iter().enumerate() {
-            (self.retain)(i, &mut kept, column);
-        }
-        for &k in &kept {
-            self.push(row(k));
+        for start in rows.clone().step_by(TESTED_PIECE_ROWS) {
+            kept.clear();
+            kept.extend(start..rows.end.min(start + TESTED_PIECE_ROWS));
+            for (i, column) in codes.iter().enumerate() {
+                (self.retain)(i, &mut kept, column);
+            }
+            for &k in &kept {
+                self.push(row(k));
+            }
         }
         self.kept = kept;
     }
@@ -292,5 +301,44 @@ impl<R: Fn(usize, &mut Vec<usize>, &[TermCode])> ReachingRows<R> {
     /// The first `reach` rows kept, beside how many rows were tested.
     fn kept(self) -> (ServedRows, usize) {
         self.pass.into_rows()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_buffer::Buffer;
+
+    use super::{ReachingRows, TESTED_PIECE_ROWS};
+    use crate::store::schema::TermCode;
+
+    /// A read's rows are tested a piece at a time: the rows kept are those
+    /// every column admits, in order across the pieces' bounds, and the
+    /// list of a piece's rows still kept holds no more than a piece's,
+    /// however long the read. A list as long as the read would be a fresh
+    /// allocation at every read, paged in anew.
+    #[test]
+    fn a_read_is_tested_a_piece_at_a_time() {
+        let len = 3 * TESTED_PIECE_ROWS + 5;
+        let codes: Buffer<TermCode> = (0..len as TermCode).collect();
+        // The first column drops the rows of multiples of five, the second
+        // those of multiples of seven; the rows at the pieces' bounds that
+        // neither drops are kept (1031, 2054, 3076).
+        let retain = |i: usize, kept: &mut Vec<usize>, codes: &[TermCode]| {
+            let step = [5, 7][i];
+            kept.retain(|&k| !codes[k].is_multiple_of(step));
+        };
+        let mut pass = ReachingRows::new(retain, usize::MAX, 0);
+        let row = |k: usize| (k as u64, 1_000 + k as u64);
+        pass.take(7..len, &[codes.clone(), codes], row);
+        let held = pass.kept.capacity();
+        assert!(held <= TESTED_PIECE_ROWS, "a list of {held} rows");
+        let (rows, tested) = pass.kept();
+        let kept: Vec<u64> = (7..len as u64)
+            .filter(|k| !k.is_multiple_of(5) && !k.is_multiple_of(7))
+            .collect();
+        let rids: Vec<u64> = kept.iter().map(|k| 1_000 + k).collect();
+        assert_eq!(tested, len - 7);
+        assert_eq!(rows.positions.as_slice(), kept);
+        assert_eq!(rows.rids.as_slice(), rids);
     }
 }
