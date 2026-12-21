@@ -41,6 +41,29 @@ async fn served_stores() -> (tempfile::TempDir, [(&'static str, VortexRdfStore);
     (dir, [("memory", memory), ("file", file)])
 }
 
+/// Rows of [`wide_store`]'s `type` run: more than the first two pieces a
+/// window of a run's first rows reads on file (40,960 rows).
+const WIDE_RUN: usize = 50_000;
+
+/// [`WIDE_RUN`] quads `(s{i}, type, "Taxon", g(i))`, their graphs
+/// [`Graphs::Seventeen`]'s, by copy, read from the file: a served run its
+/// graph filters, wider than a window's first two pieces.
+async fn wide_store() -> (tempfile::TempDir, VortexRdfStore) {
+    let quads = (0..WIDE_RUN)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{i:05}"),
+                "http://example.org/type",
+                "Taxon",
+                numbered_graph(Graphs::Seventeen.of(i)),
+            )
+        })
+        .collect();
+    let (dir, path) =
+        write_store_file(quads, LayoutStrategy::Dictionary, IndexConfig::Copy.types()).await;
+    (dir, VortexRdfStore::from_file(&path).await.unwrap())
+}
+
 /// `(? type ? g{k})`, matched for its rows.
 async fn graph_view(store: &VortexRdfStore, k: usize) -> VortexRdfStore {
     store
@@ -146,6 +169,41 @@ async fn file_windows_read_their_first_pieces() {
         0,
         "a later window cuts the located run"
     );
+}
+
+/// On file, a window with no offset of a served run its graph filters
+/// stops at the piece that holds its last row, though that piece is not
+/// the first: here the second, short of the run's end, so the run is not
+/// located. The window is the run's first rows, the second piece's cut.
+#[tokio::test]
+async fn file_windows_stop_inside_a_later_piece() {
+    let (_dir, file) = wide_store().await;
+    let whole = quads_of(&graph_view(&file, 1).await).await;
+    // Graph 1 holds every 17th row: 482 in the first piece, 2,410 in the
+    // first two.
+    let limit = 1_000;
+    let view = graph_view(&file, 1).await;
+    let mut rec = Recorder::start();
+    let windowed = view.window(0, limit).await.unwrap();
+    let events = rec.take();
+    let pieces: Vec<&Range<u64>> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ServedRunPiece(rows) => Some(rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pieces.len(), 2, "two pieces read: {pieces:?}");
+    assert!(
+        pieces[1].end - pieces[0].start < WIDE_RUN as u64,
+        "short of the run's end: {pieces:?}"
+    );
+    assert!(
+        !events.contains(&Event::ServedRunLocated),
+        "the run not located"
+    );
+    assert_eq!(served_component(&windowed), Some("index:posg"));
+    assert_eq!(quads_of(&windowed).await, &whole[..limit]);
 }
 
 /// Windows and partitions of a served run bound to a graph, each of a view
