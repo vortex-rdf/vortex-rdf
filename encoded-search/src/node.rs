@@ -23,7 +23,7 @@ use crate::bitpacked::PackedNode;
 use crate::delta::DeltaNode;
 use crate::dict::DictNode;
 use crate::runend::RunEndNode;
-use crate::search::{EqSink, partition, search_ascending, search_ascending_capped};
+use crate::search::{EqSink, gallop, partition, search_ascending, search_ascending_capped};
 use crate::words::Words;
 
 /// Values per FastLanes chunk: the stride of a chunked FoR's references and
@@ -482,10 +482,10 @@ impl Node<'_> {
                     }
                     let chunk_start = chunks[c].start;
                     let chunk_end = chunk_start + chunks[c].node.len();
-                    let mut end = i + 1;
-                    while end < indices.len() && base_offset + indices[end] < chunk_end {
-                        end += 1;
-                    }
+                    // Ascending, this chunk's indices end at the first past
+                    // it, found by a walk and then a gallop.
+                    let end =
+                        i + 1 + gallop(&indices[i + 1..], |&index| base_offset + index < chunk_end);
                     if base_offset >= chunk_start {
                         chunks[c].node.read_indices_into(
                             &indices[i..end],
