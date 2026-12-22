@@ -3,9 +3,11 @@ use std::collections::HashMap;
 
 use vortex_array::arrays::VarBinViewArray;
 
+use super::file::distinct_codes;
 use super::*;
 use crate::common::quad::{RawQuad, SharedQuad};
 use crate::store::layouts::ResolvedLayout;
+use crate::store::layouts::dictionary::FileBackedDict;
 use crate::store::layouts::dictionary::handles::DictAccess;
 
 thread_local! {
@@ -13,8 +15,8 @@ thread_local! {
     /// read to pin that a chunk's columns are read once per decode.
     pub(super) static CODE_COLUMN_READS: Cell<usize> = const { Cell::new(0) };
     /// Chunks whose distinct codes were resolved
-    /// ([`resolve_chunk_terms`]) on this thread: a file-backed decode
-    /// that did not decode in place.
+    /// ([`resolve_chunk_terms`](super::file::resolve_chunk_terms)) on this
+    /// thread: a file-backed decode that did not decode in place.
     pub(super) static RESOLVED_CHUNKS: Cell<usize> = const { Cell::new(0) };
 }
 
