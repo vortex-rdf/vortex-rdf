@@ -1512,7 +1512,7 @@ as a view on the base, in base order. Its rows lie in the run of the sort
 keys its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o`
 of `??o?`), which the copy sorts by the keys after them, so the keep takes
 the first of these that applies
-([`served_keep`](../core/src/store/query/served/keep.rs#L98)). A set is
+([`served_keep`](../core/src/store/query/served/keep.rs#L99)). A set is
 searched or located only while its lookups cost less than testing every
 row, with a margin: the limits below are about half the set sizes at which
 the two were measured to cost the same, in memory and on file (a search over
@@ -1573,8 +1573,9 @@ than being located in the base, which would give its rows in base order,
 and in memory a keep on a column no probe of the serving component reads
 runs when called, with the keeps waiting before it. A served view's set
 of at least 128 codes searched in the copy (the second row of its table
-above), kept of its whole run behind no column pinned past a free one with
-no keep waiting before it, waits too, unsearched: a window or capped count
+above), kept of its whole run behind no column pinned past a free one, in
+a column a pass reads, with no keep waiting before it, waits too,
+unsearched: a window or capped count
 stops its searches once they have found the rows it reaches, as a probe's
 do (below), any other read runs them over every code, as below, and a
 later keep runs them first, as they ran when called. Its order and serving
