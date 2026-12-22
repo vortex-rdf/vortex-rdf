@@ -246,12 +246,14 @@ pub(crate) fn decide(question: Question) -> Pick {
 // ── A served view (`query/served/keep.rs`) ──────────────────────────────
 
 /// Whether `lookups` lookups costing `cost` rows of the pass each cost less
-/// than a pass over the view's `rows` rows, its fixed cost included. The
-/// costs are about twice what a lookup was measured to cost against the
-/// pass, in memory and on file (a search over views of 1,000 to 32,000
-/// rows, a location over runs of 21,153 and 212,342), so a lookup taken
-/// beats the pass by a margin: a search allows 16 codes plus one per 512
-/// rows, a location 32 subjects plus one per 256.
+/// than a pass over the view's `rows` rows, its fixed cost included. A
+/// search is priced inside the range one was measured to cost against the
+/// pass (over runs of 31,776 and 212,342 rows), so at its limit a search
+/// costs about what the pass does; a location at about twice what one was
+/// measured to cost (over runs of 21,153 and 212,342), so one taken beats
+/// the pass by a margin. Both were measured in memory and on file. A search
+/// allows 64 codes plus one per 128 rows, a location 32 subjects plus one
+/// per 256.
 fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
 }
