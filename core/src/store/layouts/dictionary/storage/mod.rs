@@ -1,14 +1,15 @@
-//! A resident [`TermDictionary`]'s terms: how they are held
-//! ([`ResidentChunks`]) and read (single-term reads and cursors), built
-//! (FSST-compressed in windows) or adopted from a written term column, and
-//! written as the `dictionary` child with its windows' zone-map bounds.
+//! A resident [`TermDictionary`](super::term_dict::TermDictionary)'s terms:
+//! how they are held ([`ResidentChunks`]) and read (single-term reads and
+//! cursors), built (FSST-compressed in windows) or adopted from a written
+//! term column ([`build`](mod@build)), and written as the `dictionary` child
+//! with its windows' zone-map bounds ([`write`](mod@write)).
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use vortex_array::arrays::primitive::PrimitiveArrayExt as _;
-use vortex_array::arrays::struct_::{StructArray, StructArrayExt};
+use vortex_array::arrays::struct_::StructArray;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::PType;
 use vortex_array::match_each_integer_ptype;
@@ -18,24 +19,23 @@ use vortex_fsst::{FSST, FSSTArray, FSSTArraySlotsExt as _};
 
 use vortex_buffer::Buffer;
 
-use crate::debug;
 use crate::error::{Result, VortexRdfError};
-use crate::io::read::scan_reader_chunks;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{StrColReader, trusted_str};
 
-use super::sample::TermCompressor;
-use super::term_dict::TermDictionary;
 use super::window_search::{SearchSamples, WindowBounds};
-use super::windows::{ResidentWindows, WindowBuilder, Windows};
+
+mod build;
+mod write;
 
 /// The `dictionary` child's single column: non-nullable utf8, row i the term
 /// with code i, globally sorted. Wire contract, owned here per the rule in
 /// [`crate::store::schema`].
 pub(crate) const COL_DICT_TERM: &str = "_dict_term";
 
-/// Terms per FSST window of a built dictionary ([`TermDictionary::compress`]):
+/// Terms per FSST window of a built dictionary
+/// ([`TermDictionary::compress`](super::term_dict::TermDictionary::compress)):
 /// the granularity of the child's leaves, of a file-backed read and of a
 /// chunk-by-chunk lift. Small enough that one leaf is a bounded slice of the
 /// column, large enough to amortize the symbol table every window carries.
@@ -328,127 +328,6 @@ impl WindowBounds for ResidentChunks {
     }
 }
 
-impl TermDictionary {
-    /// A dictionary of no terms, held canonical: there is nothing to train
-    /// FSST on. With no IRI, every IRI is bracketed.
-    pub(crate) fn empty() -> Self {
-        Self::new(
-            ResidentChunks::new(vec![TermChunk::Canonical(VarBinViewArray::from_iter_str(
-                std::iter::empty::<&str>(),
-            ))]),
-            true,
-        )
-    }
-
-    /// A dictionary of `plain`'s sorted unique terms, FSST-compressed in
-    /// windows ([`compress`](Self::compress)), recording whether its IRIs
-    /// are bracketed; a `Serialization` error past `i32::MAX` terms.
-    ///
-    /// The cap is the in-memory pipeline's (`SortedInMemoryBuilder`,
-    /// `InterningQuadBuilder`, `DictionaryQuadSink`), the only callers: they
-    /// hold every term in memory, and the column beside them. The out-of-core
-    /// build streams its dictionary through the window builder instead and
-    /// has no cap short of its disk.
-    pub(crate) fn from_sorted_column(plain: VarBinViewArray) -> Result<Self> {
-        // A conservative cap, not a format limit: nothing in the format needs
-        // the count to fit an `i32` (the column's length is a `usize`, codes
-        // are `u64`, and each FSST window's offsets span `DICT_CHUNK_ROWS`
-        // terms), but no larger dictionary is tested in memory, and this
-        // pipeline holds every term there.
-        if plain.len() > i32::MAX as usize {
-            return Err(VortexRdfError::Serialization(format!(
-                "Dictionary of {} unique terms exceeds the supported maximum ({})",
-                plain.len(),
-                i32::MAX
-            )));
-        }
-        Self::compress(plain)
-    }
-
-    /// The dictionary of a term column's `chunks`, each adopted through
-    /// [`TermChunk::from_wire`], its IRIs bracketed as `bracketed_iris` says
-    /// (the provenance of the child they were read from); empty chunks are
-    /// dropped.
-    fn from_term_chunks(
-        chunks: Vec<ArrayRef>,
-        ctx: &mut vortex_array::ExecutionCtx,
-        bracketed_iris: bool,
-    ) -> Result<Self> {
-        let mut adopted = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            if chunk.is_empty() {
-                continue;
-            }
-            adopted.push(TermChunk::from_wire(chunk, ctx)?);
-        }
-        if adopted.is_empty() {
-            return Ok(Self::empty());
-        }
-        Ok(Self::new(ResidentChunks::new(adopted), bracketed_iris))
-    }
-
-    /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms: one
-    /// symbol table trained on the column's sample ([`TermCompressor::train`]; the whole
-    /// column, when it is within the sample's limits), each window
-    /// compressed with it into a self-contained array. The writer writes each window verbatim
-    /// as one flat leaf (no re-encoding, no parent buffers dragged along),
-    /// and those leaves are what a file-backed dictionary reads. An empty
-    /// column stays canonical: there is nothing to train a symbol table on.
-    fn compress(plain: VarBinViewArray) -> Result<Self> {
-        Self::compress_windowed(plain, DICT_CHUNK_ROWS)
-    }
-
-    /// [`compress`](Self::compress) in windows of `window` terms, so tests
-    /// reach the multi-window path with few terms.
-    pub(super) fn compress_windowed(plain: VarBinViewArray, window: usize) -> Result<Self> {
-        let start = debug::timer();
-        let len = plain.len();
-        let terms = StrColReader::new(&plain);
-        let compressor = TermCompressor::train((0..len).map(|i| terms.str_at(i)))?;
-        let mut windows = WindowBuilder::new(compressor, window, ResidentWindows::new());
-        for i in 0..len {
-            windows.push(terms.str_at(i))?;
-        }
-        let (windows, built) = windows.finish()?;
-        log::debug!(
-            "[Dictionary] FSST-compressed {} terms in {:?} (windows: {})",
-            len,
-            debug::elapsed(start),
-            built.lens.len()
-        );
-        Self::from_windows(windows, built)
-    }
-
-    /// A dictionary of `sorted`, a build's distinct terms in byte order,
-    /// FSST-compressed in windows as [`compress`](Self::compress) does
-    /// (#224): each term is copied into its window and freed as the
-    /// windows fill, so the terms are never held twice.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn from_sorted_terms(sorted: Vec<Box<str>>) -> Result<Self> {
-        let compressor = TermCompressor::train(sorted.iter().map(|t| &**t))?;
-        let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, ResidentWindows::new());
-        for term in sorted {
-            windows.push(&term)?;
-        }
-        let (windows, built) = windows.finish()?;
-        Self::from_windows(windows, built)
-    }
-
-    /// The dictionary of `windows`, compressed by a [`WindowBuilder`] that
-    /// `built` describes; no windows is the empty dictionary.
-    pub(crate) fn from_windows(windows: ResidentWindows, built: Windows) -> Result<Self> {
-        let windows = windows.into_arrays();
-        if windows.is_empty() {
-            return Ok(Self::empty());
-        }
-        let chunks = windows
-            .into_iter()
-            .map(|window| FsstTerms::new(window).map(TermChunk::Fsst))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self::new(ResidentChunks::new(chunks), built.bracketed_iris))
-    }
-}
-
 /// Bytes one FSST code expands to at most.
 const FSST_SYMBOL_LEN: usize = 8;
 
@@ -662,28 +541,8 @@ impl DictCursor<'_> {
     }
 }
 
-impl TermDictionary {
-    /// The resident dictionary of a `dictionary` child's whole term column,
-    /// each scan chunk adopted as one chunk ([`TermChunk::from_wire`]), its
-    /// IRIs bracketed as the child's descriptor records (`bracketed_iris`).
-    /// The scan runs inline ([`scan_reader_chunks`]), with no runtime
-    /// handle, so it serves every open path, wasm's included.
-    pub(crate) async fn from_child_reader(
-        reader: vortex_layout::LayoutReaderRef,
-        bracketed_iris: bool,
-    ) -> Result<Self> {
-        if reader.row_count() == 0 {
-            return Ok(Self::empty());
-        }
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let mut chunks = Vec::new();
-        for chunk in scan_reader_chunks(reader).await? {
-            let struct_arr = chunk.execute::<StructArray>(&mut ctx)?;
-            chunks.push(struct_arr.unmasked_field_by_name(COL_DICT_TERM)?.clone());
-        }
-        Self::from_term_chunks(chunks, &mut ctx, bracketed_iris)
-    }
-}
+#[cfg(test)]
+use super::term_dict::TermDictionary;
 
 #[cfg(test)]
 impl TermDictionary {
@@ -703,73 +562,6 @@ impl TermChunk {
             TermChunk::Canonical(_) => None,
             TermChunk::Fsst(f) => Some(f.offsets.as_ptr() as usize),
         }
-    }
-}
-
-impl TermDictionary {
-    /// This dictionary as the root's required `dictionary` component: the
-    /// chunks of [`child_chunks`](Self::child_chunks), each written verbatim
-    /// as one flat leaf, with one zone per window when the windows are
-    /// uniform ([`uniform_window`](Self::uniform_window)).
-    pub(crate) fn to_write(&self) -> Result<crate::io::container::NativeComponentWrite> {
-        let source = crate::io::container::BufferedComponentSource::try_new(self.child_chunks()?)?;
-        Self::write_component(
-            self.bracketed_iris(),
-            self.uniform_window(),
-            Arc::new(source),
-        )
-    }
-
-    /// The `dictionary` component of the chunks `source` gives: the
-    /// descriptor and strategy every dictionary, resident or spilled
-    /// ([`SpilledDictionary`](super::spilled::SpilledDictionary)), is
-    /// written with.
-    pub(crate) fn write_component(
-        bracketed_iris: bool,
-        uniform_window: Option<NonZeroUsize>,
-        source: Arc<dyn crate::io::container::NativeComponentSource>,
-    ) -> Result<crate::io::container::NativeComponentWrite> {
-        use crate::io::container::{
-            self, DICT_COMPONENT_NAME, NativeComponentWrite, StoreComponentDescriptor,
-            StoreComponentRole,
-        };
-        NativeComponentWrite::new(
-            StoreComponentDescriptor {
-                name: DICT_COMPONENT_NAME.into(),
-                role: StoreComponentRole::Dictionary,
-                implementation: container::DICT_IMPLEMENTATION.into(),
-                version: container::DICT_VERSION,
-                required: true,
-                sorted: true,
-                bracketed_iris,
-                dtype: source.dtype().clone(),
-            },
-            source,
-            container::dict_child_strategy(uniform_window),
-        )
-        .map_err(VortexRdfError::Vortex)
-    }
-
-    /// The component's body: one `{_dict_term: utf8}` struct per held chunk,
-    /// in its stored encoding, row i of the concatenation the term with code
-    /// i. Each chunk is written as one flat leaf, so the windows survive as
-    /// the child's leaves. At least one chunk, possibly empty: the child
-    /// strategy needs one to write a schema-complete component.
-    pub(crate) fn child_chunks(&self) -> Result<Vec<ArrayRef>> {
-        self.terms
-            .chunks
-            .iter()
-            .map(|chunk| dict_child_chunk(chunk.array()))
-            .collect()
-    }
-
-    /// The length every held chunk but the last fills, and the last at most:
-    /// the zone length the child is written with, one zone per leaf. `None`
-    /// for chunks of uneven length (adopted from a foreign file), which are
-    /// written without a zone map. A single chunk is its own window; an empty
-    /// dictionary has none.
-    pub(crate) fn uniform_window(&self) -> Option<NonZeroUsize> {
-        self.terms.starts.window()
     }
 }
 

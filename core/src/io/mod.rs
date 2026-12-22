@@ -14,4 +14,4 @@ pub(crate) mod read;
 pub(crate) mod write;
 
 #[cfg(feature = "file-io")]
-pub use write::{quads_stream_to_vortex_file, quads_stream_to_vortex_writer};
+pub use write::file::{quads_stream_to_vortex_file, quads_stream_to_vortex_writer};
