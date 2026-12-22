@@ -197,7 +197,8 @@ impl VortexRdfStore {
     /// its `reach`th kept row. `None` declines, for the caller's pass over
     /// the rows the pattern matches: no reference run answers the pattern,
     /// the run declines its keeps for the general match, or a read of every
-    /// row would test a keep at every row of a run no set listed.
+    /// row would test a keep, or a bound slot by row id, at every row of a
+    /// run no set listed.
     pub(in crate::store::query) async fn located_pattern_rows(
         &self,
         pattern: CodePattern,
@@ -220,12 +221,13 @@ impl VortexRdfStore {
             return Ok(None);
         }
         // A read of every row takes the run only where it lists a set or
-        // tests no keep, on either backend: testing every row by id costs
-        // more than the pass over the run's ids (about 1.6 times, measured
-        // in memory on a 200,000-row run).
+        // tests nothing at its rows by row id, neither a keep nor a bound
+        // slot, on either backend: testing every row by id costs more than
+        // the pass over the run's ids (about 1.6 times, measured in memory
+        // on a 200,000-row run).
         if limit.is_none()
             && matches!(run.table, RunTable::Reference { .. })
-            && !run.keeps.is_empty()
+            && (!run.keeps.is_empty() || run.checks_by_id())
         {
             return Ok(None);
         }
@@ -294,3 +296,45 @@ mod statistics;
 mod zoned;
 
 pub(crate) use plan::LocatedTables;
+
+#[cfg(test)]
+mod tests {
+    use super::locate_enabled;
+    use crate::store::indexes::IndexType;
+    use crate::store::query::keep::Keep;
+    use crate::store::schema::QuadColumn;
+    use crate::tests::{built_store, modular_quads};
+    use crate::{CodePattern, LayoutStrategy};
+
+    /// A read of every row takes a reference run only where it tests
+    /// nothing at the run's rows by row id: `(? p1 "object 1" ?)` by
+    /// reference, whose run checks its other bound slot at the quad
+    /// table's rows, kept to `p1` by its code, is left to the caller's
+    /// pass, while a window of its first 64 rows walks the run. 20,000
+    /// quads, `p1`'s 4,000 rows and the object's 2,858, 572 rows of both.
+    /// Catches the whole-read rule leaving the run's checks by row id out.
+    #[tokio::test]
+    async fn a_whole_read_checking_a_slot_by_row_id_is_left_to_the_pass() {
+        if !locate_enabled() {
+            return;
+        }
+        let quads = modular_quads(20_000, 5, 7);
+        let indexes = vec![IndexType::SecondaryByReference];
+        let store = built_store(quads, LayoutStrategy::Dictionary, indexes).await;
+        let dict = store.dict_reader().unwrap();
+        let p1 = dict.encode("<http://example.org/p1>").await.unwrap();
+        let o1 = dict.encode("\"object 1\"").await.unwrap();
+        let pattern = CodePattern::new(None, p1, o1, None);
+        let keep = Keep::set([p1.unwrap()]);
+        let keeps = [(QuadColumn::P, &keep)];
+        let every = store.located_pattern_rows(pattern, &keeps, usize::MAX);
+        let every = every.await.unwrap().map(|rows| rows.len());
+        assert_eq!(every, None, "the whole read is passed");
+        let window = store.located_pattern_rows(pattern, &keeps, 64).await;
+        assert_eq!(
+            window.unwrap().map(|rows| rows.len()),
+            Some(64),
+            "the window walks the run"
+        );
+    }
+}
