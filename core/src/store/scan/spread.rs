@@ -340,7 +340,7 @@ impl Lease<'_> {
         let budget = self.budget;
         let handed = budget
             .busy
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
                 (busy > budget.threads).then(|| busy - 1)
             })
             .is_ok();
