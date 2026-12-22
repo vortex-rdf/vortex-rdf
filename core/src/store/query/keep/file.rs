@@ -230,7 +230,7 @@ impl VortexRdfStore {
                     return Ok(None);
                 };
                 SortedColumn::File { chunks, file }
-                    .runs(0..row_count as u64, keep)
+                    .runs(0..row_count as u64, keep, usize::MAX)
                     .await?
                     .map(|runs| selection.clone().intersect_runs(&runs))
             }
