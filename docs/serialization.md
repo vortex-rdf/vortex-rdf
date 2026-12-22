@@ -588,7 +588,7 @@ What the budget does not hold:
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
 it holds the dataset and its terms in memory, and caps the Dictionary
 layout's terms at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/mod.rs#L352)).
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)).
 
 ---
 
@@ -618,7 +618,7 @@ is the sorted set of every distinct term of the dataset — subjects, predicates
 objects and graph names in one namespace, the default graph's `""` included. A
 term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
-FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/mod.rs#L397)):
+FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L86)):
 one symbol table is trained on a sample of the terms
 ([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L235);
 a build of several batches folds each batch's terms into one
@@ -636,7 +636,7 @@ trained on whole as it always was, with no term hashed.
 A file's dictionary has no limit on its terms, and neither has the
 out-of-core build ([§6](#6-pipeline-b--sorted-out-of-core)). The in-memory
 pipeline ([§5](#5-pipeline-a--sorted-in-memory)) caps them at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/mod.rs#L352)),
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)),
 and so does an engine that narrows codes to `Int32`, which checks the
 dictionary's length first
 ([interfaces §1](interfaces.md#1-rows-as-columns-without-arrow)).
@@ -971,7 +971,7 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | Per-predicate counts, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
 | The build's memory budget, its batches of terms, their merge and the runs' rewrite, the string layouts' block store | [`core/src/store/builders/budget.rs`](../core/src/store/builders/budget.rs), [`batches/mod.rs`](../core/src/store/builders/batches/mod.rs), [`batches/term_merge.rs`](../core/src/store/builders/batches/term_merge.rs), [`batches/rewrite.rs`](../core/src/store/builders/batches/rewrite.rs), [`batches/blocks.rs`](../core/src/store/builders/batches/blocks.rs) |
 | Layout columns | [`core/src/store/layouts/default.rs`](../core/src/store/layouts/default.rs), [`typed_object.rs`](../core/src/store/layouts/typed_object.rs), [`dictionary/codec/mod.rs`](../core/src/store/layouts/dictionary/codec/mod.rs) |
-| Dictionary construction, interning, FSST training sample, windows built from sorted terms, spilled windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
+| Dictionary construction, interning, FSST training sample, windows built from sorted terms, spilled windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/build.rs`](../core/src/store/layouts/dictionary/storage/build.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
 | Index children | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |
 | Write driver and entry points, a store file's atomic replacement at its path | [`core/src/io/write.rs`](../core/src/io/write.rs), [`write/file.rs`](../core/src/io/write/file.rs), [`pending.rs`](../core/src/io/pending.rs) |
 | Container write strategy, component sources, the root gate, wire metadata | [`core/src/io/container/write.rs`](../core/src/io/container/write.rs), [`sources.rs`](../core/src/io/container/sources.rs), [`gate.rs`](../core/src/io/container/gate.rs), [`wire.rs`](../core/src/io/container/wire.rs) |
