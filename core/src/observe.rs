@@ -243,6 +243,9 @@ pub(crate) enum Event {
     /// An unserved view's keep that only a pass over its rows answers, left
     /// waiting on the view for its first read.
     KeepPending,
+    /// A served view's search that finds the kept rows in order, left
+    /// waiting on the view for its read, which may stop it at its reach.
+    SearchWaiting,
     /// A read ran this many keeps waiting on a view over its every row, the
     /// view's run, cached for the view and its clones.
     PendingKeepsRun(usize),
