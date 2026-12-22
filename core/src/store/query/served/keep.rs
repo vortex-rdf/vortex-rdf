@@ -40,6 +40,11 @@
 //!    too (3 would read it in base order), and in memory a column no probe of
 //!    the component reads is kept when called, as an unserved view's keep is.
 //!
+//! A probe's window or capped count whose last keep a search of a range of
+//! the index (2) or a location behind no column pinned past the base's
+//! prefix (3) answers, no keep a pass answers before it, stops it once it
+//! has found the rows the read reaches: they are the kept rows' first.
+//!
 //! The keep planner (`query/planner`) weighs each lookup against the pass.
 
 use std::sync::Arc;
@@ -73,7 +78,10 @@ impl VortexRdfStore {
         let Some(served) = Served::of(&self.quads) else {
             return Ok(None);
         };
-        if let Some(kept) = self.served_keep_without_pass(column, keep, true).await? {
+        if let Some(kept) = self
+            .served_keep_without_pass(column, keep, true, usize::MAX)
+            .await?
+        {
             return Ok(Some(kept));
         }
         let span = served.span().await?;
@@ -98,13 +106,18 @@ impl VortexRdfStore {
     /// unlocated run stays unlocated, and a pending graph check pending.
     /// `locate` is false behind a keep that waits: run as called, that
     /// keep's pass narrows the view first, and a narrowed view's subject
-    /// set is passed, its rows in the index's order. `None` where only a
-    /// pass answers, and for a view no plan serves.
+    /// set is passed, its rows in the index's order. A search of a range of
+    /// the index, and a location behind no column pinned past the base's
+    /// prefix, find the kept rows in order: they stop once they hold
+    /// `reach` (`usize::MAX`: every row), the kept view then holding the
+    /// first rows of the whole keep. `None` where only a pass answers, and
+    /// for a view no plan serves.
     pub(in crate::store::query) async fn served_keep_without_pass(
         &self,
         column: QuadColumn,
         keep: &Keep,
         locate: bool,
+        reach: usize,
     ) -> Result<Option<Self>> {
         let Some(served) = Served::of(&self.quads) else {
             return Ok(None);
@@ -154,7 +167,7 @@ impl VortexRdfStore {
             return Ok(Some(self.empty_view()));
         }
         if sorted {
-            if let Some(kept) = served.searched(column, keep, &span).await? {
+            if let Some(kept) = served.searched(column, keep, &span, reach).await? {
                 observe!(ServedKeepSearched(kept.len()));
                 return self.served_kept(&served, kept).map(Some);
             }
@@ -167,7 +180,7 @@ impl VortexRdfStore {
             && let Some(rows) = self
                 .quads
                 .backend
-                .located_subjects(&keys.pins(), codes.as_slice(), span.len())
+                .located_subjects(&keys.pins(), codes.as_slice(), span.len(), reach)
                 .await?
         {
             return Ok(Some(self.located_view(rows)));
@@ -217,7 +230,9 @@ impl Served<'_> {
     /// binary search through the index's probes
     /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
     /// then the view's rows inside them, no row id read
-    /// ([`ServedSpan::in_runs`]).
+    /// ([`ServedSpan::in_runs`]). Over a range of the index the runs are the
+    /// view's rows, so a set's searches stop once they hold `reach`; runs or
+    /// kept rows may hold only part of theirs, so every code is searched.
     /// `None` declines to the pass: a set whose searches would not cost less
     /// than testing the view's rows ([`Question::ServedSearch`]), or a column
     /// without probes.
@@ -226,6 +241,7 @@ impl Served<'_> {
         column: QuadColumn,
         keep: &Keep,
         span: &ServedSpan,
+        reach: usize,
     ) -> Result<Option<ServedSpan>> {
         if let Keep::Set(codes) = keep
             && !decide(Question::ServedSearch {
@@ -239,7 +255,11 @@ impl Served<'_> {
         let Some(index) = self.index_column(column) else {
             return Ok(None);
         };
-        let Some(runs) = index.runs(span.extent(), keep).await? else {
+        let reach = match span {
+            ServedSpan::Range(_) => reach,
+            _ => usize::MAX,
+        };
+        let Some(runs) = index.runs(span.extent(), keep, reach).await? else {
             return Ok(None);
         };
         Ok(Some(span.in_runs(&runs)))
