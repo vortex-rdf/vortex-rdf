@@ -45,8 +45,9 @@
 //! prefix (3) answers, no keep a pass answers before it, stops it once it
 //! has found the rows the read reaches: they are the kept rows' first. A
 //! view's set of at least 128 codes (`WAITING_SEARCH_MIN_CODES`) searched
-//! (2) over its whole run, behind no column pinned past a free one, with no
-//! keep waiting before it, waits for the view's read the same way
+//! (2) over its whole run, behind no column pinned past a free one, in a
+//! column a pass reads, with no keep waiting before it, waits for the
+//! view's read the same way
 //! ([`served_search_waits`](VortexRdfStore::served_search_waits),
 //! `query/keep/pending.rs`): its window or capped count stops the search
 //! there, any other read searches every code, and a later keep runs it
@@ -195,9 +196,9 @@ impl VortexRdfStore {
     /// of at least [`WAITING_SEARCH_MIN_CODES`] codes kept of the view's
     /// whole run, behind no key pinned past a free one, searched in the
     /// column the run is sorted by where a search may answer it
-    /// ([`Served::may_look_up`]). Searched or passed, its rows stay
-    /// served, in the index's order, so only the view's count waits on its
-    /// read. A subject set located in the base, which reads off the base in
+    /// ([`Served::may_look_up`]) and a pass reads that column
+    /// ([`Served::passes`]). Searched or passed, its rows stay served, in
+    /// the index's order, so only the view's count waits on its read. A subject set located in the base, which reads off the base in
     /// base order, is not: the view's statistics give its order and serving
     /// child before any read. False for a view no plan serves.
     pub(in crate::store::query) fn served_search_waits(
@@ -215,6 +216,7 @@ impl VortexRdfStore {
         matches!(keys.role(column), KeyRole::Sorted)
             && !served.is_narrowed()
             && keys.free().iter().all(|&key| keys.pinned(key).is_none())
+            && served.passes(column)
             && served.may_look_up(column, keep, true)
     }
 
