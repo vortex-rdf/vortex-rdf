@@ -413,7 +413,10 @@ impl VortexRdfStore {
             return Ok(self.carrying_pending_keeps(kept));
         }
         let first = !self.has_pending_keeps();
-        if let Some(kept) = unkept.keep_without_pass(column, keep, first).await? {
+        if let Some(kept) = unkept
+            .keep_without_pass(column, keep, first, usize::MAX)
+            .await?
+        {
             return Ok(self.carrying_pending_keeps(kept));
         }
         // A served pass in memory reads the column through a probe of the
@@ -477,21 +480,23 @@ impl VortexRdfStore {
     /// [`keep_many`](Self::keep_many) for a probe's read that takes only the
     /// kept view's first `reach` rows (a window's `offset + limit`, a capped
     /// count's cap; `usize::MAX`: every row): the view it returns holds those
-    /// rows, the kept view's first, and none past them, but where a served
-    /// view's in-memory column has no probe for the pass: every kept row
-    /// then ([`passed`](Self::passed)), for the reader to cut. A read of
-    /// every row runs the keeps when called
+    /// rows, the kept view's first, and those past them a lookup found, or,
+    /// where a served view's in-memory column has no probe for the pass,
+    /// every kept row ([`passed`](Self::passed)), for the reader to cut. A
+    /// read of every row runs the keeps when called
     /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
     /// keeps answered without a pass over the view's rows, in order (a
     /// subject set of a run whose ids are unread located in the base, as
     /// [`keep`](Self::keep) locates it, else
     /// [`keep_without_pass`](Self::keep_without_pass); a served view's
-    /// subjects located only while no pass keep is before them), then every
-    /// other keep in one pass over its rows, which stops once `reach` rows
-    /// are kept ([`passed`](Self::passed)); a reach of no row reads nothing.
-    /// The pass runs in the order of the view the lookups leave (base order,
-    /// or a served view's index's order), so its first `reach` rows are
-    /// those the pass stops at.
+    /// subjects located only while no pass keep is before them), the last,
+    /// with no pass keep before it, found only as far as the code whose rows
+    /// reach `reach` where its lookup finds them in order, then every other
+    /// keep in one pass over its rows, which stops once `reach` rows are
+    /// kept ([`passed`](Self::passed)); a reach of no row reads nothing. The
+    /// pass runs in the order of the view the lookups leave (base order, or
+    /// a served view's index's order), so its first `reach` rows are those
+    /// the pass stops at.
     pub(in crate::store::query) async fn keep_reaching(
         &self,
         keeps: &[(QuadColumn, Keep)],
@@ -507,7 +512,7 @@ impl VortexRdfStore {
         }
         let mut view = self.clone();
         let mut passes: Vec<(QuadColumn, &Keep)> = Vec::new();
-        for (column, keep) in keeps {
+        for (i, (column, keep)) in keeps.iter().enumerate() {
             if keep.is_empty() {
                 return Ok(self.empty_view());
             }
@@ -522,8 +527,13 @@ impl VortexRdfStore {
                 view = kept;
                 continue;
             }
+            // The last keep's lookup, no keep left to a pass before it, finds
+            // rows nothing narrows after it, the kept view's: it may stop at
+            // the reach.
+            let last = i + 1 == keeps.len() && passes.is_empty();
+            let bound = if last { reach } else { usize::MAX };
             match view
-                .keep_without_pass(*column, keep, passes.is_empty())
+                .keep_without_pass(*column, keep, passes.is_empty(), bound)
                 .await?
             {
                 Some(kept) => view = kept,
@@ -538,19 +548,23 @@ impl VortexRdfStore {
 
     /// The keep of this view where no pass over its rows answers it: a
     /// served view's pinned code, a search of its run, or, `first` (no keep
-    /// a pass answers before it), its subjects located in the base
+    /// a pass answers before it), its subjects located in the base, which
+    /// stop at `reach` kept rows where they find them in order
     /// ([`served_keep_without_pass`](Self::served_keep_without_pass)); an
     /// unserved view's searched or located in the sorted base, or on file
-    /// read point by point at a small selection. `None` where only a pass
-    /// answers it.
+    /// read point by point at a small selection, every kept row found.
+    /// `None` where only a pass answers it.
     async fn keep_without_pass(
         &self,
         column: QuadColumn,
         keep: &Keep,
         first: bool,
+        reach: usize,
     ) -> Result<Option<Self>> {
         if Served::of(&self.quads).is_some() {
-            return self.served_keep_without_pass(column, keep, first).await;
+            return self
+                .served_keep_without_pass(column, keep, first, reach)
+                .await;
         }
         match &self.quads.backend {
             Backend::InMemory(memory) => {
