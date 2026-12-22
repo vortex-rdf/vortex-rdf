@@ -119,7 +119,7 @@ impl ZoneCheck {
     /// Whether the check's column records its zones' values, so that a
     /// count may take a mixed zone from a record: a code column's map that
     /// records them, never a string column's.
-    #[cfg(any(test, feature = "file-io"))]
+    #[cfg(feature = "file-io")]
     pub(crate) fn records(&self) -> bool {
         match &self.map {
             CheckedMap::Codes { zones, .. } => zones.recorded().is_some(),

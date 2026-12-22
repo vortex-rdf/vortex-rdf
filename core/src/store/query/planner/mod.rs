@@ -176,9 +176,7 @@ impl Question {
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
             Self::MemorySearch { .. } => "MemorySearch",
-            #[cfg(feature = "file-io")]
             Self::FileLocate { .. } => "FileLocate",
-            #[cfg(feature = "file-io")]
             Self::FilePoints { .. } => "FilePoints",
             Self::Listing { .. } => "Listing",
             Self::Relisting { .. } => "Relisting",
