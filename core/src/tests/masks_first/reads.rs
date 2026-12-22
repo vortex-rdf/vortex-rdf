@@ -4,7 +4,7 @@
 //! start and end inside a split, with the masks evaluated inline or spawned,
 //! and outside a tokio runtime. Windows that cut
 //! the filtered rows stop at the split that fills them, and the masks of a
-//! read or a capped count follow the row-scan driver's rule.
+//! read or a capped count follow the split driver's rule.
 
 use super::*;
 use crate::Slot;
@@ -211,11 +211,13 @@ async fn test_masks_first_reads_each_kind() {
 
 /// A filtered no-index file view's `quads_vec` and `shared_quads_vec` read
 /// the filter's masks first: the quads, in order, are the `quads()` stream's,
-/// for each read kind, under a file-backed and a resident dictionary, with the masks evaluated inline and, the split
-/// limit forced to zero, spawned. Rows read point by point are read inline;
-/// a take or a projection reads each split with a match in a task of its
-/// own, spawned since there is more than one, and polled inline, one after
-/// another, where no tokio runtime is current.
+/// for each read kind, under a file-backed and a resident dictionary, with the
+/// masks spawned, as the production split limit and one forced to zero spawn
+/// sixteen splits, and evaluated inline under a limit forced past every split
+/// count. Rows read point by point are read inline; a take or a projection
+/// reads each split with a match in a task of its own, spawned under the same
+/// limits since there is more than one, inline under the forced inline one,
+/// and polled inline, one after another, where no tokio runtime is current.
 #[tokio::test]
 async fn test_quads_vec_over_a_filtered_file_matches_quads() {
     let (_file_backed_dir, file_backed) = masks_file().await;
@@ -230,7 +232,7 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
             file_backed,
             "{dictionary}"
         );
-        for forced in [None, Some(0)] {
+        for (forced, spread) in [(None, true), (Some(0), true), (Some(usize::MAX), false)] {
             let _limit = forced.map(ForcedLimit::set);
             for MasksProbe {
                 shape, probe, read, ..
@@ -244,14 +246,14 @@ async fn test_quads_vec_over_a_filtered_file_matches_quads() {
                 let spawned = rec.count(&Event::SplitSpawned);
                 assert_eq!(masked_reads(&mut rec), [read], "{label}: read as {read:?}");
                 assert_eq!(quads, streamed, "{label}: the stream's quads, in order");
-                // The masks spawn every split under the forced limit; a take
-                // or a projection spawns each split with a match.
-                let masks = if forced.is_some() { MASKS_SPLITS } else { 0 };
+                // Spread, the masks spawn every split, and a take or a
+                // projection each split with a match.
                 let reads = match read {
                     MaskedRead::Points => 0,
                     MaskedRead::Take | MaskedRead::Project => MASKS_SPLITS - 1,
                 };
-                assert_eq!(spawned, masks + reads, "{label}: spawned splits");
+                let expected = if spread { MASKS_SPLITS + reads } else { 0 };
+                assert_eq!(spawned, expected, "{label}: spawned splits");
                 let shared = view.shared_quads_vec().await.unwrap();
                 assert_eq!(
                     shared_tuple_rows(&shared),
@@ -408,7 +410,7 @@ async fn test_cutting_window_over_a_filter_stops_early() {
 }
 
 /// The masks of a one-shot read, and a capped count, evaluate their splits
-/// under the row-scan driver: with the split limit forced below the file's
+/// under the split driver: with the split limit forced below the file's
 /// sixteen splits every split is spawned, at sixteen none. A projection's own
 /// split reads follow the same rule over the fifteen splits with a match:
 /// inline at fifteen, every one spawned at zero. The rows and counts agree

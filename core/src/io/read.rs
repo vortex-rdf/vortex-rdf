@@ -71,10 +71,10 @@ pub(crate) async fn collect_whole_scan(scan: ScanBuilder<ArrayRef>) -> Result<Ar
 /// the session's runtime as the stream is polled, `window` of them in flight,
 /// their results in split order as [`inline_splits`] yields them. Dropping
 /// the stream aborts the spawned splits it still holds. Spawning needs a
-/// tokio runtime on the polling thread: [`ScanDriver::for_row_scan`] picks
+/// tokio runtime on the polling thread: [`ScanDriver::for_splits`] picks
 /// this driver only where there is one.
 ///
-/// [`ScanDriver::for_row_scan`]: crate::store::scan::file_scans::ScanDriver::for_row_scan
+/// [`ScanDriver::for_splits`]: crate::store::scan::file_scans::ScanDriver::for_splits
 #[cfg(feature = "file-io")]
 pub(crate) fn spawned_splits<F, T>(
     tasks: Vec<F>,
