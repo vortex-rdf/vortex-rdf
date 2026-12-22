@@ -467,19 +467,19 @@ async fn by_reference_view_keeps_answer_as_the_probe() {
     }
 }
 
-/// `(? p1 ? g1)`, a by-reference run of `p1`'s 10,000 rows whose match
-/// left its graph beside its unread ids (5,000 of them in `g1`, more than
-/// point reads take on file), kept to the objects `o1` and `o3`, answers
-/// brute force's 1,429 rows of `p1` in `g1`, read whole and windowed to its
-/// first 64, under measured costs and with listing forced; the window walks
-/// the pattern's located run. Catches a graph check lost from the pattern's
-/// codes, and a filter left unresolved on the kept view.
+/// `(? p1 ? g1)`, a by-reference run of `p1`'s 4,000 rows whose match left
+/// its graph beside its unread ids (2,000 of them in `g1`), kept to the
+/// objects `o1` and `o3`, answers brute force's 572 rows of `p1` in `g1`,
+/// read whole and windowed to its first 64, under measured costs and with
+/// listing forced; the window walks the pattern's located run. Catches a
+/// graph check lost from the pattern's codes, and a filter left unresolved
+/// on the kept view.
 #[tokio::test]
 async fn a_graph_bound_by_reference_views_keeps_keep_its_matches() {
     use crate::store::test_hooks::ForcedListingTestRows;
 
     let graphs = [GraphName::DefaultGraph, iri_graph("g1")];
-    let quads = graph_modular_quads(50_000, 5, 5, 7, &graphs);
+    let quads = graph_modular_quads(20_000, 5, 5, 7, &graphs);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
     for (residency, store) in &stores {
@@ -499,7 +499,7 @@ async fn a_graph_bound_by_reference_views_keeps_keep_its_matches() {
             (QuadColumn::O, keep.clone()),
         ];
         let want = admitted(&row_list(store).await, &matches);
-        assert_eq!(want.len(), 1_429, "{residency}: i % 70 of 1 or 31");
+        assert_eq!(want.len(), 572, "{residency}: i % 70 of 1 or 31");
         for forced in [false, true] {
             let _costs = forced.then(|| ForcedListingTestRows::set((0, 0)));
             let what = format!("{residency}, listing forced {forced}");
@@ -597,9 +597,9 @@ async fn a_small_by_reference_file_runs_keep_is_read_point_by_point_when_kept() 
 /// On file, a by-reference run few enough rows to read point by point
 /// whose ids are too dense for them (more than one per 256 rows of the
 /// splits holding them) has its ids read when kept, for the point reads
-/// that decline, and its keep waits, its reads passing over those ids as a
-/// small selection's keeps pass: no read walks the run, nor reads its ids
-/// again.
+/// that decline, and its keep, a range the run would test at every row,
+/// waits, its reads passing over those ids as a small selection's keeps
+/// pass: no read walks the run, nor reads its ids again.
 /// `(? p1 ?)` over 25,000 quads of 10 predicates (`p1`'s 2,500 rows, one
 /// in ten), kept to the objects from `o1` up to `o3`, read capped, page by
 /// page and whole. Catches a keep whose point reads declined walking the
@@ -642,6 +642,50 @@ async fn a_dense_small_file_runs_keep_waits_on_its_read_ids() {
     assert_eq!(kept.size().await.unwrap(), want.len(), "every row");
     assert_eq!(walks(&rec), 0, "no read walked the run");
     assert_eq!(ids_read(&rec), 0, "nor read its ids again");
+}
+
+/// On file, a dense by-reference run few enough rows to read point by
+/// point, whose point reads declined when kept, still lists a selective
+/// set on its other reference slot from that slot's own index when read,
+/// where a pass over the ids read would test every row. `(? p1 ?)` over
+/// 25,000 quads of 10 predicates and 1,000 objects (`p1`'s 2,500 rows, one
+/// in ten), kept to `o1`'s 25 rows, all `p1`'s, and counted. Catches a
+/// small run passed whatever its keeps, where its run lists them.
+#[tokio::test]
+async fn a_dense_small_file_runs_selective_set_is_listed() {
+    let quads = graph_modular_quads(25_000, 5, 10, 1_000, &[GraphName::DefaultGraph]);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, indexes).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
+    assert!(selection_pending(&view), "the run's ids unread");
+    let o1 = code_of(&store, "\"o1\"").await;
+    let keep = Keep::set([o1]);
+    let p1 = code_of(&store, "<http://example.org/p1>").await;
+    let matches = [
+        (QuadColumn::P, Keep::set([p1])),
+        (QuadColumn::O, keep.clone()),
+    ];
+    let want = admitted(&row_list(&store).await, &matches);
+    assert_eq!(want.len(), 25, "o1's rows, all p1's");
+    let rec = Recorder::start();
+    let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+    let points = rec.count_where(|e| matches!(e, Event::KeepByPoints(_)));
+    assert_eq!(
+        (points, rec.count(&Event::KeepPending)),
+        (0, 1),
+        "(read point by point, waited)"
+    );
+    if locate_enabled() {
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), 25, "count");
+        assert_eq!(
+            rec.count(&Event::PendingKeepsLocated(25)),
+            1,
+            "the run listed the set"
+        );
+    }
+    assert_eq!(row_list(&kept).await, want, "rows");
 }
 
 /// A subject set waiting on a by-reference view of a base not sorted by

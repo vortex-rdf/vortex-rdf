@@ -38,8 +38,12 @@
 //! over every row first, once for the view and its clones, as does a
 //! window's or count's pass that keeps fewer rows than it reaches for. A
 //! by-reference view's keep on `p`, `o` or `g` that no point reads answer
-//! waits too, its run's ids unread, and its reads walk its pattern's
-//! located run in place of the pass (`reference.rs`).
+//! waits too, and its reads run on its pattern's located run in place of
+//! the pass over the run's ids where that costs less: a window or capped
+//! count walks it, and a read of every row takes it where it lists a set
+//! or tests nothing at its rows by row id. A small file run whose ids the
+//! point reads read passes over them where its run would test every keep
+//! at every row (`reference.rs`).
 
 #[cfg(feature = "file-io")]
 mod file;
@@ -400,13 +404,14 @@ impl VortexRdfStore {
     /// where the run counts few enough rows to read point by point (at most
     /// 4,096), as a small selection's keep is read: such a keep reads the
     /// run's ids and is kept when called, where waiting it would walk the run
-    /// again for every window, or else waits, and its reads pass over the
-    /// ids read rather than read the run again. A read of every
+    /// again for every window, or else waits, its reads passing over the ids
+    /// read where the run would test every keep at every row. A read of every
     /// row runs the waiting keeps on the pattern's located run, as a probe's
     /// keeps run, where that run lists a set on the other reference slot from
     /// that slot's own index (its codes and rows costing less than the run's
-    /// test) or tests no keep at its rows (a keep on a slot the pattern binds
-    /// decided by its code); otherwise it passes over the run's ids. A window
+    /// test) or tests nothing at its rows by row id (a keep on a slot the
+    /// pattern binds decided by its code, and no bound slot checked by row
+    /// id); otherwise it passes over the run's ids. A window
     /// or capped count walks that run only to its last row, as a probe's
     /// window does; where the run declines, the keeps are looked up, then
     /// passed, as they would have been when called, and no later read of the

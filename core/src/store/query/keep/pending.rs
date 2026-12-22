@@ -10,9 +10,11 @@
 //! reaches ([`pending_reaching`]). Every view a read derives starts from that
 //! run, so no path below the public reads meets a waiting keep. A
 //! by-reference view's keeps run on the located run of its pattern, none of
-//! its ids read: a window or capped count walks it only as far as it reaches,
-//! and a read of every row takes it where it lists a set or tests no keep at
-//! every row (`reference.rs`).
+//! its ids read, where that costs less than the pass over them: a window or
+//! capped count walks it only as far as it reaches, and a read of every row
+//! takes it where it lists a set or tests nothing at its rows by row id. A
+//! small file run whose ids the point reads read passes over them where its
+//! run would test every keep at every row (`reference.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
@@ -140,8 +142,9 @@ impl VortexRdfStore {
     /// row then, for the reader to cut. A by-reference view's are a walk of
     /// the located run of its pattern that stops at its `reach`th kept row
     /// ([`pattern_kept`](Self::pattern_kept)), none of its ids read; where
-    /// that run declines, the lookups its keeps allow, which `keep` left
-    /// waiting with them, then a pass
+    /// that run declines, or a small file run's ids are read and its run
+    /// would test every keep at every row, the lookups its keeps allow,
+    /// which `keep` left waiting with them, then a pass
     /// ([`keep_reaching`](Self::keep_reaching)). Any other view's are one
     /// pass over its rows before the keeps, in their order (base order, or a
     /// served view's index's order), that stops once `reach` are kept
@@ -239,8 +242,8 @@ impl VortexRdfStore {
     /// This view's waiting keeps run over its every row, in order: the view
     /// they leave, with no keep waiting, in base order or, served, in its
     /// index's order. A by-reference view's run on the located run of its
-    /// pattern where that run lists a set or tests no keep at every row
-    /// ([`pattern_kept`](Self::pattern_kept)), none of its ids read.
+    /// pattern where that run lists a set or tests nothing at its rows by
+    /// row id ([`pattern_kept`](Self::pattern_kept)), none of its ids read.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
         let Some(pending) = &self.pending_keeps else {
             return Ok(self.clone());

@@ -67,7 +67,8 @@ impl VortexRdfStore {
     /// them point by point ([`Question::FilePoints`]): a keep on such a run
     /// is then kept when called, as on any small file selection, where a
     /// waiting keep would walk the run again for every window; one the point
-    /// reads decline waits, and its reads pass over the ids they read
+    /// reads decline waits, its reads passing over the ids they read where
+    /// the run would test every keep at every row
     /// ([`passes_read_ids`](Self::passes_read_ids)). `false` in memory, where
     /// no lookup answers a keep on `p`, `o` or `g`, and for rows not counted.
     pub(super) fn read_by_points(&self) -> Result<bool> {
@@ -83,12 +84,14 @@ impl VortexRdfStore {
         }
     }
 
-    /// Whether this run's keeps pass over its ids, read already, rather than
-    /// walk the run: a file run few enough to read point by point
-    /// ([`read_by_points`](Self::read_by_points)), whose ids a keep's point
-    /// reads read and declined, passed as a small file selection's keeps
-    /// pass. A larger run, whose ids some other read read, still walks: its
-    /// run may list a set for less than any pass over its ids.
+    /// Whether this run's ids are read already, and its keeps pass over them
+    /// rather than walk the run where it would test each at every row
+    /// ([`pattern_kept`](Self::pattern_kept)): a file run few enough to read
+    /// point by point ([`read_by_points`](Self::read_by_points)), whose ids
+    /// a keep's point reads read and declined, passed as a small file
+    /// selection's keeps pass. Where its run lists a set, or decides a keep
+    /// by its code, it still walks, as a larger run whose ids some other
+    /// read read always does: no pass over its ids costs less.
     fn passes_read_ids(&self) -> Result<bool> {
         let ViewSelection::Pending { ids, .. } = &self.quads.selection else {
             return Ok(false);
@@ -101,13 +104,13 @@ impl VortexRdfStore {
     /// the rows its pattern's located run keeps, read as a probe's keeps are
     /// ([`located_pattern_rows`](Self::located_pattern_rows)), as a view on
     /// the base in base order ([`located_view`](Self::located_view)). `None`
-    /// for any other view ([`run_pattern`](Self::run_pattern)), for a
-    /// small file run whose ids are read
-    /// ([`passes_read_ids`](Self::passes_read_ids)), for a read of every row
-    /// whose keeps the run would each test at every row
-    /// ([`every_row_tested`]), or where the run declines, for the caller's
-    /// pass. A decline that holds for any read is recorded on `pending`, so
-    /// no later read of the view or its clones asks the run again.
+    /// for any other view ([`run_pattern`](Self::run_pattern)), for a read
+    /// of every row, or of a small file run whose ids are read
+    /// ([`passes_read_ids`](Self::passes_read_ids)), whose keeps the run
+    /// would each test at every row ([`every_row_tested`]), or where the run
+    /// declines, for the caller's pass. A decline that holds for any read
+    /// is recorded on `pending`, so no later read of the view or its clones
+    /// asks the run again.
     pub(super) async fn pattern_kept(
         &self,
         pending: &PendingKeeps,
@@ -116,16 +119,19 @@ impl VortexRdfStore {
         let Some(pattern) = self.run_pattern() else {
             return Ok(None);
         };
-        if pending.run_declined() || self.passes_read_ids()? {
+        if pending.run_declined() {
             return Ok(None);
         }
-        // A read of every row its run would test at every row passes, its
-        // codes and run never looked up.
+        // Where the run would test every keep at every row, a read of every
+        // row, or any read of a small file run whose ids are read, passes
+        // over the ids, its codes and run never looked up.
         let mut bound = [false; 4];
         for term in pattern.as_pattern().bound_roles() {
             bound[term.role().index()] = true;
         }
-        if reach == usize::MAX && every_row_tested(bound, &pending.passes()) {
+        if every_row_tested(bound, &pending.passes())
+            && (reach == usize::MAX || self.passes_read_ids()?)
+        {
             return Ok(None);
         }
         let Some(pins) = self.pattern_pins(pattern.as_pattern()).await? else {
