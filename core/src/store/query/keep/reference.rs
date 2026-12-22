@@ -12,9 +12,10 @@
 //! any other tested at the run's rows as its blocks are read, a window or
 //! capped count walking them only to its last row. A read of every row that
 //! would test a keep at every row of the run passes over the run's ids
-//! instead, which costs less in memory (`pending.rs`). The kept rows are a
-//! view on the base, in base order ([`located_view`]), as a subject set
-//! located in the base leaves (`subjects.rs`).
+//! instead, on either backend, the pass costing less (measured in memory;
+//! `pending.rs`). The kept rows are a view on the base, in base order
+//! ([`located_view`]), as a subject set located in the base leaves
+//! (`subjects.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`located_view`]: VortexRdfStore::located_view
@@ -37,11 +38,16 @@ impl VortexRdfStore {
     /// The pattern this view's pending ids are the matches of, where its
     /// keeps read through that pattern's located run
     /// ([`pattern_kept`](Self::pattern_kept)): an unserved view whose match
-    /// over every row left its run's ids unread and named its pattern, as a
-    /// by-reference index's whole run does, binding no subject (whose run
-    /// may be the subject-sorted base's own), on a store whose runs locate
-    /// ([`locate_enabled`]). `None` for any other view. Decided without a
-    /// read.
+    /// over every row left its ids unread and named its pattern, binding no
+    /// subject (whose run may be the subject-sorted base's own), on a store
+    /// whose runs locate ([`locate_enabled`]). Such a view is a
+    /// by-reference index's whole run, whose rows are the quad table's, or
+    /// any other run its match left pending and unserved (a by-copy run
+    /// with no serve plan): nothing read tells them apart, so the second is
+    /// admitted too, and a read finds its pattern's located run no
+    /// reference index's and passes over its ids, as any pending view's
+    /// keeps pass ([`located_pattern_rows`](Self::located_pattern_rows)).
+    /// `None` for any other view. Decided without a read.
     pub(super) fn run_pattern(&self) -> Option<&OwnedQuadPattern> {
         if !locate_enabled() || !self.is_code_view() || self.quads.served_component().is_some() {
             return None;

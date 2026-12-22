@@ -220,8 +220,9 @@ impl VortexRdfStore {
             return Ok(None);
         }
         // A read of every row takes the run only where it lists a set or
-        // tests no keep: in memory, testing every row by id costs more than
-        // the pass over the run's ids (about 1.6 times, a 200,000-row run).
+        // tests no keep, on either backend: testing every row by id costs
+        // more than the pass over the run's ids (about 1.6 times, measured
+        // in memory on a 200,000-row run).
         if limit.is_none()
             && matches!(run.table, RunTable::Reference { .. })
             && !run.keeps.is_empty()

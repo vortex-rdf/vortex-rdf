@@ -245,7 +245,10 @@ pub(crate) enum Event {
     /// a by-reference view, its run's ids unread.
     KeepPending,
     /// A read ran this many keeps waiting on a view over its every row, the
-    /// view's run, cached for the view and its clones.
+    /// view's run, cached for the view and its clones: on a by-reference
+    /// view, through its pattern's located run where that run answers,
+    /// reported by [`PendingKeepsLocated`](Self::PendingKeepsLocated) after
+    /// this.
     PendingKeepsRun(usize),
     /// Keeps waiting on a by-reference view run on the located run of the
     /// view's pattern, as a probe's keeps run: this many base rows kept, at

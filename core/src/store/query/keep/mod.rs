@@ -16,20 +16,18 @@
 //! (`subjects.rs`); its keeps on the other slots wait, the ids still
 //! unread, for a read to run them on the located run of its pattern, as a
 //! probe's keeps are run, but on a file run few enough rows for point reads,
-//! which keep them when called (`reference.rs`). Every keep on a view that
-//! locates its rows by binary search searches through one handle,
-//! whichever backend holds the column ([`SortedColumn`]), and every rule
-//! that weighs a lookup against the pass, or a located run's listing
+//! which keep them when called (`reference.rs`). Every
+//! keep on a view that locates its rows by binary search searches through one
+//! handle, whichever backend holds the column ([`SortedColumn`]), and every
+//! rule that weighs a lookup against the pass, or a located run's listing
 //! against its test, is the keep planner's (`query/planner`).
 //! A [`Probe`](crate::Probe)'s keeps are applied to the located run of its
 //! pattern where one answers it (`query/located/keep.rs`), through the
 //! run's own columns.
 //!
 //! A keep only a pass over a view's rows answers waits on the view
-//! (`pending.rs`), no row tested, as does a by-reference view's keep on
-//! another slot than the subject that no point reads answer, while one a
-//! search, a location or point reads answer narrows its rows at once,
-//! beneath any keep waiting; on a
+//! (`pending.rs`), no row tested, while one a search, a location or point
+//! reads answer narrows its rows at once, beneath any keep waiting; on a
 //! served view a subject set kept behind a waiting keep waits too, so its
 //! rows stay in the index's order. A window of the view runs the waiting
 //! keeps only as far as its last row, a capped count only until it reaches
@@ -38,7 +36,10 @@
 //! run whose graph is checked, or whose rows on file are found, only as far
 //! as the pass reaches (`query/served/keep.rs`). Any other read runs them
 //! over every row first, once for the view and its clones, as does a
-//! window's or count's pass that keeps fewer rows than it reaches for.
+//! window's or count's pass that keeps fewer rows than it reaches for. A
+//! by-reference view's keep on `p`, `o` or `g` that no point reads answer
+//! waits too, its run's ids unread, and its reads walk its pattern's
+//! located run in place of the pass (`reference.rs`).
 
 #[cfg(feature = "file-io")]
 mod file;
@@ -335,43 +336,41 @@ impl VortexRdfStore {
     /// `InvalidOperation` error.
     ///
     /// A keep that only a pass over the view's rows answers waits on the
-    /// view, none of its rows tested (a pending view's deferred row ids still
-    /// materialize first, as below, but for a by-reference view's keep on
-    /// `p`, `o` or `g` (on file, of a run too wide to read point by point),
-    /// which waits with them unread): the view `keep`
-    /// returns holds it, and a later keep that a binary search, a location or
-    /// point reads answer narrows the rows beneath it at once, so the kept
-    /// rows are those the keeps leave run when called, in the same order
-    /// (base order, or a served view's index's order). A
-    /// [`window`](Self::window) of the view runs the waiting keeps only as
-    /// far as its last row, and a [`size_capped`](Self::size_capped) count
-    /// only until it reaches its cap, in one pass over the rows in that order
-    /// that stops there; any other read, and a partition into more than one
-    /// view, runs them over every row first, in the order given, once for the
-    /// view and its clones, as does a window's or count's pass that keeps
-    /// fewer rows than it reaches for. Until then
-    /// [`view_statistics`](Self::view_statistics) bounds the rows by those
-    /// before the keeps, with `pending_filter` set. On a served view a
-    /// subject set kept behind a waiting keep waits too, rather than being
-    /// located in the base, and in memory a keep on a column no probe of the
-    /// serving component reads runs when called, the keeps waiting before it
-    /// with it. The paths below are those a keep takes when it runs.
+    /// view, none of its rows tested (a pending view's deferred row ids
+    /// still materialize first, as below): the view `keep` returns holds it,
+    /// and a later keep that a binary search, a location or point reads
+    /// answer narrows the rows beneath it at once, so the kept rows are those
+    /// the keeps leave run when called, in the same order (base order, or a
+    /// served view's index's order). A [`window`](Self::window) of the view
+    /// runs the waiting keeps only as far as its last row, and a
+    /// [`size_capped`](Self::size_capped) count only until it reaches its
+    /// cap, in one pass over the rows in that order that stops there; any
+    /// other read, and a partition into more than one view, runs them over
+    /// every row first, in the order given, once for the view and its
+    /// clones, as does a window's or count's pass that keeps fewer rows than
+    /// it reaches for. Until then [`view_statistics`](Self::view_statistics)
+    /// bounds the rows by those before the keeps, with `pending_filter` set.
+    /// On a served view a subject set kept behind a waiting keep waits too,
+    /// rather than being located in the base, and in memory a keep on a
+    /// column no probe of the serving component reads runs when called, the
+    /// keeps waiting before it with it. The paths below are those a keep
+    /// takes when it runs.
     ///
-    /// In memory the keep is a binary search when the selected rows are a run
-    /// of the sorted base that `column` orders (a bound prefix of the `(s, p,
-    /// o, g)` order, as a subject-bound match leaves, or every row of a base
-    /// sorted by subject for a keep on `s`), or when it is a keep on `s` of a
-    /// base sorted by subject over an id list (the admitted runs are found in
-    /// the whole base and intersected with the ids), else one pass over the
+    /// In memory the keep is a binary search when the selected rows are a
+    /// run of the sorted base that `column` orders (a bound prefix of the
+    /// `(s, p, o, g)` order, as a subject-bound match leaves, or every row of
+    /// a base sorted by subject for a keep on `s`), or when it is a keep on
+    /// `s` of a base sorted by subject over an id list (the admitted runs are
+    /// found in the whole base and intersected with the ids), else one pass over the
     /// column's selected rows: read in place from a canonical column, else a
     /// piece of a chunk at a time, decoded and compared where the selected
     /// rows are dense and read row by row through the column's probe where
     /// they are sparse or few. A match's compare left pending is narrowed by
     /// that binary search to the rows it admits, and stays pending over them
     /// (compared at once where they fit one piece), as a file view's pending
-    /// filter does; any other keep compares it first. On file, a keep on the
-    /// subject column of a store sorted by it is located: the rows it admits
-    /// are runs of that column, found in the mapped leaf metadata and
+    /// filter does; any other keep compares it first. On file, a keep on
+    /// the subject column of a store sorted by it is located: the rows it
+    /// admits are runs of that column, found in the mapped leaf metadata and
     /// intersected with the view's rows, so nothing is read and a pending
     /// filter stays pending (a set of more than one code per sixteen rows of
     /// the view streams instead). Any other keep is one pass over the splits
@@ -384,13 +383,13 @@ impl VortexRdfStore {
     /// view's run is sorted by (the object of `?p??`, the subject of `?po?`
     /// and `??o?`) by binary search of the run, a range or a set small
     /// against the view; any other keep tests the view's rows in the index's
-    /// order (on file an unlocated run's rows are found by row index first, a
-    /// window's or capped count's pass finding them only as far as it
+    /// order (on file an unlocated run's rows are found by row index first,
+    /// a window's or capped count's pass finding them only as far as it
     /// reaches). A small subject set of a whole `?p??` or `?p?g` view, whose
     /// run sorts the subject behind the object, is located in the
     /// subject-sorted base instead, and kept as a view on the base, read in
-    /// base order: finding its rows in the index would cost a search a row. A
-    /// window, partition, keep or chained match of such a view tests its
+    /// base order: finding its rows in the index would cost a search a row.
+    /// A window, partition, keep or chained match of such a view tests its
     /// rows. In memory that pass reads the column through the serving
     /// component's probe; a column none reads (an encoding the probes
     /// decline) is kept as an unserved view is, in base order. A small
@@ -410,8 +409,8 @@ impl VortexRdfStore {
     /// or capped count walks that run only to its last row, as a probe's
     /// window does; where the run declines, the keeps are looked up, then
     /// passed, as they would have been when called. Any other pending view's
-    /// deferred row ids (a narrower run, a larger set of subjects)
-    /// materialize first.
+    /// deferred row ids (a narrower run, a larger set of subjects, a keep on
+    /// another column of a pattern binding the subject) materialize first.
     ///
     /// [`match_pattern`]: Self::match_pattern
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {

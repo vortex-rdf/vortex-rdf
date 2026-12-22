@@ -92,8 +92,9 @@ impl VortexRdfStore {
     /// dictionary search per term, though the match that named the pattern
     /// resolved them once. A graph every base quad is in, which that match
     /// dropped, pins nothing. `None` where a term has no code, or where the
-    /// layout proves the pattern unmatchable, which the match of a view
-    /// whose ids are pending never did.
+    /// layout proves the pattern unmatchable, for the caller's pass, which
+    /// finds no row: neither arises for a view whose match left its ids
+    /// pending, as that match resolved every term.
     pub(super) async fn pattern_pins(&self, pattern: QuadPattern<'_>) -> Result<Option<Pins>> {
         let Prepared::Codes(prepared) = self.layout.prepare_pattern(pattern).await? else {
             return Ok(None);
