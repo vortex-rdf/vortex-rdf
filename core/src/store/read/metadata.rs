@@ -191,7 +191,9 @@ impl VortexRdfStore {
     /// compare left pending is not run, its rows bounding the count, nor are
     /// keeps waiting on the view ([`keep`](Self::keep)): until a read runs
     /// them, the rows before them stand for the view's, bounding its count,
-    /// with [`pending_filter`](ViewStatistics::pending_filter) set.
+    /// with [`pending_filter`](ViewStatistics::pending_filter) set. A subject
+    /// set waiting to be located in the base already reads off the base, in
+    /// base order, as its run will.
     pub fn view_statistics(&self) -> ViewStatistics {
         // Keeps waiting on the view that a read has run: their run's rows.
         if let Some(run) = self.resolved_if_run() {
@@ -211,16 +213,23 @@ impl VortexRdfStore {
         let base = self.quads.base_rows();
         let (rows, distinct_counts) =
             predicate_bounds(row_count_hint(base, filtered), self.predicate_counts);
+        // A subject set waiting to be located in the base is read off it, in
+        // base order, served by no index, as when it is located when called.
+        let (sort_order, served_component) = if self.waits_to_locate() {
+            (self.quads.base_order(), None)
+        } else {
+            (self.quads.read_order(), self.quads.served_component())
+        };
         ViewStatistics {
             rows,
-            sort_order: self.quads.read_order(),
+            sort_order,
             code_bounds: self.code_bounds(),
             distinct_counts,
             selection: match evaluated {
                 Some(_) => SelectionKind::Ids,
                 None => selection_kind(selection),
             },
-            served_component: self.quads.served_component(),
+            served_component,
             pending_filter: filtered,
             file_backed: self.quads.is_file_backed(),
             generation: self.generation,

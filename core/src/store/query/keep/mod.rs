@@ -45,6 +45,7 @@ mod zones;
 
 pub(in crate::store) use pending::PendingKeeps;
 pub(in crate::store::query) use sorted::SortedColumn;
+pub(in crate::store::query) use subjects::pinned_past_prefix;
 pub(in crate::store::query) use zones::keeps_zone_set;
 
 use std::ops::Range;
@@ -346,14 +347,16 @@ impl VortexRdfStore {
     /// On a served view a subject set kept behind a waiting keep waits too,
     /// rather than being located in the base, and in memory a keep on a
     /// column no probe of the serving component reads runs when called, the
-    /// keeps waiting before it with it. A set of at least 128 codes the
-    /// binary search below answers, kept of a served view's whole run behind
-    /// no column pinned past a free one, with no keep waiting before it,
-    /// waits too: a window or capped count stops its searches once they have
-    /// found the rows it reaches, the kept rows' first, any other read runs
-    /// them over every code, as above, and a later keep runs them first, as
-    /// they ran when called. The paths below are those a keep takes when it
-    /// runs.
+    /// keeps waiting before it with it. A set of at least 128 codes kept of
+    /// a served view's whole run, with no keep waiting before it, that the
+    /// binary search below answers behind no column pinned past a free one,
+    /// or the location in the base behind no column pinned past the base's
+    /// prefix, waits too: a window or capped count stops its lookups once
+    /// they have found the rows it reaches, the kept rows' first, any other
+    /// read runs them over every code, as above, and a later keep runs them
+    /// first, as they ran when called. A located set's view is a view on the
+    /// base, in base order, before the read as after it. The paths below are
+    /// those a keep takes when it runs.
     ///
     /// In memory the keep is a binary search when the selected rows are a
     /// run of the sorted base that `column` orders (a bound prefix of the
@@ -411,17 +414,17 @@ impl VortexRdfStore {
         if let Some(run) = self.resolved_if_run() {
             return Box::pin(run.keep(column, keep)).await;
         }
-        // A search waiting for the view's read runs first, over every code,
+        // A lookup waiting for the view's read runs first, over every code,
         // as it ran when called, and its run is kept for the view and its
         // clones: this keep narrows the rows it finds.
-        if self.has_waiting_search() {
+        if self.has_waiting_lookup() {
             let run = Box::pin(self.resolved()).await?;
             return Box::pin(run.keep(column, keep)).await;
         }
-        // A served view's search that finds the kept rows in order waits for
+        // A served view's lookup that finds the kept rows in order waits for
         // the view's read, which may stop it at the rows it reaches.
-        if !self.has_pending_keeps() && self.served_search_waits(column, keep) {
-            return Ok(self.with_waiting_search(column, keep));
+        if !self.has_pending_keeps() && self.served_lookup_waits(column, keep) {
+            return Ok(self.with_waiting_lookup(column, keep));
         }
         // A keep no pass answers runs now, on the rows before the waiting
         // keeps, and its view carries them; any other keep waits with them.
