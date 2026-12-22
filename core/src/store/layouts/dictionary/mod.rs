@@ -4,7 +4,8 @@
 //! decodes chunks, [`ingest`] collects and interns terms at build time,
 //! [`storage`] holds a resident dictionary's terms and reads and writes the
 //! `dictionary` child, [`term_dict`] is the frozen dictionary,
-//! [`file_backed`] reads the terms from the file on demand,
+//! [`file_backed`] reads the terms from the file on demand (without
+//! `file-io`, `absent` stands in for it),
 //! [`window_search`] is the term lookup both residencies run, [`handles`]
 //! is the residency seam and the public handles, [`predicates`] evaluates
 //! term predicates on spellings, and [`sharing`] finds a run of codes'
@@ -13,6 +14,8 @@
 //!
 //! [`LayoutStrategy::Dictionary`]: super::LayoutStrategy::Dictionary
 
+#[cfg(not(feature = "file-io"))]
+mod absent;
 mod codec;
 mod decode_terms;
 #[cfg(feature = "file-io")]
@@ -29,11 +32,13 @@ pub(crate) mod term_dict;
 mod window_search;
 pub(crate) mod windows;
 
+#[cfg(not(feature = "file-io"))]
+pub(crate) use self::absent::FileBackedDict;
+#[cfg(feature = "file-io")]
+pub(crate) use self::codec::file::{decode_file_backed, decode_file_backed_codes};
 pub(crate) use self::codec::{
     DecodeRows, QuadCodes, build_code_chunk, decode_resident, decode_resident_codes, encode_quads,
 };
-#[cfg(feature = "file-io")]
-pub(crate) use self::codec::{decode_file_backed, decode_file_backed_codes};
 #[cfg(feature = "file-io")]
 pub(crate) use self::file_backed::FileBackedDict;
 pub(crate) use self::handles::DictAccess;

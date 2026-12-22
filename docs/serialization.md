@@ -379,7 +379,7 @@ quads once more.
 ([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L327)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
-([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
+([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L107)) or,
 under the string layouts, as their terms again, from the sorted terms or the
 block store
 ([`build_struct_array`](../core/src/store/builders/mod.rs#L332)). With indexes a
