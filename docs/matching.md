@@ -565,6 +565,47 @@ Then two implementations, in order:
    back into base row ids. Each `Eq` kernel decides for itself how much of its
    column it has to decode, and it sees only the gathered rows.
 
+Over a wide selection either one spreads over the host's cores
+([`spread_ids`](../core/src/store/scan/spread.rs#L101), [`spread_mask`](../core/src/store/scan/spread.rs#L83)): the selection
+is cut into morsels of at most [`MORSEL_ROWS`](../core/src/store/scan/spread.rs#L55) (131,072)
+rows in base order, which the calling thread and the helper threads it
+leases take one at a time, and their answers are joined in morsel order (the
+typed loop's ids end to end, the mask scan's masks into one before
+`RowSelection::refine`), so that they are the one-thread compare's. The
+helpers are scoped threads of the call. Only a compare running alone
+spreads: queries running at once keep the cores busy with more than their
+compares, and a spread compare costs more CPU than one on a thread, so a
+compare starting while another runs stays on its caller's thread. A wide
+compare's caller counts its thread into one budget for the process, the
+host's cores, whether or not one is free. Finding no other compare running,
+it answers a first piece alone, a quarter morsel
+([`FIRST_PIECE_PART`](../core/src/store/scan/spread.rs#L159)), in which compares starting with it count in,
+then leases up to [`MAX_HELPERS`](../core/src/store/scan/spread.rs#L152) (seven) of the other threads if none
+has. Else it answers the rest itself, as one more piece, but a mask scan of
+every row of the base compares the whole base again instead, on its encodings
+([`Scan::whole_again`](../core/src/store/scan/spread.rs#L142)). A helper hands its thread back between
+morsels to a compare starting after it was leased and finding every thread
+held. Four queries started together on
+four cores so run as they do on one thread each, where compares leasing the
+threads left to them ran them 1.2 to 1.5 times slower. A host of one core
+(wasm) never spreads, and `VORTEX_RDF_SPREAD=0` (an ablation switch, read
+once) keeps every compare on its caller's thread. A morsel is a slice of the
+base, so a mask scan of every row, spread, gives up the compare of the whole
+base on its encodings (above); the typed loop reads a morsel's rows as it
+reads the base's. A file-backed scan needs none of this: it
+spreads its splits over the runtime's workers already.
+
+The typed loop spreads from four morsels (524,288 rows), which it tests for
+two equalities in 0.7 to 0.9 ms on one thread and in about 0.6 times that
+spread. The mask scan compares one column after another, and a lone
+equality's scan is bound by memory more than by the cores, so it spreads
+from sixteen morsels divided by its equalities, rounded up, and from two at
+least: two million rows for one equality, a million for two, 786,432 for
+three, 262,144 for eight or more. Short of these gates, starting and joining the
+helpers costs about what they save: one equality's scan of a million rows
+takes 0.4 to 0.9 ms on one thread, and from 0.8 to 1.2 times that spread,
+the morsels' slicing included.
+
 The whole stage is skipped unless **both** halves of its gate hold: some term
 is still bound (stages 1 and 2 clear the components they answer, so a pattern
 they fully resolved arrives with nothing to compare) and the selection is still
@@ -1331,6 +1372,7 @@ file run) and a rid-only scan of the index child otherwise.
 | 5 | in memory | selection non-empty ∧ something still bound | residual filtering |
 | 5b | in memory | the selection > 8,192 rows | the residual left pending (`Residual`) until a read needs it: a located keep narrows it first; a count or window, a probe's kept one or one over keeps waiting on the view included, compares as far as it reaches; a keep's pass, whole or so bounded, compares it skipping the zones holding none of the keep's codes; and any other read compares it once and keeps the matches |
 | 6 | in memory | every residual column typed-bindable ∧ not (single eq over > 4096 rows) ∧ no probe-bound column over > 256 rows | typed row loop, else mask scan |
+| 6b | in memory | the compare's selection fills its gate's morsels of 131,072 rows (the typed loop's 4, the mask scan's 16 divided by its equalities, rounded up, 2 at least) ∧ no other compare runs, as it starts nor once its caller has answered a first quarter morsel | the compare spread over its caller's thread and up to seven helpers, its answers joined in base order |
 | 7 | in memory | `unrefined ∧ !prefix_narrowed ∧ !residual_narrowed` | keep the serve plan |
 | 8 | file | `s` bound ∧ `quads_sorted` ∧ integer probe ∧ chunk probes resolve | exact subject row range; subject cleared |
 | 8b | file | subject run found ∧ next role in (p, o, g) bound ∧ it has a code and chunk probes | `bounds_in` narrows the run; that role cleared; repeat until a role declines |
@@ -1348,6 +1390,11 @@ file run) and a rid-only scan of the index child otherwise.
 | `INDEX_ROUTING_MIN_ROWS` | 4096 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L288) | an already-narrowed view below this skips index routing |
 | `TYPED_EQ_MAX_ROWS` | 4096 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L216) | selection size above which the typed row loop declines to the vectorized mask scan for a lone residual equality |
 | `TYPED_PROBE_MAX_ROWS` | 256 | [`typed_eq.rs`](../core/src/store/scan/typed_eq.rs#L225) | the same for any set that binds a column through an encoded-search probe, read a row at a time: the mask scan costs less from about 256 rows of a range and 512 of scattered ids |
+| `MORSEL_ROWS` | 131,072 | [`spread.rs`](../core/src/store/scan/spread.rs#L55) | the rows of a morsel of an in-memory compare spread over the cores ([§6.3](#63-residual-column-filtering)) |
+| `TYPED_LOOP_MIN_MORSELS` | 4 | [`spread.rs`](../core/src/store/scan/spread.rs#L71) | the morsels from which the typed row loop spreads |
+| `MASK_SCAN_MIN_MORSELS` | 16 | [`spread.rs`](../core/src/store/scan/spread.rs#L66) | the morsels from which a mask scan of one equality spreads; one of more equalities spreads from this many divided by them, rounded up, and from 2 at least |
+| `MAX_HELPERS` | 7 | [`spread.rs`](../core/src/store/scan/spread.rs#L152) | the most helper threads one spread compare leases, eight threads with its caller's |
+| `FIRST_PIECE_PART` | 4 | [`spread.rs`](../core/src/store/scan/spread.rs#L159) | the part of a morsel a spreading compare's caller answers alone before leasing helpers |
 | `FIRST_PIECE_ROWS` | 8192 | [`pieces.rs`](../core/src/store/scan/pieces.rs#L17) | the first piece of a residual compare left pending, of a file filter's early-exit loop, and of a window of an unlocated served file run's first rows, each piece after four times the one before; a compare over this many rows or fewer runs at once, at the match or at the keep that narrows it |
 | `CHAIN_MIN_ROWS` | 1024 | [`matching/mod.rs`](../core/src/store/query/matching/mod.rs#L282) | the narrowest pending run whose match, built for its rows, names its pattern, so that a match chained on its view is one match of both patterns ([§10](#10-chained-matches)) |
 
@@ -1922,6 +1969,7 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | Point reads and takes by id | [`core/src/store/scan/file_reads.rs`](../core/src/store/scan/file_reads.rs) |
 | Split evaluation, pruning | [`core/src/store/scan/file_filter.rs`](../core/src/store/scan/file_filter.rs) |
 | The keep pass over a filter's splits | [`core/src/store/scan/file_keeps.rs`](../core/src/store/scan/file_keeps.rs) |
+| Wide in-memory compares spread over the cores (`spread_mask`, `spread_ids`, the process's thread budget) | [`core/src/store/scan/spread.rs`](../core/src/store/scan/spread.rs) |
 | Typed residual equality loops | [`core/src/store/scan/typed_eq.rs`](../core/src/store/scan/typed_eq.rs) |
 | `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory.rs`](../core/src/store/query/keep/memory.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs) |
