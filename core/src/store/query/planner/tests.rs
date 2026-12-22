@@ -650,7 +650,7 @@ mod today {
             && lookups_cost_less(lookups, per_lookup, tested)
     }
 
-    // ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
+    // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
     /// Rows a decode reads per selected row, at most, for a piece to be
     /// decoded.

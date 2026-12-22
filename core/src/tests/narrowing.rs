@@ -5,7 +5,7 @@
 use super::*;
 use crate::store::{Keep, QuadColumn, TermCode};
 
-/// The selected rows the keeps `rec` saw read one by one through a probe.
+/// The selected rows the keeps `rec` saw read through a probe.
 fn probed_rows(rec: &Recorder) -> usize {
     rec.rows(|e| match e {
         Event::KeepRowsProbed(rows) => Some(*rows),
