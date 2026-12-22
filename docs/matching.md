@@ -224,7 +224,7 @@ in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
 ([`column_bounds`](../core/src/store/view/mod.rs#L68): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)), every row of the
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)), every row of the
 base is in that graph, whatever rows the view selects.
 Kept, the graph would be a term an index's run does not answer: in memory it
 is checked inside a serving index's run or compared by stage 3, which costs
@@ -490,7 +490,7 @@ selection is the answer, compared nowhere
 ([`ask_statistics`](../core/src/store/scan/residual/statistics.rs#L54)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)): it refutes where
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)): it refutes where
 Vortex's own falsifier of `x = c` does and proves where its satisfier does
 (on a column without nulls). It reads the bounds directly: building and evaluating
 Vortex's proofs costs tens of µs per residual, more than many whole
@@ -513,7 +513,7 @@ them from the file's zone tables, so no query pays for them. A base without
 them (one loaded from a file written in flat leaves) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
 equalities left ([`Classes`](../core/src/store/scan/residual/statistics.rs#L117),
-[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L262),
+[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L264),
 [`StringZones::holds`](../core/src/zone_stats/strings.rs#L183)): "none"
 where a value lies outside a zone's bounds (a term below its smallest value
 or above a known largest) or the zone's recorded graphs lack it, "all" where
