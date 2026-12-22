@@ -17,11 +17,12 @@ use std::sync::Arc;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::Buffer;
+use vortex_buffer::{Buffer, BufferMut};
 use vortex_mask::{AllOr, Mask};
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::indexes::LazyRowIds;
+use crate::store::indexes::serve::positions_of;
 use crate::store::layouts::OwnedQuadPattern;
 use crate::store::schema::RowId;
 use crate::store::view::pending::PendingResidual;
@@ -458,9 +459,7 @@ impl RowSelection {
                 return match clipped.as_slice() {
                     [] => RowSelection::empty(),
                     [run] => RowSelection::Range(run.clone()),
-                    runs => RowSelection::Ids(Buffer::from_iter(
-                        runs.iter().flat_map(|run| run.clone()),
-                    )),
+                    runs => RowSelection::Ids(positions_of(runs)),
                 };
             }
         };
@@ -480,11 +479,14 @@ impl RowSelection {
         match windows.as_slice() {
             [] => RowSelection::empty(),
             [window] => RowSelection::Ids(ids.slice(window.clone())),
-            windows => RowSelection::Ids(Buffer::from_iter(
-                windows
-                    .iter()
-                    .flat_map(|window| slice[window.clone()].iter().copied()),
-            )),
+            windows => {
+                // Sized once: a buffer grown as it fills copies at each growth.
+                let mut kept = BufferMut::with_capacity(windows.iter().map(|w| w.len()).sum());
+                for window in windows {
+                    kept.extend_from_slice(&slice[window.clone()]);
+                }
+                RowSelection::Ids(kept.freeze())
+            }
         }
     }
 

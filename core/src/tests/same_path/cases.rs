@@ -294,9 +294,9 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 /// - a view locates a set's subjects when, at 256 rows each, they cost no
 ///   more than its 8,000 rows and 8,192 more: 64 subjects cost more;
 /// - a reference run lists a set on its other reference slot when the codes,
-///   at 64 rows of the test each, and the rows they list, at 8 each, cost
-///   fewer than the 8,000 rows a count tests: 35 features (700 rows) do, 36
-///   (720 rows) do not, unless listing is free;
+///   at 64 rows of the test each, and the rows they list, at 2 each, cost
+///   fewer than the 8,000 rows a count tests: 76 features (1,520 rows) do,
+///   77 (1,540 rows) do not, unless listing is free;
 /// - in memory, a set searched in the subject-sorted base pays when its
 ///   searches, 14 probe reads a code, cost fewer than a pending compare's
 ///   read of its 16,200 rows (1,012 reads): 72 subjects do, 73 do not;
@@ -359,25 +359,25 @@ pub(super) const CASES: [Case; 24] = [
     )
     .lookup_rows(1_000),
     case(
-        "?p?? o-set of 35; reference: listed for a count",
+        "?p?? o-set of 76; reference: listed for a count",
         Shape::Features,
         O,
-        Features(spread(0, 35, 11)),
-        700,
+        Features(spread(0, 76, 5)),
+        1_520,
     ),
     case(
-        "?p?? o-set of 36; reference: tested, listing costs more",
+        "?p?? o-set of 77; reference: tested, listing costs more",
         Shape::Features,
         O,
-        Features(spread(0, 36, 11)),
-        720,
+        Features(spread(0, 77, 5)),
+        1_540,
     ),
     case(
-        "?p?? o-set of 36, listing free; reference: listed",
+        "?p?? o-set of 77, listing free; reference: listed",
         Shape::Features,
         O,
-        Features(spread(0, 36, 11)),
-        720,
+        Features(spread(0, 77, 5)),
+        1_540,
     )
     .listing_rows((0, 0)),
     // `?po?`: the copy index's run is sorted by `s`; a reference index's is

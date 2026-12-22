@@ -244,19 +244,77 @@ impl KeepTest {
     #[inline]
     pub(in crate::store::query) fn admits(&self, code: TermCode) -> bool {
         match self {
-            KeepTest::Range(lo, hi) => code.wrapping_sub(*lo) < hi.saturating_sub(*lo),
-            KeepTest::Bitmap { lo, hi, bits } => {
-                let offset = code.wrapping_sub(*lo);
-                if offset > hi - lo {
-                    return false;
-                }
-                // `offset <= hi - lo`, a span the bitmap was sized for.
-                let bit = offset as usize;
-                bits[bit / 64] & (1u64 << (bit % 64)) != 0
-            }
-            KeepTest::Sorted(codes) => codes.as_slice().binary_search(&code).is_ok(),
+            KeepTest::Range(lo, hi) => in_range(*lo, *hi)(code),
+            KeepTest::Bitmap { lo, hi, bits } => in_bitmap(*lo, *hi, bits)(code),
+            KeepTest::Sorted(codes) => in_set(codes)(code),
         }
     }
+
+    /// Narrows `items` in place to those whose code (`code_of` an item's
+    /// index and the item) the keep admits, in order. The test's kind is
+    /// matched once, not at every item, so each kind's loop holds its
+    /// bounds rather than reading the test again at every item.
+    pub(in crate::store::query) fn retain<T: Copy>(
+        &self,
+        items: &mut Vec<T>,
+        code_of: impl Fn(usize, T) -> TermCode,
+    ) {
+        match self {
+            KeepTest::Range(lo, hi) => retain_admitted(items, code_of, in_range(*lo, *hi)),
+            KeepTest::Bitmap { lo, hi, bits } => {
+                retain_admitted(items, code_of, in_bitmap(*lo, *hi, bits))
+            }
+            KeepTest::Sorted(codes) => retain_admitted(items, code_of, in_set(codes)),
+        }
+    }
+}
+
+/// A range's test ([`KeepTest::admits`]).
+#[inline]
+fn in_range(lo: TermCode, hi: TermCode) -> impl Fn(TermCode) -> bool {
+    let width = hi.saturating_sub(lo);
+    move |code| code.wrapping_sub(lo) < width
+}
+
+/// A bitmap's test over the span `lo..=hi` ([`KeepTest::admits`]).
+#[inline]
+fn in_bitmap(lo: TermCode, hi: TermCode, bits: &[u64]) -> impl Fn(TermCode) -> bool + '_ {
+    let width = hi - lo;
+    move |code| {
+        let offset = code.wrapping_sub(lo);
+        if offset > width {
+            return false;
+        }
+        // `offset <= hi - lo`, a span the bitmap was sized for.
+        let bit = offset as usize;
+        bits[bit / 64] & (1u64 << (bit % 64)) != 0
+    }
+}
+
+/// A sorted set's test, a binary search ([`KeepTest::admits`]).
+#[inline]
+fn in_set(codes: &Buffer<TermCode>) -> impl Fn(TermCode) -> bool + '_ {
+    let codes = codes.as_slice();
+    move |code| codes.binary_search(&code).is_ok()
+}
+
+/// [`KeepTest::retain`] by one kind's test, `admits`: a plain loop over the
+/// items, which a filtering iterator's collect is not always compiled to.
+#[inline]
+fn retain_admitted<T: Copy>(
+    items: &mut Vec<T>,
+    code_of: impl Fn(usize, T) -> TermCode,
+    admits: impl Fn(TermCode) -> bool,
+) {
+    let mut kept = 0;
+    for at in 0..items.len() {
+        let item = items[at];
+        if admits(code_of(at, item)) {
+            items[kept] = item;
+            kept += 1;
+        }
+    }
+    items.truncate(kept);
 }
 
 impl VortexRdfStore {
@@ -355,7 +413,10 @@ impl VortexRdfStore {
             return Ok(self.carrying_pending_keeps(kept));
         }
         let first = !self.has_pending_keeps();
-        if let Some(kept) = unkept.keep_without_pass(column, keep, first).await? {
+        if let Some(kept) = unkept
+            .keep_without_pass(column, keep, first, usize::MAX)
+            .await?
+        {
             return Ok(self.carrying_pending_keeps(kept));
         }
         // A served pass in memory reads the column through a probe of the
@@ -419,19 +480,21 @@ impl VortexRdfStore {
     /// [`keep_many`](Self::keep_many) for a probe's read that takes only the
     /// kept view's first `reach` rows (a window's `offset + limit`, a capped
     /// count's cap; `usize::MAX`: every row): the view it returns holds those
-    /// rows, the kept view's first, and none past them, but where a served
-    /// view's in-memory column has no probe for the pass: every kept row
-    /// then ([`passed`](Self::passed)), for the reader to cut. A read of
-    /// every row runs the keeps when called
+    /// rows, the kept view's first, and those past them a lookup found, or,
+    /// where a served view's in-memory column has no probe for the pass,
+    /// every kept row ([`passed`](Self::passed)), for the reader to cut. A
+    /// read of every row runs the keeps when called
     /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
     /// keeps answered without a pass over the view's rows, in order
     /// ([`keep_without_pass`](Self::keep_without_pass); a served view's
-    /// subjects located only while no pass keep is before them), then every
-    /// other keep in one pass over its rows, which stops once `reach` rows
-    /// are kept ([`passed`](Self::passed)); a reach of no row reads nothing.
-    /// The pass runs in the order of the view the lookups leave (base order,
-    /// or a served view's index's order), so its first `reach` rows are
-    /// those the pass stops at.
+    /// subjects located only while no pass keep is before them), the last,
+    /// with no pass keep before it, found only as far as the code whose rows
+    /// reach `reach` where its lookup finds them in order, then every other
+    /// keep in one pass over its rows, which stops once `reach` rows are
+    /// kept ([`passed`](Self::passed)); a reach of no row reads nothing. The
+    /// pass runs in the order of the view the lookups leave (base order, or
+    /// a served view's index's order), so its first `reach` rows are those
+    /// the pass stops at.
     pub(in crate::store::query) async fn keep_reaching(
         &self,
         keeps: &[(QuadColumn, Keep)],
@@ -447,7 +510,7 @@ impl VortexRdfStore {
         }
         let mut view = self.clone();
         let mut passes: Vec<(QuadColumn, &Keep)> = Vec::new();
-        for (column, keep) in keeps {
+        for (i, (column, keep)) in keeps.iter().enumerate() {
             if keep.is_empty() {
                 return Ok(self.empty_view());
             }
@@ -456,8 +519,13 @@ impl VortexRdfStore {
                 Some(false) => return Ok(self.empty_view()),
                 None => {}
             }
+            // The last keep's lookup, no keep left to a pass before it, finds
+            // rows nothing narrows after it, the kept view's: it may stop at
+            // the reach.
+            let last = i + 1 == keeps.len() && passes.is_empty();
+            let bound = if last { reach } else { usize::MAX };
             match view
-                .keep_without_pass(*column, keep, passes.is_empty())
+                .keep_without_pass(*column, keep, passes.is_empty(), bound)
                 .await?
             {
                 Some(kept) => view = kept,
@@ -472,19 +540,23 @@ impl VortexRdfStore {
 
     /// The keep of this view where no pass over its rows answers it: a
     /// served view's pinned code, a search of its run, or, `first` (no keep
-    /// a pass answers before it), its subjects located in the base
+    /// a pass answers before it), its subjects located in the base, which
+    /// stop at `reach` kept rows where they find them in order
     /// ([`served_keep_without_pass`](Self::served_keep_without_pass)); an
     /// unserved view's searched or located in the sorted base, or on file
-    /// read point by point at a small selection. `None` where only a pass
-    /// answers it.
+    /// read point by point at a small selection, every kept row found.
+    /// `None` where only a pass answers it.
     async fn keep_without_pass(
         &self,
         column: QuadColumn,
         keep: &Keep,
         first: bool,
+        reach: usize,
     ) -> Result<Option<Self>> {
         if Served::of(&self.quads).is_some() {
-            return self.served_keep_without_pass(column, keep, first).await;
+            return self
+                .served_keep_without_pass(column, keep, first, reach)
+                .await;
         }
         match &self.quads.backend {
             Backend::InMemory(memory) => {
@@ -601,9 +673,24 @@ mod tests {
                 TermCode::MAX - 1,
                 TermCode::MAX,
             ];
-            for code in (0..1_100).chain(edges) {
+            let codes: Vec<TermCode> = (0..1_100).chain(edges).collect();
+            for &code in &codes {
                 assert_eq!(test.admits(code), keep.admits(code), "{keep:?} at {code}");
             }
+            // Narrowing a list, by each kind's own loop: to the items whose
+            // codes `admits` admits, in order, given by item or by index.
+            let mut kept = codes.clone();
+            test.retain(&mut kept, |_, code| code);
+            let admitted: Vec<TermCode> =
+                codes.iter().copied().filter(|&c| keep.admits(c)).collect();
+            assert_eq!(kept, admitted, "{keep:?}");
+            let mut at: Vec<usize> = (0..codes.len()).rev().collect();
+            test.retain(&mut at, |i, _| codes[codes.len() - 1 - i]);
+            let mut admitted_at: Vec<usize> = (0..codes.len())
+                .filter(|&k| keep.admits(codes[k]))
+                .collect();
+            admitted_at.reverse();
+            assert_eq!(at, admitted_at, "{keep:?}");
         }
         assert!(matches!(one.test(rows), KeepTest::Bitmap { .. }));
         assert!(matches!(last.test(rows), KeepTest::Bitmap { .. }));

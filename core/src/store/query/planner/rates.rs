@@ -122,8 +122,10 @@ pub(super) const LISTED_CODE_TEST_ROWS: u64 = 64;
 /// row id merged with the other codes', and checked by id against the
 /// run's pattern. On the same runs a row listed cost 12 to 14 ns, 2 to 4
 /// rows of the cheapest test; rows a code lists one to a few, apart in the
-/// quad table, cost up to 55 ns, and one long run's as little as 5 ns.
-pub(super) const LISTED_ROW_TEST_ROWS: u64 = 8;
+/// quad table, cost up to 55 ns, and one long run's as little as 5 ns. At
+/// the least of those, a set lists while its rows are fewer than about
+/// half those its test reads ([`listing_costs_less`](super::listing_costs_less)).
+pub(super) const LISTED_ROW_TEST_ROWS: u64 = 2;
 
 /// The search from which a listing takes the codes not yet searched to list
 /// as many rows each as those searched did

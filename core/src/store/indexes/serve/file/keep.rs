@@ -27,9 +27,11 @@ use crate::store::schema::{RowId, TermCode};
 use crate::zone_stats::zone_set::ZoneSet;
 
 impl FileServePlan {
-    /// The view's rows whose `column` code `admits`, in the child's order:
-    /// what a keep of the view keeps. The rows are cut by `zones`, the
-    /// keep's zone checks ([`ServedSpan::zone_parts`]), and passed as
+    /// The view's rows whose `column` code a keep admits, in the child's
+    /// order: what a keep of the view keeps, `retain` narrowing a read's
+    /// rows (indices among them, in order) to those whose codes, the
+    /// column's at the read's rows, it admits. The rows are cut by `zones`,
+    /// the keep's zone checks ([`ServedSpan::zone_parts`]), and passed as
     /// [`pass_parts`](Self::pass_parts) passes them, the column read at the
     /// rows tested. An unlocated run is located first
     /// ([`located_span`](Self::located_span)); the view covers a row.
@@ -38,13 +40,12 @@ impl FileServePlan {
         file: &NativeStoreFile,
         column: &'static str,
         zones: Option<&ZoneSet>,
-        admits: impl Fn(TermCode) -> bool,
+        retain: impl Fn(&mut Vec<usize>, &[TermCode]),
     ) -> Result<ServedRows> {
         let span = self.located_span().await?;
         let parts = span.zone_parts(0..span.len(), zones);
-        // `admits` is moved in: borrowed, the pass would reach it through
-        // a reference read again at every row it tests.
-        let mut pass = ReachingRows::new(move |_, code| admits(code), usize::MAX, span.len());
+        let retain = move |_: usize, kept: &mut Vec<usize>, codes: &[TermCode]| retain(kept, codes);
+        let mut pass = ReachingRows::new(retain, usize::MAX, span.len());
         let mut tally = ZoneTally::default();
         let counted = zones.map(|_| &mut tally);
         (self.pass_parts(file, &span, &parts, &[column], &mut pass, counted)).await?;
@@ -53,8 +54,10 @@ impl FileServePlan {
     }
 
     /// The first `reach` of the view's rows whose code in every one of
-    /// `columns` is admitted (`admits` takes the column's index among them
-    /// and the code), in the child's order, beside how many rows were
+    /// `columns` is admitted (`retain` narrows a read's rows, indices among
+    /// them in order, to those whose codes in the column it is given the
+    /// index of among `columns` are, given that column's codes at the
+    /// read's rows), in the child's order, beside how many rows were
     /// tested: what a window or capped count of a view keeps wait on keeps.
     /// The rows of the view's span ([`located_span`](Self::located_span))
     /// are read in pieces that grow from a zone's rows ([`span_pieces`]),
@@ -70,16 +73,16 @@ impl FileServePlan {
         file: &NativeStoreFile,
         columns: &[&'static str],
         zones: impl Future<Output = Result<Option<ZoneSet>>>,
-        admits: impl Fn(usize, TermCode) -> bool,
+        retain: impl Fn(usize, &mut Vec<usize>, &[TermCode]),
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
         if self.span().is_none() && self.cells.located.get().is_none() {
             return self
-                .unlocated_rows_reaching(file, columns, admits, reach)
+                .unlocated_rows_reaching(file, columns, retain, reach)
                 .await;
         }
         let span = self.located_span().await?;
-        let mut pass = ReachingRows::new(admits, reach, 0);
+        let mut pass = ReachingRows::new(retain, reach, 0);
         let mut pieces = span_pieces(span.len()).peekable();
         if let Some(first) = pieces.next() {
             let parts = span.zone_parts(first, None);
@@ -110,13 +113,13 @@ impl FileServePlan {
     /// a run holding a tested part alone; then a taken part's rows kept
     /// untested, a tested part's tested. Each part handled is counted in
     /// `tally`, as far as the pass went.
-    async fn pass_parts<A: Fn(usize, TermCode) -> bool>(
+    async fn pass_parts<R: Fn(usize, &mut Vec<usize>, &[TermCode])>(
         &self,
         file: &NativeStoreFile,
         span: &ServedSpan,
         parts: &Parts,
         columns: &[&'static str],
-        pass: &mut ReachingRows<A>,
+        pass: &mut ReachingRows<R>,
         mut tally: Option<&mut ZoneTally>,
     ) -> Result<()> {
         for run in read_runs(parts) {
@@ -180,12 +183,12 @@ impl FileServePlan {
         &self,
         file: &NativeStoreFile,
         columns: &[&'static str],
-        admits: impl Fn(usize, TermCode) -> bool,
+        retain: impl Fn(usize, &mut Vec<usize>, &[TermCode]),
         reach: usize,
     ) -> Result<(ServedRows, usize)> {
         let bound = self.run_bound();
         let mut run = Vec::new();
-        let mut pass = ReachingRows::new(admits, reach, 0);
+        let mut pass = ReachingRows::new(retain, reach, 0);
         for (_, piece) in growing_pieces([bound.clone()], FIRST_PIECE_ROWS as u64) {
             observe!(ServedRunPiece(piece.clone()));
             let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
@@ -211,74 +214,67 @@ impl FileServePlan {
     }
 }
 
+/// How many of a read's rows a pass tests at a time ([`ReachingRows::take`]):
+/// the list of a piece's rows still kept then stays a few kilobytes, reused
+/// from read to read, where a list as long as a read of a large view would
+/// be allocated, and paged in, anew at every read.
+const TESTED_PIECE_ROWS: usize = 1024;
+
 /// A keep pass over a file plan's rows that stops once `reach` are kept
 /// ([`kept_rows_reaching`](FileServePlan::kept_rows_reaching), and with no
 /// reach [`kept_rows`](FileServePlan::kept_rows)): codes read off the
 /// child's columns tested here, the rows kept so far and how many were
 /// tested held in a [`PassRows`].
-struct ReachingRows<A> {
-    /// Whether a code is admitted: the column's index among the keeps', the
-    /// code.
-    admits: A,
-    /// A read's rows kept by a keep's column, as indices among its rows, in
-    /// order.
-    kept: Vec<usize>,
+struct ReachingRows<R> {
+    /// Narrows a read's rows (indices among them, in order) to those whose
+    /// codes in a keep's column are admitted: the column's index among the
+    /// keeps', the rows, the column's codes at the read's rows.
+    retain: R,
+    /// A piece of a read's rows every keep's column tested so far admits,
+    /// as indices among the read's rows, in order.
+    admitted: Vec<usize>,
     /// The rows kept so far, in the child's order, each beside its base row
     /// id, and how many rows were tested.
-    pass: PassRows,
+    kept: PassRows,
 }
 
-impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
+impl<R: Fn(usize, &mut Vec<usize>, &[TermCode])> ReachingRows<R> {
     /// A pass keeping the rows whose codes are admitted, which stops once
     /// `reach` are kept, its buffers reserved for `capacity` kept rows.
-    fn new(admits: A, reach: usize, capacity: usize) -> Self {
+    fn new(retain: R, reach: usize, capacity: usize) -> Self {
         Self {
-            admits,
-            kept: Vec::new(),
-            pass: PassRows::new(reach, capacity),
+            retain,
+            admitted: Vec::new(),
+            kept: PassRows::new(reach, capacity),
         }
     }
 
     /// Tests the rows `rows` of a read (indices among its rows), keeping
     /// those whose code in every one of `codes` (the keeps' columns read at
     /// the read's rows, in the keeps' order) is admitted, each beside its
-    /// position and base row id (`row` of its index among the read's rows).
-    /// One column is tested row by row as the rows are kept; the first of
-    /// several at every row in one loop, each later one at the rows still
-    /// kept. With no column every row is kept.
+    /// position and base row id (`row` of its index among the read's rows):
+    /// a piece of [`TESTED_PIECE_ROWS`] rows at a time, narrowed by each
+    /// column in turn, a later one tested at the rows still kept. With no
+    /// column every row is kept.
     fn take(
         &mut self,
         rows: Range<usize>,
         codes: &[Buffer<TermCode>],
         row: impl Fn(usize) -> (u64, RowId),
     ) {
-        self.pass.tested += rows.len();
-        let Some((first, rest)) = codes.split_first() else {
-            rows.for_each(|k| self.push(row(k)));
-            return;
-        };
-        if rest.is_empty() {
-            for (k, &code) in rows.clone().zip(&first[rows]) {
-                if (self.admits)(0, code) {
-                    self.push(row(k));
-                }
+        self.kept.tested += rows.len();
+        let mut admitted = std::mem::take(&mut self.admitted);
+        for start in rows.clone().step_by(TESTED_PIECE_ROWS) {
+            admitted.clear();
+            admitted.extend(start..rows.end.min(start + TESTED_PIECE_ROWS));
+            for (i, column) in codes.iter().enumerate() {
+                (self.retain)(i, &mut admitted, column);
             }
-            return;
-        }
-        self.kept.clear();
-        for (k, &code) in rows.clone().zip(&first[rows]) {
-            if (self.admits)(0, code) {
-                self.kept.push(k);
+            for &k in &admitted {
+                self.push(row(k));
             }
         }
-        for (i, column) in rest.iter().enumerate() {
-            self.kept.retain(|&k| (self.admits)(i + 1, column[k]));
-        }
-        let kept = std::mem::take(&mut self.kept);
-        for &k in &kept {
-            self.push(row(k));
-        }
-        self.kept = kept;
+        self.admitted = admitted;
     }
 
     /// Keeps the rows `rows` of a read (indices among its rows) untested,
@@ -286,24 +282,63 @@ impl<A: Fn(usize, TermCode) -> bool> ReachingRows<A> {
     /// its position and base row id (`row` of its index among the read's
     /// rows); how many it kept.
     fn take_untested(&mut self, rows: Range<usize>, row: impl Fn(usize) -> (u64, RowId)) -> usize {
-        let kept = rows.len().min(self.pass.left());
-        (rows.start..rows.start + kept).for_each(|k| self.push(row(k)));
-        kept
+        let taken = rows.len().min(self.kept.left());
+        (rows.start..rows.start + taken).for_each(|k| self.push(row(k)));
+        taken
     }
 
     /// Keeps the row at `position` of base row id `rid`.
     fn push(&mut self, (position, rid): (u64, RowId)) {
-        self.pass.positions.push(position);
-        self.pass.rids.push(rid);
+        self.kept.positions.push(position);
+        self.kept.rids.push(rid);
     }
 
     /// Whether `reach` rows are kept.
     fn reached(&self) -> bool {
-        self.pass.reached()
+        self.kept.reached()
     }
 
     /// The first `reach` rows kept, beside how many rows were tested.
     fn kept(self) -> (ServedRows, usize) {
-        self.pass.into_rows()
+        self.kept.into_rows()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_buffer::Buffer;
+
+    use super::{ReachingRows, TESTED_PIECE_ROWS};
+    use crate::store::schema::TermCode;
+
+    /// A read's rows are tested a piece at a time: the rows kept are those
+    /// every column admits, in order across the pieces' bounds, and the
+    /// list of a piece's rows still kept holds no more than a piece's,
+    /// however long the read. A list as long as the read would be a fresh
+    /// allocation at every read, paged in anew.
+    #[test]
+    fn a_read_is_tested_a_piece_at_a_time() {
+        let len = 3 * TESTED_PIECE_ROWS + 5;
+        let codes: Buffer<TermCode> = (0..len as TermCode).collect();
+        // The first column drops the rows of multiples of five, the second
+        // those of multiples of seven; the rows at the pieces' bounds that
+        // neither drops are kept (1031, 2054, 3076).
+        let retain = |i: usize, kept: &mut Vec<usize>, codes: &[TermCode]| {
+            let step = [5, 7][i];
+            kept.retain(|&k| !codes[k].is_multiple_of(step));
+        };
+        let mut pass = ReachingRows::new(retain, usize::MAX, 0);
+        let row = |k: usize| (k as u64, 1_000 + k as u64);
+        pass.take(7..len, &[codes.clone(), codes], row);
+        let held = pass.admitted.capacity();
+        assert!(held <= TESTED_PIECE_ROWS, "a list of {held} rows");
+        let (rows, tested) = pass.kept();
+        let kept: Vec<u64> = (7..len as u64)
+            .filter(|k| !k.is_multiple_of(5) && !k.is_multiple_of(7))
+            .collect();
+        let rids: Vec<u64> = kept.iter().map(|k| 1_000 + k).collect();
+        assert_eq!(tested, len - 7);
+        assert_eq!(rows.positions.as_slice(), kept);
+        assert_eq!(rows.rids.as_slice(), rids);
     }
 }

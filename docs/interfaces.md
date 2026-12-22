@@ -17,9 +17,9 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L86), [`code_chunks`](../core/src/store/read/chunks.rs#L123) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L195), [`index_components`](../core/src/store/read/metadata.rs#L273), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L184), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L275) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L184), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
 
 ---
@@ -276,7 +276,7 @@ a predicate's run in `index:ref-p`, `p` of an object's in `index:ref-o`)
 becomes the rows its codes' runs list in that slot's own reference index,
 merged by row id and checked against the pattern, where its codes, at 64
 rows of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list,
-at 8 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
+at 2 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
 taken as spread evenly over the run. A window that estimate leaves to the
 test lists the rest of the run once its test has read more rows than the
@@ -414,7 +414,7 @@ count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L251) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) decodes.
 That is the file's base alone: a view's narrowing lives in the store, and
 its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion

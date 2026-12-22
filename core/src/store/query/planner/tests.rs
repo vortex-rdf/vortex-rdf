@@ -367,31 +367,31 @@ fn costs_less(codes: usize, listed: u64, tested: u64) -> bool {
 }
 
 /// A reference run lists a set while its codes, at 64 rows of the test
-/// each, and the rows they list, at 8 each, cost fewer rows than the
+/// each, and the rows they list, at 2 each, cost fewer rows than the
 /// test reads.
 #[test]
 fn listing_is_bounded_by_the_test() {
     assert!(!costs_less(1, 0, 64));
     assert!(costs_less(1, 0, 65));
-    assert!(!costs_less(16, 128, 2_048));
-    assert!(costs_less(16, 128, 2_049));
-    assert!(!costs_less(0, 1 << 20, 1 << 23));
-    assert!(costs_less(0, (1 << 20) - 1, 1 << 23));
+    assert!(!costs_less(16, 128, 1_280));
+    assert!(costs_less(16, 128, 1_281));
+    assert!(!costs_less(0, 1 << 22, 1 << 23));
+    assert!(costs_less(0, (1 << 22) - 1, 1 << 23));
     assert!(!costs_less(usize::MAX, 0, u64::MAX));
     assert!(!costs_less(1, u64::MAX, u64::MAX));
 }
 
-/// A listing of 64 codes and 100 rows, 4,896 rows of the test, is
+/// A listing of 64 codes and 100 rows, 4,296 rows of the test, is
 /// weighed against the whole run for a read of every row, and against
 /// a window's share of it, the first block at least: a window reaching
 /// 5 of the 100 kept rows of a 100,000-row run reads 5,000 of its rows,
 /// one reaching 1 a first block of 4,096. A listing of 16 codes and 128
-/// rows, 2,048 rows of the test, costs less than that first block, but
+/// rows, 1,280 rows of the test, costs less than that first block, but
 /// more than the window's share, 781 rows, where the first block is 64.
 /// From the sixteenth search, the codes not yet searched list as many
 /// rows each as those searched: 32 codes whose first 16 listed 160 rows
-/// list 320, 4,608 rows of the test; at the fifteenth, the 150 rows
-/// listed cost 3,248.
+/// list 320, 2,688 rows of the test; at the fifteenth, the 150 rows
+/// listed cost 2,348.
 #[test]
 fn listing_weighs_the_rows_a_window_reaches() {
     let pays = |codes, searched, listed, rows, reach, first| {
@@ -406,16 +406,16 @@ fn listing_weighs_the_rows_a_window_reaches() {
         })
         .is_lookup()
     };
-    assert!(!pays(64, 64, 100, 4_896, usize::MAX, 4_096));
-    assert!(pays(64, 64, 100, 4_897, usize::MAX, 4_096));
+    assert!(!pays(64, 64, 100, 4_296, usize::MAX, 4_096));
+    assert!(pays(64, 64, 100, 4_297, usize::MAX, 4_096));
     assert!(pays(64, 64, 100, 100_000, 5, 4_096));
     assert!(!pays(64, 64, 100, 100_000, 1, 4_096));
     assert!(pays(16, 16, 128, 100_000, 1, 4_096));
     assert!(!pays(16, 16, 128, 100_000, 1, 64));
-    assert!(!pays(32, 16, 160, 4_608, usize::MAX, 4_096));
-    assert!(pays(32, 16, 160, 4_609, usize::MAX, 4_096));
-    assert!(!pays(32, 15, 150, 3_248, usize::MAX, 4_096));
-    assert!(pays(32, 15, 150, 3_249, usize::MAX, 4_096));
+    assert!(!pays(32, 16, 160, 2_688, usize::MAX, 4_096));
+    assert!(pays(32, 16, 160, 2_689, usize::MAX, 4_096));
+    assert!(!pays(32, 15, 150, 2_348, usize::MAX, 4_096));
+    assert!(pays(32, 15, 150, 2_349, usize::MAX, 4_096));
     assert!(!pays(1, 0, 0, 64, usize::MAX, 4_096));
     assert!(pays(1, 0, 0, 65, usize::MAX, 4_096));
 }
@@ -423,8 +423,8 @@ fn listing_weighs_the_rows_a_window_reaches() {
 /// A window left to test a set of 61 codes searches them, 3,904 rows of
 /// the test, once it has tested more rows than that, while they cost
 /// less than the rest of the run's test; and lists the 65 rows they
-/// list, 520 more, once it has tested more than the whole listing's
-/// 4,424 rows, while those 520 cost less than the rest.
+/// list, 130 more, once it has tested more than the whole listing's
+/// 4,034 rows, while those 130 cost less than the rest.
 #[test]
 fn relisting_follows_the_rows_the_test_has_cost() {
     let relist = |codes, listed, tested, rows| {
@@ -440,10 +440,10 @@ fn relisting_follows_the_rows_the_test_has_cost() {
     assert!(relist(61, None, 3_905, 100_000));
     assert!(!relist(61, None, 5_000, 8_904));
     assert!(relist(61, None, 5_000, 8_905));
-    assert!(!relist(61, Some(65), 4_424, 100_000));
-    assert!(relist(61, Some(65), 4_425, 100_000));
-    assert!(!relist(61, Some(65), 5_000, 5_520));
-    assert!(relist(61, Some(65), 5_000, 5_521));
+    assert!(!relist(61, Some(65), 4_034, 100_000));
+    assert!(relist(61, Some(65), 4_035, 100_000));
+    assert!(!relist(61, Some(65), 5_000, 5_130));
+    assert!(relist(61, Some(65), 5_000, 5_131));
 }
 
 /// A listing ends once its codes' runs list more rows than a checked run
@@ -715,7 +715,7 @@ mod today {
     pub(crate) const LISTED_CODE_TEST_ROWS: u64 = 64;
 
     /// One row a code's run lists, in rows of the run's test.
-    pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 8;
+    pub(crate) const LISTED_ROW_TEST_ROWS: u64 = 2;
 
     /// Whether listing `codes` codes and their `listed` rows, at the rates or
     /// those forced on this thread, costs less than testing `tested` rows.

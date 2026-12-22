@@ -361,7 +361,7 @@ impl VortexRdfStore {
         };
         let window = window.start as u64..window.end as u64;
         let runs = SortedColumn::Memory(probe.probe())
-            .runs(window, keep)
+            .runs(window, keep, usize::MAX)
             .await?;
         Ok(runs.map(|runs| selection.clone().intersect_runs(&runs)))
     }
