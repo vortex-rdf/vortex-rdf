@@ -523,7 +523,7 @@ each zone). The
 selection's rows in "none" zones are skipped, those in "all" zones taken
 uncompared, and those in a mixed zone compared on the columns it leaves
 unsettled, adjacent zones of one class as one run
-([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L411)); when
+([`ResidualCompare::rows`](../core/src/store/scan/residual.rs#L333)); when
 the runs to compare hold more than half the selection, the whole selection is
 compared once instead if they are several, or if the selection is every row
 of the base: Vortex compares the whole base on its encodings, but decodes the
@@ -602,7 +602,7 @@ rows reads nothing, wherever it starts. Short of every row, with zone classes,
 it can be (below). `window` skips the zones whose matches all lie before its
 offset, counting each unread while matches are left to skip, then reads the
 matches from the zone holding its first in runs of zones, until it fills
-([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L349)). The
+([`ResidualCompare::window`](../core/src/store/scan/residual.rs#L271)). The
 runs grow as the pieces below do, in the rows they read: a run takes zones
 while they fit in its size, a zone's rows first and four times as many each
 run after, a zone no row of which can match reading none and starting or
@@ -622,7 +622,7 @@ piece is above the typed residual's caps, so the mask scan compares it.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
-([`ResidualCompare::count`](../core/src/store/scan/residual.rs#L268)): a
+([`ResidualCompare::count`](../core/src/store/scan/residual/count.rs#L25)): a
 "none" zone counts nothing, an "all" zone its selected rows, and a mixed zone
 with one column left to compare counts from the zone's recorded graphs when
 the selection holds the whole zone, else on the column's encoding over
@@ -1902,7 +1902,7 @@ checked against Oxigraph (the numeric kinds) and rdflib (the others) by
 | `match_pattern`, `match_base`, `match_both`, `fold_row_ids`, `contains` | [`core/src/store/query/matching/mod.rs`](../core/src/store/query/matching/mod.rs) |
 | The in-memory backend and its steps (`prefix_probe`, `residual_narrow`) | [`core/src/store/query/matching/memory.rs`](../core/src/store/query/matching/memory.rs) |
 | The file backend and its steps (`locate_subject`, `prune_by_filter`) | [`core/src/store/query/matching/file.rs`](../core/src/store/query/matching/file.rs) |
-| `ResidualCompare`; its compares and `mask_for`; what the statistics settle first (`ask_statistics`, `Classes`) | [`core/src/store/scan/residual.rs`](../core/src/store/scan/residual.rs), [`residual/compare.rs`](../core/src/store/scan/residual/compare.rs), [`residual/statistics.rs`](../core/src/store/scan/residual/statistics.rs) |
+| `ResidualCompare`; its compares and `mask_for`; its counts; what the statistics settle first (`ask_statistics`, `Classes`) | [`core/src/store/scan/residual.rs`](../core/src/store/scan/residual.rs), [`residual/compare.rs`](../core/src/store/scan/residual/compare.rs), [`residual/count.rs`](../core/src/store/scan/residual/count.rs), [`residual/statistics.rs`](../core/src/store/scan/residual/statistics.rs) |
 | Layouts | [`core/src/store/layouts/mod.rs`](../core/src/store/layouts/mod.rs) |
 | `QuadPattern`, `PatternCodes`, `Constraints`, `prepare_pattern` | [`core/src/store/layouts/pattern.rs`](../core/src/store/layouts/pattern.rs) |
 | Dictionary residency and the async prelude | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs) |
