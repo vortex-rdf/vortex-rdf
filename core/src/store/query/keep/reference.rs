@@ -66,9 +66,10 @@ impl VortexRdfStore {
     /// by-reference run's located width), are few enough that a keep reads
     /// them point by point ([`Question::FilePoints`]): a keep on such a run
     /// is then kept when called, as on any small file selection, where a
-    /// waiting keep would walk the run again for every window. `false` in
-    /// memory, where no lookup answers a keep on `p`, `o` or `g`, and for
-    /// rows not counted.
+    /// waiting keep would walk the run again for every window; one the point
+    /// reads decline waits, and its reads pass over the ids they read
+    /// ([`passes_read_ids`](Self::passes_read_ids)). `false` in memory, where
+    /// no lookup answers a keep on `p`, `o` or `g`, and for rows not counted.
     pub(super) fn read_by_points(&self) -> Result<bool> {
         match &self.quads.backend {
             Backend::InMemory(_) => Ok(false),
@@ -82,15 +83,30 @@ impl VortexRdfStore {
         }
     }
 
+    /// Whether this run's keeps pass over its ids, read already, rather than
+    /// walk the run: a file run few enough to read point by point
+    /// ([`read_by_points`](Self::read_by_points)), whose ids a keep's point
+    /// reads read and declined, passed as a small file selection's keeps
+    /// pass. A larger run, whose ids some other read read, still walks: its
+    /// run may list a set for less than any pass over its ids.
+    fn passes_read_ids(&self) -> Result<bool> {
+        let ViewSelection::Pending { ids, .. } = &self.quads.selection else {
+            return Ok(false);
+        };
+        Ok(ids.is_read() && self.read_by_points()?)
+    }
+
     /// The view the keeps of `pending` leave of this by-reference view's
     /// first `reach` rows (`usize::MAX`: every row), none of its ids read:
     /// the rows its pattern's located run keeps, read as a probe's keeps are
     /// ([`located_pattern_rows`](Self::located_pattern_rows)), as a view on
     /// the base in base order ([`located_view`](Self::located_view)). `None`
-    /// for any other view ([`run_pattern`](Self::run_pattern)), or where the
-    /// run declines, for the caller's pass. A decline that holds for any
-    /// read is recorded on `pending`, so no later read of the view or its
-    /// clones asks the run again.
+    /// for any other view ([`run_pattern`](Self::run_pattern)), for a
+    /// small file run whose ids are read
+    /// ([`passes_read_ids`](Self::passes_read_ids)), or where the run
+    /// declines, for the caller's pass. A decline that holds for any read
+    /// is recorded on `pending`, so no later read of the view or its clones
+    /// asks the run again.
     pub(super) async fn pattern_kept(
         &self,
         pending: &PendingKeeps,
@@ -99,7 +115,7 @@ impl VortexRdfStore {
         let Some(pattern) = self.run_pattern() else {
             return Ok(None);
         };
-        if pending.run_declined() {
+        if pending.run_declined() || self.passes_read_ids()? {
             return Ok(None);
         }
         let Some(pins) = self.pattern_pins(pattern.as_pattern()).await? else {

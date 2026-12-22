@@ -175,11 +175,11 @@ reference | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | file |
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | all: MemorySearch lookup
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | probes, views: RunLength pass; probe match: nothing | known difference: paths
-reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: RunLength pass; probe match: FilePoints lookup; views: FilePoints lookup, RunLength pass | known difference: paths
+reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: RunLength pass; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints lookup
 reference | ?p?g o-set of 3 | memory | probes, views: Listing lookup, RunLength pass; probe match: nothing | known difference: paths
-reference | ?p?g o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match: FilePoints lookup; views: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?g o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g s-set of 6, 3 of them in g1 | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match: MemorySearch lookup; views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
 reference | ?p?g s-set of 6, 3 of them in g1 | file | probes: FileLocate lookup, RunDecline lookup, RunLength pass; probe match: FileLocate lookup; views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
 reference | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match: MemorySearch lookup; views: LocatedRowsRead pass, MemorySearch lookup, ServedLocate lookup | known difference: paths

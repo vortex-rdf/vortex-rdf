@@ -400,7 +400,8 @@ impl VortexRdfStore {
     /// where the run counts few enough rows to read point by point (at most
     /// 4,096), as a small selection's keep is read: such a keep reads the
     /// run's ids and is kept when called, where waiting it would walk the run
-    /// again for every window, or else waits with them read. A read of every
+    /// again for every window, or else waits, and its reads pass over the
+    /// ids read rather than read the run again. A read of every
     /// row runs the waiting keeps on the pattern's located run, as a probe's
     /// keeps run, where that run lists a set on the other reference slot from
     /// that slot's own index (its codes and rows costing less than the run's
