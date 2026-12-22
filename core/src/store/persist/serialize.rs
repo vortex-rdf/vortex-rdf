@@ -12,7 +12,7 @@ use crate::store::layouts::ResolvedLayout;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 #[cfg(feature = "file-io")]
-use crate::store::persist::open::scanned_index_components;
+use crate::store::persist::open::file::scanned_index_components;
 
 impl BuiltArray {
     /// These parts as a single-chunk [`BuiltStream`] for the writer: the rows
