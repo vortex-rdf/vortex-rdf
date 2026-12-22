@@ -408,7 +408,8 @@ impl VortexRdfStore {
     /// decided by its code); otherwise it passes over the run's ids. A window
     /// or capped count walks that run only to its last row, as a probe's
     /// window does; where the run declines, the keeps are looked up, then
-    /// passed, as they would have been when called. Any other pending view's
+    /// passed, as they would have been when called, and no later read of the
+    /// view or its clones asks the run again. Any other pending view's
     /// deferred row ids (a narrower run, a larger set of subjects, a keep on
     /// another column of a pattern binding the subject) materialize first.
     ///

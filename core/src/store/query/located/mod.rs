@@ -52,6 +52,21 @@ pub fn locate_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VORTEX_RDF_LOCATE").as_deref() != Ok("0"))
 }
 
+/// What the located run of a pattern answers for a read of keeps
+/// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::store::query) enum PatternRows {
+    /// The base rows the keeps leave, ascending, as far as the read reaches.
+    Kept(Vec<u64>),
+    /// This read is the caller's to pass: one of every row that would test
+    /// at every row of the run, which a window may still walk.
+    Passed,
+    /// Every read is the caller's to pass, whatever it reaches: no reference
+    /// run answers the pattern, or its run declines the keeps for the
+    /// general match, decided by the store and the keeps alone.
+    Declined,
+}
+
 /// A quad pattern of term codes, as [`locate_codes`](VortexRdfStore::locate_codes)
 /// takes it and a [`Probe`] of codes is made from; `None` is free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,23 +209,24 @@ impl VortexRdfStore {
     /// the pattern's located run where a reference index holds it, whose
     /// rows are the quad table's: the keeps applied as a probe's are
     /// ([`LocatedRun::keep`]), the run walked from its start only as far as
-    /// its `reach`th kept row. `None` declines, for the caller's pass over
-    /// the rows the pattern matches: no reference run answers the pattern,
-    /// the run declines its keeps for the general match, or a read of every
-    /// row would test a keep, or a bound slot by row id, at every row of a
-    /// run no set listed.
+    /// its `reach`th kept row ([`PatternRows::Kept`]). Otherwise the caller
+    /// passes over the rows the pattern matches: for any read where no
+    /// reference run answers the pattern or the run declines its keeps for
+    /// the general match ([`PatternRows::Declined`]), for this one where a
+    /// read of every row would test a keep, or a bound slot by row id, at
+    /// every row of a run no set listed ([`PatternRows::Passed`]).
     pub(in crate::store::query) async fn located_pattern_rows(
         &self,
         pattern: CodePattern,
         keeps: &[(QuadColumn, &Keep)],
         reach: usize,
-    ) -> Result<Option<Vec<u64>>> {
+    ) -> Result<PatternRows> {
         let Some(mut run) = self.located_run(pattern).await? else {
-            return Ok(None);
+            return Ok(PatternRows::Declined);
         };
         // A sorted table's positions are its own rows, in its own order.
         if !matches!(run.table, RunTable::Reference { .. }) {
-            return Ok(None);
+            return Ok(PatternRows::Declined);
         }
         let limit = (reach != usize::MAX).then_some(reach);
         let mut probe = Probe::from(pattern).window(0, limit);
@@ -218,7 +234,7 @@ impl VortexRdfStore {
             probe = probe.keep(*column, (*keep).clone());
         }
         if !run.keep(self, &probe).await? {
-            return Ok(None);
+            return Ok(PatternRows::Declined);
         }
         // A read of every row takes the run only where it lists a set or
         // tests nothing at its rows by row id, neither a keep nor a bound
@@ -229,9 +245,10 @@ impl VortexRdfStore {
             && matches!(run.table, RunTable::Reference { .. })
             && (!run.keeps.is_empty() || run.checks_by_id())
         {
-            return Ok(None);
+            return Ok(PatternRows::Passed);
         }
-        Ok(Some(run.window_ids(0, limit).await?.into_ids()))
+        let rows = run.window_ids(0, limit).await?.into_ids();
+        Ok(PatternRows::Kept(rows))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed
@@ -299,7 +316,7 @@ pub(crate) use plan::LocatedTables;
 
 #[cfg(test)]
 mod tests {
-    use super::locate_enabled;
+    use super::{PatternRows, locate_enabled};
     use crate::store::indexes::IndexType;
     use crate::store::query::keep::Keep;
     use crate::store::schema::QuadColumn;
@@ -328,13 +345,12 @@ mod tests {
         let keep = Keep::set([p1.unwrap()]);
         let keeps = [(QuadColumn::P, &keep)];
         let every = store.located_pattern_rows(pattern, &keeps, usize::MAX);
-        let every = every.await.unwrap().map(|rows| rows.len());
-        assert_eq!(every, None, "the whole read is passed");
+        let every = every.await.unwrap();
+        assert_eq!(every, PatternRows::Passed, "the whole read is passed");
         let window = store.located_pattern_rows(pattern, &keeps, 64).await;
-        assert_eq!(
-            window.unwrap().map(|rows| rows.len()),
-            Some(64),
-            "the window walks the run"
-        );
+        let PatternRows::Kept(rows) = window.unwrap() else {
+            panic!("the window walks the run");
+        };
+        assert_eq!(rows.len(), 64, "the window's rows");
     }
 }

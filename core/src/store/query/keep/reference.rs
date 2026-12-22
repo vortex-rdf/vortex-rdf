@@ -21,17 +21,16 @@
 //! [`located_view`]: VortexRdfStore::located_view
 //! [`read_by_points`]: VortexRdfStore::read_by_points
 
-use super::Keep;
+use super::pending::PendingKeeps;
 use crate::CodePattern;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::Backend;
 use crate::store::VortexRdfStore;
 use crate::store::layouts::OwnedQuadPattern;
-use crate::store::query::located::locate_enabled;
+use crate::store::query::located::{PatternRows, locate_enabled};
 #[cfg(feature = "file-io")]
 use crate::store::query::planner::{Question, decide};
-use crate::store::schema::QuadColumn;
 use crate::store::view::selection::ViewSelection;
 
 impl VortexRdfStore {
@@ -83,31 +82,44 @@ impl VortexRdfStore {
         }
     }
 
-    /// The view `keeps` leave of this by-reference view's first `reach` rows
-    /// (`usize::MAX`: every row), none of its ids read: the rows its
-    /// pattern's located run keeps, read as a probe's keeps are
+    /// The view the keeps of `pending` leave of this by-reference view's
+    /// first `reach` rows (`usize::MAX`: every row), none of its ids read:
+    /// the rows its pattern's located run keeps, read as a probe's keeps are
     /// ([`located_pattern_rows`](Self::located_pattern_rows)), as a view on
     /// the base in base order ([`located_view`](Self::located_view)). `None`
     /// for any other view ([`run_pattern`](Self::run_pattern)), or where the
-    /// run declines, for the caller's pass.
+    /// run declines, for the caller's pass. A decline that holds for any
+    /// read is recorded on `pending`, so no later read of the view or its
+    /// clones asks the run again.
     pub(super) async fn pattern_kept(
         &self,
-        keeps: &[(QuadColumn, &Keep)],
+        pending: &PendingKeeps,
         reach: usize,
     ) -> Result<Option<Self>> {
         let Some(pattern) = self.run_pattern() else {
             return Ok(None);
         };
+        if pending.run_declined() {
+            return Ok(None);
+        }
         let Some(pins) = self.pattern_pins(pattern.as_pattern()).await? else {
+            pending.decline_run();
             return Ok(None);
         };
         let [subject, predicate, object, graph] = pins;
         let codes = CodePattern::new(subject, predicate, object, graph);
         let every_row = self.derived(self.quads.unrestricted());
-        let Some(rows) = every_row.located_pattern_rows(codes, keeps, reach).await? else {
-            return Ok(None);
-        };
-        observe!(PendingKeepsLocated(rows.len()));
-        Ok(Some(self.located_view(rows)))
+        let keeps = pending.passes();
+        match every_row.located_pattern_rows(codes, &keeps, reach).await? {
+            PatternRows::Kept(rows) => {
+                observe!(PendingKeepsLocated(rows.len()));
+                Ok(Some(self.located_view(rows)))
+            }
+            PatternRows::Passed => Ok(None),
+            PatternRows::Declined => {
+                pending.decline_run();
+                Ok(None)
+            }
+        }
     }
 }

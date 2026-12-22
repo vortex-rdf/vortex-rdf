@@ -19,6 +19,7 @@
 //! [`pending_reaching`]: VortexRdfStore::pending_reaching
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::OnceCell;
 
@@ -37,15 +38,31 @@ pub(in crate::store) struct PendingKeeps {
     /// The view the keeps leave over every row, run by the first read that
     /// needs it and read by every clone after it.
     whole: OnceCell<VortexRdfStore>,
+    /// Whether the located run of a by-reference view's pattern declined
+    /// the keeps for any read (`reference.rs`), which no later read of the
+    /// view or its clones then asks.
+    run_declined: AtomicBool,
 }
 
 impl PendingKeeps {
     /// The keeps, by reference, in the order they were called.
-    fn passes(&self) -> Vec<(QuadColumn, &Keep)> {
+    pub(super) fn passes(&self) -> Vec<(QuadColumn, &Keep)> {
         self.keeps
             .iter()
             .map(|(column, keep)| (*column, keep))
             .collect()
+    }
+
+    /// Whether a read found the pattern's located run declining the keeps
+    /// whatever it reaches.
+    pub(super) fn run_declined(&self) -> bool {
+        self.run_declined.load(Ordering::Relaxed)
+    }
+
+    /// Records that the pattern's located run declines the keeps for any
+    /// read.
+    pub(super) fn decline_run(&self) {
+        self.run_declined.store(true, Ordering::Relaxed);
     }
 }
 
@@ -69,6 +86,7 @@ impl VortexRdfStore {
             pending_keeps: Some(Arc::new(PendingKeeps {
                 keeps,
                 whole: OnceCell::new(),
+                run_declined: AtomicBool::new(false),
             })),
             ..self.clone()
         }
@@ -144,7 +162,7 @@ impl VortexRdfStore {
         // An `if let`, unlike a `match`, drops the walk's answer before the
         // pass, whose future then holds no view it never reads; the
         // lookups, rarer and larger than the pass, are boxed.
-        let reached = if let Some(kept) = unkept.pattern_kept(&passes, reach).await? {
+        let reached = if let Some(kept) = unkept.pattern_kept(pending, reach).await? {
             kept
         } else if unkept.run_pattern().is_some() {
             // Keeps `keep` left waiting before looking them up: their
@@ -229,7 +247,7 @@ impl VortexRdfStore {
         };
         observe!(PendingKeepsRun(pending.keeps.len()));
         let unkept = self.without_pending_keeps();
-        if let Some(kept) = unkept.pattern_kept(&pending.passes(), usize::MAX).await? {
+        if let Some(kept) = unkept.pattern_kept(pending, usize::MAX).await? {
             return Ok(kept);
         }
         unkept.keep_many_now(&pending.keeps).await

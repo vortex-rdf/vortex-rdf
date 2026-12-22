@@ -590,13 +590,15 @@ async fn a_small_by_reference_file_runs_keep_is_read_point_by_point_when_kept() 
 
 /// A subject set waiting on a by-reference view of a base not sorted by
 /// subject, which no base search locates, before a keep on the object: the
-/// pattern's located run declines the subjects for the general match, so a
-/// window and a count take the keeps' pass, on file and in memory.
+/// pattern's located run declines the subjects for the general match, so
+/// windows and a count take the keeps' pass, on file and in memory, the run
+/// asked once for the view and its clones: its decline holds for any read.
 /// `(? p1 ?)` over 25,000 quads written rotated (`p1`'s 5,000 rows, more
 /// than point reads take on file), subjects 1, 2, 1,501 and 2,996 (2 not of
-/// `p1`), then the objects `o1` and `o3` (2,996's is `o0`): the first of
-/// brute force's rows, and 2 of them. Catches a run declined for the
-/// general match answering wrongly, or nothing.
+/// `p1`), then the objects `o1` and `o3` (2,996's is `o0`): brute force's
+/// first row, a clone's second, and both. Catches a run declined for the
+/// general match answering wrongly, or nothing, and a decline asked again
+/// by every read.
 #[tokio::test]
 async fn a_waiting_subject_keep_the_run_declines_keeps_the_pass() {
     let quads = graph_modular_quads(25_000, 5, 5, 7, &[GraphName::DefaultGraph]);
@@ -646,6 +648,12 @@ async fn a_waiting_subject_keep_the_run_declines_keeps_the_pass() {
             want[..1],
             "{residency}: the first row"
         );
+        let window = kept.clone().window(1, 1).await.unwrap();
+        assert_eq!(
+            row_list(&window).await,
+            want[1..],
+            "{residency}: a clone's second row"
+        );
         assert_eq!(kept.size().await.unwrap(), 2, "{residency}: count");
         assert_eq!(
             rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
@@ -653,9 +661,10 @@ async fn a_waiting_subject_keep_the_run_declines_keeps_the_pass() {
             "{residency}: the run answered no read"
         );
         if locate_enabled() {
-            assert!(
-                rec.count(&Event::LocatedKeepDeclined) >= 2,
-                "{residency}: the run declined both reads"
+            assert_eq!(
+                rec.count(&Event::LocatedKeepDeclined),
+                1,
+                "{residency}: the run declined once, for every read"
             );
         }
     }
