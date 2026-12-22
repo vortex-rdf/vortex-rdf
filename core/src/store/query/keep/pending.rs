@@ -162,17 +162,19 @@ impl VortexRdfStore {
             return Ok(unkept.empty_view());
         }
         let passes = pending.passes();
-        // An `if let`, unlike a `match`, drops the walk's answer before the
-        // pass, whose future then holds no view it never reads; the
-        // lookups, rarer and larger than the pass, are boxed.
-        let reached = if let Some(kept) = unkept.pattern_kept(pending, reach).await? {
+        // The pass, every view's but a by-reference one's, runs inline: a
+        // read's future then holds the pass, the view it reads and a few
+        // words. A by-reference view's walk of its pattern's run and its
+        // lookups, rarer than the pass and as large or larger, are boxed, so
+        // neither sets the size of every read's future.
+        let reached = if unkept.run_pattern().is_none() {
+            unkept.passed(&passes, reach).await?
+        } else if let Some(kept) = Box::pin(unkept.pattern_kept(pending, reach)).await? {
             kept
-        } else if unkept.run_pattern().is_some() {
+        } else {
             // Keeps `keep` left waiting before looking them up: their
             // lookups first, then the pass.
             Box::pin(unkept.keep_reaching(&pending.keeps, reach)).await?
-        } else {
-            unkept.passed(&passes, reach).await?
         };
         // Fewer kept rows than the walk or pass reached for: it went
         // through every row. More: lookups, which stop at no reach, kept
@@ -250,7 +252,12 @@ impl VortexRdfStore {
         };
         observe!(PendingKeepsRun(pending.keeps.len()));
         let unkept = self.without_pending_keeps();
-        if let Some(kept) = unkept.pattern_kept(pending, usize::MAX).await? {
+        // Boxed, as in `pending_reaching`: every read of a view whose keeps
+        // wait awaits this future until their run is cached, and the walk,
+        // which only a by-reference view takes, would set its size.
+        if unkept.run_pattern().is_some()
+            && let Some(kept) = Box::pin(unkept.pattern_kept(pending, usize::MAX)).await?
+        {
             return Ok(kept);
         }
         unkept.keep_many_now(&pending.keeps).await
@@ -294,10 +301,11 @@ mod tests {
 
     /// While its pass runs, a window or capped count of a view whose keeps
     /// wait holds the pass, the view the pass reads and a few words: no
-    /// by-reference walk's result and no lookups' future. Every read that
-    /// may run waiting keeps (a probe's count among them) holds this
-    /// future, and an executor moves a future whole, so a kilobyte more
-    /// here is paid by every such read, keeps or not.
+    /// by-reference view's walk of its pattern's run or its result, and no
+    /// lookups' future. Every read that may run waiting keeps (a probe's
+    /// count among them) holds this future, and an executor moves a future
+    /// whole, so a kilobyte more here is paid by every such read, keeps or
+    /// not.
     #[tokio::test]
     async fn a_pending_reads_future_holds_its_pass_and_little_more() {
         let quads = futures::stream::iter(Vec::<Result<RawQuad>>::new());
@@ -312,6 +320,28 @@ mod tests {
         assert!(
             reaching <= pass + unkept + words,
             "{reaching} bytes: more than the pass's {pass}, a view's {unkept} and {words}"
+        );
+    }
+
+    /// While the keeps run over its every row, a read of a view whose keeps
+    /// wait, which every read of it awaits until that run is cached
+    /// ([`resolved`](VortexRdfStore::resolved)), holds the run, the view
+    /// it runs over and a few words: no by-reference view's walk of its
+    /// pattern's run, which no other view takes.
+    #[tokio::test]
+    async fn a_whole_reads_future_holds_its_run_and_little_more() {
+        let quads = futures::stream::iter(Vec::<Result<RawQuad>>::new());
+        let view =
+            VortexRdfStore::from_quads(quads, LayoutStrategy::Dictionary, Indexes::default())
+                .await
+                .expect("store");
+        let whole = size_of_val(&view.run_pending_keeps_whole());
+        let run = size_of_val(&view.keep_many_now(&[]));
+        let unkept = size_of::<VortexRdfStore>();
+        let words = 16 * size_of::<usize>();
+        assert!(
+            whole <= run + unkept + words,
+            "{whole} bytes: more than the run's {run}, a view's {unkept} and {words}"
         );
     }
 }
