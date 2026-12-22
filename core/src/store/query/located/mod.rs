@@ -41,6 +41,7 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::schema::TermCode;
 use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
+use keep::{EveryRow, RunKept};
 use run::{LocatedRun, RunTable};
 
 /// Whether [`VortexRdfStore::locate_codes`] answers at all, and a probe
@@ -169,7 +170,9 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
+        if !probe.keeps.is_empty()
+            && run.keep(self, probe, EveryRow::Tested).await? == RunKept::Declined
+        {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -188,7 +191,9 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
+        if !probe.keeps.is_empty()
+            && run.keep(self, probe, EveryRow::Tested).await? == RunKept::Declined
+        {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -213,7 +218,9 @@ impl VortexRdfStore {
         let Some(mut run) = self.probe_run(probe).await? else {
             return Ok(None);
         };
-        if !probe.keeps.is_empty() && !run.keep(self, probe).await? {
+        if !probe.keeps.is_empty()
+            && run.keep(self, probe, EveryRow::Tested).await? == RunKept::Declined
+        {
             return Ok(None);
         }
         observe!(ProbeLocated);
@@ -254,17 +261,19 @@ impl VortexRdfStore {
         for (column, keep) in keeps {
             probe = probe.keep(*column, (*keep).clone());
         }
-        if !run.keep(self, &probe).await? {
-            return Ok(PatternRows::Declined);
-        }
         // A read of every row takes the run only where it lists a set or
         // tests nothing at its rows by row id, neither a keep nor a bound
         // slot, on either backend: testing every row by id costs more than
         // the pass over the run's ids (about 1.6 times, measured in memory
-        // on a 200,000-row run).
-        if limit.is_none()
-            && matches!(run.table, RunTable::Reference { .. })
-            && (!run.keeps.is_empty() || run.checks_by_id())
+        // on a 200,000-row run). The run leaves one with a keep to test
+        // before it sets up the test; one checking a bound slot by row id
+        // is left here.
+        match run.keep(self, &probe, EveryRow::Passed).await? {
+            RunKept::Declined => return Ok(PatternRows::Declined),
+            RunKept::Passed => return Ok(PatternRows::Passed),
+            RunKept::Kept => {}
+        }
+        if limit.is_none() && matches!(run.table, RunTable::Reference { .. }) && run.checks_by_id()
         {
             return Ok(PatternRows::Passed);
         }

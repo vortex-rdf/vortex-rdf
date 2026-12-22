@@ -178,6 +178,65 @@ async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
     }
 }
 
+/// A set on the object that the run weighs and does not list, its code's
+/// rows more than the run's test reads, would be tested at every row of the
+/// run: a read of every row keeps the pass over the run's ids, before the
+/// run's test of the set is set up. `(? p1 ?)` by reference over 40,000
+/// quads, `p1`'s 1,600 rows (a run wide enough to name its pattern) kept to
+/// "object 1", whose 20,000 rows no listing for 1,600 takes. Catches the
+/// run building its test for a read it passes.
+#[tokio::test]
+async fn a_whole_read_the_run_does_not_list_passes_before_its_test() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = modular_quads(40_000, 25, 2);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let p1 = code_of(store, "<http://example.org/p1>").await;
+        let keep = Keep::set([code_of(store, "\"object 1\"").await]);
+        let all = [
+            (QuadColumn::P, Keep::set([p1])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        let want = admitted(&row_list(store).await, &all);
+        assert_eq!(want.len(), 800, "{residency}: half of p1's rows");
+        let view = matched_view(store, None, Some(&iri("p1")), None, None).await;
+        assert!(
+            selection_pending(&view),
+            "{residency}: the run's ids unread"
+        );
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(
+            rec.count(&Event::KeepPending),
+            1,
+            "{residency}: the keep waits"
+        );
+        assert_eq!(kept.size().await.unwrap(), 800, "{residency}: size");
+        let declined = rec.count(&Event::LocatedKeepDeclined);
+        let listed = rec.count_where(|e| matches!(e, Event::LocatedKeepListed(_)));
+        let located = rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_)));
+        assert_eq!(
+            (declined, listed, located),
+            (0, 0, 0),
+            "{residency}: the run takes the keep, lists none, and the read passes"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::LocatedKeepTested(_))),
+            0,
+            "{residency}: before the run's test was set up"
+        );
+        assert_eq!(
+            ids_read(&rec),
+            1_600,
+            "{residency}: the pass read the run's ids once"
+        );
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
 /// A keep on the predicate the view's pattern binds is decided on the run
 /// by the bound code, as a probe's is: `sub` keeps the run's 19,999 rows,
 /// read through it, and `label` none, neither testing a row nor reading
