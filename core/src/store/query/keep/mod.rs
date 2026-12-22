@@ -7,7 +7,7 @@
 //! [`match_pattern`](VortexRdfStore::match_pattern) in either order and reads
 //! through the same paths (`size`, `code_columns_gathered`, `quads`). Keeps
 //! apply after the pattern and never as scan expressions: in memory
-//! (`memory.rs`) as a binary search inside a sorted run or a pass over the
+//! (`memory/`) as a binary search inside a sorted run or a pass over the
 //! column's selected rows, on file (`file.rs`) as the located runs of a sorted
 //! subject column or else one pass over the view's splits, the column read at
 //! the rows the pending filter leaves. A served view's keep stays served,
@@ -357,8 +357,8 @@ impl VortexRdfStore {
     /// found in the whole base and intersected with the ids), else one pass over the
     /// column's selected rows: read in place from a canonical column, else a
     /// piece of a chunk at a time, decoded and compared where the selected
-    /// rows are dense and read row by row through the column's probe where
-    /// they are sparse or few. A match's compare left pending is narrowed by
+    /// rows are dense and read through the column's probe where they are
+    /// sparse or few. A match's compare left pending is narrowed by
     /// that binary search to the rows it admits, and stays pending over them
     /// (compared at once where they fit one piece), as a file view's pending
     /// filter does; any other keep compares it first. On file, a keep on
