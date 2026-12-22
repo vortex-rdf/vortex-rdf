@@ -979,7 +979,7 @@ then a windowed second-key search), integers only. Then:
 | Located run | Row ids |
 |---|---|
 | empty | `IndexResolution::Empty` |
-| ≤ 256 rows (`EAGER_RID_READ_MAX_ROWS`) | **Eager**, via [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L36) |
+| ≤ 256 rows (`EAGER_RID_READ_MAX_ROWS`) | **Eager**, via [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L40) |
 | wider, or unlocated | **Lazy** — a deferred rid-only pushed-down scan |
 
 The match reads these ids whether or not a consumer then needs them (a
@@ -1035,12 +1035,14 @@ component is absent or probe-incompatible.
 **On file:** [`locate_component_run`](../core/src/store/indexes/file.rs#L46)
 binary-searches the value column's chunk probes (an integer probe required;
 every index child is sorted by its keys). A located run's ids are `Lazy`
-([`read_located_rids`](../core/src/store/indexes/rid_reads.rs#L101)): a count
+([`read_located_rids`](../core/src/store/indexes/rid_reads.rs#L118)): a count
 takes the run's width, a window reads only its own rows, and materialized, a
-run ≤ 1,024 rows uses [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L36)
+run ≤ 1,024 rows uses [`rid_point_reads`](../core/src/store/indexes/rid_reads.rs#L40)
 and a wider one a rid-only scan restricted to the range — neither pays filter
-evaluation. Anything the probes decline falls back to
-[`scan_index_row_ids`](../core/src/store/indexes/rid_reads.rs#L67), an eager
+evaluation, and neither sorts the ids: the rows of one value hold them in
+order ([file-format.md §6](file-format.md#6-the-index-children)). Anything
+the probes decline falls back to
+[`scan_index_row_ids`](../core/src/store/indexes/rid_reads.rs#L77), an eager
 pushed-down `val == probe` scan that answers whatever the order.
 
 A bound graph (`?P?G`, `??OG` or `?POG` over a file of several graphs)

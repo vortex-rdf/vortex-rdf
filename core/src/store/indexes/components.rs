@@ -693,11 +693,14 @@ pub(super) enum SortPath {
 }
 
 /// Sort unique row ids ascending, in place: left as they are when already
-/// ascending (a reference run: rows of one value are in row id order), set as
-/// bits of a bitmap over their span and read back in order when the span is
-/// under [`BITMAP_BITS_PER_ID`] bits per id (a copy run, whose ids scatter
-/// over a window of the base), compared otherwise. Returns which.
+/// ascending, set as bits of a bitmap over their span and read back in order
+/// when the span is under [`BITMAP_BITS_PER_ID`] bits per id (a copy run,
+/// whose ids scatter over a window of the base), compared otherwise. Returns
+/// which. A located reference run's ids, which the file holds in row id
+/// order within one value, are taken as read and never come here
+/// ([`read_located_rids`](super::rid_reads::read_located_rids)).
 pub(super) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
+    observe!(RidsSorted(ids.len()));
     if ids.is_sorted() {
         return SortPath::Ascending;
     }

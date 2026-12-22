@@ -97,6 +97,9 @@ pub(crate) enum Event {
     /// A pending selection's ids sorted into base order, this many: a
     /// `LazyRowIds` filling its sorted cache.
     IdsSorted(usize),
+    /// Row ids read off an index sorted into base row order, this many:
+    /// `sort_unique_ids`'s, or a point read's of a run not taken to ascend.
+    RidsSorted(usize),
     /// A typed residual's or a component's probe bound a column: `cached`
     /// when the store's own probe answered.
     ProbeBound { cached: bool },
