@@ -137,7 +137,8 @@ async fn the_listed_keep_view_benches_list() {
 /// A range on the object (parents `n0000` to `n0099`, their 500 children)
 /// is never listed, so a read of every row would test it at every row of
 /// the run: the read keeps the pass over the run's ids, which it reads
-/// once, and the keep still waits with none read.
+/// once, without locating the run or arming its test, and the keep still
+/// waits with none read.
 #[tokio::test]
 async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
     if !locate_enabled() {
@@ -168,6 +169,11 @@ async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
             rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_))),
             0,
             "{residency}: the run declined"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::LocatedKeepTested(_))),
+            0,
+            "{residency}: before its test was armed"
         );
     }
 }

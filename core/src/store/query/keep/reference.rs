@@ -28,7 +28,7 @@ use crate::observe::observe;
 use crate::store::Backend;
 use crate::store::VortexRdfStore;
 use crate::store::layouts::OwnedQuadPattern;
-use crate::store::query::located::{PatternRows, locate_enabled};
+use crate::store::query::located::{PatternRows, every_row_tested, locate_enabled};
 #[cfg(feature = "file-io")]
 use crate::store::query::planner::{Question, decide};
 use crate::store::view::selection::ViewSelection;
@@ -103,10 +103,11 @@ impl VortexRdfStore {
     /// the base in base order ([`located_view`](Self::located_view)). `None`
     /// for any other view ([`run_pattern`](Self::run_pattern)), for a
     /// small file run whose ids are read
-    /// ([`passes_read_ids`](Self::passes_read_ids)), or where the run
-    /// declines, for the caller's pass. A decline that holds for any read
-    /// is recorded on `pending`, so no later read of the view or its clones
-    /// asks the run again.
+    /// ([`passes_read_ids`](Self::passes_read_ids)), for a read of every row
+    /// whose keeps the run would each test at every row
+    /// ([`every_row_tested`]), or where the run declines, for the caller's
+    /// pass. A decline that holds for any read is recorded on `pending`, so
+    /// no later read of the view or its clones asks the run again.
     pub(super) async fn pattern_kept(
         &self,
         pending: &PendingKeeps,
@@ -116,6 +117,15 @@ impl VortexRdfStore {
             return Ok(None);
         };
         if pending.run_declined() || self.passes_read_ids()? {
+            return Ok(None);
+        }
+        // A read of every row its run would test at every row passes, its
+        // codes and run never looked up.
+        let mut bound = [false; 4];
+        for term in pattern.as_pattern().bound_roles() {
+            bound[term.role().index()] = true;
+        }
+        if reach == usize::MAX && every_row_tested(bound, &pending.passes()) {
             return Ok(None);
         }
         let Some(pins) = self.pattern_pins(pattern.as_pattern()).await? else {

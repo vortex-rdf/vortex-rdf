@@ -52,6 +52,27 @@ pub fn locate_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VORTEX_RDF_LOCATE").as_deref() != Ok("0"))
 }
 
+/// Whether a read of every row of a reference run, of a pattern binding
+/// the slots `bound`, would test each of `keeps` at the run's rows, and so
+/// pass over the run's ids
+/// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)): no
+/// keep on a bound slot, which its code decides, nor a set on `p` or `o`,
+/// which the run may list from that slot's own index
+/// ([`LocatedRun::keep`]); a reference run searches no slot. Decided
+/// before the pattern's codes or its run are looked up.
+pub(in crate::store::query) fn every_row_tested(
+    bound: [bool; 4],
+    keeps: &[(QuadColumn, &Keep)],
+) -> bool {
+    !keeps.is_empty()
+        && keeps.iter().all(|(column, keep)| {
+            let slot = column.index();
+            let listed = matches!(keep, Keep::Set(_))
+                && plan::REFERENCES.iter().any(|&(_, key)| key == slot);
+            !bound[slot] && !keep.is_empty() && !listed
+        })
+}
+
 /// What the located run of a pattern answers for a read of keeps
 /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
 #[derive(Debug, PartialEq, Eq)]
@@ -316,7 +337,7 @@ pub(crate) use plan::LocatedTables;
 
 #[cfg(test)]
 mod tests {
-    use super::{PatternRows, locate_enabled};
+    use super::{PatternRows, every_row_tested, locate_enabled};
     use crate::store::indexes::IndexType;
     use crate::store::query::keep::Keep;
     use crate::store::schema::QuadColumn;
@@ -352,5 +373,55 @@ mod tests {
             panic!("the window walks the run");
         };
         assert_eq!(rows.len(), 64, "the window's rows");
+    }
+
+    /// The rule a view's whole read declines by before its run is located
+    /// agrees with the run: where it holds, the run's whole read is passed
+    /// too, and it fails for a keep the run lists or decides by its code.
+    /// `(? p1 ? ?)` by reference over 20,000 quads, `p1`'s 4,000 rows, kept
+    /// to a range or a set on each slot. Catches a rule passing a read the
+    /// run would answer, as after the run learns to list another keep.
+    #[tokio::test]
+    async fn a_whole_read_declined_early_is_one_its_run_passes() {
+        if !locate_enabled() {
+            return;
+        }
+        let quads = modular_quads(20_000, 5, 7);
+        let indexes = vec![IndexType::SecondaryByReference];
+        let store = built_store(quads, LayoutStrategy::Dictionary, indexes).await;
+        let dict = store.dict_reader().unwrap();
+        let p1 = dict.encode("<http://example.org/p1>").await.unwrap();
+        let o1 = dict.encode("\"object 1\"").await.unwrap().unwrap();
+        let s7 = dict
+            .encode("<http://example.org/s07>")
+            .await
+            .unwrap()
+            .unwrap();
+        let pattern = CodePattern::new(None, p1, None, None);
+        let bound = [false, true, false, false];
+        let cases = [
+            (QuadColumn::O, Keep::range(o1..o1 + 1), true),
+            (QuadColumn::S, Keep::set([s7]), true),
+            (QuadColumn::G, Keep::range(0..1), true),
+            (QuadColumn::O, Keep::set([o1]), false),
+            (QuadColumn::P, Keep::set(p1), false),
+        ];
+        for (column, keep, tested) in &cases {
+            let keeps = [(*column, keep)];
+            assert_eq!(every_row_tested(bound, &keeps), *tested, "{column:?}");
+            let every = store.located_pattern_rows(pattern, &keeps, usize::MAX);
+            let every = every.await.unwrap();
+            if *tested {
+                assert_ne!(
+                    std::mem::discriminant(&every),
+                    std::mem::discriminant(&PatternRows::Kept(Vec::new())),
+                    "{column:?}: the run passes too"
+                );
+            }
+        }
+        let listed = (QuadColumn::O, &cases[3].1);
+        let ranged = (QuadColumn::O, &cases[0].1);
+        assert!(!every_row_tested(bound, &[ranged, listed]), "a listed set");
+        assert!(!every_row_tested(bound, &[]), "no keep");
     }
 }

@@ -138,9 +138,9 @@ copy | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs 
 copy | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | file | probes: LocatedRowsRead pass, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead pass, ServedLocate lookup | known difference: paths
 reference | ?p?? o-set of 3 | memory | probes, views: Listing lookup, RunLength pass; probe match: nothing | known difference: paths
 reference | ?p?? o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match: FilePoints pass; views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
-reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | probes, views: RunLength lookup; probe match: nothing | known difference: paths
-reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | file | probes, views: FilePoints pass, RunLength lookup; probe match: FilePoints pass | known difference: paths
-reference | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | memory | probes: MemorySearch pass, RunDecline lookup, RunLength pass; probe match: MemorySearch pass; views: MemorySearch pass, RunDecline lookup, RunLength pass, ServedLocate pass | known difference: paths
+reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | probes, view window: RunLength lookup; probe match, view count: nothing | known difference: paths
+reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | file | probes, view window: FilePoints pass, RunLength lookup; probe match, view count: FilePoints pass | known difference: paths
+reference | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | memory | probes: MemorySearch pass, RunDecline lookup, RunLength pass; probe match: MemorySearch pass; view count: MemorySearch pass, ServedLocate pass; view window: MemorySearch pass, RunDecline lookup, RunLength pass, ServedLocate pass | known difference: paths
 reference | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | file | probes: FileLocate lookup, RunDecline lookup, RunLength pass; probe match: FileLocate lookup; views: FileLocate lookup, ServedLocate pass | known difference: paths
 reference | ?p?? p-set of its own predicate | memory | all: nothing
 reference | ?p?? p-set of its own predicate | file | probes: nothing; probe match, views: FilePoints pass | known difference: pinned
@@ -174,7 +174,7 @@ reference | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | memory
 reference | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: RunDecline lookup, RunLength pass; probe match, views: nothing | known difference: paths
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | all: MemorySearch lookup
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
-reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | probes, views: RunLength pass; probe match: nothing | known difference: paths
+reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | probes, view window: RunLength pass; probe match, view count: nothing | known difference: paths
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: RunLength pass; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints lookup
