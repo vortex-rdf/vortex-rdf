@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 /// The sorted tables whose key prefix a pattern's bound slots may be: the
 /// quad table and the copy indexes, each with its key order as
 /// `(s, p, o, g)` positions.
-const TABLES: [(StoreTable, [usize; 4]); 3] = [
+pub(super) const TABLES: [(StoreTable, [usize; 4]); 3] = [
     (StoreTable::Quads, [0, 1, 2, 3]),
     (StoreTable::Posg, [1, 2, 0, 3]),
     (StoreTable::Ospg, [2, 0, 1, 3]),
@@ -49,6 +49,9 @@ pub(super) fn sorted_slot(table: StoreTable, codes: &[Option<TermCode>; 4]) -> O
 pub(crate) struct LocatedTables {
     /// Per sorted table ([`TABLES`]), its `(s, p, o, g)` columns.
     sorted: [OnceLock<Option<Columns>>; 3],
+    /// Per sorted table, a copy index's `rid` (the quad-table row of each of
+    /// its rows), `None` for the quad table.
+    copy_rids: [OnceLock<Option<Column>>; 3],
     /// Per reference index ([`REFERENCES`]), its `(val, rid)`.
     references: [OnceLock<Option<[Column; 2]>>; 2],
     /// Per reference index, its child's `g` (each row's graph), `None` for a
@@ -93,13 +96,25 @@ impl<'a> Tables<'a> {
 
     /// The `(s, p, o, g)` columns of sorted table `table` (a [`TABLES`]
     /// index).
-    fn sorted(&self, table: usize) -> Option<&'a Columns> {
+    pub(super) fn sorted(&self, table: usize) -> Option<&'a Columns> {
         let cache: &'a LocatedTables = self.cache;
         cache.sorted[table]
             .get_or_init(|| {
                 let column = |name| self.base.column(TABLES[table].0, name);
                 let [s, p, o, g] = PRIMARY_COLUMNS;
                 Some([column(s)?, column(p)?, column(o)?, column(g)?])
+            })
+            .as_ref()
+    }
+
+    /// The `rid` of sorted table `table` (a [`TABLES`] index), a copy
+    /// index's quad-table row of each of its rows: `None` for the quad table.
+    pub(super) fn sorted_rid(&self, table: usize) -> Option<&'a Column> {
+        let cache: &'a LocatedTables = self.cache;
+        cache.copy_rids[table]
+            .get_or_init(|| match TABLES[table].0 {
+                StoreTable::Quads => None,
+                copy => self.base.column(copy, "rid"),
             })
             .as_ref()
     }
@@ -119,7 +134,7 @@ impl<'a> Tables<'a> {
     }
 
     /// Reference index `index`'s own `g`, where its child holds one.
-    fn reference_graph(&self, index: usize) -> Option<&'a Column> {
+    pub(super) fn reference_graph(&self, index: usize) -> Option<&'a Column> {
         let cache: &'a LocatedTables = self.cache;
         cache.reference_graphs[index]
             .get_or_init(|| {

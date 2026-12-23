@@ -4,9 +4,10 @@
 //! A slot the pattern binds holds one code over the run, which the keep
 //! admits or not; the slot the run sorts, the key after its bound prefix,
 //! is searched for the keep's span, which a range, or a set of one code,
-//! fills; a set on the other reference slot of a reference run is read from
-//! its codes' own runs where those cost less than the test, which a window
-//! ends at its last row ([`listed`](LocatedRun::listed)), or by a window
+//! fills; a set on `p` or `o` that the run neither binds nor sorts is read
+//! from its codes' own runs in that slot's own index where those cost less
+//! than the test, which a window ends at its last row
+//! ([`listed`](LocatedRun::listed)), or, on a reference run, by a window
 //! from where its test has cost more ([`relisted`](LocatedRun::relisted));
 //! any other keep is tested on the run's rows as its blocks are read, after
 //! the run's checks by row id ([`kept`](LocatedRun::kept)), where the zone
@@ -154,13 +155,13 @@ impl LocatedRun {
     /// ([`declines`](Self::declines)), its read of a gap run's view weighed
     /// ([`still_declines`](Self::still_declines)), or longer than a checked
     /// run is read row by row ([`gap_rows`]): decided before any listing,
-    /// by the store and the probe alone, never by its window. A reference
-    /// run that answers turns a set on its other reference slot into the
-    /// rows its codes list in `store`'s index of that slot
+    /// by the store and the probe alone, never by its window. A run that
+    /// answers turns a set on `p` or `o` it neither binds nor sorts into the
+    /// rows its codes list in `store`'s own index of that slot
     /// ([`listed`](Self::listed)), where they cost less than the test of
     /// the rows the probe's window reaches (all of them without a limit,
-    /// none for a window taking no row), or leaves one a window passes up
-    /// for the window to list once its test costs more
+    /// none for a window taking no row), or, a reference run, leaves one a
+    /// window passes up for the window to list once its test costs more
     /// ([`relisted`](Self::relisted)). Every other keep is left to test on
     /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
     /// statistics, asked when a read first needs them, deciding the run's
@@ -201,17 +202,16 @@ impl LocatedRun {
             gap_rows: gap_rows(),
         })
         .is_lookup()
-            || (self.declines(&tested, exact) && self.still_declines(&tested, view).await?)
+            || (self.declines(&tested, exact) && self.still_declines(&tested, view.clone()).await?)
         {
             observe!(LocatedKeepDeclined);
             return Ok(RunKept::Declined);
         }
-        // A reference run lists one set at most, and is then no reference
-        // run; no other run lists one, nor asks. A window taking no row
-        // reads none of the run, which no listing beats.
-        if matches!(self.table, RunTable::Reference { .. })
-            && probe.limit != Some(0)
-            && let Some(at) = self.listed(store, &tested, probe.reach()).await?
+        // A run lists one set at most, and is then a listed run. A window
+        // taking no row reads none of the run, which no listing beats.
+        let narrowed = self.positions() != view;
+        if probe.limit != Some(0)
+            && let Some(at) = self.listed(store, &tested, probe.reach(), narrowed).await?
         {
             tested.remove(at);
         }
