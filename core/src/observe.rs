@@ -249,9 +249,10 @@ pub(crate) enum Event {
     /// one only a pass over its rows answers, or one on `p`, `o` or `g` of
     /// a by-reference view, its run's ids unread.
     KeepPending,
-    /// A served view's search that finds the kept rows in order, left
-    /// waiting on the view for its read, which may stop it at its reach.
-    SearchWaiting,
+    /// A served view's lookup that finds the kept rows in order (a search
+    /// of its run, or a location of its subjects in the base), left waiting
+    /// on the view for its read, which may stop it at its reach.
+    LookupWaiting,
     /// A read ran this many keeps waiting on a view over its every row, the
     /// view's run, cached for the view and its clones: on a by-reference
     /// view, through its pattern's located run where that run answers,

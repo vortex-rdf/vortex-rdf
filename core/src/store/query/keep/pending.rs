@@ -4,10 +4,12 @@
 //! (`keep_without_pass`) still runs at once, on the view without its waiting
 //! keeps, and the view it returns carries them on; a served view's subject
 //! set behind a waiting keep waits too, since one located in the base comes
-//! back in base order. So does a served view's search of enough codes that
+//! back in base order. So does a served view's lookup of enough codes that
 //! finds the kept rows in order, the first first, called with no keep
-//! waiting (`served_search_waits`): its own read may stop it; any keep after
-//! it runs it first, as it ran when called. A read runs the waiting keeps
+//! waiting (`served_lookup_waits`): a search of its run, or a location of
+//! its subjects in the base, whose kept view reads off the base in base
+//! order; its own read may stop it; any keep after it runs it first, as it
+//! ran when called. A read runs the waiting keeps
 //! first ([`resolved`]): over every row, once for the view and its clones,
 //! which share the run in their [`PendingKeeps`]; a window or capped count,
 //! only as far as it reaches ([`pending_reaching`]). Every view a read
@@ -51,14 +53,14 @@ pub(in crate::store) struct PendingKeeps {
 
 impl PendingKeeps {
     /// The keeps only a pass answers, by reference, in the order they were
-    /// called. A search waits only on a served view, with no keep before it,
+    /// called. A lookup waits only on a served view, with no keep before it,
     /// and a keep after it runs it first ([`keep`](VortexRdfStore::keep)), so
     /// the keeps asked for, a later keep's or a by-reference view's, are
     /// passes.
     pub(super) fn passes(&self) -> Vec<(QuadColumn, &Keep)> {
         match &self.waiting {
             Waiting::Passes(keeps) => keeps.iter().map(|(column, keep)| (*column, keep)).collect(),
-            Waiting::Search(_) => unreachable!("a keep runs the search waiting on its view first"),
+            Waiting::Lookup(_) => unreachable!("a keep runs the lookup waiting on its view first"),
         }
     }
 
@@ -80,10 +82,11 @@ enum Waiting {
     /// Keeps only a pass over the view's rows answers, in the order they
     /// were called, each over the previous one's rows.
     Passes(Vec<(QuadColumn, Keep)>),
-    /// A served view's keep a search answers, finding the kept rows in
-    /// order, the first first (`served_search_waits`): a window or capped
-    /// count stops it once it has found the rows it reaches.
-    Search((QuadColumn, Keep)),
+    /// A served view's keep a lookup answers, a search or a location,
+    /// finding the kept rows in order, the first first
+    /// (`served_lookup_waits`): a window or capped count stops it once it
+    /// has found the rows it reaches.
+    Lookup((QuadColumn, Keep)),
 }
 
 impl VortexRdfStore {
@@ -134,38 +137,64 @@ impl VortexRdfStore {
         self.with_waiting(Waiting::Passes(keeps))
     }
 
-    /// This view, which no keep waits on, with the search of `column` for
-    /// `keep` waiting for its read (`served_search_waits`).
-    pub(super) fn with_waiting_search(&self, column: QuadColumn, keep: &Keep) -> Self {
-        observe!(SearchWaiting);
-        self.with_waiting(Waiting::Search((column, keep.clone())))
+    /// This view, which no keep waits on, with the lookup of `column` for
+    /// `keep` waiting for its read (`served_lookup_waits`).
+    pub(super) fn with_waiting_lookup(&self, column: QuadColumn, keep: &Keep) -> Self {
+        observe!(LookupWaiting);
+        self.with_waiting(Waiting::Lookup((column, keep.clone())))
     }
 
-    /// Whether a search waits on this view.
-    pub(super) fn has_waiting_search(&self) -> bool {
+    /// Whether a lookup waits on this view.
+    pub(super) fn has_waiting_lookup(&self) -> bool {
         self.pending_keeps
             .as_deref()
-            .is_some_and(|pending| matches!(pending.waiting, Waiting::Search(_)))
+            .is_some_and(|pending| matches!(pending.waiting, Waiting::Lookup(_)))
     }
 
-    /// The search of `column` for `keep` that waits on this view, run on the
+    /// Whether the lookup waiting on this view locates subjects in the base
+    /// ([`served_lookup_locates`](VortexRdfStore::served_lookup_locates)):
+    /// the view a read runs it to is a view on the base, read in base order
+    /// and served by no index, as when it runs when called.
+    pub(in crate::store) fn waits_to_locate(&self) -> bool {
+        match self.pending_keeps.as_deref() {
+            Some(PendingKeeps {
+                waiting: Waiting::Lookup((column, _)),
+                ..
+            }) => self.served_lookup_locates(*column),
+            _ => false,
+        }
+    }
+
+    /// The lookup of `column` for `keep` that waits on this view, run on the
     /// view beneath it as [`keep`](VortexRdfStore::keep) would have run it
     /// when called, found as far as the code whose rows bring them to
-    /// `reach` (`usize::MAX`: every code).
-    async fn run_waiting_search(
+    /// `reach` (`usize::MAX`: every code), and whether the view it leaves
+    /// holds every kept row. A lookup waits only where it may answer,
+    /// weighed against the most rows the view may hold, but may still
+    /// decline when it runs (weighed against the rows the view holds, or at
+    /// a file chunk its searches cross that has no probe): the pass answers
+    /// then, the lookup not tried again. A search's pass stops once it has
+    /// kept `reach` rows, in the index's order; a location's passes every
+    /// row, its kept rows read off the base, in base order, as the view's
+    /// statistics gave them before the read: every kept row.
+    async fn run_waiting_lookup(
         &self,
         column: QuadColumn,
         keep: &Keep,
         reach: usize,
-    ) -> Result<Self> {
-        match self
+    ) -> Result<(Self, bool)> {
+        if let Some(found) = self
             .served_keep_without_pass(column, keep, true, reach)
             .await?
         {
-            Some(found) => Ok(found),
-            // A search waits only where it answers (`served_search_waits`).
-            None => Box::pin(self.keep_reaching(&[(column, keep.clone())], reach)).await,
+            return Ok((found, false));
         }
+        let passes = [(column, keep)];
+        if self.served_lookup_locates(column) {
+            let passed = Box::pin(self.passed(&passes, usize::MAX)).await?;
+            return Ok((passed.served_on_base().await?, true));
+        }
+        Ok((Box::pin(self.passed(&passes, reach)).await?, false))
     }
 
     /// `kept`, a narrowing of this view's rows before its waiting keeps, with
@@ -209,16 +238,17 @@ impl VortexRdfStore {
     /// would test every keep at every row, the lookups its keeps allow,
     /// which `keep` left waiting with them, then a pass
     /// ([`keep_reaching`](Self::keep_reaching)). A served view's waiting
-    /// search stops at the code whose rows bring them to `reach`, that
+    /// lookup stops at the code whose rows bring them to `reach`, that
     /// code's rows past it kept too. Any other view's are one pass over its
     /// rows before the keeps, in their order (base order, or a served view's
     /// index's order), that stops once `reach` are kept
-    /// ([`passed`](Self::passed)). A walk, pass or waiting search that keeps
-    /// fewer went through every row, and a by-reference view's lookups,
-    /// which stop at no reach, kept every row where they keep more, so their
-    /// rows are the keeps' run: it is cached for the view and its clones, as
-    /// a read that runs them whole caches theirs. The empty view for no row,
-    /// which reads nothing.
+    /// ([`passed`](Self::passed)). A walk, pass or waiting lookup that keeps
+    /// fewer went through every row, as does a declined location's pass,
+    /// which keeps every row, and a by-reference view's lookups, which stop
+    /// at no reach, kept every row where they keep more, so their rows are
+    /// the keeps' run: it is cached for the view and its
+    /// clones, as a read that runs them whole caches theirs. The empty view
+    /// for no row, which reads nothing.
     pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
         let unkept = self.without_pending_keeps();
         let Some(pending) = &self.pending_keeps else {
@@ -230,7 +260,7 @@ impl VortexRdfStore {
         // The pass, every view's but a by-reference one's, runs inline: a
         // read's future then holds the pass, the view it reads and a few
         // words. A by-reference view's walk of its pattern's run and its
-        // lookups, and a served view's waiting search, rarer than the pass
+        // lookups, and a served view's waiting lookup, rarer than the pass
         // and as large or larger, are boxed, so none sets the size of every
         // read's future.
         let (reached, whole) = match &pending.waiting {
@@ -254,15 +284,17 @@ impl VortexRdfStore {
                     .is_some_and(|rows| rows != reach);
                 (reached, whole)
             }
-            Waiting::Search((column, keep)) => {
-                let reached = Box::pin(unkept.run_waiting_search(*column, keep, reach)).await?;
-                // Fewer kept rows than the read reached for: it searched
-                // every code. More are the rows of the code that brought them
-                // to `reach`, past it.
-                let whole = reached
-                    .quads
-                    .selection_count()?
-                    .is_some_and(|rows| rows < reach);
+            Waiting::Lookup((column, keep)) => {
+                let (reached, whole) =
+                    Box::pin(unkept.run_waiting_lookup(*column, keep, reach)).await?;
+                // Every kept row, or fewer than the read reached for: it went
+                // through every code. More are the rows of the code that
+                // brought them to `reach`, past it.
+                let whole = whole
+                    || reached
+                        .quads
+                        .selection_count()?
+                        .is_some_and(|rows| rows < reach);
                 (reached, whole)
             }
         };
@@ -308,7 +340,7 @@ impl VortexRdfStore {
     /// the capped count of the kept view's first `limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops once it has kept
-    /// `limit`, a waiting search at the code whose rows bring them there, and
+    /// `limit`, a waiting lookup at the code whose rows bring them there, and
     /// the count of lookups that keep more stops there too.
     pub(in crate::store) async fn pending_count_capped(
         &self,
@@ -349,11 +381,13 @@ impl VortexRdfStore {
                 }
                 unkept.keep_many_now(keeps).await
             }
-            Waiting::Search((column, keep)) => {
+            Waiting::Lookup((column, keep)) => {
                 observe!(PendingKeepsRun(1));
-                // Boxed for the same reason: only a served view's search
+                // Boxed for the same reason: only a served view's lookup
                 // waits.
-                Box::pin(unkept.run_waiting_search(*column, keep, usize::MAX)).await
+                let (run, _) =
+                    Box::pin(unkept.run_waiting_lookup(*column, keep, usize::MAX)).await?;
+                Ok(run)
             }
         }
     }

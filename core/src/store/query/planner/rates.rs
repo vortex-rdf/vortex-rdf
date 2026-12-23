@@ -20,11 +20,12 @@ pub(super) const SEARCHED_CODE_ROWS: usize = 128;
 /// searches of the subject-sorted base for it and each column the view pins
 /// next in base order, its rows then read off the base as a view in base
 /// order (a column pinned past those read at the rows, weighed apart:
-/// [`CHECKED_ROW_ROWS`]). On BSBM-10K's `index:posg` runs of `rdfs:label`
-/// (21,153 rows, one a subject) and `bsbm:productFeature` (212,342, about 21
-/// a subject), a subject cost 27 to 33 rows of the pass in memory and 49 to
-/// 122 on file, the most on the label run.
-pub(super) const LOCATED_CODE_ROWS: usize = 256;
+/// [`CHECKED_ROW_ROWS`]). Over sets of 128 to 4,096 subjects counted, a
+/// subject cost 58 to 84 rows of the pass on BSBM-10K's `index:posg` run of
+/// `bsbm:productFeature` (212,342 rows, about 21 a subject) and 86 to 112
+/// on a generated store's run of 31,776, in memory and on file, and up to
+/// 148 on a by-reference index's runs.
+pub(super) const LOCATED_CODE_ROWS: usize = 128;
 
 /// What one row of a located subject's run costs checked, in rows of the
 /// pass: the codes the view pins past the base's prefix (a bound graph)

@@ -35,6 +35,21 @@ use crate::zone_stats::zone_map::eq_on_bounds;
 /// one, by the column's `(s, p, o, g)` position.
 pub(in crate::store::query) type Pins = [Option<TermCode>; 4];
 
+/// The columns `pins` pins past the base's prefix behind the subject, each
+/// beside its code: those after the first of the predicate, object and
+/// graph it leaves free (the graph of `?p?g`, past its free object). A
+/// location reads them at its runs' rows, which may leave some of those
+/// rows out, so only without them do the runs hold the view's rows alone,
+/// the first subjects' first ([`Backend::located_subjects`]).
+pub(in crate::store::query) fn pinned_past_prefix(
+    pins: &Pins,
+) -> impl Iterator<Item = (QuadColumn, TermCode)> + '_ {
+    [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+        .into_iter()
+        .skip_while(|column| pins[column.index()].is_some())
+        .filter_map(|column| pins[column.index()].map(|code| (column, code)))
+}
+
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a subject set of a view whose run's ids are
     /// pending with no plan to read them through (a by-reference index's
@@ -124,7 +139,21 @@ impl VortexRdfStore {
         if rows.is_empty() {
             return self.empty_view();
         }
-        let selection = ViewSelection::Exact(RowSelection::from_ids(Buffer::from(rows)));
+        self.on_base_rows(RowSelection::from_ids(Buffer::from(rows)))
+    }
+
+    /// This served view's rows as a view on the base, read in base order:
+    /// their ids, read off the index and sorted, as the exact selection a
+    /// location of the same rows leaves ([`located_view`](Self::located_view)).
+    pub(in crate::store::query) async fn served_on_base(&self) -> Result<Self> {
+        let rows = self.quads.materialized_selection().await?;
+        Ok(self.on_base_rows(rows))
+    }
+
+    /// The view on the base over `rows`, every one passing the view's terms:
+    /// a file's filter resolved, its pinned codes kept for the reads by id.
+    fn on_base_rows(&self, rows: RowSelection) -> Self {
+        let selection = ViewSelection::Exact(rows);
         self.derived(self.quads.with_selection(selection).with_filter_resolved())
     }
 }
@@ -150,13 +179,11 @@ impl Backend {
         view_rows: usize,
         reach: usize,
     ) -> Result<Option<Vec<u64>>> {
-        let pinned = |column: QuadColumn| pins[column.index()];
-        let (columns, past): (Vec<QuadColumn>, Vec<TermCode>) =
-            [QuadColumn::P, QuadColumn::O, QuadColumn::G]
-                .into_iter()
-                .skip_while(|&column| pinned(column).is_some())
-                .filter_map(|column| pinned(column).map(|code| (column, code)))
-                .unzip();
+        #[cfg(test)]
+        if crate::store::test_hooks::forced_location_declines() == Some(true) {
+            return Ok(None);
+        }
+        let (columns, past): (Vec<QuadColumn>, Vec<TermCode>) = pinned_past_prefix(pins).unzip();
         // Behind no column pinned past the prefix every row of a run is the
         // view's, so the runs may stop at the reach; a column pinned past it
         // is checked at the runs' rows, which may leave some out.
@@ -212,18 +239,7 @@ impl Backend {
         codes: &[TermCode],
         reach: usize,
     ) -> Result<Option<Vec<Range<u64>>>> {
-        if !self.sorted_by_subject() {
-            return Ok(None);
-        }
-        let Some(subjects) = self.sorted_column(QuadColumn::S) else {
-            return Ok(None);
-        };
-        let Some(behind) = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
-            .into_iter()
-            .map_while(|column| pins[column.index()].map(|code| (column, code)))
-            .map(|(column, code)| Some((self.sorted_column(column)?, code)))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some((subjects, behind)) = self.subject_columns(pins) else {
             return Ok(None);
         };
         let mut runs = Vec::new();
@@ -250,6 +266,35 @@ impl Backend {
             }
         }
         Ok(Some(runs))
+    }
+
+    /// Whether a location of subjects in the base may answer behind `pins`,
+    /// as far as is known before it runs ([`subject_columns`]): on file a
+    /// chunk without a probe is found only once a search crosses it.
+    ///
+    /// [`subject_columns`]: Self::subject_columns
+    pub(in crate::store::query) fn may_locate_subjects(&self, pins: &Pins) -> bool {
+        self.subject_columns(pins).is_some()
+    }
+
+    /// The base's columns a location of subjects searches: its subjects,
+    /// and each column `pins` pins behind them in base order, beside its
+    /// code. `None` where no subject is located: a base not sorted by
+    /// subject, or a column without probes.
+    fn subject_columns(
+        &self,
+        pins: &Pins,
+    ) -> Option<(SortedColumn<'_>, Vec<(SortedColumn<'_>, TermCode)>)> {
+        if !self.sorted_by_subject() {
+            return None;
+        }
+        let subjects = self.sorted_column(QuadColumn::S)?;
+        let behind = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+            .into_iter()
+            .map_while(|column| pins[column.index()].map(|code| (column, code)))
+            .map(|(column, code)| Some((self.sorted_column(column)?, code)))
+            .collect::<Option<Vec<_>>>()?;
+        Some((subjects, behind))
     }
 
     /// Whether the base's rows are sorted by subject, then by predicate,
