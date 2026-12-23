@@ -267,7 +267,7 @@ impl ColumnZones {
     }
 
     /// Each zone's recorded `(code, rows)` pairs, `None` without them.
-    #[cfg(any(test, feature = "file-io"))]
+    #[cfg(feature = "file-io")]
     pub(crate) fn recorded(&self) -> Option<&RecordedZones> {
         self.recorded.as_ref()
     }

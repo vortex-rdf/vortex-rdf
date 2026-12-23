@@ -17,7 +17,7 @@ use vortex_buffer::Buffer;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 
 use super::COL_RID;
-use super::components::{check_addressable, run_order_row_ids, sort_unique_ids, sorted_row_ids};
+use super::row_ids::{check_addressable, run_order_row_ids, sort_unique_ids, sorted_row_ids};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;

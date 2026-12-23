@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 #[cfg(test)]
 use crate::store::query::planner::{Pick, Question};
-#[cfg(all(test, feature = "file-io"))]
+#[cfg(test)]
 use crate::store::scan::read_plan::MaskedRead;
 
 /// One point a test watches, reached.
@@ -352,7 +352,6 @@ pub(crate) enum Event {
     /// An `ExactRead` chosen.
     ExactRead,
     /// A read of a filter's kept rows, of this kind.
-    #[cfg(feature = "file-io")]
     MaskedRead(MaskedRead),
     /// A filter evaluated over one split.
     SplitEvaluated,

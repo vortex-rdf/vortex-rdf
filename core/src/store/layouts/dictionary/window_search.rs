@@ -146,7 +146,7 @@ impl SearchSamples {
 
     /// The most the samples of a window of `rows` terms take: their slots
     /// and their room. A window cache charges it with the window.
-    #[cfg(any(test, feature = "file-io"))]
+    #[cfg(feature = "file-io")]
     pub(super) fn reserve(rows: usize) -> usize {
         Self::count(rows) * (size_of::<OnceLock<Box<[u8]>>>() + SAMPLE_ROOM)
     }

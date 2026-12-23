@@ -264,7 +264,6 @@ mod tests {
 
     /// A pass reads each run of the parts between skipped ones at once,
     /// each skipped part alone.
-    #[cfg(feature = "file-io")]
     #[test]
     fn skipped_parts_separate_the_reads() {
         let parts = vec![
