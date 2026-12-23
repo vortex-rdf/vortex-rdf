@@ -27,9 +27,9 @@
 //!    covers is then tested once, when called, and the kept rows read off
 //!    the base, in base order, as every other read of the keep reads them.
 //!    Behind one every read searches every subject and gives up alike: it
-//!    passes (5). A narrowed view (a window,
-//!    partition, keep or chained match) passes (5), since the rows it covers
-//!    are a part of the run the base does not know.
+//!    passes (5). A narrowed view (a window, partition, keep or chained
+//!    match) passes (5), since the rows it covers are a part of the run the
+//!    base does not know.
 //! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
 //!    `??og`, whose graph is pinned past both), is listed from its own
 //!    index for a set kept of the view's whole run while no keep of 5 waits
@@ -111,10 +111,10 @@ impl VortexRdfStore {
     /// ([`served_keep_without_pass`](Self::served_keep_without_pass)), else
     /// a pass testing every row the view covers. Each keeps the view
     /// served, its rows in the index's order on the plan, row ids unsorted,
-    /// but the location, which keeps them as a view on the base, in base
-    /// order. None kept is the empty view. `None` for a view no plan serves,
-    /// or an in-memory one whose column no probe of its component reads: an
-    /// in-memory pass reads the column through it.
+    /// but the location and the listing, which keep them as a view on the
+    /// base, in base order. None kept is the empty view. `None` for a view
+    /// no plan serves, or an in-memory one whose column no probe of its
+    /// component reads: an in-memory pass reads the column through it.
     pub(in crate::store::query) async fn served_keep(
         &self,
         column: QuadColumn,
@@ -156,17 +156,19 @@ impl VortexRdfStore {
             .map(Some)
     }
 
-    /// The keep of a served view a lookup answers, run when called (see
-    /// the module docs): the pinned code, a search of the view's run, or,
-    /// with `locate`, a location of the kept subjects in the base. Whether
-    /// a lookup may answer is weighed first against the most rows the view
-    /// may hold, so a keep only the pass answers finds none of its rows: an
-    /// unlocated run stays unlocated, and a pending graph check pending.
-    /// `locate` is false behind a keep that waits: run as called, that
-    /// keep's pass narrows the view first, and a narrowed view's subject
-    /// set is passed, its rows in the index's order. A search of a range of
-    /// the index, and a location behind no column pinned past the base's
-    /// prefix, find the kept rows in order: they stop once they hold
+    /// The keep of a served view a lookup answers, run when called (see the
+    /// module docs): the pinned code, a search of the view's run, or, with
+    /// `locate`, a set on `p` or `o` behind the run's key listed from that
+    /// slot's own index ([`view_listing`](Self::view_listing)) or a location
+    /// of the kept subjects in the base, either kept as a view on the base.
+    /// Whether a lookup may answer is weighed first against the most rows the
+    /// view may hold, so a keep only the pass answers finds none of its rows:
+    /// an unlocated run stays unlocated, and a pending graph check pending.
+    /// `locate` is false behind a keep that waits: run as called, that keep's
+    /// pass narrows the view first, and a narrowed view's subject set, or set
+    /// on `p` or `o`, is passed, its rows in the index's order. A search of a
+    /// range of the index, and a location behind no column pinned past the
+    /// base's prefix, find the kept rows in order: they stop once they hold
     /// `reach` (`usize::MAX`: every row), the kept view then holding the
     /// first rows of the whole keep. The kept view comes with whether it
     /// holds every kept row whatever `reach`: a pinned code's, a listing's,

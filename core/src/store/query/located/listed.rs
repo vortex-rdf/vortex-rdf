@@ -50,6 +50,8 @@ pub(in crate::store::query) struct ViewListing {
     listing: Listing,
     /// The rows of the view whose pass the listing is weighed against.
     view_rows: usize,
+    /// Whether that pass is a served view's.
+    served: bool,
 }
 
 impl VortexRdfStore {
@@ -61,9 +63,11 @@ impl VortexRdfStore {
     /// unboxed, so a keep the planner passes up costs no listing's future,
     /// and again after each search ([`ViewListing::rows`]). Every row listed
     /// lies in the span; those of a pinned slot the index leaves unchecked
-    /// may hold another code there, which `exact` declines. `None` declines:
-    /// located reads off (`VORTEX_RDF_LOCATE`), a view not of codes, no index
-    /// of the slot, or a listing that costs more.
+    /// may hold another code there, which a `served` view declines, its
+    /// rows the listed ones, weighed against a served pass; any other
+    /// view's are intersected with its rows, against an unserved pass.
+    /// `None` declines: located reads off (`VORTEX_RDF_LOCATE`), a view not
+    /// of codes, no index of the slot, or a listing that costs more.
     pub(in crate::store::query) fn view_listing(
         &self,
         column: QuadColumn,
@@ -71,7 +75,7 @@ impl VortexRdfStore {
         pins: &[Option<TermCode>; 4],
         span: Option<Range<u64>>,
         view_rows: usize,
-        exact: bool,
+        served: bool,
     ) -> Option<ViewListing> {
         if !locate_enabled() || !self.is_code_view() {
             return None;
@@ -80,13 +84,17 @@ impl VortexRdfStore {
         let span = span.map(|span| (span, 0));
         let sorted = self.quads.subject_sorted();
         let listing = Listing::of(&tables, column.index(), codes, pins, span, sorted)?;
-        if exact && listing.covered() != pin_bits(pins) {
+        if served && listing.covered() != pin_bits(pins) {
             return None;
         }
-        if !weigh_view_listing(codes.len(), view_rows)(0, 0) {
+        if !weigh_view_listing(codes.len(), view_rows, served)(0, 0) {
             return None;
         }
-        Some(ViewListing { listing, view_rows })
+        Some(ViewListing {
+            listing,
+            view_rows,
+            served,
+        })
     }
 }
 
@@ -96,7 +104,7 @@ impl ViewListing {
     /// ([`Question::ViewListing`]). `None` declines: a listing that costs
     /// more once searched, or a file chunk that declines a search.
     pub(in crate::store::query) async fn rows(self) -> Result<Option<Vec<u64>>> {
-        let weigh = weigh_view_listing(self.listing.codes.len(), self.view_rows);
+        let weigh = weigh_view_listing(self.listing.codes.len(), self.view_rows, self.served);
         let Some((runs, listed)) = self.listing.searched_runs(weigh).await? else {
             return Ok(None);
         };
@@ -105,14 +113,16 @@ impl ViewListing {
 }
 
 /// [`Question::ViewListing`] of a set of `codes` codes for a view of `rows`
-/// rows: asked with the codes searched so far and the rows their runs list.
-fn weigh_view_listing(codes: usize, rows: usize) -> impl Fn(usize, u64) -> bool {
+/// rows, `served` or not: asked with the codes searched so far and the rows
+/// their runs list.
+fn weigh_view_listing(codes: usize, rows: usize, served: bool) -> impl Fn(usize, u64) -> bool {
     move |searched, listed| {
         decide(Question::ViewListing {
             codes,
             searched,
             listed,
             rows,
+            served,
         })
         .is_lookup()
     }

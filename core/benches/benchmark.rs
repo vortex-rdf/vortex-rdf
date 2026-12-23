@@ -1275,6 +1275,26 @@ fn view_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
+/// The rows of the set keep a reference run lists ([`listed_keep_probe`])
+/// through the general match: `run_probe`, whose view leaves the keep
+/// waiting with none of the run's 19,999 ids read, and the view's code
+/// columns, which list the set from `index:ref-o` through the pattern's
+/// located run, as the view's keep does. A bench cannot see the path it
+/// times: the core test
+/// `a_by_reference_runs_probe_lists_its_set_through_its_run` holds that
+/// this probe's view lists.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn run_probe_keep_listed(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_keep_probe(*residency, None);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let view = store.run_probe(&probe).await.expect("run_probe");
+            let columns = view.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
 /// The other-order benches' IRI named `name` ([`hub_file`]).
 fn hub_iri(name: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("http://example.org/hubs/{name}"))

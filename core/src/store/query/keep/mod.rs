@@ -376,12 +376,16 @@ impl VortexRdfStore {
 
     /// The keep of this view where no pass over its rows answers it: a
     /// served view's pinned code, a search of its run, or, `first` (no keep
-    /// a pass answers before it), its subjects located in the base, which
-    /// stop at `reach` kept rows where they find them in order
+    /// a pass answers before it), a set on `p` or `o` behind its run's key
+    /// listed from that slot's own index or its subjects located in the
+    /// base, a search and a location stopping at `reach` kept rows where
+    /// they find them in order
     /// ([`served_keep_without_pass`](Self::served_keep_without_pass)); an
     /// unserved view's searched or located in the sorted base, or on file
-    /// read point by point at a small selection, every kept row found.
-    /// `None` where only a pass answers it.
+    /// read point by point at a small selection, else a set on `p` or `o`
+    /// listed from that slot's own index
+    /// ([`listed_keep`](Self::listed_keep)), every kept row found. `None`
+    /// where only a pass answers it.
     async fn keep_without_pass(
         &self,
         column: QuadColumn,
