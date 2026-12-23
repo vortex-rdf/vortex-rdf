@@ -620,8 +620,10 @@ async fn a_by_reference_view_keeps_its_runs_path() {
     }
 }
 
-/// The whole store kept to two hubs, located in the base, then to three
-/// nodes as objects: listed within the two hubs' rows.
+/// The whole store kept to hubs 0 and 2, located in the base, then to three
+/// nodes as objects: listed within the first to the last of the two hubs'
+/// rows, which hold hub 1's between them, and intersected with the two
+/// hubs' rows, which leaves out hub 1's six.
 #[tokio::test]
 async fn a_listed_keep_follows_a_located_subject_keep() {
     if !locate_enabled() {
@@ -632,13 +634,38 @@ async fn a_listed_keep_follows_a_located_subject_keep() {
         for (residency, store) in &stores {
             let what = format!("{index:?}, {residency}");
             let view = matched_view(store, None, None, None, None).await;
-            let hubs = Keep::set([code(store, "hub1").await, code(store, "hub2").await]);
+            let hubs = Keep::set([code(store, "hub0").await, code(store, "hub2").await]);
             let [nodes] = three_nodes(store).await;
             let keeps = [(QuadColumn::S, hubs), nodes];
-            let (kept, want, _) = kept_view(&view, &keeps).await;
+            let (kept, want, listed) = kept_view(&view, &keeps).await;
+            assert_eq!(listed, 1, "{what}: listed");
             assert_eq!(kept.size().await.unwrap(), 12, "{what}: size");
             assert_eq!(row_list(&kept).await, want, "{what}: rows");
         }
+    }
+}
+
+/// `<hub1>`'s view on file, past the 4,096 rows a file view reads point by
+/// point, kept to `likes`: listed from `index:posg`, whose run of `likes`
+/// (one row per hub) does not ascend by row id past the predicate, so each
+/// of its rows is checked against the view's first to last row, which
+/// keeps hub 1's alone, the first row of its run. In memory the sorted
+/// run is searched instead.
+#[tokio::test]
+async fn a_predicate_set_on_a_subject_view_on_file_lists_within_its_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        let view = matched_view(store, Some(&hub(1)), None, None, None).await;
+        let likes = [(QuadColumn::P, Keep::set([code(store, "likes").await]))];
+        let (kept, want, listed) = kept_view(&view, &likes).await;
+        if *residency == "on file" {
+            assert_eq!(listed, 1, "{residency}: listed");
+        }
+        assert_eq!(kept.size().await.unwrap(), 1, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
     }
 }
 
