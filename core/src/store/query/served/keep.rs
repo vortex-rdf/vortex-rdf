@@ -157,11 +157,15 @@ impl VortexRdfStore {
             && !served.is_narrowed()
             && self.quads.subject_sorted()
         {
+            let pins = keys.pins();
+            let Some(listing) = self.view_listing(column, codes, &pins, None, at_most, true) else {
+                return Ok(None);
+            };
             // Boxed: its searches and reads would otherwise enlarge every
             // served keep's future.
-            let pins = keys.pins();
-            let listed = self.listed_rows(column, codes, &pins, None, at_most, true);
-            return Ok(Box::pin(listed).await?.map(|rows| self.located_view(rows)));
+            return Ok(Box::pin(listing.rows())
+                .await?
+                .map(|rows| self.located_view(rows)));
         }
         let subjects = match (column, keep) {
             (QuadColumn::S, Keep::Set(codes)) if !sorted => Some(codes),

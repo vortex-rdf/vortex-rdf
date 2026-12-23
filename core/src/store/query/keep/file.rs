@@ -86,9 +86,7 @@ impl VortexRdfStore {
         let Some(ids) =
             Self::keep_by_points(file, filter, &selection, column, keep, selected).await?
         else {
-            // Boxed: its searches and reads would otherwise enlarge every
-            // keep's future.
-            let listed = Box::pin(self.listed_keep(column, keep, &selection, row_count));
+            let listed = self.listed_keep(column, keep, &selection, row_count);
             let Some(listed) = listed.await? else {
                 return Ok(None);
             };

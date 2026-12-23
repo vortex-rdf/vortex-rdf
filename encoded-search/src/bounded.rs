@@ -37,15 +37,21 @@ impl Node<'_> {
     }
 
     /// [`Self::bounds_in`] by bisecting the window's positions, reading its
-    /// values only ([`bisect`]).
+    /// values only: the lower bound's probes cap the needle's rows, and the
+    /// upper bound is searched below that cap. [`bisect`]'s search, written
+    /// out: through it, each probe reads its node through one more pointer.
     fn bisect_in(&self, range: Range<usize>, needle: u64) -> (usize, usize) {
-        bisect(range, needle, |i| self.value_at(i))
+        let value = |i: usize| self.value_at(range.start + i);
+        let (lo, past) = search_ascending_capped(range.len(), value, needle);
+        let hi = lo + partition(past - lo, |i| value(lo + i) <= needle);
+        (range.start + lo, range.start + hi)
     }
 }
 
 /// The bounds of `needle` among the positions `range`, whose values
 /// (`value_at`) ascend, by bisecting them: the lower bound's probes cap the
-/// needle's rows, and the upper bound is searched below that cap.
+/// needle's rows, and the upper bound is searched below that cap
+/// ([`Node::bisect_in`] over values read through a dictionary).
 fn bisect(range: Range<usize>, needle: u64, value_at: impl Fn(usize) -> u64) -> (usize, usize) {
     let value = |i: usize| value_at(range.start + i);
     let (lo, past) = search_ascending_capped(range.len(), value, needle);

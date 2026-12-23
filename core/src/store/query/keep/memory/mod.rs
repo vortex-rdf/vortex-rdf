@@ -176,9 +176,7 @@ impl VortexRdfStore {
                     );
                     located
                 }
-                // Boxed: its searches would otherwise enlarge every keep's
-                // future.
-                None => match Box::pin(self.listed_keep(column, keep, rows, base_len)).await? {
+                None => match self.listed_keep(column, keep, rows, base_len).await? {
                     Some(listed) => listed,
                     None => return Ok(None),
                 },
@@ -213,7 +211,7 @@ impl VortexRdfStore {
                 );
                 narrowed
             }
-            None => match Box::pin(self.listed_keep(column, keep, &selection, base_len)).await? {
+            None => match self.listed_keep(column, keep, &selection, base_len).await? {
                 Some(listed) => listed,
                 None => return Ok(None),
             },

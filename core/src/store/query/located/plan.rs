@@ -97,7 +97,7 @@ impl<'a> Tables<'a> {
     /// The tables of `store`'s base whatever its view's serve plan, filter
     /// or selection, which leave the base's tables as they are: a view's
     /// listing, which cuts the rows it lists to the view's
-    /// ([`listed_rows`](VortexRdfStore::listed_rows)).
+    /// ([`view_listing`](VortexRdfStore::view_listing)).
     pub(super) fn base(store: &'a VortexRdfStore) -> Self {
         let (cache, base) = match &store.quads.backend {
             Backend::InMemory(memory) => (&*memory.located, Base::Memory(memory)),

@@ -140,9 +140,9 @@ impl Listing {
     }
 
     /// The runs the codes (ascending) hold in the index, each searched once
-    /// ([`run_of`](Self::run_of)), and the rows they list between them,
-    /// `weigh(searched, listed)` asked after each search with the codes
-    /// searched so far and the rows their runs list: `false` ends the
+    /// and then [`narrowed`](Self::narrowed), and the rows they list between
+    /// them, `weigh(searched, listed)` asked after each search with the
+    /// codes searched so far and the rows their runs list: `false` ends the
     /// listing. `None` where it ends, or a file chunk declines a search.
     pub(super) async fn searched_runs(
         &self,
@@ -150,12 +150,25 @@ impl Listing {
     ) -> Result<Option<(Vec<Range<u64>>, u64)>> {
         let mut runs = Vec::with_capacity(self.codes.len());
         let mut listed = 0;
+        // A set with no bound slot to narrow its runs to and no span to cut
+        // them to (a reference run's, which the run checks by id) is searched
+        // in each code's run alone.
+        let narrows = !self.narrowing.is_empty() || self.span.is_some() && self.ascending;
         // A set built as `Keep::Set` directly may repeat a code: searched once.
         let distinct = self.codes.chunk_by(|a, b| a == b).map(|same| same[0]);
         for (searched, code) in (1..).zip(distinct) {
-            let Some(run) = self.run_of(code).await? else {
+            if self.reference {
+                observe!(ReferenceSearched { slot: self.slot });
+            }
+            let Some(mut run) = self.lead.bounds(code).await? else {
                 return Ok(None);
             };
+            if narrows {
+                let Some(narrowed) = self.narrowed(run).await? else {
+                    return Ok(None);
+                };
+                run = narrowed;
+            }
             listed += run.end - run.start;
             if !weigh(searched, listed) {
                 return Ok(None);
@@ -167,17 +180,11 @@ impl Listing {
         Ok(Some((runs, listed)))
     }
 
-    /// The index's rows holding `code` in the kept slot, narrowed key by key
-    /// to the bound slots after it, then to the span where their row ids
-    /// ascend: `from.start..to.start` of the span's bounds in `rid`. `None`
-    /// where a file chunk declines a search.
-    async fn run_of(&self, code: TermCode) -> Result<Option<Range<u64>>> {
-        if self.reference {
-            observe!(ReferenceSearched { slot: self.slot });
-        }
-        let Some(mut run) = self.lead.bounds(code).await? else {
-            return Ok(None);
-        };
+    /// `run`, the index's rows holding a code in the kept slot, narrowed key
+    /// by key to the bound slots after it, then to the span where their row
+    /// ids ascend: `from.start..to.start` of the span's bounds in `rid`.
+    /// `None` where a file chunk declines a search.
+    async fn narrowed(&self, mut run: Range<u64>) -> Result<Option<Range<u64>>> {
         for (column, pin) in &self.narrowing {
             if run.is_empty() {
                 break;

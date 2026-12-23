@@ -210,8 +210,8 @@ later stages see an empty selection and skip.
 ## 5. Stage C — backend dispatch
 
 Here it is decided **where the base rows live**. `match_base` matches on the
-[`Backend`](../core/src/store/view/mod.rs#L51) of the store's
-[`QuadsSource`](../core/src/store/view/mod.rs#L40) and hands that backend's
+[`Backend`](../core/src/store/view/mod.rs#L50) of the store's
+[`QuadsSource`](../core/src/store/view/mod.rs#L39) and hands that backend's
 base and the prelude's witness to the matching backend. `InMemory` holds the
 base array (and any index components) resident (i.e., loaded into RAM), so its stages narrow a
 `RowSelection` directly and run synchronously. `File` leaves the rows on disk,
@@ -222,7 +222,7 @@ index locates may fetch segments.
 Before it dispatches, `match_base` drops **a graph every quad of the base is
 in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
-([`column_bounds`](../core/src/store/view/mod.rs#L68): an in-memory base's
+([`column_bounds`](../core/src/store/view/mod.rs#L62): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
 ([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)), every row of the
 base is in that graph, whatever rows the view selects.
@@ -1287,7 +1287,7 @@ instead: filling costs it a few thousand instructions, more than the values
 so few rows skip. A window over such a filter
 ([§15.2](#152-window-size_capped-exists)), whether it keeps the filter's
 masks or resolves the filter into its matches' ids, keeps the filter's
-equalities ([`FileFilter`](../core/src/store/view/mod.rs#L143)): its reads
+equalities ([`FileFilter`](../core/src/store/view/mod.rs#L146)): its reads
 by id, one-shot or streamed, read only the free columns and fill the pinned
 ones in the same way, a point read only from 64 rows. `quads_vec` and `shared_quads_vec` read and decode a take or a
 projection split by split, spawning the split reads when there is more than

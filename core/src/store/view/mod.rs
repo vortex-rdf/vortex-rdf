@@ -14,7 +14,6 @@ use vortex_array::ArrayRef;
 
 use crate::error::Result;
 use crate::store::SortOrder;
-use crate::store::array::subject_sorted;
 use crate::store::indexes::{InMemoryServePlan, IndexComponent};
 use crate::store::probes::StructProbes;
 use crate::store::query::located::LocatedTables;
@@ -94,6 +93,10 @@ pub(crate) struct MemoryBase {
     /// How `base`'s code columns read ([`CodeAccess`]), fixed when the base
     /// was built.
     pub(crate) code_access: CodeAccess,
+    /// Whether `base`'s rows are in global `(s, p, o, g)` order: its `s`
+    /// column's sorted stamp, read once when the base was built, where
+    /// every located probe and listing asks.
+    pub(crate) subject_sorted: bool,
     /// The index's plan for reading this view's rows from the index's own
     /// columns ([`InMemoryServePlan`]), in its order. A match keeps it only
     /// when its resolution is the view's sole restriction; a window, keep,
@@ -296,11 +299,11 @@ impl QuadsSource {
     }
 
     /// Whether the base's rows are in global `(s, p, o, g)` order: an
-    /// in-memory base's subject stamp, or the file's recorded
-    /// `quads_sorted` provenance.
+    /// in-memory base's subject stamp, read when it was built, or the
+    /// file's recorded `quads_sorted` provenance.
     pub(crate) fn subject_sorted(&self) -> bool {
         match &self.backend {
-            Backend::InMemory(memory) => subject_sorted(&memory.base),
+            Backend::InMemory(memory) => memory.subject_sorted,
             #[cfg(feature = "file-io")]
             Backend::File(FileBase { file, .. }) => file.quads_sorted(),
         }
@@ -427,6 +430,7 @@ impl QuadsSource {
                 probes: Arc::clone(&memory.probes),
                 zones: Arc::clone(&memory.zones),
                 code_access: memory.code_access,
+                subject_sorted: memory.subject_sorted,
                 serve,
                 located: Arc::clone(&memory.located),
             }),

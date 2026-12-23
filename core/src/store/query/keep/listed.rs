@@ -2,7 +2,7 @@
 //! pass (in memory a binary search of a sorted run, on file point reads at a
 //! small selection), listed from that slot's own index instead: each kept
 //! code's run cut to the view's first to last row, the runs merged by row id
-//! ([`listed_rows`](VortexRdfStore::listed_rows)) and intersected with the
+//! ([`view_listing`](VortexRdfStore::view_listing)) and intersected with the
 //! view's rows, wherever the codes and the rows they list cost less than the
 //! pass
 //! ([`Question::ViewListing`](crate::store::query::planner::Question::ViewListing)).
@@ -21,7 +21,7 @@ impl VortexRdfStore {
     /// `rows` (of a base of `base_len` rows) narrowed to those whose
     /// `column` holds one of `keep`'s codes, a set on `p` or `o`: the rows
     /// listed from that slot's own index within the first to the last of
-    /// `rows` ([`listed_rows`](Self::listed_rows)), weighed against a pass
+    /// `rows` ([`view_listing`](Self::view_listing)), weighed against a pass
     /// over `rows`, intersected with them. `None` for the pass: any other
     /// keep, a by-reference view, or a listing that declines.
     pub(super) async fn listed_keep(
@@ -47,8 +47,12 @@ impl VortexRdfStore {
             rows => rows.as_rows(base_len).span(),
         };
         let pins = [None; 4];
-        let listed = self.listed_rows(column, codes, &pins, span, selected, false);
-        let Some(listed) = listed.await? else {
+        let Some(listing) = self.view_listing(column, codes, &pins, span, selected, false) else {
+            return Ok(None);
+        };
+        // Boxed: its searches and reads would otherwise enlarge every keep's
+        // future, one the planner passes up too.
+        let Some(listed) = Box::pin(listing.rows()).await? else {
             return Ok(None);
         };
         Ok(Some(rows.clone().intersect_ids(Buffer::from(listed))))
