@@ -27,9 +27,9 @@
 //!    covers is then tested once, when called, and the kept rows read off
 //!    the base, in base order, as every other read of the keep reads them.
 //!    Behind one every read searches every subject and gives up alike: it
-//!    passes (5). A narrowed view (a window,
-//!    partition, keep or chained match) passes (5), since the rows it covers
-//!    are a part of the run the base does not know.
+//!    passes (5). A narrowed view (a window, partition, keep or chained
+//!    match) passes (5), since the rows it covers are a part of the run the
+//!    base does not know.
 //! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
 //!    `??og`, whose graph is pinned past both), is listed from its own
 //!    index for a set kept of the view's whole run while no keep of 5 waits
