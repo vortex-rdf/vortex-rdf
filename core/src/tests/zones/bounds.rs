@@ -382,14 +382,15 @@ async fn array_statistics_settle_a_whole_column() {
     assert_eq!(compared(&rec), 0, "no row compared");
 }
 
-/// Every in-memory Dictionary store keeps its four code columns' exact
-/// bounds with their zone maps, the smallest and largest code of their
-/// zones: the same whether built (in one chunk or in chunks that zones
+/// Every Dictionary store keeps its four code columns' exact bounds, the
+/// smallest and largest code of their zones: an in-memory store with its
+/// zone maps, the same whether built (in one chunk or in chunks that zones
 /// cross), loaded from the file in memory, or adopted from its bytes, which
-/// read them off the file's zone maps; a Default-layout store, whose columns
-/// hold strings, keeps none.
+/// read them off the file's zone maps, and a store opened on the file in its
+/// footer's statistics. A Default-layout store, whose columns hold strings,
+/// keeps none, built or opened on its file.
 #[tokio::test]
-async fn built_and_loaded_stores_keep_the_same_column_bounds() {
+async fn built_loaded_and_opened_stores_keep_the_same_column_bounds() {
     let folded = |store: &VortexRdfStore, column: &str| {
         let zones = store.debug_zone_bounds(column)?;
         Some((
@@ -397,11 +398,15 @@ async fn built_and_loaded_stores_keep_the_same_column_bounds() {
             zones.iter().map(|zone| zone.1).max()?,
         ))
     };
-    let (_dir, _file, stores) = zoned_stores().await;
+    let (_dir, file, stores) = zoned_stores().await;
     let built = &stores[0].1;
-    for column in ["s", "p", "o", "g"] {
-        let want = folded(built, column).expect("built zones");
-        for (label, store) in &stores {
+    let every = stores
+        .iter()
+        .map(|(label, store)| (*label, store))
+        .chain([("opened", &file)]);
+    for (label, store) in every {
+        for column in ["s", "p", "o", "g"] {
+            let want = folded(built, column).expect("built zones");
             assert_eq!(
                 store.debug_column_bounds(column),
                 Some(want),
@@ -409,12 +414,23 @@ async fn built_and_loaded_stores_keep_the_same_column_bounds() {
             );
         }
     }
-    let strings = built_store(zoned_quads(), LayoutStrategy::Default, vec![]).await;
-    for column in ["s", "p", "o", "g"] {
-        assert_eq!(
-            strings.debug_column_bounds(column),
-            None,
-            "Default {column}"
-        );
+    let quads = zoned_quads();
+    let (_strings_dir, path) =
+        write_store_file(quads.clone(), LayoutStrategy::Default, vec![]).await;
+    let strings = [
+        (
+            "built",
+            built_store(quads, LayoutStrategy::Default, vec![]).await,
+        ),
+        ("opened", VortexRdfStore::from_file(&path).await.unwrap()),
+    ];
+    for (label, store) in &strings {
+        for column in ["s", "p", "o", "g"] {
+            assert_eq!(
+                store.debug_column_bounds(column),
+                None,
+                "Default {label} {column}"
+            );
+        }
     }
 }

@@ -429,25 +429,33 @@ pub(crate) fn eq_on_bounds(min: u64, max: u64, code: u64) -> Option<bool> {
 
 /// The footer's exact `(min, max)` of `file`'s top-level `u64` column
 /// `column` (a store file's quad table: its footer statistics); `None`
-/// when the file keeps no exact bounds for it.
+/// when the file keeps no exact bounds for it. The column's entry is found
+/// by a scan of the file's few paths, where `get_by_path` would index every
+/// one on its first call, and only its two bounds are read, where
+/// `to_stats_set` converts every statistic: a handle's first keep on a
+/// column asks them before anything else is read.
 #[cfg(feature = "file-io")]
 pub(crate) fn footer_bounds(file: &vortex_file::VortexFile, column: &str) -> Option<(u64, u64)> {
-    use vortex_array::dtype::FieldPath;
+    use vortex_aggregates::stat_aggregate_fn;
     use vortex_array::stats::Stat;
 
     use crate::observe::observe;
 
     observe!(FooterBounds(column.to_string()));
-    let (aggregates, dtype) = file
-        .file_stats()?
-        .get_by_path(&FieldPath::from_name(column))?;
+    let stats = file.file_stats()?;
+    let at = stats
+        .paths()
+        .iter()
+        .position(|path| matches!(path.parts(), [field] if field.as_name() == Some(column)))?;
+    let (aggregates, dtype) = stats.get(at);
     if !dtype.is_unsigned_int() {
         return None;
     }
-    let set = aggregates.to_stats_set();
-    let min = set.get_as::<u64>(Stat::Min, dtype).as_exact()?;
-    let max = set.get_as::<u64>(Stat::Max, dtype).as_exact()?;
-    Some((min, max))
+    let bound = |stat| {
+        let value = aggregates.get(&stat_aggregate_fn(stat)?).as_exact()?;
+        u64::try_from(&value).ok()
+    };
+    Some((bound(Stat::Min)?, bound(Stat::Max)?))
 }
 
 /// Whether `dtype` is a non-nullable unsigned integer: a code column's, or

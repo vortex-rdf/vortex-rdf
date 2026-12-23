@@ -348,10 +348,12 @@ async fn lookups_on_runs_of_one_object_run_when_called() {
     }
 }
 
-/// A subject set kept behind a waiting pass waits too, though it would be
-/// located in the base were it first: run as called, the pass narrows the
-/// view first, and a narrowed view's subject set is passed, so its rows
-/// stay in the index's order.
+/// A subject set kept behind a waiting pass, one keep at a time, waits too,
+/// though it would be located in the base were it first: run as called, the
+/// pass narrows the view first, and a narrowed view's subject set is passed,
+/// so its rows stay in the index's order. `keep_many` plans the two together
+/// and locates the set first
+/// (`planned_keeps::a_subject_set_listed_after_a_pass_is_located_first`).
 #[tokio::test]
 async fn a_subject_set_kept_behind_a_waiting_pass_waits_too() {
     let (_dir, stores) = served_keep_stores().await;
@@ -382,13 +384,12 @@ async fn a_subject_set_kept_behind_a_waiting_pass_waits_too() {
             admitted(&base_rows, &keeps),
             "{residency}: the index's order is not base order"
         );
+        let view = Run::Whole.view(store).await;
         let rec = Recorder::start();
-        let kept = Run::Whole
-            .view(store)
-            .await
-            .keep_many(&keeps)
-            .await
-            .unwrap();
+        let mut kept = view;
+        for (column, keep) in &keeps {
+            kept = kept.keep(*column, keep).await.unwrap();
+        }
         assert_eq!(rec.count(&Event::KeepPending), 2, "{residency}");
         assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
         assert_eq!(row_list(&kept).await, want, "{residency}");

@@ -6,13 +6,17 @@
 //! ([`keep_by_pass`](VortexRdfStore::keep_by_pass)), and the taken and the
 //! passed rows are merged in base order. With zones off
 //! (`VORTEX_RDF_ZONES=0`) the bounds alone skip zones and none is taken.
-//! Before any of it, the column's bounds over the whole base may settle the
-//! keep for every view ([`settled_by_bounds`](VortexRdfStore::settled_by_bounds)).
+//! Before any of it, the view's own bounds, or its column's over the whole
+//! base, may settle the keep
+//! ([`settled_by_bounds`](VortexRdfStore::settled_by_bounds)), and a list of
+//! keeps is settled whole before any of them runs
+//! ([`settled_keeps`](VortexRdfStore::settled_keeps)).
 //! In memory, a compare left pending skips the zones holding none of the
 //! codes as it walks the rows it still has to compare
 //! ([`compare_narrowed_by_zones`]), so neither the compare nor the pass
 //! reads them where it goes zone by zone.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
@@ -24,7 +28,7 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::probes::StructProbes;
 use crate::store::scan::residual::asks_statistics;
-use crate::store::schema::{QuadColumn, RowId};
+use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
 use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::quad_zones::QuadZones;
@@ -41,6 +45,28 @@ impl Keep {
             Keep::Set(codes) => ZoneCodes::Set(ascending_unique(codes.clone())),
             Keep::Range(lo, hi) => ZoneCodes::Range(*lo..*hi),
         }
+    }
+
+    /// How rows of exact bounds `min..=max` stand on this keep, as
+    /// [`ZoneCodes::on_bounds`] answers on its codes, with no pass over a
+    /// set's codes: a binary search finds those within the bounds, and they
+    /// fill the bounds only where they are as many as the codes the bounds
+    /// span, a code a set built by hand names twice counted once.
+    pub(super) fn on_bounds(&self, min: TermCode, max: TermCode) -> Option<bool> {
+        let Keep::Set(codes) = self else {
+            return self.zone_codes().on_bounds(min, max);
+        };
+        let codes = &codes[codes.partition_point(|&code| code < min)..];
+        let inside = &codes[..codes.partition_point(|&code| code <= max)];
+        if inside.is_empty() {
+            return Some(false);
+        }
+        let span = u128::from(max - min) + 1;
+        if (inside.len() as u128) < span {
+            return None;
+        }
+        let distinct = 1 + inside.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        (distinct as u128 == span).then_some(true)
     }
 }
 
@@ -151,20 +177,63 @@ pub(super) fn compare_narrowed_by_zones(
 }
 
 impl VortexRdfStore {
-    /// Whether `column`'s bounds over the whole base settle `keep` for every
-    /// view of it, no row read: `Some(false)` where they hold none of its
-    /// codes, `Some(true)` where they hold only its codes, with zones on
-    /// (with them off the bounds only refute, as a zone's do); `None` where
-    /// they hold some, or the column has no exact bounds
-    /// ([`Backend::column_bounds`](crate::store::Backend::column_bounds)).
+    /// Whether bounds on `column` settle `keep` for this view, no row read
+    /// and no pass over a set's codes ([`Keep::on_bounds`]): `Some(false)`
+    /// where they hold none of its codes, `Some(true)` where they hold only
+    /// its codes, `None` where they hold some, or no exact bounds are known.
+    /// The view's own bounds where it knows them for free
+    /// ([`view_code_bounds`](Self::view_code_bounds): a code a file view's
+    /// pushed-down equality binds, a subject-sorted in-memory run's first
+    /// and last subjects) settle it as a pinned code does, and where they
+    /// settle nothing the base's, which hold them, settle nothing either;
+    /// else the column's over the whole base
+    /// ([`Backend::column_bounds`](crate::store::Backend::column_bounds)),
+    /// which hold only its codes only with zones on (with them off they
+    /// only refute, as a zone's do).
     pub(super) fn settled_by_bounds(&self, column: QuadColumn, keep: &Keep) -> Option<bool> {
-        let (min, max) = self.quads.backend.column_bounds(column)?;
-        let all = keep
-            .zone_codes()
-            .on_bounds(min, max)
-            .filter(|&all| !all || zones_enabled())?;
+        let all = match self.view_code_bounds(column) {
+            Some((min, max)) => keep.on_bounds(min, max)?,
+            None => {
+                let (min, max) = self.quads.backend.column_bounds(column)?;
+                keep.on_bounds(min, max)
+                    .filter(|&all| !all || zones_enabled())?
+            }
+        };
         observe!(KeepSettled { none: !all });
         Some(all)
+    }
+
+    /// `keeps`, a list run together, settled before any of them runs, in
+    /// the order given: `None` where one holds none of the view's codes (an
+    /// empty keep, or one its bounds settle so,
+    /// [`settled_by_bounds`](Self::settled_by_bounds)), the view then empty
+    /// before any other keep is looked up or passed; else the keeps the
+    /// bounds leave unsettled, those holding every code dropped. Borrowed
+    /// where none is dropped.
+    pub(in crate::store::query) fn settled_keeps<'k>(
+        &self,
+        keeps: &'k [(QuadColumn, Keep)],
+    ) -> Option<Cow<'k, [(QuadColumn, Keep)]>> {
+        let mut left: Option<Vec<(QuadColumn, Keep)>> = None;
+        for (at, (column, keep)) in keeps.iter().enumerate() {
+            let settled = if keep.is_empty() {
+                Some(false)
+            } else {
+                self.settled_by_bounds(*column, keep)
+            };
+            match settled {
+                Some(false) => return None,
+                Some(true) => {
+                    left.get_or_insert_with(|| keeps[..at].to_vec());
+                }
+                None => {
+                    if let Some(left) = &mut left {
+                        left.push((*column, keep.clone()));
+                    }
+                }
+            }
+        }
+        Some(left.map_or(Cow::Borrowed(keeps), Cow::Owned))
     }
 
     /// The rows of `selection` whose code in `column` the keep's `test`
@@ -315,6 +384,64 @@ mod tests {
         assert!(keeps_zone_set([(&s, None), (&g, None)], rows).is_none());
         assert!(keeps_zone_set([(&s, s_map())], ZONE_ROWS).is_none());
         assert!(keep_zone_set(s_map(), &s, rows).is_some());
+    }
+
+    /// A keep settles on exact bounds as counting the codes of the bounds it
+    /// admits does: every range and every set of a small code space, a
+    /// set's codes each named once, each twice, or every other one twice (a
+    /// set built by hand may name a code twice), over every bounds within
+    /// it; and at the top of the codes, where the bounds' count of codes
+    /// would overflow.
+    #[test]
+    fn a_keep_on_bounds_counts_the_codes_it_admits() {
+        let counted = |keep: &Keep, min: u64, max: u64| match (min..=max)
+            .filter(|&code| keep.admits(code))
+            .count() as u64
+        {
+            0 => Some(false),
+            held if held == max - min + 1 => Some(true),
+            _ => None,
+        };
+        let mut keeps: Vec<Keep> = Vec::new();
+        for lo in 0..=9 {
+            for hi in lo..=9 {
+                keeps.push(Keep::Range(lo, hi));
+            }
+        }
+        for bits in 1u32..1 << 8 {
+            let codes: Vec<u64> = (0..8).filter(|code| bits >> code & 1 == 1).collect();
+            let named = |times: &dyn Fn(usize) -> usize| {
+                let named = codes.iter().enumerate();
+                Keep::Set(
+                    named
+                        .flat_map(|(at, &code)| vec![code; times(at)])
+                        .collect(),
+                )
+            };
+            keeps.push(named(&|_| 1));
+            keeps.push(named(&|_| 2));
+            keeps.push(named(&|at| 1 + at % 2));
+        }
+        for keep in &keeps {
+            for min in 0..=8 {
+                for max in min..=8 {
+                    assert_eq!(
+                        keep.on_bounds(min, max),
+                        counted(keep, min, max),
+                        "{keep:?} on {min}..={max}"
+                    );
+                }
+            }
+        }
+        let top = u64::MAX;
+        assert_eq!(Keep::set([top]).on_bounds(top, top), Some(true));
+        assert_eq!(
+            Keep::set([top, top - 1]).on_bounds(top - 1, top),
+            Some(true)
+        );
+        assert_eq!(Keep::set([0, top]).on_bounds(0, top), None);
+        assert_eq!(Keep::Range(0, top).on_bounds(0, top), None);
+        assert_eq!(Keep::Range(1, top).on_bounds(0, 0), Some(false));
     }
 
     /// Two disjoint selections merge in base order, whatever their shapes;

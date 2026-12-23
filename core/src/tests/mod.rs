@@ -43,6 +43,7 @@ mod names;
 mod narrowing;
 mod open_errors;
 mod pending_keeps;
+mod planned_keeps;
 mod predicate_counts;
 mod predicates;
 mod roundtrip;

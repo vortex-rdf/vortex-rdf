@@ -53,7 +53,7 @@ no-index | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its ru
 no-index | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | memory | all: MemorySearch pass
 no-index | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | file | all: FileLocate lookup
 no-index | ?p?? p-set of its own predicate | memory | all: nothing
-no-index | ?p?? p-set of its own predicate | file | all: FilePoints pass
+no-index | ?p?? p-set of its own predicate | file | all: nothing
 no-index | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | memory | all: MemorySearch lookup
 no-index | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | file | all: FileLocate lookup
 no-index | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | memory | all: MemorySearch lookup

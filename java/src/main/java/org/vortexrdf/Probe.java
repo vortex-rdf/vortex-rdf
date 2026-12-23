@@ -18,10 +18,11 @@ import java.util.Objects;
  * code, such as {@link VortexRdfStore#NONE}, frees its position, as a {@code null} term does; a keep's codes are the
  * codes it keeps, so none may be negative.
  *
- * <p>The match is narrowed in order: by its keeps ({@link #keep}, {@link #keepRange}), each keeping the rows whose code
- * at a position is among the codes given (a keep, too, needs a store with a term dictionary), then by its window:
- * {@link #offset} rows skipped, then at most {@link #limit} rows taken. {@code count(probe.limit(1))} tells whether any
- * quad matches, reading at most one row.
+ * <p>The match is narrowed by its keeps ({@link #keep}, {@link #keepRange}), each keeping the rows whose code at a
+ * position is among the codes given (a keep, too, needs a store with a term dictionary), run subject first, then
+ * predicate, object and graph, whatever order they were added in (two at one position in the order added), then by its
+ * window: {@link #offset} rows skipped, then at most {@link #limit} rows taken. {@code count(probe.limit(1))} tells
+ * whether any quad matches, reading at most one row.
  *
  * <p>Immutable: each method answers a new probe and leaves this one as it was, so one probe can be shared and
  * reused. Two probes built alike are equal ({@link #equals}).
@@ -66,7 +67,7 @@ public final class Probe {
 	private final String[] terms;
 	/** Each position's code; {@link VortexRdfStore#NONE} unless the position binds a code. */
 	private final long[] codes;
-	/** The keeps, in order, as their spec: each its position, kind, number of codes and codes. */
+	/** The keeps, in the order added, as their spec: each its position, kind, number of codes and codes. */
 	private final long[] keeps;
 	private final int keepCount;
 	private final long offset;
