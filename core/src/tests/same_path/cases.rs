@@ -106,6 +106,8 @@ enum Shape {
     /// `?p?g`: the catalog's offers in `g1`, 2,100 of the predicate's 4,200
     /// rows.
     OffersInG1,
+    /// `s???`: the catalog's 4,200 rows, one predicate's, sorted by object.
+    Catalog,
 }
 
 /// A pattern's terms, as `match_pattern` takes them.
@@ -141,6 +143,10 @@ impl Shape {
             Shape::OffersInG1 => Terms {
                 predicate: Some(lists()),
                 graph: Some(numbered_graph(1)),
+                ..Terms::default()
+            },
+            Shape::Catalog => Terms {
+                subject: Some(catalog().into()),
                 ..Terms::default()
             },
         }
@@ -194,6 +200,8 @@ enum KeepOf {
     Predicate(Predicate),
     /// The catalog alone, a set.
     Catalog,
+    /// These offers, a set.
+    Offers(Spread),
     /// The codes from the first product's to the second's, the second
     /// excluded.
     ProductRange(usize, usize),
@@ -293,10 +301,12 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   rows a lookup, 7 subjects do and 8 do not;
 /// - a view locates a set's subjects when, at 256 rows each, they cost no
 ///   more than its 8,000 rows and 8,192 more: 64 subjects cost more;
-/// - a reference run lists a set on its other reference slot when the codes,
-///   at 64 rows of the test each, and the rows they list, at 2 each, cost
-///   fewer than the 8,000 rows a count tests: 76 features (1,520 rows) do,
-///   77 (1,540 rows) do not, unless listing is free;
+/// - a located run lists a set on a slot it does not order from that slot's
+///   own index when the codes, at 64 rows of the test each, and the rows
+///   they list, at 2 each, cost fewer than the rows a count tests: of
+///   `?p??`'s reference run of 8,000 rows, 76 features (1,520 rows) do, 77
+///   (1,540 rows) do not, unless listing is free; of the catalog's 4,200
+///   rows, 3 offers do, 2,100 do not;
 /// - in memory, a set searched in the subject-sorted base pays when its
 ///   searches, 14 probe reads a code, cost fewer than a pending compare's
 ///   read of its 16,200 rows (1,012 reads): 72 subjects do, 73 do not;
@@ -309,8 +319,13 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   index's);
 /// - a view reads a located keep's rows when, at 3 rows each, they cost no
 ///   more than its rows and 8,192 more: the catalog's 4,200 offers cost
-///   more.
-pub(super) const CASES: [Case; 24] = [
+///   more;
+/// - a view lists a set on `p` or `o` from that slot's own index when its
+///   codes, at 256 rows each, and the rows they list, at 12 each, cost no
+///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
+///   2,100 do not, where an in-memory view, its rows ordered by object,
+///   has not searched them first.
+pub(super) const CASES: [Case; 26] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -483,6 +498,22 @@ pub(super) const CASES: [Case; 24] = [
         KeepOf::Catalog,
         2_100,
     ),
+    // `s???`: the catalog's run in the base, sorted by `p` alone as far as
+    // its key goes: a set on `o` is listed from `o`'s own index, or tested.
+    case(
+        "s??? o-set of 3 offers; indexed probes and file views: listed",
+        Shape::Catalog,
+        O,
+        KeepOf::Offers(spread(100, 3, 1_000)),
+        3,
+    ),
+    case(
+        "s??? o-set of 2,100 offers; listing costs more",
+        Shape::Catalog,
+        O,
+        KeepOf::Offers(spread(0, 2_100, 2)),
+        2_100,
+    ),
 ];
 
 /// A case resolved in one store's dictionary.
@@ -510,6 +541,7 @@ impl Case {
             Features(spread) => Keep::set(spread.numbers().map(|j| code(feature(j)))),
             KeepOf::Predicate(predicate) => Keep::set([code(predicate.node())]),
             KeepOf::Catalog => Keep::set([code(catalog())]),
+            KeepOf::Offers(spread) => Keep::set(spread.numbers().map(|k| code(offer(k)))),
             ProductRange(from, to) => Keep::range(code(product(from))..code(product(to))),
             FeatureRange(from, to) => Keep::range(code(feature(from))..code(feature(to))),
         };

@@ -135,14 +135,16 @@ pub(crate) enum Question {
     /// reads points, `Pass` passes.
     #[cfg(feature = "file-io")]
     FilePoints { selected: usize },
-    /// Whether a set of `codes` codes on the other reference slot of a
-    /// reference run of `rows` rows is listed from its codes' own runs
-    /// rather than tested over the run, for a window reaching `reach` of the
-    /// run's matches (`usize::MAX`: all of them) whose test reads `first`
-    /// rows at least (`query/located/listed.rs`): asked before the first
-    /// search, and after each with the first `searched` codes' runs having
-    /// listed `listed` rows, which past a checked run's `gap_rows` end the
-    /// listing. `Lookup` lists, `Pass` tests. Priced by [`listing_pays`].
+    /// Whether a set of `codes` codes on `p` or `o` of a located run of
+    /// `rows` rows, a slot the run neither binds nor sorts, is listed from
+    /// its codes' own runs in that slot's own index (a copy whose key leads
+    /// with it, else its reference index) rather than tested over the run,
+    /// for a window reaching `reach` of the run's matches (`usize::MAX`: all
+    /// of them) whose test reads `first` rows at least
+    /// (`query/located/listed.rs`): asked before the first search, and after
+    /// each with the first `searched` codes' runs having listed `listed`
+    /// rows, which past a checked run's `gap_rows` end the listing. `Lookup`
+    /// lists, `Pass` tests. Priced by [`listing_pays`].
     Listing {
         codes: usize,
         searched: usize,
@@ -402,7 +404,7 @@ fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
         < tested
 }
 
-/// Whether listing a set of `codes` codes on a reference run of `rows` rows
+/// Whether listing a set of `codes` codes on a located run of `rows` rows
 /// costs less than the run's test for a window reaching `reach` of its
 /// matches (`usize::MAX`: all of them), its first `searched` codes' runs
 /// having listed `listed` rows ([`listing_costs_less`]): weighed before the

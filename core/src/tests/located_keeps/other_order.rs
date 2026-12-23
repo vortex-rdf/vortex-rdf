@@ -686,3 +686,104 @@ async fn a_repeated_code_lists_its_rows_once() {
         }
     }
 }
+
+/// The other-order benches' store (`hub_file` in `benches/benchmark.rs`):
+/// 16 hubs, each linking and tagging the same 4,000 objects, 128,000 quads,
+/// a hub's 8,000 rows in the base sorted by predicate, then object.
+fn bench_hub_quads() -> Vec<Quad> {
+    let mut quads = Vec::with_capacity(128_000);
+    for h in 0..16 {
+        for predicate in ["hubs/link", "hubs/tag"] {
+            for j in 0..4_000 {
+                quads.push(Quad::new(
+                    iri_subject(&format!("hubs/hub{h:02}")),
+                    iri(predicate),
+                    Term::NamedNode(iri(&format!("hubs/o{j:04}"))),
+                    GraphName::DefaultGraph,
+                ));
+            }
+        }
+    }
+    quads
+}
+
+/// The other-order benches' keep in `store`: eight of the 4,000 objects,
+/// spread over them (`o{j * 500}`).
+async fn bench_objects(store: &VortexRdfStore) -> Keep {
+    let mut codes = Vec::new();
+    for j in 0..8 {
+        codes.push(code(store, &format!("hubs/o{:04}", j * 500)).await);
+    }
+    Keep::set(codes)
+}
+
+/// The other-order benches' reads (`probe_keep_other_order_count`,
+/// `view_keep_other_order_count` and `view_keep_every_row_listed_count` in
+/// `benches/benchmark.rs`) list their set under the measured costs, the
+/// path the benches mean to time, which they cannot see: over 16 hubs each
+/// linking and tagging the same 4,000 objects, `<hub03> ? ? ?` kept to eight
+/// of them, probed and as a view, lists their 16 rows from `index:ospg`
+/// rather than testing the hub's 8,000, and every row kept to them lists
+/// their 256 rows from `index:ref-o` rather than passing over 128,000.
+#[tokio::test]
+async fn the_other_order_benches_list() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = bench_hub_quads();
+    let copy = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let keep = bench_objects(store).await;
+        let hub = code(store, "hubs/hub03").await;
+        let probe = Probe::from(CodePattern::new(Some(hub), None, None, None))
+            .keep(QuadColumn::O, keep.clone());
+        let rec = Recorder::start();
+        assert_eq!(
+            store.count_probe(&probe).await.unwrap(),
+            16,
+            "{residency}: the probe's count"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(16)),
+            1,
+            "{residency}: the probe lists"
+        );
+        drop(rec);
+        let hub = iri_subject("hubs/hub03");
+        let view = store
+            .match_pattern(Some(&hub), None, None, None)
+            .await
+            .unwrap();
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(
+            kept.size().await.unwrap(),
+            16,
+            "{residency}: the view's count"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(16)),
+            1,
+            "{residency}: the view lists"
+        );
+    }
+    let reference = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    for (residency, store) in &stores {
+        let keep = bench_objects(store).await;
+        let every = store.match_pattern(None, None, None, None).await.unwrap();
+        let rec = Recorder::start();
+        let kept = every.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(
+            kept.size().await.unwrap(),
+            256,
+            "{residency}: every row's count"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(256)),
+            1,
+            "{residency}: every row lists"
+        );
+    }
+}

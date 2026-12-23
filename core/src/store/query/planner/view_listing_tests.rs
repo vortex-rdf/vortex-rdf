@@ -30,11 +30,11 @@ fn a_few_codes_list_and_many_pass() {
 /// From the 16th search on, the codes not yet searched are taken to list
 /// as many rows each as those searched did: 100 codes whose first 16 list
 /// 1,600 rows project to 10,000 rows, which cost more than a pass over
-/// 30,000 rows, while the 1,600 listed by 15 searches do not.
+/// 60,000 rows, while the 1,600 listed by 15 searches do not.
 #[test]
 fn rows_listed_are_projected_from_the_sixteenth_search() {
-    assert!(!lists(100, 16, 1_600, 30_000));
-    assert!(lists(100, 15, 1_600, 30_000));
+    assert!(!lists(100, 16, 1_600, 60_000));
+    assert!(lists(100, 15, 1_600, 60_000));
 }
 
 /// The pass's fixed cost counts in: a code listing no row lists for a view

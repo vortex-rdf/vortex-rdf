@@ -139,12 +139,22 @@ pub(super) const PROJECTED_SEARCHES: usize = 16;
 
 /// What one code of a set keep costs listed for a view, in rows of the
 /// view's pass: a search of the kept slot's own index for the code's run,
-/// and the read of its row ids. Provisional until measured: a subject's
-/// price located in the base ([`LOCATED_CODE_ROWS`]), a search and its
-/// run's read too.
+/// and the read of its row ids. On stores of 200,000 and 2,000,000 rows,
+/// their whole, subject, graph and served views kept to 1 to 4,096 objects
+/// or predicates listing 1 to 64 rows each (copies and references, built in
+/// memory, on file and read into memory from file), a code cost 210 to 440
+/// ns listed, where the pass cost 1.0 to 2.4 ns a row over a whole or graph
+/// view and 1.6 to 5.0 over a subject's or a served run: 70 to 400 rows of
+/// it.
 pub(super) const VIEW_LISTED_CODE_ROWS: u64 = 256;
 
 /// What one row a code's run lists costs a view, in rows of its pass: its
-/// row id merged with the other codes', and the kept view's read of it by
-/// id. Provisional until measured.
-pub(super) const VIEW_LISTED_ROW_ROWS: u64 = 4;
+/// row id read, merged with the other codes' and the view's rows, and the
+/// kept view's count or read of it by id. On the same views a row listed
+/// cost 18 to 27 ns, 4 to 21 rows of the pass. Of the rates tried, 256 and
+/// 12 lost the least against always taking the faster path, 0.7% to 2.3%
+/// over 664 and 996 views and sets in three runs, where 320 and 12 lost
+/// 1.8% to 4.8%: views of 2,000,000 rows kept to 4,096 codes listing 16
+/// rows each lie between the two, listed faster on some stores and passed
+/// on others. Always passing took 4.4 to 5.2 times as long.
+pub(super) const VIEW_LISTED_ROW_ROWS: u64 = 12;
