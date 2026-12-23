@@ -57,10 +57,10 @@ A builder hands these back in one of two shapes
 | Surface | Call | Pipeline | Produces |
 |---|---|---|---|
 | CLI | `vortex-rdf-cli serialize -i in.ttl -o out.vortex [--layout <default\|typed-object\|dictionary>] [--indexes secondary-by-copy] [--indexes secondary-by-reference] [-f <format>]` (`--layout` defaults to `dictionary`; [`SerializeArgs`](../cli/src/main.rs#L33)) | out-of-core | file |
-| Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write.rs#L163) / [`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L54) | out-of-core | file / any `VortexWrite` |
+| Rust | [`io::quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L99) / [`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) | out-of-core | file / any `VortexWrite` |
 | Rust | [`VortexRdfStore::from_quads`](../core/src/store/construct.rs#L68), or [`SortedStreamBuilder::build_vortex_array`](../core/src/store/builders/sorted_stream.rs#L75) / [`SortedInMemoryBuilder::build_vortex_array`](../core/src/store/builders/sorted_in_memory.rs#L33) then [`VortexRdfStore::from_built`](../core/src/store/construct.rs#L114) to name the builder | either | in-memory store |
 | Rust | [`VortexRdfStore::to_bytes`](../core/src/store/persist/serialize.rs#L120) | — (re-serializes a store; one opened from a file and left untouched copies the file) | bytes |
-| Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open.rs#L292) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
+| Rust | [`VortexRdfStore::from_file_in_memory`](../core/src/store/persist/open/file.rs#L84) | — (reads a `.vortex` file whole, then adopts it in memory) | in-memory store |
 | Python | `serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", indexes=[])` ([`serialize_rdf`](../python/src/serialize.rs#L33)) | out-of-core | file |
 | Python | `VortexRdfStore(path, in_memory=True)` | — (calls `from_file_in_memory`) | in-memory store |
 | Python | `store.to_bytes()` / `VortexRdfStore.from_bytes(data)` | — | bytes |
@@ -379,7 +379,7 @@ quads once more.
 ([`build_chunk_stream`](../core/src/store/builders/sorted_stream.rs#L327)):
 every poll pulls up to a chunk's worth of quads off the heap and builds one
 struct, their ranks spelled as dictionary codes
-([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L108)) or,
+([`build_code_chunk`](../core/src/store/layouts/dictionary/codec/mod.rs#L107)) or,
 under the string layouts, as their terms again, from the sorted terms or the
 block store
 ([`build_struct_array`](../core/src/store/builders/mod.rs#L332)). With indexes a
@@ -469,13 +469,13 @@ that file (where the links at its path end), `.<file name>.spill-<uuid>`
 (`.out.vortex.spill-<uuid>` for `out.vortex`), by default a hidden sibling of
 the store, so a directory a crash left behind says which output it belonged
 to; a build with no output path (an in-memory store, or
-[`quads_stream_to_vortex_writer`](../core/src/io/write.rs#L54) into a caller's
+[`quads_stream_to_vortex_writer`](../core/src/io/write/file.rs#L40) into a caller's
 writer), or one whose file name would make the directory's name longer than
 255 bytes, uses `.vortex-rdf.spill-<uuid>`. The parent directory is resolved in
 this order ([`TempRunsGuard::create`](../core/src/store/builders/spill.rs#L115)):
 the `VORTEX_RDF_SPILL_DIR` environment variable, a caller-supplied base (a
 serialization to a file,
-[`quads_stream_to_vortex_file`](../core/src/io/write.rs#L163) and so the CLI
+[`quads_stream_to_vortex_file`](../core/src/io/write/file.rs#L99) and so the CLI
 and Python's `serialize_rdf`, passes the directory of its temp file: beside
 the file it writes or replaces, links followed, on the volume that takes the
 store), then the OS temp dir (a build with no output
@@ -588,7 +588,7 @@ What the budget does not hold:
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
 it holds the dataset and its terms in memory, and caps the Dictionary
 layout's terms at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/mod.rs#L352)).
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)).
 
 ---
 
@@ -618,7 +618,7 @@ is the sorted set of every distinct term of the dataset — subjects, predicates
 objects and graph names in one namespace, the default graph's `""` included. A
 term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
-FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/mod.rs#L397)):
+FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L86)):
 one symbol table is trained on a sample of the terms
 ([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L235);
 a build of several batches folds each batch's terms into one
@@ -636,7 +636,7 @@ trained on whole as it always was, with no term hashed.
 A file's dictionary has no limit on its terms, and neither has the
 out-of-core build ([§6](#6-pipeline-b--sorted-out-of-core)). The in-memory
 pipeline ([§5](#5-pipeline-a--sorted-in-memory)) caps them at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/mod.rs#L352)),
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)),
 and so does an engine that narrows codes to `Int32`, which checks the
 dictionary's length first
 ([interfaces §1](interfaces.md#1-rows-as-columns-without-arrow)).
@@ -652,7 +652,7 @@ dictionary alone.
 
 Indexes never ride inside the quad rows: a builder emits primary-only rows plus
 one *component* per requested family, and that is the only form index data ever
-takes — in memory as an [`IndexComponent`](../core/src/store/indexes/components.rs#L122),
+takes — in memory as an [`IndexComponent`](../core/src/store/indexes/components.rs#L120),
 in a file as an auxiliary child.
 
 | Index | Children | Columns | Sorted by |
@@ -673,8 +673,8 @@ than let an id wrap onto row 0:
 
 | Where | Check | Refusal |
 |---|---|---|
-| in-memory builds | the row count, before any id is assigned ([`check_indexed_rows`](../core/src/store/indexes/mod.rs#L159)) | `Serialization`: the store *would exceed* `u64::MAX` quads |
-| the out-of-core merge | each row as the merge numbers it ([`next_row_id`](../core/src/store/indexes/mod.rs#L173)); a refused file build leaves no file | the same |
+| in-memory builds | the row count, before any id is assigned ([`check_indexed_rows`](../core/src/store/indexes/mod.rs#L160)) | `Serialization`: the store *would exceed* `u64::MAX` quads |
+| the out-of-core merge | each row as the merge numbers it ([`next_row_id`](../core/src/store/indexes/mod.rs#L174)); a refused file build leaves no file | the same |
 
 Opening a file whose index children record row ids of another width is
 refused with a deserialization error that says to rebuild the store
@@ -789,7 +789,7 @@ flowchart TD
   `true` by construction for a builder's stream. Every index child's descriptor
   says `sorted: true`: an index child is in its key order by definition.
 
-One driver feeds this, [`built_stream_to_vortex_writer`](../core/src/io/write.rs#L92):
+One driver feeds this, [`built_stream_to_vortex_writer`](../core/src/io/write.rs#L31):
 a builder's chunk stream (files; a file is written through a
 [`PendingStore`](../core/src/io/pending.rs#L63) beside its path and renamed
 into place, so a failed write leaves no partial file and the previous store
@@ -971,9 +971,9 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | Per-predicate counts, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
 | The build's memory budget, its batches of terms, their merge and the runs' rewrite, the string layouts' block store | [`core/src/store/builders/budget.rs`](../core/src/store/builders/budget.rs), [`batches/mod.rs`](../core/src/store/builders/batches/mod.rs), [`batches/term_merge.rs`](../core/src/store/builders/batches/term_merge.rs), [`batches/rewrite.rs`](../core/src/store/builders/batches/rewrite.rs), [`batches/blocks.rs`](../core/src/store/builders/batches/blocks.rs) |
 | Layout columns | [`core/src/store/layouts/default.rs`](../core/src/store/layouts/default.rs), [`typed_object.rs`](../core/src/store/layouts/typed_object.rs), [`dictionary/codec/mod.rs`](../core/src/store/layouts/dictionary/codec/mod.rs) |
-| Dictionary construction, interning, FSST training sample, windows built from sorted terms, spilled windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
+| Dictionary construction, interning, FSST training sample, windows built from sorted terms, spilled windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/build.rs`](../core/src/store/layouts/dictionary/storage/build.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
 | Index children | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |
-| Write driver and entry points, a store file's atomic replacement at its path | [`core/src/io/write.rs`](../core/src/io/write.rs), [`pending.rs`](../core/src/io/pending.rs) |
+| Write driver and entry points, a store file's atomic replacement at its path | [`core/src/io/write.rs`](../core/src/io/write.rs), [`write/file.rs`](../core/src/io/write/file.rs), [`pending.rs`](../core/src/io/pending.rs) |
 | Container write strategy, component sources, the root gate, wire metadata | [`core/src/io/container/write.rs`](../core/src/io/container/write.rs), [`sources.rs`](../core/src/io/container/sources.rs), [`gate.rs`](../core/src/io/container/gate.rs), [`wire.rs`](../core/src/io/container/wire.rs) |
 | In-memory adoption, compressed-resident form | [`core/src/store/construct.rs`](../core/src/store/construct.rs), [`resident.rs`](../core/src/store/resident.rs), [`probes.rs`](../core/src/store/probes.rs) |
 | Serialization of a store's parts | [`core/src/store/persist/serialize.rs`](../core/src/store/persist/serialize.rs) |

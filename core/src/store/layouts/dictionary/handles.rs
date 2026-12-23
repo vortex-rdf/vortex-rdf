@@ -11,8 +11,7 @@ use crate::error::Result;
 use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::schema::TermCode;
 
-#[cfg(feature = "file-io")]
-use super::file_backed::FileBackedDict;
+use super::FileBackedDict;
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
 
@@ -34,7 +33,9 @@ pub(crate) enum DictAccess {
     /// touches: what every file store opens with, unless the child's shape
     /// declines it
     /// ([`VortexRdfStore::from_file`](crate::store::VortexRdfStore::from_file)).
-    #[cfg(feature = "file-io")]
+    /// A build without `file-io` has none: its [`FileBackedDict`] has no
+    /// values, so the arms over this variant never run there.
+    #[cfg_attr(not(feature = "file-io"), expect(dead_code))]
     FileBacked(FileBackedDict),
 }
 
@@ -64,7 +65,6 @@ impl DictAccess {
             // One window search per term slot (a code slot is taken). The
             // searches are independent and run overlapped, so each term is
             // rendered into its own String.
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(fb) => {
                 let terms: Vec<_> = pattern
                     .bound_roles()
@@ -85,7 +85,6 @@ impl DictAccess {
     pub(crate) fn resident(&self) -> Option<&Arc<TermDictionary>> {
         match self {
             DictAccess::Resident(dict) => Some(dict),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(_) => None,
         }
     }
@@ -102,7 +101,6 @@ impl DictAccess {
     pub(crate) async fn ensure_resident(&self) -> Result<Arc<TermDictionary>> {
         match self {
             DictAccess::Resident(dict) => Ok(Arc::clone(dict)),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(fb) => Ok(Arc::new(fb.lift_resident().await?)),
         }
     }
@@ -112,7 +110,6 @@ impl DictAccess {
     pub(crate) fn is_file_backed(&self) -> bool {
         match self {
             DictAccess::Resident(_) => false,
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(_) => true,
         }
     }
@@ -121,7 +118,6 @@ impl DictAccess {
     pub(crate) fn id(&self) -> u64 {
         match self {
             DictAccess::Resident(dict) => dict.id(),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.id(),
         }
     }
@@ -129,7 +125,6 @@ impl DictAccess {
     pub(crate) fn len(&self) -> usize {
         match self {
             DictAccess::Resident(dict) => dict.len(),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.len(),
         }
     }
@@ -287,7 +282,6 @@ impl DictReader {
     pub async fn decode(&self, code: TermCode) -> Result<Option<String>> {
         match &self.0 {
             DictAccess::Resident(dict) => Ok(dict.decode(code)),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(_) => Ok(self.decode_many(&[code]).await?.pop().flatten()),
         }
     }
@@ -323,7 +317,6 @@ impl DictReader {
                 dict.decode_many_with(codes, visit);
                 Ok(())
             }
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.decode_many_with(codes, visit).await,
         }
     }
@@ -333,7 +326,6 @@ impl DictReader {
     pub async fn encode(&self, term: &str) -> Result<Option<TermCode>> {
         match &self.0 {
             DictAccess::Resident(dict) => dict.encode(term),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.encode(term).await,
         }
     }
@@ -343,7 +335,6 @@ impl DictReader {
     pub async fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
         match &self.0 {
             DictAccess::Resident(dict) => dict.encode_many(terms),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.encode_many(terms).await,
         }
     }
@@ -352,7 +343,6 @@ impl DictReader {
     pub async fn lower_bound(&self, term: &str) -> Result<TermCode> {
         match &self.0 {
             DictAccess::Resident(dict) => Ok(dict.lower_bound(term.as_bytes())),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.lower_bound(term.as_bytes()).await,
         }
     }
@@ -361,7 +351,6 @@ impl DictReader {
     pub async fn prefix_range(&self, prefix: &str) -> Result<(TermCode, TermCode)> {
         let range = match &self.0 {
             DictAccess::Resident(dict) => dict.prefix_range(prefix),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.prefix_range(prefix).await?,
         };
         Ok((range.start, range.end))
@@ -371,7 +360,6 @@ impl DictReader {
     pub async fn kind_ranges(&self) -> Result<KindRanges> {
         match &self.0 {
             DictAccess::Resident(dict) => Ok(dict.kind_ranges().clone()),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.kind_ranges().await,
         }
     }
@@ -385,7 +373,6 @@ impl DictReader {
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         match &self.0 {
             DictAccess::Resident(dict) => dict.filter_codes(predicate, codes),
-            #[cfg(feature = "file-io")]
             DictAccess::FileBacked(dict) => dict.filter_codes(predicate, codes).await,
         }
     }

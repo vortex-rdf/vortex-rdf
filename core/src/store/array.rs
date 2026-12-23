@@ -118,7 +118,7 @@ pub(crate) fn with_subject_stamp(rows: ArrayRef, sorted: bool) -> Result<ArrayRe
 /// `ChunkedArray` for no chunks, the chunk itself for exactly one, a
 /// `ChunkedArray` otherwise. For chunks already in hand; a stream of them is
 /// read by Vortex's `read_all`.
-#[cfg(any(test, feature = "file-io"))]
+#[cfg(feature = "file-io")]
 pub(crate) fn chunked_or_single(
     mut chunks: Vec<ArrayRef>,
     dtype: vortex_array::dtype::DType,

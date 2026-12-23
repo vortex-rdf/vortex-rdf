@@ -47,18 +47,6 @@ async fn general_rows(store: &VortexRdfStore, probe: &Probe) -> BTreeSet<[TermCo
         .collect()
 }
 
-/// `rows`, those every one of `keeps` admits, in order.
-fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .filter(|row| {
-            keeps
-                .iter()
-                .all(|(column, keep)| keep.admits(row[column.index()]))
-        })
-        .copied()
-        .collect()
-}
-
 /// A keep on a slot the pattern binds holds one code over the run: it keeps
 /// the run's rows as they are, or none, decided by the code alone.
 #[tokio::test]
