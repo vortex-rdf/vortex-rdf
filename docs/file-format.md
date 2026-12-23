@@ -321,7 +321,7 @@ What the store reads from this structure:
   whose record is otherwise is read as recording none
   ([`decode_states`](../core/src/zone_stats/zone_map.rs#L499));
 - the **chunk leaves** of the `u64` code and row-id columns as *chunk probes*
-  ([`ColumnChunks`](../encoded-search/src/layout.rs)): a leaf's segment is
+  ([`ColumnChunks`](../encoded-search/src/layout/mod.rs)): a leaf's segment is
   fetched and its array rebuilt in the wire encoding — not decompressed — and
   then binary-searched or point-read in place. A column the writer
   dictionary-encoded at the layout level is probed through its codes leaves,
@@ -840,7 +840,7 @@ open rather than being read around.
 | Term dictionary: storage, FSST windows, zone-mapped window bounds, file-backed reads | [`core/src/store/layouts/dictionary/storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs), [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs), [`held.rs`](../core/src/store/layouts/dictionary/file_backed/held.rs), [`open.rs`](../core/src/store/layouts/dictionary/file_backed/open.rs) |
 | Index children: schemas, sort orders, registry, adoption | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |
 | Per-predicate counts: counting, the `stats:predicates` child, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
-| Chunk probes over wire-encoded leaves | [`encoded-search/src/layout.rs`](../encoded-search/src/layout.rs), [`lib.rs`](../encoded-search/src/lib.rs) |
+| Chunk probes over wire-encoded leaves | [`encoded-search/src/layout/mod.rs`](../encoded-search/src/layout/mod.rs), [`bounds.rs`](../encoded-search/src/layout/bounds.rs), [`reads.rs`](../encoded-search/src/layout/reads.rs), [`leaves.rs`](../encoded-search/src/layout/leaves.rs), [`lib.rs`](../encoded-search/src/lib.rs) |
 | Locating and point-reading index runs on file | [`core/src/store/indexes/file.rs`](../core/src/store/indexes/file.rs), [`rid_reads.rs`](../core/src/store/indexes/rid_reads.rs), [`scan/gather.rs`](../core/src/store/scan/gather.rs) |
 | In-memory forms: compressed-resident columns, probes, view state | [`core/src/store/resident.rs`](../core/src/store/resident.rs), [`probes.rs`](../core/src/store/probes.rs), [`view/mod.rs`](../core/src/store/view/mod.rs) |
 | Session: registered encodings and zone aggregates | [`core/src/session.rs`](../core/src/session.rs) |
