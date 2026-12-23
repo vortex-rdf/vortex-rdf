@@ -6,15 +6,31 @@ use super::{Question, decide};
 use crate::store::test_hooks::ForcedViewListingRows;
 
 /// Whether a set of `codes` codes, `searched` of them listing `listed` rows,
-/// is listed for a view of `rows` rows.
+/// is listed for a served view of `rows` rows.
 fn lists(codes: usize, searched: usize, listed: u64, rows: usize) -> bool {
+    lists_for(true, codes, searched, listed, rows)
+}
+
+/// [`lists`], for a view `served` or not.
+fn lists_for(served: bool, codes: usize, searched: usize, listed: u64, rows: usize) -> bool {
     decide(Question::ViewListing {
         codes,
         searched,
         listed,
         rows,
+        served,
     })
     .is_lookup()
+}
+
+/// An unserved view's pass costs less before its first row than a served
+/// view's: over 20 rows, 30 codes pass where a served view lists them,
+/// and 4 codes listing a row each still list.
+#[test]
+fn an_unserved_pass_counts_a_smaller_fixed_cost() {
+    assert!(lists_for(true, 30, 0, 0, 20));
+    assert!(!lists_for(false, 30, 0, 0, 20));
+    assert!(lists_for(false, 4, 4, 4, 20));
 }
 
 /// Three codes listing a few rows each cost less than a pass over a hub's

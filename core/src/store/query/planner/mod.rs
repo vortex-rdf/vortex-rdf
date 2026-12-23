@@ -170,15 +170,16 @@ pub(crate) enum Question {
     },
     /// Whether a set of `codes` codes on `p` or `o` is listed for a view
     /// from its codes' own runs in that slot's own index rather than tested
-    /// over the view's `rows` rows (`query/located/listed.rs`): asked before
-    /// the first search, and after each with the `searched` codes' runs
-    /// listing `listed` rows between them. `Lookup` lists, `Pass` passes.
-    /// Priced by [`view_listing_pays`].
+    /// over the view's `rows` rows (`query/located/listed.rs`), by a served
+    /// pass where `served`: asked before the first search, and after each
+    /// with the `searched` codes' runs listing `listed` rows between them.
+    /// `Lookup` lists, `Pass` passes. Priced by [`view_listing_pays`].
     ViewListing {
         codes: usize,
         searched: usize,
         listed: u64,
         rows: usize,
+        served: bool,
     },
 }
 
@@ -258,7 +259,8 @@ pub(crate) fn decide(question: Question) -> Pick {
             searched,
             listed,
             rows,
-        } => view_listing_pays(codes, searched, listed, rows),
+            served,
+        } => view_listing_pays(codes, searched, listed, rows, served),
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
     observe!(Planned { question, pick });
@@ -464,14 +466,22 @@ fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> 
 
 /// Whether listing a set keep's `codes` codes for a view, the runs of the
 /// first `searched` listing `listed` rows between them, costs no more than
-/// a pass over the view's `rows` rows, its fixed cost included
+/// a pass over the view's `rows` rows, its fixed cost included: a served
+/// pass's ([`PASS_FIXED_ROWS`]) where `served`, else an unserved one's
+/// ([`VIEW_PASS_FIXED_ROWS`](rates::VIEW_PASS_FIXED_ROWS))
 /// ([`VIEW_LISTED_CODE_ROWS`](rates::VIEW_LISTED_CODE_ROWS) a code,
 /// [`VIEW_LISTED_ROW_ROWS`](rates::VIEW_LISTED_ROW_ROWS) a row listed, or
 /// what a test forced on this thread): weighed before the first search,
 /// and after each with the rows listed so far, or from the
 /// [`PROJECTED_SEARCHES`]th on with those the codes not yet searched would
 /// list at the same rate.
-fn view_listing_pays(codes: usize, searched: usize, listed: u64, rows: usize) -> bool {
+fn view_listing_pays(
+    codes: usize,
+    searched: usize,
+    listed: u64,
+    rows: usize,
+    served: bool,
+) -> bool {
     let (per_code, per_row) = (rates::VIEW_LISTED_CODE_ROWS, rates::VIEW_LISTED_ROW_ROWS);
     #[cfg(test)]
     let (per_code, per_row) =
@@ -480,8 +490,12 @@ fn view_listing_pays(codes: usize, searched: usize, listed: u64, rows: usize) ->
         true => listed,
         false => listed.saturating_mul(codes as u64) / searched as u64,
     };
+    let fixed = match served {
+        true => PASS_FIXED_ROWS as u64,
+        false => rates::VIEW_PASS_FIXED_ROWS,
+    };
     (codes as u64)
         .saturating_mul(per_code)
         .saturating_add(listed.saturating_mul(per_row))
-        <= (rows as u64).saturating_add(PASS_FIXED_ROWS as u64)
+        <= (rows as u64).saturating_add(fixed)
 }

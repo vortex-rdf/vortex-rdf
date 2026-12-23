@@ -599,6 +599,52 @@ async fn a_large_object_set_passes() {
     }
 }
 
+/// A subject's view of 20 rows, held in memory, under two predicates, so
+/// its objects are in no order over its run and no search of the run
+/// answers. Kept to 30 nodes as objects, its 20 among them, 30 searches
+/// cost more than the pass over its rows, whose fixed cost, an unserved
+/// pass's, is under a served pass's, so it passes; kept to 4 of its nodes,
+/// it lists them. (On file, its 20 rows are read point by point before
+/// either.)
+#[tokio::test]
+async fn a_small_views_large_set_passes() {
+    if !locate_enabled() {
+        return;
+    }
+    let small = iri_subject("small");
+    let mut quads = hub_quads();
+    for j in 0..20 {
+        let object = Term::NamedNode(iri(&format!("node{j:04}")));
+        let predicate = if j % 2 == 0 { "link" } else { "tag" };
+        quads.push(Quad::new(
+            small.clone(),
+            iri(predicate),
+            object,
+            numbered_graph(0),
+        ));
+    }
+    for index in INDEXES {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![index]).await;
+        for (residency, store) in &stores[..2] {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, Some(&small), None, None, None).await;
+            let thirty = [(QuadColumn::O, Keep::set(node_codes(store, 0..30).await))];
+            let (kept, want, listed) = kept_view(&view, &thirty).await;
+            assert_eq!(listed, 0, "{what}: 30 listed");
+            assert_eq!(kept.size().await.unwrap(), 20, "{what}: 30 size");
+            assert_eq!(row_list(&kept).await, want, "{what}: 30 rows");
+            let four = [(
+                QuadColumn::O,
+                Keep::set(node_codes(store, [0, 5, 10, 15]).await),
+            )];
+            let (kept, want, listed) = kept_view(&view, &four).await;
+            assert_eq!(listed, 1, "{what}: 4 listed");
+            assert_eq!(kept.size().await.unwrap(), 4, "{what}: 4 size");
+            assert_eq!(row_list(&kept).await, want, "{what}: 4 rows");
+        }
+    }
+}
+
 /// `link`'s view of a by-reference store, a run of `index:ref-p` whose ids
 /// the match leaves unread, kept on `o`: the keep waits, unlisted, for a
 /// read to run it on the pattern's located run (#304).
@@ -718,7 +764,7 @@ async fn a_repeated_code_lists_its_rows_once() {
 /// its 20 nodes projects the rows its listing lists, from the 16th of its
 /// codes searched, as the set without the repeats does: priced at 160 rows
 /// a row listed and nothing a code, both project their 20 nodes' 160 rows,
-/// 25,600 rows, within the whole view's 27,004 and the pass's fixed 8,192,
+/// 25,600 rows, within the whole view's 27,004 and the pass's fixed cost,
 /// and list. Its 16 nodes searched taken for 16 of its 40 codes would
 /// project 320 rows, 51,200, and pass.
 #[tokio::test]

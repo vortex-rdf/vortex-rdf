@@ -1579,7 +1579,7 @@ row. A search's limit below, and a location's, is about the set size at
 which the two were measured to cost the same (over runs of 31,776 and
 212,342 rows, a location's graph reads over graph-bound views of 20,096 and
 200,096), in memory and on file
-([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L276)).
+([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L278)).
 
 Before any of the ways below, served or not, the keep asks its column's
 **whole bounds**, the exact smallest and largest code a file's footer or an
@@ -2017,18 +2017,21 @@ so far:
 - a located run's (`Listing`), against the run's test of the kept slot at
   every row, or as far as a window's last row: its codes at 64 rows of the
   test each and the rows they list at 2 each
-  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L424)). A window
+  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L426)). A window
   the estimate leaves to the test lists the rest of the run once the test
   has cost as much (`Relisting`). A probe's keeps ask it, and a
   by-reference view's waiting keeps, which run on the pattern's run;
 - a view's (`ViewListing`), against a pass over its rows: its codes at 256
-  rows each and the rows they list at 12 each, against its rows and 8,192
-  more ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L474)).
+  rows each and the rows they list at 12 each, against its rows and the
+  pass's fixed cost, 8,192 rows for a served view's pass and 2,048 for any
+  other's ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L478)).
   Measured over views of 200,000 and 2,000,000 rows (a store's every row,
   a subject's, a graph's, and served; built in memory, on file and read
   into memory from file) kept to 1 to 4,096 codes listing 1 to 64 rows
   each, the rule took 0.7% to 2.3% longer than always taking the faster
-  way. A served `??o?` view asks it before its run is located, any other
+  way; over unserved views of 4 to 16,000 rows, 5.9%, where a served
+  pass's fixed cost took 9.3%, listing up to 30 codes for a view of a few
+  hundred rows that lists faster only to 2 to 8. A served `??o?` view asks it before its run is located, any other
   view (`run_probe`'s among them) once the searches and point reads of
   [§15.1](#151-keep--a-code-set-or-range-per-column) decline the set, but
   for one whose match names its pattern ([§10](#10-chained-matches)): its
