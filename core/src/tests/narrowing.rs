@@ -268,18 +268,19 @@ async fn assert_windows_match_slicing(store: &VortexRdfStore, tag: &str) {
     }
 }
 
-/// Inside a subject run of width 8, a range keep on `p` and a set of one code
-/// (one bounded search of ⌊log2 8⌋ + 1 = 4 steps, fewer than the run's rows;
-/// a code inside the run, and its last row, which ends the search) are
-/// answered by binary search inside the run, reading the column there rather
-/// than searching its encoding whole; a set of two codes (8 steps) takes the
-/// pass over the run. Every keep equals brute force.
+/// Inside a subject run of width 32, a range keep on `p` and sets of up to
+/// 15 codes (bounded searches of ⌊log2 32⌋ + 1 = 6 steps a code, 90 at
+/// most, fewer than the pass's 32 rows and its fixed 64 reads; a code inside
+/// the run, and its last row, which ends the search) are answered by binary
+/// search inside the run, reading the column there rather than searching its
+/// encoding whole; a set of 16 codes (96 steps) takes the pass over the run.
+/// Every keep equals brute force.
 async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
-    let quads: Vec<Quad> = (0..64)
+    let quads: Vec<Quad> = (0..256)
         .map(|i| {
             make_quad(
-                &format!("http://example.org/s{}", i / 8),
-                &format!("http://example.org/p{}", i % 8),
+                &format!("http://example.org/s{}", i / 32),
+                &format!("http://example.org/p{:02}", i % 32),
                 &format!("o{}", i % 3),
                 GraphName::DefaultGraph,
             )
@@ -288,19 +289,21 @@ async fn assert_sorted_run_keeps_engage(indexes: Indexes, tag: &str) {
     let store = streamed_store(quads, LayoutStrategy::Dictionary, indexes).await;
     let s3 = iri_subject("s3");
     let run = matched_view(&store, Some(&s3), None, None, None).await;
-    assert_eq!(run.debug_selection_range(), Some(24..32), "{tag}");
+    assert_eq!(run.debug_selection_range(), Some(96..128), "{tag}");
     let rows = sorted_rows(&run).await;
     let dict = store.dict_reader().unwrap();
     let mut p = Vec::new();
-    for i in 0..8 {
-        let term = format!("<http://example.org/p{i}>");
+    for i in 0..32 {
+        let term = format!("<http://example.org/p{i:02}>");
         p.push(dict.encode(&term).await.unwrap().unwrap());
     }
+    let every_other = |n| p.iter().copied().step_by(2).take(n);
     for (keep, searched) in [
         (Keep::range(p[2]..p[5]), true),
         (Keep::set([p[4]]), true),
-        (Keep::set([p[7]]), true),
-        (Keep::set([p[1], p[6]]), false),
+        (Keep::set([p[31]]), true),
+        (Keep::set(every_other(15)), true),
+        (Keep::set(every_other(16)), false),
     ] {
         let rec = Recorder::start();
         let narrowed = run.keep(QuadColumn::P, &keep).await.unwrap();
@@ -361,10 +364,10 @@ async fn test_keep_on_a_column_no_probe_reads_decodes_the_selection() {
 
 /// Over every row of a store sorted by subject, a keep on `s` is a binary
 /// search, the whole base being one run of the subject column, which its
-/// encoding searches whole: ranges and sets of up to 15 codes (⌊log2 3000⌋ +
-/// 1 = 12 probe reads a code, fewer than the pass's 3,000 / 16 = 187) equal
-/// brute force over the store's rows in base order; a set of 16 codes or
-/// more takes the pass.
+/// encoding searches whole: ranges and sets of up to 47 codes (⌊log2 3000⌋ +
+/// 1 = 12 probe reads a code, 564 at most, fewer than the pass's 3,000 / 16
+/// = 187 and its fixed 384) equal brute force over the store's rows in base
+/// order; a set of 48 codes or more takes the pass.
 #[tokio::test]
 async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -383,8 +386,8 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
         (Keep::range(lo + 7..mid), true),
         (Keep::range(mid..mid + 1), true),
         (Keep::set([lo, lo + 41, mid, hi - 1]), true),
-        (Keep::set((lo..hi).step_by(100).take(15)), true),
-        (Keep::set((lo..hi).step_by(100).take(16)), false),
+        (Keep::set((lo..hi).step_by(50).take(47)), true),
+        (Keep::set((lo..hi).step_by(50).take(48)), false),
         (Keep::set(lo + 1..hi), false),
     ] {
         let rec = Recorder::start();
