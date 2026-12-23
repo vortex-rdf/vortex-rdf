@@ -202,7 +202,7 @@ impl VortexRdfStore {
         // own index before the view's span is found: the listing needs none
         // of the view's rows, which a pass it leaves the keep to reads in
         // its turn.
-        if let (QuadColumn::P | QuadColumn::O, Keep::Set(codes)) = (column, keep)
+        if let (QuadColumn::P | QuadColumn::O, Keep::Set(_)) = (column, keep)
             && !sorted
             && locate
             && !served.is_narrowed()
@@ -212,7 +212,7 @@ impl VortexRdfStore {
             // Weighed against the most rows the view may hold, as a lookup is
             // ([`Served::may_look_up`]).
             let at_most = served.rows_at_most();
-            let Some(listing) = self.view_listing(column, codes, &pins, None, at_most, true) else {
+            let Some(listing) = self.view_listing(column, keep, &pins, None, at_most, true) else {
                 return Ok(None);
             };
             // Boxed: its searches and reads would otherwise enlarge every

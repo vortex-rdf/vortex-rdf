@@ -37,7 +37,8 @@ fn blocks_read(rec: &Recorder) -> u64 {
 }
 
 /// A range on the object, the parents `n0000` to `n0099`, whose 500
-/// children no listing reads: a listing takes a set.
+/// children are one slice of `index:ref-o`: two searches list them where
+/// that costs less than the run's test.
 async fn children_range(store: &VortexRdfStore) -> Keep {
     let lo = code_of(store, "<http://example.org/n0000>").await;
     let hi = code_of(store, "<http://example.org/n0100>").await;
@@ -278,8 +279,9 @@ async fn a_keep_on_a_by_reference_views_predicate_is_decided_by_its_code() {
 }
 
 /// Asserts that the read `rec` saw walked the run only to its 64th kept
-/// row: one located run of 64 rows, none of the run's ids read, and fewer
-/// rows of its blocks read than the run's 19,999.
+/// row: one located run of 64 rows, its keep tested and nothing listed,
+/// none of the run's ids read, and fewer rows of its blocks read than the
+/// run's 19,999.
 fn assert_walked_to_64(rec: &Recorder, what: &str) {
     assert_eq!(ids_read(rec), 0, "{what}: no id read");
     assert!(
@@ -288,21 +290,32 @@ fn assert_walked_to_64(rec: &Recorder, what: &str) {
         blocks_read(rec)
     );
     assert_eq!(
+        (
+            rec.count_where(|e| matches!(e, Event::LocatedKeepListed(_))),
+            rec.count_where(|e| matches!(e, Event::LocatedKeepTested(_))) > 0,
+        ),
+        (0, true),
+        "{what}: tested, nothing listed"
+    );
+    assert_eq!(
         rec.count(&Event::PendingKeepsLocated(64)),
         1,
         "{what}: one located run"
     );
 }
 
-/// A window or capped count of the range on the object, which no listing
-/// reads, walks the run's blocks from its start only until it has its
-/// rows, as a probe's window does: the first 64 of the 500 children, each
-/// read on a fresh keep.
+/// A window or capped count of the range on the object, its listing forced
+/// to cost more than the run's test, walks the run's blocks from its start
+/// only until it has its rows, as a probe's window does: the first 64 of
+/// the 500 children, each read on a fresh keep.
 #[tokio::test]
 async fn a_by_reference_views_window_walks_its_run_only_to_its_last_row() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
     if !locate_enabled() {
         return;
     }
+    let _costs = ForcedListingTestRows::set((1 << 32, 0));
     let quads = tree_quads(20_000);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
@@ -373,12 +386,15 @@ async fn a_capped_count_past_its_rows_runs_the_keeps_once_for_clones() {
 
 /// A window reaching past the rows its keeps keep walks the whole run, so
 /// its rows are the keeps' run, which the view's count and a clone's rows
-/// read without walking it again: the range on the object, tested at the
-/// run's rows (500 children in a window of 600), and the parents' set,
-/// listed (40 children in a window of 64). Catches a whole walk not kept
-/// for the view and its clones, which would walk the run a second time.
+/// read without walking it again: the range on the object, its listing
+/// forced to cost more, tested at the run's rows (500 children in a window
+/// of 600), and the parents' set, listed (40 children in a window of 64).
+/// Catches a whole walk not kept for the view and its clones, which would
+/// walk the run a second time.
 #[tokio::test]
 async fn a_window_past_its_rows_runs_the_keeps_once_for_clones() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
     if !locate_enabled() {
         return;
     }
@@ -392,6 +408,7 @@ async fn a_window_past_its_rows_runs_the_keeps_once_for_clones() {
             ("listed", parents(store).await, 64),
         ];
         for (how, keep, reach) in cases {
+            let _costs = (how == "tested").then(|| ForcedListingTestRows::set((1 << 32, 0)));
             let what = format!("{residency}, {how}");
             let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
             assert!(want.len() < reach, "{what}: the window reaches past");

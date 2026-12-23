@@ -31,7 +31,7 @@ impl VortexRdfStore {
         rows: &RowSelection,
         base_len: usize,
     ) -> Result<Option<RowSelection>> {
-        let (QuadColumn::P | QuadColumn::O, Keep::Set(codes)) = (column, keep) else {
+        let (QuadColumn::P | QuadColumn::O, Keep::Set(_)) = (column, keep) else {
             return Ok(None);
         };
         if self.run_pattern().is_some() {
@@ -47,7 +47,7 @@ impl VortexRdfStore {
             rows => rows.as_rows(base_len).span(),
         };
         let pins = [None; 4];
-        let Some(listing) = self.view_listing(column, codes, &pins, span, selected, false) else {
+        let Some(listing) = self.view_listing(column, keep, &pins, span, selected, false) else {
             return Ok(None);
         };
         // Boxed: its searches and reads would otherwise enlarge every keep's

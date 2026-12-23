@@ -171,15 +171,17 @@ async fn a_listed_runs_graph_check_reads_only_its_mixed_zones() {
 /// 0..40,000, its objects in order, graph 1's then graph 2's), taken in
 /// column order (the graph keep is listed first), each read only in the
 /// zones that leave it mixed, at the rows the keeps before it left: the
-/// object range, from `o20480`, reads the run's rows in zone 2, where it
-/// starts, and zone 4, which the type run's object leaves mixed, and drops
-/// the rows before it; the graph keep, of graph 2, then reads the run's
-/// rows in zones 2 and 4, where graphs 1 and 2 meet, but in zone 2 only
-/// the half the range left. With zones off each reads every row the one
-/// before it left.
+/// object range, from `o20480`, priced out of its listing, reads the run's
+/// rows in zone 2, where it starts, and zone 4, which the type run's object
+/// leaves mixed, and drops the rows before it; the graph keep, of graph 2,
+/// then reads the run's rows in zones 2 and 4, where graphs 1 and 2 meet,
+/// but in zone 2 only the half the range left. Listed instead, as its slice
+/// of `index:ref-o`, the range reads none of the run's rows, and the graph
+/// keep reads the same rows of those it lists. With zones off each reads
+/// every row the one before it left.
 #[tokio::test]
 async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
-    use crate::store::test_hooks::ForcedZones;
+    use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
 
     if !locate_enabled() {
         return;
@@ -196,23 +198,33 @@ async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
             .keep(QuadColumn::G, Keep::set([g2]))
             .keep(QuadColumn::O, Keep::range(first..past));
         let count = || async { store.count_probe(&probe).await.unwrap() };
-        let (counted, rec) = zones_agree(tag, count).await;
-        assert_eq!(counted, RUN - from, "{tag}: the rows from o{from}");
-        assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
-        let objects = ZONE_ROWS + zone_4;
-        let graphs = (3 * ZONE_ROWS - from) + zone_4;
-        assert_eq!(
-            keep_rows_read(&rec),
-            (objects + graphs) as u64,
-            "{tag}: each keep's mixed zones, at the rows the one before it left"
-        );
-        drop(rec);
-        answers_as_rows_do(tag, store, &probe, RUN - from).await;
-        let _off = ForcedZones::set(false);
-        let rec = Recorder::start();
-        count().await;
-        let read = (RUN + RUN - from) as u64;
-        assert_eq!(keep_rows_read(&rec), read, "{tag}: zones off");
+        for listed in [false, true] {
+            let what = format!("{tag}, {}", if listed { "listed" } else { "tested" });
+            let _costs = ForcedListingTestRows::set(if listed { (0, 0) } else { (1 << 32, 0) });
+            let (counted, rec) = zones_agree(&what, count).await;
+            assert_eq!(counted, RUN - from, "{what}: the rows from o{from}");
+            assert_eq!(
+                rec.count(&Event::ProbeLocated),
+                1,
+                "{what}: the run answers"
+            );
+            let listings = rec.count_where(|e| matches!(e, Event::LocatedKeepListed(_)));
+            assert_eq!(listings, usize::from(listed), "{what}: the range's listing");
+            let objects = if listed { 0 } else { ZONE_ROWS + zone_4 };
+            let graphs = (3 * ZONE_ROWS - from) + zone_4;
+            assert_eq!(
+                keep_rows_read(&rec),
+                (objects + graphs) as u64,
+                "{what}: each keep's mixed zones, at the rows the one before it left"
+            );
+            drop(rec);
+            answers_as_rows_do(&what, store, &probe, RUN - from).await;
+            let _off = ForcedZones::set(false);
+            let rec = Recorder::start();
+            count().await;
+            let read = if listed { RUN - from } else { RUN + RUN - from };
+            assert_eq!(keep_rows_read(&rec), read as u64, "{what}: zones off");
+        }
     }
 }
 
