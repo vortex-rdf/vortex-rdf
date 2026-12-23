@@ -49,6 +49,11 @@ public record TermPredicate(String kind, String arg, String flags, CaseMap caseM
 	/**
 	 * A predicate of every argument; only {@code caseMap} may be {@code null}.
 	 *
+	 * @param kind the kind
+	 * @param arg the kind's argument
+	 * @param flags {@code regex}'s flags; {@code ""} for none
+	 * @param caseMap the case a string kind maps its text to; {@code null} for none
+	 * @param asStr whether a string kind reads {@code STR()} of any term
 	 * @throws NullPointerException if {@code kind}, {@code arg} or {@code flags} is {@code null}
 	 */
 	public TermPredicate {
