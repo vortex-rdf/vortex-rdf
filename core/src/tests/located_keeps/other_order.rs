@@ -714,6 +714,40 @@ async fn a_repeated_code_lists_its_rows_once() {
     }
 }
 
+/// A set built as `Keep::Set` straight from a buffer that repeats each of
+/// its 20 nodes projects the rows its listing lists, from the 16th of its
+/// codes searched, as the set without the repeats does: priced at 160 rows
+/// a row listed and nothing a code, both project their 20 nodes' 160 rows,
+/// 25,600 rows, within the whole view's 27,004 and the pass's fixed 8,192,
+/// and list. Its 16 nodes searched taken for 16 of its 40 codes would
+/// project 320 rows, 51,200, and pass.
+#[tokio::test]
+async fn a_set_with_repeats_projects_its_listing_as_without_them() {
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedViewListingRows::set((0, 160));
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let view = matched_view(store, None, None, None, None).await;
+            let codes = node_codes(store, 0..20).await;
+            let twice: Vec<TermCode> = codes.iter().flat_map(|&code| [code, code]).collect();
+            let sets = [
+                ("unique", Keep::set(codes)),
+                ("repeated", Keep::Set(Buffer::from(twice))),
+            ];
+            for (set, keep) in sets {
+                let what = format!("{index:?}, {residency}, {set}");
+                let (kept, want, listed) = kept_view(&view, &[(QuadColumn::O, keep)]).await;
+                assert_eq!(listed, 1, "{what}: listed");
+                assert_eq!(kept.size().await.unwrap(), 160, "{what}: size");
+                assert_eq!(row_list(&kept).await, want, "{what}: rows");
+            }
+        }
+    }
+}
+
 /// The other-order benches' store (`hub_file` in `benches/benchmark.rs`):
 /// 16 hubs, each linking and tagging the same 4,000 objects, 128,000 quads,
 /// a hub's 8,000 rows in the base sorted by predicate, then object.
