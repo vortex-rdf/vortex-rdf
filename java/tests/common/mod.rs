@@ -249,6 +249,24 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
     })
 }
 
+/// The row-count and distinct-count hints of a probe's view as core gives them:
+/// [`VortexRdfStore::probe_statistics`]. The tests' reference for the statistics the engine hands over.
+pub fn reference_statistics(
+    path: &str,
+    in_memory: bool,
+    probe: &Probe,
+) -> (
+    vortex_rdf_core::RowCountHint,
+    [Option<vortex_rdf_core::DistinctCountHint>; 4],
+) {
+    with_reference(path, in_memory, |runtime, store| {
+        let stats = runtime
+            .block_on(store.probe_statistics(probe))
+            .expect("the probe's statistics");
+        (stats.rows, stats.distinct_counts)
+    })
+}
+
 /// The chunk limits the Java side reads with: `Payload.java`'s `CHUNK_ROWS`, `CHUNK_BYTES` and `LARGE_TERM`.
 pub const JAVA_LIMITS: Limits = Limits {
     rows: 65_536,

@@ -321,6 +321,55 @@ async fn test_view_statistics_file_backed() {
     assert_eq!(by_pg.size().await.unwrap(), 200);
 }
 
+/// A probe's statistics describe its view as a caller chains it: matched,
+/// then kept by [`keep_many`](VortexRdfStore::keep_many), then windowed.
+/// With no index, a keep on the objects of a predicate's rows waits, no
+/// lookup answering it: the predicate's 600 rows bound the 85 it keeps. A
+/// window runs the waiting keep as far as it reaches, and a keep on the
+/// subjects of the whole store is a search of the sorted base, run when
+/// called: both count their rows exactly.
+#[tokio::test]
+async fn test_probe_statistics_leave_pass_keeps_waiting() {
+    let memory = built_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
+    let files = file_stores().await;
+    let stores = std::iter::once(("memory/none".to_string(), memory)).chain(
+        files
+            .iter()
+            .filter(|f| f.index == IndexConfig::NoIndex)
+            .map(|f| (f.tag(), f.store.clone())),
+    );
+    let by_p = Probe::new(None, Some(iri("p1")), None, None);
+    for (tag, store) in stores {
+        let dict = store.dict_reader().unwrap();
+        let o3 = dict.encode("\"o3\"").await.unwrap().unwrap();
+        let s17 = dict
+            .encode("<http://example.org/s0017>")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let kept = by_p.clone().keep(QuadColumn::O, Keep::set([o3]));
+        let stats = store.probe_statistics(&kept).await.unwrap();
+        assert_eq!(stats.rows, RowCountHint::at_most(600), "{tag}: kept");
+        assert!(stats.pending_filter, "{tag}: kept");
+        assert_eq!(store.count_probe(&kept).await.unwrap(), 85, "{tag}");
+
+        let windowed = kept.window(1, Some(3));
+        let stats = store.probe_statistics(&windowed).await.unwrap();
+        assert_eq!(stats.rows, RowCountHint::exact(3), "{tag}: windowed");
+
+        let subject = Probe::default().keep(QuadColumn::S, Keep::set([s17]));
+        let stats = store.probe_statistics(&subject).await.unwrap();
+        assert_eq!(stats.rows, RowCountHint::exact(1), "{tag}: subject");
+
+        assert_eq!(
+            store.probe_statistics(&by_p).await.unwrap(),
+            store.run_probe(&by_p).await.unwrap().view_statistics(),
+            "{tag}: unnarrowed, the match's"
+        );
+    }
+}
+
 /// `view`'s distinct count hints against its rows' distinct subjects and
 /// objects: bounds they stay within, and the counts themselves wherever they
 /// are exact. Neither the predicate nor the graph is counted.

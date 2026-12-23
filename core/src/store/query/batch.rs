@@ -22,7 +22,7 @@ use crate::store::query::keep::Keep;
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
-use crate::{CodeChunkStream, CodePattern, DictReader, SharedQuad};
+use crate::{CodeChunkStream, CodePattern, DictReader, SharedQuad, ViewStatistics};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
@@ -316,6 +316,35 @@ impl VortexRdfStore {
                 .saturating_sub(probe.offset)),
             None => Ok(view.size().await?.saturating_sub(probe.offset)),
         }
+    }
+
+    /// The [`view_statistics`](Self::view_statistics) of one probe's view,
+    /// built as a caller chains it: its pattern matched as
+    /// [`match_pattern`](Self::match_pattern) matches one, then its keeps
+    /// applied by [`keep_many`](Self::keep_many) and its window by
+    /// [`window`](Self::window). A keep a lookup answers runs, and one only
+    /// a pass over the rows answers waits, the rows before it bounding the
+    /// count; a window runs waiting keeps and a pending filter only as far
+    /// as it reaches, and counts the rows it keeps. The bindings' statistics
+    /// of a probe.
+    pub async fn probe_statistics(&self, probe: &Probe) -> Result<ViewStatistics> {
+        let unnarrowed = Probe {
+            subject: probe.subject.clone(),
+            predicate: probe.predicate.clone(),
+            object: probe.object.clone(),
+            graph: probe.graph.clone(),
+            ..Probe::default()
+        };
+        let kept = self
+            .run_probe(&unnarrowed)
+            .await?
+            .keep_many(&probe.keeps)
+            .await?;
+        let view = match (probe.offset, probe.limit) {
+            (0, None) => kept,
+            (offset, limit) => kept.window(offset, limit.unwrap_or(usize::MAX)).await?,
+        };
+        Ok(view.view_statistics())
     }
 
     /// One probe's view: its pattern, keeps and window, through the general

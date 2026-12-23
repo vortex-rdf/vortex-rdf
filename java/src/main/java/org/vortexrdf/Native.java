@@ -53,6 +53,13 @@ final class Native {
 	static native long count(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
 			long token);
 
+	/**
+	 * One probe's view statistics, the probe crossing as {@link #count} takes it: ten longs, which
+	 * {@link ViewStatistics#of} reads.
+	 */
+	static native long[] viewStatistics(long handle, String[] terms, long s, long p, long o, long g, long[] narrowing,
+			long token);
+
 	/** The native objects held by handle and not yet freed, in this process: term and code streams. */
 	static native long openHandles();
 
