@@ -64,18 +64,6 @@ fn kept(probe: &Probe, keeps: Vec<(QuadColumn, Keep)>) -> Probe {
         })
 }
 
-/// `rows`, those every one of `keeps` admits, in order.
-pub(super) fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .filter(|row| {
-            keeps
-                .iter()
-                .all(|(column, keep)| keep.admits(row[column.index()]))
-        })
-        .copied()
-        .collect()
-}
-
 /// A probe case: its name, its pattern's probe, and its keeps.
 type KeptCase = (&'static str, Probe, Vec<(QuadColumn, Keep)>);
 

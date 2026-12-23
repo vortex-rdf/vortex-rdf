@@ -111,7 +111,7 @@ pub(crate) enum Question {
     /// Whether a keep on the column that orders a window of `window_rows`
     /// rows of the sorted base, a column of `column_rows` rows, is searched
     /// in that window rather than left to what `declined` does over the
-    /// `selected` rows (`query/keep/memory.rs`): a set of `codes` codes, or
+    /// `selected` rows (`query/keep/memory/`): a set of `codes` codes, or
     /// a range (`None`), which is always searched. `Lookup` searches,
     /// `Pass` declines. Priced by [`searches_cost_less`].
     MemorySearch {
@@ -300,16 +300,16 @@ fn run_declines(
         && lookups_cost_less(lookups, per_lookup, tested)
 }
 
-// ── In memory (`query/keep/memory.rs`) ──────────────────────────────────
+// ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
 /// Whether searching a window of `window_rows` rows (a run of the sorted
 /// base that the keep's column orders, of a column of `column_rows` rows)
 /// for the rows a keep admits costs less than what `declined` does over the
 /// `selected` rows: a range (`codes`: `None`) is always two lower bounds; a
 /// set's `codes` searches, one per code, are counted in probe reads against
-/// a pass that reads each row through the probe up to
-/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, one probe read (`value_at`) a
-/// row, and decodes them when wider, a probe read costing
+/// a pass that reads its rows through the probe up to
+/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, counted as one probe read a row,
+/// and decodes them when wider, a probe read costing
 /// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows. A code costs
 /// [`WHOLE_COLUMN_SEARCH_READS`] against a pass over an id list, which only
 /// the whole column holds, else ⌊log2 window⌋ + 1, one at each step of a

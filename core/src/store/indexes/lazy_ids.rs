@@ -13,13 +13,11 @@ use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
 use vortex_rdf_encoded_search::{OwnedSortedProbe, SortedProbe};
 
-use super::components::{
-    self, probed_row_ids, probed_row_ids_at, run_order_row_ids, sorted_row_ids,
-};
 use super::get_or_try_init;
 use super::graph_check::GraphCheck;
 #[cfg(feature = "file-io")]
 use super::rid_reads::{read_located_rids, read_located_runs_rids, scan_index_row_ids};
+use super::row_ids::{self, probed_row_ids, probed_row_ids_at, run_order_row_ids, sorted_row_ids};
 use super::serve::ServedSpan;
 use crate::error::Result;
 use crate::observe::observe;
@@ -410,11 +408,17 @@ impl CheckedRun {
 }
 
 impl LazyRowIds {
+    /// Whether the ids have been read into base order, by this or any clone:
+    /// reading them again reads nothing.
+    pub(crate) fn is_read(&self) -> bool {
+        self.sorted_cell().get().is_some()
+    }
+
     /// Test-only hook: whether the ids have been computed, so a test can pin
     /// a read answered without them.
     #[cfg(test)]
     pub(crate) fn debug_materialized(&self) -> bool {
-        self.sorted_cell().get().is_some()
+        self.is_read()
     }
 
     /// Where the ids sorted into base order are kept.
@@ -688,7 +692,7 @@ impl LazyRowIds {
                 // A run already decoded in its component's order sorts a copy
                 // of that, rather than decoding the rids again.
                 LazyRowIds::Component(run) => match run.run_order.get() {
-                    Some(run_order) => components::sorted_copy(run_order)?,
+                    Some(run_order) => row_ids::sorted_copy(run_order)?,
                     None => sorted_row_ids(run.rids.clone())?,
                 },
                 // A checked run's matching ids are kept as they are where
@@ -697,11 +701,11 @@ impl LazyRowIds {
                     let ids = run.run_order()?;
                     match run.ascending || ids.is_sorted() {
                         true => ids,
-                        false => components::sorted_copy(&ids)?,
+                        false => row_ids::sorted_copy(&ids)?,
                     }
                 }
-                LazyRowIds::Narrowed(run) => components::sorted_copy(&run.run_order()?)?,
-                LazyRowIds::Unsorted { ids, .. } => components::sorted_copy(ids)?,
+                LazyRowIds::Narrowed(run) => row_ids::sorted_copy(&run.run_order()?)?,
+                LazyRowIds::Unsorted { ids, .. } => row_ids::sorted_copy(ids)?,
                 #[cfg(feature = "file-io")]
                 LazyRowIds::IndexChild { .. }
                 | LazyRowIds::LocatedRun { .. }

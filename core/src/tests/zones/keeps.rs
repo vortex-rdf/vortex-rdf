@@ -79,18 +79,6 @@ async fn objects(store: &VortexRdfStore, ks: &[usize]) -> Keep {
     Keep::set(codes)
 }
 
-/// `rows`, those every one of `keeps` admits, in order.
-fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .filter(|row| {
-            keeps
-                .iter()
-                .all(|(column, keep)| keep.admits(row[column.index()]))
-        })
-        .copied()
-        .collect()
-}
-
 /// The rows of `store` kept by `keeps` in order, in base order.
 async fn kept_rows(store: &VortexRdfStore, keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
     let mut view = store.clone();
