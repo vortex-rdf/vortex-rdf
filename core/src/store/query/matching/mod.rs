@@ -42,12 +42,18 @@ pub(crate) enum IdsNeed {
     /// a count of a pending run reads no id, and a window reads only the
     /// rows it takes.
     CountOrWindow { reach: usize },
+    /// The view is kept, then counted or windowed (a probe's keeps): as
+    /// `CountOrWindow` of every row, its pending run naming its pattern where
+    /// the run is wide, as `Rows`' does, so that a subject set kept on it is
+    /// located in the base ([`located_keep`](VortexRdfStore::located_keep))
+    /// whatever the read takes of what it keeps.
+    Kept,
 }
 
 impl IdsNeed {
     /// Whether the view is only counted, windowed or kept.
     pub(crate) fn counts_or_windows(self) -> bool {
-        matches!(self, IdsNeed::CountOrWindow { .. })
+        matches!(self, IdsNeed::CountOrWindow { .. } | IdsNeed::Kept)
     }
 
     /// Whether the view is only windowed or its count capped: it reaches
@@ -82,8 +88,8 @@ impl VortexRdfStore {
     }
 
     /// [`match_pattern`](Self::match_pattern) for a caller whose use of the
-    /// view `need` describes; with [`IdsNeed::CountOrWindow`] the view must
-    /// only be counted, windowed or kept.
+    /// view `need` describes; with [`IdsNeed::CountOrWindow`] or
+    /// [`IdsNeed::Kept`] the view must only be counted, windowed or kept.
     pub(crate) async fn match_pattern_for(
         &self,
         subject: Option<&NamedOrBlankNode>,
@@ -166,11 +172,12 @@ impl VortexRdfStore {
         };
         // Matched over every base row, pending ids are (with the filter the
         // match left beside them) exactly the pattern's matches. A view built
-        // for its rows, which a caller may chain on, names the pattern where
+        // for its rows, which a caller may chain on, or for a probe's keeps,
+        // which may locate its subjects in the base, names the pattern where
         // its run is wide enough that computing the ids costs more than
         // keeping the pattern.
         if every_row
-            && need == IdsNeed::Rows
+            && matches!(need, IdsNeed::Rows | IdsNeed::Kept)
             && let ViewSelection::Pending { ids, matches } = &mut matched.quads.selection
             && ids.len_if_known().is_none_or(|rows| rows >= CHAIN_MIN_ROWS)
         {

@@ -540,15 +540,14 @@ impl VortexRdfStore {
         // count's reach, else every row.
         let reach = match need {
             IdsNeed::CountOrWindow { reach } => reach,
-            IdsNeed::Rows => usize::MAX,
+            IdsNeed::Rows | IdsNeed::Kept => usize::MAX,
         };
         // The match resolves its whole selection for the keeps, whatever the
-        // window takes of what they keep, so the path that answers it never
-        // depends on the window: the keeps' pass stops at the reach instead.
+        // window takes of what they keep, and names its pattern as a match
+        // read row by row does, so the path that answers it never depends on
+        // the read: the keeps' pass stops at the reach instead.
         let need = match need {
-            IdsNeed::CountOrWindow { .. } if !probe.keeps.is_empty() => {
-                IdsNeed::CountOrWindow { reach: usize::MAX }
-            }
+            IdsNeed::CountOrWindow { .. } if !probe.keeps.is_empty() => IdsNeed::Kept,
             need => need,
         };
         let matched = self.match_slots(pattern, need).await?;
