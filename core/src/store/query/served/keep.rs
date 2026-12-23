@@ -20,9 +20,16 @@
 //!    at those rows, which hold the subjects' rows in every graph, so a
 //!    graph-bound view is located only while those reads cost less than the
 //!    pass. The kept view is a view on the base, read in base order, since
-//!    finding those rows in the index would cost a search a row. A narrowed
-//!    view (a window, partition, keep or chained match) passes (4), since
-//!    the rows it covers are a part of the run the base does not know.
+//!    finding those rows in the index would cost a search a row. On file a
+//!    search that reaches a chunk whose encoding the probes decline gives
+//!    up there. Behind no column pinned past the prefix how many subjects it
+//!    located first depends on how far the read reaches: every row the view
+//!    covers is then tested once, when called, and the kept rows read off
+//!    the base, in base order, as every other read of the keep reads them.
+//!    Behind one every read searches every subject and gives up alike: it
+//!    passes (4). A narrowed view (a window,
+//!    partition, keep or chained match) passes (4), since the rows it covers
+//!    are a part of the run the base does not know.
 //! 4. Any other keep, and a set too large for its lookups to cost less than
 //!    the pass ([`Question::ServedSearch`], [`Question::ServedLocate`]), tests
 //!    the rows the view covers in the index's order. It waits on the view
@@ -55,7 +62,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::{KeyRole, ServedSpan};
-use crate::store::query::keep::{Keep, KeepTest};
+use crate::store::query::keep::{Keep, KeepTest, Located};
 use crate::store::query::planner::{Question, decide};
 use crate::store::schema::QuadColumn;
 
@@ -84,6 +91,19 @@ impl VortexRdfStore {
         {
             return Ok(Some(kept));
         }
+        self.served_pass(&served, column, keep).await
+    }
+
+    /// The rows of this served view whose `column` code the keep admits, by
+    /// a pass testing every row the view covers, in the index's order: the
+    /// view narrowed to them, served, or the empty view. `None` for an
+    /// in-memory view whose column no probe of its component reads.
+    async fn served_pass(
+        &self,
+        served: &Served<'_>,
+        column: QuadColumn,
+        keep: &Keep,
+    ) -> Result<Option<Self>> {
         let span = served.span().await?;
         if span.len() == 0 {
             return Ok(Some(self.empty_view()));
@@ -94,7 +114,7 @@ impl VortexRdfStore {
             return Ok(None);
         };
         observe!(ServedKeepPass(span.len()));
-        self.served_kept(&served, ServedSpan::Kept(Arc::new(kept)))
+        self.served_kept(served, ServedSpan::Kept(Arc::new(kept)))
             .map(Some)
     }
 
@@ -177,13 +197,24 @@ impl VortexRdfStore {
                 rows: span.len(),
             })
             .is_lookup()
-            && let Some(rows) = self
+        {
+            let pins = keys.pins();
+            let located = self
                 .quads
                 .backend
-                .located_subjects(&keys.pins(), codes.as_slice(), span.len(), reach)
-                .await?
-        {
-            return Ok(Some(self.located_view(rows)));
+                .located_subjects(&pins, codes.as_slice(), span.len(), reach)
+                .await?;
+            match located {
+                Located::Rows(rows) => return Ok(Some(self.located_view(rows))),
+                // How many subjects it located depends on the reach; the
+                // pass's rows, read off the base, keep base order for all.
+                Located::GaveUp => {
+                    if let Some(passed) = self.served_pass(&served, column, keep).await? {
+                        return passed.served_on_base().await.map(Some);
+                    }
+                }
+                Located::Declined => {}
+            }
         }
         Ok(None)
     }

@@ -45,6 +45,7 @@ mod zones;
 
 pub(in crate::store) use pending::PendingKeeps;
 pub(in crate::store::query) use sorted::SortedColumn;
+pub(in crate::store::query) use subjects::Located;
 pub(in crate::store::query) use zones::keeps_zone_set;
 
 use std::ops::Range;

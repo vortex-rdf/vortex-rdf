@@ -14,7 +14,9 @@
 //!
 //! Either way the rows' only cost is the subjects' lookups, which a set too
 //! large to cost less than a pass over the view's rows declines
-//! ([`Question::ServedLocate`]).
+//! ([`Question::ServedLocate`]). On file a chunk whose encoding the probes
+//! decline is found only when a search reaches it, and the location gives
+//! up there ([`Located`]).
 
 use std::ops::Range;
 
@@ -34,6 +36,22 @@ use crate::zone_stats::zone_map::eq_on_bounds;
 /// The code each column holds over every row of a view, where its terms pin
 /// one, by the column's `(s, p, o, g)` position.
 pub(in crate::store::query) type Pins = [Option<TermCode>; 4];
+
+/// What a location of subjects in the base found
+/// ([`Backend::located_subjects`]).
+pub(in crate::store::query) enum Located {
+    /// The base rows located, ascending.
+    Rows(Vec<u64>),
+    /// No location, whatever a read reaches: a base not sorted by subject,
+    /// a column without probes, or, where a column is pinned past the
+    /// base's prefix, runs whose rows would cost more to read than the pass,
+    /// or a search or a read of that column the probes cannot answer.
+    Declined,
+    /// A search reached a file chunk whose encoding the probes decline,
+    /// found only there, behind no column pinned past the prefix, so how
+    /// many subjects were located first depends on how far the read reaches.
+    GaveUp,
+}
 
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a subject set of a view whose run's ids are
@@ -98,12 +116,17 @@ impl VortexRdfStore {
         {
             pins[QuadColumn::G.index()] = None;
         }
-        let rows = self
+        let located = self
             .quads
             .backend
             .located_subjects(&pins, codes.as_slice(), view_rows, usize::MAX)
             .await?;
-        Ok(rows.map(|rows| self.located_view(rows)))
+        // Every subject is searched, whatever a read reaches, so a location
+        // that gives up declines like one that never ran.
+        Ok(match located {
+            Located::Rows(rows) => Some(self.located_view(rows)),
+            Located::Declined | Located::GaveUp => None,
+        })
     }
 
     /// The view on the base a located keep leaves: the base rows `rows`
@@ -114,7 +137,21 @@ impl VortexRdfStore {
         if rows.is_empty() {
             return self.empty_view();
         }
-        let selection = ViewSelection::Exact(RowSelection::from_ids(Buffer::from(rows)));
+        self.on_base_rows(RowSelection::from_ids(Buffer::from(rows)))
+    }
+
+    /// This served view's rows as a view on the base, read in base order:
+    /// their ids, read off the index and sorted, as the exact selection a
+    /// location of the same rows leaves ([`located_view`](Self::located_view)).
+    pub(in crate::store::query) async fn served_on_base(&self) -> Result<Self> {
+        let rows = self.quads.materialized_selection().await?;
+        Ok(self.on_base_rows(rows))
+    }
+
+    /// The view on the base over `rows`, every one passing the view's terms:
+    /// a file's filter resolved, its pinned codes kept for the reads by id.
+    fn on_base_rows(&self, rows: RowSelection) -> Self {
+        let selection = ViewSelection::Exact(rows);
         self.derived(self.quads.with_selection(selection).with_filter_resolved())
     }
 }
@@ -123,23 +160,28 @@ impl Backend {
     /// The base rows whose subject is one of `codes` (ascending and unique)
     /// and that hold every code of `pins`, ascending, located in the base,
     /// which is sorted by subject: the base rows of each subject the pinned
-    /// prefix behind it leaves ([`subject_runs`](Self::subject_runs)), those
-    /// holding the codes pinned past that prefix (a bound graph) read off
-    /// the base at them. With no column pinned past the prefix, the first
-    /// subjects' rows once they hold `reach` (`usize::MAX`: every subject's):
-    /// the first rows of the whole location. `None` declines to the pass: a
-    /// base not sorted by subject, a column without probes, or, where a
-    /// column is pinned past the prefix, runs whose rows would cost more to
-    /// read than testing the view's `view_rows`
-    /// ([`Question::LocatedRowsRead`]), since they hold the subjects' rows in
-    /// every graph, not the view's alone.
+    /// prefix behind it leaves ([`subject_runs`]), those holding the codes
+    /// pinned past that prefix (a bound graph) read off the base at them.
+    /// With no column pinned past the prefix, the first subjects' rows once
+    /// they hold `reach` (`usize::MAX`: every subject's): the first rows of
+    /// the whole location. [`Located::Declined`] for the pass: a base not
+    /// sorted by subject, a column without probes, or, where a column is
+    /// pinned past the prefix, runs whose rows would cost more to read than
+    /// testing the view's `view_rows` ([`Question::LocatedRowsRead`]), since
+    /// they hold the subjects' rows in every graph, not the view's alone, or
+    /// a search or read there the probes cannot answer. [`Located::GaveUp`]
+    /// where, with no column pinned past the prefix, a search reaches a file
+    /// chunk without a probe.
     pub(in crate::store::query) async fn located_subjects(
         &self,
         pins: &Pins,
         codes: &[TermCode],
         view_rows: usize,
         reach: usize,
-    ) -> Result<Option<Vec<u64>>> {
+    ) -> Result<Located> {
+        let Some((subjects, behind)) = self.subject_columns(pins) else {
+            return Ok(Located::Declined);
+        };
         let pinned = |column: QuadColumn| pins[column.index()];
         let (columns, past): (Vec<QuadColumn>, Vec<TermCode>) =
             [QuadColumn::P, QuadColumn::O, QuadColumn::G]
@@ -155,8 +197,14 @@ impl Backend {
         } else {
             usize::MAX
         };
-        let Some(runs) = self.subject_runs(pins, codes, reach).await? else {
-            return Ok(None);
+        let Some(runs) = subject_runs(&subjects, &behind, codes, reach).await? else {
+            // Searched to the last subject behind a column pinned past the
+            // prefix, the location gives up alike for every read.
+            return Ok(if columns.is_empty() {
+                Located::GaveUp
+            } else {
+                Located::Declined
+            });
         };
         // The base rows the subjects' runs hold.
         let located: usize = runs.iter().map(|run| (run.end - run.start) as usize).sum();
@@ -165,7 +213,7 @@ impl Backend {
         if !columns.is_empty()
             && !decide(Question::LocatedRowsRead { located, view_rows }).is_lookup()
         {
-            return Ok(None);
+            return Ok(Located::Declined);
         }
         // Sized once: a list grown as it fills copies at each growth.
         let mut rows: Vec<u64> = Vec::with_capacity(located);
@@ -174,7 +222,7 @@ impl Backend {
         }
         if !columns.is_empty() && !rows.is_empty() {
             let Some(values) = self.base_codes_at(&columns, &rows).await? else {
-                return Ok(None);
+                return Ok(Located::Declined);
             };
             // `retain` visits the rows once, in order: `i` is each one's index.
             let mut i = 0;
@@ -185,61 +233,27 @@ impl Backend {
             });
         }
         observe!(SubjectsLocated(located));
-        Ok(Some(rows))
+        Ok(Located::Rows(rows))
     }
 
-    /// The base rows of each subject of `codes` (ascending and unique) in a
-    /// base sorted by subject, narrowed by the codes `pins` holds behind the
-    /// subject in base order (a prefix of the predicate, object and graph:
-    /// the predicate of `?p??`), as one run per subject that holds rows,
-    /// ascending, until they hold `reach` rows: each code's run found by
-    /// binary search through the base's probes, then each pinned column's
-    /// inside the run before it. `None` declines: a base not sorted by
+    /// The base's columns a location of subjects searches: its subjects,
+    /// and each column `pins` pins behind them in base order, beside its
+    /// code. `None` where no subject is located: a base not sorted by
     /// subject, or a column without probes.
-    async fn subject_runs(
+    fn subject_columns(
         &self,
         pins: &Pins,
-        codes: &[TermCode],
-        reach: usize,
-    ) -> Result<Option<Vec<Range<u64>>>> {
+    ) -> Option<(SortedColumn<'_>, Vec<(SortedColumn<'_>, TermCode)>)> {
         if !self.sorted_by_subject() {
-            return Ok(None);
+            return None;
         }
-        let Some(subjects) = self.sorted_column(QuadColumn::S) else {
-            return Ok(None);
-        };
-        let Some(behind) = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+        let subjects = self.sorted_column(QuadColumn::S)?;
+        let behind = [QuadColumn::P, QuadColumn::O, QuadColumn::G]
             .into_iter()
             .map_while(|column| pins[column.index()].map(|code| (column, code)))
             .map(|(column, code)| Some((self.sorted_column(column)?, code)))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        let mut runs = Vec::new();
-        let mut held = 0;
-        for &code in codes {
-            if held >= reach {
-                break;
-            }
-            let Some(mut run) = subjects.bounds(code).await? else {
-                return Ok(None);
-            };
-            for (column, code) in &behind {
-                if run.is_empty() {
-                    break;
-                }
-                let Some(narrowed) = column.bounds_in(run.clone(), *code).await? else {
-                    return Ok(None);
-                };
-                run = narrowed;
-            }
-            if !run.is_empty() {
-                held += (run.end - run.start) as usize;
-                runs.push(run);
-            }
-        }
-        Ok(Some(runs))
+            .collect::<Option<Vec<_>>>()?;
+        Some((subjects, behind))
     }
 
     /// Whether the base's rows are sorted by subject, then by predicate,
@@ -314,4 +328,44 @@ impl Backend {
             }
         }
     }
+}
+
+/// The base rows of each subject of `codes` (ascending and unique) in a base
+/// sorted by subject, searched in its `subjects` column and narrowed by the
+/// codes the columns of `behind` hold behind the subject in base order (a
+/// prefix of the predicate, object and graph: the predicate of `?p??`), as
+/// one run per subject that holds rows, ascending, until they hold `reach`
+/// rows: each code's run found by binary search through the base's probes,
+/// then each pinned column's inside the run before it. `None` where a search
+/// reaches a file chunk without a probe ([`Located::GaveUp`]).
+async fn subject_runs(
+    subjects: &SortedColumn<'_>,
+    behind: &[(SortedColumn<'_>, TermCode)],
+    codes: &[TermCode],
+    reach: usize,
+) -> Result<Option<Vec<Range<u64>>>> {
+    let mut runs = Vec::new();
+    let mut held = 0;
+    for &code in codes {
+        if held >= reach {
+            break;
+        }
+        let Some(mut run) = subjects.bounds(code).await? else {
+            return Ok(None);
+        };
+        for (column, code) in behind {
+            if run.is_empty() {
+                break;
+            }
+            let Some(narrowed) = column.bounds_in(run.clone(), *code).await? else {
+                return Ok(None);
+            };
+            run = narrowed;
+        }
+        if !run.is_empty() {
+            held += (run.end - run.start) as usize;
+            runs.push(run);
+        }
+    }
+    Ok(Some(runs))
 }

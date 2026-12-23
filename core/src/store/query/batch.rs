@@ -353,9 +353,9 @@ impl VortexRdfStore {
     /// looked up as codes ([`coded`](Self::coded)), a run answers, its keeps
     /// applied to the run (the run checked from its start only as far as
     /// the window's last row); otherwise [`code_columns_gathered`](Self::code_columns_gathered)
-    /// of its view, in the view's order. Which of the two answers depends on
-    /// the store and the probe alone, so every window of one probe comes in
-    /// the same order. An
+    /// of its view, in the view's order. Which of the two answers, and the
+    /// view's order, depend on the store and the probe alone, so every window
+    /// of one probe comes in the same order. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_codes(&self, probe: &Probe) -> Result<[Buffer<TermCode>; 4]> {
