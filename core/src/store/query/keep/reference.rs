@@ -47,7 +47,7 @@ impl VortexRdfStore {
     /// reference index's and passes over its ids, as any pending view's
     /// keeps pass ([`located_pattern_rows`](Self::located_pattern_rows)).
     /// `None` for any other view. Decided without a read.
-    pub(super) fn run_pattern(&self) -> Option<&OwnedQuadPattern> {
+    pub(in crate::store::query) fn run_pattern(&self) -> Option<&OwnedQuadPattern> {
         if !locate_enabled() || !self.is_code_view() || self.quads.served_component().is_some() {
             return None;
         }

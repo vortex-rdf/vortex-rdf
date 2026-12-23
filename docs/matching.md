@@ -1579,7 +1579,7 @@ row. A search's limit below, and a location's, is about the set size at
 which the two were measured to cost the same (over runs of 31,776 and
 212,342 rows, a location's graph reads over graph-bound views of 20,096 and
 200,096), in memory and on file
-([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L276)).
+([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L278)).
 
 Before any of the ways below, served or not, the keep asks its column's
 **whole bounds**, the exact smallest and largest code a file's footer or an
@@ -1600,7 +1600,7 @@ one the bounds hold whole dropped before any pass.
 | a column the view's terms pin (`p` of `?p??`, `p` and `o` of `?po?`, `o` of `??o?`; a bound graph too, on file and checked inside an in-memory run) | the pinned code answers: the view as it is, or the empty view |
 | the first sort key the terms leave free (`o` of `?p??`, `s` of `?po?` and `??o?`): a range, or a set of at most 64 codes plus one per 128 rows the view covers | binary search of the rows the view covers, from the first to the last, through the copy's probes (the component's in memory; on file the child's chunk probes, which fetch only the leaves the searches cross): a search per code, two lower bounds for a range, a probe's window or capped count stopping the searches at the rows it reaches, as does a view's where a set of at least 128 codes is kept of its whole run (below). A run stays a range while point-sized (at most 1,024 rows), on either backend; a longer one, or several, is kept as those runs and their rows read point by point, where a range that long would be sliced or scanned. No row id is read: the kept view counts the runs' rows, and a read that needs the ids reads them off the rid column at those rows alone, on first need (in memory, runs that take a quarter of the run or more decode its ids whole, once: [§15.2](#152-window-size_capped-exists)) |
 | `s` of a whole view whose run sorts another key first (`?p??` by `index:posg`, and `?p?g`, its graph pinned past the object): a set of at most 64 codes plus one per 128 rows the view covers, and for `?p?g` whose subjects hold at most 2,730 rows of the predicate in every graph plus one per 3 rows the view covers | located in the base where it is sorted by subject and its columns have probes (else kept as the next row keeps it): each subject's run and the view's predicate inside it by binary search, each row's graph read off the base where the view pins one (a row of another graph left out); where it pins none, a probe's window or capped count stops at the subject whose rows bring them to its reach, as does a view's where a set of at least 128 subjects is kept of its whole run (below), and on file a search that reaches a chunk whose encoding the probes decline gives up there: the view's rows are then tested once, when the keep runs, and the kept rows read off the base, in base order, as a location reads them (where it pins one, every read searches every subject, and such a search takes the last row). The kept view is a view on the base: an exact selection of those rows, unserved, read in base order (`sort_order` `Spog`), its file filter resolved, since finding the rows in the copy would cost a search a row. None of the view's rows is read (on file an unlocated run is located first). A window, keep, partition or chained match of the view, and a set kept behind a keep that waits on the view (below), takes the last row instead |
-| `p` of `??o?` (by `index:ospg`, which sorts it after `s`), a bound graph too, over a base in global `(s, p, o, g)` order: a set whose codes and the rows they list cost no more than the view's pass ([§15.5](#155-a-set-listed-from-its-slots-own-index)) | listed from `index:posg`: each code's run narrowed to the view's object by binary search, its graph checked in place, the runs merged by row id into a view on the base, in base order, which is the view's own order over such a base. It is weighed before the view's run is located or its graph checked, so a view that passes reads none of its rows ([`served_keep_without_pass`](../core/src/store/query/served/keep.rs#L175)). A view a window or an earlier keep narrowed waits instead (below) |
+| `p` of `??o?` (by `index:ospg`, which sorts it after `s`), a bound graph too, over a base in global `(s, p, o, g)` order: a set whose codes and the rows they list cost no more than the view's pass ([§15.5](#155-a-set-listed-from-its-slots-own-index)) | listed from `index:posg`: each code's run narrowed to the view's object by binary search, its graph checked in place, the runs merged by row id into a view on the base, in base order, which is the view's own order over such a base. It is weighed before the view's run is located or its graph checked, so a view that passes reads none of its rows ([`served_keep_without_pass`](../core/src/store/query/served/keep.rs#L177)). A view a window or an earlier keep narrowed waits instead (below) |
 | anything else | waits on the view (below); run over every row, the column is read at the view's rows in that order, and each row tested. Over a view of more than a zone's rows (8,192), the index's zone map of the column (the component's in memory; on file the child's, read on first use) classes the view's rows by the zones of the index rows they lie in first: the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, unread, those of a zone holding only its codes kept untested, and the rest tested ([`zone_parts`](../core/src/store/indexes/serve/zones.rs#L46)); with zones off the bounds alone skip zones and none is taken. In memory: the component's column through its probe at the rows tested, 65,536 rows a read (a range's in one pass, runs' and kept rows' in one batched point read), and then the ids of the rows it keeps alone, off the rid column at those rows ([`rows_admitted`](../core/src/store/indexes/serve/memory/keep.rs#L48)): whether the base's codes are resident or encoded, this costs less than reading each row's code off the base at its row id, which takes every row's id. On file: the child's over its located range or at its kept rows, each run of the rows between skipped ones read at once, its column only where it holds rows to test ([`pass_parts`](../core/src/store/indexes/serve/file/keep.rs#L116)), an unlocated run read once by row index first. A window or capped count tests the rows only as far as it reaches (below) |
 
 Any other view is narrowed in the first way that applies:
@@ -1669,7 +1669,12 @@ later read, window and count reads it. Until a read runs them,
 
 A probe's keeps ([§15.3](#153-batches)) are kept as these are, but a window
 or a capped count takes only the first `offset + limit` rows of the kept
-match, as it does of a view whose keeps wait. Such a read applies first the
+match, as it does of a view whose keeps wait. On a by-reference run whose
+match names its pattern, `run_probe`'s keeps on `p`, `o` and `g` wait as a
+view's do (the table above), for its read to run them on the pattern's
+located run; a read that asks that run first and saw it decline the probe
+(`probe_codes`, `probe_code_chunks`, `count_probe`) keeps them as below,
+without asking it again. Such a read applies first the
 keeps answered without a pass over the rows, in the order given (a view's
 keep applied them when called): the binary searches, locations and listings
 above (a served view's subjects only while no keep a pass answers is before
@@ -2012,24 +2017,30 @@ so far:
 - a located run's (`Listing`), against the run's test of the kept slot at
   every row, or as far as a window's last row: its codes at 64 rows of the
   test each and the rows they list at 2 each
-  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L424)). A window
+  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L426)). A window
   the estimate leaves to the test lists the rest of the run once the test
   has cost as much (`Relisting`). A probe's keeps ask it, and a
   by-reference view's waiting keeps, which run on the pattern's run;
 - a view's (`ViewListing`), against a pass over its rows: its codes at 256
-  rows each and the rows they list at 12 each, against its rows and 8,192
-  more ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L474)).
+  rows each and the rows they list at 12 each, against its rows and the
+  pass's fixed cost, 8,192 rows for a served view's pass and 2,048 for any
+  other's ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L478)).
   Measured over views of 200,000 and 2,000,000 rows (a store's every row,
   a subject's, a graph's, and served; built in memory, on file and read
   into memory from file) kept to 1 to 4,096 codes listing 1 to 64 rows
   each, the rule took 0.7% to 2.3% longer than always taking the faster
-  way. A served `??o?` view asks it before its run is located, any other
-  view (`run_probe`'s among them) once the searches and point reads of
+  way; over unserved views of 4 to 16,000 rows, 5.9%, where a served
+  pass's fixed cost took 9.3%, listing up to 30 codes for a view of a few
+  hundred rows that lists faster only to 2 to 8. A served `??o?` view
+  asks it before its run is located, any other view (`run_probe`'s among
+  them) once the searches and point reads of
   [§15.1](#151-keep--a-code-set-or-range-per-column) decline the set, but
   for one whose match names its pattern ([§10](#10-chained-matches)): its
-  keeps take the by-reference run's path of
-  [§15.1](#151-keep--a-code-set-or-range-per-column), a view's waiting for
-  the pattern's located run, `run_probe`'s testing the run's ids.
+  keeps, `run_probe`'s too, take the by-reference run's path of
+  [§15.1](#151-keep--a-code-set-or-range-per-column), waiting for the
+  pattern's located run, but for the general match a probe's count or
+  codes fall back to once its located run gave no answer (the run
+  declined it, or none applies), which passes over the run's ids.
 
 A view weighs its listing when the keep is called, against a pass over
 every row: a window read later stops a pass at its last row, but never

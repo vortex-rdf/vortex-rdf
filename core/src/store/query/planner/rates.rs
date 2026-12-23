@@ -200,3 +200,19 @@ pub(super) const VIEW_LISTED_CODE_ROWS: u64 = 256;
 /// rows each lie between the two, listed faster on some stores and passed
 /// on others. Always passing took 4.4 to 5.2 times as long.
 pub(super) const VIEW_LISTED_ROW_ROWS: u64 = 12;
+
+/// What an unserved view's pass costs before its first row, over what its
+/// listing does, in rows of the pass: the keep's test and zone checks
+/// built, against the listing's index looked up. On subject, subject and
+/// graph, and graph views of 4 to 16,000 rows in a store of 264,000
+/// (copies and references, built in memory and read into memory from
+/// file), the pass cost 2.7 to 4.0 µs over 8 rows and 1.3 to 1.5 ns a row
+/// more, the listing 1.7 to 2.4 µs for its first code. Of the fixed costs
+/// tried, 2,048 lost the least against always taking the faster path, 5.9%
+/// over 2,196 views and sets, where a served pass's 8,192
+/// ([`PASS_FIXED_ROWS`]) lost 9.3%: it listed 30 codes for a view of a few
+/// hundred rows, which lists faster only to 2 to 8. On file, where only
+/// views of more than 4,096 rows list, 2,048 and 8,192 lost alike, and the
+/// views the rates above were measured on take the same paths under
+/// either, within 0.1%.
+pub(super) const VIEW_PASS_FIXED_ROWS: u64 = 2048;

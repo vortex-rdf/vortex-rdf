@@ -147,3 +147,33 @@ fn parse_names_the_failing_slot() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A probe's count and codes fall back to its general match where its
+/// located run declines it, and an executor moves a future whole, so the
+/// match's future is paid by every such read. It holds the larger of the
+/// match's future and its keeps' with the view they run on, and its
+/// locals: neither the future of keeps left waiting (`keep_many`), which
+/// only `run_probe` takes, nor the view beside the match's future.
+#[tokio::test]
+async fn a_probes_general_match_holds_no_waiting_keeps_future() {
+    let quads = futures::stream::iter(Vec::<Result<crate::RawQuad>>::new());
+    let view = VortexRdfStore::from_quads(
+        quads,
+        crate::LayoutStrategy::Dictionary,
+        crate::Indexes::default(),
+    )
+    .await
+    .expect("store");
+    let probe = Probe::parse(None, None, None, None).unwrap();
+    let need = IdsNeed::CountOrWindow { reach: 10 };
+    let general = size_of_val(&view.run_pattern_and_keeps(&probe, need, true));
+    let slots = size_of_val(&view.match_slots(probe.pattern(), IdsNeed::Kept));
+    let reaching = size_of_val(&view.keep_reaching(&probe.keeps, 10));
+    let unkept = size_of::<VortexRdfStore>();
+    let locals = 32 * size_of::<usize>();
+    assert!(
+        general <= slots.max(reaching + unkept) + locals,
+        "{general} bytes: more than the match's {slots}, or the keeps' \
+         {reaching} and a view's {unkept}, and {locals} of locals"
+    );
+}
