@@ -311,8 +311,9 @@ is dropped first, as that match drops it). So it does
 for a run longer than a checked run is read row by row (2^23 rows,
 `GAP_ROWS`). Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two
-answers depends on the store and the probe alone, never on its window, so
-every window of one probe comes in the same order. A code past the
+answers, and the order the general match reads its rows in, depend on the
+store and the probe alone, never on its window, so every window of one
+probe comes in the same order. A code past the
 dictionary, or one no quad holds at its position, matches nothing.
 
 Bound slots that are no such prefix, a bound slot after a free one

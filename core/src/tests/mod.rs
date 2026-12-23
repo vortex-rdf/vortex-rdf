@@ -265,15 +265,14 @@ async fn write_chunked_reference_store_file(
 /// written in `chunk_rows`-row flat leaves too; with `flat_dictionary` its
 /// dictionary child is one flat struct leaf, a shape the file-backed
 /// dictionary declines, so a mapped open holds the dictionary resident. With
-/// `unprobed`, that primary column is written as a dictionary whose codes are
-/// a dictionary again, a shape the chunk probes decline, so the column has
-/// none.
+/// `unprobed`, a primary column is written in a shape the chunk probes
+/// decline ([`Unprobed`]).
 async fn write_chunked_store(
     quads: &[Quad],
     chunk_rows: usize,
     index: Option<IndexType>,
     flat_dictionary: bool,
-    unprobed: Option<&str>,
+    unprobed: Option<Unprobed<'_>>,
 ) -> (tempfile::TempDir, std::path::PathBuf) {
     use crate::io::container::BufferedComponentSource;
     use crate::store::indexes::IndexInput;
@@ -288,13 +287,17 @@ async fn write_chunked_store(
     raws.sort_unstable();
     let (dict, code_map) = TermDictionary::from_quads_with_map(&raws).unwrap();
     let codes = dictionary::encode_quads(&raws, &code_map).unwrap();
-    let chunks: Vec<vortex_array::ArrayRef> = (0..raws.len())
+    let mut chunks: Vec<vortex_array::ArrayRef> = (0..raws.len())
         .step_by(chunk_rows)
         .map(|start| {
             let end = (start + chunk_rows).min(raws.len());
             dictionary::build_code_chunk(&codes, start..end, true).unwrap()
         })
         .collect();
+    if let Some(Unprobed::LastChunk(column)) = unprobed {
+        let last = chunks.pop().unwrap();
+        chunks.push(with_pco_column(last, column));
+    }
     let dtype = chunks[0].dtype().clone();
     let leaves = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
     let mut dictionary = dict.to_write().unwrap();
@@ -326,11 +329,11 @@ async fn write_chunked_store(
         }
     }
     let primary: std::sync::Arc<dyn vortex_layout::LayoutStrategy> = match unprobed {
-        None => std::sync::Arc::new(StructStrategy::new(
+        None | Some(Unprobed::LastChunk(_)) => std::sync::Arc::new(StructStrategy::new(
             std::sync::Arc::new(FlatLayoutStrategy::default()),
             std::sync::Arc::new(leaves),
         )),
-        Some(column) => {
+        Some(Unprobed::Column(column)) => {
             use vortex_layout::layouts::dict::writer::DictStrategy;
             use vortex_layout::layouts::table::TableStrategy;
             // Every chunk dictionary-encodes, so each level is a dictionary.
@@ -385,6 +388,19 @@ async fn write_chunked_store(
     .await
     .unwrap();
     temp_store_file(&bytes)
+}
+
+/// A primary column [`write_chunked_store`] writes in a shape the chunk
+/// probes decline.
+#[derive(Clone, Copy)]
+enum Unprobed<'a> {
+    /// The column, as a dictionary whose codes are a dictionary again: it
+    /// has no chunk probes.
+    Column(&'a str),
+    /// The column's last chunk alone, pcodec-compressed
+    /// ([`with_pco_column`]): the column has chunk probes, and a search finds
+    /// that the last chunk has none only when it reaches it.
+    LastChunk(&'a str),
 }
 
 /// `bytes` written to `store.vortex` in a fresh temp dir, handing back the dir
@@ -1238,16 +1254,10 @@ async fn multi_chunk_file() -> (tempfile::TempDir, VortexRdfStore) {
 }
 
 /// [`fixture_quads`] built under the Dictionary layout, with the base's
-/// `column` pcodec-compressed (`vortex.pco`), its sorted stamp kept: an
-/// encoding no probe reads. `from_built` leaves such a column as it is, so it
-/// has neither a canonical primitive nor a probe; `from_parts` decodes it.
+/// `column` pcodec-compressed ([`with_pco_column`]). `from_built` leaves such
+/// a column as it is, so it has neither a canonical primitive nor a probe;
+/// `from_parts` decodes it.
 async fn pco_coded_build(column: &str) -> BuiltArray {
-    use crate::store::array::{column_is_sorted, stamp_is_sorted};
-    use vortex::encodings::pco::Pco;
-    use vortex_array::arrays::struct_::StructArrayExt as _;
-    use vortex_array::arrays::{PrimitiveArray, StructArray};
-    use vortex_array::{IntoArray as _, VortexSessionExecute as _};
-
     let mut built = build_array::<SortedInMemoryBuilder>(
         quad_stream(fixture_quads()),
         LayoutStrategy::Dictionary,
@@ -1255,12 +1265,22 @@ async fn pco_coded_build(column: &str) -> BuiltArray {
     )
     .await
     .unwrap();
+    built.array = with_pco_column(built.array, column);
+    built
+}
+
+/// `array`, a struct of code columns, with its `column` pcodec-compressed
+/// (`vortex.pco`), the column's sorted stamp kept: an encoding no probe
+/// reads.
+fn with_pco_column(array: vortex_array::ArrayRef, column: &str) -> vortex_array::ArrayRef {
+    use crate::store::array::{column_is_sorted, stamp_is_sorted};
+    use vortex::encodings::pco::Pco;
+    use vortex_array::arrays::struct_::StructArrayExt as _;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::{IntoArray as _, VortexSessionExecute as _};
+
     let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-    let base = built
-        .array
-        .clone()
-        .execute::<StructArray>(&mut ctx)
-        .unwrap();
+    let base = array.execute::<StructArray>(&mut ctx).unwrap();
     let names = base.names().clone();
     let children: Vec<vortex_array::ArrayRef> = names
         .iter()
@@ -1284,15 +1304,14 @@ async fn pco_coded_build(column: &str) -> BuiltArray {
             encoded
         })
         .collect();
-    built.array = StructArray::try_new(
+    StructArray::try_new(
         names,
         children,
         base.len(),
         vortex_array::validity::Validity::NonNullable,
     )
     .unwrap()
-    .into_array();
-    built
+    .into_array()
 }
 
 /// [`pco_coded_build`] of the `o` column adopted by `from_built`: a

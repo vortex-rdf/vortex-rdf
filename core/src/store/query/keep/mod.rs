@@ -56,6 +56,7 @@ mod zones;
 
 pub(in crate::store) use pending::PendingKeeps;
 pub(in crate::store::query) use sorted::SortedColumn;
+pub(in crate::store::query) use subjects::Located;
 pub(in crate::store::query) use subjects::pinned_past_prefix;
 pub(in crate::store::query) use zones::keeps_zone_set;
 
@@ -616,9 +617,10 @@ impl VortexRdfStore {
         reach: usize,
     ) -> Result<Option<Self>> {
         if Served::of(&self.quads).is_some() {
-            return self
+            let found = self
                 .served_keep_without_pass(column, keep, first, reach)
-                .await;
+                .await?;
+            return Ok(found.map(|(kept, _)| kept));
         }
         match &self.quads.backend {
             Backend::InMemory(memory) => {
