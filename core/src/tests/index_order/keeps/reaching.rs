@@ -122,6 +122,85 @@ async fn a_probe_window_stops_its_located_subjects_at_its_reach() {
     }
 }
 
+/// A probe of `?p2??` kept to forty of its subjects on a file whose base's
+/// last subject chunk has no probe: a window's location finds its first
+/// subjects before that chunk, and a wider read's gives up at the first
+/// subject the chunk holds, so every row is passed once and read off the
+/// base. Every window and the whole read come in base order, slices of one
+/// kept match, as a keep of the view does.
+#[tokio::test]
+async fn a_probe_whose_subject_location_gives_up_keeps_base_order() {
+    let (_dir, path) = write_chunked_store(
+        &modular_quads(20_000, 7, 11),
+        5_000,
+        Some(IndexType::SecondaryByCopy),
+        false,
+        Some(Unprobed::LastChunk("s")),
+    )
+    .await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    assert_eq!(store.debug_quad_column_chunks("s"), Some((20_000, 4)));
+    let (p, want) = p2_view(&store).await;
+    assert_eq!(served_component(&p), Some("index:posg"));
+    let keep = Keep::set(subject_codes(&want).into_iter().step_by(71).take(40));
+    let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+    assert_eq!(whole.len(), 40, "one row a subject");
+    assert_ne!(posg(whole.clone()), whole, "the index's order differs");
+    let probe = kept_probe(want[0][1], &[(QuadColumn::S, keep.clone())]);
+    let rec = Recorder::start();
+    let first = probe_rows(&store, &probe.clone().window(0, Some(5))).await;
+    assert_eq!(first, whole[..5], "a first window");
+    assert_eq!(keep_paths(&rec), KeepPaths::located(5), "its location");
+    for (offset, limit) in [(10, 3), (25, 10), (0, 41)] {
+        let read = probe_rows(&store, &probe.clone().window(offset, Some(limit))).await;
+        let tag = format!("window {offset}, {limit}");
+        assert_eq!(read, slice_of(&whole, offset, limit), "{tag}");
+    }
+    let rec = Recorder::start();
+    assert_eq!(probe_rows(&store, &probe).await, whole, "the whole read");
+    assert_eq!(keep_paths(&rec), KeepPaths::passed(want.len()), "one pass");
+    let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+    assert_eq!(window_rows(&kept).await, whole, "a keep of the view");
+    assert_eq!(served_component(&kept), None, "read off the base");
+}
+
+/// A probe of `?p2? <default>` kept to thirty of its subjects on a file whose
+/// base's last subject chunk has no probe: the graph, bound past the
+/// predicate, has every read locate every subject, so every read gives up
+/// at that chunk alike and passes in the index's order, as a keep of the
+/// view does.
+#[tokio::test]
+async fn a_bound_graph_probe_whose_location_gives_up_keeps_the_index_order() {
+    let (_dir, path) = write_chunked_store(
+        &graphed_quads(20_000),
+        5_000,
+        Some(IndexType::SecondaryByCopy),
+        false,
+        Some(Unprobed::LastChunk("s")),
+    )
+    .await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let default = GraphName::DefaultGraph;
+    let view = matched_view(&store, None, Some(&iri("p2")), None, Some(&default)).await;
+    assert_eq!(served_component(&view), Some("index:posg"));
+    let want = posg(base_ordered_codes(&view).await);
+    let keep = Keep::set(subject_codes(&want).into_iter().step_by(61).take(30));
+    let whole = kept_of(&want, QuadColumn::S, &keep);
+    assert_eq!(whole.len(), 30, "one row a subject");
+    let [_, p, _, graph] = want[0];
+    let probe = Probe::from(CodePattern::new(None, Some(p), None, Some(graph)))
+        .keep(QuadColumn::S, keep.clone());
+    for (offset, limit) in [(0, 5), (20, 10), (0, 31)] {
+        let read = probe_rows(&store, &probe.clone().window(offset, Some(limit))).await;
+        let tag = format!("window {offset}, {limit}");
+        assert_eq!(read, slice_of(&whole, offset, limit), "{tag}");
+    }
+    assert_eq!(probe_rows(&store, &probe).await, whole, "the whole read");
+    let kept = view.keep(QuadColumn::S, &keep).await.unwrap();
+    assert_eq!(window_rows(&kept).await, whole, "a keep of the view");
+    assert_eq!(served_component(&kept), Some("index:posg"), "served");
+}
+
 /// A window of a probe of `?p2??` whose object search may not find its
 /// first rows: behind a subject keep its pass answers after it, beside an
 /// object keep a pass answers (too many codes to search), and inside the
@@ -486,6 +565,30 @@ async fn a_waiting_location_that_declines_keeps_base_order() {
     }
 }
 
+/// How many times the recorded reads weighed locating a served view's
+/// subjects in the base.
+fn locations_weighed(rec: &Recorder) -> usize {
+    rec.count_where(|e| {
+        matches!(
+            e,
+            Event::Planned {
+                question: Question::ServedLocate { .. },
+                ..
+            }
+        )
+    })
+}
+
+/// How many passes over a served view's rows the recorded reads ran.
+fn served_passes(rec: &Recorder) -> usize {
+    rec.count_where(|e| {
+        matches!(
+            e,
+            Event::ServedKeepPass(_) | Event::ServedKeepReached { .. }
+        )
+    })
+}
+
 /// A waiting location that declines when a read runs it passes the view's
 /// rows once: that pass keeps every row, so the view it leaves, read off
 /// the base, is the keeps' run, cached for the view and its clones. A later
@@ -493,25 +596,6 @@ async fn a_waiting_location_that_declines_keeps_base_order() {
 /// passing no row again. In memory and on file.
 #[tokio::test]
 async fn a_declined_waiting_location_passes_once() {
-    fn weighed(rec: &Recorder) -> usize {
-        rec.count_where(|e| {
-            matches!(
-                e,
-                Event::Planned {
-                    question: Question::ServedLocate { .. },
-                    ..
-                }
-            )
-        })
-    }
-    fn passes(rec: &Recorder) -> usize {
-        rec.count_where(|e| {
-            matches!(
-                e,
-                Event::ServedKeepPass(_) | Event::ServedKeepReached { .. }
-            )
-        })
-    }
     let _min = ForcedWaitingLookupMin::set(40);
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
@@ -522,17 +606,56 @@ async fn a_declined_waiting_location_passes_once() {
         let _declines = ForcedLocationDeclines::set(true);
         let rec = Recorder::start();
         let first = kept.window(0, 5).await.unwrap();
-        assert!(weighed(&rec) > 0, "{residency}: the location weighed");
-        assert_eq!(passes(&rec), 1, "{residency}: one pass");
+        assert!(locations_weighed(&rec) > 0, "{residency}: weighed");
+        assert_eq!(served_passes(&rec), 1, "{residency}: one pass");
         let rec = Recorder::start();
         let second = kept.window(5, 5).await.unwrap();
         assert_eq!(kept.size_capped(3).await.unwrap(), 3, "{residency}");
         assert_eq!(kept.size().await.unwrap(), whole.len(), "{residency}");
-        assert_eq!(weighed(&rec), 0, "{residency}: weighed once");
-        assert_eq!(passes(&rec), 0, "{residency}: passed once");
+        assert_eq!(locations_weighed(&rec), 0, "{residency}: weighed once");
+        assert_eq!(served_passes(&rec), 0, "{residency}: passed once");
         assert_eq!(window_rows(&first).await, whole[..5], "{residency}");
         assert_eq!(window_rows(&second).await, whole[5..10], "{residency}");
     }
+}
+
+/// A waiting location that gives up when a read runs it, at the first
+/// subject held in a file chunk whose encoding the probes decline, passes
+/// the view's rows once, as a declined one does: that pass keeps every row,
+/// so the view it leaves, read off the base, is the keeps' run, cached for
+/// the view and its clones. A later window, capped count or count reads
+/// that run, weighing no location and passing no row again.
+#[tokio::test]
+async fn a_waiting_location_that_gives_up_passes_once() {
+    let _min = ForcedWaitingLookupMin::set(40);
+    let (_dir, path) = write_chunked_store(
+        &modular_quads(20_000, 7, 11),
+        5_000,
+        Some(IndexType::SecondaryByCopy),
+        false,
+        Some(Unprobed::LastChunk("s")),
+    )
+    .await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let (p, want) = p2_view(&store).await;
+    let keep = Keep::set(subject_codes(&want).into_iter().step_by(71).take(40));
+    let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+    assert_eq!(whole.len(), 40, "one row a subject");
+    let rec = Recorder::start();
+    let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+    assert_eq!(rec.count(&Event::LookupWaiting), 1, "waits");
+    let rec = Recorder::start();
+    let first = kept.window(25, 10).await.unwrap();
+    assert!(locations_weighed(&rec) > 0, "weighed");
+    assert_eq!(keep_paths(&rec), KeepPaths::passed(want.len()), "gave up");
+    let rec = Recorder::start();
+    let second = kept.window(0, 5).await.unwrap();
+    assert_eq!(kept.size_capped(3).await.unwrap(), 3);
+    assert_eq!(kept.size().await.unwrap(), 40);
+    assert_eq!(locations_weighed(&rec), 0, "weighed once");
+    assert_eq!(served_passes(&rec), 0, "passed once");
+    assert_eq!(window_rows(&first).await, whole[25..35], "in base order");
+    assert_eq!(window_rows(&second).await, whole[..5], "in base order");
 }
 
 /// A served view over a file's base not stamped sorted by subject (the
