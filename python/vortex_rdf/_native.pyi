@@ -462,6 +462,46 @@ class CancelToken:
         """Whether the token has been cancelled."""
         ...
 
+class CountHint:
+    """A count, exact or bounded: the count is at most `upper_bound`, and
+    `exact` is the count where the store knows it, else ``None``. Immutable;
+    compared and hashed by value."""
+
+    @property
+    def exact(self) -> Optional[int]:
+        """The count, or ``None`` where only its bound is known."""
+        ...
+    @property
+    def upper_bound(self) -> int:
+        """The most the count can be: the count itself where it is known."""
+        ...
+    def __init__(self, exact: Optional[int], upper_bound: int) -> None:
+        """The hint of a count known to be `exact`, or only to be at most
+        `upper_bound` when `exact` is ``None``; an exact count past its bound
+        raises ``ValueError``."""
+        ...
+    def __repr__(self) -> str: ...
+
+class ViewStatistics:
+    """What a store promises about a pattern's view before reading it
+    (`VortexRdfStore.view_statistics`): the hint of its rows and, per
+    position, of the distinct terms its rows hold there. Immutable; compared
+    and hashed by value."""
+
+    @property
+    def rows(self) -> CountHint:
+        """The hint of the view's rows."""
+        ...
+    @property
+    def distinct_counts(
+        self,
+    ) -> Tuple[Optional[CountHint], Optional[CountHint], Optional[CountHint], Optional[CountHint]]:
+        """The hints of the distinct terms the view's rows hold at `s`, `p`,
+        `o` and `g`, in that order, each ``None`` where the store knows
+        nothing without reading."""
+        ...
+    def __repr__(self) -> str: ...
+
 class VortexRdfStore:
     # The code `TermDict.encode` answers for a term the store lacks, the same
     # as Java's `VortexRdfStore.ABSENT` (2**63 - 1): past every dictionary, so
@@ -657,6 +697,36 @@ class VortexRdfStore:
         rows, and `limit` caps the count and stops the read once that many
         rows are known to exist. With a `cancel` token the count races it
         (`CancelToken`)."""
+        ...
+    def view_statistics(
+        self,
+        s: Optional[_Position] = None,
+        p: Optional[_Position] = None,
+        o: Optional[_Position] = None,
+        g: Optional[_Position] = None,
+        *,
+        keep: Optional[_KeepSpec] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        cancel: Optional[CancelToken] = None,
+    ) -> ViewStatistics:
+        """What the store promises about the pattern's view before reading
+        it: a hint of its rows and, per position, of the distinct terms
+        there. The view is the one `count_quads` counts (positions, `keep`,
+        `limit` and `offset` alike), built as Rust chains a match, its keeps
+        and its window: a keep that waits for a read, such as one only a
+        scan over the rows answers, leaves the rows before it as the bound
+        of the count, as a filter still to test them does, and a window runs
+        waiting keeps and filters only as far as its last row. Building the
+        view is that chain's work, so a keep that runs, or a window over a
+        keep or filter that waits, costs about what `count_quads` does for
+        the same view. A position the store knows nothing of has no hint. A
+        view whose match binds a predicate, on a Dictionary store with
+        predicate counts (as every one this version builds has), holds the
+        hints of its subjects and objects: exact while its row count is
+        exact and is every quad with that predicate, otherwise bounds, the
+        lesser of the predicate's counts and the view's row bound. With a
+        `cancel` token the call races it (`CancelToken`)."""
         ...
     def match_columns(
         self,

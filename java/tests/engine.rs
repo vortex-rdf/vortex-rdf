@@ -6,10 +6,12 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    Built, JAVA_LIMITS, Quad, as_refs, builds, patterns, probe, quads as make_quads,
-    reference_quads, scan, term, write,
+    Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, patterns, probe,
+    quads as make_quads, reference_filter, reference_quads, scan, term, write,
 };
-use vortex_rdf_core::{CodePattern, IndexType, LayoutStrategy, Probe, VortexRdfError};
+use vortex_rdf_core::{
+    CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, VortexRdfError,
+};
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
 
@@ -272,6 +274,47 @@ fn in_memory_lookups_answer_in_place_as_the_file_does() {
     }
 }
 
+/// `Store::filter_codes` answers every filter case over every code as core's dictionary answers it on the file,
+/// from the file and from memory: the same passed and undecided codes, or the same refusal. Python's `filter_codes`
+/// tests read the same stores, so the Java tests, which replay these answers (`filters.tsv`), hold the binding to
+/// Python's.
+#[test]
+fn filter_codes_answer_as_the_dictionary_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for (built, quads) in filter_stores() {
+        let path = write(dir.path(), &built, &quads);
+        for in_memory in [false, true] {
+            let store = Store::open(&path, in_memory).unwrap();
+            let every: Vec<u64> = (0..store.term_count().unwrap()).collect();
+            let (mut passing, mut refused) = (0, 0);
+            for case in filter_cases() {
+                let got = case
+                    .predicate()
+                    .map_err(|e| e.to_string())
+                    .and_then(|predicate| {
+                        let (passed, undecided) = store
+                            .filter_codes(&predicate, &every)
+                            .map_err(|e| e.to_string())?;
+                        Ok((passed.to_vec(), undecided.to_vec()))
+                    });
+                let want = reference_filter(&path, false, &case, &every);
+                assert_eq!(
+                    got, want,
+                    "{} (in memory: {in_memory}) {case:?}",
+                    built.name
+                );
+                passing += usize::from(got.as_ref().is_ok_and(|(passed, _)| !passed.is_empty()));
+                refused += usize::from(got.is_err());
+            }
+            assert!(
+                passing >= 10 && refused >= 50,
+                "{}: {passing} cases pass a code, {refused} are refused",
+                built.name
+            );
+        }
+    }
+}
+
 /// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
 /// `""`, a free graph is `None`.
 #[test]
@@ -446,6 +489,7 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
             .match_codes(Probe::default(), &mut out, None)
             .map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
+        store.filter_codes(&TermPredicate::IsIri, &[0]).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");
@@ -472,5 +516,201 @@ fn indexes_and_layout_are_reported() {
     assert_eq!(
         reference.indexes(),
         vec!["secondary-by-reference".to_string()]
+    );
+}
+
+/// A probe's statistics are core's `probe_statistics` of the probe, its rows and distinct-count hints: on every build,
+/// both residencies, every pattern, and each pattern windowed and, on a Dictionary build, kept. A Dictionary build
+/// counts the subjects and objects of a view that binds the predicate alone: exactly while its rows count an exact
+/// number, every quad of the predicate (the copy index's one run, say), otherwise bounded by the predicate's own
+/// counts. A layout without codes counts none.
+#[test]
+fn view_statistics_are_cores_for_every_probe() {
+    use vortex_rdf_core::{DistinctCountHint, Keep, QuadColumn, RowCountHint};
+
+    let quads = quads();
+    let dir = tempfile::tempdir().unwrap();
+    // The first stored quad's predicate, bound alone: every quad of it, its distinct subjects and objects.
+    let p = quads[0][1].clone();
+    let with_p: Vec<&Quad> = quads.iter().filter(|q| q[1] == p).collect();
+    let distinct = |i: usize| with_p.iter().map(|q| &q[i]).collect::<BTreeSet<_>>().len();
+    for built in builds() {
+        let path = write(dir.path(), &built, &quads);
+        let dictionary = built.layout == LayoutStrategy::Dictionary;
+        for in_memory in [false, true] {
+            let store = Store::open(&path, in_memory).unwrap();
+            let tag = format!("{} in_memory={in_memory}", built.name);
+            let mut probes = Vec::new();
+            for pattern in patterns(&quads) {
+                let plain = probe(as_refs(&pattern));
+                let mut windowed = plain.clone();
+                (windowed.offset, windowed.limit) = (1, Some(3));
+                probes.extend([plain.clone(), windowed]);
+                if dictionary {
+                    probes.push(plain.keep(QuadColumn::O, Keep::Range(0, 40)));
+                }
+            }
+            for probe in probes {
+                let stats = store.view_statistics(probe.clone(), None).unwrap();
+                assert_eq!(
+                    (stats.rows, stats.distinct_counts),
+                    common::reference_statistics(&path, in_memory, &probe),
+                    "{tag} {probe:?}"
+                );
+            }
+            // The predicate alone: hints that bound the true counts, a distinct count for the subjects and objects
+            // of a Dictionary build only, and exact ones where the copy index serves the predicate as a run.
+            let stats = store
+                .view_statistics(probe([None, Some(p.as_str()), None, None]), None)
+                .unwrap();
+            let rows = stats.rows;
+            assert!(
+                rows.upper_bound >= with_p.len() && rows.exact.is_none_or(|n| n == with_p.len()),
+                "{tag}: rows {rows:?}, {} quads",
+                with_p.len()
+            );
+            for (i, hint) in stats.distinct_counts.iter().enumerate() {
+                match (dictionary && (i == 0 || i == 2), hint) {
+                    (true, Some(hint)) => assert!(
+                        hint.upper_bound >= distinct(i)
+                            && hint.exact.is_none_or(|n| n == distinct(i)),
+                        "{tag}: position {i}: {hint:?}, {} distinct",
+                        distinct(i)
+                    ),
+                    (false, None) => {}
+                    (_, hint) => panic!("{tag}: position {i}: {hint:?}"),
+                }
+            }
+            if !dictionary {
+                continue;
+            }
+            // A Dictionary build: rows that count an exact number are every quad of the predicate, and its distinct
+            // subjects and objects count exactly too; otherwise the predicate's own counts bound all three. The copy
+            // index serves the predicate as one run, exact.
+            let (rows_want, hint): (_, fn(usize) -> DistinctCountHint) = match rows.exact {
+                Some(_) => (RowCountHint::exact(with_p.len()), DistinctCountHint::exact),
+                None => (
+                    RowCountHint::at_most(with_p.len()),
+                    DistinctCountHint::at_most,
+                ),
+            };
+            assert_eq!(rows, rows_want, "{tag}: rows");
+            assert_eq!(
+                stats.distinct_counts,
+                [Some(hint(distinct(0))), None, Some(hint(distinct(2))), None],
+                "{tag}: distinct counts"
+            );
+            if built.name == "copy" {
+                assert!(rows.exact.is_some(), "{tag}: one run");
+            }
+        }
+    }
+}
+
+/// A keep only a pass over the rows answers waits, as Rust's `keep` leaves it: on the build with no index, both
+/// residencies, a keep on one object of the first quad's predicate leaves the predicate's quads as the bound of the
+/// rows, which count no exact number, and its distinct subjects and objects as theirs. A window runs the waiting keep
+/// to its last row and counts what it keeps.
+#[test]
+fn a_keep_only_a_pass_answers_waits_and_bounds_the_rows() {
+    use vortex_rdf_core::{DistinctCountHint, Keep, QuadColumn, RowCountHint};
+
+    let quads = quads();
+    let dir = tempfile::tempdir().unwrap();
+    let [_, p, o, _] = quads[0].clone();
+    let with_p: Vec<&Quad> = quads.iter().filter(|q| q[1] == p).collect();
+    let distinct = |i: usize| with_p.iter().map(|q| &q[i]).collect::<BTreeSet<_>>().len();
+    let built = builds()
+        .into_iter()
+        .find(|b| b.name == "dictionary")
+        .unwrap();
+    let path = write(dir.path(), &built, &quads);
+    for in_memory in [false, true] {
+        let store = Store::open(&path, in_memory).unwrap();
+        let o = store.encode(&o).unwrap().expect("a stored object");
+        let kept = probe([None, Some(p.as_str()), None, None]).keep(QuadColumn::O, Keep::set([o]));
+        let count = store.count(kept.clone(), None).unwrap() as usize;
+        assert!(
+            (1..with_p.len()).contains(&count),
+            "in_memory={in_memory}: {count} of {} quads",
+            with_p.len()
+        );
+        let stats = store.view_statistics(kept.clone(), None).unwrap();
+        assert_eq!(
+            (stats.rows, stats.distinct_counts),
+            (
+                RowCountHint::at_most(with_p.len()),
+                [
+                    Some(DistinctCountHint::at_most(distinct(0))),
+                    None,
+                    Some(DistinctCountHint::at_most(distinct(2))),
+                    None,
+                ]
+            ),
+            "in_memory={in_memory}"
+        );
+        let windowed = store
+            .view_statistics(kept.window(0, Some(1)), None)
+            .unwrap();
+        assert_eq!(
+            windowed.rows,
+            RowCountHint::exact(1),
+            "in_memory={in_memory}: windowed"
+        );
+    }
+}
+
+/// A Dictionary file written before the per-predicate counts (core's 0.12.0 fixture) has no distinct counts, and its
+/// row-count hints are core's.
+#[test]
+fn a_file_without_predicate_counts_has_no_distinct_counts() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/src/tests/fixtures/store-dictionary-both-indexes.vortex"
+    );
+    for in_memory in [false, true] {
+        let store = Store::open(path, in_memory).unwrap();
+        assert_eq!(store.layout(), "dictionary");
+        let p = reference_quads(path, in_memory, [None; 4])[0][1].clone();
+        for probe in [
+            Probe::default(),
+            probe([None, Some(p.as_str()), None, None]),
+        ] {
+            let stats = store.view_statistics(probe.clone(), None).unwrap();
+            assert_eq!(
+                stats.distinct_counts, [None; 4],
+                "in_memory={in_memory} {probe:?}"
+            );
+            assert_eq!(
+                (stats.rows, stats.distinct_counts),
+                common::reference_statistics(path, in_memory, &probe),
+                "in_memory={in_memory} {probe:?}"
+            );
+        }
+    }
+}
+
+/// Statistics cross JNI as ten longs: the rows' exact count (`-1` for none) and bound, then each position's
+/// distinct-count hint the same way, `-1` twice for none; a count past `long` is `Long.MAX_VALUE`.
+#[test]
+fn statistics_cross_as_ten_longs() {
+    use vortex_rdf_core::{DistinctCountHint, RowCountHint};
+    use vortex_rdf_jni::engine::statistics_longs;
+
+    assert_eq!(
+        statistics_longs(
+            RowCountHint::exact(7),
+            [
+                Some(DistinctCountHint::exact(3)),
+                None,
+                Some(DistinctCountHint::at_most(5)),
+                None
+            ]
+        ),
+        [7, 7, 3, 3, -1, -1, -1, 5, -1, -1]
+    );
+    assert_eq!(
+        statistics_longs(RowCountHint::at_most(usize::MAX), [None; 4]),
+        [-1, i64::MAX, -1, -1, -1, -1, -1, -1, -1, -1]
     );
 }

@@ -22,6 +22,7 @@ pub mod engine;
 mod exceptions;
 mod handles;
 pub mod payload;
+mod predicates;
 mod probes;
 pub mod streams;
 
@@ -129,6 +130,32 @@ pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
         let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
         let token = token_of(token)?;
         Ok(store(h).count(probe, token.as_ref())? as jlong)
+    })
+}
+
+/// One probe's view statistics ([`java_probe`]), built racing the token ([`token_of`]): the ten longs of
+/// [`statistics_longs`](engine::statistics_longs), its row-count hint and each position's distinct-count hint.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_viewStatistics<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    terms: JObjectArray<'local, JString<'local>>,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+    narrowing: JLongArray<'local>,
+    token: jlong,
+) -> JLongArray<'local> {
+    call(&mut env, |env| {
+        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+        let token = token_of(token)?;
+        let stats = store(h).view_statistics(probe, token.as_ref())?;
+        java_longs(
+            env,
+            &engine::statistics_longs(stats.rows, stats.distinct_counts),
+        )
     })
 }
 
@@ -457,6 +484,33 @@ pub extern "system" fn Java_org_vortexrdf_Native_decodeMany<'local>(
         let (payload, held) = store(h).decode_payload(&codes, limits)?;
         let next = Pace::next_slice(n, held, payload.bytes(), limits.chunk_bytes);
         java_payload(env, &payload, Some(&[next.min(i64::MAX as usize) as i64]))
+    })
+}
+
+/// The candidate `codes` a term predicate passes and those it leaves undecided ([`engine::Store::filter_codes`]),
+/// as `{passed, undecided}`, a `long[]` each: the predicate of the members `texts` and `asStr` spell
+/// ([`predicates`]), tested over the candidates, which must be sorted, unique and inside the dictionary.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_filterCodes<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    texts: JObjectArray<'local, JString<'local>>,
+    as_str: jni::objects::JBooleanArray<'local>,
+    codes: JLongArray<'local>,
+) -> JObjectArray<'local, JObject<'local>> {
+    call(&mut env, |env| {
+        let predicate = predicates::java_predicate(env, &texts, &as_str)?;
+        let codes = predicates::java_candidates(env, &codes)?;
+        let (passed, undecided) = store(h).filter_codes(&predicate, &codes)?;
+        let answer = JObjectArray::<JObject>::new(env, 2, JObject::null())?;
+        for (slot, codes) in [(0, passed), (1, undecided)] {
+            // Each a candidate, so a non-negative `long`.
+            let codes: Vec<i64> = codes.iter().map(|&code| code as i64).collect();
+            let codes = java_longs(env, &codes)?;
+            answer.set_element(env, slot, &codes)?;
+        }
+        Ok(answer)
     })
 }
 
