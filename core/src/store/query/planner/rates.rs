@@ -134,3 +134,17 @@ pub(super) const LISTED_ROW_TEST_ROWS: u64 = 2;
 /// runs too long to list ends at that search rather than near its last,
 /// where the rows listed alone would show it.
 pub(super) const PROJECTED_SEARCHES: usize = 16;
+
+// ── A view's set, listed (`query/located/listed.rs`) ────────────────────
+
+/// What one code of a set keep costs listed for a view, in rows of the
+/// view's pass: a search of the kept slot's own index for the code's run,
+/// and the read of its row ids. Provisional until measured: a subject's
+/// price located in the base ([`LOCATED_CODE_ROWS`]), a search and its
+/// run's read too.
+pub(super) const VIEW_LISTED_CODE_ROWS: u64 = 256;
+
+/// What one row a code's run lists costs a view, in rows of its pass: its
+/// row id merged with the other codes', and the kept view's read of it by
+/// id. Provisional until measured.
+pub(super) const VIEW_LISTED_ROW_ROWS: u64 = 4;

@@ -94,6 +94,19 @@ impl<'a> Tables<'a> {
         Some(Tables { cache, base })
     }
 
+    /// The tables of `store`'s base whatever its view's serve plan, filter
+    /// or selection, which leave the base's tables as they are: a view's
+    /// listing, which cuts the rows it lists to the view's
+    /// ([`listed_rows`](VortexRdfStore::listed_rows)).
+    pub(super) fn base(store: &'a VortexRdfStore) -> Self {
+        let (cache, base) = match &store.quads.backend {
+            Backend::InMemory(memory) => (&*memory.located, Base::Memory(memory)),
+            #[cfg(feature = "file-io")]
+            Backend::File(base) => (base.file.located_tables(), Base::File(&base.file)),
+        };
+        Tables { cache, base }
+    }
+
     /// The `(s, p, o, g)` columns of sorted table `table` (a [`TABLES`]
     /// index).
     pub(super) fn sorted(&self, table: usize) -> Option<&'a Columns> {

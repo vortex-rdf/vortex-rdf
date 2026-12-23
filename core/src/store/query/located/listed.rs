@@ -27,6 +27,7 @@ use vortex_buffer::Buffer;
 
 use super::column::{Column, Columns};
 use super::keep::{RunKeep, keep_bit};
+use super::locate_enabled;
 use super::plan::{REFERENCES, TABLES, Tables, sorted_slot};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, RunTable};
 use super::statistics::{Statistics, gap_rows};
@@ -252,6 +253,58 @@ impl Listing {
         ids.sort_unstable();
         debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
         Ok(ids)
+    }
+}
+
+impl VortexRdfStore {
+    /// The base rows holding one of `codes` (ascending) in `column` (`p` or
+    /// `o`), ascending, read from the codes' runs in the slot's own index
+    /// ([`Listing::of`]), over rows whose bound slots are `pins` and within
+    /// `span`'s base rows: while their codes and the rows they list cost
+    /// less than a pass over the view's `view_rows` rows
+    /// ([`Question::ViewListing`]), asked before the first search and after
+    /// each. Every row listed lies in the span; those of a pinned slot the
+    /// index leaves unchecked may hold another code there, which `exact`
+    /// declines. `None` declines: located reads off (`VORTEX_RDF_LOCATE`),
+    /// a view not of codes, no index of the slot, a listing that costs more,
+    /// or a file chunk that declines a search.
+    pub(in crate::store::query) async fn listed_rows(
+        &self,
+        column: QuadColumn,
+        codes: &Buffer<TermCode>,
+        pins: &[Option<TermCode>; 4],
+        span: Option<Range<u64>>,
+        view_rows: usize,
+        exact: bool,
+    ) -> Result<Option<Vec<u64>>> {
+        if !locate_enabled() || !self.is_code_view() {
+            return Ok(None);
+        }
+        let tables = Tables::base(self);
+        let span = span.map(|span| (span, 0));
+        let sorted = self.quads.subject_sorted();
+        let Some(listing) = Listing::of(&tables, column.index(), codes, pins, span, sorted) else {
+            return Ok(None);
+        };
+        if exact && listing.covered() != pin_bits(pins) {
+            return Ok(None);
+        }
+        let weigh = |searched, listed| {
+            decide(Question::ViewListing {
+                codes: codes.len(),
+                searched,
+                listed,
+                rows: view_rows,
+            })
+            .is_lookup()
+        };
+        if !weigh(0, 0) {
+            return Ok(None);
+        }
+        let Some((runs, listed)) = listing.searched_runs(weigh).await? else {
+            return Ok(None);
+        };
+        Ok(Some(listing.listed_ids(&runs, listed).await?))
     }
 }
 

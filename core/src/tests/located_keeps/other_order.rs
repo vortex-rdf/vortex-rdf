@@ -7,6 +7,7 @@
 //! tested, since its order is not the row ids'.
 
 use super::*;
+use crate::store::test_hooks::ForcedViewListingRows;
 
 /// Four hubs, each linked and tagged to the same 3,000 nodes, both rows of
 /// node `j` in graph `j % 2`; every node typed `Class` in its graph; and
@@ -339,5 +340,140 @@ async fn a_window_of_a_listed_subject_run_is_its_first_rows() {
             let want = brute(store, pattern, &keeps).await;
             assert_eq!(probe_rows(store, &window).await, want[..10], "{what}");
         }
+    }
+}
+
+/// `Class`'s view, served by `index:ospg` (sorted by `s`, `p` behind it),
+/// kept to one predicate: listed from `index:posg`, its code's run narrowed
+/// to `Class`, the kept view the four rows' view on the base, in base
+/// order, unserved.
+#[tokio::test]
+async fn a_served_object_view_lists_a_predicate_set() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let class = Term::NamedNode(iri("Class"));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), None).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let keep = Keep::set([code(store, "likes").await]);
+        let want = admitted(&row_list(&view).await, &[(QuadColumn::P, keep.clone())]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(4)),
+            1,
+            "{residency}: listed"
+        );
+        assert_eq!(served_component(&kept), None, "{residency}: unserved");
+        assert_eq!(kept.size().await.unwrap(), 4, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
+/// `Class`'s view in the default graph, served by `index:ospg` with its
+/// graph checked, kept to one predicate: listed from `index:posg`, the
+/// four hubs' rows checked in place there for the graph, so only hub 0's
+/// and hub 2's are kept.
+#[tokio::test]
+async fn a_graph_bound_served_object_view_lists_only_its_graph() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let (class, graph) = (Term::NamedNode(iri("Class")), numbered_graph(0));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), Some(&graph)).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let keep = Keep::set([code(store, "likes").await]);
+        let want = admitted(&row_list(&view).await, &[(QuadColumn::P, keep.clone())]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(listed_and_tested(&rec).0, 1, "{residency}: listed");
+        assert_eq!(kept.size().await.unwrap(), 2, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
+/// A window of a served view covers part of the index's run, which the
+/// listing does not know: its predicate set is passed over the window.
+#[tokio::test]
+async fn a_window_of_a_served_view_passes_its_predicate_set() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let class = Term::NamedNode(iri("Class"));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), None).await;
+        let window = view.window(0, 100).await.unwrap();
+        let keep = Keep::set([code(store, "likes").await]);
+        let want = admitted(&row_list(&window).await, &[(QuadColumn::P, keep.clone())]);
+        let rec = Recorder::start();
+        let kept = window.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+        assert_eq!(listed_and_tested(&rec).0, 0, "{residency}: listed");
+    }
+}
+
+/// Over a base not in global `(s, p, o, g)` order, a served view's order is
+/// not the row ids': its predicate set is passed.
+#[tokio::test]
+async fn a_served_view_on_an_unsorted_base_passes() {
+    if !locate_enabled() {
+        return;
+    }
+    let index = Some(IndexType::SecondaryByCopy);
+    let (_dir, path) = write_unsorted_store(&hub_quads(), 7, index).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    let class = Term::NamedNode(iri("Class"));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), None).await;
+        let keep = Keep::set([code(store, "likes").await]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(kept.size().await.unwrap(), 4, "{residency}: size");
+        assert_eq!(listed_and_tested(&rec).0, 0, "{residency}: listed");
+    }
+}
+
+/// A served view whose listing declines once its codes' runs are searched
+/// (each row listed forced to cost more than any pass) reads none of the
+/// view's rows first: the keep waits for a pass, the graph-bound run
+/// neither graph checked nor located.
+#[tokio::test]
+async fn a_served_view_whose_listing_declines_reads_none_of_its_rows() {
+    if !locate_enabled() {
+        return;
+    }
+    // Zone maps on: an in-memory run bound to a graph is served only so.
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
+    let _costs = ForcedViewListingRows::set((0, u64::MAX));
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let (class, graph) = (Term::NamedNode(iri("Class")), numbered_graph(0));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), Some(&graph)).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let keep = Keep::set([code(store, "likes").await]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), 1, "{residency}: waits");
+        let read = rec.count_where(|event| {
+            matches!(
+                event,
+                Event::ComponentChecked(_) | Event::ServedRunLocated | Event::ServedRunPiece(_)
+            )
+        });
+        assert_eq!(read, 0, "{residency}: no row read");
+        let fresh = matched_view(store, None, None, Some(&class), Some(&graph)).await;
+        let want = admitted(&row_list(&fresh).await, &[(QuadColumn::P, keep.clone())]);
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
     }
 }

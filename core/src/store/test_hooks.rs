@@ -218,6 +218,12 @@ override_hook! {
     /// `LISTED_CODE_TEST_ROWS` and `LISTED_ROW_TEST_ROWS`: `(0, 0)` lists
     /// wherever a listing answers.
     LISTING_TEST_ROWS: (u64, u64), forced_listing_test_rows, ForcedListingTestRows;
+
+    /// While alive, this thread's views weigh a set keep's listing as
+    /// `(per code, per row listed)` rows of their pass, in place of
+    /// `VIEW_LISTED_CODE_ROWS` and `VIEW_LISTED_ROW_ROWS`: `(0, 0)` lists
+    /// wherever a listing answers.
+    VIEW_LISTING_ROWS: (u64, u64), forced_view_listing_rows, ForcedViewListingRows;
 }
 
 thread_local! {
