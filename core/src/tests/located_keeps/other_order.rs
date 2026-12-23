@@ -506,6 +506,66 @@ async fn a_served_object_view_lists_a_predicate_set() {
     }
 }
 
+/// `Class`'s view, served by `index:ospg`, kept to a range of six codes on
+/// `p` (the four hubs, `likes` and `link`): listed by its codes from
+/// `index:posg`, each code's run narrowed to `Class`, as a set is; the kept
+/// view the four rows' view on the base, in base order, unserved.
+#[tokio::test]
+async fn a_served_object_view_lists_a_predicate_range() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let class = Term::NamedNode(iri("Class"));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), None).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let keep = Keep::range(code(store, "hub0").await..code(store, "link").await + 1);
+        let want = admitted(&row_list(&view).await, &[(QuadColumn::P, keep.clone())]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(4)),
+            1,
+            "{residency}: listed"
+        );
+        assert_eq!(served_component(&kept), None, "{residency}: unserved");
+        assert_eq!(kept.size().await.unwrap(), 4, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
+/// The same view and range, a code's search forced to cost 2,000 rows: the
+/// six codes cost 12,000, past the view's 3,004 rows and a served pass's
+/// 8,192 more, so the range lists as its slice of `index:posg`, two
+/// searches, its 12,004 rows (`likes`' 4, `link`'s 12,000) checked in place
+/// for `Class`, the pin the served view's listing must still cover.
+#[tokio::test]
+async fn a_served_views_wide_range_lists_its_slice_checking_its_pins() {
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedViewListingRows::set((2_000, 0));
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    let class = Term::NamedNode(iri("Class"));
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, Some(&class), None).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let keep = Keep::range(code(store, "hub0").await..code(store, "link").await + 1);
+        let want = admitted(&row_list(&view).await, &[(QuadColumn::P, keep.clone())]);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::P, &keep).await.unwrap();
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(12_004)),
+            1,
+            "{residency}: the slice listed"
+        );
+        assert_eq!(served_component(&kept), None, "{residency}: unserved");
+        assert_eq!(kept.size().await.unwrap(), 4, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
 /// `Class`'s view in the default graph, served by `index:ospg` with its
 /// graph checked, kept to one predicate: listed from `index:posg`, the
 /// four hubs' rows checked in place there for the graph, so only hub 0's
@@ -651,6 +711,61 @@ async fn a_subject_view_lists_an_object_set() {
             let (kept, want, listed) = kept_view(&view, &three_nodes(store).await).await;
             assert_eq!(listed, 1, "{what}: listed");
             assert_eq!(kept.size().await.unwrap(), 6, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// `<hub1>`'s view kept to a range of four nodes as objects: listed by its
+/// codes from `index:ospg` or `index:ref-o`, each node's run cut to the
+/// hub's rows, as a set is.
+#[tokio::test]
+async fn a_subject_view_lists_an_object_range() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, Some(&hub(1)), None, None, None).await;
+            let nodes = node_codes(store, [500, 504]).await;
+            let keeps = [(QuadColumn::O, Keep::range(nodes[0]..nodes[1]))];
+            let (kept, want, listed) = kept_view(&view, &keeps).await;
+            assert_eq!(listed, 1, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 8, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// `<hub1>`'s view kept to a range of 200 nodes as objects, a code's search
+/// forced to cost 100 rows and a row listed one: the codes cost 20,000,
+/// past the view's 6,001 rows and an unserved pass's fixed rows, the slice
+/// 200 + 1,600 (every hub's rows of the nodes), its rows outside the view
+/// dropped as read: 400 kept.
+#[tokio::test]
+async fn a_subject_views_wide_range_lists_its_slice() {
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedViewListingRows::set((100, 1));
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, Some(&hub(1)), None, None, None).await;
+            let nodes = node_codes(store, [500, 700]).await;
+            let keeps = [(QuadColumn::O, Keep::range(nodes[0]..nodes[1]))];
+            let want = admitted(&row_list(&view).await, &keeps);
+            let rec = Recorder::start();
+            let kept = view.keep_many(&keeps).await.unwrap();
+            assert_eq!(
+                rec.count(&Event::LocatedKeepListed(1_600)),
+                1,
+                "{what}: the slice listed"
+            );
+            assert_eq!(kept.size().await.unwrap(), 400, "{what}: size");
             assert_eq!(row_list(&kept).await, want, "{what}: rows");
         }
     }

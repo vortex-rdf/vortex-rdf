@@ -136,12 +136,12 @@ async fn the_listed_keep_view_benches_list() {
 }
 
 /// A range on the object (parents `n0000` to `n0099`, their 500 children)
-/// is never listed, so a read of every row would test it at every row of
-/// the run: the read keeps the pass over the run's ids, which it reads
-/// once, without locating the run or arming its test, and the keep still
-/// waits with none read.
+/// is one slice of `index:ref-o`, so a read of every row locates the run,
+/// whose two searches and 500 rows cost less than its test: the keep waits
+/// with none of the run's ids read, and the read lists the slice, none
+/// tested.
 #[tokio::test]
-async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
+async fn a_by_reference_views_whole_read_lists_an_object_range() {
     if !locate_enabled() {
         return;
     }
@@ -162,8 +162,69 @@ async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
         );
         assert_eq!(row_list(&kept).await, want, "{residency}: rows");
         assert_eq!(
+            rec.count(&Event::PendingKeepsLocated(500)),
+            1,
+            "{residency}: the run located"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(500)),
+            1,
+            "{residency}: the slice listed"
+        );
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::LocatedKeepTested(_))),
+            0,
+            "{residency}: none tested"
+        );
+        assert_eq!(
             ids_read(&rec),
-            19_999,
+            0,
+            "{residency}: none of the run's 19,999 ids read"
+        );
+    }
+}
+
+/// A keep on the graph has no index of its own to list it from, so a read
+/// of every row would test it at every row of the run: the read keeps the
+/// pass over the run's ids, which it reads once, without locating the run
+/// or arming its test, and the keep still waits with none read. `(? p1 ?)`
+/// by reference over 40,000 quads in two graphs, `p1`'s 8,000 rows (past
+/// what a file run reads point by point), kept to `g1`'s 4,000. (A keep on
+/// `p` or `o` the run may list; one on `s` reads the run's ids when kept.)
+#[tokio::test]
+async fn a_by_reference_views_unlisted_whole_read_keeps_the_pass() {
+    if !locate_enabled() {
+        return;
+    }
+    let graphs = [GraphName::DefaultGraph, iri_graph("g1")];
+    let quads = graph_modular_quads(40_000, 5, 5, 7, &graphs);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, Some(&iri("p1")), None, None).await;
+        assert!(
+            selection_pending(&view),
+            "{residency}: the run's ids unread"
+        );
+        let p1 = code_of(store, "<http://example.org/p1>").await;
+        let keep = Keep::set([code_of(store, "<http://example.org/g1>").await]);
+        let matches = [
+            (QuadColumn::P, Keep::set([p1])),
+            (QuadColumn::G, keep.clone()),
+        ];
+        let want = admitted(&row_list(store).await, &matches);
+        assert_eq!(want.len(), 4_000, "{residency}: half of p1's rows");
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::G, &keep).await.unwrap();
+        assert_eq!(
+            (ids_read(&rec), rec.count(&Event::KeepPending)),
+            (0, 1),
+            "{residency}: the keep waits, no id read"
+        );
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+        assert_eq!(
+            ids_read(&rec),
+            8_000,
             "{residency}: the pass read the run's ids once"
         );
         assert_eq!(
@@ -673,16 +734,17 @@ async fn a_small_by_reference_file_runs_keep_is_read_point_by_point_when_kept() 
 /// On file, a by-reference run few enough rows to read point by point
 /// whose ids are too dense for them (more than one per 256 rows of the
 /// splits holding them) has its ids read when kept, for the point reads
-/// that decline, and its keep, a range the run would test at every row,
-/// waits, its reads passing over those ids as a small selection's keeps
-/// pass: no read walks the run, nor reads its ids again.
-/// `(? p1 ?)` over 25,000 quads of 10 predicates (`p1`'s 2,500 rows, one
-/// in ten), kept to the objects from `o1` up to `o3`, read capped, page by
-/// page and whole. Catches a keep whose point reads declined walking the
-/// run all the same, its ids read in vain.
+/// that decline, and its keep, a range of graphs the run would test at
+/// every row, waits, its reads passing over those ids as a small
+/// selection's keeps pass: no read walks the run, nor reads its ids again.
+/// `(? p1 ?)` over 25,000 quads of 10 predicates in three graphs (`p1`'s
+/// 2,500 rows, one in ten, a third of them in `g1`), kept to `g1`, read
+/// capped, page by page and whole. Catches a keep whose point reads
+/// declined walking the run all the same, its ids read in vain.
 #[tokio::test]
 async fn a_dense_small_file_runs_keep_waits_on_its_read_ids() {
-    let quads = graph_modular_quads(25_000, 5, 10, 7, &[GraphName::DefaultGraph]);
+    let graphs = [GraphName::DefaultGraph, iri_graph("g1"), iri_graph("g2")];
+    let quads = graph_modular_quads(25_000, 5, 10, 7, &graphs);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, indexes).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
@@ -690,18 +752,17 @@ async fn a_dense_small_file_runs_keep_waits_on_its_read_ids() {
     let walks = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_)));
     let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
     assert!(selection_pending(&view), "the run's ids unread");
-    let o1 = code_of(&store, "\"o1\"").await;
-    let o3 = code_of(&store, "\"o3\"").await;
-    let keep = Keep::range(o1..o3);
+    let g1 = code_of(&store, "<http://example.org/g1>").await;
+    let keep = Keep::range(g1..g1 + 1);
     let p1 = code_of(&store, "<http://example.org/p1>").await;
     let matches = [
         (QuadColumn::P, Keep::set([p1])),
-        (QuadColumn::O, keep.clone()),
+        (QuadColumn::G, keep.clone()),
     ];
     let want = admitted(&row_list(&store).await, &matches);
-    assert_eq!(want.len(), 715, "p1's rows of o1 or o2");
+    assert_eq!(want.len(), 834, "p1's rows in g1");
     let rec = Recorder::start();
-    let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+    let kept = view.keep(QuadColumn::G, &keep).await.unwrap();
     assert_eq!(
         (ids_read(&rec), points(&rec), rec.count(&Event::KeepPending)),
         (2_500, 0, 1),
@@ -710,7 +771,7 @@ async fn a_dense_small_file_runs_keep_waits_on_its_read_ids() {
     let rec = Recorder::start();
     assert_eq!(kept.size_capped(10).await.unwrap(), 10, "capped");
     let mut pages = Vec::new();
-    for page in 0..12 {
+    for page in 0..14 {
         let window = kept.window(page * 64, 64).await.unwrap();
         pages.extend(row_list(&window).await);
     }
@@ -721,47 +782,104 @@ async fn a_dense_small_file_runs_keep_waits_on_its_read_ids() {
 }
 
 /// On file, a dense by-reference run few enough rows to read point by
+/// point, whose point reads declined when kept, kept to a set or range on
+/// its other reference slot that its run may list but here does not: its
+/// capped count and windows walk the run to their last row, as a set's
+/// always have, and its read of every row passes over the ids read. The
+/// walk costs less than a pass over those ids: on these reads of the set,
+/// 3.3M instructions against 4.4M under callgrind. `(? p1 ?)` over 25,000
+/// quads of 10 predicates (`p1`'s 2,500 rows, one in ten), kept to `o1`
+/// and `o2` as a set or as the range from `o1` up to `o3` (their 7,143
+/// rows listed would cost more than testing the run's), read capped, page
+/// by page and whole. Catches such a read passed over the ids where its
+/// walk costs less.
+#[tokio::test]
+async fn a_dense_small_file_runs_listable_keep_walks_its_windows() {
+    let quads = graph_modular_quads(25_000, 5, 10, 7, &[GraphName::DefaultGraph]);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, indexes).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let walks = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_)));
+    let o1 = code_of(&store, "\"o1\"").await;
+    let o2 = code_of(&store, "\"o2\"").await;
+    let o3 = code_of(&store, "\"o3\"").await;
+    let p1 = code_of(&store, "<http://example.org/p1>").await;
+    for (name, keep) in [("set", Keep::set([o1, o2])), ("range", Keep::range(o1..o3))] {
+        let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
+        let matches = [
+            (QuadColumn::P, Keep::set([p1])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        let want = admitted(&row_list(&store).await, &matches);
+        assert_eq!(want.len(), 715, "{name}: p1's rows of o1 or o2");
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let rec = Recorder::start();
+        assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{name}: capped");
+        let mut pages = Vec::new();
+        for page in 0..12 {
+            let window = kept.window(page * 64, 64).await.unwrap();
+            pages.extend(row_list(&window).await);
+        }
+        assert_eq!(pages, want, "{name}: every page");
+        assert_eq!(
+            walks(&rec),
+            13,
+            "{name}: the capped count and each window walked"
+        );
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), want.len(), "{name}: every row");
+        assert_eq!(walks(&rec), 0, "{name}: the read of every row passed");
+    }
+}
+
+/// On file, a dense by-reference run few enough rows to read point by
 /// point, whose point reads declined when kept, still lists a selective
-/// set on its other reference slot from that slot's own index when read,
-/// where a pass over the ids read would test every row. `(? p1 ?)` over
-/// 25,000 quads of 10 predicates and 1,000 objects (`p1`'s 2,500 rows, one
-/// in ten), kept to `o1`'s 25 rows, all `p1`'s, and counted. Catches a
-/// small run passed whatever its keeps, where its run lists them.
+/// set or range on its other reference slot from that slot's own index
+/// when read, where a pass over the ids read would test every row.
+/// `(? p1 ?)` over 25,000 quads of 10 predicates and 1,000 objects (`p1`'s
+/// 2,500 rows, one in ten), kept to `o1`'s 25 rows, all `p1`'s, and to
+/// the 11 objects from `o1` up to `o109`, whose 275 rows hold 50 of `p1`'s
+/// (`o1`'s and `o101`'s), and counted. Catches a small run passed whatever
+/// its keeps, where its run lists them.
 #[tokio::test]
 async fn a_dense_small_file_runs_selective_set_is_listed() {
     let quads = graph_modular_quads(25_000, 5, 10, 1_000, &[GraphName::DefaultGraph]);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, path) = write_store_file(quads, LayoutStrategy::Dictionary, indexes).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
-    let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
-    assert!(selection_pending(&view), "the run's ids unread");
     let o1 = code_of(&store, "\"o1\"").await;
-    let keep = Keep::set([o1]);
     let p1 = code_of(&store, "<http://example.org/p1>").await;
-    let matches = [
-        (QuadColumn::P, Keep::set([p1])),
-        (QuadColumn::O, keep.clone()),
-    ];
-    let want = admitted(&row_list(&store).await, &matches);
-    assert_eq!(want.len(), 25, "o1's rows, all p1's");
-    let rec = Recorder::start();
-    let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
-    let points = rec.count_where(|e| matches!(e, Event::KeepByPoints(_)));
-    assert_eq!(
-        (points, rec.count(&Event::KeepPending)),
-        (0, 1),
-        "(read point by point, waited)"
-    );
-    if locate_enabled() {
+    for (name, keep, len) in [
+        ("set", Keep::set([o1]), 25),
+        ("range", Keep::range(o1..o1 + 11), 50),
+    ] {
+        let view = matched_view(&store, None, Some(&iri("p1")), None, None).await;
+        assert!(selection_pending(&view), "{name}: the run's ids unread");
+        let matches = [
+            (QuadColumn::P, Keep::set([p1])),
+            (QuadColumn::O, keep.clone()),
+        ];
+        let want = admitted(&row_list(&store).await, &matches);
+        assert_eq!(want.len(), len, "{name}: p1's rows of its objects");
         let rec = Recorder::start();
-        assert_eq!(kept.size().await.unwrap(), 25, "count");
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let points = rec.count_where(|e| matches!(e, Event::KeepByPoints(_)));
         assert_eq!(
-            rec.count(&Event::PendingKeepsLocated(25)),
-            1,
-            "the run listed the set"
+            (points, rec.count(&Event::KeepPending)),
+            (0, 1),
+            "{name}: (read point by point, waited)"
         );
+        if locate_enabled() {
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), len, "{name}: count");
+            assert_eq!(
+                rec.count(&Event::PendingKeepsLocated(len)),
+                1,
+                "{name}: the run listed it"
+            );
+        }
+        assert_eq!(row_list(&kept).await, want, "{name}: rows");
     }
-    assert_eq!(row_list(&kept).await, want, "rows");
 }
 
 /// A subject set waiting on a by-reference view of a base not sorted by

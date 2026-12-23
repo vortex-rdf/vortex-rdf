@@ -198,11 +198,11 @@ impl VortexRdfStore {
             KeyRole::Sorted => true,
             KeyRole::Behind => false,
         };
-        // A set on `p` or `o` behind the run's key, listed from that slot's
-        // own index before the view's span is found: the listing needs none
-        // of the view's rows, which a pass it leaves the keep to reads in
-        // its turn.
-        if let (QuadColumn::P | QuadColumn::O, Keep::Set(_)) = (column, keep)
+        // A set or range on `p` or `o` behind the run's key, listed from
+        // that slot's own index before the view's span is found: the listing
+        // needs none of the view's rows, which a pass it leaves the keep to
+        // reads in its turn.
+        if matches!(column, QuadColumn::P | QuadColumn::O)
             && !sorted
             && locate
             && !served.is_narrowed()

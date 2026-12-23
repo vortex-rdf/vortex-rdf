@@ -57,8 +57,8 @@ pub fn locate_enabled() -> bool {
 /// the slots `bound`, would test each of `keeps` at the run's rows, and so
 /// pass over the run's ids
 /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)): no
-/// keep on a bound slot, which its code decides, nor a set on `p` or `o`,
-/// which the run may list from that slot's own index
+/// keep on a bound slot, which its code decides, nor a set or range on `p`
+/// or `o`, which the run may list from that slot's own index
 /// ([`LocatedRun::keep`]); a reference run searches no slot. Decided
 /// before the pattern's codes or its run are looked up.
 pub(in crate::store::query) fn every_row_tested(
@@ -68,8 +68,7 @@ pub(in crate::store::query) fn every_row_tested(
     !keeps.is_empty()
         && keeps.iter().all(|(column, keep)| {
             let slot = column.index();
-            let listed = matches!(keep, Keep::Set(_))
-                && plan::REFERENCES.iter().any(|&(_, key)| key == slot);
+            let listed = plan::REFERENCES.iter().any(|&(_, key)| key == slot);
             !bound[slot] && !keep.is_empty() && !listed
         })
 }
@@ -242,7 +241,7 @@ impl VortexRdfStore {
     /// reference run answers the pattern or the run declines its keeps for
     /// the general match ([`PatternRows::Declined`]), for this one where a
     /// read of every row would test a keep, or a bound slot by row id, at
-    /// every row of a run no set listed ([`PatternRows::Passed`]).
+    /// every row of a run no set or range listed ([`PatternRows::Passed`]).
     pub(in crate::store::query) async fn located_pattern_rows(
         &self,
         pattern: CodePattern,
@@ -262,12 +261,12 @@ impl VortexRdfStore {
             probe = probe.keep(*column, (*keep).clone());
         }
         // A read of every row takes the run only where it lists a set or
-        // tests nothing at its rows by row id, neither a keep nor a bound
-        // slot, on either backend: testing every row by id costs more than
-        // the pass over the run's ids (about 1.6 times, measured in memory
-        // on a 200,000-row run). The run leaves one with a keep to test
-        // before it sets up the test; one checking a bound slot by row id
-        // is left here.
+        // range or tests nothing at its rows by row id, neither a keep nor a
+        // bound slot, on either backend: testing every row by id costs more
+        // than the pass over the run's ids (about 1.6 times, measured in
+        // memory on a 200,000-row run). The run leaves one with a keep to
+        // test before it sets up the test; one checking a bound slot by row
+        // id is left here.
         match run.keep(self, &probe, EveryRow::Passed).await? {
             RunKept::Declined => return Ok(PatternRows::Declined),
             RunKept::Passed => return Ok(PatternRows::Passed),
@@ -417,7 +416,7 @@ mod tests {
         let pattern = CodePattern::new(None, p1, None, None);
         let bound = [false, true, false, false];
         let cases = [
-            (QuadColumn::O, Keep::range(o1..o1 + 1), true),
+            (QuadColumn::O, Keep::range(o1..o1 + 1), false),
             (QuadColumn::S, Keep::set([s7]), true),
             (QuadColumn::G, Keep::range(0..1), true),
             (QuadColumn::O, Keep::set([o1]), false),
