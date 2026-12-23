@@ -20,6 +20,7 @@ use crate::{CodePattern, Keep, Probe, QuadColumn};
 
 mod gap;
 mod listed;
+mod views;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the
 /// default graph, then `g1` to `g3`): a subject's 12 rows hold every
@@ -44,18 +45,6 @@ async fn general_rows(store: &VortexRdfStore, probe: &Probe) -> BTreeSet<[TermCo
     row_list(&store.run_probe(probe).await.unwrap())
         .await
         .into_iter()
-        .collect()
-}
-
-/// `rows`, those every one of `keeps` admits, in order.
-fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .filter(|row| {
-            keeps
-                .iter()
-                .all(|(column, keep)| keep.admits(row[column.index()]))
-        })
-        .copied()
         .collect()
 }
 
@@ -550,8 +539,8 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
 /// On a copy index's run, whose view the general match serves, a keep
 /// declines only while that match looks it up rather than passing over the
 /// view (`cheaper_than_pass`), which costs more than the run's test. Over
-/// `sub`'s 9,999 rows in `index:posg`, sorted by parent, it searches 35
-/// parents spread over the run but passes over 36 (512 rows of the pass a
+/// `sub`'s 9,999 rows in `index:posg`, sorted by parent, it searches 142
+/// parents spread over the run but passes over 143 (128 rows of the pass a
 /// code, against the view's rows and 8,192 more), and locates 71 subjects
 /// but passes over 72 (256 a subject); the run declines the first of each
 /// and tests the second. A lookup is forced to cost one row of the run's
@@ -581,8 +570,8 @@ async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
         };
         let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
         for (column, codes, located) in [
-            (QuadColumn::O, parents(35), false),
-            (QuadColumn::O, parents(36), true),
+            (QuadColumn::O, parents(142), false),
+            (QuadColumn::O, parents(143), true),
             (QuadColumn::S, nodes[1..72].to_vec(), false),
             (QuadColumn::S, nodes[1..73].to_vec(), true),
         ] {

@@ -142,8 +142,8 @@ Every read is lazy, and a stream's first poll decides how it runs:
 - An in-memory view's reads — `row_chunks`, `code_chunks` — are CPU work on
   the polling task, and need no runtime.
 - A file-backed view reads its rows by id or scans the file's splits, as
-  it decides at that first poll. A read by id, a scan of at most 42 splits
-  ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L65)), and a
+  it decides at that first poll. A read by id, a scan of one split
+  ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L52)), and a
   scan first polled where no tokio runtime is current run inline on the
   polling task. Any other scan spawns its splits
   ([`ScanDriver`](../core/src/store/scan/file_scans.rs#L27)) onto the tokio
@@ -179,7 +179,7 @@ would need a scan is a bound, a code range that would need a read is
 | `distinct_counts[4]` | Per column, a `DistinctCountHint` (`exact`, or an `upper_bound` only, as `rows`) of the distinct values the view's rows hold, when it is free to know. Known for `s` and `o` of a view whose match bound a predicate the store has counts of — every Dictionary-layout build, and a file that carries them ([file-format.md §3.2](file-format.md#32-the-predicate-counts)) — and of its windows, keeps, partitions and chained matches: the predicate's distinct subjects and objects, `exact` when `rows` is exact and counts every quad with the predicate, else an `upper_bound`, the lesser of those and of `rows`' bound. `None` for `p` and `g`, and for every column of any other view. |
 | `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. A view whose filter or compare is pending, or whose keeps wait, reads as the rows it tests. |
 | `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. A subject set kept of the view's whole run and located in the base is a view on the base, with none. |
-| `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches), or keeps wait on the view (keeps only a pass over its rows answers, [§4](#4-narrowing-natively): a window or capped count runs them only as far as it reaches, any other read over every row first, once for the view and its clones). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
+| `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches), or keeps wait on the view (keeps only a pass over its rows answers, and a served view's search of a set of at least 128 codes kept of its whole run, [§4](#4-narrowing-natively): a window or capped count runs them only as far as it reaches, any other read over every row first, once for the view and its clones). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
 | `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots)). |
 
 `index_components()` lists the store's index children, each with its
@@ -211,7 +211,8 @@ is the engine's pushdown vocabulary: `keep`/`keep_many` (a code set or range
 per column, searched or located through the store's sorted runs and
 probes, else tested in one pass over the view's rows that waits for its
 first read, so a `window` or capped count after it stops the pass where it
-does), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
+does, as it stops a served view's search of a set of at least 128 codes
+kept of its whole run, which waits the same way), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
 reading past the answer), `count_many` (a batch of probes counted;
 `run_probe`/`count_probe` for one), and the dictionary handle's
 `encode_many`, `prefix_range`, `filter_codes` and `kind_ranges`.
@@ -371,6 +372,15 @@ check (`check_read`: a run's span at its first check, the rows kept so far at
 each later one, and a reference run's rows at the quad table), each with its
 rows.
 
+A wide in-memory compare running alone spreads over the host's cores: the
+residual's typed loop from half a million rows, its mask scan from two
+million divided by its equalities (in whole morsels of 131,072 rows, two at
+least), on at most eight threads, its caller's among them. A compare
+starting while another runs stays on its caller's thread, and one already
+spread hands it a helper's thread where it found every thread taken. With
+`VORTEX_RDF_SPREAD=0` (read once) every compare stays on its caller's
+thread.
+
 `locate_codes(CodePattern, offset, limit)` is the located run alone: it
 answers only a whole Dictionary store (no narrowing),
 mapped from a file or held in memory, and returns `None` otherwise. Both
@@ -432,7 +442,7 @@ integration can register the file through vortex's own data source over it
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |
 | `partitions` | [`core/src/store/query/partitions.rs`](../core/src/store/query/partitions.rs) |
 | The scan driver of a file view's reads | [`core/src/store/scan/file_scans.rs`](../core/src/store/scan/file_scans.rs) |
-| `RowSelection::split` | [`core/src/store/view/selection.rs`](../core/src/store/view/selection.rs) |
+| `RowSelection::split` | [`core/src/store/view/selection/rows.rs`](../core/src/store/view/selection/rows.rs) |
 | `DictReader`, `DictSnapshot`, `dictionary_id`, `filter_codes` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs) |
 | `vortex_session` | [`core/src/lib.rs`](../core/src/lib.rs) |
 | The interfaces' tests | [`core/src/tests/chunks.rs`](../core/src/tests/chunks.rs), [`metadata.rs`](../core/src/tests/metadata.rs), [`mapping.rs`](../core/src/tests/mapping.rs) |

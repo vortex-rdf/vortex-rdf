@@ -1218,6 +1218,63 @@ fn probe_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) 
     });
 }
 
+/// The tree's store of `residency` beside the predicate `sub` and the keep
+/// of [`listed_keep_probe`]'s 40 children: the by-reference view `(? sub ?)`
+/// a nested loop's parents keep, whose keep waits with none of its run's
+/// 19,999 ids read and whose reads list the set from `index:ref-o`, as the
+/// probe's do. A bench cannot see the path it times: the core test
+/// `the_listed_keep_view_benches_list` holds that this view lists, counted
+/// and read to 64 rows.
+fn listed_keep_view(
+    residency: DictResidency,
+) -> (VortexRdfStore, NamedNode, vortex_rdf_core::Keep) {
+    let (store, probe) = listed_keep_probe(residency, None);
+    let keep = probe.keeps[0].1.clone();
+    (store, tree_iri("sub"), keep)
+}
+
+/// `COUNT` of the by-reference view [`listed_keep_view`] keeps:
+/// `match_pattern`, `keep` on the object and `size`, run afresh each
+/// iteration.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_listed_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, sub, keep) = listed_keep_view(*residency);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&sub), None, None)
+                .await
+                .expect("match sub")
+                .keep(QuadColumn::O, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
+/// `LIMIT 64` of the by-reference view [`listed_keep_view`] keeps:
+/// `match_pattern`, `keep` on the object, `window(0, 64)` and the window's
+/// code columns, run afresh each iteration.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, sub, keep) = listed_keep_view(*residency);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&sub), None, None)
+                .await
+                .expect("match sub")
+                .keep(QuadColumn::O, &keep)
+                .await
+                .expect("keep");
+            let window = kept.window(0, 64).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
 /// A term predicate over 4,096 candidate codes spread across the dictionary:
 /// the per-query FILTER evaluation (resident: a cursor read per code read;
 /// file-backed: the windows holding them).

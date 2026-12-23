@@ -52,6 +52,7 @@ mod serialization;
 mod served_pending_keeps;
 mod small_reads;
 mod spill_runs;
+mod spread;
 mod streaming;
 mod unique_quads;
 mod wide_codes;
@@ -600,6 +601,15 @@ fn rids_decoded(rec: &Recorder) -> usize {
 fn rids_read(rec: &Recorder) -> usize {
     rec.rows(|e| match e {
         Event::RidsRead(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// The rows tested and kept of each served keep pass that stopped at its
+/// reach, in the order `rec` saw them.
+fn reached(rec: &Recorder) -> Vec<(usize, usize)> {
+    rec.picked(|e| match e {
+        Event::ServedKeepReached { tested, kept } => Some((*tested, *kept)),
         _ => None,
     })
 }
@@ -1303,6 +1313,21 @@ fn code_rows<const N: usize>(columns: &[vortex_buffer::Buffer<TermCode>]) -> Vec
 async fn row_list(view: &VortexRdfStore) -> Vec<[TermCode; 4]> {
     let cols = view.code_columns_gathered().await.unwrap();
     code_rows(&cols)
+}
+
+/// `rows`, those every one of `keeps` admits, in order.
+fn admitted(
+    rows: &[[TermCode; 4]],
+    keeps: &[(crate::QuadColumn, crate::Keep)],
+) -> Vec<[TermCode; 4]> {
+    rows.iter()
+        .filter(|row| {
+            keeps
+                .iter()
+                .all(|(column, keep)| keep.admits(row[column.index()]))
+        })
+        .copied()
+        .collect()
 }
 
 /// A probe's code rows, as `probe_codes` reads them, in its order.

@@ -45,9 +45,9 @@ fn spread(count: usize) -> Vec<usize> {
 /// rows alternating between them in subject order, `(? p ? g1)` is a gap
 /// run of `p`'s 20,000 rows in `index:posg`, every zone of it holding both
 /// graphs. The general match's view is the 10,000 rows the graph check
-/// passes, which its zones record: it searches 35 objects spread over them
-/// but passes over 36 (512 rows of the pass a code, against those rows and
-/// 8,192 more), so the run declines the first and tests the second, which
+/// passes, which its zones record: it searches 142 objects spread over
+/// them but passes over 143 (128 rows of the pass a code, against those
+/// rows and 8,192 more), so the run declines the first and tests the second, which
 /// against the run's 20,000 rows it would decline too.
 #[tokio::test]
 async fn a_gap_run_weighs_the_rows_its_check_passes() {
@@ -58,7 +58,7 @@ async fn a_gap_run_weighs_the_rows_its_check_passes() {
     let indexes = vec![IndexType::SecondaryByCopy];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
     for (residency, store) in &stores {
-        for (objects, located) in [(35, false), (36, true)] {
+        for (objects, located) in [(142, false), (143, true)] {
             let what = format!("{residency}: {objects} objects of a gap run");
             let probe = gap_probe(store, spread(objects)).await;
             assert_located_or_declined(store, &probe, located, &what).await;

@@ -13,7 +13,10 @@
 //! the rows the pending filter leaves. A served view's keep stays served,
 //! but for a subject set located in the base (`query/served/keep.rs`), as a
 //! by-reference view's whole run, its ids unread, is kept too
-//! (`subjects.rs`). Every
+//! (`subjects.rs`); its keeps on the other slots wait, the ids still
+//! unread, for a read to run them on the located run of its pattern, as a
+//! probe's keeps are run, but on a file run few enough rows for point reads,
+//! which keep them when called (`reference.rs`). Every
 //! keep on a view that locates its rows by binary search searches through one
 //! handle, whichever backend holds the column ([`SortedColumn`]), and every
 //! rule that weighs a lookup against the pass, or a located run's listing
@@ -33,12 +36,20 @@
 //! run whose graph is checked, or whose rows on file are found, only as far
 //! as the pass reaches (`query/served/keep.rs`). Any other read runs them
 //! over every row first, once for the view and its clones, as does a
-//! window's or count's pass that keeps fewer rows than it reaches for.
+//! window's or count's pass that keeps fewer rows than it reaches for. A
+//! by-reference view's keep on `p`, `o` or `g` that no point reads answer
+//! waits too, and its reads run on its pattern's located run in place of
+//! the pass over the run's ids where that costs less: a window or capped
+//! count walks it, and a read of every row takes it where it lists a set
+//! or tests nothing at its rows by row id. A small file run whose ids the
+//! point reads read passes over them where its run would test every keep
+//! at every row (`reference.rs`).
 
 #[cfg(feature = "file-io")]
 mod file;
 mod memory;
 mod pending;
+mod reference;
 mod sorted;
 mod subjects;
 mod zones;
@@ -346,8 +357,14 @@ impl VortexRdfStore {
     /// On a served view a subject set kept behind a waiting keep waits too,
     /// rather than being located in the base, and in memory a keep on a
     /// column no probe of the serving component reads runs when called, the
-    /// keeps waiting before it with it. The paths below are those a keep
-    /// takes when it runs.
+    /// keeps waiting before it with it. A set of at least 128 codes the
+    /// binary search below answers, kept of a served view's whole run behind
+    /// no column pinned past a free one, with no keep waiting before it,
+    /// waits too: a window or capped count stops its searches once they have
+    /// found the rows it reaches, the kept rows' first, any other read runs
+    /// them over every code, as above, and a later keep runs them first, as
+    /// they ran when called. The paths below are those a keep takes when it
+    /// runs.
     ///
     /// In memory the keep is a binary search when the selected rows are a
     /// run of the sorted base that `column` orders (a bound prefix of the
@@ -388,9 +405,25 @@ impl VortexRdfStore {
     /// decline) is kept as an unserved view is, in base order. A small
     /// subject set of a by-reference index's whole run (`?p??`, `??o?`),
     /// whose ids the match leaves unread, is located in the base the same
-    /// way, none of the run's ids read. Any other pending view's deferred row
-    /// ids (a narrower run, a larger set, a keep on another column)
-    /// materialize first.
+    /// way, none of the run's ids read, and a keep on its `p`, `o` or `g` (of
+    /// a pattern binding no subject) waits with them unread, but on file
+    /// where the run counts few enough rows to read point by point (at most
+    /// 4,096), as a small selection's keep is read: such a keep reads the
+    /// run's ids and is kept when called, where waiting it would walk the run
+    /// again for every window, or else waits, its reads passing over the ids
+    /// read where the run would test every keep at every row. A read of every
+    /// row runs the waiting keeps on the pattern's located run, as a probe's
+    /// keeps run, where that run lists a set on the other reference slot from
+    /// that slot's own index (its codes and rows costing less than the run's
+    /// test) or tests nothing at its rows by row id (a keep on a slot the
+    /// pattern binds decided by its code, and no bound slot checked by row
+    /// id); otherwise it passes over the run's ids. A window
+    /// or capped count walks that run only to its last row, as a probe's
+    /// window does; where the run declines, the keeps are looked up, then
+    /// passed, as they would have been when called, and no later read of the
+    /// view or its clones asks the run again. Any other pending view's
+    /// deferred row ids (a narrower run, a larger set of subjects, a keep on
+    /// another column of a pattern binding the subject) materialize first.
     ///
     /// [`match_pattern`]: Self::match_pattern
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
@@ -405,12 +438,30 @@ impl VortexRdfStore {
         if let Some(run) = self.resolved_if_run() {
             return Box::pin(run.keep(column, keep)).await;
         }
+        // A search waiting for the view's read runs first, over every code,
+        // as it ran when called, and its run is kept for the view and its
+        // clones: this keep narrows the rows it finds.
+        if self.has_waiting_search() {
+            let run = Box::pin(self.resolved()).await?;
+            return Box::pin(run.keep(column, keep)).await;
+        }
+        // A served view's search that finds the kept rows in order waits for
+        // the view's read, which may stop it at the rows it reaches.
+        if !self.has_pending_keeps() && self.served_search_waits(column, keep) {
+            return Ok(self.with_waiting_search(column, keep));
+        }
         // A keep no pass answers runs now, on the rows before the waiting
         // keeps, and its view carries them; any other keep waits with them.
         let unkept = self.without_pending_keeps();
         // A subject set of a run whose ids are unread, located in the base.
         if let Some(kept) = unkept.located_keep(column, keep).await? {
             return Ok(self.carrying_pending_keeps(kept));
+        }
+        // A keep on another slot of a by-reference run waits, the run's ids
+        // unread, for a read to run it on the pattern's located run; on
+        // file, a run few enough to read point by point is kept now.
+        if column != QuadColumn::S && unkept.run_pattern().is_some() && !unkept.read_by_points()? {
+            return Ok(self.with_pending_keep(column, keep));
         }
         let first = !self.has_pending_keeps();
         if let Some(kept) = unkept
@@ -485,8 +536,10 @@ impl VortexRdfStore {
     /// every kept row ([`passed`](Self::passed)), for the reader to cut. A
     /// read of every row runs the keeps when called
     /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
-    /// keeps answered without a pass over the view's rows, in order
-    /// ([`keep_without_pass`](Self::keep_without_pass); a served view's
+    /// keeps answered without a pass over the view's rows, in order (a
+    /// subject set of a run whose ids are unread located in the base, as
+    /// [`keep`](Self::keep) locates it, else
+    /// [`keep_without_pass`](Self::keep_without_pass); a served view's
     /// subjects located only while no pass keep is before them), the last,
     /// with no pass keep before it, found only as far as the code whose rows
     /// reach `reach` where its lookup finds them in order, then every other
@@ -518,6 +571,12 @@ impl VortexRdfStore {
                 Some(true) => continue,
                 Some(false) => return Ok(self.empty_view()),
                 None => {}
+            }
+            // A subject set of a run whose ids are unread, located in the
+            // base as `keep` locates it.
+            if let Some(kept) = view.located_keep(*column, keep).await? {
+                view = kept;
+                continue;
             }
             // The last keep's lookup, no keep left to a pass before it, finds
             // rows nothing narrows after it, the kept view's: it may stop at
@@ -595,113 +654,4 @@ impl VortexRdfStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The keep futures are `Send`, so a binding layer can await a keep on
-    /// its runtime's workers.
-    #[test]
-    fn keep_futures_are_send() {
-        fn assert_send<T: Send>(_: &T) {}
-        fn check(view: &VortexRdfStore, keep: &Keep, keeps: &[(QuadColumn, Keep)]) {
-            let fut = view.keep(QuadColumn::S, keep);
-            assert_send(&fut);
-            let fut = view.keep_many(keeps);
-            assert_send(&fut);
-        }
-        let _ = check;
-    }
-
-    #[test]
-    fn keep_set_sorts_and_dedups() {
-        let keep = Keep::set([5, 1, 3, 3, 1]);
-        assert_eq!(keep, Keep::Set(Buffer::from(vec![1u64, 3, 5])));
-        assert!(keep.admits(3) && !keep.admits(4));
-        assert!(Keep::set([]).is_empty());
-        assert!(Keep::range(4..4).is_empty());
-        let (lo, hi) = (9, 4);
-        assert!(Keep::range(lo..hi).is_empty());
-        assert!(Keep::range(2..5).admits(4) && !Keep::range(2..5).admits(5));
-    }
-
-    #[test]
-    fn keep_from_a_buffer_shares_a_sorted_one_and_sorts_any_other() {
-        let sorted = Buffer::from(vec![1u64, 3, 5]);
-        let Keep::Set(shared) = Keep::from(sorted.clone()) else {
-            panic!("a code buffer is a set keep");
-        };
-        assert_eq!(
-            shared.as_ptr(),
-            sorted.as_ptr(),
-            "the sorted buffer was copied"
-        );
-        // Out of order, or ascending with a repeat: sorted and folded.
-        for codes in [vec![5u64, 1, 3, 3, 1], vec![1, 3, 3, 5]] {
-            assert_eq!(Keep::from(Buffer::from(codes)), Keep::Set(sorted.clone()));
-        }
-        assert!(Keep::from(Buffer::<TermCode>::empty()).is_empty());
-    }
-
-    #[test]
-    fn keep_test_matches_admits() {
-        let dense = Keep::set((100..140).step_by(3));
-        // Three codes over a span within the bitmap floor, and over one past
-        // it, where three codes are far from 8 bits per member.
-        let spread = Keep::set([1, 1_000, 1_000_000]);
-        let far = BITMAP_SPAN_FLOOR as TermCode + 2;
-        let sparse = Keep::set([1, 1_000, far]);
-        let range = Keep::range(10..20);
-        // A set of one code, a bitmap of no span, at either end of the
-        // codes; a range up to the last code; one built reversed, empty.
-        let one = Keep::set([500]);
-        let first = Keep::set([0]);
-        let last = Keep::set([TermCode::MAX]);
-        let widest = Keep::range(1..TermCode::MAX);
-        let reversed = Keep::Range(20, 10);
-        let rows = usize::MAX;
-        for keep in [
-            &dense, &spread, &sparse, &range, &one, &first, &last, &widest, &reversed,
-        ] {
-            let test = keep.test(rows);
-            let edges = [
-                999_999,
-                1_000_000,
-                1_000_001,
-                far - 1,
-                far,
-                far + 1,
-                TermCode::MAX - 1,
-                TermCode::MAX,
-            ];
-            let codes: Vec<TermCode> = (0..1_100).chain(edges).collect();
-            for &code in &codes {
-                assert_eq!(test.admits(code), keep.admits(code), "{keep:?} at {code}");
-            }
-            // Narrowing a list, by each kind's own loop: to the items whose
-            // codes `admits` admits, in order, given by item or by index.
-            let mut kept = codes.clone();
-            test.retain(&mut kept, |_, code| code);
-            let admitted: Vec<TermCode> =
-                codes.iter().copied().filter(|&c| keep.admits(c)).collect();
-            assert_eq!(kept, admitted, "{keep:?}");
-            let mut at: Vec<usize> = (0..codes.len()).rev().collect();
-            test.retain(&mut at, |i, _| codes[codes.len() - 1 - i]);
-            let mut admitted_at: Vec<usize> = (0..codes.len())
-                .filter(|&k| keep.admits(codes[k]))
-                .collect();
-            admitted_at.reverse();
-            assert_eq!(at, admitted_at, "{keep:?}");
-        }
-        assert!(matches!(one.test(rows), KeepTest::Bitmap { .. }));
-        assert!(matches!(last.test(rows), KeepTest::Bitmap { .. }));
-        assert!(matches!(dense.test(rows), KeepTest::Bitmap { .. }));
-        assert!(matches!(spread.test(rows), KeepTest::Bitmap { .. }));
-        assert!(matches!(sparse.test(rows), KeepTest::Sorted(_)));
-        // Over fewer rows a sparse set's bitmap is capped by them: the spread
-        // set's span of 999,999 codes takes one from 3,907 rows (256 codes
-        // each), while a dense set takes one however few the rows.
-        assert!(matches!(spread.test(3_906), KeepTest::Sorted(_)));
-        assert!(matches!(spread.test(3_907), KeepTest::Bitmap { .. }));
-        assert!(matches!(dense.test(1), KeepTest::Bitmap { .. }));
-    }
-}
+mod tests;
