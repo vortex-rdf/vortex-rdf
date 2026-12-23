@@ -4,7 +4,7 @@
 //! once where the values are few ([`DictNode::eq_by_code`]).
 
 use crate::bitpacked;
-use crate::node::{FL_CHUNK, Node};
+use crate::node::{Chunk, FL_CHUNK, Node};
 use crate::runend::RunEndNode;
 use crate::search::{EqSink, partition};
 use std::ops::Range;
@@ -132,6 +132,20 @@ impl<'a> DictNode<'a> {
         // A code is below the values' length (a construction invariant), so
         // it fits a `usize`.
         Some((runs, |code: u64| self.values.value_at(code as usize)))
+    }
+
+    /// The codes' chunks, as a column read into memory from a file of
+    /// several chunks holds them, with the dictionary value each code names:
+    /// a column whose codes are chunked is searched chunk by chunk, each
+    /// value read through the dictionary ([`Node::bounds_in`]). `None` for
+    /// codes held whole.
+    pub(crate) fn chunked_codes(&self) -> Option<(&[Chunk<'a>], impl Fn(u64) -> u64 + '_)> {
+        let Node::Chunked { chunks, .. } = &*self.codes else {
+            return None;
+        };
+        Some((chunks.as_slice(), |code: u64| {
+            self.values.value_at(code as usize)
+        }))
     }
 
     /// First index whose value is `>= needle`, probing the composed values;
