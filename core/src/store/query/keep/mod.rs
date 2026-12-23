@@ -47,6 +47,7 @@
 
 #[cfg(feature = "file-io")]
 mod file;
+mod listed;
 mod memory;
 mod pending;
 mod reference;
@@ -377,7 +378,13 @@ impl VortexRdfStore {
     /// admits are runs of that column, found in the mapped leaf metadata and
     /// intersected with the view's rows, so nothing is read and a pending
     /// filter stays pending (a set of more than one code per sixteen rows of
-    /// the view streams instead). Any other keep is one pass over the splits
+    /// the view streams instead). In memory and on file alike, a set on `p`
+    /// or `o` that neither a search nor a location answers is listed from
+    /// that slot's own index (`query/keep/listed.rs`) where its codes and the
+    /// rows they list between them cost less than the pass: each code's run
+    /// cut to the view's first to last row, the runs merged by row id and
+    /// intersected with the view's rows, a pending compare or filter left
+    /// pending over them. Any other keep on file is one pass over the splits
     /// the view's rows touch: each evaluates the view's pending filter, reads
     /// the column at the rows it left and tests them (a range by Vortex's
     /// `between` kernel, a set against the decoded codes), never as a scan

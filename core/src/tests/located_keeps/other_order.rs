@@ -7,6 +7,8 @@
 //! tested, since its order is not the row ids'.
 
 use super::*;
+use vortex_buffer::Buffer;
+
 use crate::store::test_hooks::ForcedViewListingRows;
 
 /// Four hubs, each linked and tagged to the same 3,000 nodes, both rows of
@@ -475,5 +477,212 @@ async fn a_served_view_whose_listing_declines_reads_none_of_its_rows() {
         let fresh = matched_view(store, None, None, Some(&class), Some(&graph)).await;
         let want = admitted(&row_list(&fresh).await, &[(QuadColumn::P, keep.clone())]);
         assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
+/// The index kinds an unserved view's listing reads: copies and references.
+const INDEXES: [IndexType; 2] = [IndexType::SecondaryByCopy, IndexType::SecondaryByReference];
+
+/// `view` kept by `keeps` in order: the kept view, the unkept view's rows
+/// `keeps` admit, and how many listings keeping it saw.
+async fn kept_view(
+    view: &VortexRdfStore,
+    keeps: &[(QuadColumn, Keep)],
+) -> (VortexRdfStore, Vec<[TermCode; 4]>, usize) {
+    let want = admitted(&row_list(view).await, keeps);
+    let rec = Recorder::start();
+    let kept = view.keep_many(keeps).await.unwrap();
+    (kept, want, listed_and_tested(&rec).0)
+}
+
+/// Nodes 5, 500 and 2,500 kept as objects.
+async fn three_nodes(store: &VortexRdfStore) -> [(QuadColumn, Keep); 1] {
+    [(
+        QuadColumn::O,
+        Keep::set(node_codes(store, [5, 500, 2_500]).await),
+    )]
+}
+
+/// `<hub1>`'s view, a run of the base sorted by `p`, kept to three nodes as
+/// objects: listed from `index:ospg` or `index:ref-o`, each node's run cut
+/// to the hub's rows, merged by row id.
+#[tokio::test]
+async fn a_subject_view_lists_an_object_set() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, Some(&hub(1)), None, None, None).await;
+            let (kept, want, listed) = kept_view(&view, &three_nodes(store).await).await;
+            assert_eq!(listed, 1, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 6, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// The whole store kept to three nodes as objects: their runs listed whole,
+/// there being no rows outside the view to cut them to. A store without
+/// indexes passes.
+#[tokio::test]
+async fn a_whole_store_view_lists_an_object_set() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, None, None, None, None).await;
+            let (kept, want, listed) = kept_view(&view, &three_nodes(store).await).await;
+            assert_eq!(listed, 1, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 24, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+    let (_dir, stores) = residencies(&hub_quads(), LayoutStrategy::Dictionary, vec![]).await;
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, None, None).await;
+        let (kept, want, listed) = kept_view(&view, &three_nodes(store).await).await;
+        assert_eq!(listed, 0, "no index, {residency}: listed");
+        assert_eq!(
+            kept.size().await.unwrap(),
+            24,
+            "no index, {residency}: size"
+        );
+        assert_eq!(row_list(&kept).await, want, "no index, {residency}: rows");
+    }
+}
+
+/// Graph `g1`'s view kept to three nodes as objects: listed, the view's
+/// graph test run over the listed rows, so only node 5's eight rows (node
+/// `j`'s rows lie in graph `j % 2`) are kept.
+#[tokio::test]
+async fn a_graph_view_lists_an_object_set() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, None, None, None, Some(&numbered_graph(1))).await;
+            let (kept, want, listed) = kept_view(&view, &three_nodes(store).await).await;
+            assert_eq!(listed, 1, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 8, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// The whole store kept to all 3,000 nodes, 24,000 of its 27,004 rows:
+/// searching 3,000 runs costs more than the pass, which tests them.
+#[tokio::test]
+async fn a_large_object_set_passes() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, None, None, None, None).await;
+            let keeps = [(QuadColumn::O, Keep::set(node_codes(store, 0..3_000).await))];
+            let (kept, want, listed) = kept_view(&view, &keeps).await;
+            assert_eq!(listed, 0, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 24_000, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// `link`'s view of a by-reference store, a run of `index:ref-p` whose ids
+/// the match leaves unread, kept on `o`: the keep waits, unlisted, for a
+/// read to run it on the pattern's located run (#304).
+#[tokio::test]
+async fn a_by_reference_view_keeps_its_runs_path() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, Some(&iri("link")), None, None).await;
+        let keeps = three_nodes(store).await;
+        let want = admitted(&row_list(&view).await, &keeps);
+        let rec = Recorder::start();
+        let kept = view.keep_many(&keeps).await.unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), 1, "{residency}: waits");
+        assert_eq!(listed_and_tested(&rec).0, 0, "{residency}: listed");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
+/// The whole store kept to two hubs, located in the base, then to three
+/// nodes as objects: listed within the two hubs' rows.
+#[tokio::test]
+async fn a_listed_keep_follows_a_located_subject_keep() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, None, None, None, None).await;
+            let hubs = Keep::set([code(store, "hub1").await, code(store, "hub2").await]);
+            let [nodes] = three_nodes(store).await;
+            let keeps = [(QuadColumn::S, hubs), nodes];
+            let (kept, want, _) = kept_view(&view, &keeps).await;
+            assert_eq!(kept.size().await.unwrap(), 12, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// A window of `<hub1>`'s view, rows 10 to 5,010 of its run (more than the
+/// 4,096 a file view reads point by point), kept to three nodes: listed
+/// within the window, which leaves out node 5's `link` row (run row 6) and
+/// node 2,500's `tag` row (run row 5,501).
+#[tokio::test]
+async fn a_window_of_a_subject_view_lists_within_it() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, Some(&hub(1)), None, None, None).await;
+            let window = view.window(10, 5_000).await.unwrap();
+            let (kept, want, listed) = kept_view(&window, &three_nodes(store).await).await;
+            assert_eq!(listed, 1, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 4, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
+    }
+}
+
+/// A set built as `Keep::Set` straight from a buffer that repeats a code
+/// (`Keep::from` folds repeats) lists each row once.
+#[tokio::test]
+async fn a_repeated_code_lists_its_rows_once() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in INDEXES {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let view = matched_view(store, None, None, None, None).await;
+            let codes = node_codes(store, [5, 5, 500]).await;
+            let keeps = [(QuadColumn::O, Keep::Set(Buffer::from(codes)))];
+            let (kept, want, listed) = kept_view(&view, &keeps).await;
+            assert_eq!(listed, 1, "{what}: listed");
+            assert_eq!(kept.size().await.unwrap(), 16, "{what}: size");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        }
     }
 }

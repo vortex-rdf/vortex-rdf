@@ -51,7 +51,9 @@ impl VortexRdfStore {
     /// splits answers it: located on a file sorted by subject (a keep on
     /// `s`, [`keep_located`](Self::keep_located)), the pending filter left
     /// pending, or read point by point at a small selection
-    /// ([`keep_by_points`](Self::keep_by_points)), the filter consumed; the
+    /// ([`keep_by_points`](Self::keep_by_points)), the filter consumed, or
+    /// else a set on `p` or `o` listed from that slot's own index
+    /// ([`listed_keep`](Self::listed_keep)), the filter left pending; the
     /// empty view for a selection of no row. `None` where only a pass
     /// answers it ([`passed_file`](Self::passed_file)).
     #[cfg(feature = "file-io")]
@@ -84,7 +86,15 @@ impl VortexRdfStore {
         let Some(ids) =
             Self::keep_by_points(file, filter, &selection, column, keep, selected).await?
         else {
-            return Ok(None);
+            // Boxed: its searches and reads would otherwise enlarge every
+            // keep's future.
+            let listed = Box::pin(self.listed_keep(column, keep, &selection, row_count));
+            let Some(listed) = listed.await? else {
+                return Ok(None);
+            };
+            debug::step!(t, "[keep] {:?} listed from its own index", column);
+            let filter = FileFilter::pending(filter.cloned());
+            return Ok(Some(self.file_kept(base, filter, listed, row_count)));
         };
         debug::step!(
             t,
