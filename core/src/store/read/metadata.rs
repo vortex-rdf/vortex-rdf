@@ -236,43 +236,58 @@ impl VortexRdfStore {
         }
     }
 
-    /// The [`code_bounds`](ViewStatistics::code_bounds) of this view: only a
-    /// Dictionary layout has codes.
+    /// The [`code_bounds`](ViewStatistics::code_bounds) of this view: each
+    /// column's [`view_code_bounds`](Self::view_code_bounds).
     fn code_bounds(&self) -> [Option<(TermCode, TermCode)>; 4] {
-        let mut code_bounds = [None; 4];
+        QuadColumn::ALL.map(|column| self.view_code_bounds(column))
+    }
+
+    /// The inclusive range of codes this view's base rows hold in `column`,
+    /// where it is free to know: in memory, the subject's first and last
+    /// codes over a contiguous run of a base sorted by it; on file, the code
+    /// a pushed-down equality binds the column to, while the view carries
+    /// the filter. `None` for any other column or view, and on a layout
+    /// other than Dictionary, which has no codes. The bounds a keep is
+    /// settled by before its column's over the whole base
+    /// ([`settled_by_bounds`](Self::settled_by_bounds)).
+    pub(in crate::store) fn view_code_bounds(
+        &self,
+        column: QuadColumn,
+    ) -> Option<(TermCode, TermCode)> {
         if self.layout.strategy() != LayoutStrategy::Dictionary {
-            return code_bounds;
+            return None;
         }
         match &self.quads.backend {
             Backend::InMemory(MemoryBase { base, probes, .. }) => {
-                let base_len = base.len();
                 // A contiguous run of a sorted base: codes are sorted ranks,
                 // so the subject column's first and last codes bound the
                 // view's.
-                if self.quads.subject_sorted()
-                    && let ViewSelection::Exact(sel) = &self.quads.selection
-                    && let SelectedRows::Run(run) = sel.as_rows(base_len)
-                    && !run.is_empty()
-                    && let Some(owned) = probes.by_name(base, QuadColumn::S.name()).flatten()
-                {
-                    let probe = owned.probe();
-                    code_bounds[QuadColumn::S.index()] =
-                        Some((probe.value_at(run.start), probe.value_at(run.end - 1)));
+                if column != QuadColumn::S || !self.quads.subject_sorted() {
+                    return None;
                 }
+                let ViewSelection::Exact(sel) = &self.quads.selection else {
+                    return None;
+                };
+                let SelectedRows::Run(run) = sel.as_rows(base.len()) else {
+                    return None;
+                };
+                if run.is_empty() {
+                    return None;
+                }
+                let owned = probes.by_name(base, QuadColumn::S.name()).flatten()?;
+                let probe = owned.probe();
+                Some((probe.value_at(run.start), probe.value_at(run.end - 1)))
             }
             #[cfg(feature = "file-io")]
             Backend::File(FileBase { filter, .. }) => {
                 // The pushed-down equalities bound their columns exactly.
-                if let Some(eqs) = filter.over_selection().and_then(|f| f.eqs()) {
-                    for (column, code) in eqs.iter() {
-                        if let Some(column) = QuadColumn::from_name(column.as_ref()) {
-                            code_bounds[column.index()] = Some((code, code));
-                        }
-                    }
-                }
+                let eqs = filter.over_selection()?.eqs()?;
+                eqs.iter()
+                    .filter(|(name, _)| QuadColumn::from_name(name.as_ref()) == Some(column))
+                    .last()
+                    .map(|(_, code)| (code, code))
             }
         }
-        code_bounds
     }
 
     /// The store's index children (see [`IndexComponentInfo`]), in the order

@@ -50,7 +50,9 @@ async fn general_rows(store: &VortexRdfStore, probe: &Probe) -> BTreeSet<[TermCo
 }
 
 /// A keep on a slot the pattern binds holds one code over the run: it keeps
-/// the run's rows as they are, or none, decided by the code alone.
+/// the run's rows as they are, or none, decided by the code alone. Every
+/// keep holds a predicate and leaves one out, so the column's bounds settle
+/// none of them first.
 #[tokio::test]
 async fn pinned_keeps_keep_the_run_or_nothing() {
     if !locate_enabled() {
@@ -61,14 +63,15 @@ async fn pinned_keeps_keep_the_run_or_nothing() {
     for (residency, store) in &stores {
         let all = row_list(store).await;
         let [s, p, ..] = all[all.len() / 2];
+        let other = all.iter().map(|row| row[1]).find(|&q| q != p).unwrap();
         let probe = Probe::from(CodePattern::new(Some(s), Some(p), None, None));
         let unkept = probe_rows(store, &probe).await;
         assert!(unkept.len() > 1, "{residency}: a run of several rows");
         for (keep, admits) in [
             (Keep::set([p]), true),
             (Keep::range(p..p + 1), true),
-            (Keep::range(0..p), false),
-            (Keep::set([p + 1]), false),
+            (Keep::range(other..other + 1), false),
+            (Keep::set([other]), false),
         ] {
             let what = format!("{residency}: keep {keep:?} on the bound p");
             let kept = probe.clone().keep(QuadColumn::P, keep);

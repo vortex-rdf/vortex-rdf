@@ -18,7 +18,7 @@ use vortex_buffer::Buffer;
 use crate::common::terms::{self, Trust, at};
 use crate::error::Result;
 use crate::store::layouts::{Prepared, QuadPattern};
-use crate::store::query::keep::Keep;
+use crate::store::query::keep::{Keep, in_column_order};
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
@@ -39,8 +39,10 @@ pub struct Probe {
     pub predicate: Option<Slot<NamedNode>>,
     pub object: Option<Slot<Term>>,
     pub graph: Option<Slot<GraphName>>,
-    /// Keeps applied to the match, in order (see
-    /// [`keep_many`](VortexRdfStore::keep_many)).
+    /// Keeps applied to the match, planned together as
+    /// [`keep_many`](VortexRdfStore::keep_many) plans them: settled first by
+    /// the bounds, then applied in column order, whatever order they are
+    /// listed in here.
     pub keeps: Vec<(QuadColumn, Keep)>,
     /// Rows to skip before the window (see
     /// [`window`](VortexRdfStore::window)); `0` skips none.
@@ -583,7 +585,9 @@ impl VortexRdfStore {
         if probe.keeps.is_empty() {
             return Ok(matched);
         }
-        matched.keep_reaching(&probe.keeps, reach).await
+        matched
+            .keep_reaching(&in_column_order(&probe.keeps), reach)
+            .await
     }
 }
 

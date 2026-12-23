@@ -24,7 +24,9 @@
 //! against its test, is the keep planner's (`query/planner`).
 //! A [`Probe`](crate::Probe)'s keeps are applied to the located run of its
 //! pattern where one answers it (`query/located/keep.rs`), through the
-//! run's own columns.
+//! run's own columns. A list of keeps, `keep_many`'s or a probe's, is
+//! planned together before any keep runs: settled first by the bounds
+//! (`zones.rs`), then run in column order ([`in_column_order`]).
 //!
 //! A keep only a pass over a view's rows answers waits on the view
 //! (`pending.rs`), no row tested, while one a search, a location or point
@@ -64,6 +66,8 @@ pub(in crate::store::query) use sorted::SortedColumn;
 pub(in crate::store::query) use subjects::Located;
 pub(in crate::store::query) use subjects::pinned_past_prefix;
 pub(in crate::store::query) use zones::keeps_zone_set;
+
+use std::borrow::Cow;
 
 use crate::error::Result;
 use crate::store::Backend;
@@ -229,13 +233,30 @@ impl VortexRdfStore {
         Ok(self.with_pending_keep(column, keep))
     }
 
-    /// [`keep`](Self::keep) for several columns at once, applied in the order
-    /// given (each over the previous one's result). The keeps only a pass
-    /// answers wait together, and a window or capped count of the view tests
-    /// them all in one pass that stops at its last row.
+    /// [`keep`](Self::keep) for several columns at once, the keeps planned
+    /// together before any runs: settled first by the bounds
+    /// ([`settled_keeps`](Self::settled_keeps)), a keep holding none of the
+    /// view's codes answering the empty view before any other is looked up
+    /// and one holding every code dropped, then applied in column order
+    /// ([`in_column_order`]), each over the previous one's result, whatever
+    /// the order given. So every order of a list keeping each column once
+    /// reads alike (two keeps of one column run in the order given, keeping
+    /// the same rows in either order), and a served view's subject set is
+    /// kept before any keep that waits, located in the base as it is when
+    /// kept first. The keeps only a pass answers wait together, and a window
+    /// or capped count of the view tests them all in one pass that stops at
+    /// its last row.
     pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
+        if keeps.is_empty() {
+            return Ok(self.clone());
+        }
+        self.ensure_code_view("keep")?;
+        let ordered = in_column_order(keeps);
+        let Some(keeps) = self.settled_keeps(&ordered) else {
+            return Ok(self.empty_view());
+        };
         let mut view = self.clone();
-        for (column, keep) in keeps {
+        for (column, keep) in keeps.iter() {
             view = view.keep(*column, keep).await?;
         }
         Ok(view)
@@ -284,12 +305,15 @@ impl VortexRdfStore {
     /// count's cap; `usize::MAX`: every row): the view it returns holds those
     /// rows, the kept view's first, and those past them a lookup found, or,
     /// where a served view's in-memory column has no probe for the pass,
-    /// every kept row ([`passed`](Self::passed)), for the reader to cut. A
-    /// read of every row runs the keeps when called
-    /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
-    /// keeps answered without a pass over the view's rows, in order (a
-    /// subject set of a run whose ids are unread located in the base, as
-    /// [`keep`](Self::keep) locates it, else
+    /// every kept row ([`passed`](Self::passed)), for the reader to cut.
+    /// Every read takes the keeps in the order given (a probe's reads give
+    /// them in column order, [`in_column_order`]), settled first by the
+    /// bounds ([`settled_keeps`](Self::settled_keeps)), so a keep holding
+    /// none of the view's codes reads nothing. A read of every row runs
+    /// them when called ([`keep_many_now`](Self::keep_many_now)). Any other
+    /// takes first the keeps answered without a pass over the view's rows,
+    /// in order (a subject set of a run whose ids are unread located in the
+    /// base, as [`keep`](Self::keep) locates it, else
     /// [`keep_without_pass`](Self::keep_without_pass); a served view's
     /// subjects located only while no pass keep is before them), the last,
     /// with no pass keep before it, found only as far as the code whose rows
@@ -304,10 +328,13 @@ impl VortexRdfStore {
         keeps: &[(QuadColumn, Keep)],
         reach: usize,
     ) -> Result<Self> {
-        if reach == usize::MAX {
-            return self.keep_many_now(keeps).await;
-        }
         self.ensure_code_view("keep")?;
+        let Some(keeps) = self.settled_keeps(keeps) else {
+            return Ok(self.empty_view());
+        };
+        if reach == usize::MAX {
+            return self.keep_many_now(&keeps).await;
+        }
         // A read of no row keeps none, so it reads nothing.
         if reach == 0 {
             return Ok(self.empty_view());
@@ -315,9 +342,8 @@ impl VortexRdfStore {
         let mut view = self.clone();
         let mut passes: Vec<(QuadColumn, &Keep)> = Vec::new();
         for (i, (column, keep)) in keeps.iter().enumerate() {
-            if keep.is_empty() {
-                return Ok(self.empty_view());
-            }
+            // A keep may be settled by the bounds of the view those before
+            // it leave.
             match view.settled_by_bounds(*column, keep) {
                 Some(true) => continue,
                 Some(false) => return Ok(self.empty_view()),
@@ -403,6 +429,24 @@ impl VortexRdfStore {
             Backend::File(base) => self.passed_file(base, passes, reach).await,
         }
     }
+}
+
+/// `keeps` in column order: the subject's first, then the predicate's, the
+/// object's and the graph's, the keeps of one column in the order given.
+/// The order [`keep_many`](VortexRdfStore::keep_many) and a probe's reads
+/// run a list of keeps in, whatever its order, so every order of a list
+/// keeping each column once takes one path: the subject's keep first, which
+/// a served view or a by-reference run may locate in the base only while no
+/// keep waits before it. Borrowed where `keeps` are in that order already.
+pub(in crate::store::query) fn in_column_order(
+    keeps: &[(QuadColumn, Keep)],
+) -> Cow<'_, [(QuadColumn, Keep)]> {
+    if keeps.is_sorted_by_key(|(column, _)| column.index()) {
+        return Cow::Borrowed(keeps);
+    }
+    let mut ordered = keeps.to_vec();
+    ordered.sort_by_key(|(column, _)| column.index());
+    Cow::Owned(ordered)
 }
 
 #[cfg(test)]
