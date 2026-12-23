@@ -182,6 +182,13 @@ would need a scan is a bound, a code range that would need a read is
 | `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches), or keeps wait on the view (keeps only a pass over its rows answers, and a served view's search of a set of at least 128 codes kept of its whole run, [§4](#4-narrowing-natively): a window or capped count runs them only as far as it reaches, any other read over every row first, once for the view and its clones). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
 | `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots)). |
 
+The bindings answer a probe's `rows` and `distinct_counts` in one call,
+Python's `view_statistics` and Java's `viewStatistics`, each hint an
+`upper_bound` and an `exact` or none: core's `probe_statistics`, the
+statistics of the view `match_pattern`, `keep_many` and `window` chain for
+the probe, so a keep only a pass over the rows answers waits on it as
+above, and its window runs the waiting keeps only as far as it reaches.
+
 `index_components()` lists the store's index children, each with its
 component name, its `IndexType`, its sort order (`Posg`, `Ospg`, or none
 for the reference pairs, whose rows are in `(val, rid)` order), and `rows: usize`, the
