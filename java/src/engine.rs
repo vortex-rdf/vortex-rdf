@@ -9,9 +9,11 @@
 
 use std::sync::Arc;
 
+use vortex_buffer::Buffer;
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
-    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
+    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, TermPredicate, VortexRdfError,
+    VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -222,6 +224,20 @@ impl Store {
         match &self.resident {
             Some(dict) => Ok(dict.decode_many(codes)),
             None => runtime().block_on(self.dict()?.decode_many(codes)),
+        }
+    }
+
+    /// `predicate` over the candidate `codes`, which must be sorted, unique and inside the dictionary
+    /// ([`DictSnapshot::filter_codes`]): the codes it passes and those it leaves undecided, each ascending; a
+    /// candidate in neither fails it.
+    pub fn filter_codes(
+        &self,
+        predicate: &TermPredicate,
+        codes: &[u64],
+    ) -> Result<(Buffer<u64>, Buffer<u64>)> {
+        match &self.resident {
+            Some(dict) => dict.filter_codes(predicate, codes),
+            None => runtime().block_on(self.dict()?.filter_codes(predicate, codes)),
         }
     }
 

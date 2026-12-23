@@ -145,6 +145,26 @@ When a store can locate a probe's rows by binary search, a probe is one located 
 
 For measurements, four switches are read once when the native library loads: `VORTEX_RDF_LOCATE=0` makes every probe take the general match, `VORTEX_RDF_ZONES=0` makes a located run check every row instead of deciding zones from the store's statistics, and leaves the general match's zone pruning to the bounds, without the recorded graphs, `VORTEX_RDF_SPREAD=0` keeps every in-memory compare on its calling thread, where a wide one running alone would spread over the cores, and `VORTEX_RDF_COUNTERS=1` makes `VortexRdfStore.engineCounters()` count the encoded-search work (leaves searched encoded or decoded, probes, gathers, equality scans), a located run's zone decisions (`zone_column`, `zone_none`, `zone_all`, `zone_recorded`, `zone_counted`) and the rows it reads to check (`check_read`); all zero without it.
 
+## Testing term conditions over codes
+
+`TermDictionary.filterCodes` tests a SPARQL condition on terms, such as a `FILTER`'s regular expression, numeric bound, language or datatype, over candidate codes in one native call, so an engine need not decode each candidate to test it. `filterCodesAll` tests a conjunction, such as the two bounds of a range, reading each candidate once for all its members. The kinds, options, checks and answers are those of Python's `TermDict.filter_codes` and `filter_codes_all`.
+
+```java
+TermDictionary.CodeRange literals = dict.ranges().literals();
+long[] candidates = LongStream.range(literals.start(), literals.end()).toArray();  // every literal, say
+TermDictionary.Filtered names = dict.filterCodes(TermPredicate.of("regex", "^ali").flags("i"), candidates);
+TermDictionary.Filtered range = dict.filterCodesAll(
+        List.of(TermPredicate.of("num_gt", "5"), TermPredicate.of("num_lt", "10")), candidates);
+Probe byName = Probe.of(null, "<http://xmlns.com/foaf/0.1/name>", null, null);
+if (names.undecided().length == 0) {  // else the engine tests those codes' terms itself and keeps those that pass
+    long n = store.count(byName.keep(Position.OBJECT, names.passed()));  // the rows whose name passes
+}
+```
+
+- The candidates are sorted, unique codes inside the dictionary. The answer is two ascending subsets of them, `passed()` and `undecided()`; a candidate in neither fails.
+- A verdict is made natively only where it is certain: a candidate an engine may read differently is undecided, for the engine to test itself. An engine keeps the passed codes, tests the undecided ones and drops the rest.
+- `TermPredicate.of(kind, arg)` builds a predicate; `flags` sets `regex`'s flags, and `caseMap` and `asStr` the string kinds' options; `TermPredicate`'s documentation lists the kinds. An unknown kind, an argument the kind cannot read or an option it does not take raises `IllegalArgumentException` when a dictionary tests the predicate.
+
 ## Streaming a match
 
 `quads` returns a whole match at once, read to the end. `iterateQuads` reads it a chunk at a time instead, so a long match never sits in memory whole and a caller that stops early reads no more of it:
@@ -190,7 +210,7 @@ On Linux with glibc, the buffers a large read frees go back to the kernel and th
 
 ## Development
 
-The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes. The JUnit suite checks the same through the real library; it reads stores and an oracle file that the crate's `fixtures` example writes:
+The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes. The JUnit suite checks the same through the real library; it reads stores and oracle files that the crate's `fixtures` example writes:
 
 ```bash
 cargo build -p vortex-rdf-java

@@ -1,5 +1,5 @@
 //! Fixtures shared by the engine tests and the `fixtures` example: a deterministic quad set and the stores
-//! built from it, one per layout and index set.
+//! built from it, one per layout and index set; and the filter tests' stores, cases and reference answers.
 #![allow(dead_code)]
 
 use std::cell::RefCell;
@@ -7,7 +7,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use futures::stream;
 use vortex_rdf_core::io::quads_stream_to_vortex_file;
-use vortex_rdf_core::{IndexType, LayoutStrategy, Probe, RawQuad, VortexRdfStore};
+use vortex_rdf_core::{
+    CaseMap, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate, TextOptions, VortexRdfStore,
+};
 use vortex_rdf_jni::payload::{Limits, Payload};
 use vortex_rdf_jni::streams::TermStream;
 
@@ -175,10 +177,13 @@ thread_local! {
     };
 }
 
-/// The rows a pattern matches, read one `String` per term as the bindings read them before the packed
-/// transfer: a Dictionary store's matched codes decoded a column at a time, the matched quads' terms
-/// otherwise. The tests' reference for the rows the engine hands over, their order included.
-pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) -> Vec<Quad> {
+/// `read` of the store at `path`, opened through core once per test thread and residency, on the reference
+/// runtime.
+fn with_reference<T>(
+    path: &str,
+    in_memory: bool,
+    read: impl FnOnce(&tokio::runtime::Runtime, VortexRdfStore) -> T,
+) -> T {
     REFERENCE.with(|Reference { runtime, opened }| {
         let store = opened
             .borrow_mut()
@@ -195,6 +200,15 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
                     .expect("open the store")
             })
             .clone();
+        read(runtime, store)
+    })
+}
+
+/// The rows a pattern matches, read one `String` per term as the bindings read them before the packed
+/// transfer: a Dictionary store's matched codes decoded a column at a time, the matched quads' terms
+/// otherwise. The tests' reference for the rows the engine hands over, their order included.
+pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) -> Vec<Quad> {
+    with_reference(path, in_memory, |runtime, store| {
         runtime.block_on(async {
             let view = store
                 .run_probe(&probe(pattern))
@@ -333,4 +347,286 @@ pub fn as_refs(pattern: &[Option<String>; 4]) -> [Option<&str>; 4] {
 pub fn probe(pattern: [Option<&str>; 4]) -> Probe {
     let [s, p, o, g] = pattern;
     Probe::parse(s, p, o, g).expect("parse the pattern")
+}
+
+// ---- the filter tests' stores, cases and reference answers ----
+
+/// XML Schema's namespace, of the filter fixtures' datatypes.
+pub const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// The quads of the store Python's `filter_codes_all` tests read (`numbers`): integers on both sides of their
+/// bounds, numbers of other datatypes, an integer past 64 bits, an ill-typed one, strings, tagged literals, IRIs
+/// and a blank node, each the object of a predicate of its own, in the default graph.
+pub fn number_quads() -> Vec<Quad> {
+    let mut objects: Vec<String> = (-3..40)
+        .map(|i| format!("\"{i}\"^^<{XSD}integer>"))
+        .collect();
+    objects.extend([
+        format!("\"7.5\"^^<{XSD}decimal>"),
+        format!("\"1e1\"^^<{XSD}double>"),
+        format!("\"12\"^^<{XSD}int>"),
+        format!("\"99999999999999999999\"^^<{XSD}integer>"),
+        format!("\"x\"^^<{XSD}integer>"),
+    ]);
+    objects.extend(
+        [
+            "\"abc\"",
+            "\"abc\"@en",
+            "\"Abc\"@en-us",
+            "<http://ex.org/o1>",
+            "<http://ex.org/zz>",
+            "_:b0",
+        ]
+        .map(String::from),
+    );
+    objects
+        .into_iter()
+        .enumerate()
+        .map(|(i, o)| {
+            [
+                "<http://ex.org/s>".to_string(),
+                format!("<http://ex.org/p{i}>"),
+                o,
+                String::new(),
+            ]
+        })
+        .collect()
+}
+
+/// The quads of the store Python's `filter_codes` tests read (`conftest.py`'s `FIXTURE_NT`): names, one
+/// language-tagged, an integer and a blank node, in the default graph.
+pub fn people_quads() -> Vec<Quad> {
+    let name = "<http://xmlns.com/foaf/0.1/name>";
+    let age = "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    [
+        ["<http://ex.org/alice>", name, "\"Alice\""],
+        [
+            "<http://ex.org/alice>",
+            "<http://xmlns.com/foaf/0.1/knows>",
+            "<http://ex.org/bob>",
+        ],
+        ["<http://ex.org/bob>", name, "\"Bob\"@en"],
+        ["<http://ex.org/bob>", "<http://ex.org/age>", age],
+        ["_:b0", name, "\"Anon\""],
+    ]
+    .map(|[s, p, o]| [s.to_string(), p.to_string(), o.to_string(), String::new()])
+    .to_vec()
+}
+
+/// The Dictionary stores of the filter tests: Python's two, `numbers` and `people`.
+pub fn filter_stores() -> [(Built, Vec<Quad>); 2] {
+    let built = |name| Built {
+        name,
+        layout: LayoutStrategy::Dictionary,
+        indexes: vec![],
+    };
+    [
+        (built("numbers"), number_quads()),
+        (built("people"), people_quads()),
+    ]
+}
+
+/// A predicate of the filter tests as the bindings take it, and as `filters.tsv` spells it: a kind, its argument,
+/// the `regex` flags, a case (`""` for none, `"lower"` or `"upper"`) and whether a string kind reads `STR()`.
+#[derive(Clone, Debug)]
+pub struct FilterCase {
+    pub kind: &'static str,
+    pub arg: String,
+    pub flags: &'static str,
+    pub case: &'static str,
+    pub as_str: bool,
+}
+
+/// What a dictionary answers for a case: the candidates it passes and those it leaves undecided, or its refusal's
+/// message.
+pub type FilterAnswer = Result<(Vec<u64>, Vec<u64>), String>;
+
+impl FilterCase {
+    /// The predicate core parses from the case, as the bindings parse it, or its refusal.
+    pub fn predicate(&self) -> vortex_rdf_core::Result<TermPredicate> {
+        let case = match self.case {
+            "" => None,
+            "lower" => Some(CaseMap::Lower),
+            "upper" => Some(CaseMap::Upper),
+            other => panic!("no case {other:?}"),
+        };
+        let options = TextOptions {
+            flags: self.flags.to_string(),
+            case,
+            as_str: self.as_str,
+        };
+        TermPredicate::parse_with(self.kind, &self.arg, &options)
+    }
+
+    /// The case's line of `filters.tsv` for the store `store`: the store's name, the case's kind, argument, flags,
+    /// case and `asStr`, then `ok` and the passed and undecided codes, each space-separated, or `error` and the
+    /// refusal's message.
+    pub fn line(&self, store: &str, answer: &FilterAnswer) -> String {
+        let codes = |codes: &[u64]| {
+            codes
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let answer = match answer {
+            Ok((passed, undecided)) => vec!["ok".to_string(), codes(passed), codes(undecided)],
+            Err(message) => vec!["error".to_string(), message.clone()],
+        };
+        let fields = [store, self.kind, &self.arg, self.flags, self.case]
+            .map(String::from)
+            .into_iter()
+            .chain([self.as_str.to_string()])
+            .chain(answer)
+            .collect::<Vec<_>>();
+        assert!(
+            fields.iter().all(|f| !f.contains(['\t', '\n'])),
+            "a field of {store} {self:?} holds a tab or a line break"
+        );
+        fields.join("\t") + "\n"
+    }
+}
+
+/// The filter tests' cases: every kind, with and without each option it takes; Python's predicates and regular
+/// expressions; and what the bindings refuse: an unknown kind, a malformed argument or string constant, an option
+/// a kind does not take.
+pub fn filter_cases() -> Vec<FilterCase> {
+    let full = |kind, arg: &str, flags, case, as_str| FilterCase {
+        kind,
+        arg: arg.to_string(),
+        flags,
+        case,
+        as_str,
+    };
+    let plain = |kind, arg: &str| full(kind, arg, "", "", false);
+    let mut cases = vec![
+        plain("is_literal", ""),
+        plain("is_iri", ""),
+        plain("is_blank", ""),
+        plain("datatype", &format!("{XSD}integer")),
+        plain("datatype", &format!("{XSD}string")),
+        plain(
+            "datatype",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+        ),
+        plain("lang", "en"),
+        plain("lang", "en-us"),
+        plain("lang", ""),
+        plain("lang_matches", "en"),
+        plain("lang_matches", "*"),
+        plain("lang_matches", "en-*"),
+        plain("num_lt", "10"),
+        plain("num_le", &format!("\"12\"^^<{XSD}integer>")),
+        plain("num_gt", "5"),
+        plain("num_ge", "1e1"),
+        plain("num_eq", "7"),
+        plain("num_eq", "7.5"),
+        plain("num_ne", "7"),
+        plain("num_gt", "99999999999999999998"),
+        full("str_prefix", "http://ex.org/o", "", "", true),
+        plain("str_prefix", "a"),
+        full("str_prefix", "a", "", "lower", false),
+        plain("str_prefix", "\"a\"^^xsd:string"),
+        full("contains", "\"b\"", "", "lower", false),
+        full("contains", "\"b\"", "", "", true),
+        full("contains", "\"B\"", "", "upper", false),
+        plain("contains", "\"b\"@en"),
+        plain("strstarts", "\"A\""),
+        full("strstarts", "\"a\"", "", "lower", false),
+        plain("strends", "\"c\""),
+        full("strends", "\"e\"", "", "", true),
+        // Python's regular expressions, its `test_filter_codes_regex` and `test_filter_codes_regex_options`.
+        plain("regex", "^A"),
+        full("regex", "B", "i", "", false),
+        full("regex", "b$", "", "lower", false),
+        full("regex", "^http://ex", "", "", true),
+        plain("regex", "(?=A)"),
+        full("regex", "^http://ex\\.org/a", "", "lower", true),
+        full("regex", "^HTTP://EX", "", "upper", true),
+        full("regex", "^HTTP://EX", "", "lower", true),
+        full("regex", "^http", "", "", true),
+        plain("regex", "^http"),
+        full("regex", "^b", "", "lower", true),
+        full("regex", "^ALICE$", "i", "", false),
+        full("regex", "^ALICE$", "xq", "", false),
+        full("regex", "^ALICE$", "I", "", false),
+        full("regex", "^b", "im", "upper", false),
+        full("regex", "^a..n$", "i", "", false),
+        full("regex", "(?=a)", "", "", true),
+        full("regex", "(?=a)", "", "lower", false),
+        plain("regex", "\"a\"^^xsd:string"),
+        // Refused.
+        plain("no_such_kind", ""),
+        plain("datatype", ""),
+        plain("num_lt", "abc"),
+        plain("lang_matches", ""),
+        plain("contains", "not a spelling"),
+        full("num_lt", "5", "", "", true),
+        full("lang", "en", "", "lower", false),
+        full("contains", "\"a\"", "i", "", false),
+        full("is_iri", "", "i", "", false),
+        full("num_gt", "5", "", "upper", false),
+    ];
+    // A string constant is a strict N-Triples spelling: Python's malformed ones are refused, under an option too,
+    // and a well-formed one that is no string literal matches nothing.
+    let malformed = [
+        "\"a\"^^xsd:string",
+        "\"a\"^^<http://www.w3.org/2001/XMLSchema#string",
+        "\"a\"^^",
+        "<http://ex/a",
+        "\"a\"@e n",
+        "\"a\"@en^^<x>",
+        "\"a\"@",
+        "\"a\"@en-",
+        "\"a\"@1en",
+        "\"a\"^^<x>>",
+        "_:",
+        "\"a",
+        "a",
+        "",
+    ];
+    let well_formed = [
+        "<http://ex.org/a>",
+        "_:b0",
+        "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"a\"@en-GB",
+        "\"a\"@EN",
+    ];
+    for kind in ["contains", "strstarts", "strends"] {
+        cases.extend(
+            malformed
+                .iter()
+                .chain(&well_formed)
+                .map(|arg| plain(kind, arg)),
+        );
+        cases.push(full(kind, malformed[0], "", "", true));
+        cases.push(full(kind, malformed[0], "", "lower", false));
+    }
+    cases
+}
+
+/// Every code of the dictionary of the store at `path`, ascending: the filter tests' candidates.
+pub fn every_code(path: &str) -> Vec<u64> {
+    with_reference(path, false, |_, store| {
+        let terms = store.dict_reader().expect("a Dictionary store").len();
+        (0..terms as u64).collect()
+    })
+}
+
+/// What core's dictionary answers for `case` over `codes` on the store at `path`, read as Python reads it: the
+/// tests' reference for `Store::filter_codes` and for `filters.tsv`.
+pub fn reference_filter(
+    path: &str,
+    in_memory: bool,
+    case: &FilterCase,
+    codes: &[u64],
+) -> FilterAnswer {
+    with_reference(path, in_memory, |runtime, store| {
+        let predicate = case.predicate().map_err(|e| e.to_string())?;
+        let dict = store.dict_reader().expect("a Dictionary store");
+        let (passed, undecided) = runtime
+            .block_on(dict.filter_codes(&predicate, codes))
+            .map_err(|e| e.to_string())?;
+        Ok((passed.to_vec(), undecided.to_vec()))
+    })
 }
