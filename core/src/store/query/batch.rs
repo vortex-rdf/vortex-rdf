@@ -10,6 +10,7 @@
 use std::num::NonZero;
 use std::sync::LazyLock;
 
+use futures::future::Either;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt as _, TryStreamExt as _};
 use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Term};
@@ -608,10 +609,18 @@ impl VortexRdfStore {
         // located run not yet asked: its keeps are kept as `keep` keeps
         // them, one on `p`, `o` or `g` waiting for the view's read to run it
         // on that run, which stops at the window's last row.
-        if !run_declined && matched.run_pattern().is_some() {
-            return matched.keep_many(&probe.keeps).await;
-        }
-        matched.keep_reaching(&probe.keeps, reach).await
+        //
+        // Every read that falls back to this match holds its future, so the
+        // waiting keeps' future, a kilobyte larger than `keep_reaching`'s,
+        // is boxed, and the two are awaited at one point: a borrowed view
+        // held across two awaits is laid out beside the match's future, not
+        // in its place.
+        let kept = if !run_declined && matched.run_pattern().is_some() {
+            Either::Left(Box::pin(matched.keep_many(&probe.keeps)))
+        } else {
+            Either::Right(matched.keep_reaching(&probe.keeps, reach))
+        };
+        kept.await
     }
 }
 
