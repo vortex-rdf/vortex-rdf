@@ -2089,6 +2089,7 @@ switches to a listing the keep passed up.
 | `join_count`: a join's pair count, from the counting pass alone, no pair allocated | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | The `max_pairs` cap of `equi_join_indices` and `CodeGroups`: a pair count past it is refused before any output is allocated, as `Err(pairs)` (`JoinTooLarge` in Python) | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | `CodeGroups` (`build`, `count`, `join`): the right key column grouped by code once and probed by any number of left slices | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
+| `CodeGroups::for_join`, `costly_to_group`: a one-shot join's right rows grouped by a much smaller left column's codes when grouping them by their own would be costly (a table wider than 65,536 slots, or a map of mostly distinct codes) | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | `CodeGroups::gather`: the joined columns filled as the pairs are found, with no pair index columns built | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | View state (`QuadsSource`, its accessors, view constructors and `located_window`) | [`core/src/store/view/mod.rs`](../core/src/store/view/mod.rs) |
 | Read paths consuming the view | [`core/src/store/read/quads.rs`](../core/src/store/read/quads.rs), [`quads/file.rs`](../core/src/store/read/quads/file.rs), [`core/src/store/read/rows.rs`](../core/src/store/read/rows.rs), [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
