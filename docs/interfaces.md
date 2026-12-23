@@ -188,6 +188,9 @@ Python's `view_statistics` and Java's `viewStatistics`, each hint an
 statistics of the view `match_pattern`, `keep_many` and `window` chain for
 the probe, so a keep only a pass over the rows answers waits on it as
 above, and its window runs the waiting keeps only as far as it reaches.
+Unlike `view_statistics()`, the call is not free: it builds the view, so
+a keep that runs, or a window over a waiting keep or filter, costs about
+what counting the view does.
 
 `index_components()` lists the store's index children, each with its
 component name, its `IndexType`, its sort order (`Posg`, `Ospg`, or none

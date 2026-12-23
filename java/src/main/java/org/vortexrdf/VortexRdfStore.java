@@ -256,11 +256,12 @@ public final class VortexRdfStore implements AutoCloseable {
 	 * within its window, and of the distinct terms at each position} The view is the one {@link #count(Probe)} counts,
 	 * built as Rust chains a match, its keeps and its window: its terms are looked up, and a keep that waits for a read,
 	 * such as one only a scan over the rows answers, leaves the rows before it as the bound of the count, as a filter
-	 * still to test them does; a window runs waiting keeps and filters only as far as its last row. A position the store
-	 * knows nothing of has no hint. A view whose match binds a predicate, on a Dictionary store with predicate counts
-	 * (docs/file-format.md §3.2), as every one this version builds has, holds the hints of its subjects and objects:
-	 * exact while its row count is exact and is every quad with that predicate, otherwise bounds, the lesser of the
-	 * predicate's counts and the view's row bound.
+	 * still to test them does; a window runs waiting keeps and filters only as far as its last row. Building the view is
+	 * that chain's work, so a keep that runs, or a window over a keep or filter that waits, costs about what
+	 * {@link #count(Probe)} does for the same probe. A position the store knows nothing of has no hint. A view whose
+	 * match binds a predicate, on a Dictionary store with predicate counts (docs/file-format.md §3.2), as every one this
+	 * version builds has, holds the hints of its subjects and objects: exact while its row count is exact and is every
+	 * quad with that predicate, otherwise bounds, the lesser of the predicate's counts and the view's row bound.
 	 *
 	 * @param probe the pattern and what to keep of its match
 	 */

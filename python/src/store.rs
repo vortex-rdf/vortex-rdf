@@ -355,21 +355,23 @@ impl VortexRdfStore {
     }
 
     /// What the store promises about a pattern's view before reading it
-    /// ([`ViewStatistics`](crate::statistics::ViewStatistics)): a hint of
-    /// the rows it keeps of its match, within its window, and of the
-    /// distinct terms at each position. The view is the one
-    /// [`Self::count_quads`] counts (positions, `keep`, `limit` and `offset`
-    /// alike): core's [`CoreStore::probe_statistics`], those of the view
-    /// Rust's `match_pattern`, `keep_many` and `window` chain for the probe.
-    /// A keep only a scan over the rows answers waits, the rows before it
-    /// bounding the count as a filter still to test them does, and a window
-    /// runs waiting keeps and filters only as far as its last row. A position
-    /// the store knows nothing of has no hint. A view whose match binds a
-    /// predicate, on a Dictionary store with predicate counts (as every one
-    /// this version builds has), holds the hints of its subjects and objects:
-    /// exact while its row count is exact and is every quad with that
-    /// predicate, otherwise bounds, the lesser of the predicate's counts and
-    /// the view's row bound.
+    /// ([`ViewStatistics`](crate::statistics::ViewStatistics)): a hint of the
+    /// rows it keeps of its match, within its window, and of the distinct
+    /// terms at each position. The view is the one [`Self::count_quads`]
+    /// counts (positions, `keep`, `limit` and `offset` alike): core's
+    /// [`CoreStore::probe_statistics`], those of the view Rust's
+    /// `match_pattern`, `keep_many` and `window` chain for the probe. A keep
+    /// only a scan over the rows answers waits, the rows before it bounding
+    /// the count as a filter still to test them does, and a window runs
+    /// waiting keeps and filters only as far as its last row. Building the
+    /// view is that chain's work, so a keep that runs, or a window over a keep
+    /// or filter that waits, costs about what [`Self::count_quads`] does for
+    /// the same view. A position the store knows nothing of has no hint. A
+    /// view whose match binds a predicate, on a Dictionary store with
+    /// predicate counts (as every one this version builds has), holds the
+    /// hints of its subjects and objects: exact while its row count is exact
+    /// and is every quad with that predicate, otherwise bounds, the lesser of
+    /// the predicate's counts and the view's row bound.
     /// With a `cancel` token the call races it ([`CancelToken`]).
     // The parameters are the Python signature: a pattern and its narrowing.
     #[allow(clippy::too_many_arguments)]
