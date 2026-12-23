@@ -117,6 +117,13 @@ final class Native {
 	static native Object[] decodeMany(long handle, long[] codes, int from, int count, int chunkBytes, int largeTerm);
 
 	/**
+	 * {passed, undecided}: the candidate codes a term predicate passes and those it leaves undecided, a long[] each. The
+	 * predicate is its members, each as four strings, its kind, argument, flags and case (null, "lower" or "upper"),
+	 * and its asStr; one member is tested bare, several as their conjunction.
+	 */
+	static native Object[] filterCodes(long handle, String[] texts, boolean[] asStr, long[] codes);
+
+	/**
 	 * Writes the first {@code maxRows} rows one probe keeps, at most, as {@code (s, p, o, g)} codes in native byte order,
 	 * from the start of the direct buffer; the rows written.
 	 */

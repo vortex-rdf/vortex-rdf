@@ -1,12 +1,14 @@
 package org.vortexrdf;
 
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
  * The terms of a store of the {@code dictionary} layout, by code: the translation between a term's N-Triples
- * spelling and the integer the store's columns hold. Obtained from {@link VortexRdfStore#dictionary()}; it lives as
- * long as the store and fails with {@link IllegalStateException} after it is closed. A file store reads terms from
- * the mapped file on demand.
+ * spelling and the integer the store's columns hold, and SPARQL conditions on terms tested over their codes
+ * ({@link #filterCodes}). Obtained from {@link VortexRdfStore#dictionary()}; it lives as long as the store and fails
+ * with {@link IllegalStateException} after it is closed. A file store reads terms from the mapped file on demand.
  */
 public final class TermDictionary {
 	/**
@@ -81,6 +83,82 @@ public final class TermDictionary {
 			}
 			return terms;
 		});
+	}
+
+	/**
+	 * {@return the candidates a term predicate passes and those it leaves undecided} A candidate in neither fails. A
+	 * verdict is made natively only where it is certain (docs/matching.md, §15.4); a candidate the native rules may read
+	 * differently from an engine is undecided, for the caller to test itself. An engine keeps the passed codes (as a
+	 * {@link Probe#keep}), tests the undecided ones and drops the rest. One native call, which reads only the terms
+	 * the kinds' code ranges ({@link #ranges}) leave open.
+	 *
+	 * @param predicate the predicate; an unknown kind, an argument the kind cannot read and an option it does not take
+	 *     raise {@link IllegalArgumentException}
+	 * @param candidates the codes to test: sorted, unique and inside the dictionary, else
+	 *     {@link IllegalArgumentException}
+	 */
+	public Filtered filterCodes(TermPredicate predicate, long[] candidates) {
+		Objects.requireNonNull(predicate, "predicate");
+		return filter(List.of(predicate), candidates);
+	}
+
+	/**
+	 * {@return the candidates a conjunction of term predicates passes and those it leaves undecided} As
+	 * {@link #filterCodes} answers one predicate, {@code A && B && ...} in SPARQL's three-valued logic: a candidate
+	 * fails when a member fails it, else is undecided when a member leaves it undecided, else passes. One native call,
+	 * which reads a candidate the members' kinds leave open once for all of them, so the two bounds of a range such as
+	 * {@code ?x > 5 && ?x < 10} read it once, where a {@code filterCodes} call per bound reads it twice.
+	 *
+	 * @param predicates the members, at least one, else {@link IllegalArgumentException}; none null, each as
+	 *     {@link #filterCodes} takes it
+	 * @param candidates the codes to test, as {@link #filterCodes} takes them
+	 */
+	public Filtered filterCodesAll(List<TermPredicate> predicates, long[] candidates) {
+		Objects.requireNonNull(predicates, "predicates");
+		return filter(predicates, candidates);
+	}
+
+	/** {@code predicates} over {@code candidates} in one native call: one member bare, several as their conjunction. */
+	private Filtered filter(List<TermPredicate> predicates, long[] candidates) {
+		Objects.requireNonNull(candidates, "candidates");
+		TermPredicate[] members = predicates.toArray(new TermPredicate[0]);
+		String[] texts = new String[4 * members.length];
+		boolean[] asStr = new boolean[members.length];
+		for (int i = 0; i < members.length; i++) {
+			TermPredicate member = Objects.requireNonNull(members[i], "predicates holds a null");
+			texts[4 * i] = member.kind();
+			texts[4 * i + 1] = member.arg();
+			texts[4 * i + 2] = member.flags();
+			texts[4 * i + 3] = member.caseMap() == null ? null : member.caseMap().name().toLowerCase(Locale.ROOT);
+			asStr[i] = member.asStr();
+		}
+		Object[] answer = store.call(h -> Native.filterCodes(h, texts, asStr, candidates));
+		return new Filtered((long[]) answer[0], (long[]) answer[1]);
+	}
+
+	/**
+	 * The answer of {@link #filterCodes} and {@link #filterCodesAll}: the candidates the predicate passes and those it
+	 * leaves undecided, each ascending. A candidate in neither fails. Each array is the caller's: the answer keeps no
+	 * other copy.
+	 */
+	public static final class Filtered {
+		private final long[] passed;
+		private final long[] undecided;
+
+		private Filtered(long[] passed, long[] undecided) {
+			this.passed = passed;
+			this.undecided = undecided;
+		}
+
+		/** {@return the candidates the predicate passes, ascending} */
+		public long[] passed() {
+			return passed;
+		}
+
+		/** {@return the candidates the predicate leaves undecided, ascending: the caller tests them itself} */
+		public long[] undecided() {
+			return undecided;
+		}
 	}
 
 	/** {@return the code ranges of the term kinds} Terms of a kind are contiguous, so a code's kind is a range check. */

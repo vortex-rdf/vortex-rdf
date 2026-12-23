@@ -6,10 +6,12 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    Built, JAVA_LIMITS, Quad, as_refs, builds, patterns, probe, quads as make_quads,
-    reference_quads, scan, term, write,
+    Built, JAVA_LIMITS, Quad, as_refs, builds, filter_cases, filter_stores, patterns, probe,
+    quads as make_quads, reference_filter, reference_quads, scan, term, write,
 };
-use vortex_rdf_core::{CodePattern, IndexType, LayoutStrategy, Probe, VortexRdfError};
+use vortex_rdf_core::{
+    CodePattern, IndexType, LayoutStrategy, Probe, TermPredicate, VortexRdfError,
+};
 use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, ROW_BYTES};
 
@@ -272,6 +274,47 @@ fn in_memory_lookups_answer_in_place_as_the_file_does() {
     }
 }
 
+/// `Store::filter_codes` answers every filter case over every code as core's dictionary answers it on the file,
+/// from the file and from memory: the same passed and undecided codes, or the same refusal. Python's `filter_codes`
+/// tests read the same stores, so the Java tests, which replay these answers (`filters.tsv`), hold the binding to
+/// Python's.
+#[test]
+fn filter_codes_answer_as_the_dictionary_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for (built, quads) in filter_stores() {
+        let path = write(dir.path(), &built, &quads);
+        for in_memory in [false, true] {
+            let store = Store::open(&path, in_memory).unwrap();
+            let every: Vec<u64> = (0..store.term_count().unwrap()).collect();
+            let (mut passing, mut refused) = (0, 0);
+            for case in filter_cases() {
+                let got = case
+                    .predicate()
+                    .map_err(|e| e.to_string())
+                    .and_then(|predicate| {
+                        let (passed, undecided) = store
+                            .filter_codes(&predicate, &every)
+                            .map_err(|e| e.to_string())?;
+                        Ok((passed.to_vec(), undecided.to_vec()))
+                    });
+                let want = reference_filter(&path, false, &case, &every);
+                assert_eq!(
+                    got, want,
+                    "{} (in memory: {in_memory}) {case:?}",
+                    built.name
+                );
+                passing += usize::from(got.as_ref().is_ok_and(|(passed, _)| !passed.is_empty()));
+                refused += usize::from(got.is_err());
+            }
+            assert!(
+                passing >= 10 && refused >= 50,
+                "{}: {passing} cases pass a code, {refused} are refused",
+                built.name
+            );
+        }
+    }
+}
+
 /// A missing file is an I/O error (the Java side raises `UncheckedIOException` for one); the default graph is
 /// `""`, a free graph is `None`.
 #[test]
@@ -446,6 +489,7 @@ fn a_store_without_a_dictionary_refuses_code_calls_only() {
             .match_codes(Probe::default(), &mut out, None)
             .map(|_| ()),
         store.decode_payload(&[0], JAVA_LIMITS).map(|_| ()),
+        store.filter_codes(&TermPredicate::IsIri, &[0]).map(|_| ()),
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no term dictionary"), "{error}");
