@@ -60,7 +60,7 @@ use std::sync::Arc;
 
 use crate::error::{Result, VortexRdfError};
 use layouts::ResolvedLayout;
-use predicate_counts::{PredicateCounts, PredicateStats};
+use predicate_counts::{HeldPredicate, PredicateStats};
 use query::keep::PendingKeeps;
 
 /// An RDF quad store over a Vortex array or file. A store is a base (in
@@ -93,11 +93,11 @@ pub struct VortexRdfStore {
     /// layout, and for a store opened from a file without them or with
     /// counts an open skips.
     predicate_stats: Option<Arc<PredicateStats>>,
-    /// The counts of the predicate every row of this view holds, which bound
-    /// its rows and their distinct subjects and objects
-    /// ([`view_statistics`](Self::view_statistics)): its match bound the
-    /// predicate, or a view it narrows was such a match.
-    predicate_counts: Option<PredicateCounts>,
+    /// The predicate every row of this view holds and its counts, which bound
+    /// its rows and their distinct subjects and objects, or count them
+    /// ([`HeldPredicate::counted`], [`view_statistics`](Self::view_statistics)):
+    /// its match bound the predicate, or a view it narrows was such a match.
+    predicate_counts: Option<HeldPredicate>,
     /// The keeps waiting on this unserved view, which only a pass over its
     /// rows answers, run by its first read (`query/keep/pending.rs`): `None`
     /// for every view the store's own paths read.
@@ -107,11 +107,11 @@ pub struct VortexRdfStore {
 impl VortexRdfStore {
     /// A view over the same data as this store (its layout, indexes,
     /// [`generation`](Self::generation) and predicate counts) reading
-    /// `quads`, its rows still holding the predicate this view's do unless
-    /// it reads every base row: the constructor every derived view goes
-    /// through. Its receiver holds no waiting keep:
-    /// a view's reads run its waiting keeps first, and derive from the view
-    /// they leave.
+    /// `quads`, its rows still holding the predicate this view's do, bounded
+    /// but not counted by its counts, unless it reads every base row: the
+    /// constructor every derived view goes through. Its receiver holds no
+    /// waiting keep: a view's reads run its waiting keeps first, and derive
+    /// from the view they leave.
     #[inline]
     pub(crate) fn derived(&self, quads: QuadsSource) -> Self {
         debug_assert!(
@@ -124,7 +124,7 @@ impl VortexRdfStore {
             generation: self.generation,
             predicate_stats: self.predicate_stats.clone(),
             // A view of every base row holds every predicate's rows.
-            predicate_counts: self.predicate_counts.filter(|_| !quads.is_unrefined()),
+            predicate_counts: HeldPredicate::derived(self.predicate_counts, quads.is_unrefined()),
             quads,
             pending_keeps: None,
         }

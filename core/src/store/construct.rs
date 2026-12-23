@@ -173,6 +173,7 @@ impl VortexRdfStore {
             component.warm_probes();
         }
         let code_access = CodeAccess::of(&base);
+        let subject_sorted = crate::store::array::subject_sorted(&base);
         Ok(Self {
             layout,
             indexes,
@@ -186,6 +187,7 @@ impl VortexRdfStore {
                 probes: store_probes,
                 zones,
                 code_access,
+                subject_sorted,
                 serve: None,
                 located: Default::default(),
             })),

@@ -20,6 +20,7 @@ use crate::{CodePattern, Keep, Probe, QuadColumn};
 
 mod gap;
 mod listed;
+mod other_order;
 mod views;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the

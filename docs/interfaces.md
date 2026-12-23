@@ -173,7 +173,7 @@ would need a scan is a bound, a code range that would need a read is
 
 | Field | Meaning |
 |---|---|
-| `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare or graph check still to run, and every file view without a pending filter except one whose index run is unread and of unknown width, neither with keeps waiting on it; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter, compare, graph check or waiting keep has yet to test, or an unread index run's width, or the base's rows when that width is unknown; for a view whose match bound a predicate the store has counts of, at most that predicate's quads. |
+| `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare or graph check still to run, and every file view without a pending filter except one whose index run is unread and of unknown width, neither with keeps waiting on it; a match no index answers binding only a predicate the store has counts of, over every row, its graph free or every base quad's, whatever it has still to run, which those counts count; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter, compare, graph check or waiting keep has yet to test, or an unread index run's width, or the base's rows when that width is unknown; for a view whose match bound a predicate the store has counts of, at most that predicate's quads. |
 | `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and `?p?g` on file or with its graph checked inside an in-memory run) and for its windows, keeps, partitions and chained matches, but a subject set kept of its whole run with no keep waiting before it, which is located in the base; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), that keep among them, a served one's index order being base order within its bound terms. `None` otherwise. |
 | `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). |
 | `distinct_counts[4]` | Per column, a `DistinctCountHint` (`exact`, or an `upper_bound` only, as `rows`) of the distinct values the view's rows hold, when it is free to know. Known for `s` and `o` of a view whose match bound a predicate the store has counts of — every Dictionary-layout build, and a file that carries them ([file-format.md §3.2](file-format.md#32-the-predicate-counts)) — and of its windows, keeps, partitions and chained matches: the predicate's distinct subjects and objects, `exact` when `rows` is exact and counts every quad with the predicate, else an `upper_bound`, the lesser of those and of `rows`' bound. `None` for `p` and `g`, and for every column of any other view. |
@@ -284,9 +284,12 @@ keeps apply to its run: a keep on a slot the pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range or a set of one
-code wholly; a set on the other reference slot of a reference run (`o` of
-a predicate's run in `index:ref-p`, `p` of an object's in `index:ref-o`)
-becomes the rows its codes' runs list in that slot's own reference index,
+code wholly; a set on `p` or `o` that the run neither binds nor is sorted
+by (`o` of a subject's run in the quad table or of a predicate's in
+`index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`)
+becomes the rows its codes' runs list in that slot's own index (a copy
+whose key leads with it, else its reference index; an `index:ospg` run
+only over a quad table in global `(s, p, o, g)` order, its own order then),
 merged by row id and checked against the pattern, where its codes, at 64
 rows of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list,
 at 2 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:

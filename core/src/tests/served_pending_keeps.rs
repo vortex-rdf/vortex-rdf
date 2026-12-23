@@ -231,6 +231,9 @@ fn slice_of(rows: &[[TermCode; 4]], offset: usize, limit: usize) -> Vec<[TermCod
 async fn a_served_pass_keep_waits() {
     // Zone maps on: an in-memory run bound to a graph is served only so.
     let _zones = crate::store::test_hooks::ForcedZones::set(true);
+    // A predicate set behind the run's key, listed where that costs less,
+    // priced past any pass: it waits for one.
+    let _listing = crate::store::test_hooks::ForcedViewListingRows::set((u64::MAX, 0));
     let (_dir, stores) = served_keep_stores().await;
     for (residency, store) in &stores {
         for run in Run::ALL {
@@ -741,6 +744,9 @@ async fn a_capped_count_of_a_kept_served_view_stops_at_its_cap() {
 /// pass case, with zone maps on and off.
 #[tokio::test]
 async fn windows_and_counts_of_kept_served_views_answer_as_slices() {
+    // A predicate set behind the run's key, listed where that costs less,
+    // priced past any pass: it waits for one.
+    let _listing = crate::store::test_hooks::ForcedViewListingRows::set((u64::MAX, 0));
     // With zone maps off an in-memory run bound to a graph is not served
     // (its graph check reads them): its windows and counts are the
     // unserved pass's, over the same rows.

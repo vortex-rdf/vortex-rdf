@@ -71,7 +71,7 @@ pub(super) enum RunTable {
         quads: Columns,
         table: StoreTable,
     },
-    /// The quad-table rows a set keep's codes list in a reference index
+    /// The quad-table rows a set keep's codes list in that slot's own index
     /// (`located/listed.rs`): `ids` lists them, ascending, one a position,
     /// and the quad table's columns (`quads`) read them, as a reference
     /// run's are read at its `rid`s.

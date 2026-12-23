@@ -35,14 +35,14 @@ impl VortexRdfStore {
     /// `limit` is at least the view's row count, or a bound on it, known
     /// without reading (the `rows.upper_bound` of
     /// [`view_statistics`](Self::view_statistics) before a bound predicate's
-    /// counts cap it, as counts only inform statistics). Two views are never the
-    /// view as it is, whatever the bound, as their windows read what their
-    /// reads would anyway: a file view whose reads take a pending filter of
-    /// code equalities by its masks first, whose window evaluates the filter,
-    /// as below, and so finds whether it cuts; and an in-memory view whose
-    /// residual compare is still pending, whose window compares as far as it
-    /// reaches (the whole compare, its matches kept for the view, under such
-    /// a limit) and holds the window's ids.
+    /// counts cap it, as counts never decide which rows a read returns). Two
+    /// views are never the view as it is, whatever the bound, as their windows
+    /// read what their reads would anyway: a file view whose reads take a
+    /// pending filter of code equalities by its masks first, whose window
+    /// evaluates the filter, as below, and so finds whether it cuts; and an
+    /// in-memory view whose residual compare is still pending, whose window
+    /// compares as far as it reaches (the whole compare, its matches kept for
+    /// the view, under such a limit) and holds the window's ids.
     ///
     /// A window of a view a by-copy index serves is served too: rows
     /// `offset..offset + limit` of the view in its index's order, read off
@@ -148,23 +148,25 @@ impl VortexRdfStore {
     }
 
     /// Whether a window of `limit` rows after `offset` can cut a row of this
-    /// view, known without reading one. It cannot with no offset and a limit
-    /// at least the base's rows from
+    /// view, known without reading one. It cannot with no offset and a limit at
+    /// least the base's rows from
     /// [`QuadsSource::base_rows`](crate::store::QuadsSource::base_rows): the
     /// selected rows (a pending run's width, or every base row while that is
     /// unknown), which decodes nothing. That is the `rows.upper_bound` of
     /// [`view_statistics`](Self::view_statistics) before a bound predicate's
-    /// counts cap it: a file's counts are trusted for statistics only. A view whose window kept its filter's
-    /// masks knows its rows exactly from them. An in-memory compare left
-    /// pending always may cut: its window
+    /// counts cap it: a store's counts are trusted for statistics and counts,
+    /// never for which rows a read returns. A view whose window kept its
+    /// filter's masks knows its rows exactly from them. An in-memory compare
+    /// left pending always may cut: its window
     /// ([`QuadsSource::located_window`](crate::store::QuadsSource::located_window))
     /// compares only as far as it reaches, every row under a limit past them,
-    /// and holds the window's exact ids. So does a file view whose reads take its pending filter by the
-    /// masks first ([`reads_masks_first`](Self::reads_masks_first)), whatever
-    /// its bound: its window evaluates the filter, which its reads would
-    /// evaluate anyway, so its one-shot reads take the rows from that
-    /// evaluation, its streams read the matches' ids, and its statistics are
-    /// exact. That test runs after the bound's, which costs less.
+    /// and holds the window's exact ids. So does a file view whose reads take
+    /// its pending filter by the masks first
+    /// ([`reads_masks_first`](Self::reads_masks_first)), whatever its bound:
+    /// its window evaluates the filter, which its reads would evaluate anyway,
+    /// so its one-shot reads take the rows from that evaluation, its streams
+    /// read the matches' ids, and its statistics are exact. That test runs
+    /// after the bound's, which costs less.
     fn window_may_cut(&self, offset: usize, limit: usize) -> Result<bool> {
         if offset != 0 || self.quads.selection.rows_to_compare().is_some() {
             return Ok(true);
