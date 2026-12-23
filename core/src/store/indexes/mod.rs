@@ -38,6 +38,7 @@ pub(crate) mod reference;
 mod resolve;
 #[cfg(feature = "file-io")]
 mod rid_reads;
+mod row_ids;
 pub(crate) mod serve;
 
 pub(crate) use components::{
@@ -596,7 +597,6 @@ mod tests {
 
     /// Each index child's table is found by the name its index gives the
     /// child; the quad table, and any other name, by none.
-    #[cfg(feature = "file-io")]
     #[test]
     fn a_table_is_found_by_its_child_name() {
         for table in crate::zone_stats::file_maps::TABLES {

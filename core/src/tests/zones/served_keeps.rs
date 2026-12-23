@@ -73,15 +73,6 @@ async fn kept(view: &VortexRdfStore, keeps: &[(QuadColumn, &Keep)]) -> VortexRdf
     kept
 }
 
-/// The rows tested and kept of each pass that stopped at its reach `rec`
-/// saw, in order.
-fn reached(rec: &Recorder) -> Vec<(usize, usize)> {
-    rec.picked(|e| match e {
-        Event::ServedKeepReached { tested, kept } => Some((*tested, *kept)),
-        _ => None,
-    })
-}
-
 /// `view`'s rows in its order beside its rows read at its base row ids,
 /// sorted: what its rows are, and whether the ids they carry are theirs.
 async fn rows_and_ids(view: &VortexRdfStore) -> (Vec<[TermCode; 4]>, Vec<[TermCode; 4]>) {

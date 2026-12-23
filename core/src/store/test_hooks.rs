@@ -17,20 +17,18 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::thread::LocalKey;
 
+use oxrdf::NamedOrBlankNode;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::{Struct, StructArray};
 
 use crate::error::Result;
-#[cfg(feature = "file-io")]
 use crate::store::FileBase;
 use crate::store::array;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::store::builders::runs::RankWidth;
 use crate::store::indexes::IndexComponent;
 use crate::store::layouts::ResolvedLayout;
-#[cfg(feature = "file-io")]
 use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
-#[cfg(feature = "file-io")]
 use crate::store::persist::native_file::FileCounter;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{RowId, Slot, TermCode, VortexRdfStore};
@@ -269,9 +267,6 @@ impl FailingCut {
     }
 }
 
-#[cfg(feature = "file-io")]
-use oxrdf::NamedOrBlankNode;
-
 impl VortexRdfStore {
     /// The view whose rows this view's reads read: the view itself, or the
     /// run of the keeps waiting on it. A hook on a view whose waiting keeps
@@ -434,10 +429,7 @@ impl VortexRdfStore {
                 .collect(),
         )
     }
-}
 
-#[cfg(feature = "file-io")]
-impl VortexRdfStore {
     /// How many times the file-backed dictionary was lifted whole into memory
     /// since the file opened (shared by every view of the file); `None` for a
     /// resident dictionary or another layout.
@@ -498,7 +490,6 @@ impl VortexRdfStore {
     pub(crate) fn debug_zone_columns(&self) -> Vec<String> {
         match &self.quads.backend {
             crate::store::Backend::InMemory(memory) => memory.zones.columns(),
-            #[cfg(feature = "file-io")]
             crate::store::Backend::File(_) => Vec::new(),
         }
     }
@@ -517,7 +508,6 @@ impl VortexRdfStore {
                         .collect(),
                 )
             }
-            #[cfg(feature = "file-io")]
             crate::store::Backend::File(_) => None,
         }
     }
@@ -530,7 +520,6 @@ impl VortexRdfStore {
                 .zones
                 .of_column(name)
                 .map(|zones| zones.zone_bounds_list()),
-            #[cfg(feature = "file-io")]
             crate::store::Backend::File(_) => None,
         }
     }
@@ -544,7 +533,6 @@ impl VortexRdfStore {
             crate::store::Backend::InMemory(memory) => {
                 memory.zones.of_column(name)?.column_bounds()
             }
-            #[cfg(feature = "file-io")]
             crate::store::Backend::File(_) => None,
         }
     }

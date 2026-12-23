@@ -20,6 +20,7 @@ use crate::{CodePattern, Keep, Probe, QuadColumn};
 
 mod gap;
 mod listed;
+mod views;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the
 /// default graph, then `g1` to `g3`): a subject's 12 rows hold every
@@ -44,18 +45,6 @@ async fn general_rows(store: &VortexRdfStore, probe: &Probe) -> BTreeSet<[TermCo
     row_list(&store.run_probe(probe).await.unwrap())
         .await
         .into_iter()
-        .collect()
-}
-
-/// `rows`, those every one of `keeps` admits, in order.
-fn admitted(rows: &[[TermCode; 4]], keeps: &[(QuadColumn, Keep)]) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .filter(|row| {
-            keeps
-                .iter()
-                .all(|(column, keep)| keep.admits(row[column.index()]))
-        })
-        .copied()
         .collect()
 }
 

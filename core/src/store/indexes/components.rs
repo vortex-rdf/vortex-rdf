@@ -5,10 +5,10 @@
 //! that leaves one out of order writes a wrong file). Builders emit components
 //! beside primary-only quad rows; this module streams a child's rows to the
 //! writer, which spells its descriptor ([`ChildStream`]), adopts a
-//! persisted one back into memory ([`adopt_component`]), maps an
-//! implementation slug onto its identity ([`known_component`]), and decodes a
-//! rid column into the sorted base row ids every resolution answers in
-//! ([`sorted_row_ids`]).
+//! persisted one back into memory ([`adopt_component`]), and maps an
+//! implementation slug onto its identity ([`known_component`]). The `rid`
+//! column every child carries is read into base row ids in
+//! [`row_ids`](super::row_ids).
 //!
 //! The column names belong to the index modules (the row id every child
 //! carries is the one exception, named once in the hub as
@@ -21,10 +21,9 @@ use std::sync::{Arc, OnceLock};
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::dtype::{DType, FieldName, Nullability};
+use vortex_array::dtype::FieldName;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex_buffer::{Buffer, BufferMut};
+use vortex_array::{ArrayRef, IntoArray};
 
 use crate::error::{Result, VortexRdfError};
 use crate::io::container::sources::NativeComponentSource;
@@ -33,10 +32,9 @@ use crate::io::container::{
     child_strategy,
 };
 use crate::observe::observe;
-use crate::session::VORTEX_SESSION;
 use crate::store::array::{into_struct_array, make_string_array, named_struct};
 use crate::store::probes::StructProbes;
-use crate::store::schema::{PRIMARY_COLUMNS, ROW_ID_PTYPE, RowId, TermCode};
+use crate::store::schema::{PRIMARY_COLUMNS, TermCode};
 use crate::zone_stats::quad_zones::QuadZones;
 
 use super::{ALL_INDEX_TYPES, IndexType, Indexes};
@@ -534,262 +532,11 @@ pub(crate) fn components_from(
         .collect()
 }
 
-/// A row-id column decoded into the ascending, unique `Buffer<RowId>` every
-/// index resolution answers in: the base rows its ids name ([`base_row`]).
-///
-/// The ids come in the index's own order, and `Selection::IncludeByIndex`
-/// and the selection algebra need them ascending, so they are sorted; each
-/// index row references one quad row, so they are unique. Ids past what a
-/// `usize` holds are refused ([`check_addressable`]).
-///
-/// [`base_row`]: super::base_row
-pub(crate) fn sorted_row_ids(row_id_column: ArrayRef) -> Result<Buffer<RowId>> {
-    if row_id_column.is_empty() {
-        return Ok(Buffer::empty());
-    }
-    // The freshly-executed buffer is normally uniquely owned, so the sort
-    // runs in place with no copy.
-    let mut ids = owned(decoded_row_ids(row_id_column)?);
-    sort_unique_ids(ids.as_mut_slice());
-    check_addressable(&ids)?;
-    Ok(ids.freeze())
-}
-
-/// A row-id column decoded into the base rows its ids name ([`base_row`]),
-/// in the column's own order: a component run's ids in the order its index
-/// keeps them. Ids past what a `usize` holds are refused.
-///
-/// [`base_row`]: super::base_row
-pub(crate) fn run_order_row_ids(row_id_column: ArrayRef) -> Result<Buffer<RowId>> {
-    if row_id_column.is_empty() {
-        return Ok(Buffer::empty());
-    }
-    let ids = decoded_row_ids(row_id_column)?;
-    check_all_addressable(&ids)?;
-    Ok(ids)
-}
-
-/// The rows `runs` (ascending, disjoint) of a row-id column read through
-/// its probe into the base rows their ids name ([`base_row`]), in the
-/// column's order: those rows alone, a run a read, where a decode takes the
-/// column whole ([`run_order_row_ids`]). Ids past what a `usize` holds are
-/// refused.
-///
-/// [`base_row`]: super::base_row
-pub(crate) fn probed_row_ids(
-    probe: &vortex_rdf_encoded_search::SortedProbe<'_>,
-    runs: &[Range<u64>],
-) -> Result<Buffer<RowId>> {
-    let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
-    observe!(RidsRead(len));
-    let mut ids = BufferMut::<RowId>::zeroed(len);
-    let mut at = 0;
-    for run in runs {
-        let rows = (run.end - run.start) as usize;
-        probe.read_into(run.start as usize, &mut ids.as_mut_slice()[at..at + rows]);
-        at += rows;
-    }
-    probed_base_rows(ids)
-}
-
-/// The rows at `positions` (ascending) of a row-id column read through its
-/// probe into the base rows their ids name, in order: [`probed_row_ids`]
-/// for scattered rows, read in one batched pass.
-pub(crate) fn probed_row_ids_at(
-    probe: &vortex_rdf_encoded_search::SortedProbe<'_>,
-    positions: &[u64],
-) -> Result<Buffer<RowId>> {
-    observe!(RidsRead(positions.len()));
-    let indices: Vec<usize> = positions.iter().map(|&row| row as usize).collect();
-    let mut ids = BufferMut::<RowId>::zeroed(positions.len());
-    probe.read_at(&indices, ids.as_mut_slice());
-    probed_base_rows(ids)
-}
-
-/// Ids a probe read off a row-id column as the base rows they name
-/// ([`base_row`]), refused past what a `usize` holds.
-///
-/// [`base_row`]: super::base_row
-fn probed_base_rows(ids: BufferMut<RowId>) -> Result<Buffer<RowId>> {
-    #[cfg(test)]
-    let ids = {
-        let mut ids = ids;
-        for id in ids.as_mut_slice() {
-            *id = super::base_row(*id);
-        }
-        ids
-    };
-    check_all_addressable(&ids)?;
-    Ok(ids.freeze())
-}
-
-/// `ids`, unique row ids in any order, sorted ascending into a buffer of
-/// their own ([`sort_unique_ids`]).
-pub(super) fn sorted_copy(ids: &[RowId]) -> Result<Buffer<RowId>> {
-    let mut ids = BufferMut::copy_from(ids);
-    sort_unique_ids(ids.as_mut_slice());
-    check_addressable(&ids)?;
-    Ok(ids.freeze())
-}
-
-/// `row_id_column` (non-empty) decoded into the base rows its ids name, in
-/// the column's order.
-fn decoded_row_ids(row_id_column: ArrayRef) -> Result<Buffer<RowId>> {
-    use vortex_array::builtins::ArrayBuiltins;
-
-    observe!(RidsDecoded(row_id_column.len()));
-    let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    // A no-op cast for the u64 column every writer here produces.
-    let ids = row_id_column
-        .cast(DType::Primitive(ROW_ID_PTYPE, Nullability::NonNullable))?
-        .execute::<PrimitiveArray>(&mut ctx)?
-        .into_buffer::<RowId>();
-    #[cfg(test)]
-    let ids = {
-        let mut ids = owned(ids);
-        for id in ids.as_mut_slice() {
-            *id = super::base_row(*id);
-        }
-        ids.freeze()
-    };
-    Ok(ids)
-}
-
-/// `ids` as a buffer this call owns: the buffer itself when nothing else
-/// holds it (a fresh execution's output), else one copy.
-fn owned(ids: Buffer<RowId>) -> BufferMut<RowId> {
-    match ids.try_into_mut() {
-        Ok(ids) => ids,
-        Err(ids) => BufferMut::copy_from(ids.as_slice()),
-    }
-}
-
-/// Refuses ids, in any order, past what a `usize` holds: nothing to check on
-/// a 64-bit target.
-fn check_all_addressable(ids: &[RowId]) -> Result<()> {
-    #[cfg(target_pointer_width = "64")]
-    {
-        let _ = ids;
-        Ok(())
-    }
-    #[cfg(not(target_pointer_width = "64"))]
-    {
-        match ids.iter().max() {
-            Some(&max) => super::row_index(max).map(|_| ()),
-            None => Ok(()),
-        }
-    }
-}
-
-/// How [`sort_unique_ids`] sorted its ids.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SortPath {
-    /// Already ascending, left as they are.
-    Ascending,
-    /// Compared.
-    Compared,
-    /// Set as bits of a bitmap over their span and read back in order.
-    Bitmap,
-}
-
-/// Sort unique row ids ascending, in place: left as they are when already
-/// ascending (a reference run: rows of one value are in row id order), set as
-/// bits of a bitmap over their span and read back in order when the span is
-/// under [`BITMAP_BITS_PER_ID`] bits per id (a copy run, whose ids scatter
-/// over a window of the base), compared otherwise. Returns which.
-pub(super) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
-    if ids.is_sorted() {
-        return SortPath::Ascending;
-    }
-    let (min, max) = ids
-        .iter()
-        .fold((RowId::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
-    // The span less one, which no id range overflows.
-    let reach = max - min;
-    if reach / BITMAP_BITS_PER_ID >= ids.len() as u64 {
-        ids.sort_unstable();
-        return SortPath::Compared;
-    }
-    // Under a word per id, so the bitmap fits where the ids do.
-    let mut words = vec![0u64; (reach / 64 + 1) as usize];
-    for &id in ids.iter() {
-        let bit = id - min;
-        words[(bit / 64) as usize] |= 1 << (bit % 64);
-    }
-    let mut next = 0;
-    for (w, &word) in (0u64..).zip(&words) {
-        let mut word = word;
-        while word != 0 {
-            ids[next] = min + w * 64 + u64::from(word.trailing_zeros());
-            next += 1;
-            word &= word - 1;
-        }
-    }
-    debug_assert_eq!(next, ids.len(), "row ids are unique");
-    SortPath::Bitmap
-}
-
-/// Bits of span per id under which [`sort_unique_ids`] sorts by a bitmap: at
-/// 64, the bitmap takes under a word per id, written and read in two linear
-/// passes, where a comparison sort's `n log n` steps cost more from a few
-/// hundred ids up.
-const BITMAP_BITS_PER_ID: u64 = 64;
-
-/// Refuses ascending base rows `ids` whose last one a `usize` cannot hold
-/// (on a 32-bit target, wasm, a row id past `u32::MAX`, which no base there
-/// holds), so every later use of an id as a position is exact, never
-/// narrowed onto another row.
-pub(super) fn check_addressable(ids: &[RowId]) -> Result<()> {
-    match ids.last() {
-        Some(&last) => super::row_index(last).map(|_| ()),
-        None => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::schema::RowId;
     use vortex_array::arrays::PrimitiveArray;
-
-    /// Every way the row ids may come: ascending (left as they are), dense
-    /// (by a bitmap, also past `u32::MAX`), sparse (compared), and one or two
-    /// ids, each sorted ascending.
-    #[test]
-    fn sort_unique_ids_takes_the_path_their_spread_allows() {
-        let wide: RowId = 1 << 40;
-        let cases: [(Vec<RowId>, SortPath); 7] = [
-            ((0..100).collect(), SortPath::Ascending),
-            (vec![7], SortPath::Ascending),
-            (vec![9, 2], SortPath::Bitmap),
-            ((0..1_000).rev().map(|i| i * 3).collect(), SortPath::Bitmap),
-            (
-                (0..500).rev().map(|i| wide + i * 7).collect(),
-                SortPath::Bitmap,
-            ),
-            ((0..100).rev().map(|i| i * 65).collect(), SortPath::Compared),
-            (vec![wide, 1, RowId::MAX - 1, 5], SortPath::Compared),
-        ];
-        for (ids, path) in cases {
-            let mut want = ids.clone();
-            want.sort_unstable();
-            let mut got = ids.clone();
-            assert_eq!(sort_unique_ids(&mut got), path, "{ids:?}");
-            assert_eq!(got, want, "{ids:?}");
-        }
-    }
-
-    #[test]
-    fn sorted_row_ids_sorts_whole_ids() {
-        // A rid column comes back as ascending ids, past u32::MAX unchanged.
-        let wide: RowId = 1 << 32;
-        let column = PrimitiveArray::from_iter([wide + 5, 1, wide, 3]).into_array();
-        let ids = sorted_row_ids(column).unwrap();
-        assert_eq!(ids.as_slice(), &[1, 3, wide, wide + 5]);
-
-        // An empty column short-circuits to an empty buffer.
-        let empty = PrimitiveArray::from_iter(std::iter::empty::<RowId>()).into_array();
-        assert!(sorted_row_ids(empty).unwrap().is_empty());
-    }
 
     #[test]
     fn check_component_rows_rejects_mismatch() {

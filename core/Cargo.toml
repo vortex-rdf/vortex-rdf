@@ -101,6 +101,9 @@ unnameable_types = "warn"
 [dev-dependencies]
 divan = { workspace = true }
 tempfile = "3"
+# With the multi-thread runtime, which tokio refuses on wasm32, core's tests
+# build only natively, where `file-io` is required: test code needs no gate on
+# the feature.
 tokio = { workspace = true, features = ["time", "rt-multi-thread"] }
 
 [[bench]]
