@@ -18,9 +18,10 @@ mod tests;
 use crate::observe::observe;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
-    CHECKED_ROW_ROWS, GAP_VIEW_ROWS_PER_TEST_ROW, KEEP_DECODE_ROWS_PER_ID, LISTED_CODE_TEST_ROWS,
-    LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, PASS_FIXED_ROWS,
-    PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
+    CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ, GAP_VIEW_ROWS_PER_TEST_ROW,
+    LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS,
+    PASS_FIXED_ROWS, PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS,
+    SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
 };
 #[cfg(feature = "file-io")]
 use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
@@ -309,12 +310,14 @@ fn run_declines(
 /// `selected` rows: a range (`codes`: `None`) is always two lower bounds; a
 /// set's `codes` searches, one per code, are counted in probe reads against
 /// a pass that reads its rows through the probe up to
-/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, counted as one probe read a row,
-/// and decodes them when wider, a probe read costing
-/// [`KEEP_DECODE_ROWS_PER_ID`] decoded rows. A code costs
+/// [`SCATTERED_POINT_READ_MAX_ROWS`] rows, at one probe read a row and
+/// [`PROBED_PASS_FIXED_READS`] more, and decodes them when wider, at
+/// [`DECODED_ROWS_PER_READ`] decoded rows a read and
+/// [`DECODED_PASS_FIXED_READS`] more. A code costs
 /// [`WHOLE_COLUMN_SEARCH_READS`] against a pass over an id list, which only
-/// the whole column holds, else ⌊log2 window⌋ + 1, one at each step of a
-/// bounded search.
+/// the whole column holds and which is priced by its rows alone, as that
+/// rate was measured; else ⌊log2 window⌋ + 1, one at each step of a bounded
+/// search.
 ///
 /// The whole column's encoding also searches a pass over every row, or a
 /// pending compare's rows, but their declines cost less than an id list's
@@ -332,18 +335,20 @@ fn searches_cost_less(
     let Some(codes) = codes else {
         return true;
     };
-    let over_ids = window_rows == column_rows && selected < column_rows;
-    let per_code = match declined {
-        Declined::Pass if over_ids => WHOLE_COLUMN_SEARCH_READS,
-        _ => window_rows.max(1).ilog2() as usize + 1,
+    let id_list =
+        declined == Declined::Pass && window_rows == column_rows && selected < column_rows;
+    let per_code = if id_list {
+        WHOLE_COLUMN_SEARCH_READS
+    } else {
+        window_rows.max(1).ilog2() as usize + 1
     };
     let searches = codes.saturating_mul(per_code);
-    let pass = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
-        selected
+    let (rows, fixed) = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
+        (selected, PROBED_PASS_FIXED_READS)
     } else {
-        selected / KEEP_DECODE_ROWS_PER_ID
+        (selected / DECODED_ROWS_PER_READ, DECODED_PASS_FIXED_READS)
     };
-    searches < pass
+    searches < if id_list { rows } else { rows + fixed }
 }
 
 // ── On file (`query/keep/file.rs`) ──────────────────────────────────────

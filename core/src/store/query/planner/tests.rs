@@ -229,7 +229,9 @@ fn served_and_run_questions_match_today() {
 /// pass over an id list, and ⌊log2 rows⌋ + 1 against any other decline,
 /// whichever search runs: a pass over a run, every row of the column
 /// included, or a pending compare. A pass reads up to 256 rows one at a
-/// time and decodes wider ones at 16 a read. A range is always searched.
+/// time and decodes wider ones at 16 a read, and costs 64 reads more
+/// whatever its rows, 384 when it decodes, except over an id list. A range
+/// is always searched.
 #[test]
 fn searches_are_priced_by_how_the_column_is_searched() {
     // Over a column of 3,000 rows.
@@ -247,19 +249,24 @@ fn searches_are_priced_by_how_the_column_is_searched() {
     // 600 rows of an id list: 37 reads; 4 codes cost 32, 5 cost 40.
     assert!(searched(4, 0..3_000, 600, pass));
     assert!(!searched(5, 0..3_000, 600, pass));
-    // 200 rows read one at a time: 24 codes cost 192, 25 cost 200.
+    // 200 rows of an id list read one at a time: 24 codes cost 192, 25
+    // cost 200.
     assert!(searched(24, 0..3_000, 200, pass));
     assert!(!searched(25, 0..3_000, 200, pass));
-    // Every row, 187 reads decoded, passed or compared: 12 reads a code;
-    // 15 codes cost 180, 16 cost 192.
+    // Every row, 187 reads decoded and 384 more, passed or compared: 12
+    // reads a code; 47 codes cost 564, 48 cost 576.
     for declined in [pass, compare] {
-        assert!(searched(15, 0..3_000, 3_000, declined));
-        assert!(!searched(16, 0..3_000, 3_000, declined));
+        assert!(searched(47, 0..3_000, 3_000, declined));
+        assert!(!searched(48, 0..3_000, 3_000, declined));
     }
-    // A run of 2,000 rows, 125 reads decoded: 11 reads a code; 11 codes
-    // cost 121, 12 cost 132.
-    assert!(searched(11, 500..2_500, 2_000, pass));
-    assert!(!searched(12, 500..2_500, 2_000, pass));
+    // A run of 2,000 rows, 125 reads decoded and 384 more: 11 reads a
+    // code; 46 codes cost 506, 47 cost 517.
+    assert!(searched(46, 500..2_500, 2_000, pass));
+    assert!(!searched(47, 500..2_500, 2_000, pass));
+    // A run of 40 rows read one at a time, and 64 reads more: 6 reads a
+    // code; 17 codes cost 102, 18 cost 108.
+    assert!(searched(17, 500..540, 40, pass));
+    assert!(!searched(18, 500..540, 40, pass));
     let range = Question::MemorySearch {
         codes: None,
         window_rows: 3_000,
@@ -652,9 +659,16 @@ mod today {
 
     // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
-    /// Rows a decode reads per selected row, at most, for a piece to be
-    /// decoded.
-    const KEEP_DECODE_ROWS_PER_ID: usize = 16;
+    /// Decoded rows of a pass that cost one probe read.
+    const DECODED_ROWS_PER_READ: usize = 16;
+
+    /// What a pass that reads its rows through the probe costs whatever its
+    /// rows, in probe reads.
+    const PROBED_PASS_FIXED_READS: usize = 64;
+
+    /// What a pass that decodes its rows costs whatever its rows, in probe
+    /// reads.
+    const DECODED_PASS_FIXED_READS: usize = 384;
 
     /// One code searched in a whole sorted column, in probe reads.
     const WHOLE_COLUMN_SEARCH_READS: usize = 8;
@@ -675,16 +689,18 @@ mod today {
         let Some(codes) = codes else {
             return true;
         };
-        let over_ids = window_rows == column_rows && selected < column_rows;
-        let per_code = match declined {
-            Declined::Pass if over_ids => WHOLE_COLUMN_SEARCH_READS,
-            _ => window_rows.max(1).ilog2() as usize + 1,
+        let id_list =
+            declined == Declined::Pass && window_rows == column_rows && selected < column_rows;
+        let per_code = if id_list {
+            WHOLE_COLUMN_SEARCH_READS
+        } else {
+            window_rows.max(1).ilog2() as usize + 1
         };
         let searches = codes.saturating_mul(per_code);
         let pass = if selected as u64 <= SCATTERED_POINT_READ_MAX_ROWS {
-            selected
+            selected + if id_list { 0 } else { PROBED_PASS_FIXED_READS }
         } else {
-            selected / KEEP_DECODE_ROWS_PER_ID
+            selected / DECODED_ROWS_PER_READ + if id_list { 0 } else { DECODED_PASS_FIXED_READS }
         };
         searches < pass
     }

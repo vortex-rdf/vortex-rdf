@@ -44,7 +44,12 @@ pub(super) const CHECKED_ROW_ROWS: usize = 3;
 /// their search at 305 rows, 3.2 to 4.4 times at 1,980 and 9.7 to 34
 /// times at 21,153, and a test of one subject on a reference run 6.4 times
 /// its search at 305 rows on file. At 64 rows a search, no measured keep
-/// the run tests costs more than the general match.
+/// the run tests costs more than the general match. Rechecked once the
+/// in-memory pass read its rows in batches, over the subject keeps of
+/// predicate-bound probes on BSBM-10K, a 1M-quad generated store and a
+/// tree, each with by-reference indexes, in memory and on file (468
+/// reads): at 32, 16 and 0 rows a search, they took 5%, 17% and 19% longer
+/// in all.
 pub(super) const SEARCHED_TEST_ROWS: u64 = 64;
 
 /// What the general match's location of a subject costs, in rows of a
@@ -78,8 +83,41 @@ pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
 /// Rows a decode reads per selected row, at most, for a piece to be decoded
 /// and compared rather than have its selected rows read through the column's
 /// probe: a row read so costs as much as decoding many rows, so ids sparser
-/// than this are cheaper read in place.
+/// than this are cheaper read in place. Rechecked once the probed rows were
+/// read in one batched read, over predicate-bound probes of BSBM-10K with
+/// by-reference indexes and with none: at 8 rows a selected row, its subject
+/// keeps, over run-end pieces, took 15 to 44% less time, but its keeps on
+/// the objects of `dc:publisher` without an index, over bit-packed pieces,
+/// 6 to 15% more.
 pub(crate) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
+
+/// Decoded rows of an in-memory pass that cost one probe read, the unit its
+/// searches are weighed in (`searches_cost_less`): a pass over more than
+/// `SCATTERED_POINT_READ_MAX_ROWS` rows decodes them a piece at a time.
+/// Over runs of 384 to 1,536 rows, any rate from 4 to 64 rows a read priced
+/// the pass within 1.5% of the best forced choice once its fixed cost
+/// ([`DECODED_PASS_FIXED_READS`]) was counted.
+pub(super) const DECODED_ROWS_PER_READ: usize = 16;
+
+/// What an in-memory pass over at most `SCATTERED_POINT_READ_MAX_ROWS`
+/// rows, which reads them through the probe, costs whatever its rows, in
+/// probe reads: the keep waits on the view, then the view's first read sets
+/// the pass up and admits its rows. On subject-bound views kept to a set
+/// (runs of 1 to 240 rows of BSBM-10K, a 1M-quad generated store, a tree
+/// and a generated store of wider subjects; 276 reads), such a pass over 3
+/// rows took about 8,500 instructions more than a search for one code, its
+/// rows' read and test 1,000 of them (callgrind), and over runs of 1 to 22
+/// rows 1.2 to 2.1 µs more. Counting 32 to 96 reads made those reads 5%
+/// faster in all, and 64 made those over runs of at most 37 rows 18%
+/// faster.
+pub(super) const PROBED_PASS_FIXED_READS: usize = 64;
+
+/// What an in-memory pass over more rows, which decodes them, costs
+/// whatever its rows, in probe reads. Over runs of 384 to 1,536 rows of a
+/// generated store (120 reads), it cost 3.0 to 5.9 µs more than a search
+/// for one code; counting 320 to 512 reads made those reads 17% faster,
+/// within 1% of the best forced choice.
+pub(super) const DECODED_PASS_FIXED_READS: usize = 384;
 
 /// What one code of a set costs searched in the whole of a sorted column,
 /// in probe reads, against a pass over an id list: the column's encoding
@@ -88,7 +126,7 @@ pub(crate) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
 /// whatever the column's length. On a BSBM-shaped base of 3.37 M rows, a
 /// subject cost 0.29 to 0.33 µs searched so, where a pass over the 209,207
 /// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
-/// the pass's [`KEEP_DECODE_ROWS_PER_ID`] rows a read.
+/// the pass's [`DECODED_ROWS_PER_READ`] rows a read.
 pub(super) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
 
 // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
