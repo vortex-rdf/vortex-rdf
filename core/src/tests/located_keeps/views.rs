@@ -135,6 +135,76 @@ async fn the_listed_keep_view_benches_list() {
     }
 }
 
+/// The listed-range view bench's read (`view_keep_range_listed_count` in
+/// `benches/benchmark.rs`) lists its range, as the probe's does
+/// (`the_listed_range_benches_list`): `(? sub ?)` over a tree of 20,000
+/// nodes by reference, kept to the 40 children of the parents `n0000` to
+/// `n0007`, waits with none of its run's 19,999 ids read, and its count and
+/// rows search the range's slice of `index:ref-o` and list its 40 rows,
+/// once for both; a window lists them too.
+#[tokio::test]
+async fn the_listed_range_view_bench_lists() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let (view, sub) = sub_view(store, residency).await;
+        let lo = code_of(store, "<http://example.org/n0000>").await;
+        let hi = code_of(store, "<http://example.org/n0008>").await;
+        let keep = Keep::range(lo..hi);
+        let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
+        assert_eq!(want.len(), 40, "{residency}: five children a parent");
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(
+            (ids_read(&rec), rec.count(&Event::KeepPending)),
+            (0, 1),
+            "{residency}: the keep waits, no id read"
+        );
+        assert_eq!(kept.size().await.unwrap(), 40, "{residency}: count");
+        assert_eq!(row_list(&kept).await, want, "{residency}: base order");
+        assert_eq!(
+            rec.count(&Event::PendingKeepsLocated(40)),
+            1,
+            "{residency}: one located run, cached"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(40)),
+            1,
+            "{residency}: listed"
+        );
+        assert_eq!(
+            rec.count(&Event::ReferenceSearched { slot: 2 }),
+            2,
+            "{residency}: the slice's two searches of index:ref-o"
+        );
+        assert_eq!(
+            ids_read(&rec),
+            0,
+            "{residency}: none of the run's 19,999 ids read"
+        );
+        drop(rec);
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::O, &keep).await.unwrap();
+        let window = kept.window(0, 64).await.unwrap();
+        assert_eq!(row_list(&window).await, want, "{residency}: window");
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(40)),
+            1,
+            "{residency}: the window listed"
+        );
+        assert_eq!(
+            rec.count(&Event::ReferenceSearched { slot: 2 }),
+            2,
+            "{residency}: the window's two searches"
+        );
+        assert_eq!(ids_read(&rec), 0, "{residency}: the window read no id");
+    }
+}
+
 /// A range on the object (parents `n0000` to `n0099`, their 500 children)
 /// is one slice of `index:ref-o`, so a read of every row locates the run,
 /// whose two searches and 500 rows cost less than its test: the keep waits

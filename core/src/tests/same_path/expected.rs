@@ -65,6 +65,10 @@ no-index | ?p?? o-set of 77; reference: tested, listing costs more | memory | al
 no-index | ?p?? o-set of 77; reference: tested, listing costs more | file | all: FilePoints pass
 no-index | ?p?? o-set of 77, listing free; reference: listed | memory | all: nothing
 no-index | ?p?? o-set of 77, listing free; reference: listed | file | all: FilePoints pass
+no-index | ?p?? o-range of 196 features; reference: listed as its slice | memory | all: nothing
+no-index | ?p?? o-range of 196 features; reference: listed as its slice | file | all: FilePoints pass
+no-index | ?p?? o-range of 197 features; reference: tested, its slice costs more | memory | all: nothing
+no-index | ?p?? o-range of 197 features; reference: tested, its slice costs more | file | all: FilePoints pass
 no-index | ?po? s-set of 10 | memory | all: MemorySearch lookup
 no-index | ?po? s-set of 10 | file | all: FileLocate lookup
 no-index | ?po? s-range | memory | all: MemorySearch lookup
@@ -119,6 +123,10 @@ copy | ?p?? o-set of 77; reference: tested, listing costs more | memory | probes
 copy | ?p?? o-set of 77; reference: tested, listing costs more | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-set of 77, listing free; reference: listed | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-set of 77, listing free; reference: listed | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-range of 196 features; reference: listed as its slice | memory | all: nothing
+copy | ?p?? o-range of 196 features; reference: listed as its slice | file | all: nothing
+copy | ?p?? o-range of 197 features; reference: tested, its slice costs more | memory | all: nothing
+copy | ?p?? o-range of 197 features; reference: tested, its slice costs more | file | all: nothing
 copy | ?po? s-set of 10 | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-set of 10 | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-range | memory | all: nothing
@@ -173,6 +181,10 @@ reference | ?p?? o-set of 77; reference: tested, listing costs more | memory | p
 reference | ?p?? o-set of 77; reference: tested, listing costs more | file | probe count: Listing lookup, Listing pass, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, view window: FilePoints pass, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints pass, Listing lookup, Listing pass, RunLength pass | known difference: paths, reach
 reference | ?p?? o-set of 77, listing free; reference: listed | memory | all: Listing lookup, RunLength pass
 reference | ?p?? o-set of 77, listing free; reference: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?? o-range of 196 features; reference: listed as its slice | memory | probe count, view count: Listing lookup, RunLength pass; probe window, probe chunks, probe match, view window: Listing lookup, Listing pass, Relisting pass, RunLength pass | known difference: reach
+reference | ?p?? o-range of 196 features; reference: listed as its slice | file | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, view window: FilePoints pass, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints pass, Listing lookup, RunLength pass | known difference: paths, reach
+reference | ?p?? o-range of 197 features; reference: tested, its slice costs more | memory | all: Listing lookup, Listing pass, RunLength pass
+reference | ?p?? o-range of 197 features; reference: tested, its slice costs more | file | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: FilePoints pass, Listing lookup, Listing pass, RunLength pass | known difference: paths
 reference | ?po? s-set of 10 | memory | probes: RunDecline pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 reference | ?po? s-set of 10 | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate lookup | known difference: paths
 reference | ?po? s-range | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths

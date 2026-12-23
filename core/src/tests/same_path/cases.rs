@@ -307,10 +307,11 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   `?p??`'s reference run of 8,000 rows, 76 features (1,520 rows) do, 77
 ///   (1,540 rows) do not, unless listing is free; of the catalog's 4,200
 ///   rows, 3 offers do, 2,100 do not; a range lists from a reference index
-///   as its slice, two searches and the rows between them: of `?p?g`'s run
-///   of 8,000 rows, 100 features (2,000 rows) do for a count, not for a
-///   window, whose test reads at least its first block of 4,096 rows, and
-///   200 features (4,000 rows) do not;
+///   as its slice, two searches and the rows between them: of `?p??`'s run,
+///   196 features (3,920 rows) do for a count, 197 (3,940 rows) do not; of
+///   `?p?g`'s run of 8,000 rows, 100 features (2,000 rows) do for a count,
+///   not for a window, whose test reads at least its first block of 4,096
+///   rows, and 200 features (4,000 rows) do not;
 /// - a window that passes up a listing a read of every row would take
 ///   searches it again once its test has read more rows than the searches
 ///   cost, and lists it once it has read more than the whole listing costs:
@@ -334,7 +335,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 27] = [
+pub(super) const CASES: [Case; 29] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -404,6 +405,20 @@ pub(super) const CASES: [Case; 27] = [
         1_540,
     )
     .listing_rows((0, 0)),
+    case(
+        "?p?? o-range of 196 features; reference: listed as its slice",
+        Shape::Features,
+        O,
+        FeatureRange(0, 196),
+        3_920,
+    ),
+    case(
+        "?p?? o-range of 197 features; reference: tested, its slice costs more",
+        Shape::Features,
+        O,
+        FeatureRange(0, 197),
+        3_940,
+    ),
     // `?po?`: the copy index's run is sorted by `s`; a reference index's is
     // in base order, its other bound slot checked row by row.
     case(

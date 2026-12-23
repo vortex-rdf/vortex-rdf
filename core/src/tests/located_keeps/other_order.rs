@@ -1077,8 +1077,10 @@ async fn bench_objects(store: &VortexRdfStore) -> Keep {
 /// path the benches mean to time, which they cannot see: over 16 hubs each
 /// linking and tagging the same 4,000 objects, `<hub03> ? ? ?` kept to eight
 /// of them, probed and as a view, lists their 16 rows from `index:ospg`
-/// rather than testing the hub's 8,000, and every row kept to them lists
-/// their 256 rows from `index:ref-o` rather than passing over 128,000.
+/// rather than testing the hub's 8,000, as the range of eight consecutive
+/// ones does for `probe_keep_range_other_order_count`, by their codes, and
+/// every row kept to them lists their 256 rows from `index:ref-o` rather
+/// than passing over 128,000.
 #[tokio::test]
 async fn the_other_order_benches_list() {
     if !locate_enabled() {
@@ -1120,6 +1122,24 @@ async fn the_other_order_benches_list() {
             rec.count(&Event::LocatedKeepListed(16)),
             1,
             "{residency}: the view lists"
+        );
+        drop(rec);
+        let lo = code(store, "hubs/o0000").await;
+        let hi = code(store, "hubs/o0008").await;
+        assert_eq!(hi - lo, 8, "{residency}: eight objects' codes");
+        let hub = code(store, "hubs/hub03").await;
+        let probe = Probe::from(CodePattern::new(Some(hub), None, None, None))
+            .keep(QuadColumn::O, Keep::range(lo..hi));
+        let rec = Recorder::start();
+        assert_eq!(
+            store.count_probe(&probe).await.unwrap(),
+            16,
+            "{residency}: the range's count"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(16)),
+            1,
+            "{residency}: the range lists by its codes, not its slice's 256 rows"
         );
     }
     let reference = vec![IndexType::SecondaryByReference];
