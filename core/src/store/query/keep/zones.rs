@@ -18,7 +18,7 @@ use std::sync::Arc;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 
-use super::{Keep, KeepTest, ascending_unique};
+use super::codes::{Keep, KeepTest, ascending_unique};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
