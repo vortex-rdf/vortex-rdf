@@ -1669,7 +1669,12 @@ later read, window and count reads it. Until a read runs them,
 
 A probe's keeps ([§15.3](#153-batches)) are kept as these are, but a window
 or a capped count takes only the first `offset + limit` rows of the kept
-match, as it does of a view whose keeps wait. Such a read applies first the
+match, as it does of a view whose keeps wait. On a by-reference run whose
+match names its pattern, `run_probe`'s keeps on `p`, `o` and `g` wait as a
+view's do (the table above), for its read to run them on the pattern's
+located run; a read that asks that run first and saw it decline the probe
+(`probe_codes`, `probe_code_chunks`, `count_probe`) keeps them as below,
+without asking it again. Such a read applies first the
 keeps answered without a pass over the rows, in the order given (a view's
 keep applied them when called): the binary searches, locations and listings
 above (a served view's subjects only while no keep a pass answers is before
@@ -2027,9 +2032,10 @@ so far:
   view (`run_probe`'s among them) once the searches and point reads of
   [§15.1](#151-keep--a-code-set-or-range-per-column) decline the set, but
   for one whose match names its pattern ([§10](#10-chained-matches)): its
-  keeps take the by-reference run's path of
-  [§15.1](#151-keep--a-code-set-or-range-per-column), a view's waiting for
-  the pattern's located run, `run_probe`'s testing the run's ids.
+  keeps, `run_probe`'s too, take the by-reference run's path of
+  [§15.1](#151-keep--a-code-set-or-range-per-column), waiting for the
+  pattern's located run, but for the general match of a probe whose
+  located run declined it, which passes over the run's ids.
 
 A view weighs its listing when the keep is called, against a pass over
 every row: a window read later stops a pass at its last row, but never

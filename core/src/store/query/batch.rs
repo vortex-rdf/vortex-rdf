@@ -307,7 +307,7 @@ impl VortexRdfStore {
         let need = IdsNeed::CountOrWindow {
             reach: probe.reach(),
         };
-        let view = self.run_pattern_and_keeps(probe, need).await?;
+        let view = self.run_pattern_and_keeps(probe, need, true).await?;
         match probe.limit {
             // An offset consumes rows before the cap counts them.
             Some(limit) => Ok(view
@@ -350,10 +350,22 @@ impl VortexRdfStore {
     /// One probe's view: its pattern, keeps and window, through the general
     /// match (a view is what a caller chains on and reads its own way; the
     /// reads below answer a probe from a located run instead, where one
-    /// answers).
+    /// answers). A keep on `p`, `o` or `g` of a run whose ids the match
+    /// left unread waits, as [`keep`](Self::keep) leaves it, for the view's
+    /// read to run it on the pattern's located run, which lists a set there
+    /// and walks only to a window's last row.
     pub async fn run_probe(&self, probe: &Probe) -> Result<Self> {
+        self.matched_probe(probe, false).await
+    }
+
+    /// [`run_probe`](Self::run_probe), or, `run_declined`, the general match
+    /// of a probe whose located run a read asked first and saw decline it:
+    /// its keeps are then kept as that match keeps them, none left for the
+    /// view's read to ask the run again.
+    async fn matched_probe(&self, probe: &Probe, run_declined: bool) -> Result<Self> {
         if self.has_pending_keeps() {
-            return Box::pin(self.resolved().await?.run_probe(probe)).await;
+            let resolved = self.resolved().await?;
+            return Box::pin(resolved.matched_probe(probe, run_declined)).await;
         }
         // A windowed match is only windowed, which reaches only the rows the
         // window takes; an unwindowed one is read row by row.
@@ -365,7 +377,9 @@ impl VortexRdfStore {
         } else {
             IdsNeed::Rows
         };
-        let view = self.run_pattern_and_keeps(probe, need).await?;
+        let view = self
+            .run_pattern_and_keeps(probe, need, run_declined)
+            .await?;
         if !windowed {
             return Ok(view);
         }
@@ -404,7 +418,8 @@ impl VortexRdfStore {
         if let Some(columns) = self.located_codes(probe).await? {
             return Ok(columns);
         }
-        self.run_probe(probe).await?.code_columns_gathered().await
+        let view = self.matched_probe(probe, true).await?;
+        view.code_columns_gathered().await
     }
 
     /// [`probe_codes`](Self::probe_codes)' rows, in its order, as a stream of
@@ -441,7 +456,7 @@ impl VortexRdfStore {
         if let Some(chunks) = self.located_chunks(probe, columns, batch_rows).await? {
             return Ok(ending_at_error(chunks));
         }
-        self.run_probe(probe)
+        self.matched_probe(probe, true)
             .await?
             .code_chunks(columns, batch_rows)
     }
@@ -557,10 +572,16 @@ impl VortexRdfStore {
         (probe.code_pattern().is_some() || !self.can_locate()).then_some(Coded::Given(probe))
     }
 
-    /// One probe's view before its window: the pattern and the keeps. A
+    /// One probe's view before its window: the pattern and the keeps,
+    /// `run_declined` as [`matched_probe`](Self::matched_probe) takes it. A
     /// code slot needs a store whose rows are all in its term dictionary,
     /// which is checked before anything is matched.
-    async fn run_pattern_and_keeps(&self, probe: &Probe, need: IdsNeed) -> Result<Self> {
+    async fn run_pattern_and_keeps(
+        &self,
+        probe: &Probe,
+        need: IdsNeed,
+        run_declined: bool,
+    ) -> Result<Self> {
         let pattern = probe.pattern();
         if pattern.binds_codes() {
             self.ensure_code_view("a code slot")?;
@@ -582,6 +603,13 @@ impl VortexRdfStore {
         let matched = self.match_slots(pattern, need).await?;
         if probe.keeps.is_empty() {
             return Ok(matched);
+        }
+        // A run whose ids the match left unread, its pattern named, and its
+        // located run not yet asked: its keeps are kept as `keep` keeps
+        // them, one on `p`, `o` or `g` waiting for the view's read to run it
+        // on that run, which stops at the window's last row.
+        if !run_declined && matched.run_pattern().is_some() {
+            return matched.keep_many(&probe.keeps).await;
         }
         matched.keep_reaching(&probe.keeps, reach).await
     }
