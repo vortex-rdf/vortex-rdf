@@ -536,8 +536,10 @@ impl VortexRdfStore {
     /// every kept row ([`passed`](Self::passed)), for the reader to cut. A
     /// read of every row runs the keeps when called
     /// ([`keep_many_now`](Self::keep_many_now)). Any other takes first the
-    /// keeps answered without a pass over the view's rows, in order
-    /// ([`keep_without_pass`](Self::keep_without_pass); a served view's
+    /// keeps answered without a pass over the view's rows, in order (a
+    /// subject set of a run whose ids are unread located in the base, as
+    /// [`keep`](Self::keep) locates it, else
+    /// [`keep_without_pass`](Self::keep_without_pass); a served view's
     /// subjects located only while no pass keep is before them), the last,
     /// with no pass keep before it, found only as far as the code whose rows
     /// reach `reach` where its lookup finds them in order, then every other
@@ -569,6 +571,12 @@ impl VortexRdfStore {
                 Some(true) => continue,
                 Some(false) => return Ok(self.empty_view()),
                 None => {}
+            }
+            // A subject set of a run whose ids are unread, located in the
+            // base as `keep` locates it.
+            if let Some(kept) = view.located_keep(*column, keep).await? {
+                view = kept;
+                continue;
             }
             // The last keep's lookup, no keep left to a pass before it, finds
             // rows nothing narrows after it, the kept view's: it may stop at
