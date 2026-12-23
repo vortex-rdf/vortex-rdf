@@ -440,9 +440,9 @@ pub(super) fn selection_split_ranges(
 /// stops at `want` matches, fewer than one piece holds
 /// ([`cut_into_pieces`]), evaluates the splits in [`growing_pieces`], so
 /// matches found in the first rows do not wait for the rest of their split;
-/// `step` then gets each piece. The splits' pieces run on the row-scan
-/// driver ([`ScanDriver::for_row_scan`]): inline up to its split limit,
-/// spawned onto the runtime above it. Either way a few (the available
+/// `step` then gets each piece. The splits' pieces run as every split
+/// loop's do ([`ScanDriver::for_splits`]): spawned onto the runtime from two
+/// splits up, inline for one. Either way a few (the available
 /// parallelism, at least two) run ahead of the consumer, so the I/O
 /// overlaps; whatever is in flight past the exit is dropped unread, a
 /// spawned piece aborted with its task.
@@ -469,7 +469,7 @@ where
     let starts = split_starts(&mask_selection, ranges);
     let tasks = filter_split_tasks(filter, starts, answer);
     let lookahead = available_parallelism().max(2);
-    let mut results = match ScanDriver::for_row_scan(splits) {
+    let mut results = match ScanDriver::for_splits(splits) {
         ScanDriver::Inline => stream::iter(tasks).buffered(lookahead).left_stream(),
         ScanDriver::Spawned => spawned_splits(tasks, lookahead).right_stream(),
     };
@@ -650,7 +650,7 @@ pub(crate) async fn count_matching_rows_capped(
 /// that none cuts a zone a record counts ([`SplitFilter::count_ranges`]).
 /// Up to [`split_window`] splits are
 /// in flight, spawned onto the runtime's workers from two splits up
-/// ([`ScanDriver::for_filter_evaluation`]), so the evaluations run on as
+/// ([`ScanDriver::for_splits`]), so the evaluations run on as
 /// many cores.
 pub(crate) async fn count_matching_rows(
     file: &NativeStoreFile,
@@ -663,7 +663,7 @@ pub(crate) async fn count_matching_rows(
     let starts = split_starts(&mask_selection, ranges);
     let tasks = filter_split_tasks(&filter, starts, split_count);
     let concurrency = split_window();
-    let mut results = match ScanDriver::for_filter_evaluation(splits) {
+    let mut results = match ScanDriver::for_splits(splits) {
         ScanDriver::Inline => stream::iter(tasks)
             .buffer_unordered(concurrency)
             .left_stream(),

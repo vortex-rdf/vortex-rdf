@@ -173,8 +173,9 @@ override_hook! {
     /// would be.
     ROW_ID_BASE: RowId, row_id_base, RowIdBase;
 
-    /// While alive, this thread's row scans run inline up to `limit` splits
-    /// and spawn above it, in place of the production limit.
+    /// While alive, this thread's split loops, row scans and filter
+    /// evaluations alike, run inline up to `limit` splits and spawn above it,
+    /// in place of the production limit.
     SPLIT_LIMIT: usize, forced_split_limit, ForcedLimit;
 
     /// While alive, this thread's in-memory chunk streams (`quads`,

@@ -1050,8 +1050,8 @@ two splits per worker rather than the single leaf-chunk split the child's own
 layout would make of the run. A stream of the quads runs its splits on the
 runtime's workers and decodes there, except under a file-backed dictionary,
 whose chunks decode two at a time ahead of the consumer
-([file-format.md §8](file-format.md#8-reading-a-file)); a code read polls up
-to 42 splits on its calling task and spawns them past that.
+([file-format.md §8](file-format.md#8-reading-a-file)); a code read spawns
+its splits from two up, as every split loop does.
 
 **Cost.** Locating a run is a handful of binary searches on either backend,
 whatever its width. Reading through the plan is what differs: a copy serves
@@ -1343,9 +1343,9 @@ as they are pulled
 ([`masks_first_split_reads`](../core/src/store/scan/file_reads/masked.rs#L127)): each
 split's future evaluates the filter over the split, then reads the rows its
 mask keeps as `MaskedRead` chooses for that split alone, so a stream stopped
-early has evaluated only the splits it reached. The futures run under the
-row-scan driver: inline up to its split limit, else spawned, four per unit of
-available parallelism in flight. `row_chunks` and `code_chunks` read only
+early has evaluated only the splits it reached. The futures run as every
+split loop's do: spawned from two splits up, four per unit of available
+parallelism in flight, inline for one. `row_chunks` and `code_chunks` read only
 their own columns at the kept rows, each split's read filling the ones the
 filter pins as above; the filter's columns are read to evaluate it.
 
@@ -1804,8 +1804,8 @@ A loop that stops at fewer matches than a zone has rows (8,192: an
 first zone, then pieces four times the one before inside a split, which
 reach whole splits within the first, so matches in the first rows end the
 loop there; a loop that runs to the end evaluates its first split in a few
-pieces rather than one. The loop's splits run inline up to 42 splits and
-are spawned above, as a row scan's are. The window's view carries exact ids
+pieces rather than one. The loop's splits are spawned from two up, as a
+row scan's are, inline for one. The window's view carries exact ids
 and no filter, only the codes the filter's equalities pin, which its reads
 by id fill in rather than read (a point read from 64 rows)
 ([§11](#11-what-the-derived-view-costs-at-read-time)).

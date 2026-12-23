@@ -98,9 +98,9 @@ impl VortexRdfStore {
         }
         match self.streamed_plan::<KeptRows>(base, primary).await? {
             // Each split's mask evaluated as the stream reaches it, under the
-            // row-scan driver.
+            // split driver.
             StreamedPlan::SplitReads(reads) => {
-                let spawn = ScanDriver::for_row_scan(reads.len()) == ScanDriver::Spawned;
+                let spawn = ScanDriver::for_splits(reads.len()) == ScanDriver::Spawned;
                 Ok(self.decoded_split_reads(reads, spawn))
             }
             StreamedPlan::Exact(scope, read) => self.exact_chunks(scope, read).await,
@@ -144,13 +144,13 @@ impl VortexRdfStore {
     /// masks): point by point as one chunk, read inline (a Dictionary view's
     /// straight into its code buffers, as the bindings' code read reads
     /// them), or else one chunk per split with a match
-    /// ([`MaskedRows::split_reads`]). Those split reads are spawned onto the
-    /// tokio runtime whenever there is more than one and a runtime is
-    /// current, whatever the row-scan driver's split limit: the read is
-    /// collected whole, so many splits' reads overlap their decodes, where a
-    /// single split, read inline, spares a spawn's latency. Each chunk
-    /// decodes inside its split's read
-    /// ([`decoded_split_reads`](Self::decoded_split_reads)).
+    /// ([`MaskedRows::split_reads`]). Those split reads run as every split
+    /// loop does ([`ScanDriver::for_splits`]): spawned onto the tokio runtime
+    /// when there is more than one and a runtime is current, so many splits'
+    /// reads overlap their decodes, where a single split, read inline,
+    /// spares a spawn's latency. Each chunk decodes inside its split's
+    /// read ([`decoded_split_reads`](Self::decoded_split_reads)), whichever
+    /// way the splits run.
     async fn masked_chunks<T: ChunkDecode>(&self, masked: &MaskedRows<'_>) -> Result<Chunks<T>> {
         let points = if self.layout.holds_codes() {
             match masked.point_codes().await? {
@@ -169,7 +169,7 @@ impl VortexRdfStore {
         let reads: Vec<_> = (masked.split_reads()?.into_iter())
             .map(|read| read.map_ok(|rows| rows.map(KeptRows::Rows)).boxed())
             .collect();
-        let spawn = reads.len() > 1 && tokio::runtime::Handle::try_current().is_ok();
+        let spawn = ScanDriver::for_splits(reads.len()) == ScanDriver::Spawned;
         Ok(self.decoded_split_reads(reads, spawn))
     }
 
@@ -240,7 +240,7 @@ impl VortexRdfStore {
     /// Vortex's own scan stream keeps, its concurrency per core; with none
     /// there is nothing to spawn onto, and the splits are polled
     /// inline ([`inline_splits`]), as the other file reads run
-    /// ([`ScanDriver::for_row_scan`]). Without a file-backed dictionary the
+    /// ([`ScanDriver::for_splits`]). Without a file-backed dictionary the
     /// decode runs inside the split futures (the scan's map function). Under
     /// a file-backed dictionary every chunk passes on undecoded, its compact
     /// code columns, and decodes as the stream reaches it: with a runtime,

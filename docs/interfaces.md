@@ -142,8 +142,8 @@ Every read is lazy, and a stream's first poll decides how it runs:
 - An in-memory view's reads — `row_chunks`, `code_chunks` — are CPU work on
   the polling task, and need no runtime.
 - A file-backed view reads its rows by id or scans the file's splits, as
-  it decides at that first poll. A read by id, a scan of at most 42 splits
-  ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L65)), and a
+  it decides at that first poll. A read by id, a scan of one split
+  ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L52)), and a
   scan first polled where no tokio runtime is current run inline on the
   polling task. Any other scan spawns its splits
   ([`ScanDriver`](../core/src/store/scan/file_scans.rs#L27)) onto the tokio
