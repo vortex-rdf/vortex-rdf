@@ -1908,7 +1908,7 @@ A set on `p` or `o` that a run or view neither pins nor orders (`o` of a
 subject's run in the quad table or of a predicate's in `index:ref-p`, `p`
 of an object's in `index:ospg` or `index:ref-o`, either over every row)
 can be read from that slot's own index instead of tested at every row
-([`Listing`](../core/src/store/query/located/listed.rs#L51)): a copy whose
+([`Listing`](../core/src/store/query/located/listed/listing.rs#L25)): a copy whose
 key leads with the slot (`index:posg` for `p`, `index:ospg` for `o`), else
 the slot's reference index (`index:ref-p`, `index:ref-o`). Each code's run
 there holds every row with the code in that slot. A copy's run is narrowed
@@ -1979,7 +1979,7 @@ switches to a listing the keep passed up.
 | The keep pass over a filter's splits | [`core/src/store/scan/file_keeps.rs`](../core/src/store/scan/file_keeps.rs) |
 | Typed residual equality loops | [`core/src/store/scan/typed_eq.rs`](../core/src/store/scan/typed_eq.rs) |
 | `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory/mod.rs`](../core/src/store/query/keep/memory/mod.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
-| A set listed from its slot's own index: the listing (`Listing`), a run's and a view's | [`core/src/store/query/located/listed.rs`](../core/src/store/query/located/listed.rs), [`keep/listed.rs`](../core/src/store/query/keep/listed.rs) |
+| A set listed from its slot's own index: the listing (`Listing`), a run's and a view's | [`core/src/store/query/located/listed.rs`](../core/src/store/query/located/listed.rs), [`listed/listing.rs`](../core/src/store/query/located/listed/listing.rs), [`keep/listed.rs`](../core/src/store/query/keep/listed.rs) |
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs) |
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
