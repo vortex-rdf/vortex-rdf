@@ -764,7 +764,7 @@ fn catalogue_quads(products: usize) -> Vec<Quad> {
 /// "feature 03"` and an object keep of `?s feature ?o` searched, an object
 /// keep of a view binding the object answered by its code, and each is tested
 /// row by row once its lookups would not cost less: past 64 codes plus one
-/// per 128 rows searched, or 32 codes plus one per 256 rows located.
+/// per 128 rows, searched or located.
 #[tokio::test]
 async fn keeps_of_a_catalogue_follow_brute_force() {
     let quads = catalogue_quads(3_000);

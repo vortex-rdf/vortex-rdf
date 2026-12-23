@@ -299,8 +299,8 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 /// - a located run declines a set for the general match to look up when the
 ///   lookups cost fewer rows than the run's test of its 8,000 rows: at 1,000
 ///   rows a lookup, 7 subjects do and 8 do not;
-/// - a view locates a set's subjects when, at 256 rows each, they cost no
-///   more than its 8,000 rows and 8,192 more: 64 subjects cost more;
+/// - a view locates a set's subjects when, at 128 rows each, they cost no
+///   more than its 8,000 rows and 8,192 more: 127 subjects cost more;
 /// - a located run lists a set on a slot it does not order from that slot's
 ///   own index when the codes, at 64 rows of the test each, and the rows
 ///   they list, at 2 each, cost fewer than the rows a count tests: of
@@ -344,11 +344,11 @@ pub(super) const CASES: [Case; 26] = [
     )
     .gap_rows(7_999),
     case(
-        "?p?? s-set of 64; indexed views: passed, locating its subjects costs more",
+        "?p?? s-set of 127; indexed views: passed, locating its subjects costs more",
         Shape::Features,
         S,
-        Products(spread(3, 64, 31)),
-        256,
+        Products(spread(3, 127, 15)),
+        508,
     ),
     case(
         "?p?? p-set of its own predicate",
