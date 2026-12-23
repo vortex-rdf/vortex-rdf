@@ -428,11 +428,11 @@ impl FileServePlan {
     /// under every layout but a file-backed dictionary's: there the chunks
     /// leave their tasks as codes and decode two at a time ahead of the
     /// consumer (`scan_chunks`). A code read drives the splits as
-    /// `ScanDriver::for_row_scan` says: inline on its calling task up to
-    /// `MAX_INLINE_SPLITS`, spawned past that, as a wide run's are on 22 or
-    /// more workers. No filter rides along a located run: its range is
-    /// exactly the constrained rows (the same fact `size` and the point reads
-    /// rely on).
+    /// `ScanDriver::for_splits` says: spawned onto the runtime from two
+    /// splits up, so a wide run's reads spread over the workers, and inline
+    /// for one. No filter rides along a located run: its range is exactly
+    /// the constrained rows (the same fact `size` and the point reads rely
+    /// on).
     pub(crate) fn read(&self) -> Result<PlanRead> {
         let Some(span) = self.span() else {
             return Ok(PlanRead::Scan(self.filtered_scan()?));

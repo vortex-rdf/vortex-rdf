@@ -1,7 +1,7 @@
 //! The compares a residual's walk runs over a part of its selection: the
-//! base's typed fast path or mask scan ([`compared`]), an index
-//! component's on its column's encoding ([`component_compared`]), and the
-//! mask of a pattern's equalities over a struct's rows ([`mask_for`]).
+//! base's typed fast path or mask scan, spread when wide ([`compared`]), an
+//! index component's on its column's encoding ([`component_compared`]), and
+//! the mask of a pattern's equalities over a struct's rows ([`mask_for`]).
 
 use vortex_array::arrays::constant::ConstantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -18,6 +18,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{bool_array_to_mask, into_struct_array, unsigned_value};
+use crate::store::scan::spread::spread_mask;
 use crate::store::scan::typed_eq::typed_residual_ids_reading;
 use crate::store::schema::RowId;
 use crate::store::view::selection::{RowSelection, SelectedRows};
@@ -71,8 +72,7 @@ fn compared_unobserved(
                 RowSelection::Ids(ids)
             }
             None => {
-                let mask = mask_for(&selection.apply(table.rows)?, eqs)?;
-                let narrowed = selection.refine(&bool_array_to_mask(mask)?);
+                let narrowed = mask_scanned(table.rows, selection, eqs)?;
                 debug::step!(t, "[match_pattern] In-memory narrowed by mask scan");
                 narrowed
             }
@@ -160,4 +160,19 @@ pub(crate) fn mask_for(array: &ArrayRef, eqs: &[(&'static str, Scalar)]) -> Resu
         // a non-empty constraint set, so the fold always starts.
         None => ConstantArray::new(Scalar::from(true), struct_arr.len()).into_array(),
     })
+}
+
+/// The rows of `selection` (of the base `rows`) where every equality of
+/// `eqs` holds, by the mask scan: [`mask_for`] over the selected rows, a
+/// wide selection's morsels masked apart on several threads
+/// ([`spread_mask`]) and the masks joined before the selection is refined.
+fn mask_scanned(
+    rows: &ArrayRef,
+    selection: RowSelection,
+    eqs: &[(&'static str, Scalar)],
+) -> Result<RowSelection> {
+    let mask = spread_mask(&selection, rows.len(), eqs.len(), |part| {
+        bool_array_to_mask(mask_for(&part.apply(rows)?, eqs)?)
+    })?;
+    Ok(selection.refine(&mask))
 }

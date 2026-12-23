@@ -141,11 +141,12 @@ async fn a_probe_window_searches_every_code_where_its_rows_may_not_be_first() {
                 .map(|r| r[0]),
         );
         // The last two objects, beside subjects (no object's code): too many
-        // codes to search, so a pass answers it.
+        // codes to search (102 cost more than a pass over the view's 2,857
+        // rows), so a pass answers it.
         let padded = Keep::set(
             [objects[5], objects[6]]
                 .into_iter()
-                .chain(subject_codes(&want).into_iter().take(30)),
+                .chain(subject_codes(&want).into_iter().take(100)),
         );
         let apart = Keep::set([objects[1], objects[4]]);
         let between = Keep::set([objects[2], objects[4]]);
