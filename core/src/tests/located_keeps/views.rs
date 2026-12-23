@@ -828,3 +828,109 @@ async fn a_waiting_subject_keep_the_run_declines_keeps_the_pass() {
         }
     }
 }
+
+/// `(? sub ?)`'s probe over the 20,000-node tree by reference, kept to the
+/// eight parents' 40 children, through `run_probe`, which asks no located
+/// run: its view leaves the keep waiting, none of the run's 19,999 ids
+/// read, for its read to list the set through the pattern's located run,
+/// as the view's keep does (`the_listed_keep_view_benches_list`). Read
+/// whole, as `run_probe_keep_listed` in `benches/benchmark.rs` reads it, it
+/// lists the 40 rows, in base order; windowed to 16 of them, it walks the
+/// run to the window's last row; neither reads an id.
+#[tokio::test]
+async fn a_by_reference_runs_probe_lists_its_set_through_its_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let keep = parents(store).await;
+        let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
+        let probe =
+            Probe::from(CodePattern::new(None, Some(sub), None, None)).keep(QuadColumn::O, keep);
+        let rec = Recorder::start();
+        let view = store.run_probe(&probe).await.unwrap();
+        assert_eq!(
+            (ids_read(&rec), rec.count(&Event::KeepPending)),
+            (0, 1),
+            "{residency}: the keep waits, no id read"
+        );
+        assert_eq!(row_list(&view).await, want, "{residency}: base order");
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(40)),
+            1,
+            "{residency}: listed through the run"
+        );
+        assert_eq!(ids_read(&rec), 0, "{residency}: no id read");
+        drop(rec);
+        let rec = Recorder::start();
+        let windowed = probe.clone().window(0, Some(16));
+        let window = store.run_probe(&windowed).await.unwrap();
+        assert_eq!(row_list(&window).await, want[..16], "{residency}: window");
+        assert_eq!(
+            rec.count(&Event::PendingKeepsLocated(16)),
+            1,
+            "{residency}: the window walked the run"
+        );
+        assert_eq!(ids_read(&rec), 0, "{residency}: the window read no id");
+    }
+}
+
+/// The same probe where its located run declines the keep (a run longer
+/// than one read row by row, the gap forced to 1,000 rows): `probe_codes`,
+/// `probe_code_chunks` and `count_probe` read it through the general match,
+/// which passes over the run's ids, the run asked once, not again for the
+/// match's keep.
+#[tokio::test]
+async fn a_declined_probes_general_match_asks_its_run_once() {
+    use crate::store::test_hooks::ForcedGapRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _gap = ForcedGapRows::set(1_000);
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let keep = parents(store).await;
+        let want = kept_sub_rows(store, sub, &[(QuadColumn::O, keep.clone())]).await;
+        let probe =
+            Probe::from(CodePattern::new(None, Some(sub), None, None)).keep(QuadColumn::O, keep);
+        let rec = Recorder::start();
+        assert_eq!(probe_rows(store, &probe).await, want, "{residency}: rows");
+        assert_eq!(
+            rec.count(&Event::LocatedKeepDeclined),
+            1,
+            "{residency}: the run asked once"
+        );
+        drop(rec);
+        let rec = Recorder::start();
+        assert_eq!(
+            chunked_rows(store, &probe, 16).await,
+            want,
+            "{residency}: chunks"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepDeclined),
+            1,
+            "{residency}: the chunks' run asked once"
+        );
+        drop(rec);
+        let rec = Recorder::start();
+        assert_eq!(
+            store.count_probe(&probe).await.unwrap(),
+            40,
+            "{residency}: count"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepDeclined),
+            1,
+            "{residency}: the count's run asked once"
+        );
+    }
+}

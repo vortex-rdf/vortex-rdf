@@ -40,11 +40,27 @@ fn keep_quads() -> Vec<Quad> {
         .collect()
 }
 
-/// A probe's rows as the general match answers them: its view's gathered
-/// code rows, in no particular order.
+/// A probe's rows as the general match answers them, worked out apart
+/// from every read path: the store's rows its bound codes and its keeps
+/// admit, in no particular order. A probe of codes, unwindowed.
 async fn general_rows(store: &VortexRdfStore, probe: &Probe) -> BTreeSet<[TermCode; 4]> {
-    row_list(&store.run_probe(probe).await.unwrap())
-        .await
+    let pattern = probe.code_pattern().expect("a probe of codes");
+    assert!(
+        probe.offset == 0 && probe.limit.is_none(),
+        "an unwindowed probe"
+    );
+    let bound = [
+        (QuadColumn::S, pattern.subject),
+        (QuadColumn::P, pattern.predicate),
+        (QuadColumn::O, pattern.object),
+        (QuadColumn::G, pattern.graph),
+    ];
+    let mut keeps: Vec<(QuadColumn, Keep)> = bound
+        .into_iter()
+        .filter_map(|(column, code)| Some((column, Keep::set([code?]))))
+        .collect();
+    keeps.extend(probe.keeps.iter().cloned());
+    admitted(&row_list(store).await, &keeps)
         .into_iter()
         .collect()
 }

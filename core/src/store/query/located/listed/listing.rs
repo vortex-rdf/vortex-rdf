@@ -143,7 +143,10 @@ impl Listing {
     /// and then [`narrowed`](Self::narrowed), and the rows they list between
     /// them, `weigh(searched, listed)` asked after each search with the
     /// codes searched so far and the rows their runs list: `false` ends the
-    /// listing. `None` where it ends, or a file chunk declines a search.
+    /// listing. A code repeated, in a set built as `Keep::Set` directly, is
+    /// searched once and counted with its repeats, so `searched` counts the
+    /// codes as given, as the weighing's code count does. `None` where it
+    /// ends, or a file chunk declines a search.
     pub(super) async fn searched_runs(
         &self,
         mut weigh: impl FnMut(usize, u64) -> bool,
@@ -154,9 +157,10 @@ impl Listing {
         // them to (a reference run's, which the run checks by id) is searched
         // in each code's run alone.
         let narrows = !self.narrowing.is_empty() || self.span.is_some() && self.ascending;
-        // A set built as `Keep::Set` directly may repeat a code: searched once.
-        let distinct = self.codes.chunk_by(|a, b| a == b).map(|same| same[0]);
-        for (searched, code) in (1..).zip(distinct) {
+        let mut searched = 0;
+        for same in self.codes.chunk_by(|a, b| a == b) {
+            let code = same[0];
+            searched += same.len();
             if self.reference {
                 observe!(ReferenceSearched { slot: self.slot });
             }

@@ -87,13 +87,21 @@ pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
 /// Rows a decode reads per selected row, at most, for a piece to be decoded
 /// and compared rather than have its selected rows read through the column's
 /// probe: a row read so costs as much as decoding many rows, so ids sparser
-/// than this are cheaper read in place. Rechecked once the probed rows were
-/// read in one batched read, over predicate-bound probes of BSBM-10K with
-/// by-reference indexes and with none: at 8 rows a selected row, its subject
-/// keeps, over run-end pieces, took 15 to 44% less time, but its keeps on
-/// the objects of `dc:publisher` without an index, over bit-packed pieces,
-/// 6 to 15% more.
+/// than this are cheaper read in place. A run-end piece has its own cut-off
+/// ([`RUN_END_DECODE_ROWS_PER_ID`]). Rechecked once the probed rows were read
+/// in one batched read: at 8 rows a selected row, BSBM-10K's predicate-bound
+/// keeps on the objects of `dc:publisher` without an index, over bit-packed
+/// pieces, took 6 to 15% more time.
 pub(crate) const KEEP_DECODE_ROWS_PER_ID: usize = 16;
+
+/// [`KEEP_DECODE_ROWS_PER_ID`] for a run-end piece: the probe's batched read
+/// finds the selected rows' runs among the ends of the span's runs, where a
+/// decode writes out every row of the span. At 8 rows a selected row, the
+/// one cut-off below 16 measured, BSBM-10K's predicate-bound subject keeps
+/// with by-reference indexes, over run-end pieces, took 16% less time in all
+/// and up to 53% less a read, though more instructions (16% more for one): a
+/// decode's time goes to the rows it writes.
+pub(crate) const RUN_END_DECODE_ROWS_PER_ID: usize = 8;
 
 /// Decoded rows of an in-memory pass that cost one probe read, the unit its
 /// searches are weighed in (`searches_cost_less`): a pass over more than
@@ -130,7 +138,11 @@ pub(super) const DECODED_PASS_FIXED_READS: usize = 384;
 /// whatever the column's length. On a BSBM-shaped base of 3.37 M rows, a
 /// subject cost 0.29 to 0.33 µs searched so, where a pass over the 209,207
 /// rows of a predicate's id list cost 0.61 to 0.71 ms: 5 to 7 probe reads at
-/// the pass's [`DECODED_ROWS_PER_READ`] rows a read.
+/// the pass's [`DECODED_ROWS_PER_READ`] rows a read. Measured while run-end
+/// pieces were decoded down to one selected row in 16: probed now below one
+/// in [`RUN_END_DECODE_ROWS_PER_ID`], such a pass over a run-end column costs
+/// less, so near the break-even a search may be picked where the pass is now
+/// faster.
 pub(super) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
 
 // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
@@ -200,3 +212,19 @@ pub(super) const VIEW_LISTED_CODE_ROWS: u64 = 256;
 /// rows each lie between the two, listed faster on some stores and passed
 /// on others. Always passing took 4.4 to 5.2 times as long.
 pub(super) const VIEW_LISTED_ROW_ROWS: u64 = 12;
+
+/// What an unserved view's pass costs before its first row, over what its
+/// listing does, in rows of the pass: the keep's test and zone checks
+/// built, against the listing's index looked up. On subject, subject and
+/// graph, and graph views of 4 to 16,000 rows in a store of 264,000
+/// (copies and references, built in memory and read into memory from
+/// file), the pass cost 2.7 to 4.0 µs over 8 rows and 1.3 to 1.5 ns a row
+/// more, the listing 1.7 to 2.4 µs for its first code. Of the fixed costs
+/// tried, 2,048 lost the least against always taking the faster path, 5.9%
+/// over 2,196 views and sets, where a served pass's 8,192
+/// ([`PASS_FIXED_ROWS`]) lost 9.3%: it listed 30 codes for a view of a few
+/// hundred rows, which lists faster only to 2 to 8. On file, where only
+/// views of more than 4,096 rows list, 2,048 and 8,192 lost alike, and the
+/// views the rates above were measured on take the same paths under
+/// either, within 0.1%.
+pub(super) const VIEW_PASS_FIXED_ROWS: u64 = 2048;
