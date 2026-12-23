@@ -2,8 +2,9 @@
 //! turned into the rows that match. In memory, `typed_eq` holds the typed
 //! residual-equality paths (slice compares over canonical code columns,
 //! encoded-search point reads otherwise, view compares for strings),
-//! `residual` the residual compare that tries them before its mask scan, and
-//! `gather` the gather of a selection's rows. On file, `file_exprs` builds
+//! `residual` the residual compare that tries them before its mask scan,
+//! `spread` the morsels a wide compare of either shares out over the cores,
+//! and `gather` the gather of a selection's rows. On file, `file_exprs` builds
 //! the pushed-down filters, `file_scans` drives row scans and maps a
 //! [`RowSelection`] onto vortex's scan knobs, `file_filter` evaluates a
 //! filter split by split and computes statistics-only pruning envelopes,
@@ -41,6 +42,7 @@ pub(crate) mod pieces;
 #[cfg(feature = "file-io")]
 pub(crate) mod read_plan;
 pub(crate) mod residual;
+pub(crate) mod spread;
 #[cfg(feature = "file-io")]
 pub(crate) mod subject_runs;
 pub(crate) mod typed_eq;

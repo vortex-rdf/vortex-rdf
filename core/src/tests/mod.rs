@@ -52,6 +52,7 @@ mod serialization;
 mod served_pending_keeps;
 mod small_reads;
 mod spill_runs;
+mod spread;
 mod streaming;
 mod unique_quads;
 mod wide_codes;

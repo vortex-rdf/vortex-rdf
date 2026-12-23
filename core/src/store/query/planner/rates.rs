@@ -10,8 +10,11 @@ pub(super) const PASS_FIXED_ROWS: usize = 8192;
 
 /// What one code of a set costs searched in the view's run, in rows of the
 /// pass: a binary search of the run for each of its bounds, through the
-/// copy's probes.
-pub(super) const SEARCHED_CODE_ROWS: usize = 512;
+/// copy's probes. Over sets of 128 to 4,096 codes counted, a code cost 94 to
+/// 164 rows of the pass on BSBM-10K's `index:posg` run of
+/// `bsbm:productFeature` (212,342 rows) and 68 to 90 on a generated store's
+/// run of 31,776, in memory and on file.
+pub(super) const SEARCHED_CODE_ROWS: usize = 128;
 
 /// What one subject costs located in the base, in rows of the pass: binary
 /// searches of the subject-sorted base for it and each column the view pins

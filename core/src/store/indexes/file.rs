@@ -148,7 +148,7 @@ pub(super) async fn resolve_file(
     // scan that a count or a chained match would then pay for.
     let point_read = match &located {
         Some(range) if range.end - range.start <= EAGER_RID_READ_MAX_ROWS => {
-            rid_point_reads(file, &child, range.clone()).await?
+            rid_point_reads(file, &child, range.clone(), probe.rids_ascend).await?
         }
         _ => None,
     };
