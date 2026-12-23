@@ -114,7 +114,7 @@ impl VortexRdfStore {
         let Some(served) = Served::of(&self.quads) else {
             return Ok(None);
         };
-        if let Some(kept) = self
+        if let Some((kept, _)) = self
             .served_keep_without_pass(column, keep, true, usize::MAX)
             .await?
         {
@@ -159,15 +159,17 @@ impl VortexRdfStore {
     /// the index, and a location behind no column pinned past the base's
     /// prefix, find the kept rows in order: they stop once they hold
     /// `reach` (`usize::MAX`: every row), the kept view then holding the
-    /// first rows of the whole keep. `None` where only a pass answers, and
-    /// for a view no plan serves.
+    /// first rows of the whole keep. The kept view comes with whether it
+    /// holds every kept row whatever `reach`: a pinned code's, an empty
+    /// view's, and the pass's that answers where a location gives up. `None`
+    /// where only a pass answers, and for a view no plan serves.
     pub(in crate::store::query) async fn served_keep_without_pass(
         &self,
         column: QuadColumn,
         keep: &Keep,
         locate: bool,
         reach: usize,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<(Self, bool)>> {
         let Some(served) = Served::of(&self.quads) else {
             return Ok(None);
         };
@@ -175,11 +177,12 @@ impl VortexRdfStore {
         let sorted = match keys.role(column) {
             KeyRole::Pinned(code) => {
                 observe!(ServedKeepPinned);
-                return Ok(Some(if keep.admits(code) {
+                let kept = if keep.admits(code) {
                     self.clone()
                 } else {
                     self.empty_view()
-                }));
+                };
+                return Ok(Some((kept, true)));
             }
             KeyRole::Sorted => true,
             KeyRole::Behind => false,
@@ -189,12 +192,14 @@ impl VortexRdfStore {
         }
         let span = served.span().await?;
         if span.len() == 0 {
-            return Ok(Some(self.empty_view()));
+            return Ok(Some((self.empty_view(), true)));
         }
         if sorted {
             if let Some(kept) = served.searched(column, keep, &span, reach).await? {
                 observe!(ServedKeepSearched(kept.len()));
-                return self.served_kept(&served, kept).map(Some);
+                return self
+                    .served_kept(&served, kept)
+                    .map(|kept| Some((kept, false)));
             }
         } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
             && decide(Question::ServedLocate {
@@ -210,12 +215,13 @@ impl VortexRdfStore {
                 .located_subjects(&pins, codes.as_slice(), span.len(), reach)
                 .await?;
             match located {
-                Located::Rows(rows) => return Ok(Some(self.located_view(rows))),
+                Located::Rows(rows) => return Ok(Some((self.located_view(rows), false))),
                 // How many subjects it located depends on the reach; the
                 // pass's rows, read off the base, keep base order for all.
                 Located::GaveUp => {
                     if let Some(passed) = self.served_pass(&served, column, keep).await? {
-                        return passed.served_on_base().await.map(Some);
+                        let kept = passed.served_on_base().await?;
+                        return Ok(Some((kept, true)));
                     }
                 }
                 Located::Declined => {}

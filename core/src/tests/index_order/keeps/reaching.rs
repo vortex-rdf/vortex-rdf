@@ -565,6 +565,30 @@ async fn a_waiting_location_that_declines_keeps_base_order() {
     }
 }
 
+/// How many times the recorded reads weighed locating a served view's
+/// subjects in the base.
+fn locations_weighed(rec: &Recorder) -> usize {
+    rec.count_where(|e| {
+        matches!(
+            e,
+            Event::Planned {
+                question: Question::ServedLocate { .. },
+                ..
+            }
+        )
+    })
+}
+
+/// How many passes over a served view's rows the recorded reads ran.
+fn served_passes(rec: &Recorder) -> usize {
+    rec.count_where(|e| {
+        matches!(
+            e,
+            Event::ServedKeepPass(_) | Event::ServedKeepReached { .. }
+        )
+    })
+}
+
 /// A waiting location that declines when a read runs it passes the view's
 /// rows once: that pass keeps every row, so the view it leaves, read off
 /// the base, is the keeps' run, cached for the view and its clones. A later
@@ -572,25 +596,6 @@ async fn a_waiting_location_that_declines_keeps_base_order() {
 /// passing no row again. In memory and on file.
 #[tokio::test]
 async fn a_declined_waiting_location_passes_once() {
-    fn weighed(rec: &Recorder) -> usize {
-        rec.count_where(|e| {
-            matches!(
-                e,
-                Event::Planned {
-                    question: Question::ServedLocate { .. },
-                    ..
-                }
-            )
-        })
-    }
-    fn passes(rec: &Recorder) -> usize {
-        rec.count_where(|e| {
-            matches!(
-                e,
-                Event::ServedKeepPass(_) | Event::ServedKeepReached { .. }
-            )
-        })
-    }
     let _min = ForcedWaitingLookupMin::set(40);
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
@@ -601,17 +606,56 @@ async fn a_declined_waiting_location_passes_once() {
         let _declines = ForcedLocationDeclines::set(true);
         let rec = Recorder::start();
         let first = kept.window(0, 5).await.unwrap();
-        assert!(weighed(&rec) > 0, "{residency}: the location weighed");
-        assert_eq!(passes(&rec), 1, "{residency}: one pass");
+        assert!(locations_weighed(&rec) > 0, "{residency}: weighed");
+        assert_eq!(served_passes(&rec), 1, "{residency}: one pass");
         let rec = Recorder::start();
         let second = kept.window(5, 5).await.unwrap();
         assert_eq!(kept.size_capped(3).await.unwrap(), 3, "{residency}");
         assert_eq!(kept.size().await.unwrap(), whole.len(), "{residency}");
-        assert_eq!(weighed(&rec), 0, "{residency}: weighed once");
-        assert_eq!(passes(&rec), 0, "{residency}: passed once");
+        assert_eq!(locations_weighed(&rec), 0, "{residency}: weighed once");
+        assert_eq!(served_passes(&rec), 0, "{residency}: passed once");
         assert_eq!(window_rows(&first).await, whole[..5], "{residency}");
         assert_eq!(window_rows(&second).await, whole[5..10], "{residency}");
     }
+}
+
+/// A waiting location that gives up when a read runs it, at the first
+/// subject held in a file chunk whose encoding the probes decline, passes
+/// the view's rows once, as a declined one does: that pass keeps every row,
+/// so the view it leaves, read off the base, is the keeps' run, cached for
+/// the view and its clones. A later window, capped count or count reads
+/// that run, weighing no location and passing no row again.
+#[tokio::test]
+async fn a_waiting_location_that_gives_up_passes_once() {
+    let _min = ForcedWaitingLookupMin::set(40);
+    let (_dir, path) = write_chunked_store(
+        &modular_quads(20_000, 7, 11),
+        5_000,
+        Some(IndexType::SecondaryByCopy),
+        false,
+        Some(Unprobed::LastChunk("s")),
+    )
+    .await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let (p, want) = p2_view(&store).await;
+    let keep = Keep::set(subject_codes(&want).into_iter().step_by(71).take(40));
+    let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+    assert_eq!(whole.len(), 40, "one row a subject");
+    let rec = Recorder::start();
+    let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+    assert_eq!(rec.count(&Event::LookupWaiting), 1, "waits");
+    let rec = Recorder::start();
+    let first = kept.window(25, 10).await.unwrap();
+    assert!(locations_weighed(&rec) > 0, "weighed");
+    assert_eq!(keep_paths(&rec), KeepPaths::passed(want.len()), "gave up");
+    let rec = Recorder::start();
+    let second = kept.window(0, 5).await.unwrap();
+    assert_eq!(kept.size_capped(3).await.unwrap(), 3);
+    assert_eq!(kept.size().await.unwrap(), 40);
+    assert_eq!(locations_weighed(&rec), 0, "weighed once");
+    assert_eq!(served_passes(&rec), 0, "passed once");
+    assert_eq!(window_rows(&first).await, whole[25..35], "in base order");
+    assert_eq!(window_rows(&second).await, whole[..5], "in base order");
 }
 
 /// A served view over a file's base not stamped sorted by subject (the

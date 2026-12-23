@@ -617,9 +617,10 @@ impl VortexRdfStore {
         reach: usize,
     ) -> Result<Option<Self>> {
         if Served::of(&self.quads).is_some() {
-            return self
+            let found = self
                 .served_keep_without_pass(column, keep, first, reach)
-                .await;
+                .await?;
+            return Ok(found.map(|(kept, _)| kept));
         }
         match &self.quads.backend {
             Backend::InMemory(memory) => {
