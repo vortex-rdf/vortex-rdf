@@ -466,7 +466,8 @@ Shared rules:
   path there.
 - **A `{val, rid}` child is ordered by `(val, rid)`**: inside one value's run
   the row ids ascend, so a window over a located run reads only its own rows
-  ([matching.md §15.2](matching.md#152-window-size_capped-exists)).
+  ([matching.md §15.2](matching.md#152-window-size_capped-exists)), and a
+  read of the run takes its row ids as they come, sorting none.
 - **Under `Dictionary`, a reference child also holds `g`**: the graph code of
   the quad its `rid` names, the default graph's code included, zoned with the
   recorded graphs (`vortexrdf.value_counts`) as every graph column is. A
@@ -769,8 +770,10 @@ checks:
 8. The quad table holds each quad once, and a reference index's children are
    in `(val, rid)` order. A reference child may omit `g`; where it holds one
    (under `Dictionary`), its value at each row is the `g` of the quad-table
-   row its `rid` names. Readers count and window by these without checking:
-   a wrong `g` gives a graph-bound by-reference match wrong rows.
+   row its `rid` names. Readers count and window by these, and take a
+   value's row ids in that order, without checking: a wrong `g` gives a
+   graph-bound by-reference match wrong rows, and rids out of order within
+   a value give wrong matches.
 9. On every `g` column (the quad table's and each index child's), each
    zone's `vortexrdf.value_counts` record lists every value the zone holds
    with its rows: values strictly ascending, each count above zero, the

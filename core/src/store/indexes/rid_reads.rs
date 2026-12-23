@@ -3,7 +3,10 @@
 //! chunk probes, and rid-only pushed-down scans (by row range, or under a
 //! term-equality filter). The file resolver ([`resolve_file`](super::file))
 //! and the deferred ids ([`LazyRowIds`](super::LazyRowIds)) read through
-//! them.
+//! them. A reference child's rows of one value hold their rids in order,
+//! as the file writes them (docs/file-format.md §6): a read of a run of
+//! them takes the ids as read, checked only in debug builds; any other
+//! run's are sorted.
 
 use std::ops::Range;
 
@@ -14,7 +17,7 @@ use vortex_buffer::Buffer;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 
 use super::COL_RID;
-use super::row_ids::{check_addressable, sort_unique_ids, sorted_row_ids};
+use super::row_ids::{check_addressable, run_order_row_ids, sort_unique_ids, sorted_row_ids};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
@@ -28,15 +31,17 @@ use crate::store::schema::RowId;
 use crate::store::view::selection::point_sized;
 
 /// The row ids of a located index-child run, read point by point from the
-/// child's rid column through its cached chunk probes and re-sorted into
-/// base row order: the file counterpart of slicing an in-memory rid run.
-/// `Ok(None)` when the rid column's chunks decline (the caller keeps its
-/// scan). Rids are unique by construction, so sorting alone suffices; a row
-/// past what a `usize` holds is refused.
+/// child's rid column through its cached chunk probes, in base row order:
+/// as read where the run's rids ascend (`ascending`: a reference child's
+/// rows of one value), else re-sorted. The file counterpart of slicing an
+/// in-memory rid run. `Ok(None)` when the rid column's chunks decline (the
+/// caller keeps its scan). Rids are unique by construction, so sorting
+/// alone suffices; a row past what a `usize` holds is refused.
 pub(super) async fn rid_point_reads(
     file: &NativeStoreFile,
     child: &ChildReader,
     range: Range<u64>,
+    ascending: bool,
 ) -> Result<Option<Buffer<RowId>>> {
     let Some(chunks) = file.component_column_chunks(child.name, COL_RID) else {
         return Ok(None);
@@ -49,7 +54,12 @@ pub(super) async fn rid_point_reads(
     for id in &mut ids {
         *id = super::base_row(*id);
     }
-    ids.sort_unstable();
+    if ascending {
+        debug_check_ascending(&ids);
+    } else {
+        observe!(RidsSorted(ids.len()));
+        ids.sort_unstable();
+    }
     check_addressable(&ids)?;
     Ok(Some(Buffer::from(ids)))
 }
@@ -76,7 +86,7 @@ pub(crate) async fn scan_index_row_ids(
     let filter = child.bind(&filter)?;
 
     observe!(RidScan);
-    read_scanned_row_ids(child.scan(&[COL_RID])?.with_filter(filter)).await
+    read_scanned_row_ids(child.scan(&[COL_RID])?.with_filter(filter), false).await
 }
 
 /// The row ids of a *located* index-child run (the rows a resolver bounded
@@ -87,14 +97,21 @@ pub(crate) async fn scan_index_row_ids(
 /// The scan carries no filter: the location bounded exactly the rows the
 /// constraints select. A resolver whose location covers only *some* of its
 /// constraints must keep [`scan_index_row_ids`], whose filter tests them all.
-async fn scan_located_row_ids(child: &ChildReader, range: Range<u64>) -> Result<Buffer<RowId>> {
-    read_scanned_row_ids(child.scan(&[COL_RID])?.with_row_range(range)).await
+async fn scan_located_row_ids(
+    child: &ChildReader,
+    range: Range<u64>,
+    ascending: bool,
+) -> Result<Buffer<RowId>> {
+    let scan = child.scan(&[COL_RID])?.with_row_range(range);
+    read_scanned_row_ids(scan, ascending).await
 }
 
 /// The row ids of a located index-child run, or of a window of one, in base
 /// row order: point reads through the rid column's chunk probes for a range
 /// within the point-read cap, else (or when a chunk declines mid-read) a
-/// rid-only scan restricted to the range, with no filter re-tested.
+/// rid-only scan restricted to the range, with no filter re-tested. Taken
+/// as read where the run's rids ascend (`ascending`: a reference child's
+/// rows of one value), else sorted.
 ///
 /// `range` is not empty: an empty run or window reads nothing at all, so its
 /// caller answers it without asking.
@@ -102,6 +119,7 @@ pub(crate) async fn read_located_rids(
     file: &NativeStoreFile,
     child: &ChildReader,
     range: Range<u64>,
+    ascending: bool,
 ) -> Result<Buffer<RowId>> {
     debug_assert!(
         range.start < range.end,
@@ -116,13 +134,13 @@ pub(crate) async fn read_located_rids(
         file.note(FileCounter::LocatedRidPasses, 1);
     }
     if point_sized(range.end - range.start)
-        && let Some(ids) = rid_point_reads(file, child, range.clone()).await?
+        && let Some(ids) = rid_point_reads(file, child, range.clone(), ascending).await?
     {
         return Ok(ids);
     }
     #[cfg(test)]
     file.note(FileCounter::LocatedRidScans, 1);
-    scan_located_row_ids(child, range).await
+    scan_located_row_ids(child, range, ascending).await
 }
 
 /// Rows of their span read, at most, per row of runs read together, for
@@ -141,15 +159,18 @@ const SPAN_ROWS_PER_RUN_ROW: u64 = 16;
 /// the runs hold at least one row per [`SPAN_ROWS_PER_RUN_ROW`] rows of it,
 /// else the runs' rows alone, each leaf found once ([`values_at`]). Where
 /// the rid column has no probes, or a leaf declines its probe for the runs'
-/// rows alone, each run is read as one run's are.
+/// rows alone, each run is read as one run's are. Taken as read where the
+/// rids ascend across the runs (`ascending`: runs of one value of a
+/// reference child), else sorted.
 pub(crate) async fn read_located_runs_rids(
     file: &NativeStoreFile,
     child: &ChildReader,
     runs: &[Range<u64>],
+    ascending: bool,
 ) -> Result<Buffer<RowId>> {
     let (first, last) = match runs {
         [] => return Ok(Buffer::empty()),
-        [run] => return read_located_rids(file, child, run.clone()).await,
+        [run] => return read_located_rids(file, child, run.clone(), ascending).await,
         [first, .., last] => (first, last),
     };
     let rows: u64 = runs.iter().map(|run| run.end - run.start).sum();
@@ -185,9 +206,9 @@ pub(crate) async fn read_located_runs_rids(
     let Some(values) = values else {
         let mut ids = Vec::with_capacity(rows as usize);
         for run in runs {
-            ids.extend_from_slice(&read_located_rids(file, child, run.clone()).await?);
+            ids.extend_from_slice(&read_located_rids(file, child, run.clone(), ascending).await?);
         }
-        sort_unique_ids(&mut ids);
+        into_base_order(&mut ids, ascending);
         check_addressable(&ids)?;
         return Ok(Buffer::from(ids));
     };
@@ -197,15 +218,39 @@ pub(crate) async fn read_located_runs_rids(
         file.note(FileCounter::LocatedRidPasses, 1);
     }
     let mut ids: Vec<RowId> = values.into_iter().map(super::base_row).collect();
-    sort_unique_ids(&mut ids);
+    into_base_order(&mut ids, ascending);
     check_addressable(&ids)?;
     Ok(Buffer::from(ids))
 }
 
+/// `ids`, read off runs of a child's rows in their order, in base row
+/// order: as read where their rids ascend (`ascending`), else sorted
+/// ([`sort_unique_ids`]).
+fn into_base_order(ids: &mut [RowId], ascending: bool) {
+    if ascending {
+        debug_check_ascending(ids);
+    } else {
+        sort_unique_ids(ids);
+    }
+}
+
+/// In debug builds, checks ids a read took as read: a reference child's
+/// rows of one value hold their rids in order, as the file writes them.
+fn debug_check_ascending(ids: &[RowId]) {
+    debug_assert!(
+        ids.is_sorted(),
+        "a reference child's rids ascend within one value"
+    );
+}
+
 /// Run a rid-only scan and decode its row-id column into the ascending,
-/// unique buffer every index resolution answers in. The scan is driven inline
-/// by `file_scans::read_index_row_ids`.
-async fn read_scanned_row_ids(scan: ScanBuilder<ArrayRef>) -> Result<Buffer<RowId>> {
+/// unique buffer every index resolution answers in: in the scan's order,
+/// the child's, where the rids ascend there (`ascending`), else sorted. The
+/// scan is driven inline by `file_scans::read_index_row_ids`.
+async fn read_scanned_row_ids(
+    scan: ScanBuilder<ArrayRef>,
+    ascending: bool,
+) -> Result<Buffer<RowId>> {
     let arr = crate::store::scan::file_scans::read_index_row_ids(scan).await?;
 
     if arr.is_empty() {
@@ -214,7 +259,13 @@ async fn read_scanned_row_ids(scan: ScanBuilder<ArrayRef>) -> Result<Buffer<RowI
 
     let mut ctx = VORTEX_SESSION.create_execution_ctx();
     let struct_arr = arr.execute::<StructArray>(&mut ctx)?;
-    sorted_row_ids(struct_arr.unmasked_field_by_name(COL_RID).cloned()?)
+    let rids = struct_arr.unmasked_field_by_name(COL_RID).cloned()?;
+    if !ascending {
+        return sorted_row_ids(rids);
+    }
+    let ids = run_order_row_ids(rids)?;
+    debug_check_ascending(&ids);
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -241,9 +292,83 @@ mod tests {
             .child_reader("index:ref-p")
             .unwrap()
             .expect("the reference child of the predicate column");
-        let ids = read_located_runs_rids(&file, &child, &[]).await.unwrap();
+        let ids = read_located_runs_rids(&file, &child, &[], true)
+            .await
+            .unwrap();
         assert!(ids.is_empty());
         assert_eq!(file.count(FileCounter::LocatedRidPasses), 0, "nothing read");
+    }
+
+    /// A reference child's rows of one value hold their rids in order, as
+    /// the file writes them (`(val, rid)`), so a read of such a run takes
+    /// them as read and sorts none: one run's, by point reads or by its
+    /// rid-only scan, and runs' read together. Read as a run not taken to
+    /// ascend, the same rows are sorted, into the same ids.
+    #[tokio::test]
+    async fn a_reference_run_takes_its_ids_as_read() {
+        use crate::observe::{Event, Recorder};
+        use crate::store::test_hooks::ForcedPointCap;
+        use crate::{IndexType, LayoutStrategy, VortexRdfStore};
+
+        // 300 quads to each of three predicates: a predicate's run is wider
+        // than the point-read cap, here 64.
+        let _cap = ForcedPointCap::set(64);
+        let quads = crate::tests::modular_quads(900, 3, 7);
+        let (_dir, path) = crate::tests::write_store_file(
+            quads,
+            LayoutStrategy::Dictionary,
+            vec![IndexType::SecondaryByReference],
+        )
+        .await;
+        let p1 = oxrdf::NamedNode::new("http://example.org/p1").unwrap();
+        let run = VortexRdfStore::from_file(&path)
+            .await
+            .unwrap()
+            .debug_reference_index_located_run(Some(&p1), None)
+            .await
+            .unwrap()
+            .expect("a predicate's run of the reference child");
+        assert_eq!(run.end - run.start, 300);
+        let file = crate::tests::open_mapped(&path).await;
+        let child = file
+            .child_reader("index:ref-p")
+            .unwrap()
+            .expect("the reference child of the predicate column");
+        let sorted = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::RidsSorted(_)));
+
+        let rec = Recorder::start();
+        let whole = read_located_rids(&file, &child, run.clone(), true)
+            .await
+            .unwrap();
+        let first = read_located_rids(&file, &child, run.start..run.start + 9, true)
+            .await
+            .unwrap();
+        let runs = [run.start..run.start + 40, run.start + 100..run.start + 220];
+        let together = read_located_runs_rids(&file, &child, &runs, true)
+            .await
+            .unwrap();
+        assert_eq!(sorted(&rec), 0, "a reference run's ids are taken as read");
+        assert_eq!(
+            file.count(FileCounter::LocatedRidScans),
+            1,
+            "the whole run scanned, its first rows point-read"
+        );
+        assert_eq!(whole.len(), 300);
+        assert!(whole.as_slice().is_sorted());
+        assert_eq!(first.as_slice(), &whole[..9]);
+        assert_eq!(
+            together.as_slice(),
+            [&whole[..40], &whole[100..220]].concat()
+        );
+
+        // Read as a run not taken to ascend, the same rows are sorted.
+        let rec = Recorder::start();
+        let resorted = read_located_rids(&file, &child, run.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(resorted, whole);
+        assert_eq!(rec.count(&Event::RidsSorted(300)), 1);
+        assert_eq!(sorted(&rec), 1);
     }
 
     /// Both rid scans, the located run and the pushed-down equality, spawn
@@ -275,7 +400,9 @@ mod tests {
         let mut spawned = Recorder::start();
 
         // The located-run scan: every row of the child.
-        let ids = scan_located_row_ids(&child, 0..rows as u64).await.unwrap();
+        let ids = scan_located_row_ids(&child, 0..rows as u64, false)
+            .await
+            .unwrap();
         assert_eq!(
             spawned.take_count(&Event::SplitSpawned),
             0,
