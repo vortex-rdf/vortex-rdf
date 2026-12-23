@@ -227,7 +227,13 @@ impl LocatedRun {
         // The rows the window's test reads at least, and a read of every
         // row's.
         let (first, every) = (self.first_block(reach), self.first_block(usize::MAX));
-        let RunTable::Reference { rid, quads, table } = &self.table else {
+        let RunTable::Reference {
+            rid,
+            quads,
+            table,
+            span,
+        } = &self.table
+        else {
             return Ok(None);
         };
         for (keep, &(slot, set)) in tested.iter().enumerate() {
@@ -241,7 +247,8 @@ impl LocatedRun {
             if !now && !later {
                 continue;
             }
-            let Some(relisting) = Relisting::of(store, slot, codes, keep_bit(keep)) else {
+            let Some(relisting) = Relisting::of(store, slot, codes, span.clone(), keep_bit(keep))
+            else {
                 continue;
             };
             let listing = &relisting.listing;
@@ -389,8 +396,12 @@ impl LocatedRun {
     async fn relist(&mut self, at: u64) -> Result<bool> {
         let (rows, run) = (self.len(), self.positions());
         let every = self.first_block(usize::MAX);
-        let (RunTable::Reference { rid, quads, table }, Some(relisting)) =
-            (&self.table, &mut self.relisting)
+        let (
+            RunTable::Reference {
+                rid, quads, table, ..
+            },
+            Some(relisting),
+        ) = (&self.table, &mut self.relisting)
         else {
             return Ok(false);
         };
@@ -446,16 +457,18 @@ impl LocatedRun {
 impl Relisting {
     /// The listing of a set of `codes` on `slot`, the keep of bit `keep`
     /// left to test on a reference run: on the run's other reference slot,
-    /// whose index `store` holds. `None` on any other slot.
+    /// whose index `store` holds, within the quad-table rows a subject range
+    /// cut the run to, its `span`. `None` on any other slot.
     fn of(
         store: &VortexRdfStore,
         slot: usize,
         codes: &Buffer<TermCode>,
+        span: Option<Range<u64>>,
         keep: u32,
     ) -> Option<Self> {
         // The kept slot's own reference index, the other one: the run's key
         // is bound.
-        let listing = Listing::by_reference(&Tables::of(store)?, slot, codes)?;
+        let listing = Listing::by_reference(&Tables::of(store)?, slot, codes, span)?;
         Some(Self {
             listing,
             keep,

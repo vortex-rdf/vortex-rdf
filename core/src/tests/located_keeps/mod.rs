@@ -1,14 +1,15 @@
 //! A probe's keeps on the located run of its pattern: a keep on a slot the
 //! pattern binds keeps the run or nothing, by the bound code alone; one on
-//! the slot the run sorts narrows it by binary search; a set on the other
-//! reference slot of a reference run is read from its codes' own runs in
-//! that slot's index, where they cost less than the test (`listed`); any
-//! other is tested on the run's rows, unless the general match looks a set
-//! up for less, or the run is longer than one read row by row, where the
-//! general match takes the probe; a term probe with keeps reads the run its
-//! codes would; and every probe with keeps answers the rows and count the
-//! general match answers for it, in every residency and under every index
-//! set.
+//! the slot the run sorts narrows it by binary search, and a subject range
+//! on another run, over a quad table sorted by subject, is searched there
+//! (`subject_range`); a set on the other reference slot of a reference run
+//! is read from its codes' own runs in that slot's index, where they cost
+//! less than the test (`listed`); any other is tested on the run's rows,
+//! unless the general match looks a set up for less, or the run is longer
+//! than one read row by row, where the general match takes the probe; a
+//! term probe with keeps reads the run its codes would; and every probe
+//! with keeps answers the rows and count the general match answers for it,
+//! in every residency and under every index set.
 
 use std::collections::BTreeSet;
 
@@ -21,6 +22,7 @@ use crate::{CodePattern, Keep, Probe, QuadColumn};
 mod gap;
 mod listed;
 mod other_order;
+mod subject_range;
 mod views;
 
 /// 480 quads `s{i % 40} p{i % 3} "o{i % 7}"` in graph `(i / 40) % 4` (the
@@ -453,6 +455,24 @@ async fn code_of(store: &VortexRdfStore, spelling: &str) -> TermCode {
     dict.encode(spelling).await.unwrap().expect(spelling)
 }
 
+/// `pattern`'s probe with `keeps`.
+fn kept(pattern: CodePattern, keeps: &[(QuadColumn, Keep)]) -> Probe {
+    keeps
+        .iter()
+        .fold(Probe::from(pattern), |probe, (column, keep)| {
+            probe.keep(*column, keep.clone())
+        })
+}
+
+/// The rows of `pattern`'s unkept probe that `keeps` admit, in their order.
+async fn brute(
+    store: &VortexRdfStore,
+    pattern: CodePattern,
+    keeps: &[(QuadColumn, Keep)],
+) -> Vec<[TermCode; 4]> {
+    admitted(&probe_rows(store, &Probe::from(pattern)).await, keeps)
+}
+
 /// A probe's rows and count, against the general match's, and that the
 /// located run answered both (`located`) or declined both for the general
 /// match.
@@ -494,10 +514,12 @@ async fn assert_located_or_declined(
 /// tested, in the reference index's `ref-p` run (in the quad table's order,
 /// sorted by `s`, where a subject is searched) and in the copy index's
 /// `posg` run (sorted by `o`, where a subject is located, 39 for less than
-/// the general match's pass over its view). A range of subjects is tested
-/// on the `posg` run, which the general match does not look up, and
-/// declines the `ref-p` run; an object set of one code is searched whole on
-/// the `posg` run and tested on the `ref-p` run.
+/// the general match's pass over its view). A range of subjects declines
+/// neither run: it is tested on the `posg` run, which the general match
+/// does not look up, too short to move to the quad table's rows of it, and
+/// the `ref-p` run is cut to the positions listing those rows; an object
+/// set of one code is searched whole on the `posg` run and tested on the
+/// `ref-p` run.
 #[tokio::test]
 async fn keeps_the_general_match_looks_up_decline_the_run() {
     use crate::store::test_hooks::ForcedLookupTestRows;
@@ -512,7 +534,6 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
         vec![IndexType::SecondaryByCopy],
         vec![IndexType::SecondaryByReference],
     ] {
-        let reference = indexes == [IndexType::SecondaryByReference];
         let indexed = !indexes.is_empty();
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
         for (residency, store) in &stores {
@@ -541,7 +562,7 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
                 let between = Keep::range(subjects[1]..subjects[39]);
                 cases.push((predicate, (QuadColumn::S, some), false));
                 cases.push((predicate, (QuadColumn::S, every), true));
-                cases.push((predicate, (QuadColumn::S, between), !reference));
+                cases.push((predicate, (QuadColumn::S, between), true));
                 cases.push((predicate, (QuadColumn::O, Keep::set([o])), true));
             }
             for (pattern, keep, located) in cases {

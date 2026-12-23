@@ -82,6 +82,25 @@ pub(super) const LOCATED_TEST_ROWS: u64 = 64;
 /// the general match's on file, but a 64-row window half of it.
 pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
 
+/// What one row of the quad table sorted by subject costs checked, in rows
+/// of a located run's test: a copy index's run moved to a subject range's
+/// rows there reads the quad table's column of each slot its pattern binds
+/// over them, against the run reading its subjects at each row. Over runs
+/// of 1,000 to 64,000 rows of a store of 4.6 million quads, by copy, in
+/// memory and on file, counted or read, a row moved to cost 0.5 to 4.8 ns,
+/// by how the predicate column runs there, and a row of the run's test 0.9
+/// to 1.9 ns: on the costliest column, a range of a fifth of the run's rows
+/// took as long as the test. At 6 rows a row and [`MOVED_RUN_FIXED_ROWS`]
+/// more, no measured range that moves takes longer than the test.
+pub(super) const BASE_ROW_TEST_ROWS: u64 = 6;
+
+/// What moving a run costs beyond its range's rows, in rows of its test:
+/// the quad table's two searches of the range and the run set up again over
+/// its rows. On runs of 1,000 rows, a move to 18 to 25 rows took 1.7 to 2.0
+/// µs, against 2.3 to 2.5 for the run's test, whose rows cost about 1 ns
+/// each: the move's own cost exceeds the test's by about 400 of them.
+pub(super) const MOVED_RUN_FIXED_ROWS: u64 = 512;
+
 // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
 /// Rows a decode reads per selected row, at most, for a piece to be decoded

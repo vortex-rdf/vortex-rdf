@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use super::{Declined, Pick, Question, RunLookup, decide};
+use super::{Declined, Pick, Question, RunLookup, decide, moves_to_some_base};
 
 /// A search takes up to 64 codes plus one per 128 rows of the view, as
 /// does a location its subjects.
@@ -121,6 +121,29 @@ fn checks_read_first_halve_the_rows_tested() {
     assert_eq!(run(128), Pick::Lookup);
     // 130 leave 64, no more.
     assert_eq!(run(130), Pick::Pass);
+}
+
+/// A copy index's run moves to a subject range's rows of the quad table
+/// while they cost, at 6 rows of its test each and 512 more, less than the
+/// run's test: a run of 8,000 rows moves to 1,247 of them, not 1,248, and a
+/// run of 512 rows to none.
+#[test]
+fn a_run_moves_to_base_rows_costing_less_than_its_test() {
+    let moves = |base_rows, rows| decide(Question::RunToBase { base_rows, rows }).is_lookup();
+    assert!(moves(1_247, 8_000));
+    assert!(!moves(1_248, 8_000));
+    assert!(moves(0, 513));
+    assert!(!moves(0, 512));
+    assert!(!moves(u64::MAX, u64::MAX));
+}
+
+/// A run of 513 rows moves to some subject range's rows of the quad table,
+/// an empty range's, and one of 512 rows to none.
+#[test]
+fn a_run_of_512_rows_moves_to_no_base_rows() {
+    assert!(moves_to_some_base(513));
+    assert!(!moves_to_some_base(512));
+    assert!(!moves_to_some_base(0));
 }
 
 /// A lookup price forced on the thread prices the run's test of the

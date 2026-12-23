@@ -4,7 +4,9 @@
 //! with a [`Pick`]. Each question is priced by its own rule, at rates
 //! measured for that choice alone ([`rates`]). The code that asks keeps its
 //! own checks of whether a question applies, in the order it makes them,
-//! and asks again where its facts change.
+//! and asks again where its facts change. One question's facts cost a
+//! search to find, which [`moves_to_some_base`] spares a run no answer would
+//! move.
 //!
 //! Three other choices of how a read goes are made where they apply, not
 //! here: whether a probe's located run applies at all, the caps up to which
@@ -20,10 +22,10 @@ mod view_listing_tests;
 use crate::observe::observe;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
-    CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ, GAP_VIEW_ROWS_PER_TEST_ROW,
-    LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS,
-    PASS_FIXED_ROWS, PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS,
-    SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
+    BASE_ROW_TEST_ROWS, CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ,
+    GAP_VIEW_ROWS_PER_TEST_ROW, LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS,
+    LOCATED_TEST_ROWS, MOVED_RUN_FIXED_ROWS, PASS_FIXED_ROWS, PROBED_PASS_FIXED_READS,
+    PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
 };
 #[cfg(feature = "file-io")]
 use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
@@ -111,6 +113,12 @@ pub(crate) enum Question {
         checked: u64,
         rows: u64,
     },
+    /// Whether a copy index's located run of `rows` rows, left to test a
+    /// subject range, moves to the range's `base_rows` rows of the quad table
+    /// sorted by subject, checked there at the columns its pattern binds
+    /// (`query/located/keep.rs`). `Lookup` moves, `Pass` tests the range on
+    /// the run. Priced by [`moves_to_base`].
+    RunToBase { base_rows: u64, rows: u64 },
     /// Whether a keep on the column that orders a window of `window_rows`
     /// rows of the sorted base, a column of `column_rows` rows, is searched
     /// in that window rather than left to what `declined` does over the
@@ -191,6 +199,7 @@ impl Question {
             Self::ServedSearch { .. } => "ServedSearch",
             Self::ServedLocate { .. } => "ServedLocate",
             Self::LocatedRowsRead { .. } => "LocatedRowsRead",
+            Self::RunToBase { .. } => "RunToBase",
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
             Self::MemorySearch { .. } => "MemorySearch",
@@ -228,6 +237,7 @@ pub(crate) fn decide(question: Question) -> Pick {
             checked,
             rows,
         } => run_declines(lookups, lookup, copy, view_rows, checked, rows),
+        Question::RunToBase { base_rows, rows } => moves_to_base(base_rows, rows),
         Question::MemorySearch {
             codes,
             window_rows,
@@ -324,6 +334,28 @@ fn run_declines(
     let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
     (!copy || cheaper_than_pass(lookups, per_pass, view))
         && lookups_cost_less(lookups, per_lookup, tested)
+}
+
+/// Whether checking a subject range's `base_rows` rows of the quad table,
+/// at [`BASE_ROW_TEST_ROWS`] rows of a located run's test each and
+/// [`MOVED_RUN_FIXED_ROWS`] more, costs less than the run's test of its
+/// `rows` rows. A keep the run searched that the moved rows test instead
+/// (a range, or a set of one code, on the slot the run sorts) is not
+/// counted: its test adds about a row of the run's test to each row moved,
+/// so a move costs at most about 7/6 of staying.
+fn moves_to_base(base_rows: u64, rows: u64) -> bool {
+    base_rows
+        .saturating_mul(BASE_ROW_TEST_ROWS)
+        .saturating_add(MOVED_RUN_FIXED_ROWS)
+        < rows
+}
+
+/// Whether a copy index's located run of `rows` rows moves to any subject
+/// range's rows of the quad table: whether it would to none of them, which
+/// cost least ([`Question::RunToBase`]). The run's range is searched for in
+/// the quad table, and the question asked, only where this holds.
+pub(crate) fn moves_to_some_base(rows: u64) -> bool {
+    moves_to_base(0, rows)
 }
 
 // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────

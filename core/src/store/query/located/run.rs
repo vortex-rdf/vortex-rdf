@@ -65,11 +65,16 @@ pub(super) enum RunTable {
     Sorted { columns: Columns, table: StoreTable },
     /// A reference child: `rid` lists, ascending, the quad-table row at each
     /// position, which the quad table's `(s, p, o, g)` columns (`quads`,
-    /// whether or not it is sorted) read.
+    /// whether or not it is sorted) read. `span` is the quad table's rows a
+    /// subject range cut the run to, where one did, which hold the ids left:
+    /// a set listed from the run's other reference index is cut to them too
+    /// (`located/listed.rs`), as that index's rows of a code outside them,
+    /// though they hold the run's own code, are none of the run's.
     Reference {
         rid: Column,
         quads: Columns,
         table: StoreTable,
+        span: Option<Range<u64>>,
     },
     /// The quad-table rows a set keep's codes list in that slot's own index
     /// (`located/listed.rs`): `ids` lists them, ascending, one a position,

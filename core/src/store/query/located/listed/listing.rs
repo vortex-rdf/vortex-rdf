@@ -95,7 +95,7 @@ impl Listing {
                 covered: pin_bits(pins),
             });
         }
-        let mut listing = Self::by_reference(tables, slot, codes)?;
+        let mut listing = Self::by_reference(tables, slot, codes, span)?;
         let index = REFERENCES.iter().position(|&(_, key)| key == slot)?;
         if let Some(code) = pins[GRAPH_SLOT]
             && let Some(graph) = tables.reference_graph(index)
@@ -103,19 +103,20 @@ impl Listing {
             listing.checked.push((graph.clone(), code));
             listing.covered |= 1 << GRAPH_SLOT;
         }
-        listing.span = span;
         listing.covered |= span_pins.unwrap_or(0) & pin_bits(pins);
         Some(listing)
     }
 
     /// The listing of a set of `codes` on `slot` from the slot's reference
-    /// index alone, checking no pin: a reference run's set, on its other
-    /// reference slot, which the run checks by id. `None` for a slot with
-    /// no reference index, or a base without one.
+    /// index alone, checking no pin, within `span`'s quad-table rows: a
+    /// reference run's set, on its other reference slot, which the run
+    /// checks by id, within the rows a subject range cut the run to. `None`
+    /// for a slot with no reference index, or a base without one.
     pub(super) fn by_reference(
         tables: &Tables<'_>,
         slot: usize,
         codes: &Buffer<TermCode>,
+        span: Option<Range<u64>>,
     ) -> Option<Self> {
         let index = REFERENCES.iter().position(|&(_, key)| key == slot)?;
         let [val, rid] = tables.reference(index)?;
@@ -127,7 +128,7 @@ impl Listing {
             reference: true,
             rid: rid.clone(),
             checked: Vec::new(),
-            span: None,
+            span,
             ascending: true,
             covered: 0,
         })
@@ -154,8 +155,8 @@ impl Listing {
         let mut runs = Vec::with_capacity(self.codes.len());
         let mut listed = 0;
         // A set with no bound slot to narrow its runs to and no span to cut
-        // them to (a reference run's, which the run checks by id) is searched
-        // in each code's run alone.
+        // them to (an uncut reference run's, which the run checks by id) is
+        // searched in each code's run alone.
         let narrows = !self.narrowing.is_empty() || self.span.is_some() && self.ascending;
         let mut searched = 0;
         for same in self.codes.chunk_by(|a, b| a == b) {

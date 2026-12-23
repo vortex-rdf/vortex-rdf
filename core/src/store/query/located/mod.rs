@@ -59,8 +59,10 @@ pub fn locate_enabled() -> bool {
 /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)): no
 /// keep on a bound slot, which its code decides, nor a set on `p` or `o`,
 /// which the run may list from that slot's own index
-/// ([`LocatedRun::keep`]); a reference run searches no slot. Decided
-/// before the pattern's codes or its run are looked up.
+/// ([`LocatedRun::keep`]). A reference run searches only a subject range
+/// over a base sorted by subject, which a view's keep finds in the base at
+/// once rather than leave waiting (`query/keep/mod.rs`). Decided before the
+/// pattern's codes or its run are looked up.
 pub(in crate::store::query) fn every_row_tested(
     bound: [bool; 4],
     keeps: &[(QuadColumn, &Keep)],
