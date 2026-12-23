@@ -110,7 +110,7 @@ pub(crate) async fn kept_file_rows(
     let starts = split_starts(&mask_selection, ranges);
     #[cfg(test)]
     file.note(FileCounter::ColumnStreams, tests.len());
-    let spawn = ScanDriver::for_filter_evaluation(starts.len()) == ScanDriver::Spawned;
+    let spawn = ScanDriver::for_splits(starts.len()) == ScanDriver::Spawned;
     // A split's zones are classed by each tested column's zone checks as
     // the driver takes the split: with a filter, its rows in the zones they
     // rule out are cleared, and a split left with none is dropped unspawned.

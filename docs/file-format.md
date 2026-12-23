@@ -321,7 +321,7 @@ What the store reads from this structure:
   whose record is otherwise is read as recording none
   ([`decode_states`](../core/src/zone_stats/zone_map.rs#L499));
 - the **chunk leaves** of the `u64` code and row-id columns as *chunk probes*
-  ([`ColumnChunks`](../encoded-search/src/layout.rs)): a leaf's segment is
+  ([`ColumnChunks`](../encoded-search/src/layout/mod.rs)): a leaf's segment is
   fetched and its array rebuilt in the wire encoding — not decompressed — and
   then binary-searched or point-read in place. A column the writer
   dictionary-encoded at the layout level is probed through its codes leaves,
@@ -466,7 +466,8 @@ Shared rules:
   path there.
 - **A `{val, rid}` child is ordered by `(val, rid)`**: inside one value's run
   the row ids ascend, so a window over a located run reads only its own rows
-  ([matching.md §15.2](matching.md#152-window-size_capped-exists)).
+  ([matching.md §15.2](matching.md#152-window-size_capped-exists)), and a
+  read of the run takes its row ids as they come, sorting none.
 - **Under `Dictionary`, a reference child also holds `g`**: the graph code of
   the quad its `rid` names, the default graph's code included, zoned with the
   recorded graphs (`vortexrdf.value_counts`) as every graph column is. A
@@ -664,8 +665,8 @@ takes from their leaves for sparse ids
 A row scan — the reads that
 materialize a view's rows: serialization and the `from_file_in_memory` load,
 and `code_columns_gathered` where the reads by id decline — filters and decodes
-per split: one of at most [`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L65)
-(42) splits runs inline, a larger one is spawned across the runtime's workers.
+per split: one of a single split ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L52))
+runs inline, one of two or more is spawned across the runtime's workers.
 Without a Tokio runtime these scans run inline. A one-shot read under a
 pending filter of code equalities over columns with chunk probes evaluates
 the filter's masks first instead, split by split under the same rule, each
@@ -769,8 +770,10 @@ checks:
 8. The quad table holds each quad once, and a reference index's children are
    in `(val, rid)` order. A reference child may omit `g`; where it holds one
    (under `Dictionary`), its value at each row is the `g` of the quad-table
-   row its `rid` names. Readers count and window by these without checking:
-   a wrong `g` gives a graph-bound by-reference match wrong rows.
+   row its `rid` names. Readers count and window by these, and take a
+   value's row ids in that order, without checking: a wrong `g` gives a
+   graph-bound by-reference match wrong rows, and rids out of order within
+   a value give wrong matches.
 9. On every `g` column (the quad table's and each index child's), each
    zone's `vortexrdf.value_counts` record lists every value the zone holds
    with its rows: values strictly ascending, each count above zero, the
@@ -817,7 +820,7 @@ open rather than being read around.
 | `POINT_IDS_PER_SPLIT` | 16 ids — exact ids at most this many per split they touch are read point by point, where a take through the chunk probes pays a fixed cost per leaf ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L34) |
 | `TAKE_ROWS` | 16 rows — exact ids at most one per this many rows of their splits are taken at their rows rather than scanned | [`read_plan.rs`](../core/src/store/scan/read_plan.rs#L29) |
 | `PIN_POINT_MIN_ROWS` | 64 rows — a point read of rows that passed a filter of code equalities (the rows its masks keep, the ids a window resolved it into) leaves out the columns the filter pins, as a take or a projection always does, only from this many rows ([matching.md §11](matching.md#11-what-the-derived-view-costs-at-read-time)) | [`file_exprs.rs`](../core/src/store/scan/file_exprs.rs#L101) |
-| `MAX_INLINE_SPLITS` | 42 splits — a row scan of at most this many runs inline, a larger one is spawned ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs#L65) |
+| `MAX_INLINE_SPLITS` | 1 split — a split loop (a row scan, a filter's evaluation) of this many runs inline, a larger one is spawned ([§8](#8-reading-a-file)) | [`file_scans.rs`](../core/src/store/scan/file_scans.rs#L52) |
 | `DEFAULT_CHUNK_ROWS` | 100,000 rows per builder chunk: an emitted chunk's size, an index child chunk's size (a producer batch size; the writer re-blocks at 8,192) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L52) |
 | `DEFAULT_RUN_ROWS` | 1,048,576 entries per out-of-core spill run: quads per quad run, entries per index-family run (whose `u32` row offsets this bounds) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L60) |
 | `DEFAULT_FAN_IN` | 128 runs — the most spill runs one out-of-core merge reads at once; a build of more pre-merges its oldest until 128 remain ([serialization.md §6](serialization.md#6-pipeline-b--sorted-out-of-core)) | [`builders/mod.rs`](../core/src/store/builders/mod.rs#L68) |
@@ -837,7 +840,7 @@ open rather than being read around.
 | Term dictionary: storage, FSST windows, zone-mapped window bounds, file-backed reads | [`core/src/store/layouts/dictionary/storage/mod.rs`](../core/src/store/layouts/dictionary/storage/mod.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs), [`handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`file_backed/mod.rs`](../core/src/store/layouts/dictionary/file_backed/mod.rs), [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs), [`held.rs`](../core/src/store/layouts/dictionary/file_backed/held.rs), [`open.rs`](../core/src/store/layouts/dictionary/file_backed/open.rs) |
 | Index children: schemas, sort orders, registry, adoption | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |
 | Per-predicate counts: counting, the `stats:predicates` child, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
-| Chunk probes over wire-encoded leaves | [`encoded-search/src/layout.rs`](../encoded-search/src/layout.rs), [`lib.rs`](../encoded-search/src/lib.rs) |
+| Chunk probes over wire-encoded leaves | [`encoded-search/src/layout/mod.rs`](../encoded-search/src/layout/mod.rs), [`bounds.rs`](../encoded-search/src/layout/bounds.rs), [`reads.rs`](../encoded-search/src/layout/reads.rs), [`leaves.rs`](../encoded-search/src/layout/leaves.rs), [`lib.rs`](../encoded-search/src/lib.rs) |
 | Locating and point-reading index runs on file | [`core/src/store/indexes/file.rs`](../core/src/store/indexes/file.rs), [`rid_reads.rs`](../core/src/store/indexes/rid_reads.rs), [`scan/gather.rs`](../core/src/store/scan/gather.rs) |
 | In-memory forms: compressed-resident columns, probes, view state | [`core/src/store/resident.rs`](../core/src/store/resident.rs), [`probes.rs`](../core/src/store/probes.rs), [`view/mod.rs`](../core/src/store/view/mod.rs) |
 | Session: registered encodings and zone aggregates | [`core/src/session.rs`](../core/src/session.rs) |

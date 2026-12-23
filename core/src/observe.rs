@@ -97,6 +97,9 @@ pub(crate) enum Event {
     /// A pending selection's ids sorted into base order, this many: a
     /// `LazyRowIds` filling its sorted cache.
     IdsSorted(usize),
+    /// Row ids read off an index sorted into base row order, this many:
+    /// `sort_unique_ids`'s, or a point read's of a run not taken to ascend.
+    RidsSorted(usize),
     /// A typed residual's or a component's probe bound a column: `cached`
     /// when the store's own probe answered.
     ProbeBound { cached: bool },
@@ -122,6 +125,8 @@ pub(crate) enum Event {
     ResidualDeferred,
     /// A piece of a pending residual compared, of this many rows.
     ResidualPiece(usize),
+    /// An in-memory compare spread over this many morsels.
+    CompareSpread(usize),
     /// A chained match merged into one match of both patterns.
     ChainMerged,
     /// A file index child's row ids scanned.

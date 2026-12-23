@@ -173,8 +173,9 @@ override_hook! {
     /// would be.
     ROW_ID_BASE: RowId, row_id_base, RowIdBase;
 
-    /// While alive, this thread's row scans run inline up to `limit` splits
-    /// and spawn above it, in place of the production limit.
+    /// While alive, this thread's split loops, row scans and filter
+    /// evaluations alike, run inline up to `limit` splits and spawn above it,
+    /// in place of the production limit.
     SPLIT_LIMIT: usize, forced_split_limit, ForcedLimit;
 
     /// While alive, this thread's in-memory chunk streams (`quads`,
@@ -205,6 +206,16 @@ override_hook! {
     /// zone (`true`) or row by row (`false`), whatever `VORTEX_RDF_ZONES`
     /// says.
     ZONES: bool, forced_zones, ForcedZones;
+
+    /// While alive, this thread's in-memory compares cut a selection into
+    /// morsels of `.0` rows in place of
+    /// [`MORSEL_ROWS`](crate::store::scan::spread::MORSEL_ROWS) and share
+    /// them with up to `.1` helper threads of their own, not the process's
+    /// budget's: as many as their morsels past the first leave work for,
+    /// and [`MAX_HELPERS`](crate::store::scan::spread::MAX_HELPERS) at most.
+    /// A fixture of a few thousand rows spreads over them whatever else the
+    /// test process runs.
+    SPREAD: (usize, usize), forced_spread, ForcedSpread;
 
     /// While alive, this thread's store writes record the graph columns'
     /// `vortexrdf.value_counts` (`true`) or leave the statistic out
