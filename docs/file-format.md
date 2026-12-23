@@ -217,7 +217,11 @@ each property partition, counted over quads. A view whose match binds a
 predicate reports them as the distinct counts of its `s` and `o` columns
 ([interfaces.md §3](interfaces.md#3-what-a-view-promises-before-it-is-read)),
 which a join planner reads to tell a key that repeats from one that does
-not. The child holds one row per predicate the quads hold, in code order:
+not. A match of the whole store binding only the predicate, its graph
+free or every quad's, holds every quad with it: where no index answers the
+match, its row count is the predicate's quads, which its statistics report
+exactly and its count returns without a read. The child holds one row per
+predicate the quads hold, in code order:
 
 | Column | Holds |
 |---|---|
@@ -232,12 +236,14 @@ version 1 ([`PREDICATE_COUNTS_VERSION`](../core/src/io/container/mod.rs#L66)),
 `required: false` and `sorted: true`, each column a `u64`. A reader that
 does not know the child skips it, as vortex-rdf 0.16 and earlier do, and a
 file without it, as every file they wrote, opens with no counts: its views
-report no distinct counts. This version classifies the child by its
+report no distinct counts, and a predicate's quads are counted by reading
+them. This version classifies the child by its
 implementation slug, whatever its name, and reads the first such child whole
 at every open ([§8](#8-reading-a-file)), so a view's statistics need no
 read. It skips the child, as if absent, when it cannot trust it:
 
-- its version is above 1: the counts only inform statistics, so a newer
+- its version is above 1: a store without counts reads and counts every
+  view as one with them does, reading what they would spare, so a newer
   layout is read around rather than refused, unless its writer marked it
   `required`, which fails the open as any required component this version
   cannot interpret does;
@@ -790,8 +796,10 @@ checks:
    know) and holds, for each predicate code the quad table holds, that
    predicate's exact quads, distinct subjects and distinct objects.
    Readers check its shape, its codes' order, each count's range and that
-   its quads sum to the table's rows; the rest they trust, so a wrong count
-   misleads a query planner's estimates, never a match.
+   its quads sum to the table's rows; the rest they trust: a wrong count
+   misleads a query planner's estimates and can be the count, and the
+   statistics' exact rows, of a match no index answers binding only its
+   predicate over every quad, but never changes the quads a read returns.
 
 Anything a reader cannot interpret and that is marked `required` fails the
 open rather than being read around.

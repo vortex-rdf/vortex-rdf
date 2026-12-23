@@ -4,6 +4,8 @@
 //! window start from.
 
 use crate::error::Result;
+use crate::store::layouts::QuadPattern;
+use crate::store::predicate_counts::HeldPredicate;
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_filter;
 use crate::store::view::selection::ViewSelection;
@@ -11,9 +13,13 @@ use crate::store::{QuadsSource, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The number of quads this view holds: the rows the selection and a
-    /// pending file filter cover. The masks a window kept of its filter
-    /// answer when the view holds them; with no filter pending, the
-    /// selection's count without I/O
+    /// pending file filter cover. A view holding every quad with a predicate
+    /// (a match binding only it over every row, its graph free or every base
+    /// quad's) that matched with a compare or filter left to run is counted
+    /// by the store's counts of it, read or not, as are its statistics'
+    /// ([`view_statistics`](Self::view_statistics)). The masks a window kept
+    /// of its filter answer when the view holds them; with no filter pending,
+    /// the selection's count without I/O
     /// ([`selection_count`](QuadsSource::selection_count)) does: a pending
     /// residual's or a checked run's by their zones, never materializing
     /// their ids. A pending file filter is counted by the plan serving the
@@ -32,7 +38,7 @@ impl VortexRdfStore {
         if self.has_pending_keeps() {
             return Box::pin(self.resolved().await?.size()).await;
         }
-        if let Some(rows) = self.quads.evaluated_len() {
+        if let Some(rows) = self.counted_rows().or_else(|| self.quads.evaluated_len()) {
             return Ok(rows);
         }
         if !self.quads.has_filter()
@@ -59,14 +65,16 @@ impl VortexRdfStore {
     /// one pass over its rows in base order that stops once `limit` are kept
     /// (a cap of every row, `usize::MAX`, runs them over every row instead,
     /// once for the view and its clones, and counts their run, as does any
-    /// count once a read has run them). Otherwise a window's kept masks
-    /// answer first; a pending file filter is counted by the plan serving
-    /// the view, where one does ([`FileServePlan::count_capped`]: a run its
-    /// residual terms filter, in the growing pieces of its keys' run, in run
-    /// order, stopping at the piece that meets the cap, no row id read), else
-    /// its splits are counted in file order, a zone its size or its recorded
-    /// graphs count taken unread, stopping at the first that reaches the
-    /// cap; a selection that counts only as far as its limit
+    /// count once a read has run them). Otherwise the store's predicate
+    /// counts answer first where they count the view, as in
+    /// [`size`](Self::size), then a window's kept masks; a pending file filter
+    /// is counted by the plan serving the view, where one does
+    /// ([`FileServePlan::count_capped`]: a run its residual terms filter, in
+    /// the growing pieces of its keys' run, in run order, stopping at the
+    /// piece that meets the cap, no row id read), else its splits are counted
+    /// in file order, a zone its size or its recorded graphs count taken
+    /// unread, stopping at the first that reaches the cap; a selection that
+    /// counts only as far as its limit
     /// ([`ViewSelection::count_capped`]: an in-memory residual compare not
     /// yet run, which walks its zones, or without zone classes its pieces, in
     /// base row order, or a checked run) stops at the first that does; any
@@ -82,7 +90,7 @@ impl VortexRdfStore {
         if let Some(counted) = self.pending_count_capped(limit).await? {
             return Ok(counted);
         }
-        if let Some(rows) = self.quads.evaluated_len() {
+        if let Some(rows) = self.counted_rows().or_else(|| self.quads.evaluated_len()) {
             return Ok(rows.min(limit));
         }
         if !self.quads.has_filter()
@@ -110,6 +118,24 @@ impl VortexRdfStore {
     /// keeps waiting on the view are tested only until they keep a row.
     pub async fn exists(&self) -> Result<bool> {
         Ok(self.size_capped(1).await? > 0)
+    }
+
+    /// The rows of this view by the store's counts, when they count it.
+    fn counted_rows(&self) -> Option<usize> {
+        self.predicate_counts.and_then(HeldPredicate::counted_rows)
+    }
+
+    /// Whether the store's counts of the predicate `pattern` binds count this
+    /// view, `pattern`'s match over every base row: the pattern binds nothing
+    /// else, so the view holds every quad with the predicate, and the match
+    /// left a compare or filter to run, which a count would otherwise run
+    /// (over the zones the statistics leave, on file). An index's run counts
+    /// a match it answers, which leaves neither, and so do rows compared as
+    /// they matched.
+    pub(crate) fn counted_by_predicate(&self, pattern: QuadPattern<'_>) -> bool {
+        let rows_to_test =
+            matches!(self.quads.selection, ViewSelection::Residual(_)) || self.quads.has_filter();
+        pattern.binds_predicate_alone() && rows_to_test
     }
 }
 

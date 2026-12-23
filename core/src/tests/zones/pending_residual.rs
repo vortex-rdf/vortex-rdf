@@ -13,6 +13,7 @@
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::store::test_hooks::ForcedZones;
+use crate::tests::predicate_counts::counts_rows;
 
 /// The rows of each piece of a pending residual `rec` saw compared since its
 /// last take, in order.
@@ -61,22 +62,23 @@ fn probe(p: Option<&str>, o: Option<&str>) -> Probe {
 /// rows: an ASK stops after the first piece, a count of more rows than it
 /// holds after the next one, four times as large, and a count that finds
 /// too few compares every piece to the end; each answer is the full
-/// compare's.
+/// compare's. A predicate bound alone compares nothing, its count the
+/// store's counts' ([`a_predicates_count_compares_nothing`]).
 #[tokio::test]
 async fn a_count_compares_only_the_pieces_its_limit_needs() {
     // The pieces' route: zones off.
     let _zones = ForcedZones::set(false);
     let (_dir, stores) = residual_stores().await;
-    // `p0` matches every third row: 2,731 in the first piece, 13,654 in the
-    // first two.
-    let first = FIRST_PIECE_ROWS.div_ceil(3);
-    let two = (5 * FIRST_PIECE_ROWS).div_ceil(3);
-    let p0 = probe(Some("p0"), None);
+    // `"o7"` matches every fiftieth row from row 7: 164 in the first piece,
+    // 820 in the first two.
+    let first = (FIRST_PIECE_ROWS - 7).div_ceil(50);
+    let two = (5 * FIRST_PIECE_ROWS - 7).div_ceil(50);
+    let o7 = probe(None, Some("o7"));
     for (label, store) in &stores {
         let deferred = Recorder::start();
         let mut compared = Recorder::start();
         let count = |limit: usize| {
-            let probe = p0.clone().window(0, Some(limit));
+            let probe = o7.clone().window(0, Some(limit));
             async move { store.count_probe(&probe).await }
         };
         assert_eq!(count(1).await.unwrap(), 1, "{label}: ASK");
@@ -341,16 +343,17 @@ async fn a_pending_compare_run_to_the_end_keeps_its_matches() {
     use crate::store::IdsNeed;
 
     let (_dir, stores) = residual_stores().await;
-    let p0 = iri("p0");
+    // An object, as a predicate bound alone is counted by the store's counts.
+    let o7 = plain_literal("o7");
     for (label, store) in &stores {
-        let eager = matched_view(store, None, Some(&p0), None, None)
+        let eager = matched_view(store, None, None, Some(&o7), None)
             .await
             .quads_vec()
             .await
             .unwrap();
         let need = IdsNeed::CountOrWindow { reach: 1 };
         let view = store
-            .match_pattern_for(None, Some(&p0), None, None, need)
+            .match_pattern_for(None, None, Some(&o7), None, need)
             .await
             .unwrap();
         assert_eq!(
@@ -381,6 +384,52 @@ async fn a_pending_compare_run_to_the_end_keeps_its_matches() {
             pieces(&mut compared).is_empty(),
             "{label}: the kept matches answer"
         );
+    }
+}
+
+/// Whether `event` is work toward a count ([`counts_rows`]) other than its
+/// match's: the zone checks a match builds once from the zone maps and its
+/// settling by the columns' whole bounds read no row.
+fn compares_rows(event: &Event) -> bool {
+    counts_rows(event)
+        && !matches!(
+            event,
+            Event::ZonesClassed(_) | Event::ResidualSettled { .. }
+        )
+}
+
+/// A count of a predicate bound alone compares nothing, at any limit and
+/// with zones on or off: the store's counts count every quad with it, and
+/// its compare stays pending for its reads.
+#[tokio::test]
+async fn a_predicates_count_compares_nothing() {
+    let (_dir, stores) = residual_stores().await;
+    let p0 = iri("p0");
+    // `p0` holds every third row.
+    let rows = ROWS.div_ceil(3);
+    for zones in [false, true] {
+        let _zones = ForcedZones::set(zones);
+        for (label, store) in &stores {
+            let tag = format!("{label}, zones {zones}");
+            let rec = Recorder::start();
+            for limit in [Some(1), Some(rows / 2), None] {
+                let probe = probe(Some("p0"), None).window(0, limit);
+                assert_eq!(
+                    store.count_probe(&probe).await.unwrap(),
+                    limit.unwrap_or(rows),
+                    "{tag}: a limit of {limit:?}"
+                );
+            }
+            let view = matched_view(store, None, Some(&p0), None, None).await;
+            assert!(view.exists().await.unwrap(), "{tag}: exists");
+            assert_eq!(view.size().await.unwrap(), rows, "{tag}: size");
+            assert_eq!(
+                view.debug_row_ids_materialized(),
+                Some(false),
+                "{tag}: its compare still pending"
+            );
+            assert_eq!(rec.count_where(compares_rows), 0, "{tag}: compared nothing");
+        }
     }
 }
 
@@ -536,8 +585,9 @@ async fn a_located_keep_that_admits_no_row_compares_nothing() {
 
 /// A match's compare not yet run is described as a pending filter is: the
 /// rows it compares bound the count, and the selection is theirs; nothing is
-/// compared to describe it. Once a read compares it, the count is exact and
-/// the selection the matches'.
+/// compared to describe it. A match of a predicate alone over every row holds
+/// every quad with it, which the store's counts count. Once a read compares
+/// it, the count is exact and the selection the matches'.
 #[tokio::test]
 async fn a_pending_compare_is_described_as_a_pending_filter() {
     let (_dir, stores) = residual_stores().await;
@@ -547,19 +597,16 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
         (stats.rows, stats.selection, stats.pending_filter)
     };
     // Each store counted each predicate's rows, built or read back from its
-    // file, which cap a match's.
+    // file: they count a match of the predicate over every row, whose compare
+    // still waits for its reads, and cap a match's over fewer rows.
     let p0_rows = ROWS.div_ceil(3);
     let capped = |rows: usize| rows.min(p0_rows);
     for (label, store) in &stores {
-        let rec = Recorder::start();
+        let mut rec = Recorder::start();
         let view = matched_view(store, None, Some(&p0), None, None).await;
         assert_eq!(
             stats(&view),
-            (
-                RowCountHint::at_most(capped(ROWS)),
-                SelectionKind::All,
-                true
-            ),
+            (RowCountHint::exact(p0_rows), SelectionKind::All, true),
             "{label}"
         );
         let ranged = store
@@ -579,6 +626,10 @@ async fn a_pending_compare_is_described_as_a_pending_filter() {
             "{label}: a window's match"
         );
         assert!(compared_rows(&rec).is_empty(), "{label}: nothing compared");
+        // Its count is its predicate's, no zone classed or row compared.
+        rec.take();
+        assert_eq!(view.size().await.unwrap(), p0_rows, "{label}: counted");
+        assert_eq!(rec.take(), vec![], "{label}: counted unread");
         view.quads_vec().await.unwrap();
         assert_eq!(
             stats(&view),

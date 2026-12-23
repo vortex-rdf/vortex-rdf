@@ -91,7 +91,9 @@ async fn answers(store: &VortexRdfStore, probe: &Probe) -> (usize, Rows) {
 /// answers the count and the rows the compare on one thread does, whichever
 /// compare it is: a lone equality is the mask scan's on every store, two
 /// equalities the typed loop's on a built store (over its code or its
-/// string columns) and the mask scan's on one read from a file.
+/// string columns) and the mask scan's on one read from a file. A count its
+/// statistics count exactly, a predicate's bound alone where the store
+/// counts its predicates, compares nothing: only the read spreads.
 #[tokio::test]
 async fn a_spread_compare_answers_as_one_thread_does() {
     // The compare whole, not zone by zone.
@@ -105,6 +107,12 @@ async fn a_spread_compare_answers_as_one_thread_does() {
             (Some("p0"), Some("o7"), (ROWS - 57).div_ceil(150)),
         ] {
             let probe = probe(p, o);
+            let (p_term, o_term) = (p.map(iri), o.map(plain_literal));
+            let view = matched_view(store, None, p_term.as_ref(), o_term.as_ref(), None).await;
+            let compares = match view.view_statistics().rows.exact {
+                Some(_) => vec![morsels],
+                None => vec![morsels, morsels],
+            };
             let mut rec = Recorder::start();
             let alone = {
                 let _alone = ForcedSpread::set((MORSEL, 0));
@@ -117,8 +125,8 @@ async fn a_spread_compare_answers_as_one_thread_does() {
             };
             assert_eq!(
                 spreads(&mut rec),
-                [morsels, morsels],
-                "{label} {p:?} {o:?}: the count and the read spread"
+                compares,
+                "{label} {p:?} {o:?}: the count and the read spread, where they compare"
             );
             assert_eq!(alone.0, want, "{label} {p:?} {o:?}");
             assert_eq!(spread, alone, "{label} {p:?} {o:?}");
@@ -140,7 +148,8 @@ async fn a_compare_spreads_from_its_gate() {
             false => mask_scan_min_morsels(2),
         };
         for (p, o, gate) in [
-            (Some("p0"), None, mask_scan_min_morsels(1)),
+            // An object alone: a predicate's is counted by the store's counts.
+            (None, Some("o7"), mask_scan_min_morsels(1)),
             (Some("p0"), Some("o7"), two_gate),
         ] {
             let probe = probe(p, o);
