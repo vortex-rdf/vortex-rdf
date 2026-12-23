@@ -630,7 +630,7 @@ chained match, `partitions` of more than one part) compares the whole
 selection once and keeps the matches, shared by every clone of the view, so
 a later read compares nothing. Until then the view's statistics describe
 the compare as a pending filter's: `pending_filter`, the rows it compares
-as the bound
+as the bound, unless the store's predicate counts count the view (below)
 ([interfaces §3](interfaces.md#3-what-a-view-promises-before-it-is-read)).
 
 A count or a window compares only as far as it reaches. Once the matches are
@@ -656,10 +656,20 @@ Without zone classes (zones off, or no zone map for its columns), both compare
 the selection in pieces, in base row order, a zone's rows first and four times
 as many each piece after, and stop at the piece that brings the rows they
 need ([`Classes::Pieces`](../core/src/store/scan/residual/statistics.rs#L135)). The
-bindings' ASK (`count_probe` at a limit of one, where no located run answers
-it) and `LIMIT` (`run_probe` with a limit) go through these: an ASK over a
+bindings' ASK (`count_probe` at a limit of one, where no located run or
+predicate count answers it) and `LIMIT` (`run_probe` with a limit) go
+through these: an ASK over a
 pattern every zone holds compares the first piece, not the store; the first
 piece is above the typed residual's caps, so the mask scan compares it.
+
+A count of a match binding only a predicate over every row, its graph free
+or every base quad's, runs none of this where the store counts its
+predicates (every Dictionary-layout build, and a file that carries the
+counts, [file-format.md §3.2](file-format.md#32-the-predicate-counts)) and
+the match left its compare or filter to run: the view holds every quad
+with the predicate, and the counts are its count, capped or not. A match
+an index answers is counted by its run, and rows compared as they matched
+(fewer than one piece's, in memory) by their compare.
 
 A count without a limit (`size`, through `count_probe` too where no located
 run answers it) counts a compare not yet run zone by zone
@@ -1293,7 +1303,7 @@ a one-shot read, `StreamedPlan` for a stream):
 |---|---|---|
 | `quads()` / `quads_vec()` | decode the plan's run (in memory: slice or point reads, a stream 65,536 rows a chunk; file: point reads ≤ 1,024 rows, else a range scan of the located run (`FileServePlan::read`); a projected+filtered scan of the child only when the run was not located) — the pending ids are never touched | gather the selection from the primaries (in memory a stream 65,536 rows a chunk); on file, read it by id or scan it as `ExactRead` chooses (below) |
 | `shared_quads_vec()` / `shared_quad_chunks()` | as `quads()`, through the plan's shared-term decode twins — under the Dictionary layout one `Arc<str>` per distinct term of a chunk, under the string layouts one per run of rows repeating a term, each read in place, handed to every row that holds it | the same gather or file read, decoded to shared terms |
-| `size()` | in memory a lazy component run knows its width without decoding, and a narrowing of it (a window, or a keep's searched runs) its rows' count without reading their ids; on file a located run's width, or the rows of the runs a narrowing kept, answers outright when no filter applies; a served view's plan counts a run its residual terms filter (a graph left after a free slot) inside its keys' run, its residual columns read by row range and compared, no row id read, the count kept on the plan, and rows a narrowing located answer unread; otherwise the ids materialize (then filter masks are counted if a filter is pending) | selection length — a located reference run left pending answers with its width — or `count_matching_rows` over the filter, a zone its size or its recorded graphs count taken unread ([§7.2](#72-zone-map-pruning)) |
+| `size()` | in memory a lazy component run knows its width without decoding, and a narrowing of it (a window, or a keep's searched runs) its rows' count without reading their ids; on file a located run's width, or the rows of the runs a narrowing kept, answers outright when no filter applies; a served view's plan counts a run its residual terms filter (a graph left after a free slot) inside its keys' run, its residual columns read by row range and compared, no row id read, the count kept on the plan, and rows a narrowing located answer unread; otherwise the ids materialize (then filter masks are counted if a filter is pending) | the store's counts, for a match binding only a predicate over every row that left its compare or filter to run, which then never runs; else selection length — a located reference run left pending answers with its width — or `count_matching_rows` over the filter, a zone its size or its recorded graphs count taken unread ([§7.2](#72-zone-map-pruning)) |
 | `code_columns()` / `code_columns_gathered()` | read the four `u64` code columns straight off the index's own columns, in the index's order as `quads()` reads them: in memory point reads through its probes for kept rows at any count, as on file, and for a run of at most 1,024 rows, else the component sliced to the run and each column decoded whole; on file a run whose ids are still deferred through the plan's scan ([`code_columns`](../core/src/store/indexes/serve/file.rs#L487)) | materialize the selection, then slice/gather the base's buffers — `code_columns_gathered` runs the full read pipeline where the zero-copy path declines (file-backed or non-canonical views), on file read by id or scanned as `ExactRead` chooses, a point read filling the code buffers straight from the chunk probes |
 | `row_chunks()` / `code_chunks()` | the plan's rows in the index's order, the ids never sorted: in memory gathered off the base at the run's ids, one window of ids per chunk, or, over a Dictionary base whose columns stay encoded (read off a file or adopted from bytes), read off the index component, per chunk a window of the run read point by point through its probes while the run is at most 1,024 rows, else a slice of the window, or a window of its kept rows read point by point, as on file; on file the index child's own chunks (the located range, the kept rows' positions, or the filtered scan) cut to the cap, except TypedObject's rows, taken from the base a window of ids at a time | the selection's rows in base row order: sliced or gathered in memory; on file read by id, by a pending filter's masks, or scanned |
 | `nquad_line_chunks()` (the N-Triples/N-Quads export) | as `quads()`, in the index's order, each chunk written as N-Quads lines | as `quads()`, in base row order, each chunk written as N-Quads lines: gathered in memory; on file read by id or scanned as `ExactRead` chooses |
@@ -1720,8 +1730,9 @@ bound on it, known without reading: the base's selected rows (a pending
 run's width; under a pending file filter, the rows it has yet to test),
 which decodes nothing. That is the `rows.upper_bound` of `view_statistics`
 ([interfaces §3](interfaces.md#3-what-a-view-promises-before-it-is-read))
-before a bound predicate's counts cap it: the counts only inform
-statistics, so no window trusts them to leave rows out. A by-reference
+before a bound predicate's counts cap it: the counts answer statistics
+and counts, never which rows a read returns, so no window trusts them to
+leave rows out. A by-reference
 run whose ids the match left pending is cut only by a window shorter than
 the run, or with an offset, and is otherwise left as it is, its ids to the
 first read that needs them. An in-memory residual compare left pending is

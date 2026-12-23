@@ -61,8 +61,8 @@ pub(crate) const PREDICATE_COUNTS_NAME: &str = "stats:predicates";
 pub(crate) const PREDICATE_COUNTS_IMPLEMENTATION: &str = "predicate-counts";
 /// Version of the per-predicate counts child: the one this crate writes and
 /// the newest it reads. A child of a newer version is skipped, not refused
-/// like a newer dictionary or index child: the counts only inform a view's
-/// statistics, which a store without them still reports.
+/// like a newer dictionary or index child: a store without counts reads and
+/// counts every view as one with them does, reading what they would spare.
 pub(crate) const PREDICATE_COUNTS_VERSION: u32 = 1;
 
 #[cfg(feature = "file-io")]

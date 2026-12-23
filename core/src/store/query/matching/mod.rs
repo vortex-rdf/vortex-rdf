@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::ResolvedRowIds;
 use crate::store::layouts::{OwnedQuadPattern, PatternCodes, Prepared, QuadPattern, TermRef};
-use crate::store::predicate_counts::PredicateCounts;
+use crate::store::predicate_counts::{HeldPredicate, PredicateCounts};
 use crate::store::query::served::Served;
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
@@ -141,7 +141,7 @@ impl VortexRdfStore {
         // Boxed, so every other match's future stays its own size.
         if let Some(served) = Served::of(&self.quads).filter(Served::is_narrowed) {
             let chained = Box::pin(self.served_chain(served, pattern, &mut codes)).await?;
-            return Ok(chained.holding_predicate(predicate_counts));
+            return Ok(chained.holding_predicate(predicate_counts, false));
         }
 
         // A graph every base quad is in constrains nothing. Kept, it is a
@@ -183,7 +183,8 @@ impl VortexRdfStore {
         {
             *matches = Some(Arc::new(OwnedQuadPattern::of(pattern)));
         }
-        Ok(matched.holding_predicate(predicate_counts))
+        let counted = every_row && matched.counted_by_predicate(base_pattern);
+        Ok(matched.holding_predicate(predicate_counts, counted))
     }
 
     /// The counts of the predicate `pattern` binds, which every row its
@@ -202,12 +203,11 @@ impl VortexRdfStore {
             .and_then(|code| stats.get(code)))
     }
 
-    /// This view, every row of which holds the predicate `counts` counts,
-    /// when they are known; else the view as it is, whose rows hold the
-    /// predicate its receiver's do.
-    fn holding_predicate(mut self, counts: Option<PredicateCounts>) -> Self {
-        if counts.is_some() {
-            self.predicate_counts = counts;
+    /// This view, its rows holding the predicate `counts` counts, which count
+    /// them if `counted`; the view as it is when `counts` are unknown.
+    fn holding_predicate(mut self, counts: Option<PredicateCounts>, counted: bool) -> Self {
+        if let Some(counts) = counts {
+            self.predicate_counts = Some(HeldPredicate { counts, counted });
         }
         self
     }

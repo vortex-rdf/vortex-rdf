@@ -8,7 +8,7 @@ use crate::error::Result;
 use crate::store::FileBase;
 use crate::store::indexes::copy::CopyFamily;
 use crate::store::indexes::{ComponentIdentity, IndexType};
-use crate::store::predicate_counts::PredicateCounts;
+use crate::store::predicate_counts::HeldPredicate;
 use crate::store::read::count::BaseRows;
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
@@ -26,9 +26,9 @@ pub enum SortOrder {
 }
 
 /// How many rows a view holds: exactly, or at most while a pushed-down file
-/// filter, an in-memory compare or keeps waiting on the view have rows still
-/// to test, or while a file view's index run has row ids unread that its
-/// width cannot count (the run is not located).
+/// filter, an in-memory compare or keeps waiting on the view have rows still to
+/// test that no predicate's counts count, or while a file view's index run has
+/// row ids unread that its width cannot count (the run is not located).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowCountHint {
     /// The row count, when it is known without reading.
@@ -140,15 +140,15 @@ pub struct ViewStatistics {
     /// run and located in the base, which reads off the base
     /// ([`keep`](VortexRdfStore::keep)).
     pub served_component: Option<&'static str>,
-    /// Whether a pushed-down file filter is still to be evaluated, an
-    /// in-memory compare still to run, or keeps wait on the view
-    /// ([`keep`](VortexRdfStore::keep)): then the row count is a bound. Every
-    /// read runs the filter; the compare runs once, on first need, and keeps
-    /// its matches, as the waiting keeps run once for the view and its
-    /// clones, a window or capped count running them only as far as it
-    /// reaches. A filter a window has evaluated over every row, finding it
-    /// cuts none, is not pending: its matches are counted exactly and read
-    /// without running it again.
+    /// Whether a pushed-down file filter is still to be evaluated, an in-memory
+    /// compare still to run, or keeps wait on the view
+    /// ([`keep`](VortexRdfStore::keep)): then the row count is a bound, unless
+    /// the store's predicate counts count it. Every read runs the filter; the
+    /// compare runs once, on first need, and keeps its matches, as the waiting
+    /// keeps run once for the view and its clones, a window or capped count
+    /// running them only as far as it reaches. A filter a window has evaluated
+    /// over every row, finding it cuts none, is not pending: its matches are
+    /// counted exactly and read without running it again.
     pub pending_filter: bool,
     /// Whether the base is read from a file.
     pub file_backed: bool,
@@ -186,14 +186,14 @@ impl VortexRdfStore {
     }
 
     /// What this view promises about its rows before they are read (see
-    /// [`ViewStatistics`]), without I/O: a count that would need a scan is a
-    /// bound, a code range that would need a read is `None`, and an in-memory
-    /// compare left pending is not run, its rows bounding the count, nor are
-    /// keeps waiting on the view ([`keep`](Self::keep)): until a read runs
-    /// them, the rows before them stand for the view's, bounding its count,
-    /// with [`pending_filter`](ViewStatistics::pending_filter) set. A subject
-    /// set waiting to be located in the base already reads off the base, in
-    /// base order, as its run will.
+    /// [`ViewStatistics`]), without I/O: a count that would need a scan or a
+    /// compare is a bound, a code range that would need a read is `None`, and
+    /// an in-memory compare left pending is not run, nor are keeps waiting on
+    /// the view ([`keep`](Self::keep)): until a read runs them, the rows before
+    /// them stand for the view's, bounding its count, with
+    /// [`pending_filter`](ViewStatistics::pending_filter) set. A subject set
+    /// waiting to be located in the base already reads off the base, in base
+    /// order, as its run will.
     pub fn view_statistics(&self) -> ViewStatistics {
         // Keeps waiting on the view that a read has run: their run's rows.
         if let Some(run) = self.resolved_if_run() {
@@ -313,24 +313,26 @@ fn row_count_hint(base: BaseRows, filtered: bool) -> RowCountHint {
     }
 }
 
-/// A view's `rows`, a bound of them capped by the quads with the predicate
-/// every row of the view holds (`counts`'), beside the
-/// [`distinct_counts`](ViewStatistics::distinct_counts) those quads'
-/// subjects and objects set: exact when `rows` is exact and counts every
-/// one of the quads, else at most theirs and the view's rows. Without such a
+/// A view's `rows`, counted by the quads with the predicate every row of the
+/// view holds (`held`'s) when those counts count it, else a bound of
+/// them capped by those quads, beside the
+/// [`distinct_counts`](ViewStatistics::distinct_counts) their subjects and
+/// objects set: exact when `rows` is exact and counts every one of the
+/// quads, else at most theirs and the view's rows. Without such a
 /// predicate, no distinct count is known.
 fn predicate_bounds(
     rows: RowCountHint,
-    counts: Option<PredicateCounts>,
+    held: Option<HeldPredicate>,
 ) -> (RowCountHint, [Option<DistinctCountHint>; 4]) {
-    let Some(counts) = counts else {
+    let Some(HeldPredicate { counts, counted }) = held else {
         return (rows, [None; 4]);
     };
     let count = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
     let predicate_rows = count(counts.rows);
-    let rows = match rows.exact {
-        Some(_) => rows,
-        None => RowCountHint::at_most(rows.upper_bound.min(predicate_rows)),
+    let rows = match (counted, rows.exact) {
+        (true, _) => RowCountHint::exact(predicate_rows),
+        (false, Some(_)) => rows,
+        (false, None) => RowCountHint::at_most(rows.upper_bound.min(predicate_rows)),
     };
     let distinct = |values: u64| match rows.exact == Some(predicate_rows) {
         true => DistinctCountHint::exact(count(values)),

@@ -49,6 +49,15 @@ impl<'a> QuadPattern<'a> {
         self.bound_roles().any(|term| term.code().is_some())
     }
 
+    /// Whether the pattern binds the predicate and nothing else: over every
+    /// base row, it matches every quad with the predicate.
+    pub(crate) fn binds_predicate_alone(&self) -> bool {
+        self.predicate.is_some()
+            && self.subject.is_none()
+            && self.object.is_none()
+            && self.graph.is_none()
+    }
+
     /// Whether any component is still bound, i.e. whether a residual filter
     /// has anything left to do.
     pub(crate) fn any_bound(&self) -> bool {

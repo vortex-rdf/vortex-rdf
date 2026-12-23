@@ -35,6 +35,7 @@ use super::Keep;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
+use crate::store::predicate_counts::HeldPredicate;
 use crate::store::schema::QuadColumn;
 
 /// The keeps waiting on a view, and the view they leave once a read runs
@@ -103,7 +104,8 @@ impl VortexRdfStore {
         }
     }
 
-    /// This view with `waiting` on it, run by none of its reads yet.
+    /// This view with `waiting` on it, run by none of its reads yet: its
+    /// rows, those the keeps leave, hold some of its predicate's quads.
     fn with_waiting(&self, waiting: Waiting) -> Self {
         Self {
             pending_keeps: Some(Arc::new(PendingKeeps {
@@ -111,6 +113,7 @@ impl VortexRdfStore {
                 whole: OnceCell::new(),
                 run_declined: AtomicBool::new(false),
             })),
+            predicate_counts: self.predicate_counts.map(HeldPredicate::narrowed),
             ..self.clone()
         }
     }

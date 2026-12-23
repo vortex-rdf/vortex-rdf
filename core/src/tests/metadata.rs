@@ -283,9 +283,9 @@ async fn test_view_statistics_file_backed() {
         "bounds that would need a read"
     );
     assert_eq!(whole.sort_order, Some(SortOrder::Spog), "a sorted file");
-    // Unindexed, a predicate match pushes a filter down: the predicate's
-    // rows, which the file counted, bound the count, and its code bounds the
-    // column.
+    // Unindexed, a predicate match pushes a filter down, which its reads
+    // run, but it holds every quad with the predicate: their count, which
+    // the file holds, is its own, and its code bounds the column.
     let by_p = matched_view(&store, None, Some(&p1), None, None).await;
     let stats = by_p.view_statistics();
     let p_code = store
@@ -296,11 +296,18 @@ async fn test_view_statistics_file_backed() {
         .unwrap()
         .unwrap();
     assert!(stats.pending_filter);
-    assert_eq!(stats.rows, RowCountHint::at_most(600));
+    assert_eq!(stats.rows, RowCountHint::exact(600));
     assert_eq!(
         stats.code_bounds,
         [None, Some((p_code, p_code)), None, None]
     );
+    // A graph some quads are in leaves some of the predicate's quads, which
+    // only the filter counts: the predicate's 600 bound them.
+    let by_pg = matched_view(&store, None, Some(&p1), None, Some(&iri_graph("g1"))).await;
+    let stats = by_pg.view_statistics();
+    assert!(stats.pending_filter);
+    assert_eq!(stats.rows, RowCountHint::at_most(600));
+    assert_eq!(by_pg.size().await.unwrap(), 200);
 
     // Indexed, the match is served and its count exact.
     let copy = mapped_file(IndexConfig::Copy);
@@ -386,24 +393,19 @@ async fn test_view_statistics_distinct_counts_on_file() {
 /// [`test_view_statistics_distinct_counts_in_memory`].
 async fn assert_distinct_counts(store: &VortexRdfStore, tag: &str) {
     let (p1, o3) = (iri("p1"), plain_literal("o3"));
+    // The match holds every quad with `p1`, whatever answers it: its counts
+    // are its own.
     let predicate = matched_view(store, None, Some(&p1), None, None).await;
     let stats = predicate.view_statistics();
-    let (rows, s, o) = match stats.rows.exact {
-        Some(_) => (
-            RowCountHint::exact(600),
-            DistinctCountHint::exact(600),
-            DistinctCountHint::exact(7),
-        ),
-        None => (
-            RowCountHint::at_most(600),
-            DistinctCountHint::at_most(600),
-            DistinctCountHint::at_most(7),
-        ),
-    };
-    assert_eq!(stats.rows, rows, "{tag} ?s p1 ?o");
+    assert_eq!(stats.rows, RowCountHint::exact(600), "{tag} ?s p1 ?o");
     assert_eq!(
         stats.distinct_counts,
-        [Some(s), None, Some(o), None],
+        [
+            Some(DistinctCountHint::exact(600)),
+            None,
+            Some(DistinctCountHint::exact(7)),
+            None
+        ],
         "{tag} ?s p1 ?o"
     );
 

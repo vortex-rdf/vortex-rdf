@@ -2,10 +2,10 @@
 //! `void:triples`, `void:distinctSubjects` and `void:distinctObjects` per
 //! property partition, counted over quads), exact, counted when a
 //! Dictionary-layout store is built. A view whose matches bind a predicate
-//! reports them as its `s` and `o` distinct counts
+//! reports them as its `s` and `o` distinct counts, for join planners
 //! ([`ViewStatistics::distinct_counts`](crate::ViewStatistics::distinct_counts)),
-//! which a join planner needs to tell a key that repeats from one that does
-//! not. A file carries them in its optional `stats:predicates` child.
+//! and as its rows a match of it alone whose rows are still to be compared
+//! or filtered. A file carries them in its optional `stats:predicates` child.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -218,6 +218,46 @@ impl PredicateStats {
             .iter()
             .all(|c| (1..=c.rows).contains(&c.subjects) && (1..=c.rows).contains(&c.objects));
         Ok((ascending && counted).then_some(Self { codes, counts }))
+    }
+}
+
+/// The predicate every row of a view holds, by its counts: they bound the
+/// view's rows and their distinct subjects and objects, and count them when
+/// the view holds every quad with the predicate, its rows still to be
+/// compared or filtered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeldPredicate {
+    /// The predicate's counts over every quad with it.
+    pub(crate) counts: PredicateCounts,
+    /// Whether the counts count the view's rows: they are every quad with
+    /// the predicate, a match binding it alone over every base row (its
+    /// graph free or every base quad's) that left a compare or filter to
+    /// run. An index's run counts a match it answers, as does a compare run
+    /// as the view matched. A view narrowing one holds some of them.
+    pub(crate) counted: bool,
+}
+
+impl HeldPredicate {
+    /// The view's rows, when the counts count them.
+    pub(crate) fn counted_rows(self) -> Option<usize> {
+        self.counted
+            .then(|| usize::try_from(self.counts.rows).unwrap_or(usize::MAX))
+    }
+
+    /// The predicate as a view narrowing this one's rows holds it: some of
+    /// its quads.
+    pub(crate) fn narrowed(self) -> Self {
+        Self {
+            counted: false,
+            ..self
+        }
+    }
+
+    /// The predicate a view derived from one holding `held` holds: some of
+    /// its quads, or none when the derived view reads every base row, which
+    /// holds every predicate's.
+    pub(crate) fn derived(held: Option<Self>, every_base_row: bool) -> Option<Self> {
+        held.filter(|_| !every_base_row).map(Self::narrowed)
     }
 }
 
