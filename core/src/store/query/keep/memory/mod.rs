@@ -26,7 +26,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::array::{column_is_sorted, into_struct_array};
 use crate::store::probes::StructProbes;
-use crate::store::query::planner::rates::KEEP_DECODE_ROWS_PER_ID;
+use crate::store::query::planner::rates::{KEEP_DECODE_ROWS_PER_ID, RUN_END_DECODE_ROWS_PER_ID};
 use crate::store::query::planner::{Declined, Question, decide};
 use crate::store::resident::cached_code_primitive;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
@@ -490,9 +490,33 @@ const KEEP_POINT_IDS_PER_PIECE: usize = 16;
 /// its first selected row to its last is decoded and compared rather than
 /// have its selected rows read through the probe: more than
 /// [`KEEP_POINT_IDS_PER_PIECE`] selected rows, at least one per
-/// [`KEEP_DECODE_ROWS_PER_ID`] rows of the span.
-fn decodes_piece(selected: usize, span: usize) -> bool {
-    selected > KEEP_POINT_IDS_PER_PIECE && selected.saturating_mul(KEEP_DECODE_ROWS_PER_ID) >= span
+/// `rows_per_id` rows of the span ([`decode_rows_per_id`]).
+fn decodes_piece(selected: usize, span: usize, rows_per_id: usize) -> bool {
+    selected > KEEP_POINT_IDS_PER_PIECE && selected.saturating_mul(rows_per_id) >= span
+}
+
+/// The rows of span per selected row up to which a piece of `chunk` is
+/// decoded ([`decodes_piece`]): [`RUN_END_DECODE_ROWS_PER_ID`] for a
+/// run-end chunk or a window of one, however deep, as a file's run-end
+/// column loads; [`KEEP_DECODE_ROWS_PER_ID`] for any other.
+fn decode_rows_per_id(chunk: &ArrayRef) -> usize {
+    use vortex::encodings::runend::RunEnd;
+    use vortex_array::arrays::Slice;
+    use vortex_array::arrays::slice::SliceSlots;
+
+    // Through every window, as the probe resolves one.
+    let mut leaf = chunk;
+    while let Some(child) = leaf
+        .as_opt::<Slice>()
+        .and_then(|window| window.slots().get(SliceSlots::CHILD)?.as_ref())
+    {
+        leaf = child;
+    }
+    if leaf.is::<RunEnd>() {
+        RUN_END_DECODE_ROWS_PER_ID
+    } else {
+        KEEP_DECODE_ROWS_PER_ID
+    }
 }
 
 /// The rows of `selection` (out of `base_len`) whose code in `column` the
@@ -536,6 +560,7 @@ fn keep_by_pieces(
     let mut next = 0;
     'chunks: for (chunk_start, chunk) in code_chunks(column) {
         let chunk_end = chunk_start + chunk.len();
+        let rows_per_id = decode_rows_per_id(&chunk);
         for start in (chunk_start..chunk_end).step_by(piece_rows) {
             if start >= stretch.end || listed.is_some_and(|ids| next == ids.len()) {
                 break 'chunks;
@@ -553,7 +578,7 @@ fn keep_by_pieces(
             if span.is_empty() {
                 continue;
             }
-            if decodes_piece(rows.selected(), span.len()) {
+            if decodes_piece(rows.selected(), span.len(), rows_per_id) {
                 observe!(KeepPieceDecoded);
                 let codes = chunk
                     .slice(span.start - chunk_start..span.end - chunk_start)?
