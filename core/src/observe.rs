@@ -125,6 +125,8 @@ pub(crate) enum Event {
     ResidualDeferred,
     /// A piece of a pending residual compared, of this many rows.
     ResidualPiece(usize),
+    /// An in-memory compare spread over this many morsels.
+    CompareSpread(usize),
     /// A chained match merged into one match of both patterns.
     ChainMerged,
     /// A file index child's row ids scanned.

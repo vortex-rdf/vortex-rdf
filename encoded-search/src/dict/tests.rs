@@ -1,0 +1,198 @@
+use super::*;
+use crate::bitpacked::{PackedNode, unpacked_by};
+use crate::words::Words;
+
+/// `chunks` FastLanes chunks of values `i % 100`, packed at 7 bits into
+/// `u32` words: 224 words a chunk.
+fn packed_values(chunks: usize) -> Vec<u32> {
+    use fastlanes::BitPacking;
+    let values: Vec<u32> = (0..(chunks * FL_CHUNK) as u32).map(|i| i % 100).collect();
+    let mut words = vec![0u32; chunks * 224];
+    for (chunk, out) in values
+        .as_chunks::<1_024>()
+        .0
+        .iter()
+        .zip(words.as_chunks_mut::<224>().0)
+    {
+        u32::pack::<7, 224>(chunk, out);
+    }
+    words
+}
+
+/// A read whose codes spread over too many values to decode their range
+/// into one buffer (more than [`DICT_TABLE_ROWS`] per row) reads the
+/// dictionary's values a FastLanes chunk at a time: each chunk its codes
+/// touch once, as a whole where many codes land in it and only at its
+/// codes where few do, whatever order the codes come in, for a range of
+/// rows and for rows at positions alike.
+#[test]
+fn wide_reads_take_each_touched_chunk_of_values_once() {
+    const CHUNKS: usize = 40;
+    let words = packed_values(CHUNKS);
+    let values = || {
+        Node::BitPacked(
+            PackedNode::new(Words::U32(&words), 7, 0, CHUNKS * FL_CHUNK, None)
+                .expect("a packed node"),
+        )
+    };
+    // The chunks the codes touch, each with its number of codes: three
+    // with many, two with few.
+    let touched = [(1, 300), (5, 3), (9, 200), (20, 1), (39, 150)];
+    let ascending: Vec<u16> = touched
+        .iter()
+        .flat_map(|&(chunk, hits)| {
+            (0..hits).map(move |k| u16::try_from(chunk * FL_CHUNK + k * FL_CHUNK / hits).unwrap())
+        })
+        .collect();
+    let mut scattered = ascending.clone();
+    scattered.sort_by_key(|&code| {
+        u64::from(code)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29)
+    });
+    let rows = ascending.len();
+    let span = usize::from(ascending[rows - 1] - ascending[0]) + 1;
+    assert!(
+        span > DICT_TABLE_ROWS * rows,
+        "a wide read: {span} values for {rows} rows"
+    );
+    let many = [1, 9, 39];
+    let want_unpacked: usize = touched
+        .iter()
+        .map(|&(chunk, hits)| {
+            if many.contains(&chunk) {
+                FL_CHUNK
+            } else {
+                hits
+            }
+        })
+        .sum();
+    for (order, codes) in [("ascending", &ascending), ("in no order", &scattered)] {
+        let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(codes)), values()));
+        let want: Vec<u64> = codes.iter().map(|&code| u64::from(code % 100)).collect();
+        let mut out = vec![0; rows];
+        let unpacked = unpacked_by(|| dict.read_into(0, &mut out));
+        assert_eq!(out, want, "{order}: read_into");
+        assert_eq!(unpacked, want_unpacked, "{order}: read_into unpacks");
+        let positions: Vec<usize> = (0..rows).collect();
+        let mut out = vec![0; rows];
+        let unpacked = unpacked_by(|| dict.read_indices_into(&positions, 0, &mut out));
+        assert_eq!(out, want, "{order}: read_indices_into");
+        assert_eq!(
+            unpacked, want_unpacked,
+            "{order}: read_indices_into unpacks"
+        );
+    }
+}
+
+/// A read whose codes ascend, in one piece or in a few (a read across a
+/// few runs of a sorted index), decodes only the values each piece's
+/// codes span in each FastLanes chunk of values: thirty values a chunk
+/// here, read at their positions, where unpacking each chunk whole would
+/// take 1,024.
+#[test]
+fn ascending_pieces_read_only_the_values_they_span() {
+    const CHUNKS: usize = 40;
+    let words = packed_values(CHUNKS);
+    let values = || {
+        Node::BitPacked(
+            PackedNode::new(Words::U32(&words), 7, 0, CHUNKS * FL_CHUNK, None)
+                .expect("a packed node"),
+        )
+    };
+    // Three pieces of 300 ascending codes, each over 30 values from the
+    // middle of its own chunk.
+    let piece = |chunk: usize| {
+        (0..300).map(move |k| u16::try_from(chunk * FL_CHUNK + 500 + k / 10).unwrap())
+    };
+    let in_pieces: Vec<u16> = [2, 30, 10].into_iter().flat_map(piece).collect();
+    let mut ascending = in_pieces.clone();
+    ascending.sort_unstable();
+    for (order, codes) in [("ascending", &ascending), ("in three pieces", &in_pieces)] {
+        let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(codes)), values()));
+        let want: Vec<u64> = codes.iter().map(|&code| u64::from(code % 100)).collect();
+        let mut out = vec![0; codes.len()];
+        let unpacked = unpacked_by(|| dict.read_into(0, &mut out));
+        assert_eq!(out, want, "{order}");
+        assert_eq!(unpacked, 3 * 30, "{order}: unpacks");
+    }
+}
+
+#[test]
+fn dict_bounds_through_permuted_values() {
+    // codes [1, 1, 3, 3, 0, 2, 2] over values [5, 1, 7, 2]
+    // -> logical [1, 1, 2, 2, 5, 7, 7] (sorted; values are not)
+    let codes = Node::Primitive(Words::U8(&[1, 1, 3, 3, 0, 2, 2]));
+    let values = Node::Primitive(Words::U32(&[5, 1, 7, 2]));
+    let n = Node::Dict(DictNode::new(codes, values));
+    assert_eq!(n.len(), 7);
+    assert_eq!((n.lower_bound(0), n.upper_bound(0)), (0, 0));
+    assert_eq!((n.lower_bound(1), n.upper_bound(1)), (0, 2));
+    assert_eq!((n.lower_bound(2), n.upper_bound(2)), (2, 4));
+    assert_eq!((n.lower_bound(3), n.upper_bound(3)), (4, 4));
+    assert_eq!((n.lower_bound(5), n.upper_bound(5)), (4, 5));
+    assert_eq!((n.lower_bound(7), n.upper_bound(7)), (5, 7));
+    assert_eq!((n.lower_bound(8), n.upper_bound(8)), (7, 7));
+    assert_eq!(n.value_at(4), 5);
+    assert_eq!(n.value_at(6), 7);
+}
+
+/// A dictionary whose codes are stored as runs is searched run by run,
+/// each run's value read through the dictionary, whole or within a
+/// window: a bisection of the composed values would search the codes'
+/// run ends again at each of its steps. The dictionary's values need not
+/// ascend, only the values the codes name in order.
+#[test]
+fn a_dictionary_over_run_codes_searches_its_runs() {
+    use crate::bitpacked::packed_16;
+    use crate::runend::RunEndNode;
+    // 2,048 runs of three rows, run `r` naming the value `10 * r` in a
+    // dictionary that holds its values out of order: code `c` names
+    // `10 * (7c mod 2,048)`, so run `r` takes the code `1,463r mod 2,048`
+    // (1,463 is 7's inverse mod 2,048).
+    let runs = 2_048u64;
+    let ends: Vec<u32> = (1..=runs as u32).map(|run| 3 * run).collect();
+    let codes: Vec<u64> = (0..runs).map(|run| run * 1_463 % runs).collect();
+    let dictionary: Vec<u64> = (0..runs).map(|code| 10 * (7 * code % runs)).collect();
+    let mut words = Vec::new();
+    let probe = crate::SortedProbe {
+        root: Node::Dict(DictNode::new(
+            Node::RunEnd(RunEndNode::new(
+                Node::BitPacked(packed_16(&ends, &mut words)),
+                Node::Primitive(Words::U64(&codes)),
+                0,
+                3 * runs as usize,
+            )),
+            Node::Primitive(Words::U64(&dictionary)),
+        )),
+    };
+    // A search of the ends reads at most 12 of them (2,048 runs), and
+    // each bound one more.
+    let most = 2 * 12 + 2;
+    let whole = 0..3 * runs as usize;
+    for (window, needle, want) in [
+        (whole.clone(), 5_000, (1_500, 1_503)),
+        (whole.clone(), 5_001, (1_503, 1_503)),
+        (whole.clone(), 20_470, (6_141, 6_144)),
+        (1_000..4_000, 5_000, (1_500, 1_503)),
+        (1_000..4_000, 3_330, (1_000, 1_002)),
+        (1_000..4_000, 0, (1_000, 1_000)),
+        (1_000..4_000, 20_000, (4_000, 4_000)),
+    ] {
+        let reads = unpacked_by(|| {
+            assert_eq!(
+                probe.bounds_in(window.clone(), needle),
+                want,
+                "window {window:?}, needle {needle}"
+            );
+        });
+        assert!(
+            reads <= most,
+            "window {window:?}, needle {needle}: {reads} reads of the ends"
+        );
+        if window == whole {
+            let reads = unpacked_by(|| assert_eq!(probe.bounds(needle), want, "{needle}"));
+            assert!(reads <= most, "needle {needle}: {reads} reads of the ends");
+        }
+    }
+}

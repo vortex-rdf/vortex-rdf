@@ -108,12 +108,12 @@ copy | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost le
 copy | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | file | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
 copy | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths
 copy | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths
-copy | ?p?? o-set of 76; reference: listed for a count | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 76; reference: listed for a count | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 77; reference: tested, listing costs more | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 77; reference: tested, listing costs more | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 77, listing free; reference: listed | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?? o-set of 77, listing free; reference: listed | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
+copy | ?p?? o-set of 76; reference: listed for a count | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 76; reference: listed for a count | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 77; reference: tested, listing costs more | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 77; reference: tested, listing costs more | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 77, listing free; reference: listed | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 77, listing free; reference: listed | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-set of 10 | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-set of 10 | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?po? s-range | memory | all: nothing

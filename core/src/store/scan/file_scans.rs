@@ -32,25 +32,14 @@ pub(crate) enum ScanDriver {
 }
 
 impl ScanDriver {
-    /// The driver for a row scan of `splits` split futures, the one rule
-    /// [`read_all_rows`] and [`stream_rows`] share: inline up to
-    /// [`MAX_INLINE_SPLITS`], spawned above it, and inline whatever the count
-    /// on a thread with no tokio runtime, which has nothing to spawn onto.
-    pub(crate) fn for_row_scan(splits: usize) -> Self {
+    /// The driver for a loop over `splits` split futures, a row scan's or a
+    /// filter's evaluation (a count, a `keep`'s pass): spawned from two
+    /// splits up where a runtime runs, since each split decodes its rows, and
+    /// under a filter compares them, work that keeps a worker busy for longer
+    /// than waking it takes; inline for one split, or on a thread with no
+    /// tokio runtime, which has nothing to spawn onto.
+    pub(crate) fn for_splits(splits: usize) -> Self {
         if splits <= max_inline_splits() || tokio::runtime::Handle::try_current().is_err() {
-            ScanDriver::Inline
-        } else {
-            ScanDriver::Spawned
-        }
-    }
-
-    /// The driver for a filter evaluated over every one of `splits` splits (a
-    /// count, a `keep`'s pass): spawned from two splits up, where a runtime
-    /// runs, since each split's evaluation decodes and compares its rows,
-    /// work that keeps a worker busy for longer than waking it takes; inline
-    /// for one split, or with no runtime.
-    pub(crate) fn for_filter_evaluation(splits: usize) -> Self {
-        if splits < 2 || tokio::runtime::Handle::try_current().is_err() {
             ScanDriver::Inline
         } else {
             ScanDriver::Spawned
@@ -58,11 +47,11 @@ impl ScanDriver {
     }
 }
 
-/// Row scans of up to this many splits run inline: at that size, waking the
-/// workers costs more than the parallel work saves.
-const MAX_INLINE_SPLITS: usize = 42;
+/// The most splits a loop runs inline where a runtime runs: one, which has
+/// no other split to overlap.
+const MAX_INLINE_SPLITS: usize = 1;
 
-/// The limit [`ScanDriver::for_row_scan`] applies: [`MAX_INLINE_SPLITS`], or
+/// The limit [`ScanDriver::for_splits`] applies: [`MAX_INLINE_SPLITS`], or
 /// what a test forced on this thread.
 fn max_inline_splits() -> usize {
     #[cfg(test)]
@@ -73,7 +62,7 @@ fn max_inline_splits() -> usize {
 }
 
 /// Every row a row scan yields, in one in-memory array in the scan's row
-/// order. [`ScanDriver::for_row_scan`] picks the driver from the split count,
+/// order. [`ScanDriver::for_splits`] picks the driver from the split count,
 /// so the splits are planned here: inline, [`collect_scan`] polls the split
 /// futures on the calling task; spawned, [`collect_scan_spawned`] runs them
 /// on the runtime's workers, `scan.concurrency()` splits per core in flight.
@@ -89,7 +78,7 @@ pub(crate) async fn read_all_rows(scan: ScanBuilder<ArrayRef>) -> Result<ArrayRe
 }
 
 /// The rows of a row scan's split futures, in one array in split order,
-/// driven as [`ScanDriver::for_row_scan`] picks for their count: polled on
+/// driven as [`ScanDriver::for_splits`] picks for their count: polled on
 /// the calling task by [`collect_scan`], or spawned by
 /// [`collect_scan_spawned`], `window` of them in flight.
 pub(crate) async fn collect_row_splits<F>(
@@ -100,7 +89,7 @@ pub(crate) async fn collect_row_splits<F>(
 where
     F: Future<Output = VortexResult<Option<ArrayRef>>> + Send + 'static,
 {
-    match ScanDriver::for_row_scan(tasks.len()) {
+    match ScanDriver::for_splits(tasks.len()) {
         ScanDriver::Inline => collect_scan(dtype, tasks).await,
         ScanDriver::Spawned => collect_scan_spawned(dtype, tasks, window).await,
     }
@@ -111,7 +100,7 @@ where
 /// dropped, and a split's error as one error item.
 ///
 /// The splits are planned here, so a planning error is the `Err`; the
-/// driver is [`ScanDriver::for_row_scan`]'s, as for [`read_all_rows`]:
+/// driver is [`ScanDriver::for_splits`]'s, as for [`read_all_rows`]:
 /// [`inline_splits`] polls the split futures as the stream is polled,
 /// [`spawned_splits`] spawns them, `scan.concurrency()` per core in flight.
 pub(crate) fn stream_rows(
@@ -120,7 +109,7 @@ pub(crate) fn stream_rows(
     observe!(RowScan);
     let window = scan.concurrency() * available_parallelism();
     let tasks = scan.build()?;
-    let splits = match ScanDriver::for_row_scan(tasks.len()) {
+    let splits = match ScanDriver::for_splits(tasks.len()) {
         ScanDriver::Inline => inline_splits(tasks).boxed(),
         ScanDriver::Spawned => spawned_splits(tasks, window).boxed(),
     };
@@ -145,7 +134,7 @@ pub(crate) fn split_window() -> usize {
 
 /// `reads` (one future per split, in split order, each the split's rows, as
 /// `R`, or none) streamed as a row scan's splits are ([`stream_rows`]): the
-/// driver is [`ScanDriver::for_row_scan`]'s, [`split_window`] in flight when
+/// driver is [`ScanDriver::for_splits`]'s, [`split_window`] in flight when
 /// spawned. The rows come in split order, the splits that
 /// keep none dropped, a split's error as one error item.
 pub(crate) fn stream_split_reads<F, R>(reads: Vec<F>) -> BoxStream<'static, Result<R>>
@@ -154,7 +143,7 @@ where
     R: Send + 'static,
 {
     let window = split_window();
-    let splits = match ScanDriver::for_row_scan(reads.len()) {
+    let splits = match ScanDriver::for_splits(reads.len()) {
         ScanDriver::Inline => inline_splits(reads).boxed(),
         ScanDriver::Spawned => spawned_splits(reads, window).boxed(),
     };
@@ -407,25 +396,17 @@ mod tests {
         assert_eq!(rows[0], vec![whole[0][12], whole[0][30]]);
     }
 
-    /// A scan of at most [`MAX_INLINE_SPLITS`] splits runs inline and one with
-    /// more is spawned, with no limit forced.
+    /// With no limit forced, a scan of one split runs inline and one of two
+    /// splits is spawned, however few rows they hold: a row scan spreads its
+    /// splits as a filter's evaluation does.
     #[tokio::test]
-    async fn read_all_rows_runs_inline_up_to_the_split_limit() {
-        let limit = MAX_INLINE_SPLITS;
-        let (_dir, file) = crate::tests::mapped_file(limit + 8, vec![]).await;
-        let whole = drive(&file, 0..(limit + 8) as u64, limit + 8, true).await;
-        assert_eq!(whole.driver(), ScanDriver::Inline, "a single split");
-
-        // One row per split.
-        let at = drive(&file, 0..limit as u64, 1, true).await;
-        assert_eq!((at.splits, at.driver()), (limit, ScanDriver::Inline));
-        assert_eq!(at.rows, head(&whole.rows, limit));
-        let over = drive(&file, 0..limit as u64 + 1, 1, true).await;
-        assert_eq!(
-            (over.splits, over.driver()),
-            (limit + 1, ScanDriver::Spawned)
-        );
-        assert_eq!(over.rows, head(&whole.rows, limit + 1));
+    async fn read_all_rows_spawns_from_two_splits() {
+        let (_dir, file) = crate::tests::mapped_file(8, vec![]).await;
+        let whole = drive(&file, 0..8, 8, true).await;
+        assert_eq!((whole.splits, whole.driver()), (1, ScanDriver::Inline));
+        let halves = drive(&file, 0..8, 4, true).await;
+        assert_eq!((halves.splits, halves.driver()), (2, ScanDriver::Spawned));
+        assert_eq!(halves.rows, whole.rows);
     }
 
     /// A scan above the limit reads with no tokio runtime to spawn onto: it

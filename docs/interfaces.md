@@ -142,8 +142,8 @@ Every read is lazy, and a stream's first poll decides how it runs:
 - An in-memory view's reads — `row_chunks`, `code_chunks` — are CPU work on
   the polling task, and need no runtime.
 - A file-backed view reads its rows by id or scans the file's splits, as
-  it decides at that first poll. A read by id, a scan of at most 42 splits
-  ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L65)), and a
+  it decides at that first poll. A read by id, a scan of one split
+  ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L52)), and a
   scan first polled where no tokio runtime is current run inline on the
   polling task. Any other scan spawns its splits
   ([`ScanDriver`](../core/src/store/scan/file_scans.rs#L27)) onto the tokio
@@ -374,6 +374,15 @@ base's zone maps), the zones settled none and all (`zone_none`,
 check (`check_read`: a run's span at its first check, the rows kept so far at
 each later one, and a reference run's rows at the quad table), each with its
 rows.
+
+A wide in-memory compare running alone spreads over the host's cores: the
+residual's typed loop from half a million rows, its mask scan from two
+million divided by its equalities (in whole morsels of 131,072 rows, two at
+least), on at most eight threads, its caller's among them. A compare
+starting while another runs stays on its caller's thread, and one already
+spread hands it a helper's thread where it found every thread taken. With
+`VORTEX_RDF_SPREAD=0` (read once) every compare stays on its caller's
+thread.
 
 `locate_codes(CodePattern, offset, limit)` is the located run alone: it
 answers only a whole Dictionary store (no narrowing),
