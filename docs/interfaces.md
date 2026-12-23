@@ -372,6 +372,15 @@ check (`check_read`: a run's span at its first check, the rows kept so far at
 each later one, and a reference run's rows at the quad table), each with its
 rows.
 
+A wide in-memory compare running alone spreads over the host's cores: the
+residual's typed loop from half a million rows, its mask scan from two
+million divided by its equalities (in whole morsels of 131,072 rows, two at
+least), on at most eight threads, its caller's among them. A compare
+starting while another runs stays on its caller's thread, and one already
+spread hands it a helper's thread where it found every thread taken. With
+`VORTEX_RDF_SPREAD=0` (read once) every compare stays on its caller's
+thread.
+
 `locate_codes(CodePattern, offset, limit)` is the located run alone: it
 answers only a whole Dictionary store (no narrowing),
 mapped from a file or held in memory, and returns `None` otherwise. Both

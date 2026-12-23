@@ -201,6 +201,16 @@ override_hook! {
     /// says.
     ZONES: bool, forced_zones, ForcedZones;
 
+    /// While alive, this thread's in-memory compares cut a selection into
+    /// morsels of `.0` rows in place of
+    /// [`MORSEL_ROWS`](crate::store::scan::spread::MORSEL_ROWS) and share
+    /// them with up to `.1` helper threads of their own, not the process's
+    /// budget's: as many as their morsels past the first leave work for,
+    /// and [`MAX_HELPERS`](crate::store::scan::spread::MAX_HELPERS) at most.
+    /// A fixture of a few thousand rows spreads over them whatever else the
+    /// test process runs.
+    SPREAD: (usize, usize), forced_spread, ForcedSpread;
+
     /// While alive, this thread's store writes record the graph columns'
     /// `vortexrdf.value_counts` (`true`) or leave the statistic out
     /// (`false`), as a file without it.

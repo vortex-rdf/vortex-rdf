@@ -255,7 +255,9 @@ pub(crate) fn typed_residual_ids(
 /// zones compared apart): a payload wrapper's canonical form is
 /// materialized when the whole residual, not this part, reads at least as
 /// many values as the pass decodes, so a residual over every row decodes its
-/// columns once for all its parts.
+/// columns once for all its parts. A wide selection's rows are tested in
+/// morsels on several threads ([`spread_ids`](super::spread::spread_ids)),
+/// their ids joined in base order.
 pub(crate) fn typed_residual_ids_reading(
     struct_arr: &StructArray,
     selection: &RowSelection,
@@ -285,12 +287,15 @@ pub(crate) fn typed_residual_ids_reading(
     if selected > TYPED_PROBE_MAX_ROWS && cols.iter().any(|c| matches!(c, TypedEq::CodeProbe(..))) {
         return None;
     }
-    let ids: Vec<u64> = if let Some(codes) = TypedEq::code_views(&cols) {
-        selection.filter_rows(base_len, |i| codes.iter().all(|(s, c)| s[i] == *c))
-    } else {
-        selection.filter_rows(base_len, |i| cols.iter().all(|c| c.matches(i)))
-    };
-    Some(vortex_buffer::Buffer::from_iter(ids))
+    let codes = TypedEq::code_views(&cols);
+    Some(super::spread::spread_ids(
+        selection,
+        base_len,
+        |part| match &codes {
+            Some(codes) => part.filter_rows(base_len, |i| codes.iter().all(|(s, c)| s[i] == *c)),
+            None => part.filter_rows(base_len, |i| cols.iter().all(|c| c.matches(i))),
+        },
+    ))
 }
 
 #[cfg(test)]
