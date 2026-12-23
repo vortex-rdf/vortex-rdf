@@ -16,7 +16,7 @@ tests pin each interface
 | What the engine needs | What it calls |
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L75), [`code_chunks`](../core/src/store/read/chunks.rs#L112) |
-| Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L197), [`index_components`](../core/src/store/read/metadata.rs#L282), [`partitions`](../core/src/store/query/partitions.rs#L29) |
+| Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L197), [`index_components`](../core/src/store/read/metadata.rs#L297), [`partitions`](../core/src/store/query/partitions.rs#L29) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L184), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
@@ -83,9 +83,9 @@ run their batches of probes, through core's `blocking` module (the
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
-[`Probe::from_slots`](../core/src/store/query/batch.rs#L109) parses one
+[`Probe::from_slots`](../core/src/store/query/batch.rs#L111) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L434):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L436):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -95,7 +95,7 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L491) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L493) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -175,7 +175,7 @@ would need a scan is a bound, a code range that would need a read is
 |---|---|
 | `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare or graph check still to run, and every file view without a pending filter except one whose index run is unread and of unknown width, neither with keeps waiting on it; a match no index answers binding only a predicate the store has counts of, over every row, its graph free or every base quad's, whatever it has still to run, which those counts count; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter, compare, graph check or waiting keep has yet to test, or an unread index run's width, or the base's rows when that width is unknown; for a view whose match bound a predicate the store has counts of, at most that predicate's quads. |
 | `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and `?p?g` on file or with its graph checked inside an in-memory run) and for its windows, keeps, partitions and chained matches, but a subject set kept of its whole run with no keep waiting before it, which is located in the base; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), that keep among them, a served one's index order being base order within its bound terms. `None` otherwise. |
-| `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). |
+| `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). A `keep` on the column is settled by them, as by a pinned code, before anything else ([matching §15.1](./matching.md#151-keep--a-code-set-or-range-per-column)), so a caller need not drop a keep they cover. |
 | `distinct_counts[4]` | Per column, a `DistinctCountHint` (`exact`, or an `upper_bound` only, as `rows`) of the distinct values the view's rows hold, when it is free to know. Known for `s` and `o` of a view whose match bound a predicate the store has counts of — every Dictionary-layout build, and a file that carries them ([file-format.md §3.2](file-format.md#32-the-predicate-counts)) — and of its windows, keeps, partitions and chained matches: the predicate's distinct subjects and objects, `exact` when `rows` is exact and counts every quad with the predicate, else an `upper_bound`, the lesser of those and of `rows`' bound. `None` for `p` and `g`, and for every column of any other view. |
 | `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. A view whose filter or compare is pending, or whose keeps wait, reads as the rows it tests. |
 | `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. A subject set kept of the view's whole run and located in the base is a view on the base, with none. |
@@ -218,7 +218,9 @@ an engine reads one per worker through its chunk streams.
 
 Everything in [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)
 is the engine's pushdown vocabulary: `keep`/`keep_many` (a code set or range
-per column, searched or located through the store's sorted runs and
+per column, a list planned together: settled first by the view's bounds,
+then run in column order, whatever order it is given in; each keep
+searched or located through the store's sorted runs and
 probes, else tested in one pass over the view's rows that waits for its
 first read, so a `window` or capped count after it stops the pass where it
 does, as it stops a served view's search, or location of subjects in the
@@ -370,9 +372,10 @@ it skips the zones that cannot hold its codes, takes the zones that hold
 only them, and compares the rest; a count takes a mixed zone from its
 recorded graphs or the column's encoding, and a window skips the zones
 before it by their counts, then reads the rest in growing runs of zones.
-A `keep`, on either backend, asks its column's whole bounds before anything
-else, which answer the empty view where they hold none of its codes and the
-view as it is where they hold only them; its pass over more rows than a
+A `keep`, on either backend, asks the view's own bounds, or else its
+column's whole bounds, before anything else, which answer the empty view
+where they hold none of its codes and the view as it is where they hold
+only them (a list of keeps is settled whole before any keep runs); its pass over more rows than a
 zone's then skips the zones holding none of its codes and takes, untested,
 those holding only them.
 `VORTEX_RDF_ZONES=0` (read once)

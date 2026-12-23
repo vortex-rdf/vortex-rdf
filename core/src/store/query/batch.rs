@@ -19,7 +19,7 @@ use vortex_buffer::Buffer;
 use crate::common::terms::{self, Trust, at};
 use crate::error::Result;
 use crate::store::layouts::{Prepared, QuadPattern};
-use crate::store::query::keep::Keep;
+use crate::store::query::keep::{Keep, in_column_order};
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
@@ -40,8 +40,10 @@ pub struct Probe {
     pub predicate: Option<Slot<NamedNode>>,
     pub object: Option<Slot<Term>>,
     pub graph: Option<Slot<GraphName>>,
-    /// Keeps applied to the match, in order (see
-    /// [`keep_many`](VortexRdfStore::keep_many)).
+    /// Keeps applied to the match, planned together as
+    /// [`keep_many`](VortexRdfStore::keep_many) plans them: settled first by
+    /// the bounds, then applied in column order, whatever order they are
+    /// listed in here.
     pub keeps: Vec<(QuadColumn, Keep)>,
     /// Rows to skip before the window (see
     /// [`window`](VortexRdfStore::window)); `0` skips none.
@@ -614,10 +616,11 @@ impl VortexRdfStore {
         // is boxed, and the two are awaited at one point: a borrowed view
         // held across two awaits is laid out beside the match's future, not
         // in its place.
+        let keeps = in_column_order(&probe.keeps);
         let kept = if !unlocated && matched.run_pattern().is_some() {
-            Either::Left(Box::pin(matched.keep_many(&probe.keeps)))
+            Either::Left(Box::pin(matched.keep_many(&keeps)))
         } else {
-            Either::Right(matched.keep_reaching(&probe.keeps, reach))
+            Either::Right(matched.keep_reaching(&keeps, reach))
         };
         kept.await
     }

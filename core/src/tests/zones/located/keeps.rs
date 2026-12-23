@@ -167,11 +167,15 @@ async fn a_listed_runs_graph_check_reads_only_its_mixed_zones() {
     }
 }
 
-/// Two keeps on the type run by reference, each read only in the zones
-/// that leave it mixed, at the rows the keeps before it left: the graph
-/// keep, of graph 2, reads the run's rows in zones 4 and 7 and drops zone
-/// 4's, all graph 1's, so the object range after it, which zone 4 alone
-/// leaves mixed, reads none. With zones off each reads every row the one
+/// Two keeps on the link run by reference (the quad table's rows
+/// 0..40,000, its objects in order, graph 1's then graph 2's), taken in
+/// column order (the graph keep is listed first), each read only in the
+/// zones that leave it mixed, at the rows the keeps before it left: the
+/// object range, from `o20480`, reads the run's rows in zone 2, where it
+/// starts, and zone 4, which the type run's object leaves mixed, and drops
+/// the rows before it; the graph keep, of graph 2, then reads the run's
+/// rows in zones 2 and 4, where graphs 1 and 2 meet, but in zone 2 only
+/// the half the range left. With zones off each reads every row the one
 /// before it left.
 #[tokio::test]
 async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
@@ -180,31 +184,34 @@ async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
     if !locate_enabled() {
         return;
     }
-    let mixed = (5 * ZONE_ROWS - RUN + ZONE_ROWS) as u64;
+    let from = 5 * ZONE_ROWS / 2;
+    let zone_4 = RUN - 4 * ZONE_ROWS;
     let (_dirs, stores) = long_stores(&[IndexConfig::Reference]).await;
     for (tag, store) in &stores {
-        let taxon = code_of(store, "\"Taxon\"").await;
+        let link = code_of(store, "<http://example.org/link>").await;
+        let first = code_of(store, &format!("\"o{from:05}\"")).await;
         let g2 = code_of(store, "<http://example.org/g2>").await;
-        let keeps = vec![
-            (QuadColumn::G, Keep::set([g2])),
-            (QuadColumn::O, Keep::range(taxon..taxon + 1)),
-        ];
-        let probe = type_probe(store, keeps).await;
+        let past = store.dict_reader().unwrap().len() as TermCode + 3;
+        let probe = Probe::from(CodePattern::new(None, Some(link), None, None))
+            .keep(QuadColumn::G, Keep::set([g2]))
+            .keep(QuadColumn::O, Keep::range(first..past));
         let count = || async { store.count_probe(&probe).await.unwrap() };
         let (counted, rec) = zones_agree(tag, count).await;
-        assert_eq!(counted, RUN / 2, "{tag}: graph 2's rows");
+        assert_eq!(counted, RUN - from, "{tag}: the rows from o{from}");
         assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
+        let objects = ZONE_ROWS + zone_4;
+        let graphs = (3 * ZONE_ROWS - from) + zone_4;
         assert_eq!(
             keep_rows_read(&rec),
-            mixed,
-            "{tag}: the graph keep's zones alone"
+            (objects + graphs) as u64,
+            "{tag}: each keep's mixed zones, at the rows the one before it left"
         );
         drop(rec);
-        answers_as_rows_do(tag, store, &probe, RUN / 2).await;
+        answers_as_rows_do(tag, store, &probe, RUN - from).await;
         let _off = ForcedZones::set(false);
         let rec = Recorder::start();
         count().await;
-        let read = (RUN + RUN / 2) as u64;
+        let read = (RUN + RUN - from) as u64;
         assert_eq!(keep_rows_read(&rec), read, "{tag}: zones off");
     }
 }

@@ -1,6 +1,8 @@
 //! A probe's keeps on the located run of its pattern
-//! ([`LocatedRun::keep`]): each keep narrows the run by the cheapest step
-//! its slot allows, as a served view's keep does (`query/served/keep.rs`).
+//! ([`LocatedRun::keep`]), settled first by the store's bounds and taken in
+//! column order, as `keep_many`'s are: each keep narrows the run by the
+//! cheapest step its slot allows, as a served view's keep does
+//! (`query/served/keep.rs`).
 //! A slot the pattern binds holds one code over the run, which the keep
 //! admits or not; the slot the run sorts, the key after its bound prefix,
 //! is searched for the keep's span, which a range, or a set of one code,
@@ -38,7 +40,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::StoreTable;
-use crate::store::query::keep::{Keep, KeepTest};
+use crate::store::query::keep::{Keep, KeepTest, in_column_order};
 use crate::store::query::planner::{Question, RunLookup, decide};
 use crate::store::schema::QuadColumn;
 use crate::zone_stats::codes::ZoneCodes;
@@ -146,9 +148,14 @@ impl RowTest<'_> {
 }
 
 impl LocatedRun {
-    /// The run narrowed by `probe`'s keeps: an empty keep leaves no row; a
-    /// keep on a bound slot leaves the run as it is or no row, by the bound
-    /// code alone; one on the slot the run sorts narrows it to the keep's
+    /// The run narrowed by `probe`'s keeps, planned together as
+    /// [`keep_many`](VortexRdfStore::keep_many) plans a list: settled first
+    /// by `store`'s bounds ([`settled_keeps`](VortexRdfStore::settled_keeps)),
+    /// a keep holding none of its codes leaving no row before any other is
+    /// searched and one holding every code dropped, then taken in column
+    /// order ([`in_column_order`]). A keep on a bound slot leaves the run as
+    /// it is or no row, by the bound code alone; one on the slot the run
+    /// sorts narrows it to the keep's
     /// span by binary search ([`searched`](Self::searched)), which applies
     /// a range, or a set of one code, whole. `false` then declines, for the
     /// general match, a run left with a keep that match looks up for less
@@ -175,15 +182,18 @@ impl LocatedRun {
         every_row: EveryRow,
     ) -> Result<RunKept> {
         let view = self.positions();
+        let ordered = in_column_order(&probe.keeps);
+        let Some(keeps) = store.settled_keeps(&ordered) else {
+            self.clear_rows();
+            return Ok(RunKept::Kept);
+        };
         let mut tested = Vec::new();
-        for (column, keep) in &probe.keeps {
+        for (column, keep) in keeps.iter() {
             if self.len() == 0 {
                 return Ok(RunKept::Kept);
             }
             let slot = column.index();
-            if keep.is_empty() {
-                self.clear_rows();
-            } else if let Some(code) = self.codes[slot] {
+            if let Some(code) = self.codes[slot] {
                 observe!(LocatedKeepPinned);
                 if !keep.admits(code) {
                     self.clear_rows();

@@ -30,6 +30,7 @@ use crate::store::indexes::IndexComponent;
 use crate::store::layouts::ResolvedLayout;
 use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
 use crate::store::persist::native_file::FileCounter;
+use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{RowId, Slot, TermCode, VortexRdfStore};
 
@@ -546,17 +547,14 @@ impl VortexRdfStore {
         }
     }
 
-    /// Base column `name`'s exact `(min, max)`, kept with its zone map
-    /// ([`ColumnZones::column_bounds`](crate::zone_stats::zone_map::ColumnZones::column_bounds)),
-    /// of an in-memory view; `None` for a column without a zone map or any
-    /// other view.
+    /// Base column `name`'s exact `(min, max)` over the whole base
+    /// ([`Backend::column_bounds`](crate::store::Backend::column_bounds)):
+    /// an in-memory base keeps them with its zone map, a file in its
+    /// footer's statistics; `None` for a column without them.
     pub(crate) fn debug_column_bounds(&self, name: &str) -> Option<(TermCode, TermCode)> {
-        match &self.quads.backend {
-            crate::store::Backend::InMemory(memory) => {
-                memory.zones.of_column(name)?.column_bounds()
-            }
-            crate::store::Backend::File(_) => None,
-        }
+        self.quads
+            .backend
+            .column_bounds(QuadColumn::from_name(name)?)
     }
 
     /// The base rows the filter masks a window kept on this view hold

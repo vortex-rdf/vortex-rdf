@@ -387,15 +387,23 @@ mod tests {
     /// The rule a view's whole read declines by before its run is located
     /// agrees with the run: where it holds, the run's whole read is passed
     /// too, and it fails for a keep the run lists or decides by its code.
-    /// `(? p1 ? ?)` by reference over 20,000 quads, `p1`'s 4,000 rows, kept
-    /// to a range or a set on each slot. Catches a rule passing a read the
-    /// run would answer, as after the run learns to list another keep.
+    /// `(? p1 ? ?)` by reference over 20,000 quads in the default graph and
+    /// one in a named graph, so that the bounds settle no keep of the
+    /// default graph, `p1`'s 4,000 rows, kept to a range or a set on each
+    /// slot. Catches a rule passing a read the run would answer, as after
+    /// the run learns to list another keep.
     #[tokio::test]
     async fn a_whole_read_declined_early_is_one_its_run_passes() {
         if !locate_enabled() {
             return;
         }
-        let quads = modular_quads(20_000, 5, 7);
+        let mut quads = modular_quads(20_000, 5, 7);
+        quads.push(oxrdf::Quad::new(
+            oxrdf::NamedNode::new("http://example.org/s99999").unwrap(),
+            oxrdf::NamedNode::new("http://example.org/p0").unwrap(),
+            oxrdf::Literal::new_simple_literal("object 0"),
+            oxrdf::NamedNode::new("http://example.org/g1").unwrap(),
+        ));
         let indexes = vec![IndexType::SecondaryByReference];
         let store = built_store(quads, LayoutStrategy::Dictionary, indexes).await;
         let dict = store.dict_reader().unwrap();

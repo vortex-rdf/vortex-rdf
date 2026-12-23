@@ -462,8 +462,9 @@ async fn a_served_views_keep_is_resolved_when_called() {
 /// whole run (`?p2??`, whose ids the match leaves unread) is located in the
 /// base when called, in either order: kept after the objects, which wait
 /// over the run's every row, its view on the base carries them; kept first,
-/// it leaves the run's ids unread. The view reads the rows the keeps admit,
-/// in base order. In memory and on file.
+/// it leaves the run's ids unread. `keep_many` keeps it first in either
+/// order, so its run's ids stay unread. The view reads the rows the keeps
+/// admit, in base order. In memory and on file.
 #[tokio::test]
 async fn a_subject_set_beside_a_waiting_keep_is_located_in_the_base() {
     let built = built_store(
@@ -491,10 +492,15 @@ async fn a_subject_set_beside_a_waiting_keep_is_located_in_the_base() {
             ("objects first", vec![objects.clone(), subjects.clone()]),
         ] {
             let tag = format!("{residency}, {order}");
+            let want = admitted(&in_base, &keeps);
+            assert_eq!(want, [in_base[0], in_base[500]], "{tag}");
             let view = matched_view(&store, None, Some(&p2), None, None).await;
             assert!(view.debug_pending_without_plan(), "{tag}: ids pending");
             let rec = Recorder::start();
-            let kept = view.keep_many(&keeps).await.unwrap();
+            let mut kept = view.clone();
+            for (column, keep) in &keeps {
+                kept = kept.keep(*column, keep).await.unwrap();
+            }
             if order == "objects first" {
                 assert_eq!(rec.count(&Event::KeepPending), 1, "{tag}: the objects wait");
             }
@@ -510,9 +516,26 @@ async fn a_subject_set_beside_a_waiting_keep_is_located_in_the_base() {
                     "{tag}: the run's ids unread"
                 );
             }
-            let want = admitted(&in_base, &keeps);
-            assert_eq!(want, [in_base[0], in_base[500]], "{tag}");
             assert_eq!(row_list(&kept).await, want, "{tag}: the rows");
+            drop(rec);
+            let view = matched_view(&store, None, Some(&p2), None, None).await;
+            let rec = Recorder::start();
+            let planned = view.keep_many(&keeps).await.unwrap();
+            assert_eq!(
+                rec.count_where(|event| matches!(event, Event::SubjectsLocated(_))),
+                1,
+                "{tag}, kept together: the subjects located in the base"
+            );
+            assert_eq!(
+                view.debug_row_ids_materialized(),
+                Some(false),
+                "{tag}, kept together: the run's ids unread"
+            );
+            assert_eq!(
+                row_list(&planned).await,
+                want,
+                "{tag}, kept together: the rows"
+            );
         }
     }
 }
