@@ -186,6 +186,8 @@ A store is safe to query from any number of threads. `close()` waits for the cal
 
 An iterator (`QuadIterator` or `CodeChunks`) holds a native stream of its match until it ends: drain it or close it, best with try-with-resources. An open iterator holds one chunk of the match, at most `batchRows` rows, besides the rows it has handed out. Closing the store ends its iterators: one that has not ended then raises `IllegalStateException`, and one that has ended answers no more rows. An iterator left unreachable without being closed is freed by a cleaner, when the garbage collector finds it. An iterator is not thread-safe; give each thread its own.
 
+On Linux with glibc, the buffers a large read frees go back to the kernel and the next read faults them in again. To keep them, start the JVM with glibc's thresholds raised as the Python bindings raise them on import, all three: `GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432`. Preloading jemalloc or mimalloc (`LD_PRELOAD`) also works. Either applies to the whole process, the JVM's own native memory included; [the main README](../README.md#memory-on-linux-with-glibc) gives what it gains and costs.
+
 ## Development
 
 The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes. The JUnit suite checks the same through the real library; it reads stores and an oracle file that the crate's `fixtures` example writes:

@@ -30,6 +30,10 @@ Vortex-RDF is a columnar RDF serialization and a queryable quad store built on t
 | Python | `pip install vortex-rdf` | [python/README.md](python/README.md); [`vortex-rdflib`](https://pypi.org/project/vortex-rdflib/) builds an rdflib integration on it |
 | Java | `io.github.vortex-rdf:vortex-rdf` on Maven Central, from 0.14.0 (before it, build from source) | [java/README.md](java/README.md); a JNI library and the `org.vortexrdf` API, for any JVM program |
 
+### Memory on Linux with glibc
+
+A large read on file frees about a megabyte of buffers, which glibc's allocator returns to the kernel, so the next read faults them in again. Importing the Python bindings raises glibc's trim threshold, top pad and mmap threshold to 64, 16 and 32 MiB, which keeps those buffers for the next read. A JVM or a Rust program can set the same when it starts: `GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432`. On a store of a million quads on file, counts of a predicate's rows kept to 512 to 4,096 subjects or objects then take a median of 94–116 µs, where they take 212–275 µs on default glibc. Set all three: the trim threshold alone turns off glibc's adaptive mmap threshold, and those reads then fault half again as often as on the default and run slower. Preloading jemalloc or mimalloc (`LD_PRELOAD`) also keeps the buffers, and a Rust program that installs no global allocator of its own can enable core's `mimalloc` feature instead, as the CLI does. Either way the process holds on to more memory: the Python bindings' settings cost 1 to 5% more peak RSS.
+
 ## Quick start
 
 **Rust** — convert an RDF file to `.vortex`, open it lazily, match a pattern, export the matches:
