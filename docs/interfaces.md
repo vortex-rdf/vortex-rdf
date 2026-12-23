@@ -85,7 +85,7 @@ A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
 [`Probe::from_slots`](../core/src/store/query/batch.rs#L109) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L435):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L434):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -95,7 +95,7 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L492) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L491) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its

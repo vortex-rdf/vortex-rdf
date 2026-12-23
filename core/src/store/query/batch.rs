@@ -359,14 +359,15 @@ impl VortexRdfStore {
         self.matched_probe(probe, false).await
     }
 
-    /// [`run_probe`](Self::run_probe), or, `run_declined`, the general match
-    /// of a probe whose located run a read asked first and saw decline it:
-    /// its keeps are then kept as that match keeps them, none left for the
-    /// view's read to ask the run again.
-    async fn matched_probe(&self, probe: &Probe, run_declined: bool) -> Result<Self> {
+    /// [`run_probe`](Self::run_probe), or, `unlocated`, the general match a
+    /// read falls back to once its probe's located run gave no answer (the
+    /// run declined the probe, or no located run applies): its keeps are
+    /// then kept as that match keeps them, none left waiting for the view's
+    /// read to ask a run.
+    async fn matched_probe(&self, probe: &Probe, unlocated: bool) -> Result<Self> {
         if self.has_pending_keeps() {
             let resolved = self.resolved().await?;
-            return Box::pin(resolved.matched_probe(probe, run_declined)).await;
+            return Box::pin(resolved.matched_probe(probe, unlocated)).await;
         }
         // A windowed match is only windowed, which reaches only the rows the
         // window takes; an unwindowed one is read row by row.
@@ -378,9 +379,7 @@ impl VortexRdfStore {
         } else {
             IdsNeed::Rows
         };
-        let view = self
-            .run_pattern_and_keeps(probe, need, run_declined)
-            .await?;
+        let view = self.run_pattern_and_keeps(probe, need, unlocated).await?;
         if !windowed {
             return Ok(view);
         }
@@ -574,14 +573,14 @@ impl VortexRdfStore {
     }
 
     /// One probe's view before its window: the pattern and the keeps,
-    /// `run_declined` as [`matched_probe`](Self::matched_probe) takes it. A
+    /// `unlocated` as [`matched_probe`](Self::matched_probe) takes it. A
     /// code slot needs a store whose rows are all in its term dictionary,
     /// which is checked before anything is matched.
     async fn run_pattern_and_keeps(
         &self,
         probe: &Probe,
         need: IdsNeed,
-        run_declined: bool,
+        unlocated: bool,
     ) -> Result<Self> {
         let pattern = probe.pattern();
         if pattern.binds_codes() {
@@ -615,7 +614,7 @@ impl VortexRdfStore {
         // is boxed, and the two are awaited at one point: a borrowed view
         // held across two awaits is laid out beside the match's future, not
         // in its place.
-        let kept = if !run_declined && matched.run_pattern().is_some() {
+        let kept = if !unlocated && matched.run_pattern().is_some() {
             Either::Left(Box::pin(matched.keep_many(&probe.keeps)))
         } else {
             Either::Right(matched.keep_reaching(&probe.keeps, reach))

@@ -2031,14 +2031,16 @@ so far:
   each, the rule took 0.7% to 2.3% longer than always taking the faster
   way; over unserved views of 4 to 16,000 rows, 5.9%, where a served
   pass's fixed cost took 9.3%, listing up to 30 codes for a view of a few
-  hundred rows that lists faster only to 2 to 8. A served `??o?` view asks it before its run is located, any other
-  view (`run_probe`'s among them) once the searches and point reads of
+  hundred rows that lists faster only to 2 to 8. A served `??o?` view
+  asks it before its run is located, any other view (`run_probe`'s among
+  them) once the searches and point reads of
   [§15.1](#151-keep--a-code-set-or-range-per-column) decline the set, but
   for one whose match names its pattern ([§10](#10-chained-matches)): its
   keeps, `run_probe`'s too, take the by-reference run's path of
   [§15.1](#151-keep--a-code-set-or-range-per-column), waiting for the
-  pattern's located run, but for the general match of a probe whose
-  located run declined it, which passes over the run's ids.
+  pattern's located run, but for the general match a probe's count or
+  codes fall back to once its located run gave no answer (the run
+  declined it, or none applies), which passes over the run's ids.
 
 A view weighs its listing when the keep is called, against a pass over
 every row: a window read later stops a pass at its last row, but never

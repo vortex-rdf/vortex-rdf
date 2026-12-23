@@ -33,6 +33,17 @@ fn an_unserved_pass_counts_a_smaller_fixed_cost() {
     assert!(lists_for(false, 4, 4, 4, 20));
 }
 
+/// With no row to pass and none listed, a pass's fixed cost alone pays for
+/// the searches: 8 codes for an unserved view's pass, 32 for a served
+/// one's.
+#[test]
+fn a_fixed_cost_alone_pays_for_8_or_32_searches() {
+    assert!(lists_for(false, 8, 0, 0, 0));
+    assert!(!lists_for(false, 9, 0, 0, 0));
+    assert!(lists_for(true, 32, 0, 0, 0));
+    assert!(!lists_for(true, 33, 0, 0, 0));
+}
+
 /// Three codes listing a few rows each cost less than a pass over a hub's
 /// 6,000 rows, or a store's 27,004; 3,000 codes cost more than a pass over
 /// 6,000.
