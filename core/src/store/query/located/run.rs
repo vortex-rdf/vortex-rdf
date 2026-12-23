@@ -548,7 +548,7 @@ impl LocatedRun {
     /// one they leave short asks them once its walk has read
     /// [`FIRST_GAP_BLOCK`] rows ([`window_of_matches`](Self::window_of_matches)).
     /// A window taking no row reads none and asks nothing.
-    async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
+    pub(super) async fn window_ids(&mut self, offset: usize, limit: Option<usize>) -> Result<Rows> {
         if limit == Some(0) {
             return Ok(Rows::Ids(Vec::new()));
         }
@@ -638,6 +638,14 @@ impl LocatedRun {
         Ok((total.at_least() as u64, Rows::Ids(window)))
     }
 
+    /// Whether the run checks a bound slot at the quad table's rows
+    /// ([`CheckKind::ById`]), each row a read of that table at its id.
+    pub(super) fn checks_by_id(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|check| matches!(check.kind, CheckKind::ById { .. }))
+    }
+
     /// Rows of the first block a walk of the run's matches reads
     /// ([`window_of_matches`](Self::window_of_matches)) for a window
     /// reaching `reach` of them (`usize::MAX`: every one, as a read of every
@@ -648,11 +656,7 @@ impl LocatedRun {
     /// are positional, each block read as one span of a column,
     /// [`FIRST_GAP_BLOCK`] whatever the window.
     pub(super) fn first_block(&self, reach: usize) -> u64 {
-        let by_id = self
-            .checks
-            .iter()
-            .any(|check| matches!(check.kind, CheckKind::ById { .. }));
-        match by_id {
+        match self.checks_by_id() {
             true => (reach as u64)
                 .min(FIRST_GAP_BLOCK)
                 .next_power_of_two()

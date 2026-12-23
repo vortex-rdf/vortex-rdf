@@ -258,7 +258,9 @@ impl ColumnZones {
     /// ([`ZoneCodes::on_bounds`]) and then, where they settle nothing, the
     /// values it recorded ([`ZoneCodes::on_records`]): `Some(false)` where no
     /// row holds an admitted code, `Some(true)` where every one does, `None`
-    /// where neither is known.
+    /// where neither is known. Inline: a read asks it of every zone it
+    /// checks, from [`ZoneSet`](super::zone_set::ZoneSet) in another module.
+    #[inline]
     pub(crate) fn holds(&self, zone: u64, codes: &ZoneCodes) -> Option<bool> {
         let (min, max) = self.zone_bounds(zone);
         codes
@@ -384,7 +386,8 @@ impl ColumnZones {
     /// The rows of zone `zone` holding a code of `codes`, as the zone
     /// recorded them: `Some(0)` for a recorded zone without any; `None` for a
     /// zone that held more values than the statistic records, and for every
-    /// zone of a column without it.
+    /// zone of a column without it. Inline, as [`holds`](Self::holds).
+    #[inline]
     pub(crate) fn recorded_rows(&self, zone: u64, codes: &ZoneCodes) -> Option<u64> {
         Some(
             self.recorded_pairs(zone)?

@@ -408,11 +408,17 @@ impl CheckedRun {
 }
 
 impl LazyRowIds {
+    /// Whether the ids have been read into base order, by this or any clone:
+    /// reading them again reads nothing.
+    pub(crate) fn is_read(&self) -> bool {
+        self.sorted_cell().get().is_some()
+    }
+
     /// Test-only hook: whether the ids have been computed, so a test can pin
     /// a read answered without them.
     #[cfg(test)]
     pub(crate) fn debug_materialized(&self) -> bool {
-        self.sorted_cell().get().is_some()
+        self.is_read()
     }
 
     /// Where the ids sorted into base order are kept.
