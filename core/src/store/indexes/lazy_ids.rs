@@ -541,7 +541,7 @@ impl LazyRowIds {
             } => match window_rows(offset, limit, range.end - range.start) {
                 Some(rows) => {
                     let rows = range.start + rows.start..range.start + rows.end;
-                    read_located_rids(file, child, rows).await?
+                    read_located_rids(file, child, rows, true).await?
                 }
                 None => Buffer::empty(),
             },
@@ -558,7 +558,8 @@ impl LazyRowIds {
                 let width = runs.iter().map(|run| run.end - run.start).sum();
                 match window_rows(offset, limit, width) {
                     Some(rows) => {
-                        read_located_runs_rids(file, child, &runs_window(runs, rows)).await?
+                        let runs = runs_window(runs, rows);
+                        read_located_runs_rids(file, child, &runs, true).await?
                     }
                     None => Buffer::empty(),
                 }
@@ -662,11 +663,19 @@ impl LazyRowIds {
                 child, constraints, ..
             } => scan_index_row_ids(child, constraints).await?,
             LazyRowIds::LocatedRun {
-                file, child, range, ..
-            } => read_located_rids(file, child, range.clone()).await?,
+                file,
+                child,
+                range,
+                ascending,
+                ..
+            } => read_located_rids(file, child, range.clone(), *ascending).await?,
             LazyRowIds::LocatedRuns {
-                file, child, runs, ..
-            } => read_located_runs_rids(file, child, runs).await?,
+                file,
+                child,
+                runs,
+                ascending,
+                ..
+            } => read_located_runs_rids(file, child, runs, *ascending).await?,
         };
         observe!(IdsSorted(ids.len()));
         Ok(self.sorted_cell().get_or_init(|| ids).clone())
