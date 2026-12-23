@@ -53,6 +53,21 @@ pub(in crate::store::query) enum Located {
     GaveUp,
 }
 
+/// The columns `pins` pins past the base's prefix behind the subject, each
+/// beside its code: those after the first of the predicate, object and
+/// graph it leaves free (the graph of `?p?g`, past its free object). A
+/// location reads them at its runs' rows, which may leave some of those
+/// rows out, so only without them do the runs hold the view's rows alone,
+/// the first subjects' first ([`Backend::located_subjects`]).
+pub(in crate::store::query) fn pinned_past_prefix(
+    pins: &Pins,
+) -> impl Iterator<Item = (QuadColumn, TermCode)> + '_ {
+    [QuadColumn::P, QuadColumn::O, QuadColumn::G]
+        .into_iter()
+        .skip_while(|column| pins[column.index()].is_some())
+        .filter_map(|column| pins[column.index()].map(|code| (column, code)))
+}
+
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a subject set of a view whose run's ids are
     /// pending with no plan to read them through (a by-reference index's
@@ -189,16 +204,14 @@ impl Backend {
         view_rows: usize,
         reach: usize,
     ) -> Result<Located> {
+        #[cfg(test)]
+        if crate::store::test_hooks::forced_location_declines() == Some(true) {
+            return Ok(Located::Declined);
+        }
         let Some((subjects, behind)) = self.subject_columns(pins) else {
             return Ok(Located::Declined);
         };
-        let pinned = |column: QuadColumn| pins[column.index()];
-        let (columns, past): (Vec<QuadColumn>, Vec<TermCode>) =
-            [QuadColumn::P, QuadColumn::O, QuadColumn::G]
-                .into_iter()
-                .skip_while(|&column| pinned(column).is_some())
-                .filter_map(|column| pinned(column).map(|code| (column, code)))
-                .unzip();
+        let (columns, past): (Vec<QuadColumn>, Vec<TermCode>) = pinned_past_prefix(pins).unzip();
         // Behind no column pinned past the prefix every row of a run is the
         // view's, so the runs may stop at the reach; a column pinned past it
         // is checked at the runs' rows, which may leave some out.
@@ -264,6 +277,15 @@ impl Backend {
             .map(|(column, code)| Some((self.sorted_column(column)?, code)))
             .collect::<Option<Vec<_>>>()?;
         Some((subjects, behind))
+    }
+
+    /// Whether a location of subjects in the base may answer behind `pins`,
+    /// as far as is known before it runs ([`subject_columns`]): on file a
+    /// chunk without a probe is found only once a search crosses it.
+    ///
+    /// [`subject_columns`]: Self::subject_columns
+    pub(in crate::store::query) fn may_locate_subjects(&self, pins: &Pins) -> bool {
+        self.subject_columns(pins).is_some()
     }
 
     /// Whether the base's rows are sorted by subject, then by predicate,
