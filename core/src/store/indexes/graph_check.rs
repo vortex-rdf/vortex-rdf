@@ -26,7 +26,8 @@ use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::{Buffer, BufferMut};
 
-use super::components::{IndexComponent, run_order_row_ids};
+use super::components::IndexComponent;
+use super::row_ids::run_order_row_ids;
 use super::serve::{ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::store::probes::StructProbes;
