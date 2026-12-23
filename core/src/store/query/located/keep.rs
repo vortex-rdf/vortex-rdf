@@ -108,6 +108,31 @@ pub(super) enum RowTest<'a> {
     Keep(&'a RunKeep),
 }
 
+/// Who answers a read of every row of a reference run that would test a
+/// keep at every row ([`keep`](LocatedRun::keep)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EveryRow {
+    /// The run, testing the keep: a probe's read, which nothing else
+    /// answers.
+    Tested,
+    /// The caller's pass over the run's ids, which costs less: a
+    /// by-reference view's read.
+    Passed,
+}
+
+/// What a run makes of a probe's keeps ([`keep`](LocatedRun::keep)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunKept {
+    /// Declined for the general match, by the store and the keeps alone.
+    Declined,
+    /// Narrowed by the keeps, a set listed, and any keep left to test set
+    /// up at the run's rows.
+    Kept,
+    /// A read of every row left to the caller's pass ([`EveryRow::Passed`])
+    /// before the run's test of the keeps left is set up.
+    Passed,
+}
+
 impl RowTest<'_> {
     /// The test's bit as a class's unsettled bits hold it: a check's slot's,
     /// a keep's own ([`RunKeep::mask`]).
@@ -140,13 +165,19 @@ impl LocatedRun {
     /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
     /// statistics, asked when a read first needs them, deciding the run's
     /// checks and those keeps ([`arm`](Self::arm)), as they decide a listed
-    /// run's.
-    pub(super) async fn keep(&mut self, store: &VortexRdfStore, probe: &Probe) -> Result<bool> {
+    /// run's. A read of every row of a reference run left with a keep to
+    /// test is left first, where `every_row` passes it.
+    pub(super) async fn keep(
+        &mut self,
+        store: &VortexRdfStore,
+        probe: &Probe,
+        every_row: EveryRow,
+    ) -> Result<RunKept> {
         let view = self.positions();
         let mut tested = Vec::new();
         for (column, keep) in &probe.keeps {
             if self.len() == 0 {
-                return Ok(true);
+                return Ok(RunKept::Kept);
             }
             let slot = column.index();
             if keep.is_empty() {
@@ -162,7 +193,7 @@ impl LocatedRun {
         }
         let rows = self.len();
         if tested.is_empty() || rows == 0 {
-            return Ok(true);
+            return Ok(RunKept::Kept);
         }
         let exact = GeneralView::exact(view.end - view.start);
         if decide(Question::RunLength {
@@ -173,7 +204,7 @@ impl LocatedRun {
             || (self.declines(&tested, exact) && self.still_declines(&tested, view).await?)
         {
             observe!(LocatedKeepDeclined);
-            return Ok(false);
+            return Ok(RunKept::Declined);
         }
         // A reference run lists one set at most, and is then no reference
         // run; no other run lists one, nor asks. A window taking no row
@@ -185,7 +216,15 @@ impl LocatedRun {
             tested.remove(at);
         }
         let rows = self.len();
-        if !tested.is_empty() && rows > 0 {
+        let tests_rows = !tested.is_empty() && rows > 0;
+        if tests_rows
+            && every_row == EveryRow::Passed
+            && probe.limit.is_none()
+            && matches!(self.table, RunTable::Reference { .. })
+        {
+            return Ok(RunKept::Passed);
+        }
+        if tests_rows {
             observe!(LocatedKeepTested(rows));
             let rows = usize::try_from(rows).unwrap_or(usize::MAX);
             self.keeps = tested
@@ -204,7 +243,7 @@ impl LocatedRun {
         if let Some(tables) = Tables::of(store) {
             self.arm(&tables);
         }
-        Ok(true)
+        Ok(RunKept::Kept)
     }
 
     /// Of a block's `rows`, which passed the run's positional checks and the

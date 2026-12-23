@@ -224,7 +224,7 @@ in** from the pattern: it constrains nothing. The backend keeps the exact
 bounds of the base's graph column
 ([`column_bounds`](../core/src/store/view/mod.rs#L68): an in-memory base's
 zone map, a file's footer), and when both are the bound graph's code
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)), every row of the
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)), every row of the
 base is in that graph, whatever rows the view selects.
 Kept, the graph would be a term an index's run does not answer: in memory it
 is checked inside a serving index's run or compared by stage 3, which costs
@@ -490,7 +490,7 @@ selection is the answer, compared nowhere
 ([`ask_statistics`](../core/src/store/scan/residual/statistics.rs#L54)). The rule for
 `x = c` on exact bounds is one function, which a file's located runs apply
 too, at the footer and zone by zone
-([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L417)): it refutes where
+([`eq_on_bounds`](../core/src/zone_stats/zone_map.rs#L420)): it refutes where
 Vortex's own falsifier of `x = c` does and proves where its satisfier does
 (on a column without nulls). It reads the bounds directly: building and evaluating
 Vortex's proofs costs tens of µs per residual, more than many whole
@@ -513,7 +513,7 @@ them from the file's zone tables, so no query pays for them. A base without
 them (one loaded from a file written in flat leaves) skips this step. Over a
 selection wider than a zone, the zones it touches are classed against the
 equalities left ([`Classes`](../core/src/store/scan/residual/statistics.rs#L117),
-[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L262),
+[`ColumnZones::holds`](../core/src/zone_stats/zone_map.rs#L264),
 [`StringZones::holds`](../core/src/zone_stats/strings.rs#L183)): "none"
 where a value lies outside a zone's bounds (a term below its smallest value
 or above a known largest) or the zone's recorded graphs lack it, "all" where
@@ -1546,6 +1546,7 @@ Any other view is narrowed in the first way that applies:
 | Backend | Shape | How |
 |---|---|---|
 | either | `s` of a by-reference index's whole run whose ids the match left pending and whose match names its pattern ([§10](#10-chained-matches): built for its rows, the run at least 1,024 rows wide), as `?p??` by `index:ref-p` or `??o?` by `index:ref-o` leave, a bound graph too (in memory checked inside the run, on file the run narrowed to its rows of the graph): a set of at most 32 codes plus one per 256 rows of the run, and where the pattern pins a column past the predicate (the object of `??o?`, a graph) whose subjects hold at most 2,730 rows plus one per 3 rows of the run | located in the base as a served view's whole run is (above): each subject's run and the pattern's predicate inside it by binary search, a column pinned past the predicate read off the base at those rows ([`located_keep`](../core/src/store/query/keep/subjects.rs#L66)). None of the run's ids is read; the kept view is an exact selection in base order |
+| either | `p`, `o` or `g` of the same by-reference run (its pattern binding no subject, whose run may be the subject-sorted base's own), but for a file run of at most `POINT_KEEP_MAX_ROWS` (4,096) rows: its ids are read and the point reads below keep it when called, where a waiting keep would walk the run again for every window (one they decline waits, its reads passing over the ids read where the run would test every keep at every row) | waits on the view, none of the run's ids read, and a read runs the waiting keeps on the pattern's located run, as a probe's keeps run ([§15.3](#153-batches)): a set on the other reference slot listed from that slot's own index where its codes and rows cost less than the run's test, a keep on a slot the pattern binds decided by its code, any other tested at the run's rows as its blocks are read. A window or capped count walks the run only to its last row. A read of every row takes the run only where it lists a set or tests nothing at its rows by row id, neither a keep nor a bound slot, and otherwise passes over the run's ids, on either backend: testing every row of the run by id costs more (about 1.6 times, measured in memory on a 200,000-row run). Where no keep is on a slot the pattern binds or a set on `p` or `o`, the read passes before the pattern's codes or run are looked up, and otherwise once the run has weighed its keeps, before it sets up their test. Where the run declines its keeps for the general match, they run as the rows below run them, the ids read first, and no later read of the view or its clones asks the run again ([`pattern_kept`](../core/src/store/query/keep/reference.rs#L114)). The kept view is an exact selection in base order |
 | memory | a residual compare left pending ([§6.3](#63-residual-column-filtering)) whose rows still to compare take either shape below | the binary search below, over those rows, a set's searches priced as bounded ones whichever search runs, against a pass over every row still to compare: the compare stays pending over the rows it admits, compared at once where they fit one piece; a keep of any other shape compares it first when it runs (below), its zone checks (the last memory row) vetoing the zones holding none of its codes from the compare's own zone walk, which skips them where it goes zone by zone. The compare's rows stay as they are, so a compare of every row of the base still compares the whole base where it compares most of it, and it is narrowed only where the keep rules out a zone of its rows, else left the view's own, its matches shared by every clone ([`compare_narrowed_by_zones`](../core/src/store/query/keep/zones.rs#L112)) |
 | memory | the selection is a run of the sorted base that `column` orders — every earlier column of the `(s, p, o, g)` order is constant over it, as a subject-bound match leaves; every row of a base sorted by subject is one such run for a keep on `s` | binary search inside the run through the base's cached probe: two lower bounds for a range, one bounded sub-run per code for a set whose searches cost less than the pass below, counted in probe reads (⌊log2 rows⌋ + 1 a code). A run of every row is searched by the column's encoding instead, at the same price: its pass costs less a row than an id list's |
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column by its encoding, a set's searches priced at 8 probe reads a code against the pass below, the admitted runs then intersected with the ids: no selected row is read |
@@ -1554,12 +1555,13 @@ Any other view is narrowed in the first way that applies:
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L253)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | any other keep | one pass over the splits the view's rows touch, run when a read of the view needs it (below), spawned onto the runtime's workers from two splits up: each split, as the pass takes it, clears its rows in the zones holding none of the keep's codes, a split left with none dropped before it is spawned ([`without_runs`](../core/src/store/scan/file_keeps.rs#L181)), and its task evaluates the view's pending filter (zone pruning, then its conjuncts) over the rest, reads the column at the rows the filter left, and tests them — a range with Vortex's `between` kernel over the chunk as it is encoded, a set against the decoded codes (a bitmap or a binary search, as in memory) — so the column is read only where the filter kept rows and no id list of the filter's own matches is built. Past a zone's rows, the column's zone map classes each split's rows first, as in memory: those of a zone holding none of the keep's codes are dropped and those of a zone holding only them kept, both unread, and the column is read and tested at the rest ([`kept_in_split`](../core/src/store/scan/file_keeps.rs#L201)); a file whose code columns have no zone map (one written as flat leaves) tests every row. The keep is never pushed to the scan as an expression, so Vortex's identity-keyed caches never see a per-query code list |
 
-On an unserved view, a pending selection the location above declines (a
-narrower run, a larger set, a keep on another column) materializes its ids
-first. The result is an exact selection in base order
-(`Ids`, a `Range`, or in memory the selection itself when the keep admits
-every selected row), so a chained `match_pattern` narrows it exactly as
-[§10](#10-chained-matches) describes.
+On an unserved view, a pending selection neither by-reference row above
+keeps (a narrower run, a larger set of subjects, a keep on another column of
+a pattern binding the subject) materializes its ids first, as does one whose
+waiting keeps the pattern's run declines, once a read runs them. The result
+is an exact selection in base order (`Ids`, a `Range`, or in memory the
+selection itself when the keep admits every selected row), so a chained
+`match_pattern` narrows it exactly as [§10](#10-chained-matches) describes.
 
 Those passes wait on the view, served or not. `keep` tests no row for a
 keep only a pass answers (a pending selection's ids still materialize

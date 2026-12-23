@@ -26,7 +26,7 @@ use super::Keep;
 use super::SortedColumn;
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::layouts::{Prepared, TermRef};
+use crate::store::layouts::{Prepared, QuadPattern, TermRef};
 use crate::store::query::planner::{Question, decide};
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::view::selection::{RowSelection, ViewSelection};
@@ -95,27 +95,9 @@ impl VortexRdfStore {
         if pattern.subject.is_some() {
             return Ok(None);
         }
-        // The pattern's codes: the match resolved them once, and this
-        // resolves them again, a dictionary search per term.
-        let Prepared::Codes(prepared) = self.layout.prepare_pattern(pattern).await? else {
-            return Ok(Some(self.empty_view()));
+        let Some(pins) = self.pattern_pins(pattern).await? else {
+            return Ok(None);
         };
-        let mut pins: Pins = [None; 4];
-        for term in pattern.bound_roles() {
-            let Some(code) = prepared.probe_code(term)? else {
-                return Ok(None);
-            };
-            pins[term.role().index()] = Some(code);
-        }
-        // A graph every base quad is in, which the match dropped, pins
-        // nothing.
-        if let Some(graph) = pattern.graph
-            && let Some((min, max)) = self.quads.backend.column_bounds(QuadColumn::G)
-            && let Some(code) = prepared.probe_code(TermRef::Graph(graph))?
-            && eq_on_bounds(min, max, code) == Some(true)
-        {
-            pins[QuadColumn::G.index()] = None;
-        }
         let located = self
             .quads
             .backend
@@ -127,6 +109,34 @@ impl VortexRdfStore {
             Located::Rows(rows) => Some(self.located_view(rows)),
             Located::Declined | Located::GaveUp => None,
         })
+    }
+
+    /// The codes `pattern`'s bound terms pin, by position: resolved again, a
+    /// dictionary search per term, though the match that named the pattern
+    /// resolved them once. A graph every base quad is in, which that match
+    /// dropped, pins nothing. `None` where a term has no code, or where the
+    /// layout proves the pattern unmatchable, for the caller's pass, which
+    /// finds no row: neither arises for a view whose match left its ids
+    /// pending, as that match resolved every term.
+    pub(super) async fn pattern_pins(&self, pattern: QuadPattern<'_>) -> Result<Option<Pins>> {
+        let Prepared::Codes(prepared) = self.layout.prepare_pattern(pattern).await? else {
+            return Ok(None);
+        };
+        let mut pins: Pins = [None; 4];
+        for term in pattern.bound_roles() {
+            let Some(code) = prepared.probe_code(term)? else {
+                return Ok(None);
+            };
+            pins[term.role().index()] = Some(code);
+        }
+        if let Some(graph) = pattern.graph
+            && let Some((min, max)) = self.quads.backend.column_bounds(QuadColumn::G)
+            && let Some(code) = prepared.probe_code(TermRef::Graph(graph))?
+            && eq_on_bounds(min, max, code) == Some(true)
+        {
+            pins[QuadColumn::G.index()] = None;
+        }
+        Ok(Some(pins))
     }
 
     /// The view on the base a located keep leaves: the base rows `rows`
