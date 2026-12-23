@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
+use crate::store::test_hooks::ForcedWaitingSearchMin;
 use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::{Keep, Probe, QuadColumn};
 
@@ -438,10 +439,10 @@ async fn a_search_kept_behind_a_waiting_pass_runs_when_called() {
 }
 
 /// `6,000` quads of [`served_quads`]' shape built in memory by copy, the
-/// graphs of `index:posg` recoded in an encoding no probe reads (pcodec),
-/// as [`pco_coded_build`] recodes a base column: a pass over the `p0` run's
-/// graphs has no probe to read them through.
-async fn unprobed_graph_store() -> VortexRdfStore {
+/// `column` of `index:posg` recoded in an encoding no probe reads (pcodec),
+/// as [`pco_coded_build`] recodes a base column: neither a search nor a
+/// pass over the `p0` run's `column` has a probe to read it through.
+async fn unprobed_posg_store(column: QuadColumn) -> VortexRdfStore {
     use crate::store::indexes::IndexComponent;
     use vortex::encodings::pco::Pco;
     use vortex_array::arrays::struct_::StructArrayExt as _;
@@ -466,7 +467,7 @@ async fn unprobed_graph_store() -> VortexRdfStore {
             .iter()
             .map(|name| {
                 let child = rows.unmasked_field_by_name(name.as_ref()).unwrap().clone();
-                if name.as_ref() != QuadColumn::G.name() {
+                if name.as_ref() != column.name() {
                     return child;
                 }
                 let codes = child.execute::<PrimitiveArray>(&mut ctx).unwrap();
@@ -488,14 +489,14 @@ async fn unprobed_graph_store() -> VortexRdfStore {
 }
 
 /// A keep on a column no probe of the serving component reads (the graphs
-/// of [`unprobed_graph_store`]'s `index:posg`) runs when called, the keeps
+/// of [`unprobed_posg_store`]'s `index:posg`) runs when called, the keeps
 /// waiting before it with it: no pass could read that column, so it is kept
 /// as an unserved view's keep is, in base order. A keep on another column
 /// still waits, and a probe's window over the view keeps the graphs the
 /// same way.
 #[tokio::test]
 async fn a_keep_on_a_column_no_probe_reads_runs_when_called() {
-    let store = unprobed_graph_store().await;
+    let store = unprobed_posg_store(QuadColumn::G).await;
     let view = Run::Whole.view(&store).await;
     assert_eq!(served_component(&view), Some("index:posg"));
     let rows = row_list(&view).await;
@@ -538,6 +539,39 @@ async fn a_keep_on_a_column_no_probe_reads_runs_when_called() {
         .window(0, Some(10));
     let expected = admitted(&base_rows, &[graphs]);
     assert_eq!(probe_rows(&view, &probe).await, expected[..10], "a probe");
+}
+
+/// A served view's set of the column its run is sorted by waits for its
+/// read only where a pass reads that column in the index's order: six of
+/// the objects no probe of [`unprobed_posg_store`]'s `index:posg` reads,
+/// six codes waiting, are kept when called, as an unserved view keeps them,
+/// and the view's statistics give that view's base order before any read,
+/// the order its rows and windows come in.
+#[tokio::test]
+async fn a_set_of_a_column_no_probe_reads_runs_when_called() {
+    let _min = ForcedWaitingSearchMin::set(6);
+    let store = unprobed_posg_store(QuadColumn::O).await;
+    let view = Run::Whole.view(&store).await;
+    assert_eq!(served_component(&view), Some("index:posg"));
+    let base_rows = base_ordered_codes(&view).await;
+    let objects: std::collections::BTreeSet<TermCode> =
+        base_rows.iter().map(|row| row[2]).collect();
+    let keeps = vec![(QuadColumn::O, Keep::set(objects.into_iter().take(6)))];
+    let rec = Recorder::start();
+    let kept = view.keep_many(&keeps).await.unwrap();
+    assert_eq!(rec.count(&Event::SearchWaiting), 0, "runs when called");
+    let stats = kept.view_statistics();
+    assert_eq!(stats.served_component, None, "unserved");
+    assert_eq!(
+        stats.sort_order,
+        Some(crate::store::SortOrder::Spog),
+        "base order"
+    );
+    let expected = admitted(&base_rows, &keeps);
+    assert!(expected.len() > 10, "rows past the window");
+    assert_eq!(row_list(&kept).await, expected, "in base order");
+    let windowed = kept.window(0, 10).await.unwrap();
+    assert_eq!(row_list(&windowed).await, expected[..10], "a window");
 }
 
 /// A window of a served view a pass keep waits on tests the view's rows in

@@ -4,17 +4,21 @@
 //! (`keep_without_pass`) still runs at once, on the view without its waiting
 //! keeps, and the view it returns carries them on; a served view's subject
 //! set behind a waiting keep waits too, since one located in the base comes
-//! back in base order. A read runs the waiting keeps first ([`resolved`]):
-//! over every row, once for the view and its clones, which share the run in
-//! their [`PendingKeeps`]; a window or capped count, only as far as it
-//! reaches ([`pending_reaching`]). Every view a read derives starts from that
-//! run, so no path below the public reads meets a waiting keep. A
-//! by-reference view's keeps run on the located run of its pattern, none of
-//! its ids read, where that costs less than the pass over them: a window or
-//! capped count walks it only as far as it reaches, and a read of every row
-//! takes it where it lists a set or tests nothing at its rows by row id. A
-//! small file run whose ids the point reads read passes over them where its
-//! run would test every keep at every row (`reference.rs`).
+//! back in base order. So does a served view's search of enough codes that
+//! finds the kept rows in order, the first first, called with no keep
+//! waiting (`served_search_waits`): its own read may stop it; any keep after
+//! it runs it first, as it ran when called. A read runs the waiting keeps
+//! first ([`resolved`]): over every row, once for the view and its clones,
+//! which share the run in their [`PendingKeeps`]; a window or capped count,
+//! only as far as it reaches ([`pending_reaching`]). Every view a read
+//! derives starts from that run, so no path below the public reads meets a
+//! waiting keep. A by-reference view's keeps run on the located run of its
+//! pattern, none of its ids read, where that costs less than the pass over
+//! them: a window or capped count walks it only as far as it reaches, and a
+//! read of every row takes it where it lists a set or tests nothing at its
+//! rows by row id. A small file run whose ids the point reads read passes
+//! over them where its run would test every keep at every row
+//! (`reference.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
@@ -34,9 +38,8 @@ use crate::store::schema::QuadColumn;
 /// The keeps waiting on a view, and the view they leave once a read runs
 /// them over its every row: one for the view and its clones.
 pub(in crate::store) struct PendingKeeps {
-    /// The keeps, in the order they were called, each over the previous
-    /// one's rows.
-    keeps: Vec<(QuadColumn, Keep)>,
+    /// What waits.
+    waiting: Waiting,
     /// The view the keeps leave over every row, run by the first read that
     /// needs it and read by every clone after it.
     whole: OnceCell<VortexRdfStore>,
@@ -47,12 +50,16 @@ pub(in crate::store) struct PendingKeeps {
 }
 
 impl PendingKeeps {
-    /// The keeps, by reference, in the order they were called.
+    /// The keeps only a pass answers, by reference, in the order they were
+    /// called. A search waits only on a served view, with no keep before it,
+    /// and a keep after it runs it first ([`keep`](VortexRdfStore::keep)), so
+    /// the keeps asked for, a later keep's or a by-reference view's, are
+    /// passes.
     pub(super) fn passes(&self) -> Vec<(QuadColumn, &Keep)> {
-        self.keeps
-            .iter()
-            .map(|(column, keep)| (*column, keep))
-            .collect()
+        match &self.waiting {
+            Waiting::Passes(keeps) => keeps.iter().map(|(column, keep)| (*column, keep)).collect(),
+            Waiting::Search(_) => unreachable!("a keep runs the search waiting on its view first"),
+        }
     }
 
     /// Whether a read found the pattern's located run declining the keeps
@@ -66,6 +73,17 @@ impl PendingKeeps {
     pub(super) fn decline_run(&self) {
         self.run_declined.store(true, Ordering::Relaxed);
     }
+}
+
+/// What waits on a view.
+enum Waiting {
+    /// Keeps only a pass over the view's rows answers, in the order they
+    /// were called, each over the previous one's rows.
+    Passes(Vec<(QuadColumn, Keep)>),
+    /// A served view's keep a search answers, finding the kept rows in
+    /// order, the first first (`served_search_waits`): a window or capped
+    /// count stops it once it has found the rows it reaches.
+    Search((QuadColumn, Keep)),
 }
 
 impl VortexRdfStore {
@@ -82,11 +100,11 @@ impl VortexRdfStore {
         }
     }
 
-    /// This view with `keeps` waiting on it, run by none of its reads yet.
-    fn with_pending_keeps(&self, keeps: Vec<(QuadColumn, Keep)>) -> Self {
+    /// This view with `waiting` on it, run by none of its reads yet.
+    fn with_waiting(&self, waiting: Waiting) -> Self {
         Self {
             pending_keeps: Some(Arc::new(PendingKeeps {
-                keeps,
+                waiting,
                 whole: OnceCell::new(),
                 run_declined: AtomicBool::new(false),
             })),
@@ -94,25 +112,70 @@ impl VortexRdfStore {
         }
     }
 
+    /// The keeps only a pass answers waiting on this view
+    /// ([`PendingKeeps::passes`]), none where no keep waits.
+    fn waiting_passes(&self) -> Vec<(QuadColumn, Keep)> {
+        self.pending_keeps
+            .as_deref()
+            .map_or_else(Vec::new, |pending| {
+                pending
+                    .passes()
+                    .into_iter()
+                    .map(|(column, keep)| (column, keep.clone()))
+                    .collect()
+            })
+    }
+
     /// This view with the keep of `column` to `keep` waiting after its own.
     pub(super) fn with_pending_keep(&self, column: QuadColumn, keep: &Keep) -> Self {
         observe!(KeepPending);
-        let mut keeps = self
-            .pending_keeps
-            .as_ref()
-            .map_or_else(Vec::new, |pending| pending.keeps.clone());
+        let mut keeps = self.waiting_passes();
         keeps.push((column, keep.clone()));
-        self.with_pending_keeps(keeps)
+        self.with_waiting(Waiting::Passes(keeps))
+    }
+
+    /// This view, which no keep waits on, with the search of `column` for
+    /// `keep` waiting for its read (`served_search_waits`).
+    pub(super) fn with_waiting_search(&self, column: QuadColumn, keep: &Keep) -> Self {
+        observe!(SearchWaiting);
+        self.with_waiting(Waiting::Search((column, keep.clone())))
+    }
+
+    /// Whether a search waits on this view.
+    pub(super) fn has_waiting_search(&self) -> bool {
+        self.pending_keeps
+            .as_deref()
+            .is_some_and(|pending| matches!(pending.waiting, Waiting::Search(_)))
+    }
+
+    /// The search of `column` for `keep` that waits on this view, run on the
+    /// view beneath it as [`keep`](VortexRdfStore::keep) would have run it
+    /// when called, found as far as the code whose rows bring them to
+    /// `reach` (`usize::MAX`: every code).
+    async fn run_waiting_search(
+        &self,
+        column: QuadColumn,
+        keep: &Keep,
+        reach: usize,
+    ) -> Result<Self> {
+        match self
+            .served_keep_without_pass(column, keep, true, reach)
+            .await?
+        {
+            Some(found) => Ok(found),
+            // A search waits only where it answers (`served_search_waits`).
+            None => Box::pin(self.keep_reaching(&[(column, keep.clone())], reach)).await,
+        }
     }
 
     /// `kept`, a narrowing of this view's rows before its waiting keeps, with
     /// those keeps waiting on it. Its run is its own: this view's would hand
     /// it rows it does not hold.
     pub(super) fn carrying_pending_keeps(&self, kept: Self) -> Self {
-        match &self.pending_keeps {
-            Some(pending) => kept.with_pending_keeps(pending.keeps.clone()),
-            None => kept,
+        if !self.has_pending_keeps() {
+            return kept;
         }
+        kept.with_waiting(Waiting::Passes(self.waiting_passes()))
     }
 
     /// The view this view's reads read: the view itself when no keep waits
@@ -145,14 +208,17 @@ impl VortexRdfStore {
     /// that run declines, or a small file run's ids are read and its run
     /// would test every keep at every row, the lookups its keeps allow,
     /// which `keep` left waiting with them, then a pass
-    /// ([`keep_reaching`](Self::keep_reaching)). Any other view's are one
-    /// pass over its rows before the keeps, in their order (base order, or a
-    /// served view's index's order), that stops once `reach` are kept
-    /// ([`passed`](Self::passed)). A walk or pass that keeps fewer went
-    /// through every row, and lookups that keep more kept every row, so
-    /// either's rows are the keeps' run: it is cached for the view and its
-    /// clones, as a read that runs them whole caches theirs. The empty view
-    /// for no row, which reads nothing.
+    /// ([`keep_reaching`](Self::keep_reaching)). A served view's waiting
+    /// search stops at the code whose rows bring them to `reach`, that
+    /// code's rows past it kept too. Any other view's are one pass over its
+    /// rows before the keeps, in their order (base order, or a served view's
+    /// index's order), that stops once `reach` are kept
+    /// ([`passed`](Self::passed)). A walk, pass or waiting search that keeps
+    /// fewer went through every row, and a by-reference view's lookups,
+    /// which stop at no reach, kept every row where they keep more, so their
+    /// rows are the keeps' run: it is cached for the view and its clones, as
+    /// a read that runs them whole caches theirs. The empty view for no row,
+    /// which reads nothing.
     pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
         let unkept = self.without_pending_keeps();
         let Some(pending) = &self.pending_keeps else {
@@ -161,30 +227,47 @@ impl VortexRdfStore {
         if reach == 0 {
             return Ok(unkept.empty_view());
         }
-        let passes = pending.passes();
         // The pass, every view's but a by-reference one's, runs inline: a
         // read's future then holds the pass, the view it reads and a few
         // words. A by-reference view's walk of its pattern's run and its
-        // lookups, rarer than the pass and as large or larger, are boxed, so
-        // neither sets the size of every read's future.
-        let reached = if unkept.run_pattern().is_none() {
-            unkept.passed(&passes, reach).await?
-        } else if let Some(kept) = Box::pin(unkept.pattern_kept(pending, reach)).await? {
-            kept
-        } else {
-            // Keeps `keep` left waiting before looking them up: their
-            // lookups first, then the pass.
-            Box::pin(unkept.keep_reaching(&pending.keeps, reach)).await?
+        // lookups, and a served view's waiting search, rarer than the pass
+        // and as large or larger, are boxed, so none sets the size of every
+        // read's future.
+        let (reached, whole) = match &pending.waiting {
+            Waiting::Passes(keeps) => {
+                let passes = pending.passes();
+                let reached = if unkept.run_pattern().is_none() {
+                    unkept.passed(&passes, reach).await?
+                } else if let Some(kept) = Box::pin(unkept.pattern_kept(pending, reach)).await? {
+                    kept
+                } else {
+                    // Keeps `keep` left waiting before looking them up:
+                    // their lookups first, then the pass.
+                    Box::pin(unkept.keep_reaching(keeps, reach)).await?
+                };
+                // Fewer kept rows than the walk or pass reached for: it went
+                // through every row. More: lookups, which stop at no reach,
+                // kept every row.
+                let whole = reached
+                    .quads
+                    .selection_count()?
+                    .is_some_and(|rows| rows != reach);
+                (reached, whole)
+            }
+            Waiting::Search((column, keep)) => {
+                let reached = Box::pin(unkept.run_waiting_search(*column, keep, reach)).await?;
+                // Fewer kept rows than the read reached for: it searched
+                // every code. More are the rows of the code that brought them
+                // to `reach`, past it.
+                let whole = reached
+                    .quads
+                    .selection_count()?
+                    .is_some_and(|rows| rows < reach);
+                (reached, whole)
+            }
         };
-        // Fewer kept rows than the walk or pass reached for: it went
-        // through every row. More: lookups, which stop at no reach, kept
-        // every row.
         // A cell already set, or a run in flight, keeps its own.
-        if reached
-            .quads
-            .selection_count()?
-            .is_some_and(|rows| rows != reach)
-        {
+        if whole {
             let _ = pending.whole.set(reached.clone());
         }
         Ok(reached)
@@ -222,10 +305,11 @@ impl VortexRdfStore {
     /// `None` when none does. A cap of every row (`usize::MAX`), or one on a
     /// view whose keeps a read has run, is the capped count of their run, run
     /// over every row and cached for the view and its clones. Any other is
-    /// the count of the kept view's first `limit` rows
+    /// the capped count of the kept view's first `limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops once it has kept
-    /// `limit`, and the count of lookups that keep more stops there too.
+    /// `limit`, a waiting search at the code whose rows bring them there, and
+    /// the count of lookups that keep more stops there too.
     pub(in crate::store) async fn pending_count_capped(
         &self,
         limit: usize,
@@ -250,17 +334,28 @@ impl VortexRdfStore {
         let Some(pending) = &self.pending_keeps else {
             return Ok(self.clone());
         };
-        observe!(PendingKeepsRun(pending.keeps.len()));
         let unkept = self.without_pending_keeps();
-        // Boxed, as in `pending_reaching`: every read of a view whose keeps
-        // wait awaits this future until their run is cached, and the walk,
-        // which only a by-reference view takes, would set its size.
-        if unkept.run_pattern().is_some()
-            && let Some(kept) = Box::pin(unkept.pattern_kept(pending, usize::MAX)).await?
-        {
-            return Ok(kept);
+        match &pending.waiting {
+            Waiting::Passes(keeps) => {
+                observe!(PendingKeepsRun(keeps.len()));
+                // Boxed, as in `pending_reaching`: every read of a view whose
+                // keeps wait awaits this future until their run is cached,
+                // and the walk, which only a by-reference view takes, would
+                // set its size.
+                if unkept.run_pattern().is_some()
+                    && let Some(kept) = Box::pin(unkept.pattern_kept(pending, usize::MAX)).await?
+                {
+                    return Ok(kept);
+                }
+                unkept.keep_many_now(keeps).await
+            }
+            Waiting::Search((column, keep)) => {
+                observe!(PendingKeepsRun(1));
+                // Boxed for the same reason: only a served view's search
+                // waits.
+                Box::pin(unkept.run_waiting_search(*column, keep, usize::MAX)).await
+            }
         }
-        unkept.keep_many_now(&pending.keeps).await
     }
 }
 

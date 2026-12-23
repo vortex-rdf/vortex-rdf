@@ -136,8 +136,13 @@ impl VortexRdfStore {
     /// or an unserved view over base columns the cache cannot hand out as
     /// non-nullable code primitives (encoded); callers then read the rows, as
     /// [`code_columns_gathered`](Self::code_columns_gathered) does after
-    /// trying this.
+    /// trying this. Never of a view keeps wait on, whose rows a read runs
+    /// them over first ([`resolved`](Self::resolved)).
     pub(crate) fn code_columns(&self) -> Result<Option<[Buffer<TermCode>; 4]>> {
+        debug_assert!(
+            !self.has_pending_keeps(),
+            "the codes of a view whose keeps wait are read off their run"
+        );
         if !self.is_code_view() {
             return Ok(None);
         }

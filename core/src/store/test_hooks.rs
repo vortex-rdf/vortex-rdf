@@ -189,6 +189,13 @@ override_hook! {
     /// past this one.
     POINT_CAP: usize, forced_point_cap, ForcedPointCap;
 
+    /// While alive, a served view's search of a set of at least `codes`
+    /// codes waits for the view's read on this thread, in place of
+    /// `WAITING_SEARCH_MIN_CODES` (`query/served/keep.rs`): a fixture too
+    /// small for the planner to search that many codes still has sets that
+    /// wait.
+    WAITING_SEARCH_MIN: usize, forced_waiting_search_min, ForcedWaitingSearchMin;
+
     /// While alive, this thread's reads decide their checked rows zone by
     /// zone (`true`) or row by row (`false`), whatever `VORTEX_RDF_ZONES`
     /// says.
