@@ -677,7 +677,8 @@ impl Node<'_> {
     /// `ends`, where the two bounds would each search the runs again, and a
     /// dictionary over run-end codes does the same with each run's value read
     /// through the dictionary, where a bisection of its positions would
-    /// search the codes' ends at every step. A
+    /// search the codes' ends at every step; one over chunked codes searches
+    /// the chunks holding the bounds, as [`Self::bounds_in`] does. A
     /// frame of reference takes its child's bounds of the needle less the
     /// reference, and a bit-packed node searches once: the lower bound's
     /// probes cap the needle's rows at the first value they read above it,
@@ -701,6 +702,7 @@ impl Node<'_> {
             }
             Node::Dict(d) => match d.runs() {
                 Some((runs, value_of)) => runs.bounds(needle, value_of),
+                None if d.chunked_codes().is_some() => self.bounds_in(0..self.len(), needle),
                 None => (self.lower_bound(needle), self.upper_bound(needle)),
             },
             _ => (self.lower_bound(needle), self.upper_bound(needle)),

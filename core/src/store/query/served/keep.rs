@@ -3,7 +3,7 @@
 //! leave ([`ServedKeys`](crate::store::indexes::ServedKeys)), so the rows
 //! tested are those that can pass rather than every row the view covers.
 //! The kept view stays served, in the index's order, but for a subject set
-//! located in the base (3).
+//! located in the base (3) or a predicate set listed from its own index (4).
 //!
 //! 1. A column the view's terms pin holds one code over the view: the keep
 //!    keeps the view as it is, or nothing.
@@ -14,7 +14,7 @@
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
 //!    which is sorted by subject, for a set kept of the view's whole run
-//!    while no keep of 4 waits before it: each kept subject's rows found by
+//!    while no keep of 5 waits before it: each kept subject's rows found by
 //!    binary search and narrowed to the view's pinned prefix the same way
 //!    (`query/keep/subjects.rs`). A column pinned past that prefix is read
 //!    at those rows, which hold the subjects' rows in every graph, so a
@@ -27,10 +27,19 @@
 //!    covers is then tested once, when called, and the kept rows read off
 //!    the base, in base order, as every other read of the keep reads them.
 //!    Behind one every read searches every subject and gives up alike: it
-//!    passes (4). A narrowed view (a window,
-//!    partition, keep or chained match) passes (4), since the rows it covers
+//!    passes (5). A narrowed view (a window,
+//!    partition, keep or chained match) passes (5), since the rows it covers
 //!    are a part of the run the base does not know.
-//! 4. Any other keep, and a set too large for its lookups to cost less than
+//! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
+//!    `??og`, whose graph is pinned past both), is listed from its own
+//!    index for a set kept of the view's whole run while no keep of 5 waits
+//!    before it, over a base in global `(s, p, o, g)` order: each kept
+//!    predicate's run of `index:posg` narrowed to the view's object, the
+//!    graph checked in place there, and the runs' row ids merged
+//!    (`query/located/listed.rs`). The listing needs none of the view's
+//!    rows, so it is weighed before they are found. The kept view is a view
+//!    on the base, read in base order, as 3's is.
+//! 5. Any other keep, and a set too large for its lookups to cost less than
 //!    the pass ([`Question::ServedSearch`], [`Question::ServedLocate`]), tests
 //!    the rows the view covers in the index's order. It waits on the view
 //!    (`query/keep/pending.rs`): a window or capped count tests them only
@@ -160,9 +169,9 @@ impl VortexRdfStore {
     /// prefix, find the kept rows in order: they stop once they hold
     /// `reach` (`usize::MAX`: every row), the kept view then holding the
     /// first rows of the whole keep. The kept view comes with whether it
-    /// holds every kept row whatever `reach`: a pinned code's, an empty
-    /// view's, and the pass's that answers where a location gives up. `None`
-    /// where only a pass answers, and for a view no plan serves.
+    /// holds every kept row whatever `reach`: a pinned code's, a listing's,
+    /// an empty view's, and the pass's that answers where a location gives
+    /// up. `None` where only a pass answers, and for a view no plan serves.
     pub(in crate::store::query) async fn served_keep_without_pass(
         &self,
         column: QuadColumn,
@@ -187,6 +196,29 @@ impl VortexRdfStore {
             KeyRole::Sorted => true,
             KeyRole::Behind => false,
         };
+        // A set on `p` or `o` behind the run's key, listed from that slot's
+        // own index before the view's span is found: the listing needs none
+        // of the view's rows, which a pass it leaves the keep to reads in
+        // its turn.
+        if let (QuadColumn::P | QuadColumn::O, Keep::Set(codes)) = (column, keep)
+            && !sorted
+            && locate
+            && !served.is_narrowed()
+            && self.quads.subject_sorted()
+        {
+            let pins = keys.pins();
+            // Weighed against the most rows the view may hold, as a lookup is
+            // ([`Served::may_look_up`]).
+            let at_most = served.rows_at_most();
+            let Some(listing) = self.view_listing(column, codes, &pins, None, at_most, true) else {
+                return Ok(None);
+            };
+            // Boxed: its searches and reads would otherwise enlarge every
+            // served keep's future.
+            return Ok(Box::pin(listing.rows())
+                .await?
+                .map(|rows| (self.located_view(rows), true)));
+        }
         if !served.may_look_up(column, keep, locate) {
             return Ok(None);
         }

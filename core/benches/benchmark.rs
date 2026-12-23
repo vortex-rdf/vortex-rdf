@@ -1275,6 +1275,146 @@ fn view_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
+/// The other-order benches' IRI named `name` ([`hub_file`]).
+fn hub_iri(name: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("http://example.org/hubs/{name}"))
+}
+
+/// 16 hubs, each linking and tagging the same 4,000 objects (128,000
+/// quads), with the index set `index`, written once under
+/// `target/bench_vortex_files`: a hub's 8,000 rows in the base are sorted by
+/// predicate, then object, so a set of objects is no run of them.
+fn hub_file(index: Index) -> PathBuf {
+    use oxrdf::{GraphName, Quad};
+    use vortex_rdf_core::RawQuad;
+    static PATHS: OnceLock<Mutex<HashMap<&'static str, PathBuf>>> = OnceLock::new();
+    let mut paths = PATHS.get_or_init(Default::default).lock().unwrap();
+    paths
+        .entry(index.short())
+        .or_insert_with(|| {
+            let quads = (0..16).flat_map(|h| {
+                ["link", "tag"].into_iter().flat_map(move |p| {
+                    (0..4_000).map(move |j| {
+                        let subject = hub_iri(&format!("hub{h:02}"));
+                        let object = hub_iri(&format!("o{j:04}"));
+                        let quad = Quad::new(subject, hub_iri(p), object, GraphName::DefaultGraph);
+                        RawQuad::from_quad(&quad)
+                    })
+                })
+            });
+            let dir = PathBuf::from("target/bench_vortex_files");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("hubs_{}.vortex", index.short()));
+            rt().block_on(async {
+                io::quads_stream_to_vortex_file(
+                    stream::iter(quads.map(Ok)),
+                    &path,
+                    LayoutStrategy::Dictionary,
+                    index.types(),
+                )
+                .await
+                .expect("write the hub bench file");
+            });
+            path
+        })
+        .clone()
+}
+
+/// The hub store of `residency` with the index set `index` ([`hub_file`]),
+/// beside the code of its hub `hub03` and the keep of eight objects spread
+/// over the 4,000 (`o{j * 500}`): a nested loop's `VALUES`, which no hub's
+/// rows hold as one run. A bench cannot see the path it times: the core
+/// test `the_other_order_benches_list` holds that each read below lists the
+/// set from the object's own index.
+fn other_order_keep(
+    residency: DictResidency,
+    index: Index,
+) -> (
+    VortexRdfStore,
+    vortex_rdf_core::TermCode,
+    vortex_rdf_core::Keep,
+) {
+    let store = rt().block_on(residency.open(&hub_file(index)));
+    let (hub, keep) = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let names =
+            std::iter::once("hub03".to_owned()).chain((0..8).map(|j| format!("o{:04}", j * 500)));
+        let mut codes = Vec::new();
+        for name in names {
+            let spelling = format!("<{}>", hub_iri(&name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a hub term's code"),
+            );
+        }
+        (
+            codes[0],
+            vortex_rdf_core::Keep::set(codes[1..].iter().copied()),
+        )
+    });
+    (store, hub, keep)
+}
+
+/// `COUNT` of `<hub03> ? ? ?` kept to [`other_order_keep`]'s eight objects,
+/// through `count_probe`: the hub's 8,000-row run in the base, by copy, whose
+/// keep `index:ospg` lists (eight searches and 16 rows) rather than the run
+/// testing its every row.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_other_order_count(bencher: divan::Bencher, residency: &DictResidency) {
+    use vortex_rdf_core::CodePattern;
+    let (store, hub, keep) = other_order_keep(*residency, Index::ByCopy);
+    let probe =
+        Probe::from(CodePattern::new(Some(hub), None, None, None)).keep(QuadColumn::O, keep);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `COUNT` of the view `<hub03> ? ? ?` kept to [`other_order_keep`]'s eight
+/// objects, by copy: `match_pattern`, `keep` on the object and `size`, run
+/// afresh each iteration, the keep listing the 16 rows from `index:ospg`
+/// rather than passing over the hub's 8,000.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_other_order_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, _, keep) = other_order_keep(*residency, Index::ByCopy);
+    let hub = NamedOrBlankNode::NamedNode(hub_iri("hub03"));
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(Some(&hub), None, None, None)
+                .await
+                .expect("match the hub")
+                .keep(QuadColumn::O, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
+/// `COUNT` of every row kept to [`other_order_keep`]'s eight objects, by
+/// reference: `match_pattern` of no term, `keep` on the object and `size`,
+/// run afresh each iteration, the keep listing their 256 rows from
+/// `index:ref-o` rather than passing over the 128,000.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_every_row_listed_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, _, keep) = other_order_keep(*residency, Index::ByReference);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, None, None, None)
+                .await
+                .expect("match every row")
+                .keep(QuadColumn::O, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
 /// A term predicate over 4,096 candidate codes spread across the dictionary:
 /// the per-query FILTER evaluation (resident: a cursor read per code read;
 /// file-backed: the windows holding them).

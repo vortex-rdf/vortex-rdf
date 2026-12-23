@@ -45,8 +45,9 @@ impl VortexRdfStore {
     /// else one pass over the selected rows of its column
     /// ([`keep_by_pass`](Self::keep_by_pass)), a compare left pending
     /// compared first, its matches searched again where they may be a run
-    /// the search takes. Async only for its binary search, written once for
-    /// both backends ([`SortedColumn`]): nothing it awaits waits.
+    /// the search takes. Async only for its binary search and listing, each
+    /// written once for both backends ([`SortedColumn`]): nothing it awaits
+    /// waits.
     pub(super) async fn keep_in_memory(
         &self,
         memory: &MemoryBase,
@@ -134,13 +135,14 @@ impl VortexRdfStore {
     }
 
     /// The keep of this in-memory view, `memory` its base, where a binary
-    /// search answers it ([`keep_sorted_run`](Self::keep_sorted_run)): over
-    /// the rows a compare left pending still has to compare, which stays
-    /// pending over the rows it admits, as a file view's pending filter
-    /// waits on the rows a keep locates; else over the view's selection,
-    /// deferred ids materialized. `None` where only a pass answers it, a
-    /// pending compare left uncompared. The empty view for a selection of
-    /// no row.
+    /// search answers it ([`keep_sorted_run`](Self::keep_sorted_run)), or
+    /// else a listing of a set on `p` or `o` from that slot's own index
+    /// ([`listed_keep`](Self::listed_keep)): over the rows a compare left
+    /// pending still has to compare, which stays pending over the rows it
+    /// admits, as a file view's pending filter waits on the rows a keep
+    /// locates; else over the view's selection, deferred ids materialized.
+    /// `None` where only a pass answers it, a pending compare left
+    /// uncompared. The empty view for a selection of no row.
     pub(super) async fn keep_without_pass_in_memory(
         &self,
         memory: &MemoryBase,
@@ -154,7 +156,7 @@ impl VortexRdfStore {
         if let ViewSelection::Residual(pending) = &self.quads.selection
             && let Some(rows) = pending.rows_to_compare()
         {
-            let Some(located) = Self::keep_sorted_run(
+            let located = match Self::keep_sorted_run(
                 &struct_arr,
                 base,
                 probes,
@@ -164,15 +166,21 @@ impl VortexRdfStore {
                 Declined::Compare,
             )
             .await?
-            else {
-                return Ok(None);
+            {
+                Some(located) => {
+                    observe!(SortedRunKeep);
+                    debug::step!(
+                        t,
+                        "[keep] {:?} located by binary search before a pending compare",
+                        column
+                    );
+                    located
+                }
+                None => match self.listed_keep(column, keep, rows, base_len).await? {
+                    Some(listed) => listed,
+                    None => return Ok(None),
+                },
             };
-            observe!(SortedRunKeep);
-            debug::step!(
-                t,
-                "[keep] {:?} located by binary search before a pending compare",
-                column
-            );
             let selection = pending.narrowed(located, &[])?;
             if selection.len_if_known(base_len) == Some(0) {
                 return Ok(Some(self.empty_view()));
@@ -183,7 +191,7 @@ impl VortexRdfStore {
         if selection.is_empty(base_len) {
             return Ok(Some(self.empty_view()));
         }
-        let Some(narrowed) = Self::keep_sorted_run(
+        let narrowed = match Self::keep_sorted_run(
             &struct_arr,
             base,
             probes,
@@ -193,15 +201,21 @@ impl VortexRdfStore {
             Declined::Pass,
         )
         .await?
-        else {
-            return Ok(None);
+        {
+            Some(narrowed) => {
+                observe!(SortedRunKeep);
+                debug::step!(
+                    t,
+                    "[keep] {:?} narrowed by binary search inside a sorted run",
+                    column
+                );
+                narrowed
+            }
+            None => match self.listed_keep(column, keep, &selection, base_len).await? {
+                Some(listed) => listed,
+                None => return Ok(None),
+            },
         };
-        observe!(SortedRunKeep);
-        debug::step!(
-            t,
-            "[keep] {:?} narrowed by binary search inside a sorted run",
-            column
-        );
         if narrowed.is_empty(base_len) {
             return Ok(Some(self.empty_view()));
         }

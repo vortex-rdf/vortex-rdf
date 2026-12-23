@@ -142,7 +142,11 @@ plateaus and windows of 16 values or fewer cost what bisection does. A
 `bounds_in` window's upper bound is then bisected for between its lower bound
 and the nearest row the lower search found past the needle: a few rows when
 the needle's rows are few. A bit-packed node's `bounds`, and a frame of
-reference's over one (the needle less the reference), search the same way.
+reference's over one (the needle less the reference), search the same way. A
+dictionary whose codes are runs is searched by its runs' values, each read
+through the dictionary; one whose codes are chunked, as a column read into
+memory from a file of several chunks holds them, first picks the chunks
+holding the bounds by their last values, as a chunked node does.
 
 ## The `layout` feature
 

@@ -284,9 +284,12 @@ keeps apply to its run: a keep on a slot the pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range or a set of one
-code wholly; a set on the other reference slot of a reference run (`o` of
-a predicate's run in `index:ref-p`, `p` of an object's in `index:ref-o`)
-becomes the rows its codes' runs list in that slot's own reference index,
+code wholly; a set on `p` or `o` that the run neither binds nor is sorted
+by (`o` of a subject's run in the quad table or of a predicate's in
+`index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`)
+becomes the rows its codes' runs list in that slot's own index (a copy
+whose key leads with it, else its reference index; an `index:ospg` run
+only over a quad table in global `(s, p, o, g)` order, its own order then),
 merged by row id and checked against the pattern, where its codes, at 64
 rows of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list,
 at 2 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:

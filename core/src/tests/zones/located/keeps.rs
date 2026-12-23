@@ -337,14 +337,19 @@ async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
 
 /// `"Taxon"`'s run on `index:ospg`, its first 40,000 rows (`"Taxon"` sorts
 /// before every `"o…"` object), kept to predicate `link`, which none of its
-/// rows hold: the run's predicate zones class it, on file and in memory, so
-/// its zones 0 to 3, which hold `type` alone, are skipped unread, and only
-/// its rows in zone 4, which it shares with `link`'s rows, are tested.
+/// rows hold, and left to test (its listing from `index:posg`, one search
+/// finding no row, forced to cost more): the run's predicate zones class
+/// it, on file and in memory, so its zones 0 to 3, which hold `type` alone,
+/// are skipped unread, and only its rows in zone 4, which it shares with
+/// `link`'s rows, are tested.
 #[tokio::test]
 async fn a_predicate_keep_on_a_copy_run_reads_only_its_mixed_zones() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
     if !locate_enabled() {
         return;
     }
+    let _costs = ForcedListingTestRows::set((u64::MAX, u64::MAX));
     let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
     for (tag, store) in &stores {
         let taxon = code_of(store, "\"Taxon\"").await;
