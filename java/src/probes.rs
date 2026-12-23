@@ -58,7 +58,7 @@ pub(crate) fn java_probes(
 }
 
 /// Every term of a `String[]`, `None` for a `null`; none when no array came.
-fn java_terms(
+pub(crate) fn java_terms(
     env: &mut Env<'_>,
     terms: &JObjectArray<'_, JString<'_>>,
 ) -> Result<Vec<Option<String>>, Failure> {

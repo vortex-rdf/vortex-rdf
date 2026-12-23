@@ -102,6 +102,24 @@ store.countMany(List.of(names, Probe.of(alice, null, null, null)));  // long[], 
 - `keep(position, codes...)` keeps the rows whose code at that position is one of the codes, and `keepRange(position, start, end)` those whose code is from `start` to `end`, exclusive: a term kind (`TermDictionary.ranges()`) is one such range. Keeps need a store with a term dictionary and apply in order.
 - `countMany` counts several probes in one call, each as a task of its own on the library's threads, so a file store overlaps their reads. Every probe is checked before any is counted. At most a lookahead of them run at a time, twice the processors and at least 64 by default; `countMany(probes, lookahead, cancel)` sets a smaller one for heavy scan probes.
 
+## View statistics
+
+`viewStatistics` takes a probe as `count` does and answers what the store promises about its view before reading it, for a planner that orders joins or sizes its tables: a `ViewStatistics` of a `CountHint` of the view's rows and one per position, in `{s, p, o, g}` order, of the distinct terms its rows hold there, or `null` where the store knows nothing without reading.
+
+```java
+import org.vortexrdf.ViewStatistics;
+import org.vortexrdf.ViewStatistics.CountHint;
+
+ViewStatistics stats = store.viewStatistics(names);           // or viewStatistics(s, p, o, g)
+CountHint rows = stats.rows();                                // rows.exact(): a Long, null where unknown; rows.upperBound()
+CountHint[] distinct = stats.distinctCounts();                // {s, p, o, g}: subjects and objects; p and g are null
+store.viewStatistics(names.limit(10)).rows().upperBound();    // at most 10
+```
+
+- The view is the one `count` counts, built as Rust chains `match_pattern`, `keep_many` and `window` (core's `probe_statistics`): its terms are looked up, and each keep runs or waits as Rust's `keep` decides. One that waits, such as a keep only a scan over the rows answers, leaves the rows before it as the bound of the count, as a filter still to test them does. A window runs waiting keeps and filters only as far as its last row, and counts the rows it keeps. Building the view is that chain's work, so a keep that runs, or a window over a keep or filter that waits, costs about what `count` does for the same probe.
+- A probe that binds a predicate, on a Dictionary store with predicate counts (every one this version builds, and a file that carries them: [file format §3.2](../docs/file-format.md#32-the-predicate-counts)), holds the hints of its subjects and objects: exact while its row count is exact and is every quad with that predicate (a predicate a `secondary-by-copy` index serves as one run, say), otherwise bounds, the lesser of the predicate's counts and the view's row bound, so a probe binding the predicate alone has the predicate's own counts as its bounds even where `rows().exact()` is null. No other view and no other position has one ([interfaces §3](../docs/interfaces.md#3-what-a-view-promises-before-it-is-read)).
+- `ViewStatistics` and `CountHint` are values: `distinctCounts()` answers a copy, and both compare by value. `viewStatistics(probe, cancel)` races a `CancelToken` as `count` does.
+
 ## Term codes (low-level)
 
 A store of the `dictionary` layout keeps each term once in a sorted dictionary and its columns hold integer **term codes**. A query engine that holds codes (a join's per-binding lookup, say) can bind a probe's positions to codes and skip the term lookups altogether; a probe may mix terms and codes.
@@ -144,6 +162,26 @@ try (CodeChunks chunks = store.matchCodeChunks(byName)) {
 When a store can locate a probe's rows by binary search, a probe is one located run: a prefix of the quad table's `(s, p, o, g)` order, with `secondary-by-copy` one of the predicate- and object-led orders, or with `secondary-by-reference` a predicate's or an object's rows, which its reference index lists in the quad table's order, in a file or in memory. A probe binding codes alone needs no dictionary search; one binding terms needs one search per term, on a store whose rows are all in its dictionary (a term the dictionary lacks matches nothing). Its keeps narrow the run: a keep on a bound position by its code, one on the position the run is sorted by (the first after the bound ones) by binary search, a set of objects on a predicate's reference run (or of predicates on an object's) by reading those codes' own runs in their reference index, merged in the run's order, where that costs less than testing the rows the probe reads (64 rows of the run a code, and 8 a row the codes list), and any other by testing the run's rows. Any other probe takes the general match, which returns the same rows, and so does one with a keep the general match looks up for less than that test: a keep on the position the run is sorted by, or on the subject of a reference run, which it searches, over more than 64 rows of the run a code, or a set of subjects, which it locates, over more than 64 rows a subject; on a `secondary-by-copy` order, only while the general match looks them up rather than reading the whole run, up to (the run's rows + 8,192) / 512 codes searched, or / 256 subjects located. A pattern with a bound slot past the located prefix (a bound graph after a free position) checks the run's rows against it, a zone at a time: the store's statistics settle most zones whole (none of their rows hold the graph, or all do), so a count reads only the zones holding the graph among other graphs, on their encoding, and a window reads only those zones' rows. A first window that the run's first 4,096 rows fill, such as a 64-row first page, is read from those rows without asking the statistics. Every `matchCodes` window still finds its place anew, while `matchCodeChunks` reads each row it checks once.
 
 For measurements, four switches are read once when the native library loads: `VORTEX_RDF_LOCATE=0` makes every probe take the general match, `VORTEX_RDF_ZONES=0` makes a located run check every row instead of deciding zones from the store's statistics, and leaves the general match's zone pruning to the bounds, without the recorded graphs, `VORTEX_RDF_SPREAD=0` keeps every in-memory compare on its calling thread, where a wide one running alone would spread over the cores, and `VORTEX_RDF_COUNTERS=1` makes `VortexRdfStore.engineCounters()` count the encoded-search work (leaves searched encoded or decoded, probes, gathers, equality scans), a located run's zone decisions (`zone_column`, `zone_none`, `zone_all`, `zone_recorded`, `zone_counted`) and the rows it reads to check (`check_read`); all zero without it.
+
+## Testing term conditions over codes
+
+`TermDictionary.filterCodes` tests a SPARQL condition on terms, such as a `FILTER`'s regular expression, numeric bound, language or datatype, over candidate codes in one native call, so an engine need not decode each candidate to test it. `filterCodesAll` tests a conjunction, such as the two bounds of a range, reading each candidate once for all its members. The kinds, options, checks and answers are those of Python's `TermDict.filter_codes` and `filter_codes_all`.
+
+```java
+TermDictionary.CodeRange literals = dict.ranges().literals();
+long[] candidates = LongStream.range(literals.start(), literals.end()).toArray();  // every literal, say
+TermDictionary.Filtered names = dict.filterCodes(TermPredicate.of("regex", "^ali").flags("i"), candidates);
+TermDictionary.Filtered range = dict.filterCodesAll(
+        List.of(TermPredicate.of("num_gt", "5"), TermPredicate.of("num_lt", "10")), candidates);
+Probe byName = Probe.of(null, "<http://xmlns.com/foaf/0.1/name>", null, null);
+if (names.undecided().length == 0) {  // else the engine tests those codes' terms itself and keeps those that pass
+    long n = store.count(byName.keep(Position.OBJECT, names.passed()));  // the rows whose name passes
+}
+```
+
+- The candidates are sorted, unique codes inside the dictionary. The answer is two ascending subsets of them, `passed()` and `undecided()`; a candidate in neither fails.
+- A verdict is made natively only where it is certain: a candidate an engine may read differently is undecided, for the engine to test itself. An engine keeps the passed codes, tests the undecided ones and drops the rest.
+- `TermPredicate.of(kind, arg)` builds a predicate; `flags` sets `regex`'s flags, and `caseMap` and `asStr` the string kinds' options; `TermPredicate`'s documentation lists the kinds. An unknown kind, an argument the kind cannot read or an option it does not take raises `IllegalArgumentException` when a dictionary tests the predicate.
 
 ## Streaming a match
 
@@ -190,7 +228,7 @@ On Linux with glibc, the buffers a large read frees go back to the kernel and th
 
 ## Development
 
-The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes. The JUnit suite checks the same through the real library; it reads stores and an oracle file that the crate's `fixtures` example writes:
+The Rust side (`src/engine.rs` and the modules beside it, the logic, and `src/lib.rs`, the JNI glue) is tested by `tests/engine.rs`, `tests/payload.rs` and `tests/streams.rs` against a scan of the quads it was built from, for every pattern shape, layout and index set, by terms and by codes. The JUnit suite checks the same through the real library; it reads stores and oracle files that the crate's `fixtures` example writes:
 
 ```bash
 cargo build -p vortex-rdf-java

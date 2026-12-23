@@ -9,9 +9,11 @@
 
 use std::sync::Arc;
 
+use vortex_buffer::Buffer;
 use vortex_rdf_core::blocking::{Batch, Token, pull, runtime};
 use vortex_rdf_core::{
-    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, VortexRdfError, VortexRdfStore,
+    DictReader, DictSnapshot, KindRanges, Probe, QuadColumn, Result, TermPredicate, VortexRdfError,
+    VortexRdfStore,
 };
 
 use crate::payload::{Limits, Payload, ROW_BYTES, encode_lookup, write_rows};
@@ -98,6 +100,21 @@ impl Store {
             lookahead,
             |store, probe| async move { Ok(store.count_probe(&probe).await? as u64) },
         )
+    }
+
+    /// A probe's view statistics, racing `token`: core's [`VortexRdfStore::probe_statistics`], those of the view
+    /// Rust's `match_pattern`, `keep_many` and `window` chain for the probe, so a keep only a pass over the rows
+    /// answers waits and the rows before it bound the count. A view binding a predicate of a Dictionary store written
+    /// since its file counts each predicate holds the distinct-count hints of its subjects and objects.
+    pub fn view_statistics(
+        &self,
+        probe: Probe,
+        token: Option<&Token>,
+    ) -> Result<vortex_rdf_core::ViewStatistics> {
+        let store = Arc::clone(&self.store);
+        pull(runtime(), token, async move {
+            store.probe_statistics(&probe).await
+        })
     }
 
     /// The rows a probe keeps as a stream, in the match's order (a `secondary-by-copy` index's for a pattern it
@@ -225,9 +242,46 @@ impl Store {
         }
     }
 
+    /// `predicate` over the candidate `codes`, which must be sorted, unique and inside the dictionary
+    /// ([`DictSnapshot::filter_codes`]): the codes it passes and those it leaves undecided, each ascending; a
+    /// candidate in neither fails it.
+    pub fn filter_codes(
+        &self,
+        predicate: &TermPredicate,
+        codes: &[u64],
+    ) -> Result<(Buffer<u64>, Buffer<u64>)> {
+        match &self.resident {
+            Some(dict) => dict.filter_codes(predicate, codes),
+            None => runtime().block_on(self.dict()?.filter_codes(predicate, codes)),
+        }
+    }
+
     /// The terms of `codes` from the first, as one packed chunk under `limits`, and how many codes it holds
     /// (at least one, unless `codes` is empty). A code outside the dictionary holds no term.
     pub fn decode_payload(&self, codes: &[u64], limits: Limits) -> Result<(Payload, usize)> {
         runtime().block_on(encode_lookup(self.dict()?, codes, limits))
     }
+}
+
+/// A view's row-count and distinct-count hints as they cross JNI, ten longs that `ViewStatistics.java` reads back:
+/// the rows' exact count (`-1` when only a bound is known) and bound, then the `(s, p, o, g)` distinct-count hints
+/// the same way, `-1` twice for a position with none. A count past `long` is `Long.MAX_VALUE`.
+pub fn statistics_longs(
+    rows: vortex_rdf_core::RowCountHint,
+    distinct_counts: [Option<vortex_rdf_core::DistinctCountHint>; 4],
+) -> [i64; 10] {
+    let long = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+    let pair =
+        |exact: Option<usize>, upper_bound: usize| [exact.map_or(-1, long), long(upper_bound)];
+    let mut longs = [-1; 10];
+    let (pairs, []) = longs.as_chunks_mut::<2>() else {
+        unreachable!("ten longs are five pairs")
+    };
+    pairs[0] = pair(rows.exact, rows.upper_bound);
+    for (slot, hint) in pairs[1..].iter_mut().zip(distinct_counts) {
+        if let Some(hint) = hint {
+            *slot = pair(hint.exact, hint.upper_bound);
+        }
+    }
+    longs
 }

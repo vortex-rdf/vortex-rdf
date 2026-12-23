@@ -183,11 +183,13 @@ impl VortexRdfStore {
         keep: &Keep,
         reach: usize,
     ) -> Result<(Self, bool)> {
+        // Where a location gives up, the pass that answers keeps every row,
+        // as a declined location's does below.
         if let Some(found) = self
             .served_keep_without_pass(column, keep, true, reach)
             .await?
         {
-            return Ok((found, false));
+            return Ok(found);
         }
         let passes = [(column, keep)];
         if self.served_lookup_locates(column) {

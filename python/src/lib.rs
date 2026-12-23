@@ -12,6 +12,7 @@ mod iterators;
 mod kernels;
 mod probes;
 mod serialize;
+mod statistics;
 mod store;
 mod u64s;
 
@@ -152,6 +153,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dict::TermPredicate>()?;
     m.add_class::<kernels::U64Column>()?;
     m.add_class::<kernels::CodeGroups>()?;
+    m.add_class::<statistics::ViewStatistics>()?;
+    m.add_class::<statistics::CountHint>()?;
     m.add_function(wrap_pyfunction!(serialize::serialize_rdf, m)?)?;
     m.add_function(wrap_pyfunction!(engine_counters, m)?)?;
     m.add("VortexRdfError", m.py().get_type::<VortexRdfError>())?;

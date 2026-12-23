@@ -85,7 +85,7 @@ A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
 [`Probe::from_slots`](../core/src/store/query/batch.rs#L108) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L390):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L419):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -95,7 +95,7 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L447) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L476) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -182,6 +182,16 @@ would need a scan is a bound, a code range that would need a read is
 | `pending_filter` | Whether every read runs a pushed-down file filter, or the view holds an in-memory compare not yet run (the equalities no prefix search or index answered, over more rows than one piece holds; the first read runs it and keeps its matches), or keeps wait on the view (keeps only a pass over its rows answers, and a served view's search or location of a set of at least 128 codes kept of its whole run, [§4](#4-narrowing-natively): a window or capped count runs them only as far as it reaches, any other read over every row first, once for the view and its clones). A filter a window has evaluated over every row, finding it cuts none, is not pending: its matches are counted exactly and read without running it again, and the view's selection reads as `Ids`. |
 | `file_backed`, `generation` | Where the base lives, and the data's identity ([§5](#5-snapshots)). |
 
+The bindings answer a probe's `rows` and `distinct_counts` in one call,
+Python's `view_statistics` and Java's `viewStatistics`, each hint an
+`upper_bound` and an `exact` or none: core's `probe_statistics`, the
+statistics of the view `match_pattern`, `keep_many` and `window` chain for
+the probe, so a keep only a pass over the rows answers waits on it as
+above, and its window runs the waiting keeps only as far as it reaches.
+Unlike `view_statistics()`, the call is not free: it builds the view, so
+a keep that runs, or a window over a waiting keep or filter, costs about
+what counting the view does.
+
 `index_components()` lists the store's index children, each with its
 component name, its `IndexType`, its sort order (`Posg`, `Ospg`, or none
 for the reference pairs, whose rows are in `(val, rid)` order), and `rows: usize`, the
@@ -227,8 +237,9 @@ the native rule is certain
 and one in neither set fails. An engine keeps `passed` (as a `keep`),
 evaluates `undecided` itself, and drops the rest. A `FILTER` holding several
 conjuncts on one variable, such as the two bounds of a range, is one
-predicate (`TermPredicate::All`; Python's `filter_codes_all` over
-`TermPredicate`s), which reads each candidate once for all of them.
+predicate (`TermPredicate::All`; Python's `filter_codes_all` and Java's
+`TermDictionary.filterCodesAll` over `TermPredicate`s), which reads each
+candidate once for all of them.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the codes a
@@ -314,8 +325,9 @@ is dropped first, as that match drops it). So it does
 for a run longer than a checked run is read row by row (2^23 rows,
 `GAP_ROWS`). Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two
-answers depends on the store and the probe alone, never on its window, so
-every window of one probe comes in the same order. A code past the
+answers, and the order the general match reads its rows in, depend on the
+store and the probe alone, never on its window, so every window of one
+probe comes in the same order. A code past the
 dictionary, or one no quad holds at its position, matches nothing.
 
 Bound slots that are no such prefix, a bound slot after a free one
@@ -440,7 +452,7 @@ integration can register the file through vortex's own data source over it
 
 | Concern | File |
 |---|---|
-| `Probe`, `count_probe`, `probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
+| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
 | `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
 | `row_chunks`, `code_chunks`, `decode_row_chunk` | [`core/src/store/read/chunks.rs`](../core/src/store/read/chunks.rs) |
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |

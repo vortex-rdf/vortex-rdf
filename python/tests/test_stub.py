@@ -88,6 +88,8 @@ def _runtime_methods(cls):
         "ColumnChunks",
         "QuadIterator",
         "CancelToken",
+        "CountHint",
+        "ViewStatistics",
     ],
 )
 def test_stub_class_methods_match_runtime(name):

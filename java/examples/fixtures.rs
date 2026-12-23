@@ -1,8 +1,9 @@
 //! `cargo run -p vortex-rdf-java --example fixtures -- <dir>`: the stores the Java tests open, one per layout
 //! and index set (`dictionary.vortex`, `copy.vortex`, `reference.vortex`, `default.vortex`, `typed.vortex`), and
 //! `oracle.tsv`, their quads as four tab-separated N-Triples spellings per line (the default graph is an empty
-//! field), in the stores' row order; and `long.vortex`, 10,000 quads of one predicate in the default graph, longer
-//! than a default batch.
+//! field), in the stores' row order; `long.vortex`, 10,000 quads of one predicate in the default graph, longer
+//! than a default batch; and the filter tests' stores (`numbers.vortex`, `people.vortex`) with `filters.tsv`, what
+//! their dictionaries answer for every filter case over every code ([`common::FilterCase::line`]).
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -16,6 +17,16 @@ fn main() {
     }
     let oracle: String = quads.iter().map(|q| q.join("\t") + "\n").collect();
     std::fs::write(dir.join("oracle.tsv"), oracle).expect("write the oracle");
+    // `before-counts.vortex`: a Dictionary store written before files counted each predicate's quads (core's 0.12.0
+    // fixture), whose views have no distinct-count hints.
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/src/tests/fixtures/store-dictionary-both-indexes.vortex"
+        ),
+        dir.join("before-counts.vortex"),
+    )
+    .expect("copy the 0.12.0 store");
     let long: Vec<common::Quad> = (0..10_000)
         .map(|i| {
             [
@@ -32,4 +43,14 @@ fn main() {
         indexes: vec![],
     };
     common::write(&dir, &built, &long);
+    let mut filters = String::new();
+    for (built, quads) in common::filter_stores() {
+        let path = common::write(&dir, &built, &quads);
+        let every = common::every_code(&path);
+        for case in common::filter_cases() {
+            let answer = common::reference_filter(&path, false, &case, &every);
+            filters += &case.line(built.name, &answer);
+        }
+    }
+    std::fs::write(dir.join("filters.tsv"), filters).expect("write the filter answers");
 }

@@ -431,18 +431,18 @@ pub(super) const CASES: [Case; 26] = [
         0,
     ),
     case(
-        "??o? s-set of 72; no-index in memory: searched, cheaper than the compare",
+        "??o? s-set of 99; no-index in memory: searched, cheaper than the compare",
         Typed(3),
         S,
-        Products(spread(3, 72, 7)),
-        72,
+        Products(spread(3, 99, 7)),
+        99,
     ),
     case(
-        "??o? s-set of 73; no-index in memory: compared, cheaper than the searches",
+        "??o? s-set of 100; no-index in memory: compared, cheaper than the searches",
         Typed(3),
         S,
-        Products(spread(3, 73, 7)),
-        73,
+        Products(spread(3, 100, 7)),
+        100,
     ),
     // `?p?g`: the predicate's run, its graph checked row by row.
     case(

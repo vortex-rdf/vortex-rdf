@@ -22,7 +22,7 @@ use crate::store::query::keep::Keep;
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
 use crate::store::schema::{QuadColumn, Slot, TermCode};
-use crate::{CodeChunkStream, CodePattern, DictReader, SharedQuad};
+use crate::{CodeChunkStream, CodePattern, DictReader, SharedQuad, ViewStatistics};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
@@ -318,6 +318,35 @@ impl VortexRdfStore {
         }
     }
 
+    /// The [`view_statistics`](Self::view_statistics) of one probe's view,
+    /// built as a caller chains it: its pattern matched as
+    /// [`match_pattern`](Self::match_pattern) matches one, then its keeps
+    /// applied by [`keep_many`](Self::keep_many) and its window by
+    /// [`window`](Self::window). A keep a lookup answers runs, and one only
+    /// a pass over the rows answers waits, the rows before it bounding the
+    /// count; a window runs waiting keeps and a pending filter only as far
+    /// as it reaches, and counts the rows it keeps. The bindings' statistics
+    /// of a probe.
+    pub async fn probe_statistics(&self, probe: &Probe) -> Result<ViewStatistics> {
+        let unnarrowed = Probe {
+            subject: probe.subject.clone(),
+            predicate: probe.predicate.clone(),
+            object: probe.object.clone(),
+            graph: probe.graph.clone(),
+            ..Probe::default()
+        };
+        let kept = self
+            .run_probe(&unnarrowed)
+            .await?
+            .keep_many(&probe.keeps)
+            .await?;
+        let view = match (probe.offset, probe.limit) {
+            (0, None) => kept,
+            (offset, limit) => kept.window(offset, limit.unwrap_or(usize::MAX)).await?,
+        };
+        Ok(view.view_statistics())
+    }
+
     /// One probe's view: its pattern, keeps and window, through the general
     /// match (a view is what a caller chains on and reads its own way; the
     /// reads below answer a probe from a located run instead, where one
@@ -353,9 +382,9 @@ impl VortexRdfStore {
     /// looked up as codes ([`coded`](Self::coded)), a run answers, its keeps
     /// applied to the run (the run checked from its start only as far as
     /// the window's last row); otherwise [`code_columns_gathered`](Self::code_columns_gathered)
-    /// of its view, in the view's order. Which of the two answers depends on
-    /// the store and the probe alone, so every window of one probe comes in
-    /// the same order. An
+    /// of its view, in the view's order. Which of the two answers, and the
+    /// view's order, depend on the store and the probe alone, so every window
+    /// of one probe comes in the same order. An
     /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) on a
     /// store whose rows are not all in its term dictionary.
     pub async fn probe_codes(&self, probe: &Probe) -> Result<[Buffer<TermCode>; 4]> {
