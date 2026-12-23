@@ -15,15 +15,22 @@ use crate::store::array::{chunked_or_single, stamp_is_sorted};
 use crate::store::resident::{CodeTable, with_compressed_int_children};
 
 /// A piece is decoded past sixteen selected rows, at one or more per
-/// sixteen rows of its span.
+/// sixteen rows of its span, or per eight of a run-end piece's.
 #[test]
 fn dense_pieces_are_decoded() {
-    assert!(!decodes_piece(16, 16));
-    assert!(decodes_piece(17, 17));
-    assert!(decodes_piece(17, 272));
-    assert!(!decodes_piece(17, 273));
-    assert!(decodes_piece(4_096, KEEP_PIECE_ROWS));
-    assert!(!decodes_piece(4_095, KEEP_PIECE_ROWS));
+    let other = KEEP_DECODE_ROWS_PER_ID;
+    assert!(!decodes_piece(16, 16, other));
+    assert!(decodes_piece(17, 17, other));
+    assert!(decodes_piece(17, 272, other));
+    assert!(!decodes_piece(17, 273, other));
+    assert!(decodes_piece(4_096, KEEP_PIECE_ROWS, other));
+    assert!(!decodes_piece(4_095, KEEP_PIECE_ROWS, other));
+    let run_end = RUN_END_DECODE_ROWS_PER_ID;
+    assert!(!decodes_piece(16, 16, run_end));
+    assert!(decodes_piece(17, 136, run_end));
+    assert!(!decodes_piece(17, 137, run_end));
+    assert!(decodes_piece(8_192, KEEP_PIECE_ROWS, run_end));
+    assert!(!decodes_piece(8_191, KEEP_PIECE_ROWS, run_end));
 }
 
 /// The code columns of a `rows`-row base: `s` ascending in runs of four,
@@ -338,4 +345,233 @@ fn the_pass_decodes_dense_pieces_and_probes_sparse_ones() {
         cached_code_primitive(col).is_none(),
         "the shared cache stays empty"
     );
+}
+
+/// `keep_by_pieces` over one row in `every` of `col`, read through `probe`,
+/// keeping the codes below seven: the rows kept, the pieces decoded and the
+/// rows probed.
+fn kept_one_in(col: &ArrayRef, probe: &SortedProbe, every: usize) -> (Vec<u64>, usize, usize) {
+    use crate::observe::{Event, Recorder};
+    let rows = col.len();
+    let ids: Vec<u64> = (0..rows as u64).step_by(every).collect();
+    let rec = Recorder::start();
+    let kept = keep_by_pieces(
+        col,
+        probe,
+        &RowSelection::Ids(Buffer::from(ids)),
+        &Keep::range(0..7).test(rows),
+        rows,
+        KEEP_PIECE_ROWS,
+    )
+    .unwrap();
+    let probed = rec.rows(|e| match e {
+        Event::KeepRowsProbed(rows) => Some(*rows),
+        _ => None,
+    });
+    (
+        rows_of(&kept, rows),
+        rec.count(&Event::KeepPieceDecoded),
+        probed,
+    )
+}
+
+/// `whole`'s rows as a column of 2,000-row chunks, each a window of it
+/// `depth` windows deep: at depth two, a window of a window of all of it.
+fn windows_of(whole: &ArrayRef, depth: usize) -> ArrayRef {
+    use vortex_array::arrays::SliceArray;
+    let window = |array: ArrayRef, rows: std::ops::Range<usize>| {
+        SliceArray::try_new(array, rows).unwrap().into_array()
+    };
+    let all = (1..depth).fold(whole.clone(), |array, _| window(array, 0..whole.len()));
+    let chunks = (0..whole.len())
+        .step_by(2_000)
+        .map(|start| window(all.clone(), start..start + 2_000))
+        .collect();
+    chunked_or_single(
+        chunks,
+        DType::Primitive(PType::U64, Nullability::NonNullable),
+    )
+    .unwrap()
+}
+
+/// A run-end piece is decoded only where its selected rows number one or
+/// more per eight rows of its span, a bit-packed one down to one per
+/// sixteen: at one id in twelve, the subject column's run-end pieces have
+/// their selected rows read through the probe and the predicate column's
+/// bit-packed pieces are decoded; at one id in six, both are decoded. A
+/// window of a run-end array, however deep, as a file's run-end column
+/// loads, is probed as a run-end piece, and a window of a bit-packed array
+/// is decoded as a bit-packed piece, each keeping the rows brute force does.
+#[test]
+fn run_end_pieces_are_probed_where_bit_packed_ones_are_decoded() {
+    if !vortex_rdf_encoded_search::encoded_search_enabled() {
+        return; // VORTEX_RDF_ENCODED_SEARCH=0 decodes every leaf whole: no pieces to count
+    }
+    use vortex::encodings::fastlanes::BitPacked;
+    use vortex_array::arrays::Slice;
+    use vortex_array::arrays::slice::SliceSlots;
+    const ROWS: usize = 6_000;
+    let codes = base_codes(ROWS as u64);
+    let (struct_arr, base, probes) = encoded_base(&codes, 2_000);
+    let column = |name: &str| struct_arr.unmasked_field_by_name(name).unwrap();
+    assert!(
+        code_chunks(column("s"))
+            .iter()
+            .all(|(_, chunk)| chunk.is::<RunEnd>()),
+        "the subject column's chunks are run-end"
+    );
+    assert!(
+        code_chunks(column("p"))
+            .iter()
+            .all(|(_, chunk)| chunk.is::<BitPacked>()),
+        "the predicate column's chunks are bit-packed"
+    );
+    let counts = |name: &str, every: usize| {
+        let probe = probes.by_name(&base, name).flatten().unwrap().probe();
+        let (_, decoded, probed) = kept_one_in(column(name), probe, every);
+        (decoded, probed)
+    };
+    assert_eq!(
+        counts("s", 12),
+        (0, 500),
+        "run-end pieces, one id in twelve"
+    );
+    assert_eq!(
+        counts("p", 12),
+        (3, 0),
+        "bit-packed pieces, one id in twelve"
+    );
+    assert_eq!(counts("s", 6), (3, 0), "run-end pieces, one id in six");
+    assert_eq!(counts("p", 6), (3, 0), "bit-packed pieces, one id in six");
+
+    let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
+    let subjects = PrimitiveArray::from_iter(codes[QuadColumn::S.index()].iter().copied());
+    let run_end = RunEnd::encode(subjects.into_array(), &mut ctx)
+        .unwrap()
+        .into_array();
+    let (whole, _, _) = encoded_base(&codes, ROWS);
+    let (_, bit_packed) = code_chunks(whole.unmasked_field_by_name("p").unwrap())
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(
+        bit_packed.is::<BitPacked>() && bit_packed.len() == ROWS,
+        "the predicate column is one bit-packed array"
+    );
+    let depth = |chunk: &ArrayRef| {
+        std::iter::successors(Some(chunk), |&array| {
+            array
+                .as_opt::<Slice>()?
+                .slots()
+                .get(SliceSlots::CHILD)?
+                .as_ref()
+        })
+        .count()
+            - 1
+    };
+    let brute = |column: QuadColumn| -> Vec<u64> {
+        (0..ROWS as u64)
+            .step_by(12)
+            .filter(|&row| codes[column.index()][row as usize] < 7)
+            .collect()
+    };
+    for (name, whole, deep, column, counts) in [
+        (
+            "windows of a run-end array",
+            &run_end,
+            1,
+            QuadColumn::S,
+            (0, 500),
+        ),
+        (
+            "windows of a window of one",
+            &run_end,
+            2,
+            QuadColumn::S,
+            (0, 500),
+        ),
+        (
+            "windows of a bit-packed array",
+            &bit_packed,
+            1,
+            QuadColumn::P,
+            (3, 0),
+        ),
+    ] {
+        let windowed = windows_of(whole, deep);
+        assert!(
+            code_chunks(&windowed)
+                .iter()
+                .all(|(_, chunk)| depth(chunk) == deep),
+            "{name}: chunks {deep} windows deep"
+        );
+        let probe = SortedProbe::resolve(&windowed).unwrap();
+        let (kept, decoded, probed) = kept_one_in(&windowed, &probe, 12);
+        assert_eq!(
+            kept,
+            brute(column),
+            "{name}, one id in twelve: the rows kept"
+        );
+        assert_eq!(
+            (decoded, probed),
+            counts,
+            "{name}, one id in twelve: the pieces decoded and the rows probed"
+        );
+    }
+}
+
+/// A store loaded from its file, adopted from the file's bytes or read
+/// whole from it, its subjects in runs of sixteen, holds its subject column
+/// in run-end chunks or windows of them, so the keep pass gives its pieces
+/// the run-end cut-off.
+#[cfg(feature = "file-io")]
+#[tokio::test]
+async fn a_loaded_stores_subject_pieces_take_the_run_end_cut_off() {
+    use crate::store::view::Backend;
+    use crate::{Indexes, LayoutStrategy, RawQuad};
+    let quads: Vec<_> = (0..131_072)
+        .map(|i| {
+            RawQuad::canonical(
+                &format!("<http://e/s{:05}>", i / 16),
+                &format!("<http://e/p{}>", i % 16),
+                &format!("\"o{i}\""),
+                "",
+            )
+        })
+        .collect();
+    let store = VortexRdfStore::from_quads(
+        futures::stream::iter(quads),
+        LayoutStrategy::Dictionary,
+        Indexes::default(),
+    )
+    .await
+    .unwrap();
+    let bytes = store.to_bytes().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.vortex");
+    std::fs::write(&path, &bytes).unwrap();
+    for (how, loaded) in [
+        (
+            "adopted",
+            VortexRdfStore::from_bytes_owned(bytes).await.unwrap(),
+        ),
+        (
+            "read whole",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ] {
+        let Backend::InMemory(memory) = &loaded.quads.backend else {
+            panic!("{how}: the base is in memory");
+        };
+        let rows = into_struct_array(memory.base.clone()).unwrap();
+        let chunks = code_chunks(rows.unmasked_field_by_name("s").unwrap());
+        for (start, chunk) in &chunks {
+            assert_eq!(
+                decode_rows_per_id(chunk),
+                RUN_END_DECODE_ROWS_PER_ID,
+                "{how}, the chunk from row {start}:\n{}",
+                chunk.display_tree_encodings_only()
+            );
+        }
+    }
 }
