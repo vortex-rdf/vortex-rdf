@@ -1,10 +1,11 @@
-//! A set keep on `p` or `o` that a run neither pins nor searches, read from
-//! that slot's own index (a copy whose key leads with the slot, else the
-//! slot's reference index) and merged by row id, wherever that costs less
-//! than the test it replaces: its rows and count are the test's, in base
-//! order. A run a search narrowed lists only within its rows, a dense set
-//! is tested, and an `index:ospg` run over a base not in global order is
-//! tested, since its order is not the row ids'.
+//! A set or range keep on `p` or `o` that a run neither pins nor searches,
+//! read from that slot's own index (a copy whose key leads with the slot,
+//! else the slot's reference index), a range by its codes or, where they cost
+//! more, as one slice, and merged by row id, wherever that costs less than
+//! the test it replaces: its rows and count are the test's, in base order. A
+//! run a search narrowed lists only within its rows, a dense set is tested,
+//! and an `index:ospg` run over a base not in global order is tested, since
+//! its order is not the row ids'.
 
 use super::*;
 use vortex_buffer::Buffer;
@@ -145,6 +146,104 @@ async fn a_subject_run_lists_an_object_set() {
     }
 }
 
+/// A subject's run lists a range of four objects by their codes, as it
+/// does a set: from `index:ospg` each code's run narrowed to the subject by
+/// binary search, from `index:ref-o` each code searched and its run cut to
+/// the subject's rows, 8 rows listed where the range's slice would list
+/// every hub's 32. A window is the first rows the count's listing keeps.
+#[tokio::test]
+async fn a_subject_run_lists_an_object_range_by_its_codes() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let pattern = CodePattern::new(Some(code(store, "hub1").await), None, None, None);
+            let nodes = node_codes(store, [500, 504]).await;
+            assert_eq!(nodes[1] - nodes[0], 4, "{what}: the range's codes");
+            let keeps = [(QuadColumn::O, Keep::range(nodes[0]..nodes[1]))];
+            let probe = kept(pattern, &keeps);
+            let want = brute(store, pattern, &keeps).await;
+            assert_eq!(want.len(), 8, "{what}: the keep admits");
+            let rec = Recorder::start();
+            assert_eq!(store.count_probe(&probe).await.unwrap(), 8, "{what}: count");
+            assert_eq!(rec.count(&Event::LocatedKeepListed(8)), 1, "{what}: listed");
+            assert_eq!(listed_and_tested(&rec), (1, 0), "{what}: listed, tested");
+            let searched = rec.count_where(|e| matches!(e, Event::ReferenceSearched { .. }));
+            match index {
+                IndexType::SecondaryByCopy => assert_eq!(searched, 0, "{what}: searched"),
+                _ => assert_eq!(
+                    rec.count(&Event::ReferenceSearched { slot: 2 }),
+                    4,
+                    "{what}: searched"
+                ),
+            }
+            let rec = Recorder::start();
+            assert_eq!(probe_rows(store, &probe).await, want, "{what}: rows");
+            let (listed, tested) = listed_and_tested(&rec);
+            assert!(listed >= 1, "{what}: the rows list");
+            assert_eq!(tested, 0, "{what}: the rows test");
+            let windowed = probe.clone().window(0, Some(3));
+            assert_eq!(
+                probe_rows(store, &windowed).await,
+                want[..3],
+                "{what}: window"
+            );
+        }
+    }
+}
+
+/// A subject's run lists a range of 200 objects as its slice: their codes'
+/// 200 searches would cost 12,800 rows of the test, past the run's 6,001,
+/// where the slice's two and the 1,600 rows it lists, every hub's, cost
+/// 128 + 3,200. The rows outside the subject are dropped as read: 400 kept,
+/// in base order, none tested.
+#[tokio::test]
+async fn a_subject_runs_wide_object_range_lists_its_slice() {
+    if !locate_enabled() {
+        return;
+    }
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let (_dir, stores) = hub_stores(index).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let pattern = CodePattern::new(Some(code(store, "hub1").await), None, None, None);
+            let nodes = node_codes(store, [500, 700]).await;
+            assert_eq!(nodes[1] - nodes[0], 200, "{what}: the range's codes");
+            let keeps = [(QuadColumn::O, Keep::range(nodes[0]..nodes[1]))];
+            let probe = kept(pattern, &keeps);
+            let want = brute(store, pattern, &keeps).await;
+            assert_eq!(want.len(), 400, "{what}: the keep admits");
+            let rec = Recorder::start();
+            assert_eq!(
+                store.count_probe(&probe).await.unwrap(),
+                400,
+                "{what}: count"
+            );
+            assert_eq!(
+                rec.count(&Event::LocatedKeepListed(1_600)),
+                1,
+                "{what}: listed"
+            );
+            assert_eq!(listed_and_tested(&rec), (1, 0), "{what}: listed, tested");
+            let searched = rec.count_where(|e| matches!(e, Event::ReferenceSearched { .. }));
+            match index {
+                IndexType::SecondaryByCopy => assert_eq!(searched, 0, "{what}: searched"),
+                _ => assert_eq!(
+                    rec.count(&Event::ReferenceSearched { slot: 2 }),
+                    2,
+                    "{what}: searched"
+                ),
+            }
+            let rec = Recorder::start();
+            assert_eq!(probe_rows(store, &probe).await, want, "{what}: rows");
+            assert_eq!(listed_and_tested(&rec).1, 0, "{what}: the rows test");
+        }
+    }
+}
+
 /// `Class`'s run over `index:ospg`, sorted by `s`, lists a set of one
 /// predicate from `index:posg`, its code's run narrowed to `Class` by
 /// binary search: the four hubs' rows, in base order.
@@ -157,6 +256,39 @@ async fn an_object_run_lists_a_predicate_set_from_its_copy() {
     for (residency, store) in &stores {
         let pattern = CodePattern::new(None, None, Some(code(store, "Class").await), None);
         let keeps = [(QuadColumn::P, Keep::set([code(store, "likes").await]))];
+        let probe = kept(pattern, &keeps);
+        let want = brute(store, pattern, &keeps).await;
+        assert_eq!(want.len(), 4, "{residency}: the keep admits");
+        let rec = Recorder::start();
+        assert_eq!(
+            store.count_probe(&probe).await.unwrap(),
+            4,
+            "{residency}: count"
+        );
+        assert_eq!(
+            rec.count(&Event::LocatedKeepListed(4)),
+            1,
+            "{residency}: listed"
+        );
+        assert_eq!(probe_rows(store, &probe).await, want, "{residency}: rows");
+    }
+}
+
+/// `Class`'s run over `index:ospg` lists a range of six codes on `p` (the
+/// four hubs, `likes` and `link`) from `index:posg`, each code's run
+/// narrowed to `Class` by binary search: only `likes` holds rows there, the
+/// four hubs', in base order.
+#[tokio::test]
+async fn an_object_run_lists_a_predicate_range_from_its_copy() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        let pattern = CodePattern::new(None, None, Some(code(store, "Class").await), None);
+        let (from, to) = (code(store, "hub0").await, code(store, "link").await + 1);
+        assert_eq!(to - from, 6, "{residency}: the range's codes");
+        let keeps = [(QuadColumn::P, Keep::range(from..to))];
         let probe = kept(pattern, &keeps);
         let want = brute(store, pattern, &keeps).await;
         assert_eq!(want.len(), 4, "{residency}: the keep admits");
