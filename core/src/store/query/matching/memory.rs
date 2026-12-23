@@ -132,13 +132,14 @@ impl VortexRdfStore {
         // now.
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
         // A run its graph check narrowed keeps only some of the rows its plan
-        // covers: the plan serves a view read row by row, the run its sole
-        // restriction, the check left pending for its first read or window
-        // to run as far as it reaches; else the run's ids answer.
+        // covers: the plan serves a view read row by row or kept (a probe's
+        // keeps), the run its sole restriction, the check left pending for
+        // its first read or window to run as far as it reaches, and for a
+        // lookup to check only the rows it finds; else the run's ids answer.
         if matches!(
             &resolved,
             Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(_)))
-        ) && !(sole && need == IdsNeed::Rows)
+        ) && !(sole && matches!(need, IdsNeed::Rows | IdsNeed::Kept))
         {
             serve = None;
         }

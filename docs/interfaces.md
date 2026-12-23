@@ -317,13 +317,10 @@ set of subjects, which it locates in the subject-sorted quad table, past
 where it looks the keep up rather than pass over the view
 (`cheaper_than_pass`), a pass costing more than the run's test (a
 location's reads of its subjects' rows in every graph, which the run cannot
-count, taken to fit); and on a
-run checked against a slot past its prefix (below), whose check that match
-reads at every row of the view before any lookup, only where its lookups
-and that read, at half the test's cost a row
-(`GAP_VIEW_ROWS_PER_TEST_ROW`), cost less than the test, its pass over the
-rows the zones count passing the check (a check the column's bounds settle
-is dropped first, as that match drops it). So it does
+count, taken to fit). A run checked against a slot past its prefix (below)
+declines as one that is not: that match checks the slot only at the rows
+its lookups find ([matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)),
+so its lookups cost what they cost with the slot free. So it does
 for a run longer than a checked run is read row by row (2^23 rows,
 `GAP_ROWS`). Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two

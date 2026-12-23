@@ -10,26 +10,32 @@
 //! 2. The column the view's run is sorted by (the first sort key after the
 //!    pinned ones: the object of `?p??`, the subject of `?po?` and `??o?`)
 //!    is searched: each kept code's rows are a run of the view's run, found
-//!    by binary search ([`Served::searched`]).
+//!    by binary search ([`Served::searched`]). A run a residual term (a
+//!    graph pinned past a free key) filters and no read has narrowed yet
+//!    (its graph check pending in memory, unlocated on file) is searched
+//!    whole, and the term is checked at the rows the searches find alone
+//!    ([`Served::lookup_rows`]): under a bound graph the keep costs what it
+//!    costs on the union, plus checking the graph of the rows it found.
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
 //!    which is sorted by subject, for a set kept of the view's whole run
 //!    while no keep of 5 waits before it: each kept subject's rows found by
 //!    binary search and narrowed to the view's pinned prefix the same way
-//!    (`query/keep/subjects.rs`). A column pinned past that prefix is read
-//!    at those rows, which hold the subjects' rows in every graph, so a
+//!    (`query/keep/subjects.rs`). A column pinned past that prefix is read at
+//!    those rows, which hold the subjects' rows in every graph, so a
 //!    graph-bound view is located only while those reads cost less than the
-//!    pass. The kept view is a view on the base, read in base order, since
-//!    finding those rows in the index would cost a search a row. On file a
-//!    search that reaches a chunk whose encoding the probes decline gives
-//!    up there. Behind no column pinned past the prefix how many subjects it
-//!    located first depends on how far the read reaches: every row the view
-//!    covers is then tested once, when called, and the kept rows read off
-//!    the base, in base order, as every other read of the keep reads them.
-//!    Behind one every read searches every subject and gives up alike: it
-//!    passes (5). A narrowed view (a window, partition, keep or chained
-//!    match) passes (5), since the rows it covers are a part of the run the
-//!    base does not know.
+//!    pass; a run whose graph check or location is pending stays so, the
+//!    location reading none of it. The kept view is a view on the base, read
+//!    in base order, since finding those rows in the index would cost a
+//!    search a row. On file a search that reaches a chunk whose encoding the
+//!    probes decline gives up there. Behind no column pinned past the prefix
+//!    how many subjects it located first depends on how far the read reaches:
+//!    every row the view covers is then tested once, when called, and the
+//!    kept rows read off the base, in base order, as every other read of the
+//!    keep reads them. Behind one every read searches every subject and gives
+//!    up alike: it passes (5). A narrowed view (a window, partition, keep or
+//!    chained match) passes (5), since the rows it covers are a part of the
+//!    run the base does not know.
 //! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
 //!    `??og`, whose graph is pinned past both), is listed from its own
 //!    index for a set kept of the view's whole run while no keep of 5 waits
@@ -75,7 +81,7 @@
 
 use std::sync::Arc;
 
-use super::Served;
+use super::{LookupRows, Served};
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
@@ -164,6 +170,9 @@ impl VortexRdfStore {
     /// Whether a lookup may answer is weighed first against the most rows the
     /// view may hold, so a keep only the pass answers finds none of its rows:
     /// an unlocated run stays unlocated, and a pending graph check pending.
+    /// A lookup that answers leaves them so too: it searches or locates
+    /// against the run, checking the rows it found alone
+    /// ([`Served::lookup_rows`]).
     /// `locate` is false behind a keep that waits: run as called, that keep's
     /// pass narrows the view first, and a narrowed view's subject set, or set
     /// on `p` or `o`, is passed, its rows in the index's order. A search of a
@@ -224,12 +233,15 @@ impl VortexRdfStore {
         if !served.may_look_up(column, keep, locate) {
             return Ok(None);
         }
-        let span = served.span().await?;
-        if span.len() == 0 {
+        // The rows the lookup searches or locates against: a run whose graph
+        // check or location is pending stays so, the lookup checking only
+        // the rows it finds.
+        let rows = served.lookup_rows().await?;
+        if rows.len() == 0 {
             return Ok(Some((self.empty_view(), true)));
         }
         if sorted {
-            if let Some(kept) = served.searched(column, keep, &span, reach).await? {
+            if let Some(kept) = served.searched(column, keep, &rows, reach).await? {
                 observe!(ServedKeepSearched(kept.len()));
                 return self
                     .served_kept(&served, kept)
@@ -238,7 +250,7 @@ impl VortexRdfStore {
         } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
             && decide(Question::ServedLocate {
                 subjects: codes.len(),
-                rows: span.len(),
+                rows: rows.len(),
             })
             .is_lookup()
         {
@@ -246,7 +258,7 @@ impl VortexRdfStore {
             let located = self
                 .quads
                 .backend
-                .located_subjects(&pins, codes.as_slice(), span.len(), reach)
+                .located_subjects(&pins, codes.as_slice(), rows.len(), reach)
                 .await?;
             match located {
                 Located::Rows(rows) => return Ok(Some((self.located_view(rows), false))),
@@ -386,27 +398,30 @@ impl Served<'_> {
 
     /// The view's rows whose `column` code the keep admits, `column`
     /// being the one its run is sorted by ([`KeyRole::Sorted`]): the runs of
-    /// the rows the view covers (`span`) that hold the kept codes, found by
-    /// binary search through the index's probes
+    /// the rows the lookup searches (`rows`, [`Served::lookup_rows`]) that
+    /// hold the kept codes, found by binary search through the index's
+    /// probes
     /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
-    /// then the view's rows inside them, no row id read
-    /// ([`ServedSpan::in_runs`]). Over a range of the index the runs are the
-    /// view's rows, so a set's searches stop once they hold `reach`; runs or
-    /// kept rows may hold only part of theirs, so every code is searched.
-    /// `None` declines to the pass: a set whose searches would not cost less
-    /// than testing the view's rows ([`Question::ServedSearch`]), or a column
-    /// without probes.
+    /// then the view's rows inside them ([`Served::rows_in`]): cut from the
+    /// rows the view covers, no row id read, or, over a run whose graph
+    /// check or location is pending, checked at those runs alone. Over a
+    /// range of the index the runs are the view's rows, so a set's searches
+    /// stop once they hold `reach`; runs, kept rows or a pending run may
+    /// hold only part of theirs, so every code is searched. `None` declines
+    /// to the pass: a set whose searches would not cost less than testing
+    /// the view's rows ([`Question::ServedSearch`]), or a column without
+    /// probes.
     async fn searched(
         &self,
         column: QuadColumn,
         keep: &Keep,
-        span: &ServedSpan,
+        rows: &LookupRows,
         reach: usize,
     ) -> Result<Option<ServedSpan>> {
         if let Keep::Set(codes) = keep
             && !decide(Question::ServedSearch {
                 codes: codes.len(),
-                rows: span.len(),
+                rows: rows.len(),
             })
             .is_lookup()
         {
@@ -415,13 +430,13 @@ impl Served<'_> {
         let Some(index) = self.index_column(column) else {
             return Ok(None);
         };
-        let reach = match span {
-            ServedSpan::Range(_) => reach,
+        let reach = match rows {
+            LookupRows::Found(ServedSpan::Range(_)) => reach,
             _ => usize::MAX,
         };
-        let Some(runs) = index.runs(span.extent(), keep, reach).await? else {
+        let Some(runs) = index.runs(rows.extent(), keep, reach).await? else {
             return Ok(None);
         };
-        Ok(Some(span.in_runs(&runs)))
+        Ok(Some(self.rows_in(rows, &runs).await?))
     }
 }

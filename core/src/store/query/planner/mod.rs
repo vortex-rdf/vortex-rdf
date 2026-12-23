@@ -20,10 +20,10 @@ mod view_listing_tests;
 use crate::observe::observe;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
-    CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ, GAP_VIEW_ROWS_PER_TEST_ROW,
-    LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS,
-    PASS_FIXED_ROWS, PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS,
-    SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
+    CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ, LISTED_CODE_TEST_ROWS,
+    LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, PASS_FIXED_ROWS,
+    PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
+    WHOLE_COLUMN_SEARCH_READS,
 };
 #[cfg(feature = "file-io")]
 use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
@@ -99,8 +99,7 @@ pub(crate) enum Question {
     /// `rows` rows would test, in `lookups` lookups of kind `lookup`, for
     /// less than the run's test (`query/located/keep.rs`): on a `copy`
     /// index's run only while it looks them up rather than pass over the
-    /// `view_rows` rows of its view, the `checked` rows of that view whose
-    /// checks it reads first counted in. `Lookup` declines the keep to the
+    /// `view_rows` rows of its view. `Lookup` declines the keep to the
     /// general match, `Pass` tests it on the run. Priced by
     /// [`run_declines`].
     RunDecline {
@@ -108,7 +107,6 @@ pub(crate) enum Question {
         lookup: RunLookup,
         copy: bool,
         view_rows: u64,
-        checked: u64,
         rows: u64,
     },
     /// Whether a keep on the column that orders a window of `window_rows`
@@ -225,9 +223,8 @@ pub(crate) fn decide(question: Question) -> Pick {
             lookup,
             copy,
             view_rows,
-            checked,
             rows,
-        } => run_declines(lookups, lookup, copy, view_rows, checked, rows),
+        } => run_declines(lookups, lookup, copy, view_rows, rows),
         Question::MemorySearch {
             codes,
             window_rows,
@@ -304,26 +301,17 @@ fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> bool {
 /// rows a location reads in every graph, where the view binds one
 /// ([`CHECKED_ROW_ROWS`]), are not known before it searches for them: the
 /// run declines as though they fit the pass, and the general match passes
-/// over a view whose kept subjects hold more rows in other graphs. The
-/// general match reads the checks of a gap run's view first, `checked`
-/// rows, which the lookups are weighed with
-/// ([`GAP_VIEW_ROWS_PER_TEST_ROW`] rows read a row of the test).
-fn run_declines(
-    lookups: usize,
-    lookup: RunLookup,
-    copy: bool,
-    view_rows: u64,
-    checked: u64,
-    rows: u64,
-) -> bool {
+/// over a view whose kept subjects hold more rows in other graphs. On a
+/// gap run the general match checks the graph only at the rows its lookups
+/// find, so they are weighed as on an exact run.
+fn run_declines(lookups: usize, lookup: RunLookup, copy: bool, view_rows: u64, rows: u64) -> bool {
     let (per_lookup, per_pass) = match lookup {
         RunLookup::Searched => (SEARCHED_TEST_ROWS, SEARCHED_CODE_ROWS),
         RunLookup::Located => (LOCATED_TEST_ROWS, LOCATED_CODE_ROWS),
     };
     let view = usize::try_from(view_rows).unwrap_or(usize::MAX);
-    let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
     (!copy || cheaper_than_pass(lookups, per_pass, view))
-        && lookups_cost_less(lookups, per_lookup, tested)
+        && lookups_cost_less(lookups, per_lookup, rows)
 }
 
 // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────

@@ -276,6 +276,18 @@ impl CheckedRun {
         self.served.get()
     }
 
+    /// The matches among the component rows `runs` (ascending runs of the
+    /// run), in the component's order, as the span a served view covers:
+    /// cut from the served span once a read has found it, else checked over
+    /// those rows alone ([`GraphCheck::served_span_in`]) and not kept. What
+    /// a lookup of the run keeps of the rows it found.
+    pub(crate) fn served_in(&self, runs: &[Range<u64>]) -> Result<ServedSpan> {
+        match self.served.get() {
+            Some(span) => Ok(span.in_runs(runs)),
+            None => self.check.served_span_in(&self.rids, runs),
+        }
+    }
+
     /// The matches part by part, in the component's order, each handed to
     /// `take` as component rows until it answers `false`, and none kept
     /// ([`GraphCheck::walk`]): what a keep's pass that stops at a read's

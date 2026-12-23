@@ -51,7 +51,6 @@ fn lookups_beat_a_located_test_past_their_rows() {
             lookup,
             copy: false,
             view_rows: 0,
-            checked: 0,
             rows,
         })
         .is_lookup()
@@ -89,7 +88,6 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
             lookup,
             copy: true,
             view_rows,
-            checked: 0,
             rows,
         })
     };
@@ -103,26 +101,6 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
     assert_eq!(run(65, RunLookup::Located, 128, 4_161), Pick::Lookup);
 }
 
-/// The checks the general match reads first, at every row of a gap run's
-/// view, count at half a row of the run's test each.
-#[test]
-fn checks_read_first_halve_the_rows_tested() {
-    let run = |checked| {
-        decide(Question::RunDecline {
-            lookups: 1,
-            lookup: RunLookup::Searched,
-            copy: false,
-            view_rows: 0,
-            checked,
-            rows: 129,
-        })
-    };
-    // 128 checks leave 65 rows tested, more than a search's 64.
-    assert_eq!(run(128), Pick::Lookup);
-    // 130 leave 64, no more.
-    assert_eq!(run(130), Pick::Pass);
-}
-
 /// A lookup price forced on the thread prices the run's test of the
 /// general match's lookups, and neither the served questions nor the
 /// served price inside a copy run's decline.
@@ -134,7 +112,6 @@ fn forced_lookup_rows_price_only_the_run_test() {
         lookup: RunLookup::Located,
         copy: false,
         view_rows: 0,
-        checked: 0,
         rows: 17,
     };
     assert_eq!(decide(decline), Pick::Lookup);
@@ -147,7 +124,6 @@ fn forced_lookup_rows_price_only_the_run_test() {
         lookup: RunLookup::Searched,
         copy: true,
         view_rows: 0,
-        checked: 0,
         rows: 1 << 20,
     };
     assert_eq!(decide(copy), Pick::Pass);
@@ -192,8 +168,8 @@ fn served_and_run_questions_match_today() {
             assert_eq!(length.is_lookup(), a > b, "length {a} {b}");
         }
     }
-    pairs_then_samples(4, 200_000, |facts| {
-        let &[lookups, view_rows, checked, rows] = facts else {
+    pairs_then_samples(3, 200_000, |facts| {
+        let &[lookups, view_rows, rows] = facts else {
             unreachable!()
         };
         let lookups = wide(lookups);
@@ -215,12 +191,10 @@ fn served_and_run_questions_match_today() {
                     lookup,
                     copy,
                     view_rows,
-                    checked,
                     rows,
                 };
-                let want = today::run_declines(
-                    lookups, per_lookup, per_pass, copy, view_rows, checked, rows,
-                );
+                let want =
+                    today::run_declines(lookups, per_lookup, per_pass, copy, view_rows, rows);
                 assert_eq!(decide(question).is_lookup(), want, "{question:?}");
             }
         }
@@ -639,10 +613,6 @@ mod today {
         (lookups as u64).saturating_mul(per_lookup) < rows
     }
 
-    /// Rows of its view the general match checks first, per row of a gap run's
-    /// test.
-    pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
-
     /// `looked_up`'s weighing of a located run's keep.
     pub(crate) fn run_declines(
         lookups: usize,
@@ -650,13 +620,11 @@ mod today {
         per_pass: usize,
         copy: bool,
         view_rows: u64,
-        checked: u64,
         rows: u64,
     ) -> bool {
         let view = usize::try_from(view_rows).unwrap_or(usize::MAX);
-        let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
         (!copy || cheaper_than_pass(lookups, per_pass, view))
-            && lookups_cost_less(lookups, per_lookup, tested)
+            && lookups_cost_less(lookups, per_lookup, rows)
     }
 
     // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────

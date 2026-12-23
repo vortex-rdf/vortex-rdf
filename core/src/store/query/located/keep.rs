@@ -20,10 +20,11 @@
 //! than the test costs: one on the slot the run sorts, which it searches,
 //! or a set of subjects, which it locates in the base, sorted by subject
 //! ([`Question::RunDecline`]), on a copy index's run only while that match
-//! looks the keep up rather than pass over its view, its read of a gap
-//! run's checks counted in ([`still_declines`](LocatedRun::still_declines)).
-//! So does a run longer than a checked run is read row by row
-//! ([`GAP_ROWS`], [`Question::RunLength`]). A run whose keeps
+//! looks the keep up rather than pass over its view, whose graph it checks
+//! on a gap run only at the rows its lookups find (`query/served/keep.rs`),
+//! so a gap run declines as an exact one does. The run also declines when
+//! longer than a checked run is read row by row ([`GAP_ROWS`],
+//! [`Question::RunLength`]). A run whose keeps
 //! are tested asks its base's statistics for them beside its checks: their
 //! whole columns' bounds settle a keep for every row, and the zone maps
 //! class the run's rows against the keeps left (`located/statistics.rs`).
@@ -34,7 +35,7 @@ use std::ops::Range;
 
 use super::plan::{Tables, sorted_slot};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, Rows, RunTable};
-use super::statistics::{gap_rows, passing};
+use super::statistics::gap_rows;
 use crate::Probe;
 use crate::error::Result;
 use crate::observe::observe;
@@ -44,23 +45,6 @@ use crate::store::query::keep::{Keep, KeepTest, in_column_order};
 use crate::store::query::planner::{Question, RunLookup, decide};
 use crate::store::schema::QuadColumn;
 use crate::zone_stats::codes::ZoneCodes;
-
-/// The general match's view of a located run's rows, as the run weighs
-/// declining a keep to it ([`declines`](LocatedRun::declines)): the rows it
-/// holds, which that match passes over or looks the keep up in, and the
-/// rows whose checks it reads first, none for an exact run.
-#[derive(Clone, Copy)]
-struct GeneralView {
-    rows: u64,
-    checked: u64,
-}
-
-impl GeneralView {
-    /// The view of `rows` rows with no check to read.
-    fn exact(rows: u64) -> Self {
-        Self { rows, checked: 0 }
-    }
-}
 
 /// A probe's keep that a [`LocatedRun`] tests on its rows as they are read
 /// ([`kept`](LocatedRun::kept)).
@@ -159,9 +143,8 @@ impl LocatedRun {
     /// span by binary search ([`searched`](Self::searched)), which applies
     /// a range, or a set of one code, whole. `false` then declines, for the
     /// general match, a run left with a keep that match looks up for less
-    /// ([`declines`](Self::declines)), its read of a gap run's view weighed
-    /// ([`still_declines`](Self::still_declines)), or longer than a checked
-    /// run is read row by row ([`gap_rows`]): decided before any listing,
+    /// ([`declines`](Self::declines)), or longer than a checked run is read
+    /// row by row ([`gap_rows`]): decided before any listing,
     /// by the store and the probe alone, never by its window. A run that
     /// answers turns a set on `p` or `o` it neither binds nor sorts into the
     /// rows its codes list in `store`'s own index of that slot
@@ -206,13 +189,12 @@ impl LocatedRun {
         if tested.is_empty() || rows == 0 {
             return Ok(RunKept::Kept);
         }
-        let exact = GeneralView::exact(view.end - view.start);
         if decide(Question::RunLength {
             rows,
             gap_rows: gap_rows(),
         })
         .is_lookup()
-            || (self.declines(&tested, exact) && self.still_declines(&tested, view.clone()).await?)
+            || self.declines(&tested, view.end - view.start)
         {
             observe!(LocatedKeepDeclined);
             return Ok(RunKept::Declined);
@@ -326,11 +308,12 @@ impl LocatedRun {
     /// subjects, which it locates in the base, sorted by subject, and reads
     /// there in base order. On a copy index's run, whose view the general
     /// match serves, only while it looks them up rather than pass over the
-    /// rows of its view, `general`, whose checks it reads first on a gap run.
-    /// Any other keep it tests at every row, as the run does. It is asked
-    /// before any set is listed ([`keep`](Self::keep)), so never of a listed
-    /// run.
-    fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, general: GeneralView) -> bool {
+    /// `view_rows` rows of its view, the run's positions before its keeps:
+    /// on a gap run the most it may hold, as the general match weighs its
+    /// lookups, which check the graph only at the rows they find. Any other
+    /// keep it tests at every row, as the run does. It is asked before any
+    /// set is listed ([`keep`](Self::keep)), so never of a listed run.
+    fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, view_rows: u64) -> bool {
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {
             RunTable::Sorted { table, .. } => (
@@ -350,56 +333,21 @@ impl LocatedRun {
             lookups,
             lookup,
             copy,
-            view_rows: general.rows,
-            checked: general.checked,
+            view_rows,
             rows,
         })
         .is_lookup()
     }
 
     /// Whether the run declines its keeps left to test, `tested`, for the
-    /// general match whose view is `general`: one that match looks up for
-    /// less than the run's test costs ([`looked_up`](Self::looked_up)).
-    fn declines(&self, tested: &[(usize, &Keep)], general: GeneralView) -> bool {
+    /// general match whose view holds `view_rows` rows: one that match
+    /// looks up for less than the run's test costs
+    /// ([`looked_up`](Self::looked_up)).
+    fn declines(&self, tested: &[(usize, &Keep)], view_rows: u64) -> bool {
         let rows = self.len();
         tested
             .iter()
-            .any(|&(slot, keep)| self.looked_up(slot, keep, rows, general))
-    }
-
-    /// Whether a run that declines `tested` for the general match's exact
-    /// view of its positions before its keeps, `view`, still declines them
-    /// once that view is weighed as the general match reads it. A gap run of
-    /// a copy index asks its statistics, as the general match serving the
-    /// index reads the view's checks at every row before it looks a keep up
-    /// in the rows they pass, or passes over those: a check the column's
-    /// bounds settle is dropped, as the general match drops it; with none
-    /// left the view stands, and with some, its rows are those the zones
-    /// count them passing ([`passing`]), the read of every row's checks
-    /// charged to the general match. Any other run's view is exact.
-    async fn still_declines(
-        &mut self,
-        tested: &[(usize, &Keep)],
-        view: Range<u64>,
-    ) -> Result<bool> {
-        let copy =
-            matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads);
-        if !copy || self.checks.is_empty() {
-            return Ok(true);
-        }
-        self.ask_statistics().await?;
-        if self.len() == 0 {
-            return Ok(false);
-        }
-        let len = view.end - view.start;
-        let general = match self.checks.is_empty() {
-            true => GeneralView::exact(len),
-            false => GeneralView {
-                rows: self.zones().map_or(len, |zones| passing(zones, view)),
-                checked: len,
-            },
-        };
-        Ok(self.declines(tested, general))
+            .any(|&(slot, keep)| self.looked_up(slot, keep, rows, view_rows))
     }
 
     /// Whether `keep` on `slot` is applied whole by searching the run: on

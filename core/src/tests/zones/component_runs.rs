@@ -520,10 +520,11 @@ async fn component_runs_compare_their_unrecorded_zone_alone() {
 /// in the reverse of its subjects' order: `index:posg` lists the run by
 /// object, so its rows do not ascend, and the checked run's counts and
 /// windows still answer in base order, as with zones off. A window with no
-/// limit and a kept window reach every match, so they check the run inside
-/// the component and take their rows from its sorted ids. Read row by row,
-/// the checked run is served off the component, in its order: the rows
-/// zones off reads in base order.
+/// limit reaches every match, so it checks the run inside the component and
+/// takes its rows from its sorted ids. Read row by row, the checked run is
+/// served off the component, in its order: the rows zones off reads in base
+/// order. So is it kept (a probe's keeps, whatever its window): a kept
+/// window takes the rows read row by row from its offset.
 #[tokio::test]
 async fn copy_pg_answers_in_base_order() {
     let quads: Vec<Quad> = zone_quads(Graphs::Stretches)
@@ -600,14 +601,25 @@ async fn copy_pg_answers_in_base_order() {
         assert_eq!(on_rows.len(), len, "{label}: graph 1's rows");
         let mut sorted = on_rows.clone();
         sorted.sort_unstable();
-        if label == "rows" {
-            let mut by_index = sorted.clone();
-            by_index.sort_unstable_by_key(|row| (row[1], row[2], row[0], row[3]));
-            assert_eq!(on_rows, &by_index, "{label}: the index's order");
-            assert_eq!(&sorted, off_rows, "{label}: zones off, in base order");
-        } else {
-            assert_eq!(on_rows, off_rows, "{label}: as with zones off");
-            assert_eq!(on_rows, &sorted, "{label}: base row order");
+        match label {
+            "rows" => {
+                let mut by_index = sorted.clone();
+                by_index.sort_unstable_by_key(|row| (row[1], row[2], row[0], row[3]));
+                assert_eq!(on_rows, &by_index, "{label}: the index's order");
+                assert_eq!(&sorted, off_rows, "{label}: zones off, in base order");
+            }
+            "wide" => {
+                assert_eq!(on_rows, off_rows, "{label}: as with zones off");
+                assert_eq!(on_rows, &sorted, "{label}: base row order");
+            }
+            _ => {
+                let from = RUN / 8;
+                assert_eq!(
+                    on_rows[..],
+                    on_reads[0].0[from..from + len],
+                    "{label}: the rows read row by row, from its offset"
+                );
+            }
         }
         assert!(
             *checked > 0,

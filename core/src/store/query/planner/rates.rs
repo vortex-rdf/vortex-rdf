@@ -68,20 +68,6 @@ pub(super) const SEARCHED_TEST_ROWS: u64 = 64;
 /// tests costs more than the general match.
 pub(super) const LOCATED_TEST_ROWS: u64 = 64;
 
-/// Rows of its view whose checks the general match reads for one row of a
-/// located run's test, on a gap run of a copy index (its graph checked row
-/// by row): it reads them at every row of the view before any lookup, to
-/// find the rows they pass (`FileServePlan::located_span` on file, the
-/// checked run's row ids in memory), at about half the test's cost a row.
-/// Over `(? p ? g1)` on `index:posg`, 100,000 rows in two graphs by turns,
-/// that read cost 39 instructions a row of the view on file and 48 in
-/// memory, against 79 and 75 a row of the run's test (callgrind). Where
-/// the graphs cluster by object, a file's scan prunes most of that read
-/// and its pass reads the rows the check passes as one range: there a set
-/// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
-/// the general match's on file, but a 64-row window half of it.
-pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
-
 // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
 /// Rows a decode reads per selected row, at most, for a piece to be decoded

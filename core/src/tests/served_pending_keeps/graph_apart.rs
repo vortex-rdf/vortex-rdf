@@ -41,13 +41,13 @@ async fn graph_apart_stores() -> (tempfile::TempDir, Vec<(&'static str, VortexRd
 
 /// A served run that holds no row of its graph: `(? p0 ? g1)`, served by
 /// `index:posg` with its graph checked (in memory) or filtered (on file)
-/// only as a read needs, the check finding no row. A keep finds the run
-/// empty before any search or pass of it: one a lookup answers (an object
-/// range, the column the run is sorted by) runs when called and keeps
-/// nothing, searching nothing; one only a pass answers (a subject range)
-/// waits, and the read that runs it keeps nothing, passing nothing, and
-/// finds the run empty for every view of it: a window of a keep waiting on
-/// it then tests no row.
+/// only as a read needs, the check finding no row. A keep a lookup answers
+/// (an object range, the column the run is sorted by) runs when called: it
+/// searches the run, checks the graph at the rows it finds alone and keeps
+/// none of them. One only a pass answers (a subject range) waits, and the
+/// read that runs it finds the run empty before any pass of it, keeping
+/// nothing, and finds it empty for every view of it: a window of a keep
+/// waiting on it then tests no row.
 #[tokio::test]
 async fn keeps_of_a_served_run_without_a_row_of_its_graph_read_nothing() {
     // Zone maps on: an in-memory run bound to a graph is served only so.
@@ -77,9 +77,9 @@ async fn keeps_of_a_served_run_without_a_row_of_its_graph_read_nothing() {
             "{residency}: run when called"
         );
         assert_eq!(
-            rec.count_where(|e| matches!(e, Event::ServedKeepSearched(_))),
-            0,
-            "{residency}: no search"
+            rec.count(&Event::ServedKeepSearched(0)),
+            1,
+            "{residency}: searched, none kept"
         );
         assert!(
             row_list(&searched).await.is_empty(),
