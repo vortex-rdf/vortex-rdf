@@ -8,7 +8,6 @@
 //! index's order, in every residency, over runs of `index:posg` and
 //! `index:ospg`, whole and bound to a graph.
 
-use super::kept_passes::admitted;
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
 use crate::zone_stats::zone_map::ZONE_ROWS;
@@ -215,14 +214,6 @@ fn reads_rows(event: &Event) -> bool {
             | Event::ServedRunPiece(_)
             | Event::ComponentChecked(_)
     )
-}
-
-/// The bounded keep passes `rec` saw: each one's rows tested and kept.
-fn reached(rec: &Recorder) -> Vec<(usize, usize)> {
-    rec.picked(|e| match e {
-        Event::ServedKeepReached { tested, kept } => Some((*tested, *kept)),
-        _ => None,
-    })
 }
 
 /// Rows `offset..offset + limit` of `rows`, clamped to them.
