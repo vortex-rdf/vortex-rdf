@@ -43,7 +43,15 @@
 //! A probe's window or capped count whose last keep a search of a range of
 //! the index (2) or a location behind no column pinned past the base's
 //! prefix (3) answers, no keep a pass answers before it, stops it once it
-//! has found the rows the read reaches: they are the kept rows' first.
+//! has found the rows the read reaches: they are the kept rows' first. A
+//! view's set of at least 128 codes (`WAITING_SEARCH_MIN_CODES`) searched
+//! (2) over its whole run, behind no column pinned past a free one, in a
+//! column a pass reads, with no keep waiting before it, waits for the
+//! view's read the same way
+//! ([`served_search_waits`](VortexRdfStore::served_search_waits),
+//! `query/keep/pending.rs`): its window or capped count stops the search
+//! there, any other read searches every code, and a later keep runs it
+//! first, as it ran when called.
 //!
 //! The keep planner (`query/planner`) weighs each lookup against the pass.
 
@@ -58,6 +66,24 @@ use crate::store::indexes::{KeyRole, ServedSpan};
 use crate::store::query::keep::{Keep, KeepTest};
 use crate::store::query::planner::{Question, decide};
 use crate::store::schema::QuadColumn;
+
+/// The fewest codes of a set whose search waits for the view's read
+/// ([`served_search_waits`](VortexRdfStore::served_search_waits)). Waiting
+/// costs about half of one code's search (a view and its run, made and
+/// dropped), which a read that searches every code pays on top of the
+/// searches: at this many codes about 0.4% of them on BSBM-10K's served
+/// `?p??` views, while a window or capped count that stops early saves
+/// every search past its reach. A smaller set is searched when called.
+const WAITING_SEARCH_MIN_CODES: usize = 128;
+
+/// [`WAITING_SEARCH_MIN_CODES`], or what a test forced on this thread.
+fn waiting_search_min_codes() -> usize {
+    #[cfg(test)]
+    if let Some(codes) = crate::store::test_hooks::forced_waiting_search_min() {
+        return codes;
+    }
+    WAITING_SEARCH_MIN_CODES
+}
 
 impl VortexRdfStore {
     /// [`keep`](Self::keep) of a served view, run when called: its rows
@@ -135,31 +161,7 @@ impl VortexRdfStore {
             KeyRole::Sorted => true,
             KeyRole::Behind => false,
         };
-        // A lookup weighed against the most rows the view may hold: one too
-        // costly over them is too costly over the rows it holds.
-        let at_most = served.rows_at_most();
-        let subjects = match (column, keep) {
-            (QuadColumn::S, Keep::Set(codes)) if !sorted => Some(codes),
-            _ => None,
-        };
-        let may_look_up = match (sorted, keep) {
-            (true, Keep::Set(codes)) => decide(Question::ServedSearch {
-                codes: codes.len(),
-                rows: at_most,
-            })
-            .is_lookup(),
-            (true, Keep::Range(..)) => true,
-            (false, _) => subjects.is_some_and(|codes| {
-                locate
-                    && !served.is_narrowed()
-                    && decide(Question::ServedLocate {
-                        subjects: codes.len(),
-                        rows: at_most,
-                    })
-                    .is_lookup()
-            }),
-        };
-        if !may_look_up {
+        if !served.may_look_up(column, keep, locate) {
             return Ok(None);
         }
         let span = served.span().await?;
@@ -171,7 +173,7 @@ impl VortexRdfStore {
                 observe!(ServedKeepSearched(kept.len()));
                 return self.served_kept(&served, kept).map(Some);
             }
-        } else if let Some(codes) = subjects
+        } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
             && decide(Question::ServedLocate {
                 subjects: codes.len(),
                 rows: span.len(),
@@ -186,6 +188,36 @@ impl VortexRdfStore {
             return Ok(Some(self.located_view(rows)));
         }
         Ok(None)
+    }
+
+    /// Whether this served view's keep of `column` to `keep` is a search
+    /// that finds the kept rows in order, the first first, so a read of the
+    /// kept view's first rows may stop it there (see the module docs): a set
+    /// of at least [`WAITING_SEARCH_MIN_CODES`] codes kept of the view's
+    /// whole run, behind no key pinned past a free one, searched in the
+    /// column the run is sorted by where a search may answer it
+    /// ([`Served::may_look_up`]) and a pass reads that column
+    /// ([`Served::passes`]). Searched or passed, its rows stay served, in
+    /// the index's order, so only the view's count waits on its read. A subject set located in the base, which reads off the base in
+    /// base order, is not: the view's statistics give its order and serving
+    /// child before any read. False for a view no plan serves.
+    pub(in crate::store::query) fn served_search_waits(
+        &self,
+        column: QuadColumn,
+        keep: &Keep,
+    ) -> bool {
+        if !matches!(keep, Keep::Set(codes) if codes.len() >= waiting_search_min_codes()) {
+            return false;
+        }
+        let Some(served) = Served::of(&self.quads) else {
+            return false;
+        };
+        let keys = served.keys();
+        matches!(keys.role(column), KeyRole::Sorted)
+            && !served.is_narrowed()
+            && keys.free().iter().all(|&key| keys.pinned(key).is_none())
+            && served.passes(column)
+            && served.may_look_up(column, keep, true)
     }
 
     /// The first `reach` rows the keeps of `passes` leave of this served
@@ -224,6 +256,38 @@ impl VortexRdfStore {
 }
 
 impl Served<'_> {
+    /// Whether a lookup may answer the keep of `column` to `keep`, weighed
+    /// against the most rows the view may hold before its rows are found: a
+    /// lookup too costly over them is too costly over the rows it holds. The
+    /// pinned code answers a column the view's terms pin; a search, the
+    /// column the run is sorted by, a range or a set whose searches cost
+    /// less than the pass ([`Question::ServedSearch`]); and, with `locate`
+    /// (no keep a pass answers waits before it), a location in the base, a
+    /// subject set behind it kept of the view's whole run
+    /// ([`Question::ServedLocate`]).
+    fn may_look_up(&self, column: QuadColumn, keep: &Keep, locate: bool) -> bool {
+        let at_most = self.rows_at_most();
+        match (self.keys().role(column), keep) {
+            (KeyRole::Pinned(_), _) | (KeyRole::Sorted, Keep::Range(..)) => true,
+            (KeyRole::Sorted, Keep::Set(codes)) => decide(Question::ServedSearch {
+                codes: codes.len(),
+                rows: at_most,
+            })
+            .is_lookup(),
+            (KeyRole::Behind, Keep::Set(codes)) => {
+                column == QuadColumn::S
+                    && locate
+                    && !self.is_narrowed()
+                    && decide(Question::ServedLocate {
+                        subjects: codes.len(),
+                        rows: at_most,
+                    })
+                    .is_lookup()
+            }
+            (KeyRole::Behind, Keep::Range(..)) => false,
+        }
+    }
+
     /// The view's rows whose `column` code the keep admits, `column`
     /// being the one its run is sorted by ([`KeyRole::Sorted`]): the runs of
     /// the rows the view covers (`span`) that hold the kept codes, found by
