@@ -368,6 +368,12 @@ impl QuadsSource {
                 }
             }
         }
+        self.base_order()
+    }
+
+    /// The order a view on the base reads its rows in, no plan serving it:
+    /// `(s, p, o, g)` over a globally sorted base.
+    pub(crate) fn base_order(&self) -> Option<SortOrder> {
         self.subject_sorted().then_some(SortOrder::Spog)
     }
 

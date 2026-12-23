@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use super::{Declined, Pick, Question, RunLookup, decide};
 
-/// A search takes up to 64 codes plus one per 128 rows of the view, a
-/// location up to 32 subjects plus one per 256.
+/// A search takes up to 64 codes plus one per 128 rows of the view, as
+/// does a location its subjects.
 #[test]
 fn lookups_are_bounded_by_the_pass() {
     let search = |codes, rows| decide(Question::ServedSearch { codes, rows }).is_lookup();
@@ -18,9 +18,11 @@ fn lookups_are_bounded_by_the_pass() {
     assert!(search(65, 128));
     assert!(search(8_256, 1 << 20));
     assert!(!search(8_257, 1 << 20));
-    assert!(locate(32, 0));
-    assert!(!locate(33, 255));
-    assert!(locate(33, 256));
+    assert!(locate(64, 0));
+    assert!(!locate(65, 127));
+    assert!(locate(65, 128));
+    assert!(locate(8_256, 1 << 20));
+    assert!(!locate(8_257, 1 << 20));
     assert!(!locate(usize::MAX, 1 << 20));
 }
 
@@ -78,7 +80,7 @@ fn runs_past_the_gap_rows_decline() {
 
 /// On a copy index's run, a keep declines only while the general match
 /// looks it up rather than passing over its view, at 128 rows of that
-/// pass a code searched and 256 a subject located, beyond its fixed 8,192.
+/// pass a code searched or a subject located, beyond its fixed 8,192.
 #[test]
 fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
     let run = |lookups, lookup, view_rows, rows| {
@@ -95,10 +97,10 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
     assert_eq!(run(65, RunLookup::Searched, 0, 1 << 20), Pick::Pass);
     // 64 cost 8,192, and the run's test of 4,097 rows more than their 4,096.
     assert_eq!(run(64, RunLookup::Searched, 0, 4_097), Pick::Lookup);
-    // 33 locations cost 8,448, more than a pass over 255 rows, 8,447.
-    assert_eq!(run(33, RunLookup::Located, 255, 1 << 20), Pick::Pass);
-    // Over 256 rows they fit, and the test of 2,113 rows costs more than 2,112.
-    assert_eq!(run(33, RunLookup::Located, 256, 2_113), Pick::Lookup);
+    // 65 locations cost 8,320, more than a pass over 127 rows, 8,319.
+    assert_eq!(run(65, RunLookup::Located, 127, 1 << 20), Pick::Pass);
+    // Over 128 rows they fit, and the test of 4,161 rows costs more than 4,160.
+    assert_eq!(run(65, RunLookup::Located, 128, 4_161), Pick::Lookup);
 }
 
 /// The checks the general match reads first, at every row of a gap run's
@@ -609,7 +611,7 @@ mod today {
     pub(crate) const SEARCHED_CODE_ROWS: usize = 128;
 
     /// One subject located in the base, in rows of the pass.
-    pub(crate) const LOCATED_CODE_ROWS: usize = 256;
+    pub(crate) const LOCATED_CODE_ROWS: usize = 128;
 
     /// One row of a located subject's run checked, in rows of the pass.
     pub(crate) const CHECKED_ROW_ROWS: usize = 3;

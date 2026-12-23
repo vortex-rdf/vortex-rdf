@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
-use crate::store::test_hooks::ForcedWaitingSearchMin;
+use crate::store::test_hooks::ForcedWaitingLookupMin;
 use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::{Keep, Probe, QuadColumn};
 
@@ -141,12 +141,12 @@ fn subjects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
 /// The keeps of `run`'s `rows` (in the index's order) that only a pass
 /// answers, each beside its name. A run of `p0` is sorted by object first: a
 /// subject range is passed on it, and on the whole run graphs, kept once or
-/// twice (two keeps waiting on one column), and graphs, a range and 200
+/// twice (two keeps waiting on one column), and graphs, a range and 400
 /// subjects together (three passes). A run of one object is sorted by
 /// subject, which a range is searched on: graphs are passed on it while its
 /// graph is free, kept once or twice, and one predicate where `index:ospg`
-/// serves it. 200 subjects are passed on every run: more than a lookup of a
-/// run's rows costs less than the pass for (200 × 256 > RUN + 8,192).
+/// serves it. 400 subjects are passed on every run: more than a lookup of a
+/// run's rows costs less than the pass for (400 × 128 > RUN + 8,192).
 fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
     let subjects = subjects_of(rows);
     let range = (
@@ -158,8 +158,8 @@ fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadC
         Keep::set(
             subjects
                 .iter()
-                .step_by(subjects.len() / 200)
-                .take(200)
+                .step_by(subjects.len() / 400)
+                .take(400)
                 .copied(),
         ),
     );
@@ -171,31 +171,31 @@ fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadC
             ("two graphs", vec![graphs.clone()]),
             ("two graph keeps", vec![graphs.clone(), other_graphs]),
             ("a subject range", vec![range.clone()]),
-            ("200 subjects", vec![many.clone()]),
+            ("400 subjects", vec![many.clone()]),
             ("two passes", vec![graphs.clone(), range.clone()]),
             ("three passes", vec![graphs, range, many]),
         ],
         Run::InG1 => vec![
             ("a subject range", vec![range.clone()]),
-            ("200 subjects", vec![many.clone()]),
+            ("400 subjects", vec![many.clone()]),
             ("two passes", vec![range, many]),
         ],
         Run::P0O0 => vec![
             ("two graphs", vec![graphs.clone()]),
             ("two graph keeps", vec![graphs, other_graphs]),
-            ("200 subjects", vec![many]),
+            ("400 subjects", vec![many]),
         ],
-        Run::P0O0InG1 => vec![("200 subjects", vec![many])],
+        Run::P0O0InG1 => vec![("400 subjects", vec![many])],
         Run::O0 => vec![
             ("two graphs", vec![graphs.clone()]),
             ("two graph keeps", vec![graphs.clone(), other_graphs]),
             ("one predicate", vec![predicate.clone()]),
-            ("200 subjects", vec![many]),
+            ("400 subjects", vec![many]),
             ("two passes", vec![graphs, predicate]),
         ],
         Run::O0InG1 => vec![
             ("one predicate", vec![predicate.clone()]),
-            ("200 subjects", vec![many.clone()]),
+            ("400 subjects", vec![many.clone()]),
             ("two passes", vec![predicate, many]),
         ],
     }
@@ -546,7 +546,7 @@ async fn a_keep_on_a_column_no_probe_reads_runs_when_called() {
 /// the order its rows and windows come in.
 #[tokio::test]
 async fn a_set_of_a_column_no_probe_reads_runs_when_called() {
-    let _min = ForcedWaitingSearchMin::set(6);
+    let _min = ForcedWaitingLookupMin::set(6);
     let store = unprobed_posg_store(QuadColumn::O).await;
     let view = Run::Whole.view(&store).await;
     assert_eq!(served_component(&view), Some("index:posg"));
@@ -556,7 +556,7 @@ async fn a_set_of_a_column_no_probe_reads_runs_when_called() {
     let keeps = vec![(QuadColumn::O, Keep::set(objects.into_iter().take(6)))];
     let rec = Recorder::start();
     let kept = view.keep_many(&keeps).await.unwrap();
-    assert_eq!(rec.count(&Event::SearchWaiting), 0, "runs when called");
+    assert_eq!(rec.count(&Event::LookupWaiting), 0, "runs when called");
     let stats = kept.view_statistics();
     assert_eq!(stats.served_component, None, "unserved");
     assert_eq!(

@@ -246,13 +246,10 @@ pub(crate) fn decide(question: Question) -> Pick {
 
 /// Whether `lookups` lookups costing `cost` rows of the pass each cost less
 /// than a pass over the view's `rows` rows, its fixed cost included. A
-/// search is priced inside the range one was measured to cost against the
-/// pass (over runs of 31,776 and 212,342 rows), so at its limit a search
-/// costs about what the pass does; a location at about twice what one was
-/// measured to cost (over runs of 21,153 and 212,342), so one taken beats
-/// the pass by a margin. Both were measured in memory and on file. A search
-/// allows 64 codes plus one per 128 rows, a location 32 subjects plus one
-/// per 256.
+/// search and a location are each priced inside the range one was measured
+/// to cost against the pass (over runs of 31,776 and 212,342 rows, in
+/// memory and on file), so at its limit a lookup costs about what the pass
+/// does. Each allows 64 lookups plus one per 128 rows.
 fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
 }
