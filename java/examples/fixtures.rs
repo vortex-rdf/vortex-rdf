@@ -16,6 +16,16 @@ fn main() {
     }
     let oracle: String = quads.iter().map(|q| q.join("\t") + "\n").collect();
     std::fs::write(dir.join("oracle.tsv"), oracle).expect("write the oracle");
+    // `before-counts.vortex`: a Dictionary store written before files counted each predicate's quads (core's 0.12.0
+    // fixture), whose views have no distinct-count hints.
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/src/tests/fixtures/store-dictionary-both-indexes.vortex"
+        ),
+        dir.join("before-counts.vortex"),
+    )
+    .expect("copy the 0.12.0 store");
     let long: Vec<common::Quad> = (0..10_000)
         .map(|i| {
             [

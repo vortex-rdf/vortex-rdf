@@ -175,10 +175,13 @@ thread_local! {
     };
 }
 
-/// The rows a pattern matches, read one `String` per term as the bindings read them before the packed
-/// transfer: a Dictionary store's matched codes decoded a column at a time, the matched quads' terms
-/// otherwise. The tests' reference for the rows the engine hands over, their order included.
-pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) -> Vec<Quad> {
+/// `read` of the store at `path`, opened through core once per test thread and residency, on the reference
+/// runtime.
+fn with_reference<T>(
+    path: &str,
+    in_memory: bool,
+    read: impl FnOnce(&tokio::runtime::Runtime, VortexRdfStore) -> T,
+) -> T {
     REFERENCE.with(|Reference { runtime, opened }| {
         let store = opened
             .borrow_mut()
@@ -195,6 +198,15 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
                     .expect("open the store")
             })
             .clone();
+        read(runtime, store)
+    })
+}
+
+/// The rows a pattern matches, read one `String` per term as the bindings read them before the packed
+/// transfer: a Dictionary store's matched codes decoded a column at a time, the matched quads' terms
+/// otherwise. The tests' reference for the rows the engine hands over, their order included.
+pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) -> Vec<Quad> {
+    with_reference(path, in_memory, |runtime, store| {
         runtime.block_on(async {
             let view = store
                 .run_probe(&probe(pattern))
@@ -232,6 +244,24 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
                 })
                 .collect()
         })
+    })
+}
+
+/// The row-count and distinct-count hints of a probe's view as core gives them:
+/// [`VortexRdfStore::probe_statistics`]. The tests' reference for the statistics the engine hands over.
+pub fn reference_statistics(
+    path: &str,
+    in_memory: bool,
+    probe: &Probe,
+) -> (
+    vortex_rdf_core::RowCountHint,
+    [Option<vortex_rdf_core::DistinctCountHint>; 4],
+) {
+    with_reference(path, in_memory, |runtime, store| {
+        let stats = runtime
+            .block_on(store.probe_statistics(probe))
+            .expect("the probe's statistics");
+        (stats.rows, stats.distinct_counts)
     })
 }
 

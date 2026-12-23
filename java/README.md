@@ -102,6 +102,24 @@ store.countMany(List.of(names, Probe.of(alice, null, null, null)));  // long[], 
 - `keep(position, codes...)` keeps the rows whose code at that position is one of the codes, and `keepRange(position, start, end)` those whose code is from `start` to `end`, exclusive: a term kind (`TermDictionary.ranges()`) is one such range. Keeps need a store with a term dictionary and apply in order.
 - `countMany` counts several probes in one call, each as a task of its own on the library's threads, so a file store overlaps their reads. Every probe is checked before any is counted. At most a lookahead of them run at a time, twice the processors and at least 64 by default; `countMany(probes, lookahead, cancel)` sets a smaller one for heavy scan probes.
 
+## View statistics
+
+`viewStatistics` takes a probe as `count` does and answers what the store promises about its view before reading it, for a planner that orders joins or sizes its tables: a `ViewStatistics` of a `CountHint` of the view's rows and one per position, in `{s, p, o, g}` order, of the distinct terms its rows hold there, or `null` where the store knows nothing without reading.
+
+```java
+import org.vortexrdf.ViewStatistics;
+import org.vortexrdf.ViewStatistics.CountHint;
+
+ViewStatistics stats = store.viewStatistics(names);           // or viewStatistics(s, p, o, g)
+CountHint rows = stats.rows();                                // rows.exact(): a Long, null where unknown; rows.upperBound()
+CountHint[] distinct = stats.distinctCounts();                // {s, p, o, g}: subjects and objects; p and g are null
+store.viewStatistics(names.limit(10)).rows().upperBound();    // at most 10
+```
+
+- The view is the one `count` counts, built as Rust chains `match_pattern`, `keep_many` and `window` (core's `probe_statistics`): its terms are looked up, and each keep runs or waits as Rust's `keep` decides. One that waits, such as a keep only a scan over the rows answers, leaves the rows before it as the bound of the count, as a filter still to test them does. A window runs waiting keeps and filters only as far as its last row, and counts the rows it keeps.
+- A probe that binds a predicate, on a Dictionary store with predicate counts (every one this version builds, and a file that carries them: [file format §3.2](../docs/file-format.md#32-the-predicate-counts)), holds the hints of its subjects and objects: exact while its row count is exact and is every quad with that predicate (a predicate a `secondary-by-copy` index serves as one run, say), otherwise bounds, the lesser of the predicate's counts and the view's row bound, so a probe binding the predicate alone has the predicate's own counts as its bounds even where `rows().exact()` is null. No other view and no other position has one ([interfaces §3](../docs/interfaces.md#3-what-a-view-promises-before-it-is-read)).
+- `ViewStatistics` and `CountHint` are values: `distinctCounts()` answers a copy, and both compare by value. `viewStatistics(probe, cancel)` races a `CancelToken` as `count` does.
+
 ## Term codes (low-level)
 
 A store of the `dictionary` layout keeps each term once in a sorted dictionary and its columns hold integer **term codes**. A query engine that holds codes (a join's per-binding lookup, say) can bind a probe's positions to codes and skip the term lookups altogether; a probe may mix terms and codes.

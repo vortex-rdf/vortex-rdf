@@ -132,6 +132,32 @@ pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
     })
 }
 
+/// One probe's view statistics ([`java_probe`]), built racing the token ([`token_of`]): the ten longs of
+/// [`statistics_longs`](engine::statistics_longs), its row-count hint and each position's distinct-count hint.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vortexrdf_Native_viewStatistics<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    h: jlong,
+    terms: JObjectArray<'local, JString<'local>>,
+    s: jlong,
+    p: jlong,
+    o: jlong,
+    g: jlong,
+    narrowing: JLongArray<'local>,
+    token: jlong,
+) -> JLongArray<'local> {
+    call(&mut env, |env| {
+        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+        let token = token_of(token)?;
+        let stats = store(h).view_statistics(probe, token.as_ref())?;
+        java_longs(
+            env,
+            &engine::statistics_longs(stats.rows, stats.distinct_counts),
+        )
+    })
+}
+
 /// Each probe's count, in their order ([`java_probes`]): the rows it keeps of its match, within its window. At most
 /// `lookahead` probes run at a time, [`default_lookahead`] for `0` (the Java side sends no negative one); the batch is
 /// one read racing the token ([`token_of`]).

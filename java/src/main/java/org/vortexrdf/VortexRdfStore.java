@@ -252,6 +252,44 @@ public final class VortexRdfStore implements AutoCloseable {
 	}
 
 	/**
+	 * {@return what the store promises about a probe's view before reading it: a hint of the rows it keeps of its match,
+	 * within its window, and of the distinct terms at each position} The view is the one {@link #count(Probe)} counts,
+	 * built as Rust chains a match, its keeps and its window: its terms are looked up, and a keep that waits for a read,
+	 * such as one only a scan over the rows answers, leaves the rows before it as the bound of the count, as a filter
+	 * still to test them does; a window runs waiting keeps and filters only as far as its last row. A position the store
+	 * knows nothing of has no hint. A view whose match binds a predicate, on a Dictionary store with predicate counts
+	 * (docs/file-format.md §3.2), as every one this version builds has, holds the hints of its subjects and objects:
+	 * exact while its row count is exact and is every quad with that predicate, otherwise bounds, the lesser of the
+	 * predicate's counts and the view's row bound.
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 */
+	public ViewStatistics viewStatistics(Probe probe) {
+		return viewStatistics(probe, null);
+	}
+
+	/**
+	 * {@return {@link #viewStatistics(Probe)}, built racing a cancel token}
+	 *
+	 * @param probe the pattern and what to keep of its match
+	 * @param cancel the token the call races, or {@code null} for none
+	 * @throws java.util.concurrent.CancellationException if {@code cancel} is cancelled before the statistics are built
+	 */
+	public ViewStatistics viewStatistics(Probe probe, CancelToken cancel) {
+		String[] terms = probe.terms();
+		long[] narrowing = probe.narrowing();
+		long token = CancelToken.handle(cancel);
+		long[] longs;
+		try {
+			longs = call(h -> Native.viewStatistics(h, terms, probe.code(0), probe.code(1), probe.code(2), probe.code(3),
+					narrowing, token));
+		} finally {
+			Reference.reachabilityFence(cancel);
+		}
+		return ViewStatistics.of(longs);
+	}
+
+	/**
 	 * {@return each probe's {@link #count(Probe)}, in their order} Every probe is checked before any is counted. Each
 	 * is then counted as a task of its own, so the probes spread over the library's threads and a file store overlaps
 	 * their reads, with at most a lookahead of them running at a time: twice the machine's processors, and at least 64
@@ -511,6 +549,18 @@ public final class VortexRdfStore implements AutoCloseable {
 	 */
 	public long count(String s, String p, String o, String g) {
 		return count(Probe.of(s, p, o, g));
+	}
+
+	/**
+	 * {@return {@link #viewStatistics(Probe)} of {@link Probe#of}{@code (s, p, o, g)}}
+	 *
+	 * @param s the subject, or {@code null} for any
+	 * @param p the predicate, or {@code null} for any
+	 * @param o the object, or {@code null} for any
+	 * @param g the graph, {@code ""} for the default graph, or {@code null} for any
+	 */
+	public ViewStatistics viewStatistics(String s, String p, String o, String g) {
+		return viewStatistics(Probe.of(s, p, o, g));
 	}
 
 	/**
