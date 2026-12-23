@@ -5,15 +5,16 @@
 //! base's prefix), and finds every one where they may not be (a later keep
 //! or a pass narrows them, an earlier keep's runs hold only part of them, a
 //! bound graph drops some). Either way the read holds the slice of the
-//! whole kept match. A view kept to enough codes its run is sorted by
-//! waits for its read too: its window or capped count stops the search the
+//! whole kept match. A view kept to enough codes its run is sorted by, or
+//! to enough subjects located with nothing pinned past the base's prefix,
+//! waits for its read too: its window or capped count stops the lookup the
 //! same way, any other read runs it whole, and a keep after it runs it
 //! first, as when it was called. The fixtures are too small for the planner
-//! to search as many codes as wait in production, so these tests force the
-//! fewest that wait down to six ([`ForcedWaitingSearchMin`]).
+//! to look up as many codes as wait in production, so these tests force the
+//! fewest that wait down ([`ForcedWaitingLookupMin`]).
 
 use super::*;
-use crate::store::test_hooks::ForcedWaitingSearchMin;
+use crate::store::test_hooks::{ForcedLocationDeclines, ForcedWaitingLookupMin};
 
 /// The probe of `?p??`, `p` its predicate's code, with `keeps` added in
 /// order.
@@ -232,7 +233,7 @@ async fn a_probe_window_locates_every_subject_a_bound_graph_narrows() {
 /// and on file.
 #[tokio::test]
 async fn a_view_window_stops_its_object_search_at_its_reach() {
-    let _min = ForcedWaitingSearchMin::set(6);
+    let _min = ForcedWaitingLookupMin::set(6);
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let objects = objects_of(&want);
@@ -292,7 +293,7 @@ async fn a_view_window_stops_its_object_search_at_its_reach() {
 /// A window holds the slice of the whole kept match. In memory and on file.
 #[tokio::test]
 async fn a_keep_after_a_waiting_search_runs_it_first() {
-    let _min = ForcedWaitingSearchMin::set(6);
+    let _min = ForcedWaitingLookupMin::set(6);
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let objects = objects_of(&want);
@@ -303,7 +304,7 @@ async fn a_keep_after_a_waiting_search_runs_it_first() {
         assert!(whole.len() > 10, "{residency}: rows past the window");
         let rec = Recorder::start();
         let kept = p.keep(QuadColumn::O, &six).await.unwrap();
-        assert_eq!(rec.count(&Event::SearchWaiting), 1, "{residency}: waits");
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: waits");
         let kept = kept.keep(QuadColumn::S, &subjects).await.unwrap();
         let paths = KeepPaths::searched(searched.len());
         assert_eq!(keep_paths(&rec), paths, "{residency}: the objects searched");
@@ -342,19 +343,19 @@ async fn a_view_set_waits_from_the_fewest_codes() {
             searched,
             "{residency}: six, in production"
         );
-        let _min = ForcedWaitingSearchMin::set(6);
+        let _min = ForcedWaitingLookupMin::set(6);
         let rec = Recorder::start();
         let kept = p.keep(QuadColumn::O, &five).await.unwrap();
         let searched = KeepPaths::searched(rows(&five).len());
         assert_eq!(keep_paths(&rec), searched, "{residency}: five");
-        assert_eq!(rec.count(&Event::SearchWaiting), 0, "{residency}: five");
+        assert_eq!(rec.count(&Event::LookupWaiting), 0, "{residency}: five");
         let stats = kept.view_statistics();
         assert!(!stats.pending_filter, "{residency}: five run");
         assert_eq!(stats.served_component, component, "{residency}: five");
         let rec = Recorder::start();
         let kept = p.keep(QuadColumn::O, &six).await.unwrap();
         assert_eq!(keep_paths(&rec), KeepPaths::default(), "{residency}: six");
-        assert_eq!(rec.count(&Event::SearchWaiting), 1, "{residency}: six");
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: six");
         assert!(
             kept.view_statistics().pending_filter,
             "{residency}: pending"
@@ -366,14 +367,255 @@ async fn a_view_set_waits_from_the_fewest_codes() {
     }
 }
 
-/// A view's lookup that no read of the kept view's first rows may stop, or
-/// that changes how its rows are read, runs when called, as before: a
-/// search of a window of `?p2??` (the runs of its codes hold rows the window
-/// lacks), a range's (found at once), a pinned code's, a subject set of the
-/// whole view located in the base (which its statistics then read off the
-/// base, counted exactly, in base order), and one of the base's unserved
-/// view, which a reader may count exactly before any read. In memory and on
+/// A view of `?p2??` kept to forty of its subjects, one row each, which
+/// `index:posg` sorts behind the object, forty subjects waiting: the keep
+/// waits for the view's read, none of its subjects located when called, the
+/// view counting the rows before it, with a filter pending, in base order
+/// and served by no index, as the location leaves it. A window locates its
+/// subjects in order only until they hold the rows it reaches, as does a
+/// capped count, and holds the slice of the whole kept match, in base order;
+/// a count locates every one. Forced to forty-one, the forty are located
+/// when called. In memory and on file.
+#[tokio::test]
+async fn a_view_window_stops_its_located_subjects_at_its_reach() {
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
+        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        assert_eq!(whole.len(), 40, "{residency}: one row a subject");
+        let fewer = ForcedWaitingLookupMin::set(41);
+        let rec = Recorder::start();
+        p.keep(QuadColumn::S, &keep).await.unwrap();
+        let located = KeepPaths::located(40);
+        assert_eq!(keep_paths(&rec), located, "{residency}: forty-one");
+        drop(fewer);
+        let _min = ForcedWaitingLookupMin::set(40);
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+        assert_eq!(keep_paths(&rec), KeepPaths::default(), "{residency}: waits");
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: waits");
+        let stats = kept.view_statistics();
+        assert!(stats.pending_filter, "{residency}: a filter pending");
+        assert_eq!(stats.rows.exact, None, "{residency}: a bound");
+        assert!(stats.rows.upper_bound >= 40, "{residency}: bounds");
+        assert_eq!(stats.served_component, None, "{residency}: off the base");
+        assert_eq!(
+            stats.sort_order,
+            Some(crate::store::SortOrder::Spog),
+            "{residency}: base order"
+        );
+        for (offset, limit) in [(0, 5), (10, 3), (0, 41)] {
+            let tag = format!("{residency}: window {offset}, {limit}");
+            let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+            let rec = Recorder::start();
+            let windowed = kept.window(offset, limit).await.unwrap();
+            let located = KeepPaths::located((offset + limit).min(40));
+            assert_eq!(keep_paths(&rec), located, "{tag}: the location");
+            let read = window_rows(&windowed).await;
+            assert_eq!(read, slice_of(&whole, offset, limit), "{tag}: the rows");
+        }
+        let rec = Recorder::start();
+        assert_eq!(kept.size_capped(5).await.unwrap(), 5, "{residency}");
+        let located = KeepPaths::located(5);
+        assert_eq!(keep_paths(&rec), located, "{residency}: a capped count");
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), 40, "{residency}");
+        let located = KeepPaths::located(40);
+        assert_eq!(keep_paths(&rec), located, "{residency}: a count");
+        assert_eq!(window_rows(&kept).await, whole, "{residency}: every row");
+        let stats = kept.view_statistics();
+        assert!(!stats.pending_filter, "{residency}: run by the read");
+        assert_eq!(stats.rows.exact, Some(40), "{residency}: counted");
+        assert_eq!(stats.served_component, None, "{residency}: still off it");
+    }
+}
+
+/// A keep of a view whose location waits runs that location first, as it
+/// ran when called: kept to forty subjects of `?p2??`, forty waiting, then
+/// to half their rows' objects, every subject is located when the objects
+/// are kept, which keep the view on the base the location leaves. A window
+/// holds the slice of the whole kept match, in base order. In memory and on
 /// file.
+#[tokio::test]
+async fn a_keep_after_a_waiting_location_runs_it_first() {
+    let _min = ForcedWaitingLookupMin::set(40);
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let subjects = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
+        let located = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &subjects);
+        let objects = Keep::set(objects_of(&located).into_iter().step_by(2));
+        let whole = kept_of(&located, QuadColumn::O, &objects);
+        assert!(whole.len() > 10, "{residency}: rows past the window");
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::S, &subjects).await.unwrap();
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: waits");
+        let kept = kept.keep(QuadColumn::O, &objects).await.unwrap();
+        let paths = KeepPaths::located(40);
+        assert_eq!(keep_paths(&rec), paths, "{residency}: every subject");
+        let windowed = kept.window(0, 10).await.unwrap();
+        assert_eq!(window_rows(&windowed).await, whole[..10], "{residency}");
+    }
+}
+
+/// A view of `?p2??` kept to forty subjects, forty waiting, whose location
+/// declines when a read runs it, as one does where a file chunk its
+/// searches cross has no probe: the pass answers, every row passed, and its
+/// kept rows are read off the base, in base order and served by no index,
+/// as the view's statistics gave them before the read. A window holds the
+/// slice of the whole kept match. In memory and on file.
+#[tokio::test]
+async fn a_waiting_location_that_declines_keeps_base_order() {
+    let _min = ForcedWaitingLookupMin::set(40);
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
+        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        assert_ne!(whole, kept_of(&want, QuadColumn::S, &keep), "two orders");
+        let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+        let promised = kept.view_statistics();
+        let _declines = ForcedLocationDeclines::set(true);
+        let rec = Recorder::start();
+        let windowed = kept.window(0, 5).await.unwrap();
+        assert!(keep_paths(&rec).located.is_empty(), "{residency}: declined");
+        let stats = windowed.view_statistics();
+        assert_eq!(stats.sort_order, promised.sort_order, "{residency}: order");
+        assert_eq!(stats.served_component, None, "{residency}: off the base");
+        let read = window_rows(&windowed).await;
+        assert_eq!(read, whole[..5], "{residency}: in base order");
+        assert_eq!(window_rows(&kept).await, whole, "{residency}: every row");
+    }
+}
+
+/// A waiting location that declines when a read runs it passes the view's
+/// rows once: that pass keeps every row, so the view it leaves, read off
+/// the base, is the keeps' run, cached for the view and its clones. A later
+/// window, capped count or count reads that run, weighing no location and
+/// passing no row again. In memory and on file.
+#[tokio::test]
+async fn a_declined_waiting_location_passes_once() {
+    fn weighed(rec: &Recorder) -> usize {
+        rec.count_where(|e| {
+            matches!(
+                e,
+                Event::Planned {
+                    question: Question::ServedLocate { .. },
+                    ..
+                }
+            )
+        })
+    }
+    fn passes(rec: &Recorder) -> usize {
+        rec.count_where(|e| {
+            matches!(
+                e,
+                Event::ServedKeepPass(_) | Event::ServedKeepReached { .. }
+            )
+        })
+    }
+    let _min = ForcedWaitingLookupMin::set(40);
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
+        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        assert!(whole.len() > 10, "{residency}: rows past the windows");
+        let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+        let _declines = ForcedLocationDeclines::set(true);
+        let rec = Recorder::start();
+        let first = kept.window(0, 5).await.unwrap();
+        assert!(weighed(&rec) > 0, "{residency}: the location weighed");
+        assert_eq!(passes(&rec), 1, "{residency}: one pass");
+        let rec = Recorder::start();
+        let second = kept.window(5, 5).await.unwrap();
+        assert_eq!(kept.size_capped(3).await.unwrap(), 3, "{residency}");
+        assert_eq!(kept.size().await.unwrap(), whole.len(), "{residency}");
+        assert_eq!(weighed(&rec), 0, "{residency}: weighed once");
+        assert_eq!(passes(&rec), 0, "{residency}: passed once");
+        assert_eq!(window_rows(&first).await, whole[..5], "{residency}");
+        assert_eq!(window_rows(&second).await, whole[5..10], "{residency}");
+    }
+}
+
+/// A served view over a file's base not stamped sorted by subject (the
+/// stock rows and their index copies written without the stamp, read off
+/// the file, which takes its rows as unsorted) locates no subject in it, so
+/// a set of as many subjects as wait over a sorted base is kept as when it
+/// was called: by the pass, which waits, the kept view served in the
+/// index's order. (Read into memory, the rows' statistics find them
+/// sorted, and a location answers.)
+#[tokio::test]
+async fn a_view_over_an_unsorted_base_leaves_no_location_waiting() {
+    let _min = ForcedWaitingLookupMin::set(40);
+    let parts = built_store(
+        modular_quads(20_000, 7, 11),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await
+    .to_serializable_parts()
+    .await
+    .unwrap();
+    let mut children = vec![parts.dict.as_ref().unwrap().to_write().unwrap()];
+    children.extend(parts.components.iter().map(|c| c.to_write().unwrap()));
+    let bytes = unstamped_store_bytes(vec![parts.array.clone()], children).await;
+    let (_dir, path) = temp_store_file(&bytes);
+    let store = Open::Mapped.open(&path).await.unwrap();
+    let (p, want) = p2_view(&store).await;
+    assert_eq!(served_component(&p), Some("index:posg"), "served");
+    let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
+    let rec = Recorder::start();
+    let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
+    assert_eq!(rec.count(&Event::LookupWaiting), 0, "none waits");
+    assert_eq!(rec.count(&Event::KeepPending), 1, "the pass waits");
+    let stats = kept.view_statistics();
+    assert_eq!(stats.sort_order, Some(SortOrder::Posg), "the index's order");
+    assert_eq!(stats.served_component, Some("index:posg"), "served");
+    let whole = kept_of(&want, QuadColumn::S, &keep);
+    assert_eq!(window_rows(&kept).await, whole, "in the index's order");
+}
+
+/// A view of `?p2? <default>`, which a graph binds past the predicate, kept
+/// to subjects located in the base: each located row's graph is read there
+/// and another graph's left out, so no read of the kept view's first rows
+/// could stop the location, and it runs when called, however few subjects
+/// wait, the kept view counted exactly. On file (in memory the view's run
+/// checks its graph, and a pass answers the subjects of the rows it leaves).
+#[tokio::test]
+async fn a_view_location_a_bound_graph_narrows_runs_when_called() {
+    let _min = ForcedWaitingLookupMin::set(4);
+    let (_dir, path) = write_store_file(
+        graphed_quads(5_000),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let default = GraphName::DefaultGraph;
+    let view = matched_view(&store, None, Some(&iri("p2")), None, Some(&default)).await;
+    // Subjects of the predicate, one row each: row 9's quad in `g1`, the
+    // others' in the default graph.
+    let mut codes: Vec<TermCode> = vec![];
+    for row in [2, 9, 16, 23] {
+        codes.push(code_of(&store, &format!("<http://example.org/s{row:02}>")).await);
+    }
+    let rec = Recorder::start();
+    let kept = view.keep(QuadColumn::S, &Keep::set(codes)).await.unwrap();
+    assert_eq!(
+        keep_paths(&rec),
+        KeepPaths::located(4),
+        "located when called"
+    );
+    assert_eq!(rec.count(&Event::LookupWaiting), 0, "none waits");
+    assert_eq!(kept.view_statistics().rows.exact, Some(3), "counted");
+}
+
+/// A view's lookup that no read of the kept view's first rows may stop, or
+/// that is too small to wait, runs when called, as before: a search of a
+/// window of `?p2??` (the runs of its codes hold rows the window lacks), a
+/// range's (found at once), a pinned code's, a subject set of forty of the
+/// whole view's subjects, located in the base (which its statistics then
+/// read off the base, counted exactly, in base order), and one of the
+/// base's unserved view, which a reader may count exactly before any read.
+/// In memory and on file.
 #[tokio::test]
 async fn a_view_lookup_no_read_can_stop_runs_when_called() {
     for (residency, _dir, store) in served_stores().await {

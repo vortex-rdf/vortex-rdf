@@ -471,13 +471,13 @@ async fn assert_located_or_declined(
 /// and last predicates (two codes, all 12 rows) and test that of its first
 /// two (8 rows), and test a graph or an object set of one code. Over `p`'s
 /// 160 rows, a set of 39 of its 40 subjects declines while all 40 are
-/// tested in the reference index's `ref-p` run (in the quad table's order,
-/// sorted by `s`, where a subject is searched); the copy index's `posg` run
-/// (sorted by `o`, where a subject is located) tests both, the general
-/// match passing over its view rather than locating 39 subjects. A range of
-/// subjects is tested on the `posg` run, which the general match does not
-/// look up, and declines the `ref-p` run; an object set of one code is
-/// searched whole on the `posg` run and tested on the `ref-p` run.
+/// tested, in the reference index's `ref-p` run (in the quad table's order,
+/// sorted by `s`, where a subject is searched) and in the copy index's
+/// `posg` run (sorted by `o`, where a subject is located, 39 for less than
+/// the general match's pass over its view). A range of subjects is tested
+/// on the `posg` run, which the general match does not look up, and
+/// declines the `ref-p` run; an object set of one code is searched whole on
+/// the `posg` run and tested on the `ref-p` run.
 #[tokio::test]
 async fn keeps_the_general_match_looks_up_decline_the_run() {
     use crate::store::test_hooks::ForcedLookupTestRows;
@@ -519,7 +519,7 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
                 let some = Keep::set(subjects[1..].iter().copied());
                 let every = Keep::set(subjects.iter().copied());
                 let between = Keep::range(subjects[1]..subjects[39]);
-                cases.push((predicate, (QuadColumn::S, some), !reference));
+                cases.push((predicate, (QuadColumn::S, some), false));
                 cases.push((predicate, (QuadColumn::S, every), true));
                 cases.push((predicate, (QuadColumn::S, between), !reference));
                 cases.push((predicate, (QuadColumn::O, Keep::set([o])), true));
@@ -540,10 +540,10 @@ async fn keeps_the_general_match_looks_up_decline_the_run() {
 /// declines only while that match looks it up rather than passing over the
 /// view (`cheaper_than_pass`), which costs more than the run's test. Over
 /// `sub`'s 9,999 rows in `index:posg`, sorted by parent, it searches 142
-/// parents spread over the run but passes over 143 (128 rows of the pass a
-/// code, against the view's rows and 8,192 more), and locates 71 subjects
-/// but passes over 72 (256 a subject); the run declines the first of each
-/// and tests the second. A lookup is forced to cost one row of the run's
+/// parents spread over the run, or locates 142 subjects, but passes over
+/// 143 (128 rows of the pass a code or a subject, against the view's rows
+/// and 8,192 more); the run declines the first of each and tests the
+/// second. A lookup is forced to cost one row of the run's
 /// test (`SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS`), so that rule alone
 /// decides.
 #[tokio::test]
@@ -572,8 +572,8 @@ async fn keeps_the_general_match_passes_stay_on_a_copy_run() {
         for (column, codes, located) in [
             (QuadColumn::O, parents(142), false),
             (QuadColumn::O, parents(143), true),
-            (QuadColumn::S, nodes[1..72].to_vec(), false),
-            (QuadColumn::S, nodes[1..73].to_vec(), true),
+            (QuadColumn::S, nodes[1..143].to_vec(), false),
+            (QuadColumn::S, nodes[1..144].to_vec(), true),
         ] {
             let what = format!("{residency}: {} codes on {column:?}", codes.len());
             let kept = probe.clone().keep(column, Keep::set(codes));

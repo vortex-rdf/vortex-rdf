@@ -44,8 +44,8 @@ no-index | ?p?? o-set of 3 | memory | all: nothing
 no-index | ?p?? o-set of 3 | file | all: FilePoints pass
 no-index | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 no-index | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints pass
-no-index | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | memory | all: MemorySearch lookup
-no-index | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | file | all: FileLocate lookup
+no-index | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | memory | all: MemorySearch pass
+no-index | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | file | all: FileLocate lookup
 no-index | ?p?? p-set of its own predicate | memory | all: nothing
 no-index | ?p?? p-set of its own predicate | file | all: FilePoints pass
 no-index | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | memory | all: MemorySearch lookup
@@ -92,8 +92,8 @@ copy | ?p?? o-set of 3 | memory | probes: RunDecline lookup, RunLength pass, Ser
 copy | ?p?? o-set of 3 | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 copy | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | file | all: nothing
-copy | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate pass | known difference: paths
-copy | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate pass | known difference: paths
+copy | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate pass | known difference: paths
+copy | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate pass | known difference: paths
 copy | ?p?? p-set of its own predicate | memory | all: nothing
 copy | ?p?? p-set of its own predicate | file | all: nothing
 copy | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | memory | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
@@ -140,8 +140,8 @@ reference | ?p?? o-set of 3 | memory | probes, views: Listing lookup, RunLength 
 reference | ?p?? o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match: FilePoints pass; views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
 reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | memory | probes, view window: RunLength lookup; probe match, view count: nothing | known difference: paths
 reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its run declines it | file | probes, view window: FilePoints pass, RunLength lookup; probe match, view count: FilePoints pass | known difference: paths
-reference | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | memory | probes, view window: MemorySearch pass, RunDecline lookup, RunLength pass, ServedLocate pass; probe match, view count: MemorySearch pass, ServedLocate pass | known difference: paths
-reference | ?p?? s-set of 64; indexed views: passed, locating its subjects costs more | file | probes: FileLocate lookup, RunDecline lookup, RunLength pass, ServedLocate pass; probe match, views: FileLocate lookup, ServedLocate pass | known difference: paths
+reference | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | memory | probes: Listing pass, RunDecline pass, RunLength pass; probe match, view count: MemorySearch pass, ServedLocate pass; view window: Listing pass, MemorySearch pass, RunDecline pass, RunLength pass, ServedLocate pass | known difference: paths
+reference | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | file | probes: Listing pass, RunDecline pass, RunLength pass; probe match, views: FileLocate lookup, ServedLocate pass | known difference: paths
 reference | ?p?? p-set of its own predicate | memory | all: nothing
 reference | ?p?? p-set of its own predicate | file | probes: nothing; probe match, views: FilePoints pass | known difference: pinned
 reference | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | memory | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
