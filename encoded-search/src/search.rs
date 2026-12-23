@@ -97,6 +97,32 @@ pub(crate) fn partition(n: usize, mut below: impl FnMut(usize) -> bool) -> usize
     lo
 }
 
+/// How many of a slice's first items [`gallop`] walks before it gallops:
+/// a walk's probe costs least, so a read whose chunks hold a few dozen of
+/// its indices finds each chunk's end at a walk's cost.
+const WALK: usize = 64;
+
+/// The [`slice::partition_point`] of `items`, found from their start: a walk
+/// over the first [`WALK`], then a gallop (`WALK`, `WALK + 2`, `WALK + 6`, …)
+/// to an item that isn't below and a bisection of the stretch before it, so
+/// an answer `k` past the walk costs about `2·log2(k)` probes however many
+/// the items.
+#[inline]
+pub(crate) fn gallop<T>(items: &[T], mut below: impl FnMut(&T) -> bool) -> usize {
+    let walk = items.len().min(WALK);
+    if let Some(k) = items[..walk].iter().position(|item| !below(item)) {
+        return k;
+    }
+    // Every item before `lo` is below; the next probe is `step` past it.
+    let (mut lo, mut step) = (walk, 1);
+    while lo + step <= items.len() && below(&items[lo + step - 1]) {
+        lo += step;
+        step <<= 1;
+    }
+    let hi = (lo + step - 1).min(items.len());
+    lo + items[lo..hi].partition_point(below)
+}
+
 /// What an equality search gathers from its window, handed the matching
 /// offsets in ascending order: a count of them ([`Count`]) or the offsets
 /// themselves ([`Offsets`]).
@@ -161,6 +187,41 @@ impl EqSink for Offsets<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `gallop` counts the items `partition_point` does: an answer `k` under
+    /// [`WALK`] in the `k + 1` probes of a walk, and one past it in about
+    /// `WALK + 2·log2(k)` however long the slice, so a chunk's few indices
+    /// cost what a walk does and its many a few dozen.
+    #[test]
+    fn gallops_to_the_partition_point() {
+        let answers = [
+            0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 62, 63, 64, 65, 66, 70, 80, 127, 128, 129,
+            500, 999, 999_999, 1_000_000,
+        ];
+        for n in [
+            0usize, 1, 2, 3, 15, 16, 17, 33, 63, 64, 65, 66, 129, 1_000, 1_000_000,
+        ] {
+            let items: Vec<usize> = (0..n).collect();
+            for k in answers.into_iter().filter(|&k| k <= n) {
+                let mut probes = 0;
+                let got = gallop(&items, |&i| {
+                    probes += 1;
+                    i < k
+                });
+                assert_eq!(got, items.partition_point(|&i| i < k), "n {n} answer {k}");
+                let most = match k.checked_sub(WALK) {
+                    None => (k + 1).min(n),
+                    Some(past) => {
+                        WALK + 2 * (usize::BITS - (past + 1).leading_zeros()) as usize + 1
+                    }
+                };
+                assert!(
+                    probes <= most,
+                    "n {n} answer {k}: {probes} probes, {most} at most"
+                );
+            }
+        }
+    }
 
     /// `search_ascending` returns what bisection does, and its cap bounds the
     /// needle's rows, whatever the spread:
