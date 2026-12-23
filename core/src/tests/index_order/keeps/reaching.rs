@@ -5,9 +5,15 @@
 //! base's prefix), and finds every one where they may not be (a later keep
 //! or a pass narrows them, an earlier keep's runs hold only part of them, a
 //! bound graph drops some). Either way the read holds the slice of the
-//! whole kept match.
+//! whole kept match. A view kept to enough codes its run is sorted by
+//! waits for its read too: its window or capped count stops the search the
+//! same way, any other read runs it whole, and a keep after it runs it
+//! first, as when it was called. The fixtures are too small for the planner
+//! to search as many codes as wait in production, so these tests force the
+//! fewest that wait down to six ([`ForcedWaitingSearchMin`]).
 
 use super::*;
+use crate::store::test_hooks::ForcedWaitingSearchMin;
 
 /// The probe of `?p??`, `p` its predicate's code, with `keeps` added in
 /// order.
@@ -293,4 +299,206 @@ async fn a_probe_window_locates_every_subject_a_bound_graph_narrows() {
     let rec = Recorder::start();
     assert_eq!(probe_rows(&store, &probe).await, whole[..2], "the rows");
     assert_eq!(keep_paths(&rec), KeepPaths::located(4), "the location");
+}
+
+/// A view of `?p2??` kept to six objects, which `index:posg` sorts the run
+/// by, six codes waiting: the keep waits for the view's read, none of its
+/// codes searched when called, the view counting the rows before it, with a filter pending, in
+/// the index's order. A window searches its codes in order only until their
+/// runs hold the rows it reaches, as does a capped count, and holds the
+/// slice of the whole kept match; a count searches every code. In memory
+/// and on file.
+#[tokio::test]
+async fn a_view_window_stops_its_object_search_at_its_reach() {
+    let _min = ForcedWaitingSearchMin::set(6);
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let objects = objects_of(&want);
+        let keep = Keep::set(objects[1..7].iter().copied());
+        let whole = kept_of(&want, QuadColumn::O, &keep);
+        let rows: Vec<usize> = objects[1..7]
+            .iter()
+            .map(|&o| whole.iter().filter(|r| r[2] == o).count())
+            .collect();
+        assert!(
+            rows.iter().all(|&n| n > 20),
+            "{residency}: every run is wide"
+        );
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(keep_paths(&rec), KeepPaths::default(), "{residency}: waits");
+        let stats = kept.view_statistics();
+        assert!(stats.pending_filter, "{residency}: a filter pending");
+        assert_eq!(stats.rows.exact, None, "{residency}: a bound");
+        assert!(stats.rows.upper_bound >= whole.len(), "{residency}: bounds");
+        assert_eq!(
+            stats.sort_order,
+            Some(crate::store::SortOrder::Posg),
+            "{residency}: the index's order"
+        );
+        for (offset, limit) in [
+            (0, 10),
+            (rows[0] - 5, 10),
+            (rows[0] + rows[1], 1),
+            (0, whole.len() + 1),
+        ] {
+            let tag = format!("{residency}: window {offset}, {limit}");
+            let kept = p.keep(QuadColumn::O, &keep).await.unwrap();
+            let rec = Recorder::start();
+            let windowed = kept.window(offset, limit).await.unwrap();
+            let searched = KeepPaths::searched(found(&rows, offset + limit));
+            assert_eq!(keep_paths(&rec), searched, "{tag}: the search");
+            let read = window_rows(&windowed).await;
+            assert_eq!(read, slice_of(&whole, offset, limit), "{tag}: the rows");
+        }
+        let rec = Recorder::start();
+        assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{residency}");
+        let searched = KeepPaths::searched(rows[0]);
+        assert_eq!(keep_paths(&rec), searched, "{residency}: a capped count");
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), whole.len(), "{residency}");
+        let searched = KeepPaths::searched(whole.len());
+        assert_eq!(keep_paths(&rec), searched, "{residency}: a count");
+        assert_eq!(window_rows(&kept).await, whole, "{residency}: every row");
+    }
+}
+
+/// A keep of a view whose search waits runs that search first, as it ran
+/// when called: kept to six objects of `?p2??`, six codes waiting, then to
+/// half their rows' subjects, the objects are searched, every code, when the subjects are
+/// kept, and the subjects, of a view the search narrowed, wait for a pass.
+/// A window holds the slice of the whole kept match. In memory and on file.
+#[tokio::test]
+async fn a_keep_after_a_waiting_search_runs_it_first() {
+    let _min = ForcedWaitingSearchMin::set(6);
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let objects = objects_of(&want);
+        let six = Keep::set(objects[1..7].iter().copied());
+        let searched = kept_of(&want, QuadColumn::O, &six);
+        let subjects = Keep::set(subject_codes(&searched).into_iter().step_by(2));
+        let whole = kept_of(&searched, QuadColumn::S, &subjects);
+        assert!(whole.len() > 10, "{residency}: rows past the window");
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::O, &six).await.unwrap();
+        assert_eq!(rec.count(&Event::SearchWaiting), 1, "{residency}: waits");
+        let kept = kept.keep(QuadColumn::S, &subjects).await.unwrap();
+        let paths = KeepPaths::searched(searched.len());
+        assert_eq!(keep_paths(&rec), paths, "{residency}: the objects searched");
+        assert_eq!(
+            rec.count(&Event::KeepPending),
+            1,
+            "{residency}: a pass waits"
+        );
+        let windowed = kept.window(0, 10).await.unwrap();
+        assert_eq!(window_rows(&windowed).await, whole[..10], "{residency}");
+    }
+}
+
+/// A view's set of the column its run is sorted by waits only from the
+/// fewest codes whose searches pay for waiting, past six in production:
+/// six objects of `?p2??` are searched when called. Forced to six, five
+/// still are, no filter pending, the kept view served by the same index;
+/// six wait, a filter pending until a read runs them, after which the view
+/// is served by that index too and holds the kept rows. In memory and on
+/// file.
+#[tokio::test]
+async fn a_view_set_waits_from_the_fewest_codes() {
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let objects = objects_of(&want);
+        let component = p.view_statistics().served_component;
+        assert!(component.is_some(), "{residency}: served");
+        let five = Keep::set(objects[1..6].iter().copied());
+        let six = Keep::set(objects[1..7].iter().copied());
+        let rows = |keep: &Keep| kept_of(&want, QuadColumn::O, keep);
+        let rec = Recorder::start();
+        p.keep(QuadColumn::O, &six).await.unwrap();
+        let searched = KeepPaths::searched(rows(&six).len());
+        assert_eq!(
+            keep_paths(&rec),
+            searched,
+            "{residency}: six, in production"
+        );
+        let _min = ForcedWaitingSearchMin::set(6);
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::O, &five).await.unwrap();
+        let searched = KeepPaths::searched(rows(&five).len());
+        assert_eq!(keep_paths(&rec), searched, "{residency}: five");
+        assert_eq!(rec.count(&Event::SearchWaiting), 0, "{residency}: five");
+        let stats = kept.view_statistics();
+        assert!(!stats.pending_filter, "{residency}: five run");
+        assert_eq!(stats.served_component, component, "{residency}: five");
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::O, &six).await.unwrap();
+        assert_eq!(keep_paths(&rec), KeepPaths::default(), "{residency}: six");
+        assert_eq!(rec.count(&Event::SearchWaiting), 1, "{residency}: six");
+        assert!(
+            kept.view_statistics().pending_filter,
+            "{residency}: pending"
+        );
+        assert_eq!(window_rows(&kept).await, rows(&six), "{residency}: rows");
+        let stats = kept.view_statistics();
+        assert!(!stats.pending_filter, "{residency}: run by the read");
+        assert_eq!(stats.served_component, component, "{residency}: six");
+    }
+}
+
+/// A view's lookup that no read of the kept view's first rows may stop, or
+/// that changes how its rows are read, runs when called, as before: a
+/// search of a window of `?p2??` (the runs of its codes hold rows the window
+/// lacks), a range's (found at once), a pinned code's, a subject set of the
+/// whole view located in the base (which its statistics then read off the
+/// base, counted exactly, in base order), and one of the base's unserved
+/// view, which a reader may count exactly before any read. In memory and on
+/// file.
+#[tokio::test]
+async fn a_view_lookup_no_read_can_stop_runs_when_called() {
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let objects = objects_of(&want);
+        let window = p.window(5, 300).await.unwrap();
+        let set = Keep::set([objects[1], objects[4]]);
+        let rec = Recorder::start();
+        window.keep(QuadColumn::O, &set).await.unwrap();
+        let rows = kept_of(&want[5..305], QuadColumn::O, &set).len();
+        let searched = KeepPaths::searched(rows);
+        assert_eq!(keep_paths(&rec), searched, "{residency}: a window's");
+        let range = Keep::range(objects[2]..objects[5]);
+        let rec = Recorder::start();
+        p.keep(QuadColumn::O, &range).await.unwrap();
+        let searched = KeepPaths::searched(kept_of(&want, QuadColumn::O, &range).len());
+        assert_eq!(keep_paths(&rec), searched, "{residency}: a range's");
+        let rec = Recorder::start();
+        p.keep(QuadColumn::P, &Keep::set([want[0][1]]))
+            .await
+            .unwrap();
+        assert_eq!(keep_paths(&rec), KeepPaths::pinned(), "{residency}: pinned");
+        let subjects = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
+        let rec = Recorder::start();
+        let located = p.keep(QuadColumn::S, &subjects).await.unwrap();
+        assert_eq!(
+            keep_paths(&rec),
+            KeepPaths::located(40),
+            "{residency}: located"
+        );
+        let stats = located.view_statistics();
+        assert_eq!(stats.rows.exact, Some(40), "{residency}: counted");
+        assert_eq!(stats.served_component, None, "{residency}: off the base");
+        assert_eq!(
+            stats.sort_order,
+            Some(crate::store::SortOrder::Spog),
+            "{residency}: base order"
+        );
+        let base = matched_view(&store, None, None, None, None).await;
+        let located = base.keep(QuadColumn::S, &subjects).await.unwrap();
+        let stats = located.view_statistics();
+        let rows = kept_of(&base_ordered_codes(&base).await, QuadColumn::S, &subjects).len();
+        assert_eq!(
+            stats.rows.exact,
+            Some(rows),
+            "{residency}: the base's, counted"
+        );
+        assert!(!stats.pending_filter, "{residency}: none pending");
+    }
 }
