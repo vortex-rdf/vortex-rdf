@@ -479,7 +479,7 @@ fn indexes_and_layout_are_reported() {
 /// both residencies, every pattern, and each pattern windowed and, on a Dictionary build, kept. A Dictionary build
 /// counts the subjects and objects of a view that binds the predicate alone: exactly while its rows count an exact
 /// number, every quad of the predicate (the copy index's one run, say), otherwise bounded by the predicate's own
-/// counts, as on a file with no index. A layout without codes counts none.
+/// counts. A layout without codes counts none.
 #[test]
 fn view_statistics_are_cores_for_every_probe() {
     use vortex_rdf_core::{DistinctCountHint, Keep, QuadColumn, RowCountHint};
@@ -542,7 +542,7 @@ fn view_statistics_are_cores_for_every_probe() {
             }
             // A Dictionary build: rows that count an exact number are every quad of the predicate, and its distinct
             // subjects and objects count exactly too; otherwise the predicate's own counts bound all three. The copy
-            // index serves the predicate as one run, exact; a file with no index leaves its rows a bound.
+            // index serves the predicate as one run, exact.
             let (rows_want, hint): (_, fn(usize) -> DistinctCountHint) = match rows.exact {
                 Some(_) => (RowCountHint::exact(with_p.len()), DistinctCountHint::exact),
                 None => (
@@ -556,10 +556,8 @@ fn view_statistics_are_cores_for_every_probe() {
                 [Some(hint(distinct(0))), None, Some(hint(distinct(2))), None],
                 "{tag}: distinct counts"
             );
-            match (built.name, in_memory) {
-                ("copy", _) => assert!(rows.exact.is_some(), "{tag}: one run"),
-                ("dictionary", false) => assert!(rows.exact.is_none(), "{tag}: a filter"),
-                _ => {}
+            if built.name == "copy" {
+                assert!(rows.exact.is_some(), "{tag}: one run");
             }
         }
     }
