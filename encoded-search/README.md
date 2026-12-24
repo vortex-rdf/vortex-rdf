@@ -209,7 +209,7 @@ cargo bench -p vortex-rdf-encoded-search --bench probe
 
 ## Compatibility
 
-Built against Vortex `0.97`.
+Built against Vortex `0.99`.
 
 Minimum supported Rust version: 1.95 (edition 2024).
 
