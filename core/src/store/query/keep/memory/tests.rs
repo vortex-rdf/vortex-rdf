@@ -12,26 +12,9 @@ use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute as _};
 
 use crate::store::array::{chunked_or_single, stamp_is_sorted};
+use crate::store::query::planner::rates::RUN_END_DECODE_ROWS_PER_ID;
 use crate::store::resident::{CodeTable, with_compressed_int_children};
-
-/// A piece is decoded past sixteen selected rows, at one or more per
-/// sixteen rows of its span, or per eight of a run-end piece's.
-#[test]
-fn dense_pieces_are_decoded() {
-    let other = KEEP_DECODE_ROWS_PER_ID;
-    assert!(!decodes_piece(16, 16, other));
-    assert!(decodes_piece(17, 17, other));
-    assert!(decodes_piece(17, 272, other));
-    assert!(!decodes_piece(17, 273, other));
-    assert!(decodes_piece(4_096, KEEP_PIECE_ROWS, other));
-    assert!(!decodes_piece(4_095, KEEP_PIECE_ROWS, other));
-    let run_end = RUN_END_DECODE_ROWS_PER_ID;
-    assert!(!decodes_piece(16, 16, run_end));
-    assert!(decodes_piece(17, 136, run_end));
-    assert!(!decodes_piece(17, 137, run_end));
-    assert!(decodes_piece(8_192, KEEP_PIECE_ROWS, run_end));
-    assert!(!decodes_piece(8_191, KEEP_PIECE_ROWS, run_end));
-}
+use crate::store::scan::column_pieces::{code_chunks, decode_rows_per_id};
 
 /// The code columns of a `rows`-row base: `s` ascending in runs of four,
 /// `p` cycling through thirteen codes, `o` through a thousand and `g`
@@ -301,36 +284,30 @@ fn the_pass_decodes_dense_pieces_and_probes_sparse_ones() {
         (0..ROWS as u64).filter(|&i| admit(i)).collect()
     };
     assert_eq!(
-        run(&RowSelection::All, KEEP_PIECE_ROWS),
+        run(&RowSelection::All, PIECE_ROWS),
         (3, 0),
         "a chunk a piece"
     );
     assert_eq!(run(&RowSelection::All, 500), (12, 0), "four pieces a chunk");
     assert_eq!(
-        run(&RowSelection::Range(1_500..4_700), KEEP_PIECE_ROWS),
+        run(&RowSelection::Range(1_500..4_700), PIECE_ROWS),
         (3, 0),
         "the chunks a range touches"
     );
     let sparse = ids(&|i: u64| i.is_multiple_of(23));
     assert_eq!(
-        run(
-            &RowSelection::Ids(Buffer::from(sparse.clone())),
-            KEEP_PIECE_ROWS
-        ),
+        run(&RowSelection::Ids(Buffer::from(sparse.clone())), PIECE_ROWS),
         (0, sparse.len()),
         "sparse ids"
     );
     assert_eq!(
-        run(&RowSelection::Range(2_000..2_200), KEEP_PIECE_ROWS),
+        run(&RowSelection::Range(2_000..2_200), PIECE_ROWS),
         (0, 200),
         "a small range"
     );
     let point = ids(&|i: u64| i.is_multiple_of(40));
     assert_eq!(
-        run(
-            &RowSelection::Ids(Buffer::from(point.clone())),
-            KEEP_PIECE_ROWS
-        ),
+        run(&RowSelection::Ids(Buffer::from(point.clone())), PIECE_ROWS),
         (0, point.len()),
         "a small id set"
     );
@@ -361,7 +338,7 @@ fn kept_one_in(col: &ArrayRef, probe: &SortedProbe, every: usize) -> (Vec<u64>, 
         &RowSelection::Ids(Buffer::from(ids)),
         &Keep::range(0..7).test(rows),
         rows,
-        KEEP_PIECE_ROWS,
+        PIECE_ROWS,
     )
     .unwrap();
     let probed = rec.rows(|e| match e {
