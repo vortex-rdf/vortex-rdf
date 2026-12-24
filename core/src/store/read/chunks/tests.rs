@@ -81,3 +81,28 @@ async fn a_window_naming_a_row_twice_is_taken() {
     assert_eq!(rows, want, "row chunks");
     assert_eq!(listed, 0, "no column read a piece at a time");
 }
+
+/// A window whose ids do not ascend is taken, not read a piece at a time:
+/// the walk takes its pieces in base order. Ids descending, two ascending
+/// halves swapped, and ids shuffled; both streams give the take's codes.
+#[tokio::test]
+async fn a_window_out_of_order_is_taken() {
+    let (_dir, store) = encoded().await;
+    let memory = memory(&store);
+    let descending: Buffer<RowId> = (0..2_000).rev().collect();
+    let swapped: Buffer<RowId> = (1_024..2_048).chain(0..1_024).collect();
+    // 7,919 is prime to 2,000: every row once, out of order.
+    let shuffled: Buffer<RowId> = (0..2_000).map(|i| i * 7_919 % 2_000).collect();
+    for (name, ids) in [
+        ("descending", &descending),
+        ("swapped", &swapped),
+        ("shuffled", &shuffled),
+    ] {
+        assert!(!point_sized(ids.len() as u64), "{name}: {} ids", ids.len());
+        let (codes, rows, listed) = streamed(memory, ids).await;
+        let want = taken(memory, ids);
+        assert_eq!(codes, want, "{name}: code chunks");
+        assert_eq!(rows, want, "{name}: row chunks");
+        assert_eq!(listed, 0, "{name}: no column read a piece at a time");
+    }
+}
