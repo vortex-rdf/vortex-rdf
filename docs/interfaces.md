@@ -21,6 +21,18 @@ tests pin each interface
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L184), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
+| The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L98) |
+
+An engine names the Vortex types in these calls (a row chunk's `ArrayRef`,
+a code column's `Buffer<TermCode>`, the `ByteBuffer` a store opens from, the
+`VortexError` inside `VortexRdfError::Vortex`, the `VortexSession`, the
+`VortexWrite` a store file is written to) through core's re-export of
+Vortex's facade crate, such as `vortex_rdf_core::vortex::buffer::Buffer`,
+and reaches vortex's own reader ([§6](#6-a-store-file-through-vortexs-reader))
+and its Arrow export (**To Arrow** in [§1](#1-rows-as-columns-without-arrow))
+the same way, as `vortex::file` and `vortex::arrow`. They are always the
+Vortex version core is built on, and the engine needs no Vortex dependency
+of its own to move in step with core's.
 
 ---
 
@@ -109,18 +121,22 @@ term reads on `probe_rows` (Java's `quads`, Python's `get_quads` and
 `match_columns`, JS's `getQuads`), the same rows read whole, which takes a
 short match faster than chunks do.
 
-**To Arrow.** vortex converts a chunk through its own session:
-`vortex_session().arrow().execute_arrow(chunk, None, &mut ctx)` (the
-`ArrowSessionExt` of `vortex-arrow`) yields an Arrow `StructArray` whose
+**To Arrow.** vortex converts a chunk through its own session: with
+`let mut ctx = vortex_session().create_execution_ctx()` (the
+`VortexSessionExecute` of `vortex::array`), `chunk.execute_arrow(None, &mut ctx)`
+(the `ExecuteArrowExt` of `vortex::arrow`) yields an Arrow `StructArray` whose
 code columns are `UInt64` (a canonical column converts without a copy) and
-whose `utf8` columns are `Utf8View`; `to_arrow_schema(chunk.dtype())`
-gives the matching schema, and `RecordBatch::from(struct_array)` the batch.
+whose `utf8` columns are `Utf8View`;
+`vortex_session().arrow().to_arrow_schema(chunk.dtype())` (its
+`ArrowSessionExt`) gives the matching schema, and
+`RecordBatch::from(struct_array)` the batch.
 An engine also builds two encodings *from* codes:
 
 - **Codes as ids.** `Int64` is the zero-copy id form: a `code_chunks`
   buffer reinterprets as an Arrow `Int64` column without a copy
   (`into_byte_buffer().into_arrow_buffer()`, from vortex-buffer's `arrow`
-  feature, as a `ScalarBuffer<i64>`), bit-identical to the codes below
+  feature, which core turns on, as a `ScalarBuffer<i64>`), bit-identical
+  to the codes below
   2^63. `Int32` ids cost a narrowing copy, valid only while the dictionary
   holds at most `i32::MAX` terms: neither the format nor the out-of-core
   build caps a dictionary's terms (the in-memory build does), so an engine
