@@ -314,7 +314,9 @@ a codes child). The array inside each leaf is whatever the writer's compressor
 chose for that chunk — constant, run-end, frame-of-reference and bit-packing,
 dictionary, FSST for strings, … — the store pins no encoding for the quad
 columns and reads whatever it finds. The file-level Statistics block
-additionally carries per-column min, max, sum, null count and NaN count.
+additionally carries, for each quad column, its min and max (a string
+column's cut to 64 bytes, so they read back as inexact), its null count
+and its uncompressed size in bytes.
 
 What the store reads from this structure:
 
