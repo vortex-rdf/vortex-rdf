@@ -83,6 +83,24 @@ pub fn vortex_session() -> &'static vortex_session::VortexSession {
     &session::VORTEX_SESSION
 }
 
+// The Vortex crates whose types the API above takes and returns. A caller
+// names those types through these, at the Vortex version this crate is built
+// on, with no Vortex dependency of its own to keep in step. The leading `::`
+// names the crates alone: without it, `vortex_session` would also name the
+// function above.
+/// Vortex's arrays: a row chunk is an [`ArrayRef`](vortex_array::ArrayRef).
+pub use ::vortex_array;
+/// Vortex's buffers: code columns come as [`Buffer`](vortex_buffer::Buffer)s,
+/// which go to Arrow without a copy through the `arrow` feature this crate
+/// turns on, and a store opens from a [`ByteBuffer`](vortex_buffer::ByteBuffer).
+pub use ::vortex_buffer;
+/// Vortex's failures: [`VortexRdfError::Vortex`] carries a
+/// [`VortexError`](vortex_error::VortexError).
+pub use ::vortex_error;
+/// Vortex's session: [`vortex_session()`] hands out a
+/// [`VortexSession`](vortex_session::VortexSession).
+pub use ::vortex_session;
+
 // The out-of-core builder needs a filesystem to spill to.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use store::SortedStreamBuilder;

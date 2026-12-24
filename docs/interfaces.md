@@ -21,6 +21,14 @@ tests pin each interface
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L184), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
+| The Vortex types those calls take and return | core's re-exports [`vortex_array`](../core/src/lib.rs#L92), [`vortex_buffer`](../core/src/lib.rs#L96), [`vortex_error`](../core/src/lib.rs#L99), [`vortex_session`](../core/src/lib.rs#L102) |
+
+An engine names the Vortex types in these calls (a row chunk's `ArrayRef`,
+a code column's `Buffer<u64>`, the `ByteBuffer` a store opens from, the
+`VortexError` inside `VortexRdfError::Vortex`, the `VortexSession`) through
+core's re-exports, such as `vortex_rdf_core::vortex_buffer::Buffer`: they
+are always the Vortex version core is built on, and the engine needs no
+Vortex dependency of its own to move in step with core's.
 
 ---
 
@@ -120,7 +128,8 @@ An engine also builds two encodings *from* codes:
 - **Codes as ids.** `Int64` is the zero-copy id form: a `code_chunks`
   buffer reinterprets as an Arrow `Int64` column without a copy
   (`into_byte_buffer().into_arrow_buffer()`, from vortex-buffer's `arrow`
-  feature, as a `ScalarBuffer<i64>`), bit-identical to the codes below
+  feature, which core turns on, as a `ScalarBuffer<i64>`), bit-identical
+  to the codes below
   2^63. `Int32` ids cost a narrowing copy, valid only while the dictionary
   holds at most `i32::MAX` terms: neither the format nor the out-of-core
   build caps a dictionary's terms (the in-memory build does), so an engine
