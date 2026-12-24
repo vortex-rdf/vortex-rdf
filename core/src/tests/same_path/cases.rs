@@ -330,7 +330,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 27] = [
+pub(super) const CASES: [Case; 28] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -483,11 +483,18 @@ pub(super) const CASES: [Case; 27] = [
     )
     .gap_rows(7_999),
     case(
-        "?p?g o-set of 3",
+        "?p?g o-set of 3; copy probes: tested, the run's test of their span costing less",
         FeaturesInG1,
         O,
         Features(spread(20, 3, 50)),
         30,
+    ),
+    case(
+        "?p?g o-set of the first and last features; copy probes: declined, their span the run",
+        FeaturesInG1,
+        O,
+        Features(spread(0, 2, 399)),
+        20,
     ),
     case(
         "?p?g o-range of 399 features; copy views: checked whole, the rows found costing more",

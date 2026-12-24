@@ -21,13 +21,15 @@
 //! the slot the run sorts, which it searches, or a set of subjects, which
 //! it locates in the base, sorted by subject ([`Question::RunDecline`]), on
 //! a copy index's run only while that match looks the keep up rather than
-//! pass over its view, whose graph it checks on a gap run only at the rows
-//! its lookups find (`query/served/keep.rs`). A read of every row of that
-//! match takes the keeps in column order, so on a copy index's run with
-//! checks, whose view would run them at every row under a pass before the
-//! lookup, the keep is the first in column order. The run also declines when
-//! longer than a checked run is read row by row ([`GAP_ROWS`],
-//! [`Question::RunLength`]). A run whose keeps
+//! pass over its view (`query/served/keep.rs`). On a copy index's gap run,
+//! whose view's rows that match leaves pending, it checks the graph at the
+//! rows its lookups find, so a set on the slot the run sorts is weighed
+//! with the rows its searches find against the run's test of the rows the
+//! set spans ([`Question::CopyGapDecline`]); and a read of every row of
+//! that match takes the keeps in column order, its view running them at
+//! every row under a pass before the lookup, so the keep is the first in
+//! column order. The run also declines when longer than a checked run is
+//! read row by row ([`GAP_ROWS`], [`Question::RunLength`]). A run whose keeps
 //! are tested asks its base's statistics for them beside its checks: their
 //! whole columns' bounds settle a keep for every row, and the zone maps
 //! class the run's rows against the keeps left (`located/statistics.rs`).
@@ -123,6 +125,21 @@ pub(super) enum RunKept {
     Passed,
 }
 
+/// How a search of the run applies a keep on a free slot
+/// ([`searched`](LocatedRun::searched)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Search {
+    /// The run narrowed to exactly the rows the keep admits: a range's, or
+    /// a set of one code's.
+    Applied,
+    /// The run narrowed to a set's span, the set left to test on it; its end
+    /// codes hold `end_rows` rows at the fewer.
+    Spanned { end_rows: u64 },
+    /// The run as it was, the keep left to test on it: its slot is not the
+    /// one the run sorts, or a chunk declined the search.
+    Unsearched,
+}
+
 impl RowTest<'_> {
     /// The test's bit as a class's unsettled bits hold it: a check's slot's,
     /// a keep's own ([`RunKeep::mask`]).
@@ -174,6 +191,10 @@ impl LocatedRun {
             return Ok(RunKept::Kept);
         };
         let mut tested = Vec::new();
+        // The fewer rows either end code holds of the first set whose span
+        // the run was narrowed to, which weigh the general match's searches
+        // of it where the run weighs that set (`declines`).
+        let mut end_rows = None;
         for (column, keep) in keeps.iter() {
             if self.len() == 0 {
                 return Ok(RunKept::Kept);
@@ -184,9 +205,14 @@ impl LocatedRun {
                 if !keep.admits(code) {
                     self.clear_rows();
                 }
-            } else if !self.searched(slot, keep).await? {
-                tested.push((slot, keep));
+                continue;
             }
+            match self.searched(slot, keep).await? {
+                Search::Applied => continue,
+                Search::Spanned { end_rows: rows } => end_rows = end_rows.or(Some(rows)),
+                Search::Unsearched => {}
+            }
+            tested.push((slot, keep));
         }
         let rows = self.len();
         if tested.is_empty() || rows == 0 {
@@ -197,7 +223,7 @@ impl LocatedRun {
             gap_rows: gap_rows(),
         })
         .is_lookup()
-            || self.declines(&tested, view.end - view.start)
+            || self.declines(store, &tested, view.end - view.start, end_rows)
         {
             observe!(LocatedKeepDeclined);
             return Ok(RunKept::Declined);
@@ -314,10 +340,22 @@ impl LocatedRun {
     /// `view_rows` rows of its view, the run's positions before its keeps:
     /// on a gap run the most it may hold, as the general match weighs its
     /// lookups, which check the graph only at the rows they find where that
-    /// costs less than checking the run. Any other
+    /// costs less than checking the run. On a copy index's gap run, a set on
+    /// the slot the run sorts is weighed with the rows its searches find
+    /// ([`found_rows`](Self::found_rows), `end_rows` its end codes' fewer)
+    /// against the run's test of the set's span, the run's rows
+    /// ([`Question::CopyGapDecline`]). Any other
     /// keep it tests at every row, as the run does. It is asked before any
     /// set is listed ([`keep`](Self::keep)), so never of a listed run.
-    fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, view_rows: u64) -> bool {
+    fn looked_up(
+        &self,
+        store: &VortexRdfStore,
+        slot: usize,
+        keep: &Keep,
+        view_rows: u64,
+        end_rows: Option<u64>,
+    ) -> bool {
+        let rows = self.len();
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {
             RunTable::Sorted { table, .. } => (
@@ -328,6 +366,15 @@ impl LocatedRun {
             RunTable::Listed { .. } => return false,
         };
         let (lookups, lookup) = match keep {
+            Keep::Set(codes) if searched && self.checked_copy() => {
+                return decide(Question::CopyGapDecline {
+                    codes: codes.len(),
+                    found: self.found_rows(store, codes.len(), end_rows),
+                    view_rows,
+                    rows,
+                })
+                .is_lookup();
+            }
             Keep::Set(codes) if searched => (codes.len(), RunLookup::Searched),
             Keep::Range(..) if searched => (1, RunLookup::Searched),
             Keep::Set(codes) if subject => (codes.len(), RunLookup::Located),
@@ -352,35 +399,76 @@ impl LocatedRun {
     /// row takes them in column order, so a keep only a pass answers, first,
     /// passes over its whole view before the lookup: as dear as the run's
     /// test on another run, dearer on that one, whose checks the view then
-    /// runs at every row.
-    fn declines(&self, tested: &[(usize, &Keep)], view_rows: u64) -> bool {
-        let checked_copy = !self.checks.is_empty()
-            && matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads);
-        let weighed = match checked_copy {
+    /// runs at every row. `end_rows`: the fewer rows either end code holds of
+    /// the set the run was narrowed to the span of.
+    fn declines(
+        &self,
+        store: &VortexRdfStore,
+        tested: &[(usize, &Keep)],
+        view_rows: u64,
+        end_rows: Option<u64>,
+    ) -> bool {
+        let weighed = match self.checked_copy() {
             true => &tested[..tested.len().min(1)],
             false => tested,
         };
         weighed
             .iter()
-            .any(|&(slot, keep)| self.looked_up(slot, keep, self.len(), view_rows))
+            .any(|&(slot, keep)| self.looked_up(store, slot, keep, view_rows, end_rows))
     }
 
-    /// Whether `keep` on `slot` is applied whole by searching the run: on
-    /// the slot a sorted run sorts, the run is narrowed to the keep's span,
-    /// from the first row holding its first code to the last holding its
-    /// last ([`span`](Self::span)), which holds exactly the rows a range, or
-    /// a set of one code, admits. `false` leaves a wider set to test on the
-    /// narrowed run, and a keep on any other slot, or one whose search a
-    /// chunk declines, to test on the run as it is.
-    async fn searched(&mut self, slot: usize, keep: &Keep) -> Result<bool> {
-        let Some(span) = self.span(slot, keep).await? else {
-            return Ok(false);
+    /// Whether the run is a copy index's gap run: a run of a copy index
+    /// with checks, which the general match serves with its rows pending.
+    fn checked_copy(&self) -> bool {
+        !self.checks.is_empty()
+            && matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads)
+    }
+
+    /// The rows the general match's searches of `codes` codes on the slot
+    /// the run sorts find, at most the run's: where the run is a predicate's
+    /// in `index:posg`, sorted by object, the predicate's rows an object by
+    /// `store`'s counts of it; else the fewer rows either end code of the
+    /// set holds, `end_rows`, a code; with neither, every row of the run.
+    fn found_rows(&self, store: &VortexRdfStore, codes: usize, end_rows: Option<u64>) -> u64 {
+        let rows = self.len();
+        let predicate = match &self.table {
+            RunTable::Sorted {
+                table: StoreTable::Posg,
+                ..
+            } if sorted_slot(StoreTable::Posg, &self.codes) == Some(QuadColumn::O.index()) => {
+                self.codes[QuadColumn::P.index()]
+            }
+            _ => None,
+        };
+        let counts = predicate.and_then(|p| store.predicate_stats.as_ref()?.get(p));
+        let found = match (counts, end_rows) {
+            (Some(counts), _) => {
+                let found = u128::from(codes as u64) * u128::from(counts.rows)
+                    / u128::from(counts.objects.max(1));
+                u64::try_from(found).unwrap_or(u64::MAX)
+            }
+            (None, Some(end_rows)) => (codes as u64).saturating_mul(end_rows),
+            (None, None) => rows,
+        };
+        found.min(rows)
+    }
+
+    /// How searching the run applies `keep` on `slot` ([`Search`]): on the
+    /// slot a sorted run sorts, the run is narrowed to the keep's span, from
+    /// the first row holding its first code to the last holding its last
+    /// ([`span`](Self::span)), which holds exactly the rows a range, or a
+    /// set of one code, admits, and a wider set is left to test on it; a
+    /// keep on any other slot, or one whose search a chunk declines, is left
+    /// to test on the run as it is.
+    async fn searched(&mut self, slot: usize, keep: &Keep) -> Result<Search> {
+        let Some((span, end_rows)) = self.span(slot, keep).await? else {
+            return Ok(Search::Unsearched);
         };
         observe!(LocatedKeepSearched);
         self.narrow(span);
         Ok(match keep {
-            Keep::Range(..) => true,
-            Keep::Set(codes) => codes.len() == 1,
+            Keep::Set(codes) if codes.len() != 1 => Search::Spanned { end_rows },
+            Keep::Set(..) | Keep::Range(..) => Search::Applied,
         })
     }
 
@@ -388,9 +476,9 @@ impl LocatedRun {
     /// last holding its last, found by binary search in `slot`'s column,
     /// where the run is a sorted table's and `slot` the key after its bound
     /// prefix ([`sorted_slot`]): a range's `lo..hi`, a set's first code to
-    /// its last. `None` where the run does not sort `slot`, or a chunk
-    /// declines a search.
-    async fn span(&self, slot: usize, keep: &Keep) -> Result<Option<Range<u64>>> {
+    /// its last; with the fewer rows either end code holds. `None` where the
+    /// run does not sort `slot`, or a chunk declines a search.
+    async fn span(&self, slot: usize, keep: &Keep) -> Result<Option<(Range<u64>, u64)>> {
         let RunTable::Sorted { columns, table } = &self.table else {
             return Ok(None);
         };
@@ -404,12 +492,17 @@ impl LocatedRun {
             Keep::Range(lo, hi) => ([*lo, *hi], false),
             Keep::Set(codes) => match (codes.first(), codes.last()) {
                 (Some(&first), Some(&last)) => ([first, last], true),
-                _ => return Ok(Some(run.start..run.start)),
+                _ => return Ok(Some((run.start..run.start, 0))),
             },
         };
         let Some([from, to]) = columns[slot].bounds_of(run, codes).await? else {
             return Ok(None);
         };
-        Ok(Some(from.start..if past_last { to.end } else { to.start }))
+        let end_rows = from
+            .end
+            .saturating_sub(from.start)
+            .min(to.end.saturating_sub(to.start));
+        let span = from.start..if past_last { to.end } else { to.start };
+        Ok(Some((span, end_rows)))
     }
 }

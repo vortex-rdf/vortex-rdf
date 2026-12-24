@@ -156,9 +156,36 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
     assert_eq!(run(65, RunLookup::Located, 128, 4_161), Pick::Lookup);
 }
 
+/// A copy index's gap run declines a set on the slot it sorts only while
+/// the general match searches the set rather than pass over its view, at
+/// 160 rows of that pass a code, beyond its fixed 8,192, and serves it for
+/// less than the run's test of the set's span: 2,048 rows of that test, 64
+/// a code and 3 a row its searches find.
+#[test]
+fn gap_runs_decline_while_the_general_match_serves_for_less() {
+    let gap = |codes, found, view_rows, rows| {
+        decide(Question::CopyGapDecline {
+            codes,
+            found,
+            view_rows,
+            rows,
+        })
+    };
+    // Two codes finding 200 rows cost 2,048 + 128 + 600 = 2,776 rows.
+    assert_eq!(gap(2, 200, 0, 2_776), Pick::Pass);
+    assert_eq!(gap(2, 200, 0, 2_777), Pick::Lookup);
+    // 51 codes cost 8,160 rows of the pass, within its 8,192; 52 cost 8,320,
+    // which fit a view of 128 rows.
+    assert_eq!(gap(51, 0, 0, u64::MAX), Pick::Lookup);
+    assert_eq!(gap(52, 0, 0, u64::MAX), Pick::Pass);
+    assert_eq!(gap(52, 0, 128, u64::MAX), Pick::Lookup);
+    // The rows found saturate the cost rather than wrap it.
+    assert_eq!(gap(1, u64::MAX, u64::MAX, u64::MAX), Pick::Pass);
+}
+
 /// A lookup price forced on the thread prices the run's test of the
-/// general match's lookups, and neither the served questions nor the
-/// served price inside a copy run's decline.
+/// general match's lookups, a gap run's searches as any run's, and neither
+/// the served questions nor the served price inside a copy run's decline.
 #[test]
 fn forced_lookup_rows_price_only_the_run_test() {
     let _rows = crate::store::test_hooks::ForcedLookupTestRows::set(1);
@@ -186,6 +213,14 @@ fn forced_lookup_rows_price_only_the_run_test() {
         rows: 1 << 20,
     };
     assert_eq!(decide(copy), Pick::Pass);
+    // 2,048 + 2 + 600 rows, where 64 a search would cost 2,776.
+    let gap = Question::CopyGapDecline {
+        codes: 2,
+        found: 200,
+        view_rows: 0,
+        rows: 2_651,
+    };
+    assert_eq!(decide(gap), Pick::Lookup);
 }
 
 /// Questions 1 to 3, 7 and 8 answer as the rules they replace, at every

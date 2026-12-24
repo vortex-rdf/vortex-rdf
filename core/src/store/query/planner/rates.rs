@@ -103,6 +103,34 @@ pub(super) const SEARCHED_TEST_ROWS: u64 = 64;
 /// tests costs more than the general match.
 pub(super) const LOCATED_TEST_ROWS: u64 = 64;
 
+/// What the general match's serve of a set on the slot a copy index's gap
+/// run sorts costs before its searches, in rows of the run's test of the
+/// set's span: the view of the run it builds, whose rows are pending, and
+/// its read of the rows its searches find (`served/keep.rs`). Over two copy
+/// stores, one predicate's 200,000 rows in 8 graphs (1,000 objects of 200
+/// rows) and BSBM-10K's `bsbm:productFeature` in 4 (212,342 rows, about 20
+/// an object), sets of 2 to 1,600 objects, counted and read, in memory and
+/// on file (296 reads), cost the general match about 6 µs in memory and
+/// 9 µs on file before their searches, then about 1.1 µs a code in memory
+/// and 0.8 µs a code and 6 ns a row found on file, against the run's test
+/// at 2.7 to 3.1 ns a row of the first store's span and 5.7 to 12.3 ns of
+/// the second's. At 2,048 rows, with [`SEARCHED_TEST_ROWS`] a code and
+/// [`FOUND_ROW_TEST_ROWS`] a row found, no read took 15% (and 2 µs) longer
+/// than under the statistics' decline this replaces, and all took 0.39
+/// times as long (geometric mean); any cost from 1,024 to 8,192 rows held
+/// that bound, 512 did not.
+pub(super) const GAP_SERVE_TEST_ROWS: u64 = 2048;
+
+/// What the general match's check of a row its searches find on a copy
+/// index's gap run costs, in rows of the run's test: the row read where its
+/// search found it and its graph checked. On the reads of
+/// [`GAP_SERVE_TEST_ROWS`], a row found cost about 6 ns on file and little
+/// in memory, against the run's test at 2.7 to 12.3 ns a row of a span;
+/// any price from 2.5 rows held that bound, while at 2 sets of 200 objects
+/// spread over half the first store's run declined where the test cost
+/// about a fifth less.
+pub(super) const FOUND_ROW_TEST_ROWS: u64 = 3;
+
 // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
 /// Rows a decode reads per selected row, at most, for a piece to be decoded

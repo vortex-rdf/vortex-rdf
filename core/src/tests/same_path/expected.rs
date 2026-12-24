@@ -87,8 +87,10 @@ no-index | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | me
 no-index | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | all: FilePoints pass
 no-index | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 no-index | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints pass
-no-index | ?p?g o-set of 3 | memory | all: nothing
-no-index | ?p?g o-set of 3 | file | all: FilePoints pass
+no-index | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | memory | all: nothing
+no-index | ?p?g o-set of the first and last features; copy probes: declined, their span the run | memory | all: nothing
+no-index | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | file | all: FilePoints pass
+no-index | ?p?g o-set of the first and last features; copy probes: declined, their span the run | file | all: FilePoints pass
 no-index | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | memory | all: nothing
 no-index | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | file | all: FilePoints pass
 no-index | ?p?g s-set of 6, 3 of them in g1 | memory | all: MemorySearch lookup
@@ -141,9 +143,11 @@ copy | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory
 copy | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: nothing; probe match, views: FoundRowsCheck lookup | known difference: paths
 copy | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: FoundRowsCheck lookup
 copy | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FoundRowsCheck lookup
-copy | ?p?g o-set of 3 | memory | probes: FoundRowsCheck lookup, RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
+copy | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | memory | probes: CopyGapDecline pass, RunLength pass; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
+copy | ?p?g o-set of the first and last features; copy probes: declined, their span the run | memory | probes: CopyGapDecline lookup, FoundRowsCheck lookup, RunLength pass, ServedSearch lookup; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
 copy | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | memory | probes: nothing; probe match, views: FoundRowsCheck pass | known difference: paths
-copy | ?p?g o-set of 3 | file | probes: FoundRowsCheck lookup, RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
+copy | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | file | probes: CopyGapDecline pass, RunLength pass; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
+copy | ?p?g o-set of the first and last features; copy probes: declined, their span the run | file | probes: CopyGapDecline lookup, FoundRowsCheck lookup, RunLength pass, ServedSearch lookup; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
 copy | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | file | probes: nothing; probe match, views: FoundRowsCheck pass | known difference: paths
 copy | ?p?g s-set of 6, 3 of them in g1 | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
 copy | ?p?g s-set of 6, 3 of them in g1 | file | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
@@ -195,8 +199,10 @@ reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | m
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: RunLength pass; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints lookup
-reference | ?p?g o-set of 3 | memory | all: Listing lookup, RunLength pass
-reference | ?p?g o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | memory | all: Listing lookup, RunLength pass
+reference | ?p?g o-set of the first and last features; copy probes: declined, their span the run | memory | all: Listing lookup, RunLength pass
+reference | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?g o-set of the first and last features; copy probes: declined, their span the run | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths
 reference | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | memory | probes, probe match, view window: RunLength pass; view count: nothing | known difference: paths
 reference | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | file | probes: RunLength pass; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g s-set of 6, 3 of them in g1 | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths

@@ -1,24 +1,28 @@
 //! The copy-run gate on a gap run: a run of a copy index whose graph it
-//! checks row by row (`(? p ? g)` on `index:posg`). The general match the
-//! run would decline to looks a keep up in the run's rows and checks the
-//! graph only at the rows its lookups find, or passes over the run: so the
-//! gate weighs a gap run's lookups as it weighs an exact run's, against the
-//! run's rows, before any statistics are read, but only its first keep left
-//! to test, in column order: that match's read of every row takes a keep
-//! only a pass answers, first, over every row's graph.
+//! checks row by row (`(? p ? g)` on `index:posg`, whatever graphs the
+//! store holds). The general match the run would decline to looks a keep
+//! up in the run's rows and checks the graph at the rows its lookups find,
+//! or passes over the run: so the gate weighs a set on the slot the run
+//! sorts against the run's test of the set's span, at a fixed cost, a cost
+//! a code and a cost a row its lookups find, only while that match searches
+//! the set rather than pass over the run, before any statistics are read;
+//! and only its first keep left to test, in column order: that match's read
+//! of every row takes a keep only a pass answers, first, over every row's
+//! graph.
 
 use super::*;
 
-/// `rows` quads `<s{i:05}> <p> "o{i % 200:03}"` in graph `g{graph(i)}`:
-/// 200 objects of `rows / 200` rows each, so `p`'s run in `index:posg`,
-/// sorted by object, then subject, holds each object's rows in a block.
-fn gap_quads(rows: usize, graph: impl Fn(usize) -> usize) -> Vec<Quad> {
+/// `rows` quads `<s{i:05}> <p> "o{i % objects:05}"` in graph
+/// `g{graph(i)}`: `objects` objects of `rows / objects` rows each, so `p`'s
+/// run in `index:posg`, sorted by object, then subject, holds each object's
+/// rows in a block.
+fn gap_quads(rows: usize, objects: usize, graph: impl Fn(usize) -> usize) -> Vec<Quad> {
     (0..rows)
         .map(|i| {
             make_quad(
                 &format!("http://example.org/s{i:05}"),
                 "http://example.org/p",
-                &format!("o{:03}", i % 200),
+                &format!("o{:05}", i % objects),
                 numbered_graph(graph(i)),
             )
         })
@@ -31,62 +35,108 @@ async fn gap_probe(store: &VortexRdfStore, objects: impl IntoIterator<Item = usi
     let g1 = code_of(store, "<http://example.org/g1>").await;
     let mut kept = Vec::new();
     for object in objects {
-        kept.push(code_of(store, &format!("\"o{object:03}\"")).await);
+        kept.push(code_of(store, &format!("\"o{object:05}\"")).await);
     }
     Probe::from(CodePattern::new(None, Some(p), None, Some(g1)))
         .keep(QuadColumn::O, Keep::set(kept))
 }
 
-/// `count` objects spread over the 200.
-fn spread(count: usize) -> Vec<usize> {
-    (0..count).map(|i| i * 200 / count).collect()
+/// `count` of `objects` objects spread over them.
+fn spread(count: usize, objects: usize) -> Vec<usize> {
+    (0..count).map(|i| i * objects / count).collect()
 }
 
-/// Over 10,000 quads in graphs `g1` and `g2` by turns, each object's 50
-/// rows alternating between them in subject order, `(? p ? g1)` is a gap
-/// run of `p`'s 10,000 rows in `index:posg`, every zone of it holding both
-/// graphs; in `g1` alone the run is exact. Either way the general match
-/// searches 142 objects spread over the run but passes over 143 (128 rows
-/// of the pass a code, against the run's rows and 8,192 more), so the run
-/// declines the first and tests the second.
+/// The rows of each test `rec`'s reads ran on a located run, in order.
+fn tested_rows(rec: &Recorder) -> Vec<u64> {
+    rec.picked(|event| match event {
+        Event::LocatedKeepTested(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// A gap run declines a set on the slot it sorts only while the general
+/// match's searches and its checks of the rows they find cost less than
+/// the run's test of the set's span: 2,048 rows of that test whatever the
+/// set, 64 a code and 3 a row found. Over 10,000 quads, each of 200 objects
+/// holding 50 rows, in graphs `g1` and `g2` by turns or in `g1` alone,
+/// `(? p ? g1)` declines 35 objects spread over the run (9,538 rows of its
+/// test, against the 9,750 rows they span) and tests 36 (9,752).
 #[tokio::test]
-async fn a_gap_run_weighs_its_rows_as_an_exact_run_does() {
+async fn a_gap_run_declines_a_set_its_lookups_and_checks_cost_less_than() {
     if !locate_enabled() {
         return;
     }
     let indexes = vec![IndexType::SecondaryByCopy];
     for graphs in [2, 1] {
-        let quads = gap_quads(10_000, |i| 1 + (i / 200) % graphs);
+        let quads = gap_quads(10_000, 200, |i| 1 + (i / 200) % graphs);
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
         for (residency, store) in &stores {
-            for (objects, located) in [(142, false), (143, true)] {
+            for (objects, located) in [(35, false), (36, true)] {
                 let what = format!("{residency}: {graphs} graphs, {objects} objects");
-                let probe = gap_probe(store, spread(objects)).await;
+                let probe = gap_probe(store, spread(objects, 200)).await;
                 assert_located_or_declined(store, &probe, located, &what).await;
             }
         }
     }
 }
 
-/// The general match checks a gap run's graph only at the rows its lookups
-/// find, so the run weighs them as on an exact run: two adjacent objects,
-/// against a test of the 200 rows they span, and two objects 20,000 rows
-/// apart both decline, in two graphs as in one.
+/// The general match checks the rows a gap run's lookups find, so a set
+/// whose codes fill most of its span stays on the run, tested over that
+/// span: over 20,000 quads, each of 200 objects holding 100 rows, two
+/// adjacent objects (2,048 + 128 + 600 rows of the run's test, against the
+/// 200 rows they span) and the first 100 (2,048 + 6,400 + 30,000, against
+/// 10,000) keep the run, in two graphs as in one, and two objects 20,000
+/// rows apart (2,776) decline it.
 #[tokio::test]
-async fn a_gap_run_declines_lookups_as_an_exact_run_does() {
+async fn a_gap_run_tests_a_span_its_set_fills() {
     if !locate_enabled() {
         return;
     }
     let indexes = vec![IndexType::SecondaryByCopy];
     for graphs in [2, 1] {
-        let quads = gap_quads(20_000, |i| 1 + (i / 200) % graphs);
+        let quads = gap_quads(20_000, 200, |i| 1 + (i / 200) % graphs);
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
         for (residency, store) in &stores {
-            for objects in [[0, 1], [0, 199]] {
-                let what = format!("{residency}: {graphs} graphs, objects {objects:?}");
+            for (objects, span) in [
+                (vec![0, 1], 200),
+                ((0..100).collect(), 10_000),
+                (vec![0, 199], 20_000),
+            ] {
+                let what = format!("{residency}: {graphs} graphs, {objects:?}");
                 let probe = gap_probe(store, objects).await;
-                assert_located_or_declined(store, &probe, false, &what).await;
+                let located = span < 20_000;
+                assert_located_or_declined(store, &probe, located, &what).await;
+                if located {
+                    let rec = Recorder::start();
+                    store.count_probe(&probe).await.unwrap();
+                    assert_eq!(tested_rows(&rec), [span], "{what}: the rows spanned");
+                }
             }
+        }
+    }
+}
+
+/// A gap run keeps a set the general match would pass over rather than
+/// search, whatever its searches would cost: over a run whose rows are
+/// pending, a code searched costs 160 rows of that pass, the check of the
+/// rows its search finds among them. Over 20,000 quads in graphs `g1` and
+/// `g2` by turns, each of 20,000 objects holding one, `(? p ? g1)` declines
+/// 176 objects spread over the run (28,160 rows of the pass, within its
+/// 20,000 rows and 8,192 more) and tests 177 (28,320), though the searches
+/// and checks of either cost less than the run's test of their span.
+#[tokio::test]
+async fn a_gap_run_keeps_a_set_the_general_match_passes() {
+    if !locate_enabled() {
+        return;
+    }
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let quads = gap_quads(20_000, 20_000, |i| 1 + (i / 200) % 2);
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        for (objects, located) in [(176, false), (177, true)] {
+            let what = format!("{residency}: {objects} objects");
+            let probe = gap_probe(store, spread(objects, 20_000)).await;
+            assert_located_or_declined(store, &probe, located, &what).await;
         }
     }
 }
@@ -95,10 +145,10 @@ async fn a_gap_run_declines_lookups_as_an_exact_run_does() {
 /// keeps a gap run: the general match's read of every row takes a probe's
 /// keeps in that order, each when called, so it would check the graph at
 /// every row of its view, passing it for the subjects, before it searched
-/// the objects. Over 20,000
-/// quads, `(? p ? g1)` kept to the first half of the subjects and to two
-/// adjacent objects tests the 200 rows those objects span, in two graphs
-/// as in one, and keeps the rows the general match keeps.
+/// the objects. Over 20,000 quads, `(? p ? g1)` kept to the first half of
+/// the subjects and to two objects 20,000 rows apart, which alone decline
+/// the run, tests the 20,000 rows those objects span, in two graphs as in
+/// one, and keeps the rows the general match keeps.
 #[tokio::test]
 async fn a_pass_before_a_lookup_keeps_the_run() {
     if !locate_enabled() {
@@ -106,7 +156,7 @@ async fn a_pass_before_a_lookup_keeps_the_run() {
     }
     let indexes = vec![IndexType::SecondaryByCopy];
     for graphs in [2, 1] {
-        let quads = gap_quads(20_000, |i| 1 + (i / 200) % graphs);
+        let quads = gap_quads(20_000, 200, |i| 1 + (i / 200) % graphs);
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
         for (residency, store) in &stores {
             let what = format!("{residency}: {graphs} graphs");
@@ -114,29 +164,29 @@ async fn a_pass_before_a_lookup_keeps_the_run() {
                 code_of(store, "<http://example.org/s00000>").await,
                 code_of(store, "<http://example.org/s10000>").await,
             );
-            let probe = gap_probe(store, [0, 1])
+            let probe = gap_probe(store, [0, 199])
                 .await
                 .keep(QuadColumn::S, Keep::range(first..half));
             assert_located_or_declined(store, &probe, true, &what).await;
             let rec = Recorder::start();
             store.count_probe(&probe).await.unwrap();
-            let tested = rec.picked(|event| match event {
-                Event::LocatedKeepTested(rows) => Some(*rows),
-                _ => None,
-            });
-            assert_eq!(tested, [200], "{what}: the rows the objects span");
+            assert_eq!(
+                tested_rows(&rec),
+                [20_000],
+                "{what}: the rows the objects span"
+            );
         }
     }
 }
 
-/// The views `rec`'s reads weighed a keep's decline against, in order: the
-/// rows of each view the general match would look the keep up in.
+/// The views `rec`'s reads weighed a gap run's set against, in order: the
+/// rows of each view the general match would search the set in.
 fn weighed_views(rec: &Recorder) -> Vec<u64> {
     use crate::store::query::planner::Question;
 
     rec.picked(|event| match event {
         Event::Planned {
-            question: Question::RunDecline { view_rows, .. },
+            question: Question::CopyGapDecline { view_rows, .. },
             ..
         } => Some(*view_rows),
         _ => None,
@@ -146,9 +196,10 @@ fn weighed_views(rec: &Recorder) -> Vec<u64> {
 /// A gap run checked against a graph no row holds answers empty, its keep
 /// declined for the general match before any statistics are read:
 /// `(? p ? p)` checks `index:posg`'s `g` against `p`'s own code, and its
-/// keep of two objects, whose rows span the run's first 10,100, declines
-/// against the run's 20,000 rows as on an exact run. The general match
-/// keeps none of the rows its lookups find.
+/// keep of two objects declines, their searches and the checks of the 200
+/// rows they find costing less than the run's test of the 10,100 rows they
+/// span, the general match weighing them against the run's 20,000. That
+/// match keeps none of the rows its lookups find.
 #[tokio::test]
 async fn a_gap_run_of_a_graph_no_row_holds_answers_empty() {
     use crate::store::test_hooks::ForcedZones;
@@ -157,14 +208,14 @@ async fn a_gap_run_of_a_graph_no_row_holds_answers_empty() {
         return;
     }
     let _zones = ForcedZones::set(true);
-    let quads = gap_quads(20_000, |i| 1 + (i / 200) % 2);
+    let quads = gap_quads(20_000, 200, |i| 1 + (i / 200) % 2);
     let indexes = vec![IndexType::SecondaryByCopy];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
     for (residency, store) in &stores {
         let p = code_of(store, "<http://example.org/p>").await;
         let (first, last) = (
-            code_of(store, "\"o000\"").await,
-            code_of(store, "\"o100\"").await,
+            code_of(store, "\"o00000\"").await,
+            code_of(store, "\"o00100\"").await,
         );
         let probe = Probe::from(CodePattern::new(None, Some(p), None, Some(p)))
             .keep(QuadColumn::O, Keep::set([first, last]));
