@@ -79,7 +79,7 @@ They work on every layout, with identical results. `quads` is served from the te
 
 Failures are unchecked and typed by their cause:
 
-- A malformed argument raises `IllegalArgumentException`: a malformed term among them, whose message names its position (`pattern subject: …`).
+- A malformed argument raises `IllegalArgumentException`: a malformed term among them, whose message names its position (`pattern subject: …`). A term with an unpaired surrogate, which UTF-8 cannot spell, is in no store: it matches nothing, and `encode` answers `ABSENT` for it.
 - A file that cannot be opened or read raises `UncheckedIOException`, its cause the `IOException`.
 - A call the store cannot serve, such as a term code or a keep on a store without a term dictionary, raises `VortexException`, as does a file that is not a valid store.
 

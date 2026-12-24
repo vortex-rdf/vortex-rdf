@@ -11,7 +11,8 @@ import java.util.Objects;
  * {@link VortexRdfStore#matchCodes} and {@link VortexRdfStore#matchCodeChunks}.
  *
  * <p>A term is an N-Triples spelling, as in {@link VortexRdfStore}; the default graph is {@code ""}. A malformed term
- * raises {@link IllegalArgumentException} naming its position when the probe is read. A code is the store's own
+ * raises {@link IllegalArgumentException} naming its position when the probe is read, and one with an unpaired
+ * surrogate, which UTF-8 cannot spell and so no store holds, matches nothing. A code is the store's own
  * ({@link TermDictionary}): it skips the lookup of a term the caller has already resolved. {@link VortexRdfStore#ABSENT},
  * what {@link TermDictionary#encode} answers for a term the store lacks, matches nothing, as does a code no quad holds
  * at that position. A code needs a store with a term dictionary; terms read every layout. In a pattern a negative
@@ -65,6 +66,11 @@ public final class Probe {
 	 * one, so a probe of codes sends no array ({@link #terms()}).
 	 */
 	private final String[] terms;
+	/**
+	 * {@link #terms} as they cross: the same array, or a copy without those no store can hold, of a probe that so
+	 * matches nothing ({@link #rows()}).
+	 */
+	private final String[] crossing;
 	/** Each position's code; {@link VortexRdfStore#NONE} unless the position binds a code. */
 	private final long[] codes;
 	/** The keeps, in the order added, as their spec: each its position, kind, number of codes and codes. */
@@ -76,6 +82,7 @@ public final class Probe {
 
 	private Probe(String[] terms, long[] codes, long[] keeps, int keepCount, long offset, long limit) {
 		this.terms = terms;
+		this.crossing = crossing(terms);
 		this.codes = codes;
 		this.keeps = keeps;
 		this.keepCount = keepCount;
@@ -122,6 +129,23 @@ public final class Probe {
 			}
 		}
 		return null;
+	}
+
+	/** {@return {@code terms}, or a copy without those that have no UTF-8 form where any has none} */
+	private static String[] crossing(String[] terms) {
+		String[] crossing = terms;
+		for (int i = 0; terms != null && i < terms.length; i++) {
+			if (terms[i] != null && !TermDictionary.hasUtf8(terms[i])) {
+				crossing = crossing == terms ? terms.clone() : crossing;
+				crossing[i] = null;
+			}
+		}
+		return crossing;
+	}
+
+	/** {@return the most rows a read takes: {@link #limit}, or none where a term did not cross ({@link #crossing})} */
+	private long rows() {
+		return crossing == terms ? limit : 0;
 	}
 
 	/**
@@ -281,7 +305,7 @@ public final class Probe {
 	static String[] terms(List<Probe> probes) {
 		String[] terms = null;
 		for (int i = 0; i < probes.size(); i++) {
-			String[] bound = probes.get(i).terms;
+			String[] bound = probes.get(i).crossing;
 			if (bound != null) {
 				if (terms == null) {
 					terms = new String[4 * probes.size()];
@@ -317,7 +341,7 @@ public final class Probe {
 	 * array, which no caller changes}
 	 */
 	String[] terms() {
-		return terms;
+		return crossing;
 	}
 
 	/** {@return this probe's code at {@code position} (0 to 3), {@link VortexRdfStore#NONE} unless it binds one} */
@@ -331,7 +355,7 @@ public final class Probe {
 	 * end); {@code null} when it narrows nothing, with no offset, limit or keep}
 	 */
 	long[] narrowing() {
-		if (offset == 0 && limit == NO_LIMIT && keepCount == 0) {
+		if (offset == 0 && rows() == NO_LIMIT && keepCount == 0) {
 			return null;
 		}
 		long[] narrowing = new long[NARROWING_HEADER + keeps.length];
@@ -342,7 +366,7 @@ public final class Probe {
 	/** {@return the index past this probe's narrowing ({@link #narrowing()}), put into {@code spec} from {@code at}} */
 	private int putNarrowing(long[] spec, int at) {
 		spec[at] = offset;
-		spec[at + 1] = limit;
+		spec[at + 1] = rows();
 		spec[at + 2] = keepCount;
 		System.arraycopy(keeps, 0, spec, at + NARROWING_HEADER, keeps.length);
 		return at + NARROWING_HEADER + keeps.length;
