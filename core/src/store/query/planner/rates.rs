@@ -73,7 +73,7 @@ pub(super) const FOUND_RUN_ROWS: u64 = 48;
 /// searches alone would have at 1,722: 160 rows a code.
 pub(super) const PENDING_CODE_ROWS: usize = 32;
 
-// ── A located run (`query/located/keep.rs`) ─────────────────────────────
+// ── A located run (`query/located/keep.rs`, `keep/decline.rs`) ──────────
 
 /// What the general match's search of a keep costs, in rows of a located
 /// run's test of it, a search being a set's code or a range's bounds found

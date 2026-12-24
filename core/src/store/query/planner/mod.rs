@@ -126,7 +126,7 @@ pub(crate) enum Question {
     RunLength { rows: u64, gap_rows: u64 },
     /// Whether the general match looks up a keep that a located run of
     /// `rows` rows would test, in `lookups` lookups of kind `lookup`, for
-    /// less than the run's test (`query/located/keep.rs`): on a `copy`
+    /// less than the run's test (`query/located/keep/decline.rs`): on a `copy`
     /// index's run only while it looks them up rather than pass over the
     /// `view_rows` rows of its view, or, asked again of a gap run's set of
     /// subjects, the run's rows its statistics leave it to read. `Lookup`
@@ -144,8 +144,8 @@ pub(crate) enum Question {
     /// Whether the general match serves a set of `codes` codes on the slot
     /// a copy index's gap run sorts, its searches finding `found` rows, for
     /// less than the run's test of the `rows` rows the set spans
-    /// (`query/located/keep.rs`): only while it searches them rather than
-    /// pass over the `view_rows` rows of its view, whose rows are pending.
+    /// (`query/located/keep/decline.rs`): only while it searches them rather
+    /// than pass over the `view_rows` rows of its view, whose rows are pending.
     /// `Lookup` declines the set to the general match, `Pass` tests it on
     /// the run. Priced by [`copy_gap_declines`].
     CopyGapDecline {
@@ -383,7 +383,7 @@ fn found_rows_cost_less(found: u64, runs: usize, rows: u64, on_file: bool) -> bo
         < rows
 }
 
-// ── A located run (`query/located/keep.rs`) ─────────────────────────────
+// ── A located run (`query/located/keep.rs`, `keep/decline.rs`) ──────────
 
 /// What `lookups` of the general match cost, in rows of a located run's
 /// test, at `per_lookup` each ([`SEARCHED_TEST_ROWS`],

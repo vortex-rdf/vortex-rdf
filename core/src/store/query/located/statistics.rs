@@ -4,8 +4,8 @@
 //! run's zones against the slots and keeps left, and the zones of the rows
 //! it reads by row id against its graph checked there and its other keeps,
 //! asked once, when a read first needs them, or first for its checks alone
-//! where a gap run weighs a set of subjects again (`located/keep.rs`), then
-//! again with the keeps it tests.
+//! where a gap run weighs a set of subjects again (`located/keep/decline.rs`),
+//! then again with the keeps it tests.
 
 use super::keep::RunKeep;
 use super::plan::Tables;
@@ -136,7 +136,7 @@ impl StatisticsSource {
 
 /// `run`, if it answers its pattern, its statistics set ([`arm`]): asked
 /// when a read needs them, so a first page its first block fills asks none
-/// (unless the weighing of a set of subjects asked them, `located/keep.rs`),
+/// (unless weighing a set of subjects asked them, `located/keep/decline.rs`),
 /// or at once when the run is longer than [`gap_rows`] and its zones may
 /// decide every check (each one positional), as whether it answers depends on
 /// what they decide. A shorter run reads its few rows faster than they answer
