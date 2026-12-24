@@ -290,13 +290,13 @@ code wholly; a set or range on `p` or `o` that the run neither binds nor
 is sorted by (`o` of a subject's run in the quad table or of a predicate's
 in `index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`)
 becomes the rows its codes' runs list (a range whose codes cost more, its
-one slice: the rows from its low code's run to its high code's) in that
-slot's own index (a copy whose key leads with it, else its reference index;
-an `index:ospg` run only over a quad table in global `(s, p, o, g)` order,
-its own order then), merged by row id and checked against the pattern,
-where its codes (a slice's two searches), at 64 rows of the test each
-(`LISTED_CODE_TEST_ROWS`), and the rows they list, at 2 each
-(`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
+one slice: the rows from the start of its low code's run to the start of its
+high code's) in that slot's own index (a copy whose key leads with it, else
+its reference index; an `index:ospg` run only over a quad table in global
+`(s, p, o, g)` order, its own order then), merged by row id and checked
+against the pattern, where its codes (a slice's two searches), at 64 rows
+of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list, at 2
+each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
 taken as spread evenly over the run. A window that estimate leaves to the
 test lists the rest of the run once its test has read more rows than the
