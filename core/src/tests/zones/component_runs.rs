@@ -526,7 +526,7 @@ async fn component_runs_compare_their_unrecorded_zone_alone() {
 /// order. So is it kept (a probe's keeps, whatever its window): a kept
 /// window takes the rows read row by row from its offset.
 #[tokio::test]
-async fn copy_pg_answers_in_base_order() {
+async fn copy_pg_answers_as_with_zones_off() {
     let quads: Vec<Quad> = zone_quads(Graphs::Stretches)
         .into_iter()
         .enumerate()
