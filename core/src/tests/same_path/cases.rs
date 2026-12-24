@@ -299,6 +299,11 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 /// - a located run declines a set for the general match to look up when the
 ///   lookups cost fewer rows than the run's test of its 8,000 rows: at 1,000
 ///   rows a lookup, 7 subjects do and 8 do not;
+/// - `?p?g`'s run, sorted by `o` and its graph checked row by row, declines
+///   a set on `o` when 2,048 rows, 64 a code and 3 a row its searches find
+///   (20 a feature) cost fewer rows than its test of the rows the set spans:
+///   3 features spanning 2,020 rows cost 2,420, and the first and last,
+///   spanning the run's 8,000, cost 2,296;
 /// - a view locates a set's subjects when, at 128 rows each, they cost no
 ///   more than its 8,000 rows and 8,192 more: 127 subjects cost more;
 /// - a located run lists a set on a slot it does not order from that slot's
@@ -336,6 +341,11 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   (`?p?g`'s, sorted by `o`) moves to them when, at 6 rows of its test
 ///   each and 512 more, they cost less than its test, as the 200 products'
 ///   1,200 rows do against its 8,000 and the 250 products' 1,500 do not;
+/// - a view whose run's rows are pending checks the rows a lookup finds
+///   there alone when, at a row of the run's check each in memory and three
+///   on file and 48 more a run, they cost fewer rows than the run: of
+///   `?p?g`'s 8,000 rows, 100 features' 2,000 do, 200 features' 4,000 do in
+///   memory but not on file, and 399 features' 7,980 do not;
 /// - a view reads a located keep's rows when, at 3 rows each, they cost no
 ///   more than its rows and 8,192 more: the catalog's 4,200 offers cost
 ///   more;
@@ -344,7 +354,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 31] = [
+pub(super) const CASES: [Case; 33] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -534,11 +544,25 @@ pub(super) const CASES: [Case; 31] = [
         1_000,
     ),
     case(
-        "?p?g o-set of 3",
+        "?p?g o-set of 3; copy probes: tested, the run's test of their span costing less",
         FeaturesInG1,
         O,
         Features(spread(20, 3, 50)),
         30,
+    ),
+    case(
+        "?p?g o-set of the first and last features; copy probes: declined, their span the run",
+        FeaturesInG1,
+        O,
+        Features(spread(0, 2, 399)),
+        20,
+    ),
+    case(
+        "?p?g o-range of 399 features; copy views: checked whole, the rows found costing more",
+        FeaturesInG1,
+        O,
+        FeatureRange(0, 399),
+        3_990,
     ),
     case(
         "?p?g s-set of 6, 3 of them in g1",

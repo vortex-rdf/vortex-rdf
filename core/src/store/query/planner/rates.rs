@@ -37,6 +37,41 @@ pub(super) const LOCATED_CODE_ROWS: usize = 128;
 /// and 0.3 to 0.6 in memory.
 pub(super) const CHECKED_ROW_ROWS: usize = 3;
 
+// ── A served view's pending run (`query/served.rs`) ─────────────────────
+
+/// What a row a lookup found over a pending run costs checked alone, in
+/// rows of the run's whole check, in memory: the graph compared over each
+/// run found as over the whole run. Over ranges finding 10 to 99% of
+/// BSBM-10K's `index:posg` run of `bsbm:productFeature` (212,342 rows)
+/// under one of four graphs, a row found cost 0.85 to 1.0 rows of the whole
+/// check.
+pub(super) const FOUND_ROW_ROWS_IN_MEMORY: u64 = 1;
+
+/// What a row a lookup found over a pending run costs checked alone, in
+/// rows of the run's location, on file: the residual columns read at each
+/// row found, point by point, where the location reads the run's rows by
+/// range. Over ranges finding 6 to 99% of that run, a row found cost 2.5 to
+/// 4.7 rows of the location, the two costing alike at about 63,000 rows
+/// found (30%).
+pub(super) const FOUND_ROW_ROWS_ON_FILE: u64 = 3;
+
+/// What a run a lookup found over a pending run costs checked alone, beside
+/// its rows, in rows of the run's whole check or location: a compare set up
+/// over it in memory, its reads on file. Over sets of 1,024 and 1,722 codes
+/// spread over that run (a run each), a run cost about 46 rows on file and
+/// 54 to 65 in memory.
+pub(super) const FOUND_RUN_ROWS: u64 = 48;
+
+/// What one code of a set costs beyond its search ([`SEARCHED_CODE_ROWS`])
+/// over a run whose rows are pending, in rows of the pass: the check of the
+/// rows its search finds (the graph compared in memory, the residual
+/// columns read on file), where a pass finds the run's rows once. On that
+/// run under one of four graphs (20 rows a code), a set's searches and
+/// checks cost as much as the pass at 1,350 to 1,650 codes spread over it,
+/// counted, windowed or read whole, in memory and on file, where the
+/// searches alone would have at 1,722: 160 rows a code.
+pub(super) const PENDING_CODE_ROWS: usize = 32;
+
 // ── A located run (`query/located/keep.rs`) ─────────────────────────────
 
 /// What the general match's search of a keep costs, in rows of a located
@@ -68,19 +103,33 @@ pub(super) const SEARCHED_TEST_ROWS: u64 = 64;
 /// tests costs more than the general match.
 pub(super) const LOCATED_TEST_ROWS: u64 = 64;
 
-/// Rows of its view whose checks the general match reads for one row of a
-/// located run's test, on a gap run of a copy index (its graph checked row
-/// by row): it reads them at every row of the view before any lookup, to
-/// find the rows they pass (`FileServePlan::located_span` on file, the
-/// checked run's row ids in memory), at about half the test's cost a row.
-/// Over `(? p ? g1)` on `index:posg`, 100,000 rows in two graphs by turns,
-/// that read cost 39 instructions a row of the view on file and 48 in
-/// memory, against 79 and 75 a row of the run's test (callgrind). Where
-/// the graphs cluster by object, a file's scan prunes most of that read
-/// and its pass reads the rows the check passes as one range: there a set
-/// the run tests between the two cut-offs costs a count 1.3 to 1.5 times
-/// the general match's on file, but a 64-row window half of it.
-pub(super) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
+/// What the general match's serve of a set on the slot a copy index's gap
+/// run sorts costs before its searches, in rows of the run's test of the
+/// set's span: the view of the run it builds, whose rows are pending, and
+/// its read of the rows its searches find (`served/keep.rs`). Over two copy
+/// stores, one predicate's 200,000 rows in 8 graphs (1,000 objects of 200
+/// rows) and BSBM-10K's `bsbm:productFeature` in 4 (212,342 rows, about 20
+/// an object), sets of 2 to 1,600 objects, counted and read, in memory and
+/// on file (296 reads), cost the general match about 6 µs in memory and
+/// 9 µs on file before their searches, then about 1.1 µs a code in memory
+/// and 0.8 µs a code and 6 ns a row found on file, against the run's test
+/// at 2.7 to 3.1 ns a row of the first store's span and 5.7 to 12.3 ns of
+/// the second's. At 2,048 rows, with [`SEARCHED_TEST_ROWS`] a code and
+/// [`FOUND_ROW_TEST_ROWS`] a row found, no read took 15% (and 2 µs) longer
+/// than under the statistics' decline this replaces, and all took 0.39
+/// times as long (geometric mean); any cost from 1,024 to 8,192 rows held
+/// that bound, 512 did not.
+pub(super) const GAP_SERVE_TEST_ROWS: u64 = 2048;
+
+/// What the general match's check of a row its searches find on a copy
+/// index's gap run costs, in rows of the run's test: the row read where its
+/// search found it and its graph checked. On the reads of
+/// [`GAP_SERVE_TEST_ROWS`], a row found cost about 6 ns on file and little
+/// in memory, against the run's test at 2.7 to 12.3 ns a row of a span;
+/// any price from 2.5 rows held that bound, while at 2 sets of 200 objects
+/// spread over half the first store's run declined where the test cost
+/// about a fifth less.
+pub(super) const FOUND_ROW_TEST_ROWS: u64 = 3;
 
 /// What one row of the quad table sorted by subject costs checked, in rows
 /// of a located run's test: a copy index's run moved to a subject range's

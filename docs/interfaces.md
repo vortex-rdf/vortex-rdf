@@ -58,9 +58,9 @@ ids per chunk, or, over a Dictionary base whose columns stay encoded (a
 store read off a file or adopted from bytes, which every take decodes
 again), read off the index component, a window of the run's rows per
 chunk; on file they are the index child's own chunks (its located
-range, its kept rows' positions, or its filtered scan), except a
-TypedObject store's `row_chunks`, taken from the base a window of ids at a
-time.
+range, its kept rows' positions, the runs a keep's searches found, or its
+filtered scan), except a TypedObject store's `row_chunks`, taken from the
+base a window of ids at a time.
 
 `code_columns_gathered` is the one-shot form, for a match the caller has
 counted and will consume whole: one call answers all four columns,
@@ -331,15 +331,30 @@ the subject-sorted quad table, past 64 rows a subject
 keep up rather than pass over the view
 (`cheaper_than_pass`), a pass costing more than the run's test (a
 location's reads of its subjects' rows in every graph, which the run cannot
-count, taken to fit); and on a
-run checked against a slot past its prefix (below), whose check that match
-reads at every row of the view before any lookup, only where its lookups
-and that read, at half the test's cost a row
-(`GAP_VIEW_ROWS_PER_TEST_ROW`), cost less than the test, its pass over the
-rows the zones count passing the check (a check the column's bounds settle
-is dropped first, as that match drops it). So it does
-for a run longer than a checked run is read row by row (2^23 rows,
-`GAP_ROWS`). Any other probe goes through the general match, a code slot
+count, taken to fit). A copy index's run checked against a slot past its
+prefix (below) weighs only the first keep it would test, in column order:
+that match checks the slot only at the rows its lookups find
+([matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)), but a
+read of every row takes the probe's keeps in column order, each when
+called, and a keep only a pass answers, first, would check the slot at
+every row of its view before any lookup (a window looks the keeps up
+first, and passes the others over the rows they find). A set on the slot
+it is sorted by, subjects included, declines where that match's searches,
+over a run whose rows it leaves pending, and its checks of the rows they
+find cost less than the run's test of the rows the set spans: 2,048 rows
+of that test, 64 a code and 3 a row found (`copy_gap_declines`), and only
+where those searches cost less than a pass over the view at 160 rows of
+it a code. The rows found are the predicate's rows an object on
+`index:posg`'s runs sorted by object; else the fewer rows either end code
+of the set holds, a code, which overstates a set whose other codes hold
+far fewer rows than its ends (the run then tests the span where that
+match costs less) and understates one whose other codes hold far more
+(that match then checks the run whole once the rows it finds are dense);
+else, with neither, every row of the run, so the set never declines. A
+set of subjects on a run sorted by another slot it weighs as a run with
+the slot free does. The general match also takes the probe of a run
+longer than a checked run is read row by row (2^23 rows, `GAP_ROWS`).
+Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two
 answers, and the order the general match reads its rows in, depend on the
 store and the probe alone, never on its window, so every window of one

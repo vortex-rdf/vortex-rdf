@@ -46,7 +46,9 @@ pub(crate) enum IdsNeed {
     /// `CountOrWindow` of every row, its pending run naming its pattern where
     /// the run is wide, as `Rows`' does, so that a subject set kept on it is
     /// located in the base ([`located_keep`](VortexRdfStore::located_keep))
-    /// whatever the read takes of what it keeps.
+    /// whatever the read takes of what it keeps, and a run its graph check
+    /// narrowed served as `Rows`' is, so that a lookup of its keeps checks
+    /// only the rows it finds where that costs less than checking the run.
     Kept,
 }
 

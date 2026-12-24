@@ -31,7 +31,7 @@ use super::row_ids::run_order_row_ids;
 use super::serve::{ServedRows, ServedSpan};
 use crate::error::Result;
 use crate::store::probes::StructProbes;
-use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable};
+use crate::store::scan::residual::{Classes, ResidualCompare, ResidualTable, extend_rows};
 use crate::store::schema::{COL_G, RowId};
 use crate::store::view::selection::{RowSelection, SelectedRows};
 use crate::zone_stats::zone_map::ZONE_ROWS;
@@ -82,13 +82,19 @@ impl GraphCheck {
 
     /// The compare of the run's graph.
     fn compare(&self) -> ResidualCompare<'_> {
+        self.compare_over(&self.selection)
+    }
+
+    /// The compare of the graph over `selection`, rows of the run: its zones
+    /// decided by the zone map as the whole run's are.
+    fn compare_over<'c>(&'c self, selection: &'c RowSelection) -> ResidualCompare<'c> {
         ResidualCompare {
             table: ResidualTable {
                 rows: &self.table,
                 probes: &self.probes,
                 component: true,
             },
-            selection: &self.selection,
+            selection,
             eqs: &self.eqs,
             classes: &self.classes,
             t: None,
@@ -136,6 +142,29 @@ impl GraphCheck {
     /// row id. Found as [`ids`](Self::ids) finds them.
     pub(crate) fn served_span(&self, rids: &ArrayRef) -> Result<ServedSpan> {
         self.span_of(rids, self.compare().rows()?)
+    }
+
+    /// The run's matches among the component rows `runs` (ascending runs of
+    /// the run), in run order, as the span a served view covers
+    /// ([`span_of`](Self::span_of)), `rids` being the run's slice of the rid
+    /// column: each run compared on its own ([`compare_over`](Self::compare_over)),
+    /// so no row past them is read. What a lookup of the run keeps of the
+    /// rows it found while the run's check is pending.
+    pub(crate) fn served_span_in(
+        &self,
+        rids: &ArrayRef,
+        runs: &[Range<u64>],
+    ) -> Result<ServedSpan> {
+        let matched =
+            |run: &Range<u64>| self.compare_over(&RowSelection::Range(run.clone())).rows();
+        if let [run] = runs {
+            return self.span_of(rids, matched(run)?);
+        }
+        let mut positions = Vec::new();
+        for run in runs {
+            extend_rows(&mut positions, &matched(run)?, self.table.len());
+        }
+        self.span_of(rids, RowSelection::from_ids(positions.into()))
     }
 
     /// The run's matches `offset..offset + limit`, in run order, as the span

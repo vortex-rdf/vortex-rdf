@@ -822,7 +822,12 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                     Keep::Set(codes) => codes.len(),
                     Keep::Range(..) => 0,
                 };
-                let searchable = decide(Question::ServedSearch { codes, rows: size }).is_lookup();
+                let searchable = decide(Question::ServedSearch {
+                    codes,
+                    rows: size,
+                    pending: false,
+                })
+                .is_lookup();
                 let sorted = matches!(
                     (shape, column),
                     ("?s feature ?o", QuadColumn::O)

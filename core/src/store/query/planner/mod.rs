@@ -23,10 +23,12 @@ use crate::observe::observe;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
     BASE_ROW_TEST_ROWS, CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ,
-    GAP_VIEW_ROWS_PER_TEST_ROW, LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS,
-    LOCATED_TEST_ROWS, MOVED_RUN_FIXED_ROWS, PASS_FIXED_ROWS, PROBED_PASS_FIXED_READS,
-    PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
+    FOUND_ROW_TEST_ROWS, GAP_SERVE_TEST_ROWS, LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS,
+    LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, MOVED_RUN_FIXED_ROWS, PASS_FIXED_ROWS,
+    PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
+    WHOLE_COLUMN_SEARCH_READS,
 };
+use rates::{FOUND_ROW_ROWS_IN_MEMORY, FOUND_ROW_ROWS_ON_FILE, FOUND_RUN_ROWS, PENDING_CODE_ROWS};
 #[cfg(feature = "file-io")]
 use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
 
@@ -76,9 +78,16 @@ pub(crate) enum Declined {
 pub(crate) enum Question {
     /// Whether a set of `codes` codes on the slot a served view's run sorts
     /// is searched in that run rather than tested over its `rows` rows
-    /// (`query/served/keep.rs`). `Lookup` searches, `Pass` passes. Priced by
-    /// [`cheaper_than_pass`] at [`SEARCHED_CODE_ROWS`] a code.
-    ServedSearch { codes: usize, rows: usize },
+    /// (`query/served/keep.rs`), `pending` where no read has found the run's
+    /// rows yet, so the rows each code's search finds are checked too.
+    /// `Lookup` searches, `Pass` passes. Priced by [`cheaper_than_pass`] at
+    /// [`SEARCHED_CODE_ROWS`] a code, and [`PENDING_CODE_ROWS`] more where
+    /// `pending`.
+    ServedSearch {
+        codes: usize,
+        rows: usize,
+        pending: bool,
+    },
     /// Whether a set of `subjects` subjects is located in the subject-sorted
     /// base rather than tested over the view's `rows` rows
     /// (`query/served/keep.rs`, `query/keep/subjects.rs`). `Lookup` locates,
@@ -91,6 +100,19 @@ pub(crate) enum Question {
     /// `Lookup` reads them, `Pass` passes. Priced by [`cheaper_than_pass`]
     /// at [`CHECKED_ROW_ROWS`] a row.
     LocatedRowsRead { located: usize, view_rows: usize },
+    /// Whether a lookup of a served view whose run's rows are pending (its
+    /// graph check in memory, its location on file) checks the `found` rows
+    /// its searches found, in `runs` runs, alone, rather than finding the
+    /// run's rows whole, its `rows` rows checked once and kept for the
+    /// view's later reads, and cutting them (`query/served.rs`): `on_file`
+    /// for a file's view. `Lookup` checks the rows found, `Pass` the run.
+    /// Priced by [`found_rows_cost_less`].
+    FoundRowsCheck {
+        found: u64,
+        runs: usize,
+        rows: u64,
+        on_file: bool,
+    },
     /// Whether a located run of `rows` rows with keeps left to test is
     /// longer than a checked run is read row by row, `gap_rows`
     /// (`query/located/keep.rs`): past them, not at them. `Lookup` declines
@@ -101,16 +123,28 @@ pub(crate) enum Question {
     /// `rows` rows would test, in `lookups` lookups of kind `lookup`, for
     /// less than the run's test (`query/located/keep.rs`): on a `copy`
     /// index's run only while it looks them up rather than pass over the
-    /// `view_rows` rows of its view, the `checked` rows of that view whose
-    /// checks it reads first counted in. `Lookup` declines the keep to the
+    /// `view_rows` rows of its view. `Lookup` declines the keep to the
     /// general match, `Pass` tests it on the run. Priced by
-    /// [`run_declines`].
+    /// [`run_declines`]. A set on the slot a copy index's gap run sorts asks
+    /// [`CopyGapDecline`](Self::CopyGapDecline) instead.
     RunDecline {
         lookups: usize,
         lookup: RunLookup,
         copy: bool,
         view_rows: u64,
-        checked: u64,
+        rows: u64,
+    },
+    /// Whether the general match serves a set of `codes` codes on the slot
+    /// a copy index's gap run sorts, its searches finding `found` rows, for
+    /// less than the run's test of the `rows` rows the set spans
+    /// (`query/located/keep.rs`): only while it searches them rather than
+    /// pass over the `view_rows` rows of its view, whose rows are pending.
+    /// `Lookup` declines the set to the general match, `Pass` tests it on
+    /// the run. Priced by [`copy_gap_declines`].
+    CopyGapDecline {
+        codes: usize,
+        found: u64,
+        view_rows: u64,
         rows: u64,
     },
     /// Whether a copy index's located run of `rows` rows, left to test a
@@ -202,9 +236,11 @@ impl Question {
             Self::ServedSearch { .. } => "ServedSearch",
             Self::ServedLocate { .. } => "ServedLocate",
             Self::LocatedRowsRead { .. } => "LocatedRowsRead",
+            Self::FoundRowsCheck { .. } => "FoundRowsCheck",
             Self::RunToBase { .. } => "RunToBase",
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
+            Self::CopyGapDecline { .. } => "CopyGapDecline",
             Self::MemorySearch { .. } => "MemorySearch",
             Self::FileLocate { .. } => "FileLocate",
             Self::FilePoints { .. } => "FilePoints",
@@ -222,8 +258,13 @@ impl Question {
 #[inline(always)]
 pub(crate) fn decide(question: Question) -> Pick {
     let lookup = match question {
-        Question::ServedSearch { codes, rows } => {
-            cheaper_than_pass(codes, SEARCHED_CODE_ROWS, rows)
+        Question::ServedSearch {
+            codes,
+            rows,
+            pending,
+        } => {
+            let checked = if pending { PENDING_CODE_ROWS } else { 0 };
+            cheaper_than_pass(codes, SEARCHED_CODE_ROWS + checked, rows)
         }
         Question::ServedLocate { subjects, rows } => {
             cheaper_than_pass(subjects, LOCATED_CODE_ROWS, rows)
@@ -231,15 +272,26 @@ pub(crate) fn decide(question: Question) -> Pick {
         Question::LocatedRowsRead { located, view_rows } => {
             cheaper_than_pass(located, CHECKED_ROW_ROWS, view_rows)
         }
+        Question::FoundRowsCheck {
+            found,
+            runs,
+            rows,
+            on_file,
+        } => found_rows_cost_less(found, runs, rows, on_file),
         Question::RunLength { rows, gap_rows } => rows > gap_rows,
         Question::RunDecline {
             lookups,
             lookup,
             copy,
             view_rows,
-            checked,
             rows,
-        } => run_declines(lookups, lookup, copy, view_rows, checked, rows),
+        } => run_declines(lookups, lookup, copy, view_rows, rows),
+        Question::CopyGapDecline {
+            codes,
+            found,
+            view_rows,
+            rows,
+        } => copy_gap_declines(codes, found, view_rows, rows),
         Question::RunToBase { base_rows, rows } => moves_to_base(base_rows, rows),
         Question::MemorySearch {
             codes,
@@ -292,21 +344,38 @@ fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
 }
 
+/// Whether checking the `found` rows a lookup found over a pending run, in
+/// `runs` runs, alone costs less than the run's whole check of its `rows`
+/// rows, in rows of that check: a row found at
+/// [`FOUND_ROW_ROWS_ON_FILE`] on file (`on_file`), where it is read point
+/// by point and the run by range, and [`FOUND_ROW_ROWS_IN_MEMORY`] in
+/// memory, and each run found at [`FOUND_RUN_ROWS`] more.
+fn found_rows_cost_less(found: u64, runs: usize, rows: u64, on_file: bool) -> bool {
+    let per_row = if on_file {
+        FOUND_ROW_ROWS_ON_FILE
+    } else {
+        FOUND_ROW_ROWS_IN_MEMORY
+    };
+    found
+        .saturating_mul(per_row)
+        .saturating_add((runs as u64).saturating_mul(FOUND_RUN_ROWS))
+        < rows
+}
+
 // ── A located run (`query/located/keep.rs`) ─────────────────────────────
 
-/// Whether `lookups` of the general match, at `per_lookup` rows of a
-/// located run's test each ([`SEARCHED_TEST_ROWS`], [`LOCATED_TEST_ROWS`],
-/// or what a test forced on this thread), cost less than the run's test of
-/// its `rows` rows.
-fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> bool {
+/// What `lookups` of the general match cost, in rows of a located run's
+/// test, at `per_lookup` each ([`SEARCHED_TEST_ROWS`],
+/// [`LOCATED_TEST_ROWS`], or what a test forced on this thread).
+fn lookups_test_rows(lookups: usize, per_lookup: u64) -> u64 {
     #[cfg(test)]
     let per_lookup = crate::store::test_hooks::forced_lookup_test_rows().unwrap_or(per_lookup);
-    (lookups as u64).saturating_mul(per_lookup) < rows
+    (lookups as u64).saturating_mul(per_lookup)
 }
 
 /// Whether the general match finds the rows a located run's keep admits,
 /// in `lookups` lookups of kind `lookup`, for less than the run's test of
-/// its `rows` rows ([`lookups_cost_less`]: [`SEARCHED_TEST_ROWS`] a search,
+/// its `rows` rows ([`lookups_test_rows`]: [`SEARCHED_TEST_ROWS`] a search,
 /// [`LOCATED_TEST_ROWS`] a subject located). On a copy index's run
 /// (`copy`), whose view the general match serves, only while it looks the
 /// keep up rather than pass over the rows of its view, `view_rows`
@@ -317,26 +386,37 @@ fn lookups_cost_less(lookups: usize, per_lookup: u64, rows: u64) -> bool {
 /// rows a location reads in every graph, where the view binds one
 /// ([`CHECKED_ROW_ROWS`]), are not known before it searches for them: the
 /// run declines as though they fit the pass, and the general match passes
-/// over a view whose kept subjects hold more rows in other graphs. The
-/// general match reads the checks of a gap run's view first, `checked`
-/// rows, which the lookups are weighed with
-/// ([`GAP_VIEW_ROWS_PER_TEST_ROW`] rows read a row of the test).
-fn run_declines(
-    lookups: usize,
-    lookup: RunLookup,
-    copy: bool,
-    view_rows: u64,
-    checked: u64,
-    rows: u64,
-) -> bool {
+/// over a view whose kept subjects hold more rows in other graphs. On a
+/// copy index's gap run the general match checks the graph only at the rows
+/// its locations find, so a set of subjects is weighed as on an exact run;
+/// a set on the slot that run sorts is weighed by [`copy_gap_declines`].
+fn run_declines(lookups: usize, lookup: RunLookup, copy: bool, view_rows: u64, rows: u64) -> bool {
     let (per_lookup, per_pass) = match lookup {
         RunLookup::Searched => (SEARCHED_TEST_ROWS, SEARCHED_CODE_ROWS),
         RunLookup::Located => (LOCATED_TEST_ROWS, LOCATED_CODE_ROWS),
     };
     let view = usize::try_from(view_rows).unwrap_or(usize::MAX);
-    let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
     (!copy || cheaper_than_pass(lookups, per_pass, view))
-        && lookups_cost_less(lookups, per_lookup, tested)
+        && lookups_test_rows(lookups, per_lookup) < rows
+}
+
+/// Whether the general match finds the rows a set on the slot a copy
+/// index's gap run sorts admits for less than the run's test of the `rows`
+/// rows the set spans: it searches the set's `codes` codes in its view's
+/// run, whose rows are pending, only while that costs less than a pass over
+/// the view's `view_rows` rows ([`cheaper_than_pass`] at
+/// [`SEARCHED_CODE_ROWS`] and [`PENDING_CODE_ROWS`] a code, as
+/// [`Question::ServedSearch`] prices it), and checks the graph at the
+/// `found` rows its searches find. Its serve costs [`GAP_SERVE_TEST_ROWS`]
+/// rows of the run's test, [`SEARCHED_TEST_ROWS`] a code (or what a test
+/// forced on this thread) and [`FOUND_ROW_TEST_ROWS`] a row found.
+fn copy_gap_declines(codes: usize, found: u64, view_rows: u64, rows: u64) -> bool {
+    let view = usize::try_from(view_rows).unwrap_or(usize::MAX);
+    cheaper_than_pass(codes, SEARCHED_CODE_ROWS + PENDING_CODE_ROWS, view)
+        && GAP_SERVE_TEST_ROWS
+            .saturating_add(lookups_test_rows(codes, SEARCHED_TEST_ROWS))
+            .saturating_add(found.saturating_mul(FOUND_ROW_TEST_ROWS))
+            < rows
 }
 
 /// Whether checking a subject range's `base_rows` rows of the quad table,

@@ -130,8 +130,12 @@ in one pass: a run-end node's first run found once, a bit-packed node's
 1024-value chunks unpacked whole where the run takes more than a measured
 crossover of them and its patches searched once, a delta node's decoded blocks
 copied, a dictionary's compressed values decoded once over the range of codes
-the read spans, where that range is at most twice the rows read), are exact
-regardless of order.
+the read spans, where that range is at most twice the rows read), and
+`read_runs` (ranges planned by their lengths as a `RunReads`, once for every
+column read at them: each of at least `WHOLE_RUN_MIN_ROWS` rows read whole, and
+each stretch of shorter ones between them at their rows, listed once, in one
+`read_at`, which unpacks a chunk once for every range of the stretch inside
+it), are exact regardless of order.
 
 Searches over ascending codes in a run-end node's values, and a `bounds_in`
 window's lower bound, interpolate: once a probe has landed on each side of the
@@ -162,7 +166,9 @@ its lower bound, which the leaves' last values pick, and `leaf_rows` hands
 back a window inside one leaf as a `LeafRows`, whose bounds searches and point
 reads go through that leaf's probe without finding the leaf again. `values_at`
 reads any list of rows, finding each leaf once for the rows that follow one
-another in it and reading each run of consecutive rows in one pass. Each fetched chunk is reconstructed in its wire encoding
+another in it and reading each run of consecutive rows in one pass; `values_in`
+reads runs of rows as a `RunReads` plans them, a long run whole a leaf's piece at
+a time and a stretch of short ones at their rows a leaf's share at a time. Each fetched chunk is reconstructed in its wire encoding
 (`SerializedArray::decode` rebuilds metadata over the segment buffers — it does
 not decompress), resolved into a probe once, and cached, so repeated queries
 against a hot file do no further I/O.
