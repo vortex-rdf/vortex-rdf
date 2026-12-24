@@ -1347,6 +1347,50 @@ fn run_probe_keep_listed(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
+/// `COUNT` of `<hub03> ? ? ?` kept to `link`, its first predicate:
+/// `match_pattern`, `keep` on the predicate and `size`, by copy, run afresh
+/// each iteration. The hub's 8,000-row run, past the 4,096 rows a file view
+/// reads point by point, is sorted by predicate, so the keep is a bounded
+/// search for `link`'s 4,000 rows through the predicate column's probes, in
+/// memory and, through its chunk probes, on file. A bench cannot see the
+/// path it times: the core test
+/// `a_predicate_set_on_a_subject_view_is_searched_within_its_run` holds that
+/// such a keep is searched.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_sorted_run_count(bencher: divan::Bencher, residency: &DictResidency) {
+    use vortex_rdf_core::Keep;
+    let store = rt().block_on(residency.open(&hub_file(Index::ByCopy)));
+    let hub = hub_iri("hub03");
+    let hub = NamedOrBlankNode::NamedNode(hub);
+    let keep = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let spelling = format!("<{}>", hub_iri("link").as_str());
+        let code = dict.encode(&spelling).await.unwrap();
+        let keep = Keep::set([code.expect("the predicate's code")]);
+        let kept = store
+            .match_pattern(Some(&hub), None, None, None)
+            .await
+            .expect("match the hub")
+            .keep(QuadColumn::P, &keep)
+            .await
+            .expect("keep");
+        assert_eq!(kept.size().await.unwrap(), 4_000, "the hub's links");
+        keep
+    });
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(Some(&hub), None, None, None)
+                .await
+                .expect("match the hub")
+                .keep(QuadColumn::P, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
 /// The other-order benches' IRI named `name` ([`hub_file`]).
 fn hub_iri(name: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("http://example.org/hubs/{name}"))
