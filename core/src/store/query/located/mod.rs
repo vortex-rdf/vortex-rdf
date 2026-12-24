@@ -12,7 +12,7 @@
 //! [`probe_codes`](VortexRdfStore::probe_codes),
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
 //! keeps: by a bound slot's code, by a search of the slot the run sorts, by
-//! the rows a set's codes list in their own reference index, or by a test
+//! the rows a set or range lists in its slot's own index, or by a test
 //! of a short run's rows. Its terms are looked up as codes first, one
 //! dictionary search each, on a store whose rows are all in its term
 //! dictionary; any other probe is answered through the general match of its
@@ -26,7 +26,7 @@
 //!
 //! The run itself lives in seven modules: [`plan`] chooses the run that
 //! answers a pattern, [`keep`] applies a probe's keeps to it, [`listed`]
-//! reads a reference run's set keep from its codes' own runs, [`run`] reads
+//! reads a set or range keep of it from its slot's own index, [`run`] reads
 //! it, [`zoned`] by the zones its statistics class, [`column`] searches and
 //! reads its tables' columns, a file's or an in-memory base's alike, and
 //! [`statistics`] asks the base's whole-column bounds and zone maps which of

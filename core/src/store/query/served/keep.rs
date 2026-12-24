@@ -3,7 +3,7 @@
 //! leave ([`ServedKeys`](crate::store::indexes::ServedKeys)), so the rows
 //! tested are those that can pass rather than every row the view covers.
 //! The kept view stays served, in the index's order, but for a subject set
-//! located in the base (3) or a predicate set listed from its own index (4).
+//! located in the base (3) or a predicate keep listed from its own index (4).
 //!
 //! 1. A column the view's terms pin holds one code over the view: the keep
 //!    keeps the view as it is, or nothing.
@@ -32,10 +32,11 @@
 //!    base does not know.
 //! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
 //!    `??og`, whose graph is pinned past both), is listed from its own
-//!    index for a set kept of the view's whole run while no keep of 5 waits
-//!    before it, over a base in global `(s, p, o, g)` order: each kept
-//!    predicate's run of `index:posg` narrowed to the view's object, the
-//!    graph checked in place there, and the runs' row ids merged
+//!    index for a set or range kept of the view's whole run while no keep
+//!    of 5 waits before it, over a base in global `(s, p, o, g)` order: each
+//!    kept predicate's run of `index:posg` narrowed to the view's object (a
+//!    range's one slice checks it in place), the graph checked in place
+//!    there, and the runs' row ids merged
 //!    (`query/located/listed.rs`). The listing needs none of the view's
 //!    rows, so it is weighed before they are found. The kept view is a view
 //!    on the base, read in base order, as 3's is.
@@ -158,15 +159,15 @@ impl VortexRdfStore {
 
     /// The keep of a served view a lookup answers, run when called (see the
     /// module docs): the pinned code, a search of the view's run, or, with
-    /// `locate`, a set on `p` or `o` behind the run's key listed from that
+    /// `locate`, a keep on `p` or `o` behind the run's key listed from that
     /// slot's own index ([`view_listing`](Self::view_listing)) or a location
     /// of the kept subjects in the base, either kept as a view on the base.
     /// Whether a lookup may answer is weighed first against the most rows the
     /// view may hold, so a keep only the pass answers finds none of its rows:
     /// an unlocated run stays unlocated, and a pending graph check pending.
     /// `locate` is false behind a keep that waits: run as called, that keep's
-    /// pass narrows the view first, and a narrowed view's subject set, or set
-    /// on `p` or `o`, is passed, its rows in the index's order. A search of a
+    /// pass narrows the view first, and a narrowed view's subject set or keep
+    /// on `p` or `o` is passed, its rows in the index's order. A search of a
     /// range of the index, and a location behind no column pinned past the
     /// base's prefix, find the kept rows in order: they stop once they hold
     /// `reach` (`usize::MAX`: every row), the kept view then holding the

@@ -6,7 +6,7 @@
 //! (`query/located`). A keep on `p`, `o` or `g` of the view waits, the ids
 //! still unread ([`keep`]), but on a file run few enough rows to read point
 //! by point ([`read_by_points`]), and a read runs the waiting keeps on that
-//! run as a probe's keeps run: a set on the other reference slot listed from
+//! run as a probe's keeps do: a keep on the other reference slot listed from
 //! that slot's own index where its codes and rows cost less than the run's
 //! test, a keep on a slot the pattern binds decided by the bound code, and
 //! any other tested at the run's rows as its blocks are read, a window or

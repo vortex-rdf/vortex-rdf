@@ -216,7 +216,7 @@ impl LocatedRun {
             observe!(LocatedKeepDeclined);
             return Ok(RunKept::Declined);
         }
-        // A run lists one set at most, and is then a listed run. A window
+        // A run lists one keep at most, and is then a listed run. A window
         // taking no row reads none of the run, which no listing beats.
         let narrowed = self.positions() != view;
         if probe.limit != Some(0)
@@ -327,8 +327,8 @@ impl LocatedRun {
     /// match serves, only while it looks them up rather than pass over the
     /// rows of its view, `general`, whose checks it reads first on a gap run.
     /// Any other keep it tests at every row, as the run does. It is asked
-    /// before any set is listed ([`keep`](Self::keep)), so never of a listed
-    /// run.
+    /// before any set or range is listed ([`keep`](Self::keep)), so never of
+    /// a listed run.
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, general: GeneralView) -> bool {
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {

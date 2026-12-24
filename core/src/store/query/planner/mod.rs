@@ -389,9 +389,9 @@ fn set_is_located(codes: usize, rows: usize) -> bool {
     codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
 }
 
-// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+// ── A reference run's set or range, listed (`query/located/listed.rs`) ──
 
-/// Whether listing a set keep's `codes` codes, whose runs list `listed`
+/// Whether listing a keep's `codes` codes, whose runs list `listed`
 /// rows between them, costs less than the run's test of the `tested` rows
 /// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
 /// row listed, or what a test forced on this thread). Over 604 reads
@@ -413,7 +413,7 @@ fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
         < tested
 }
 
-/// Whether listing a set of `codes` codes on a located run of `rows` rows
+/// Whether listing a keep of `codes` codes on a located run of `rows` rows
 /// costs less than the run's test for a window reaching `reach` of its
 /// matches (`usize::MAX`: all of them), its first `searched` codes' runs
 /// having listed `listed` rows ([`listing_costs_less`]): weighed before the
@@ -443,7 +443,7 @@ fn listing_pays(
     listing_costs_less(codes, listed, tested.max(first).min(rows))
 }
 
-/// Whether a window that [`listing_pays`] left to test a set of `codes`
+/// Whether a window that [`listing_pays`] left to test a keep of `codes`
 /// codes on a reference run, having read the first `tested` of the run's
 /// `rows` rows without filling, takes its next step to list the rest of
 /// them instead: while the codes are not yet searched (`listed`: `None`),
@@ -451,7 +451,7 @@ fn listing_pays(
 /// they have shown the rows their runs list, the listing, once the test has
 /// cost more than all of it. Either step is taken only while it costs less
 /// than the rest of the run's test. That estimate takes the rows the codes
-/// list as all in the run, so a set the run rarely holds would have the
+/// list as all in the run, so a keep the run rarely holds would have the
 /// window read the whole run; this way a window costs about twice the
 /// cheaper of its test and the listing at most, and the rows of the block
 /// it reads past a step.
@@ -465,9 +465,9 @@ fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> 
     }
 }
 
-// ── A view's set, listed (`query/located/listed.rs`) ────────────────────
+// ── A view's set or range, listed (`query/located/listed.rs`) ───────────
 
-/// Whether listing a set keep's `codes` codes for a view, the runs of the
+/// Whether listing a keep's `codes` codes for a view, the runs of the
 /// first `searched` listing `listed` rows between them, costs no more than
 /// a pass over the view's `rows` rows, its fixed cost included: a served
 /// pass's ([`PASS_FIXED_ROWS`]) where `served`, else an unserved one's
