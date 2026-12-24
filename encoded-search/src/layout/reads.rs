@@ -10,8 +10,9 @@ use vortex_error::{VortexExpect as _, VortexResult};
 use vortex_layout::segments::SegmentSource;
 use vortex_session::VortexSession;
 
-use super::{ColumnChunks, LeafRows};
-use crate::SortedProbe;
+use super::{ChunkLeaf, ColumnChunks, LeafRows};
+use crate::runs::RunRead;
+use crate::{OwnedSortedProbe, RunReads, SortedProbe};
 
 impl ColumnChunks {
     /// The row past the end of the chunk leaf holding `row`, from the layout
@@ -118,6 +119,108 @@ impl ColumnChunks {
             i = end;
         }
         Ok(Some(values))
+    }
+
+    /// Exact values at the rows of `runs`, in order, as `runs` plans them
+    /// ([`RunReads`]): a run read whole, a leaf's piece of it at a time, and
+    /// a stretch of short runs at its listed rows, a leaf's share of them at
+    /// a time in one batched read, each through the probe of the chunk leaf
+    /// holding them, fetched (and cached) once. Needs no sort order.
+    /// `Ok(None)` when a leaf the runs reach declines the probe.
+    ///
+    /// # Panics
+    /// Panics if a run ends past `self.row_count()`.
+    pub async fn values_in(
+        &self,
+        runs: &RunReads,
+        source: &Arc<dyn SegmentSource>,
+        session: &VortexSession,
+    ) -> VortexResult<Option<Vec<u64>>> {
+        let end = runs.end() as u64;
+        assert!(end <= self.row_count, "runs to row {end} out of bounds");
+        let mut values = Vec::with_capacity(runs.len());
+        // A stretch's rows inside one leaf, in the leaf's own rows: below its
+        // row count, which its fetch checked fits a `usize`.
+        let mut local = Vec::new();
+        // The leaf the last read reached and its probe, where the next read
+        // most often starts: runs a search found lie several to a leaf.
+        let mut last = None;
+        // The output grows a read at a time, each piece zeroed just before
+        // its read: zeroes written long before leave the cache, and the read
+        // misses on every line again.
+        for read in runs.reads() {
+            match read {
+                RunRead::Whole(run) => {
+                    let (mut from, end) = (run.start as u64, run.end as u64);
+                    while from < end {
+                        let Some((leaf, probe)) =
+                            self.leaf_probe(from, &mut last, source, session).await?
+                        else {
+                            return Ok(None);
+                        };
+                        let to = end.min(leaf.end());
+                        let at = values.len();
+                        values.resize(at + (to - from) as usize, 0);
+                        let first = (from - leaf.row_offset) as usize;
+                        probe.probe().read_into(first, &mut values[at..]);
+                        from = to;
+                    }
+                }
+                RunRead::Listed(mut rows) => {
+                    // Room for the stretch, the most a leaf's share of it
+                    // holds: grown share by share, the rows would be copied
+                    // over each time they doubled.
+                    local.clear();
+                    local.reserve(rows.len());
+                    while let Some(&first) = rows.first() {
+                        let Some((leaf, probe)) = self
+                            .leaf_probe(first as u64, &mut last, source, session)
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        let in_leaf = |row: u64| leaf.row_offset <= row && row < leaf.end();
+                        let held = rows.iter().take_while(|&&row| in_leaf(row as u64)).count();
+                        let (here, rest) = rows.split_at(held);
+                        local.clear();
+                        local.extend(
+                            here.iter()
+                                .map(|&row| (row as u64 - leaf.row_offset) as usize),
+                        );
+                        let at = values.len();
+                        values.resize(at + held, 0);
+                        probe.probe().read_at(&local, &mut values[at..]);
+                        rows = rest;
+                    }
+                }
+            }
+        }
+        Ok(Some(values))
+    }
+
+    /// The chunk leaf holding `row` (below the row count) and its probe:
+    /// `last`'s where it holds the row, else the leaf found and its probe
+    /// fetched (and cached) through `source`, kept in `last` for the next
+    /// read. `Ok(None)` when the leaf declines the probe.
+    async fn leaf_probe<'a>(
+        &'a self,
+        row: u64,
+        last: &mut Option<(&'a ChunkLeaf, &'a OwnedSortedProbe)>,
+        source: &Arc<dyn SegmentSource>,
+        session: &VortexSession,
+    ) -> VortexResult<Option<(&'a ChunkLeaf, &'a OwnedSortedProbe)>> {
+        if let Some((leaf, _)) = *last
+            && leaf.row_offset <= row
+            && row < leaf.end()
+        {
+            return Ok(*last);
+        }
+        let idx = self.leaf_holding(row);
+        let Some(probe) = self.chunk_probe(idx, source, session).await? else {
+            return Ok(None);
+        };
+        *last = Some((&self.chunks[idx], probe));
+        Ok(*last)
     }
 
     /// The values at `rows` (ascending), as one array of the column's dtype:

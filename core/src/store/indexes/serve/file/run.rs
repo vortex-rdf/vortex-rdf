@@ -25,6 +25,7 @@ use crate::observe::observe;
 use crate::store::array::bool_array_to_mask;
 use crate::store::indexes::serve::{ServedRows, ServedSpan};
 use crate::store::indexes::{COL_RID, base_row};
+use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::file_scans::read_all_rows;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
@@ -201,6 +202,38 @@ impl FileServePlan {
             }
         }
         Ok(None)
+    }
+
+    /// The run's bound, while its rows are pending: an unlocated run within
+    /// a [`RunBound`] that no narrowing or read has located, which a lookup
+    /// of the view searches or locates against before it reads the rows it
+    /// found ([`pending_rows_in`](Self::pending_rows_in)). `None` for a
+    /// located run, a narrowed view, and a run with no bound.
+    pub(crate) fn pending_run(&self) -> Option<Range<u64>> {
+        let bound = self.bound.as_ref()?;
+        (self.span().is_none() && self.cells.located.get().is_none()).then(|| bound.rows.clone())
+    }
+
+    /// The rows of an unlocated run among the child rows `runs` (ascending
+    /// runs of its bound), in the child's order, each beside its rid: the
+    /// residual columns read at those rows alone and the residual terms
+    /// compared in them ([`mask_for`]), as the whole bound's are read to
+    /// locate the run. What a lookup keeps of the rows it found before the
+    /// run is located; nothing is kept for the plan.
+    pub(crate) async fn pending_rows_in(
+        &self,
+        file: &NativeStoreFile,
+        runs: &[Range<u64>],
+    ) -> Result<ServedSpan> {
+        let residual = self.tested();
+        let columns: Vec<&'static str> = residual.iter().map(|&(column, _)| column).collect();
+        let span = ServedSpan::of_runs(runs.iter().cloned());
+        let rows = self
+            .rows_where_in(file, &span, &columns, |read| {
+                bool_array_to_mask(mask_for(read, residual)?)
+            })
+            .await?;
+        Ok(ServedSpan::Kept(Arc::new(rows)))
     }
 
     /// What a narrowing cuts: [`span`](Self::span), or an unlocated run

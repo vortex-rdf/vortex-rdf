@@ -142,7 +142,9 @@ impl VortexRdfStore {
         // covers: the plan serves the run its sole restriction, whatever the
         // match is for, the check left pending for its first read, count or
         // window to run as far as it reaches, so each window of the match is
-        // a slice of its read, in the plan's order; else the run's ids answer.
+        // a slice of its read, in the plan's order, and for a lookup to check
+        // only the rows it finds where that costs less than checking the run;
+        // else the run's ids answer.
         if matches!(
             &resolved,
             Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(_)))
