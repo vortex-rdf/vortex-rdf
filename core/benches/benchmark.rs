@@ -1218,6 +1218,48 @@ fn probe_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) 
     });
 }
 
+/// The tree's store of `residency` beside `(? sub ?)`'s probe, its 19,999
+/// rows kept to the range of parents `n00000` to `n00007`, their 40
+/// children: a nested loop's consecutive parents, which the run of `sub` in
+/// `index:ref-p` lists as the range's slice of `index:ref-o` (two searches
+/// and 40 rows) rather than testing its every row. A bench cannot see the
+/// path it times: the core tests `the_listed_range_benches_list` and
+/// `the_listed_range_view_bench_lists` hold that this probe and its view
+/// list.
+fn listed_range_probe(residency: DictResidency) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let store = rt().block_on(residency.open(&tree_file()));
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let mut codes = Vec::new();
+        for name in ["sub", "n00000", "n00008"] {
+            let spelling = format!("<{}>", tree_iri(name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a tree term's code"),
+            );
+        }
+        let probe = Probe::from(CodePattern::new(None, Some(codes[0]), None, None))
+            .keep(QuadColumn::O, Keep::range(codes[1]..codes[2]));
+        let kept = store.count_probe(&probe).await.expect("the kept children");
+        assert_eq!(kept, 40, "five children of each of eight parents");
+        probe
+    });
+    (store, probe)
+}
+
+/// `COUNT` of a range keep a reference run lists as its slice
+/// ([`listed_range_probe`]), through `count_probe`.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_range_listed_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_range_probe(*residency);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
 /// The tree's store of `residency` beside the predicate `sub` and the keep
 /// of [`listed_keep_probe`]'s 40 children: the by-reference view `(? sub ?)`
 /// a nested loop's parents keep, whose keep waits with none of its run's
@@ -1271,6 +1313,30 @@ fn view_keep_listed_window(bencher: divan::Bencher, residency: &DictResidency) {
             let window = kept.window(0, 64).await.expect("window");
             let columns = window.code_columns_gathered().await.expect("gather");
             black_box(columns[0].len())
+        })
+    });
+}
+
+/// `COUNT` of the by-reference view `(? sub ?)` kept to
+/// [`listed_range_probe`]'s range: `match_pattern`, `keep` on the object and
+/// `size`, run afresh each iteration, the keep waiting with none of its
+/// run's 19,999 ids read and the count listing the range's slice from
+/// `index:ref-o`, as the probe's does.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_range_listed_count(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = listed_range_probe(*residency);
+    let keep = probe.keeps[0].1.clone();
+    let sub = tree_iri("sub");
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&sub), None, None)
+                .await
+                .expect("match sub")
+                .keep(QuadColumn::O, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
         })
     });
 }
@@ -1387,6 +1453,40 @@ fn probe_keep_other_order_count(bencher: divan::Bencher, residency: &DictResiden
     let (store, hub, keep) = other_order_keep(*residency, Index::ByCopy);
     let probe =
         Probe::from(CodePattern::new(Some(hub), None, None, None)).keep(QuadColumn::O, keep);
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
+/// `COUNT` of `<hub03> ? ? ?` kept to the range of its eight consecutive
+/// objects `o0000` to `o0007`, through `count_probe`, by copy: the hub's
+/// 8,000-row run in the base, whose range `index:ospg` lists by its codes,
+/// each code's run narrowed to the hub (16 rows), rather than as its slice
+/// of every hub's 256 rows, or the run testing its every row. A bench
+/// cannot see the path it times: the core test
+/// `the_other_order_benches_list` holds that this probe lists so.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_range_other_order_count(bencher: divan::Bencher, residency: &DictResidency) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let (store, hub, _) = other_order_keep(*residency, Index::ByCopy);
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let mut codes = Vec::new();
+        for name in ["o0000", "o0008"] {
+            let spelling = format!("<{}>", hub_iri(name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a hub term's code"),
+            );
+        }
+        let probe = Probe::from(CodePattern::new(Some(hub), None, None, None))
+            .keep(QuadColumn::O, Keep::range(codes[0]..codes[1]));
+        let kept = store.count_probe(&probe).await.expect("the kept rows");
+        assert_eq!(kept, 16, "the hub's two rows of each of eight objects");
+        probe
+    });
     bencher.bench(|| {
         rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
     });

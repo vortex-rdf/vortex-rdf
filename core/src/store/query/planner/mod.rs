@@ -144,13 +144,14 @@ pub(crate) enum Question {
     /// reads points, `Pass` passes.
     #[cfg(feature = "file-io")]
     FilePoints { selected: usize },
-    /// Whether a set of `codes` codes on `p` or `o` of a located run of
-    /// `rows` rows, a slot the run neither binds nor sorts, is listed from
-    /// its codes' own runs in that slot's own index (a copy whose key leads
-    /// with it, else its reference index) rather than tested over the run,
-    /// for a window reaching `reach` of the run's matches (`usize::MAX`: all
-    /// of them) whose test reads `first` rows at least
-    /// (`query/located/listed.rs`): asked before the first search, and after
+    /// Whether a set or range on `p` or `o` of a located run of `rows` rows,
+    /// a slot the run neither binds nor sorts, is listed from its codes' own
+    /// runs in that slot's own index (a copy whose key leads with it, else
+    /// its reference index) rather than tested over the run, for a window
+    /// reaching `reach` of the run's matches (`usize::MAX`: all of them)
+    /// whose test reads `first` rows at least (`query/located/listed.rs`):
+    /// `codes` counts the codes the listing searches, a set's, a range's or
+    /// 2 for a range's one slice. Asked before the first search, and after
     /// each with the first `searched` codes' runs having listed `listed`
     /// rows, which past a checked run's `gap_rows` end the listing. `Lookup`
     /// lists, `Pass` tests. Priced by [`listing_pays`].
@@ -164,24 +165,26 @@ pub(crate) enum Question {
         gap_rows: u64,
     },
     /// Whether a window that a [`Listing`](Self::Listing) left to test a
-    /// set of `codes` codes on a reference run, having tested the first
-    /// `tested` of its `rows` rows, lists the rest of them now
-    /// (`query/located/listed.rs`): the codes' searches while they are not
-    /// yet searched (`listed`: `None`), then the listing of the rows they
-    /// list. `Lookup` relists, `Pass` keeps testing. Priced by
-    /// [`relisting_pays`].
+    /// set or range on a reference run, its listing searching `codes` codes
+    /// (2 for a range's slice), having tested the first `tested` of its
+    /// `rows` rows, lists the rest of them now (`query/located/listed.rs`):
+    /// the codes' searches while they are not yet searched (`listed`:
+    /// `None`), then the listing of the rows they list. `Lookup` relists,
+    /// `Pass` keeps testing. Priced by [`relisting_pays`].
     Relisting {
         codes: usize,
         listed: Option<u64>,
         tested: u64,
         rows: u64,
     },
-    /// Whether a set of `codes` codes on `p` or `o` is listed for a view
-    /// from its codes' own runs in that slot's own index rather than tested
-    /// over the view's `rows` rows (`query/located/listed.rs`), by a served
-    /// pass where `served`: asked before the first search, and after each
-    /// with the `searched` codes' runs listing `listed` rows between them.
-    /// `Lookup` lists, `Pass` passes. Priced by [`view_listing_pays`].
+    /// Whether a set or range on `p` or `o` is listed for a view from its
+    /// codes' own runs in that slot's own index rather than tested over the
+    /// view's `rows` rows (`query/located/listed.rs`), by a served pass where
+    /// `served`: `codes` counts the codes the listing searches, a set's, a
+    /// range's or 2 for a range's one slice. Asked before the first search,
+    /// and after each with the `searched` codes' runs listing `listed` rows
+    /// between them. `Lookup` lists, `Pass` passes. Priced by
+    /// [`view_listing_pays`].
     ViewListing {
         codes: usize,
         searched: usize,
@@ -418,9 +421,9 @@ fn set_is_located(codes: usize, rows: usize) -> bool {
     codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
 }
 
-// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+// ── A reference run's set or range, listed (`query/located/listed.rs`) ──
 
-/// Whether listing a set keep's `codes` codes, whose runs list `listed`
+/// Whether listing a keep's `codes` codes, whose runs list `listed`
 /// rows between them, costs less than the run's test of the `tested` rows
 /// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
 /// row listed, or what a test forced on this thread). Over 604 reads
@@ -442,7 +445,7 @@ fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
         < tested
 }
 
-/// Whether listing a set of `codes` codes on a located run of `rows` rows
+/// Whether listing a keep of `codes` codes on a located run of `rows` rows
 /// costs less than the run's test for a window reaching `reach` of its
 /// matches (`usize::MAX`: all of them), its first `searched` codes' runs
 /// having listed `listed` rows ([`listing_costs_less`]): weighed before the
@@ -472,7 +475,7 @@ fn listing_pays(
     listing_costs_less(codes, listed, tested.max(first).min(rows))
 }
 
-/// Whether a window that [`listing_pays`] left to test a set of `codes`
+/// Whether a window that [`listing_pays`] left to test a keep of `codes`
 /// codes on a reference run, having read the first `tested` of the run's
 /// `rows` rows without filling, takes its next step to list the rest of
 /// them instead: while the codes are not yet searched (`listed`: `None`),
@@ -480,7 +483,7 @@ fn listing_pays(
 /// they have shown the rows their runs list, the listing, once the test has
 /// cost more than all of it. Either step is taken only while it costs less
 /// than the rest of the run's test. That estimate takes the rows the codes
-/// list as all in the run, so a set the run rarely holds would have the
+/// list as all in the run, so a keep the run rarely holds would have the
 /// window read the whole run; this way a window costs about twice the
 /// cheaper of its test and the listing at most, and the rows of the block
 /// it reads past a step.
@@ -494,9 +497,9 @@ fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> 
     }
 }
 
-// ── A view's set, listed (`query/located/listed.rs`) ────────────────────
+// ── A view's set or range, listed (`query/located/listed.rs`) ───────────
 
-/// Whether listing a set keep's `codes` codes for a view, the runs of the
+/// Whether listing a keep's `codes` codes for a view, the runs of the
 /// first `searched` listing `listed` rows between them, costs no more than
 /// a pass over the view's `rows` rows, its fixed cost included: a served
 /// pass's ([`PASS_FIXED_ROWS`]) where `served`, else an unserved one's

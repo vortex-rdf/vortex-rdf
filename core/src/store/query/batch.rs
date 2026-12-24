@@ -355,8 +355,8 @@ impl VortexRdfStore {
     /// reads below answer a probe from a located run instead, where one
     /// answers). A keep on `p`, `o` or `g` of a run whose ids the match
     /// left unread waits, as [`keep`](Self::keep) leaves it, for the view's
-    /// read to run it on the pattern's located run, which lists a set there
-    /// and walks only to a window's last row.
+    /// read to run it on the pattern's located run, which lists a set or
+    /// range there and walks only to a window's last row.
     pub async fn run_probe(&self, probe: &Probe) -> Result<Self> {
         self.matched_probe(probe, false).await
     }

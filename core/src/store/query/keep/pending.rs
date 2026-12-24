@@ -17,7 +17,7 @@
 //! waiting keep. A by-reference view's keeps run on the located run of its
 //! pattern, none of its ids read, where that costs less than the pass over
 //! them: a window or capped count walks it only as far as it reaches, and a
-//! read of every row takes it where it lists a set or tests nothing at its
+//! read of every row takes it where it lists a keep or tests nothing at its
 //! rows by row id. A small file run whose ids the point reads read passes
 //! over them where its run would test every keep at every row
 //! (`reference.rs`).
@@ -365,7 +365,7 @@ impl VortexRdfStore {
     /// This view's waiting keeps run over its every row, in order: the view
     /// they leave, with no keep waiting, in base order or, served, in its
     /// index's order. A by-reference view's run on the located run of its
-    /// pattern where that run lists a set or tests nothing at its rows by
+    /// pattern where that run lists a keep or tests nothing at its rows by
     /// row id ([`pattern_kept`](Self::pattern_kept)), none of its ids read.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
         let Some(pending) = &self.pending_keeps else {

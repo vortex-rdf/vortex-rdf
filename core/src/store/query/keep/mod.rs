@@ -43,7 +43,7 @@
 //! by-reference view's keep on `p`, `o` or `g` that no point reads answer
 //! waits too, and its reads run on its pattern's located run in place of
 //! the pass over the run's ids where that costs less: a window or capped
-//! count walks it, and a read of every row takes it where it lists a set
+//! count walks it, and a read of every row takes it where it lists a keep
 //! or tests nothing at its rows by row id. A small file run whose ids the
 //! point reads read passes over them where its run would test every keep
 //! at every row (`reference.rs`).
@@ -132,10 +132,10 @@ impl VortexRdfStore {
     /// admits are runs of that column, found in the mapped leaf metadata and
     /// intersected with the view's rows, so nothing is read and a pending
     /// filter stays pending (a set of more than one code per sixteen rows of
-    /// the view streams instead). In memory and on file alike, a set on `p`
+    /// the view streams instead). In memory and on file alike, a keep on `p`
     /// or `o` that neither a search nor a location answers is listed from
     /// that slot's own index (`query/keep/listed.rs`) where its codes and the
-    /// rows they list between them cost less than the pass: each code's run
+    /// rows they list between them cost less than the pass: each run it lists
     /// cut to the view's first to last row, the runs merged by row id and
     /// intersected with the view's rows, a pending compare or filter left
     /// pending over them. Any other keep on file is one pass over the splits
@@ -168,7 +168,7 @@ impl VortexRdfStore {
     /// again for every window, or else waits, its reads passing over the ids
     /// read where the run would test every keep at every row. A read of every
     /// row runs the waiting keeps on the pattern's located run, as a probe's
-    /// keeps run, where that run lists a set on the other reference slot from
+    /// keeps run, where the run lists a keep on the other reference slot from
     /// that slot's own index (its codes and rows costing less than the run's
     /// test) or tests nothing at its rows by row id (a keep on a slot the
     /// pattern binds decided by its code, and no bound slot checked by row
@@ -376,13 +376,13 @@ impl VortexRdfStore {
 
     /// The keep of this view where no pass over its rows answers it: a
     /// served view's pinned code, a search of its run, or, `first` (no keep
-    /// a pass answers before it), a set on `p` or `o` behind its run's key
+    /// a pass answers before it), a keep on `p` or `o` behind its run's key
     /// listed from that slot's own index or its subjects located in the
     /// base, a search and a location stopping at `reach` kept rows where
     /// they find them in order
     /// ([`served_keep_without_pass`](Self::served_keep_without_pass)); an
     /// unserved view's searched or located in the sorted base, or on file
-    /// read point by point at a small selection, else a set on `p` or `o`
+    /// read point by point at a small selection, else a keep on `p` or `o`
     /// listed from that slot's own index
     /// ([`listed_keep`](Self::listed_keep)), every kept row found. `None`
     /// where only a pass answers it.
