@@ -141,11 +141,14 @@ impl ColumnChunks {
             assert!(last.end <= self.row_count, "run {last:?} out of bounds");
         }
         let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
-        let mut values = vec![0; len];
+        let mut values = Vec::with_capacity(len);
         let (mut i, mut at) = (0, 0);
         // The first row still to read: a run's start, or a leaf's where the
         // run goes on into it.
         let mut from = runs.first().map_or(0, |run| run.start);
+        // The output grows a read at a time, each piece zeroed just before
+        // its read: zeroes written long before leave the cache, and the read
+        // misses on every line again.
         while i < runs.len() {
             debug_assert!(!runs[i].is_empty(), "an empty run");
             let idx = self.leaf_holding(from);
@@ -156,6 +159,7 @@ impl ColumnChunks {
             while i < runs.len() && from < leaf.end() {
                 let to = runs[i].end.min(leaf.end());
                 let rows = (to - from) as usize;
+                values.resize(at + rows, 0);
                 // The local row is below the leaf's row count, which its
                 // fetch checked fits a `usize`.
                 probe.probe().read_into(
