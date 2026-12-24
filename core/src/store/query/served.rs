@@ -8,9 +8,9 @@
 //! in base order (`served/keep.rs`, through `query/keep/subjects.rs`).
 //! Each is written once over [`Served`], the view's plan beside its base: the
 //! one place a narrowing reads through a backend (the view's rows, the
-//! index's columns at them) and builds the narrowed view. A file view's
-//! [`Served`], and the window and partitions that await its plan's reads,
-//! are in `file`.
+//! index's columns at them) and builds the narrowed view. What serves a
+//! file view ([`Served::file`]), and the window and partitions that await
+//! its plan's reads, are in `file`.
 
 #[cfg(feature = "file-io")]
 mod file;
@@ -442,8 +442,9 @@ impl VortexRdfStore {
     /// first need) or kept rows, their ids kept unsorted
     /// ([`LazyRowIds::from_unsorted_ids`]). A window that holds no row
     /// (`None`) selects none, with no plan.
-    // Inlined into both shells, so the in-memory one builds its view in
-    // place: the hottest narrowing, on views of a few rows.
+    // Inlined into both shells (the file one is in `file`), so the
+    // in-memory one builds its view in place: the hottest narrowing, on
+    // views of a few rows.
     #[inline(always)]
     fn served_window_of(&self, served: &Served<'_>, rows: Option<ServedSpan>) -> Result<Self> {
         let quads = match rows {

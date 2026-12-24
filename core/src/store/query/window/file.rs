@@ -50,9 +50,9 @@ impl VortexRdfStore {
     /// filter (only the codes its equalities pin, for the reads by id). With
     /// fewer it cuts no row: the view keeps its filter with the masks kept
     /// for its reads ([`FileFilter::Kept`]) where the masks are smaller than
-    /// the matches' ids ([`SplitMasks::smaller_than_ids`]) and the filter is
-    /// one the reads by id check ([`read_plan::point_readable`]), else holds
-    /// those ids the same way.
+    /// the matches' ids ([`file_filter::SplitMasks::smaller_than_ids`]) and
+    /// the filter is one the reads by id check
+    /// ([`read_plan::point_readable`]), else holds those ids the same way.
     pub(super) async fn filter_window(&self, limit: usize) -> Result<Option<Self>> {
         let (Some(base), ViewSelection::Exact(selection)) =
             (self.quads.file(), &self.quads.selection)

@@ -1,10 +1,10 @@
 //! A view's data: [`QuadsSource`] (the base, in memory or in a file as its
 //! [`Backend`], with the [`ViewSelection`] that picks the rows a view
 //! exposes) and `selection` (the selection types). A derived view is
-//! built from its parent's source through the constructors here
-//! ([`QuadsSource::in_memory_with`], [`QuadsSource::with_selection`], …),
-//! never field by field. A file base, the filter its reads evaluate and the
-//! source methods only a file has are in `file`.
+//! built from its parent's source through the constructors here and in
+//! `file` ([`QuadsSource::in_memory_with`], [`QuadsSource::with_selection`],
+//! …), never field by field. A file base, the filter its reads evaluate and
+//! the source methods only a file has are in `file`.
 
 #[cfg(feature = "file-io")]
 mod file;

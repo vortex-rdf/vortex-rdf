@@ -1566,7 +1566,8 @@ so they compose with `match_pattern` in either order and read through the
 same paths (`size`, `code_columns_gathered`, `quads`). `keep` lives in
 [`core/src/store/query/keep/`](../core/src/store/query/keep/mod.rs) (its
 in-memory and file backends in `memory/` and `file.rs`), `window` in
-[`core/src/store/query/window.rs`](../core/src/store/query/window.rs),
+[`core/src/store/query/window.rs`](../core/src/store/query/window.rs) (what
+it reads of a file view's filter in `window/file.rs`),
 `size_capped` and `exists` with the other counts in
 [`core/src/store/read/count.rs`](../core/src/store/read/count.rs); the
 batch form in [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs).
@@ -2132,7 +2133,7 @@ switches to a listing the keep passed up.
 | What a keep admits (`Keep`) and the per-row test it compiles to (`KeepTest`) | [`core/src/store/query/keep/codes.rs`](../core/src/store/query/keep/codes.rs) |
 | `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory/mod.rs`](../core/src/store/query/keep/memory/mod.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
 | A set listed from its slot's own index: the listing (`Listing`), a run's and a view's | [`core/src/store/query/located/listed.rs`](../core/src/store/query/located/listed.rs), [`listed/listing.rs`](../core/src/store/query/located/listed/listing.rs), [`keep/listed.rs`](../core/src/store/query/keep/listed.rs) |
-| `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs) |
+| `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs), [`window/file.rs`](../core/src/store/query/window/file.rs) |
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
 | `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
@@ -2145,5 +2146,5 @@ switches to a listing the keep passed up.
 | `CodeGroups` (`build`, `count`, `join`): the right key column grouped by code once and probed by any number of left slices | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | `CodeGroups::for_join`, `costly_to_group`: a one-shot join's right rows grouped by a much smaller left column's codes when grouping them by their own would be costly (a table wider than 65,536 slots, or a map of mostly distinct codes) | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
 | `CodeGroups::gather`: the joined columns filled as the pairs are found, with no pair index columns built | [`core/src/columns/join.rs`](../core/src/columns/join.rs) |
-| View state (`QuadsSource`, its accessors, view constructors and `located_window`) | [`core/src/store/view/mod.rs`](../core/src/store/view/mod.rs) |
+| View state (`QuadsSource`, its accessors, view constructors and `located_window`), a file base and its filter (`FileBase`, `FileFilter`) | [`core/src/store/view/mod.rs`](../core/src/store/view/mod.rs), [`file.rs`](../core/src/store/view/file.rs) |
 | Read paths consuming the view | [`core/src/store/read/quads.rs`](../core/src/store/read/quads.rs), [`quads/file.rs`](../core/src/store/read/quads/file.rs), [`core/src/store/read/rows.rs`](../core/src/store/read/rows.rs), [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
