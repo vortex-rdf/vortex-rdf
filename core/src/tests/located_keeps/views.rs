@@ -1,10 +1,10 @@
 //! A by-reference view's keeps read through the located run of its pattern,
-//! as a probe's are: a keep on `p`, `o` or `g` of the view waits, its run's
+//! as a probe's are: a keep on a slot the pattern binds is decided by the
+//! bound code when called; one on another of `p`, `o` or `g` waits, its run's
 //! ids unread, but on a file run few enough rows to read point by point; a
-//! read of every row lists a set on the other reference slot from that
-//! slot's own index, decides a keep on a slot the pattern binds by its code,
-//! and keeps the pass over the run's ids where the run would test a keep at
-//! every row.
+//! read of every row lists a set on the other reference slot from that slot's
+//! own index and keeps the pass over the run's ids where the run would test a
+//! keep at every row.
 
 use super::*;
 
