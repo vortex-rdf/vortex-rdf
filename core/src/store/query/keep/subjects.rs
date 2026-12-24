@@ -88,7 +88,7 @@ impl VortexRdfStore {
         };
         let ViewSelection::Pending {
             ids,
-            matches: Some(pattern),
+            matches: Some(named),
         } = &self.quads.selection
         else {
             return Ok(None);
@@ -106,7 +106,7 @@ impl VortexRdfStore {
         if !decide(locate).is_lookup() {
             return Ok(None);
         }
-        let pattern = pattern.as_pattern();
+        let pattern = named.pattern.as_pattern();
         if pattern.subject.is_some() {
             return Ok(None);
         }

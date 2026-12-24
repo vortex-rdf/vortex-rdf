@@ -52,13 +52,13 @@ impl VortexRdfStore {
             return None;
         }
         let ViewSelection::Pending {
-            matches: Some(pattern),
+            matches: Some(named),
             ..
         } = &self.quads.selection
         else {
             return None;
         };
-        let pattern: &OwnedQuadPattern = pattern;
+        let pattern = &named.pattern;
         pattern.as_pattern().subject.is_none().then_some(pattern)
     }
 

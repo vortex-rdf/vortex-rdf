@@ -369,10 +369,10 @@ async fn a_whole_read_the_run_does_not_list_passes_before_its_test() {
     }
 }
 
-/// A keep on the predicate the view's pattern binds is decided on the run
-/// by the bound code, as a probe's is: `sub` keeps the run's 19,999 rows,
-/// read through it, and `label` none, neither testing a row nor reading
-/// the view's ids.
+/// A keep on the predicate the view's pattern binds is decided by the bound
+/// code when called, as a probe's is on its run: `sub` keeps the view
+/// whole, its 19,999 rows, and `label` empties it, neither locating the
+/// run, testing a row nor reading the view's ids.
 #[tokio::test]
 async fn a_keep_on_a_by_reference_views_predicate_is_decided_by_its_code() {
     if !locate_enabled() {
@@ -381,30 +381,30 @@ async fn a_keep_on_a_by_reference_views_predicate_is_decided_by_its_code() {
     let quads = tree_quads(20_000);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    let located = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::PendingKeepsLocated(_)));
     for (residency, store) in &stores {
         let (view, sub) = sub_view(store, residency).await;
         let label = code_of(store, "<http://example.org/label>").await;
         let rec = Recorder::start();
         let kept = view.keep(QuadColumn::P, &Keep::set([sub])).await.unwrap();
         assert_eq!(kept.size().await.unwrap(), 19_999, "{residency}: sub");
-        assert!(
-            rec.count(&Event::LocatedKeepPinned) >= 1,
+        assert_eq!(
+            rec.count(&Event::KeepSettled { none: false }),
+            1,
             "{residency}: sub decided by the code"
         );
-        assert_eq!(
-            rec.count(&Event::PendingKeepsLocated(19_999)),
-            1,
-            "{residency}: the run read whole"
-        );
+        assert_eq!(located(&rec), 0, "{residency}: sub locates no run");
         assert_eq!(ids_read(&rec), 0, "{residency}: sub reads no id");
         drop(rec);
         let rec = Recorder::start();
         let kept = view.keep(QuadColumn::P, &Keep::set([label])).await.unwrap();
         assert_eq!(kept.size().await.unwrap(), 0, "{residency}: label");
-        assert!(
-            rec.count(&Event::LocatedKeepPinned) >= 1,
+        assert_eq!(
+            rec.count(&Event::KeepSettled { none: true }),
+            1,
             "{residency}: label decided by the code"
         );
+        assert_eq!(located(&rec), 0, "{residency}: label locates no run");
         assert_eq!(ids_read(&rec), 0, "{residency}: label reads no id");
     }
 }
