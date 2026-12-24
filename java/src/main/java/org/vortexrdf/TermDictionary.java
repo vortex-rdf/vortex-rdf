@@ -39,19 +39,23 @@ public final class TermDictionary {
 	 */
 	public long encode(String term) {
 		Objects.requireNonNull(term, "term");
-		byte[] utf8 = utf8(term);
+		byte[] utf8 = hasUtf8(term) ? term.getBytes(StandardCharsets.UTF_8) : null;
 		return store.callLong(h -> utf8 == null ? VortexRdfStore.ABSENT : Native.encode(h, utf8));
 	}
 
-	/** A term's UTF-8; null for one with an unpaired surrogate, which has none and which getBytes writes as a '?'. */
-	private static byte[] utf8(String term) {
-		for (int i = 0, point; i < term.length(); i += Character.charCount(point)) {
-			point = term.codePointAt(i);
+	/**
+	 * {@return whether a text has a UTF-8 form} One with an unpaired surrogate has none, so no store holds such a term,
+	 * and it must not cross: both {@code getBytes} and JNI's strings put other characters in the surrogate's place,
+	 * which spell another term.
+	 */
+	static boolean hasUtf8(String text) {
+		for (int i = 0, point; i < text.length(); i += Character.charCount(point)) {
+			point = text.codePointAt(i);
 			if (point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE) {
-				return null;
+				return false;
 			}
 		}
-		return term.getBytes(StandardCharsets.UTF_8);
+		return true;
 	}
 
 	/**
@@ -140,6 +144,9 @@ public final class TermDictionary {
 		boolean[] asStr = new boolean[members.length];
 		for (int i = 0; i < members.length; i++) {
 			TermPredicate member = Objects.requireNonNull(members[i], "predicates holds a null");
+			if (!hasUtf8(member.arg())) {
+				throw new IllegalArgumentException("the argument of " + member.kind() + " has an unpaired surrogate");
+			}
 			texts[4 * i] = member.kind();
 			texts[4 * i + 1] = member.arg();
 			texts[4 * i + 2] = member.flags();

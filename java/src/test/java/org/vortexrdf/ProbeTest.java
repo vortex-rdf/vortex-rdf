@@ -2,6 +2,7 @@ package org.vortexrdf;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -163,6 +164,51 @@ class ProbeTest {
 			String literal = VortexRdfStoreTest.quads.stream().filter(q -> q[2].startsWith("\"")).findFirst().get()[2];
 			assertEquals(0, store.count(Probe.ofCodes(dict.encode(literal), -1, -1, -1)));
 			assertEquals(0, store.count(Probe.ofCodes(-1, -1, dict.size() + 5, -1)));
+		}
+	}
+
+	/**
+	 * No store holds half a surrogate pair, which UTF-8 cannot spell, so a probe that binds one matches nothing in any
+	 * read, as {@link TermDictionary#encode} finds no code for it: what is put in its place would match another term.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = { "dictionary", "copy", "reference", "default", "typed" })
+	void aTermWithAnUnpairedSurrogateMatchesNothing(String name) {
+		String lost = "\uFFFD\uFFFD\uFFFD";
+		String stored = VortexRdfStoreTest.quads.stream().map(q -> q[2]).filter(o -> o.contains(lost)).findFirst().get();
+		Probe whole = Probe.of(null, null, stored, null);
+		for (boolean inMemory : new boolean[] { false, true }) {
+			try (VortexRdfStore store = VortexRdfStoreTest.open(name, inMemory)) {
+				long rows = store.count(whole);
+				assertTrue(rows > 0, "the store holds the term the binding would put in its place");
+				for (String half : new String[] { "\uD83D", "\uDE00" }) {
+					String literal = stored.replace(lost, half);
+					String iri = "<http://example.org/" + half + ">";
+					for (Probe probe : List.of(Probe.of(null, null, literal, null), Probe.of(iri, null, null, null),
+							Probe.of(iri, null, literal, null), Probe.of(null, null, literal, null).offset(1).limit(5),
+							Probe.of(null, null, null, null).with(Position.OBJECT, literal))) {
+						String tag = name + " inMemory=" + inMemory + " " + probe;
+						assertEquals(0, store.count(probe), tag + " count");
+						assertArrayEquals(new long[] { rows, 0, rows }, store.countMany(List.of(whole, probe, whole)),
+								tag + " countMany");
+						assertEquals(0L, store.viewStatistics(probe).rows().exact(), tag + " viewStatistics");
+						assertTrue(store.quads(probe).isEmpty(), tag + " quads");
+						try (QuadIterator quads = store.iterateQuads(probe)) {
+							assertFalse(quads.hasNext(), tag + " iterateQuads");
+						}
+						if (store.dictionary().isPresent()) {
+							assertEquals(0, store.matchCodes(probe, rowBuffer(), ROWS), tag + " matchCodes");
+							try (CodeChunks chunks = store.matchCodeChunks(probe)) {
+								assertEquals(0, chunks.next(rowBuffer(), ROWS), tag + " matchCodeChunks");
+							}
+						}
+						// It is still the probe it was built as, and a malformed term beside it is still refused.
+						assertTrue(probe.toString().contains(half), tag);
+						assertThrows(IllegalArgumentException.class,
+								() -> store.count(probe.with(Position.PREDICATE, "not a term")), tag);
+					}
+				}
+			}
 		}
 	}
 

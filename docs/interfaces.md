@@ -16,11 +16,23 @@ tests pin each interface
 | What the engine needs | What it calls |
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L76), [`code_chunks`](../core/src/store/read/chunks.rs#L113) |
-| Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L197), [`index_components`](../core/src/store/read/metadata.rs#L297), [`partitions`](../core/src/store/query/partitions.rs#L29) |
+| Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L197), [`index_components`](../core/src/store/read/metadata.rs#L310), [`partitions`](../core/src/store/query/partitions.rs#L29) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
 | When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L184), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L270) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L82) ([§6](#6-a-store-file-through-vortexs-reader)) |
+| The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L98) |
+
+An engine names the Vortex types in these calls (a row chunk's `ArrayRef`,
+a code column's `Buffer<TermCode>`, the `ByteBuffer` a store opens from, the
+`VortexError` inside `VortexRdfError::Vortex`, the `VortexSession`, the
+`VortexWrite` a store file is written to) through core's re-export of
+Vortex's facade crate, such as `vortex_rdf_core::vortex::buffer::Buffer`,
+and reaches vortex's own reader ([§6](#6-a-store-file-through-vortexs-reader))
+and its Arrow export (**To Arrow** in [§1](#1-rows-as-columns-without-arrow))
+the same way, as `vortex::file` and `vortex::arrow`. They are always the
+Vortex version core is built on, and the engine needs no Vortex dependency
+of its own to move in step with core's.
 
 ---
 
@@ -113,18 +125,22 @@ term reads on `probe_rows` (Java's `quads`, Python's `get_quads` and
 `match_columns`, JS's `getQuads`), the same rows read whole, which takes a
 short match faster than chunks do.
 
-**To Arrow.** vortex converts a chunk through its own session:
-`vortex_session().arrow().execute_arrow(chunk, None, &mut ctx)` (the
-`ArrowSessionExt` of `vortex-arrow`) yields an Arrow `StructArray` whose
+**To Arrow.** vortex converts a chunk through its own session: with
+`let mut ctx = vortex_session().create_execution_ctx()` (the
+`VortexSessionExecute` of `vortex::array`), `chunk.execute_arrow(None, &mut ctx)`
+(the `ExecuteArrowExt` of `vortex::arrow`) yields an Arrow `StructArray` whose
 code columns are `UInt64` (a canonical column converts without a copy) and
-whose `utf8` columns are `Utf8View`; `to_arrow_schema(chunk.dtype())`
-gives the matching schema, and `RecordBatch::from(struct_array)` the batch.
+whose `utf8` columns are `Utf8View`;
+`vortex_session().arrow().to_arrow_schema(chunk.dtype())` (its
+`ArrowSessionExt`) gives the matching schema, and
+`RecordBatch::from(struct_array)` the batch.
 An engine also builds two encodings *from* codes:
 
 - **Codes as ids.** `Int64` is the zero-copy id form: a `code_chunks`
   buffer reinterprets as an Arrow `Int64` column without a copy
   (`into_byte_buffer().into_arrow_buffer()`, from vortex-buffer's `arrow`
-  feature, as a `ScalarBuffer<i64>`), bit-identical to the codes below
+  feature, which core turns on, as a `ScalarBuffer<i64>`), bit-identical
+  to the codes below
   2^63. `Int32` ids cost a narrowing copy, valid only while the dictionary
   holds at most `i32::MAX` terms: neither the format nor the out-of-core
   build caps a dictionary's terms (the in-memory build does), so an engine
@@ -179,7 +195,7 @@ would need a scan is a bound, a code range that would need a read is
 |---|---|
 | `rows: RowCountHint` | `exact` when the count is known without reading: every in-memory view without a compare or graph check still to run, and every file view without a pending filter except one whose index run is unread and of unknown width, neither with keeps waiting on it; a match no index answers binding only a predicate the store has counts of, over every row, its graph free or every base quad's, whatever it has still to run, which those counts count; a filter a window has evaluated, finding it cuts no row, counts as none. Otherwise `upper_bound` only: the rows a pending filter, compare, graph check or waiting keep has yet to test, or an unread index run's width, or the base's rows when that width is unknown; for a view whose match bound a predicate the store has counts of, at most that predicate's quads. |
 | `sort_order` | The order every read of the view follows (`quads`, `row_chunks`, `code_chunks`, the exports), when it is a known sort. `Some(Posg)` for a view the `index:posg` copy serves with the object unbound (`?p??`, and `?p?g` on file or with its graph checked inside an in-memory run) and for its windows, keeps, partitions and chained matches, but a subject set kept of its whole run with no keep waiting before it, which is located in the base; `Some(Spog)` for any other view over a globally sorted base (every base this crate writes), that keep among them, a served one's index order being base order within its bound terms. `None` otherwise. |
-| `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: a subject run's first and last code (in memory, over a contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). A `keep` on the column is settled by them, as by a pinned code, before anything else ([matching §15.1](./matching.md#151-keep--a-code-set-or-range-per-column)), so a caller need not drop a keep they cover. |
+| `code_bounds[4]` | Per column, the inclusive `TermCode` range the view's base rows lie in when it is free to know: the single code of each column an unserved view's named pattern binds, which its match resolved (a run left pending, at least 1,024 rows wide, as by-reference `?p??` leaves); a subject run's first and last code (in memory, over a contiguous run of a sorted base); the single code of each column a file view's pushed-down filter binds by equality, while the view still carries the filter (pending, or evaluated by a window that kept its masks). A `keep` on the column is settled by them, as by a pinned code, before anything else ([matching §15.1](./matching.md#151-keep--a-code-set-or-range-per-column)), so a caller need not drop a keep they cover. |
 | `distinct_counts[4]` | Per column, a `DistinctCountHint` (`exact`, or an `upper_bound` only, as `rows`) of the distinct values the view's rows hold, when it is free to know. Known for `s` and `o` of a view whose match bound a predicate the store has counts of — every Dictionary-layout build, and a file that carries them ([file-format.md §3.2](file-format.md#32-the-predicate-counts)) — and of its windows, keeps, partitions and chained matches: the predicate's distinct subjects and objects, `exact` when `rows` is exact and counts every quad with the predicate, else an `upper_bound`, the lesser of those and of `rows`' bound. `None` for `p` and `g`, and for every column of any other view. |
 | `selection` | `All`, one `Range`, explicit `Ids`, or a `PendingIndexRun` an index resolved but never materialized. A view whose filter or compare is pending, or whose keeps wait, reads as the rows it tests. |
 | `served_component` | The index child that answered the match, if any (`index:posg`, …): every read of the view, and of its windows, keeps, partitions and chained matches, follows that child's order. A subject set kept of the view's whole run and located in the base is a view on the base, with none. |

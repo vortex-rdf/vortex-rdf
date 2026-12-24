@@ -29,7 +29,7 @@ vortex-array = { version = "0.99.0" }
 vortex-btrblocks = "0.99.0"
 vortex-error = "0.99.0"
 vortex-fastlanes = "0.99.0"
-vortex-io = "0.99.0"
+vortex-io = { version = "0.99.0", default-features = false }
 vortex-sequence = "0.99.0"
 vortex-sparse = "0.99.0"
 vortex-pco = "0.99.0"
@@ -40,9 +40,9 @@ vortex-expr = "0.99.0"
 vortex-functions = "0.99.0"
 vortex-aggregates = "0.99.0"
 vortex-mask = "0.99.0"
-vortex-file = { version = "0.99.0" }
+vortex-file = { version = "0.99.0", default-features = false, features = ["wasm-bindgen"] }
 vortex-scan = "0.99.0"
-vortex-layout = "0.99.0"
+vortex-layout = { version = "0.99.0", default-features = false, features = ["wasm-bindgen"] }
 vortex-buffer = "0.99.0"
 fastlanes = "0.8"
 self_cell = "1.2"
