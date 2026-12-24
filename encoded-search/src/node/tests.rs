@@ -1,3 +1,4 @@
+use super::search::clamp_to_len;
 use super::*;
 
 fn seq(base: u64, multiplier: u64, len: usize) -> Node<'static> {
