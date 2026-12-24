@@ -175,6 +175,15 @@ pub(crate) enum Question {
     /// streams. Priced by [`set_is_located`].
     #[cfg(feature = "file-io")]
     FileLocate { codes: usize, rows: usize },
+    /// Whether a keep on the column that orders a run of `rows` rows of a
+    /// file sorted by `(s, p, o, g)`, every earlier column constant over the
+    /// run, is searched in that run rather than read point by point or
+    /// passed (`query/keep/file.rs`): a set of `codes` codes, or a range
+    /// (`None`), which is always searched. `Lookup` searches, `Pass`
+    /// declines. Priced by [`set_is_located`], as a subject set's location
+    /// is: each code is a bounded search through the column's chunk probes.
+    #[cfg(feature = "file-io")]
+    FileSearch { codes: Option<usize>, rows: usize },
     /// Whether a file's keep tests its `selected` rows by point reads at
     /// them rather than a pass over the splits holding them
     /// (`query/keep/file.rs`): up to [`POINT_KEEP_MAX_ROWS`] rows. `Lookup`
@@ -246,6 +255,7 @@ impl Question {
             Self::CopyGapDecline { .. } => "CopyGapDecline",
             Self::MemorySearch { .. } => "MemorySearch",
             Self::FileLocate { .. } => "FileLocate",
+            Self::FileSearch { .. } => "FileSearch",
             Self::FilePoints { .. } => "FilePoints",
             Self::Listing { .. } => "Listing",
             Self::Relisting { .. } => "Relisting",
@@ -305,6 +315,10 @@ pub(crate) fn decide(question: Question) -> Pick {
         } => searches_cost_less(codes, window_rows, column_rows, selected, declined),
         #[cfg(feature = "file-io")]
         Question::FileLocate { codes, rows } => set_is_located(codes, rows),
+        #[cfg(feature = "file-io")]
+        Question::FileSearch { codes, rows } => {
+            codes.is_none_or(|codes| set_is_located(codes, rows))
+        }
         #[cfg(feature = "file-io")]
         Question::FilePoints { selected } => selected <= POINT_KEEP_MAX_ROWS,
         Question::Listing {
@@ -505,6 +519,10 @@ fn searches_cost_less(
 /// ([`POINT_KEEP_MAX_ROWS`]). A selection that small but dense in its splits
 /// is passed rather than read point by point, so fewer of its codes are
 /// located than its pass would pay for.
+///
+/// A set on the column that orders a file run of `rows` rows is searched in
+/// the run, rather than declined, on the same terms
+/// ([`Question::FileSearch`]).
 #[cfg(feature = "file-io")]
 fn set_is_located(codes: usize, rows: usize) -> bool {
     let points = rows.div_ceil(POINT_ROWS_PER_CODE);

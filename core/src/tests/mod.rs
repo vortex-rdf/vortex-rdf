@@ -27,12 +27,14 @@ mod dictionary_handle;
 // shared escaped-literal case list.
 pub(crate) mod escaping;
 mod file_backed;
+mod file_sorted_runs;
 pub(crate) mod heap;
 mod index_order;
 mod indexes;
 mod indexes_file;
 mod kept_passes;
 mod leaf_geometry;
+mod listed_reads;
 mod locate_codes;
 mod located_keeps;
 mod located_windows;

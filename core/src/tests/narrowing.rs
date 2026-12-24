@@ -13,7 +13,12 @@ fn probed_rows(rec: &Recorder) -> usize {
     })
 }
 
-fn brute_keep(rows: &[[TermCode; 4]], column: QuadColumn, keep: &Keep) -> Vec<[TermCode; 4]> {
+/// The rows of `rows` whose code in `column` `keep` admits, in order.
+pub(super) fn brute_keep(
+    rows: &[[TermCode; 4]],
+    column: QuadColumn,
+    keep: &Keep,
+) -> Vec<[TermCode; 4]> {
     rows.iter()
         .copied()
         .filter(|row| keep.admits(row[column.index()]))

@@ -19,10 +19,12 @@
 //! matches, on either side, cuts its rows into the growing pieces of
 //! `pieces`. The point-read paths on both sides decline above a selection
 //! width to the vectorized pipeline. The row-set algebra itself is in
-//! [`selection`](super::view::selection).
+//! [`selection`](super::view::selection). The in-memory keep pass cuts a
+//! code column's selected rows into the pieces of `column_pieces`.
 //!
 //! [`RowSelection`]: super::view::selection::RowSelection
 
+pub(crate) mod column_pieces;
 #[cfg(feature = "file-io")]
 pub(crate) mod column_reads;
 #[cfg(feature = "file-io")]

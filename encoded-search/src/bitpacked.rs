@@ -165,6 +165,49 @@ impl PackedNode<'_> {
         }
     }
 
+    /// [`Self::read_into`] of the values at `start..start + len`, appended to
+    /// `out` a chunk part at a time rather than written over a buffer its
+    /// caller zeroed; the patches in range are then written over them.
+    #[inline]
+    pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        #[inline]
+        fn extend<T>(
+            node: &PackedNode<'_>,
+            packed: &[T],
+            start: usize,
+            len: usize,
+            out: &mut Vec<u64>,
+        ) where
+            T: vortex_array::dtype::NativePType + fastlanes::BitPacking + Into<u64> + Default,
+        {
+            let first = node.offset + start;
+            if unpack_tier::<T>(len) == Tier::OneByOne {
+                out.extend((first..first + len).map(|i| node.unpack(packed, i).into()));
+                return;
+            }
+            // The parts come in order, each starting where the last ended.
+            let base = out.len();
+            node.read_parts(packed, first, len, |at, values| {
+                debug_assert_eq!(base + at, out.len(), "parts in order");
+                out.extend(values.iter().map(|&v| v.into()));
+            });
+        }
+        let at = out.len();
+        if self.bit_width == 0 {
+            out.resize(at + len, 0);
+        } else {
+            match &self.packed {
+                Words::U8(s) => extend(self, s, start, len, out),
+                Words::U16(s) => extend(self, s, start, len, out),
+                Words::U32(s) => extend(self, s, start, len, out),
+                Words::U64(s) => extend(self, s, start, len, out),
+            }
+        }
+        if let Some(patches) = &self.patches {
+            patches.overwrite(start, &mut out[at..]);
+        }
+    }
+
     /// The patch-aware values at ascending logical `indices` (each shifted by
     /// `base_offset`), grouped by 1024-value FastLanes chunk and unpacked by
     /// the same three-tier read rule ([`unpack_tier`]): one-by-one for a few

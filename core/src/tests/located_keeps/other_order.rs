@@ -920,14 +920,12 @@ async fn a_listed_keep_follows_a_located_subject_keep() {
     }
 }
 
-/// `<hub1>`'s view on file, past the 4,096 rows a file view reads point by
-/// point, kept to `likes`: listed from `index:posg`, whose run of `likes`
-/// (one row per hub) does not ascend by row id past the predicate, so each
-/// of its rows is checked against the view's first to last row, which
-/// keeps hub 1's alone, the first row of its run. In memory the sorted
-/// run is searched instead.
+/// `<hub1>`'s view, past the 4,096 rows a file view reads point by point,
+/// kept to `likes`: the view is a run of the base that `p` orders, so the
+/// keep is a binary search inside it, on file as in memory, and nothing is
+/// listed: it keeps hub 1's row alone, the first of its run.
 #[tokio::test]
-async fn a_predicate_set_on_a_subject_view_on_file_lists_within_its_run() {
+async fn a_predicate_set_on_a_subject_view_is_searched_within_its_run() {
     if !locate_enabled() {
         return;
     }
@@ -935,10 +933,36 @@ async fn a_predicate_set_on_a_subject_view_on_file_lists_within_its_run() {
     for (residency, store) in &stores {
         let view = matched_view(store, Some(&hub(1)), None, None, None).await;
         let likes = [(QuadColumn::P, Keep::set([code(store, "likes").await]))];
-        let (kept, want, listed) = kept_view(&view, &likes).await;
-        if *residency == "on file" {
-            assert_eq!(listed, 1, "{residency}: listed");
-        }
+        let want = admitted(&row_list(&view).await, &likes);
+        let rec = Recorder::start();
+        let kept = view.keep_many(&likes).await.unwrap();
+        assert_eq!(rec.count(&Event::SortedRunKeep), 1, "{residency}: searched");
+        assert_eq!(listed_and_tested(&rec).0, 0, "{residency}: listed");
+        drop(rec);
+        assert_eq!(kept.size().await.unwrap(), 1, "{residency}: size");
+        assert_eq!(row_list(&kept).await, want, "{residency}: rows");
+    }
+}
+
+/// A window of every row over hub 0's last 3,000 rows and hub 1's first
+/// 3,001, past the 4,096 rows a file view reads point by point, kept to
+/// `likes`: two subjects' rows are no run that `p` orders, so the keep is
+/// listed from `index:posg`, whose run of `likes` (one row per hub) does not
+/// ascend by row id past the predicate, so each of its rows is checked
+/// against the window's first to last row, which keeps hub 1's alone, the
+/// first row of its run.
+#[tokio::test]
+async fn a_predicate_set_on_a_window_of_two_subjects_lists_within_it() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = hub_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, None, None, None).await;
+        let window = view.window(3_000, 6_001).await.unwrap();
+        let likes = [(QuadColumn::P, Keep::set([code(store, "likes").await]))];
+        let (kept, want, listed) = kept_view(&window, &likes).await;
+        assert_eq!(listed, 1, "{residency}: listed");
         assert_eq!(kept.size().await.unwrap(), 1, "{residency}: size");
         assert_eq!(row_list(&kept).await, want, "{residency}: rows");
     }
