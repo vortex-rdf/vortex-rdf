@@ -623,42 +623,50 @@ mod tests {
     /// shifted by a base offset.
     #[test]
     fn walked_reads_find_each_rows_run() {
-        // 3,000 runs of three rows, each valued by its run's number.
+        // 3,000 runs of three rows, each valued by its run's number, their
+        // ends stored as plain words and as the sequence they are.
         let runs = 3_000u64;
         let ends: Vec<u64> = (1..=runs).map(|run| 3 * run).collect();
         let values: Vec<u64> = (0..runs).collect();
-        let node = run_end(
-            Node::Primitive(Words::U64(&ends)),
-            Node::Primitive(Words::U64(&values)),
-            2,
-            3 * runs as usize - 2,
-        );
-        let last = node.len() - 1;
-        let lists: [(&str, Vec<usize>); 4] = [
-            ("every row", (0..=last).collect()),
-            ("every 3rd row", (0..=last).step_by(3).collect()),
-            ("every 100th row", (0..=last).step_by(100).collect()),
-            ("clumps", vec![5, 6, 7, 300, 301, 302, 303, 1_200, 1_500]),
-        ];
-        for (shape, indices) in &lists {
-            for base_offset in [0, 1] {
-                let indices: Vec<usize> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&index| index + base_offset <= last)
-                    .collect();
-                // Row `i`, shifted by the base offset, sits at stored
-                // position `i + 2`, three rows a run: run `(i + 2) / 3`.
-                let run = |index: usize| (index + base_offset).div_ceil(3);
-                let span = run(indices[indices.len() - 1]) - run(indices[0]) + 1;
-                assert!(walks_ends(span, indices.len()), "{shape} walks");
-                let mut out = vec![0u64; indices.len()];
-                node.read_indices_into(&indices, base_offset, &mut out);
-                let want: Vec<u64> = indices
-                    .iter()
-                    .map(|&index| node.value_at(base_offset + index))
-                    .collect();
-                assert_eq!(out, want, "{shape}, base offset {base_offset}");
+        let sequence = Node::Sequence {
+            base: 3,
+            multiplier: 3,
+            len: runs as usize,
+        };
+        for ends in [Node::Primitive(Words::U64(&ends)), sequence] {
+            let node = run_end(
+                ends,
+                Node::Primitive(Words::U64(&values)),
+                2,
+                3 * runs as usize - 2,
+            );
+            let last = node.len() - 1;
+            let lists: [(&str, Vec<usize>); 4] = [
+                ("every row", (0..=last).collect()),
+                ("every 3rd row", (0..=last).step_by(3).collect()),
+                ("every 100th row", (0..=last).step_by(100).collect()),
+                ("clumps", vec![5, 6, 7, 300, 301, 302, 303, 1_200, 1_500]),
+            ];
+            for (shape, indices) in &lists {
+                for base_offset in [0, 1] {
+                    let indices: Vec<usize> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| index + base_offset <= last)
+                        .collect();
+                    // Row `i`, shifted by the base offset, sits at stored
+                    // position `i + 2`, three rows a run: run `(i + 2) / 3`.
+                    let run = |index: usize| (index + base_offset).div_ceil(3);
+                    let span = run(indices[indices.len() - 1]) - run(indices[0]) + 1;
+                    assert!(walks_ends(span, indices.len()), "{shape} walks");
+                    let mut out = vec![0u64; indices.len()];
+                    node.read_indices_into(&indices, base_offset, &mut out);
+                    let want: Vec<u64> = indices
+                        .iter()
+                        .map(|&index| node.value_at(base_offset + index))
+                        .collect();
+                    assert_eq!(out, want, "{shape}, base offset {base_offset}");
+                }
             }
         }
     }

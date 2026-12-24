@@ -153,6 +153,8 @@ fn extend_into_appends_what_read_into_reads() {
     check(&Node::Primitive(Words::U64(&u64s)), 1, 3);
     check(&Node::Primitive(Words::U64(&u64s)), 2, 0);
     check(&Node::Constant { value: 9, len: 5 }, 1, 4);
+    check(&seq(4, 4, 1_000), 3, 500);
+    check(&seq(u64::MAX - 10, 2, 6), 1, 5);
     let for_ = Node::FoR {
         reference: 100,
         child: Box::new(Node::Primitive(Words::U32(&u32s))),

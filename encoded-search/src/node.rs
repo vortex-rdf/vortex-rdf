@@ -417,14 +417,26 @@ impl Node<'_> {
     /// The values at `start..start + len`, appended to `out`, each written
     /// once: [`Self::read_into`] writes over a buffer its caller filled
     /// first, and zeroing thousands of values costs about what reading them
-    /// does. Plain words, constants, frames of reference, windows and
-    /// bit-packed values append as they read; any other kind reads into a
-    /// zeroed tail.
+    /// does. Plain words, constants, sequences, frames of reference,
+    /// windows and bit-packed values append as they read; any other kind
+    /// reads into a zeroed tail.
     pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
         out.reserve(len);
         match self {
             Node::Primitive(w) => w.extend_into(start, len, out),
             Node::Constant { value, .. } => out.resize(out.len() + len, *value),
+            Node::Sequence {
+                base, multiplier, ..
+            } => {
+                // A running sum, not a product a value: about half the
+                // instructions.
+                let mut value = base.wrapping_add((start as u64).wrapping_mul(*multiplier));
+                out.extend((0..len).map(|_| {
+                    let at = value;
+                    value = value.wrapping_add(*multiplier);
+                    at
+                }));
+            }
             Node::FoR { reference, child } => {
                 let at = out.len();
                 child.extend_into(start, len, out);
