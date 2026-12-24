@@ -9,8 +9,9 @@ use crate::search::{EqSink, partition, search_ascending};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// A batched read buffers the ends of the runs its indices span, and walks
-/// them, when they number at most this many per index
+/// A batched read whose ends append as they read
+/// ([`Node::extends_unzeroed`]) buffers the ends of the runs its indices
+/// span, and walks them, when they number at most this many per index
 /// ([`RunEndNode::read_indices_into`]). Past that, reading every end costs
 /// more than galloping to each index's run. A gallop's step reads one end
 /// alone, a walk reads each end once, in bulk, and gallops through them:
@@ -20,19 +21,37 @@ use std::sync::OnceLock;
 /// 256 and 512 (callgrind).
 const BUFFERED_RUNS_PER_INDEX: usize = 128;
 
+/// The runs per index a batched read buffers where its ends read into a
+/// zeroed tail, each end written twice: the rule measured before ends
+/// appended as they read, which no end kind of that sort was measured
+/// against since.
+const ZEROED_RUNS_PER_INDEX: usize = 4;
+
+/// The runs a batched read whose ends read into a zeroed tail buffers
+/// whatever its index count: so few ends cost less to read at once than to
+/// search.
+const ZEROED_RUNS_MIN: usize = 64;
+
 /// The most runs a batched read buffers: 512 KiB of `u64` ends.
 const BUFFERED_RUNS_MAX: usize = 65_536;
 
 /// Whether a batched read of `indices` rows spanning `span_runs` runs walks
 /// their ends, read at once, rather than gallop from each row's run to the
-/// next ([`RunEndNode::read_indices_into`]): at most
-/// [`BUFFERED_RUNS_PER_INDEX`] runs a row, and never more than
-/// [`BUFFERED_RUNS_MAX`].
-fn walks_ends(span_runs: usize, indices: usize) -> bool {
-    span_runs
-        <= indices
+/// next ([`RunEndNode::read_indices_into`]): where the ends append as they
+/// read (`unzeroed`), at most [`BUFFERED_RUNS_PER_INDEX`] runs a row; where
+/// they read into a zeroed tail, at most [`ZEROED_RUNS_PER_INDEX`] a row
+/// or [`ZEROED_RUNS_MIN`] in all; never more than [`BUFFERED_RUNS_MAX`].
+fn walks_ends(span_runs: usize, indices: usize, unzeroed: bool) -> bool {
+    let buffered = if unzeroed {
+        indices
             .saturating_mul(BUFFERED_RUNS_PER_INDEX)
             .min(BUFFERED_RUNS_MAX)
+    } else {
+        indices
+            .saturating_mul(ZEROED_RUNS_PER_INDEX)
+            .clamp(ZEROED_RUNS_MIN, BUFFERED_RUNS_MAX)
+    };
+    span_runs <= buffered
 }
 
 /// `vortex.runend`: `ends` holds the end of each run, ascending and
@@ -97,7 +116,8 @@ impl<'a> RunEndNode<'a> {
     /// `out`, as [`Node::read_indices_into`] reads them. The first and last
     /// indices' runs are found once; the runs between are walked through
     /// their ends, read into one buffer, when they are few for the indices
-    /// read ([`walks_ends`]), and galloped through otherwise.
+    /// read and the way the ends append ([`Self::walks`]), and galloped
+    /// through otherwise.
     pub(crate) fn read_indices_into(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
         let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
             return;
@@ -113,11 +133,18 @@ impl<'a> RunEndNode<'a> {
         }
         let last_run = run_from(ends, first_run + 1, last_pos);
         let span_runs = last_run - first_run + 1;
-        if walks_ends(span_runs, indices.len()) {
+        if self.walks(span_runs, indices.len()) {
             self.read_walking(indices, shift, first_run, span_runs, out);
         } else {
             self.read_galloping(indices, shift, first_run, last_run, out);
         }
+    }
+
+    /// Whether a batched read of `indices` rows spanning `span_runs` of the
+    /// node's runs walks their ends ([`walks_ends`]), by how its ends append
+    /// ([`Node::extends_unzeroed`]).
+    fn walks(&self, span_runs: usize, indices: usize) -> bool {
+        walks_ends(span_runs, indices, self.ends.extends_unzeroed())
     }
 
     /// [`Self::read_indices_into`] by walking the ends of the `span_runs`
@@ -405,12 +432,68 @@ mod tests {
     /// reads each end once, in bulk.
     #[test]
     fn a_batched_read_walks_up_to_128_runs_a_row() {
-        assert!(walks_ends(128 * 410, 410), "128 runs a row");
-        assert!(!walks_ends(128 * 410 + 1, 410), "past 128 runs a row");
-        assert!(walks_ends(128, 1), "a single row's 128 runs");
-        assert!(!walks_ends(129, 1), "a single row past 128 runs");
-        assert!(walks_ends(65_536, 2_000), "the most runs walked");
-        assert!(!walks_ends(65_537, 2_000), "past the most runs walked");
+        assert!(walks_ends(128 * 410, 410, true), "128 runs a row");
+        assert!(!walks_ends(128 * 410 + 1, 410, true), "past 128 runs a row");
+        assert!(walks_ends(128, 1, true), "a single row's 128 runs");
+        assert!(!walks_ends(129, 1, true), "a single row past 128 runs");
+        assert!(walks_ends(65_536, 2_000, true), "the most runs walked");
+        assert!(
+            !walks_ends(65_537, 2_000, true),
+            "past the most runs walked"
+        );
+    }
+
+    /// Ends that append only through a zeroed tail
+    /// ([`Node::extends_unzeroed`]) keep the rule measured before the walk
+    /// appended its ends unzeroed: up to 4 runs a row, 64 runs whatever the
+    /// rows, and at most 65,536 runs.
+    #[test]
+    fn ends_read_through_a_zeroed_tail_walk_up_to_4_runs_a_row() {
+        assert!(walks_ends(4 * 410, 410, false), "4 runs a row");
+        assert!(!walks_ends(4 * 410 + 1, 410, false), "past 4 runs a row");
+        assert!(walks_ends(64, 1, false), "a single row's 64 runs");
+        assert!(!walks_ends(65, 1, false), "a single row past 64 runs");
+        assert!(walks_ends(65_536, 20_000, false), "the most runs walked");
+        assert!(
+            !walks_ends(65_537, 20_000, false),
+            "past the most runs walked"
+        );
+    }
+
+    /// A node walks its ends by how they append: plain ends up to 128 runs
+    /// a row, ends behind a dictionary, which append through a zeroed tail,
+    /// up to 4.
+    #[test]
+    fn a_node_walks_its_ends_by_how_they_append() {
+        // 1,000 runs of three rows, their ends stored plain and behind a
+        // dictionary of themselves.
+        let ends: Vec<u64> = (1..=1_000).map(|run| 3 * run).collect();
+        let codes: Vec<u16> = (0..1_000).collect();
+        let values: Vec<u64> = (0..1_000).collect();
+        let plain = RunEndNode::new(
+            Node::Primitive(Words::U64(&ends)),
+            Node::Primitive(Words::U64(&values)),
+            0,
+            3_000,
+        );
+        let behind_dict = RunEndNode::new(
+            Node::Dict(crate::dict::DictNode::new(
+                Node::Primitive(Words::U16(&codes)),
+                Node::Primitive(Words::U64(&ends)),
+            )),
+            Node::Primitive(Words::U64(&values)),
+            0,
+            3_000,
+        );
+        assert!(plain.walks(100 * 4, 4), "plain ends, 100 runs a row");
+        assert!(
+            !behind_dict.walks(100 * 4, 4),
+            "dictionary ends, 100 runs a row"
+        );
+        assert!(
+            behind_dict.walks(4 * 20, 20),
+            "dictionary ends, 4 runs a row"
+        );
     }
 
     /// A gallop through a walk's buffered ends finds the first end from a
@@ -658,7 +741,10 @@ mod tests {
                     // position `i + 2`, three rows a run: run `(i + 2) / 3`.
                     let run = |index: usize| (index + base_offset).div_ceil(3);
                     let span = run(indices[indices.len() - 1]) - run(indices[0]) + 1;
-                    assert!(walks_ends(span, indices.len()), "{shape} walks");
+                    let Node::RunEnd(runs) = &node else {
+                        unreachable!("a run-end node")
+                    };
+                    assert!(runs.walks(span, indices.len()), "{shape} walks");
                     let mut out = vec![0u64; indices.len()];
                     node.read_indices_into(&indices, base_offset, &mut out);
                     let want: Vec<u64> = indices
@@ -714,7 +800,10 @@ mod tests {
                 // position `i + 2`, three rows a run: run `(i + 2) / 3`.
                 let run = |index: usize| (index + base_offset).div_ceil(3);
                 let span = run(indices[indices.len() - 1]) - run(indices[0]) + 1;
-                assert!(!walks_ends(span, indices.len()), "{shape} gallops");
+                let Node::RunEnd(runs) = &node else {
+                    unreachable!("a run-end node")
+                };
+                assert!(!runs.walks(span, indices.len()), "{shape} gallops");
                 let mut out = vec![0u64; indices.len()];
                 node.read_indices_into(&indices, base_offset, &mut out);
                 let want: Vec<u64> = indices

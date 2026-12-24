@@ -135,6 +135,100 @@ fn a_patch_merge_reads_each_patched_position_once() {
 /// of each width, a constant, a frame of reference, a window, bit-packed
 /// values with patches, one by one and across chunks, and the kinds read
 /// into a zeroed tail (a run-end column, chunks).
+/// The kinds `extend_into` appends as it reads, none zeroed first: plain
+/// words, constants, sequences and bit-packed values, and frames of
+/// reference and windows over one of those. Any other kind reads into a
+/// zeroed tail, as does a frame or window over one.
+#[test]
+fn extends_unzeroed_names_the_kinds_that_append_as_they_read() {
+    let words = [1u32, 2, 3, 4];
+    let plain = || Node::Primitive(Words::U32(&words));
+    let dict = || {
+        Node::Dict(DictNode::new(
+            Node::Primitive(Words::U8(&[0, 1, 0, 2])),
+            plain(),
+        ))
+    };
+    let values: Vec<u32> = (0..1_024).collect();
+    let mut packed_words = Vec::new();
+    crate::bitpacked::packed_16(&values, &mut packed_words);
+    let packed = Node::BitPacked(
+        crate::bitpacked::PackedNode::new(Words::U32(&packed_words), 16, 0, 1_024, None)
+            .expect("16-bit words"),
+    );
+    let unzeroed = [
+        ("plain words", plain()),
+        ("a constant", Node::Constant { value: 9, len: 4 }),
+        ("a sequence", seq(4, 4, 10)),
+        ("bit-packed values", packed),
+        (
+            "a frame over plain words",
+            Node::FoR {
+                reference: 100,
+                child: Box::new(plain()),
+            },
+        ),
+        (
+            "a window over a frame over plain words",
+            Node::Slice {
+                child: Box::new(Node::FoR {
+                    reference: 100,
+                    child: Box::new(plain()),
+                }),
+                start: 1,
+                len: 2,
+            },
+        ),
+    ];
+    for (kind, node) in &unzeroed {
+        assert!(node.extends_unzeroed(), "{kind} append as they read");
+    }
+    let zeroed = [
+        ("a dictionary", dict()),
+        (
+            "a frame over a dictionary",
+            Node::FoR {
+                reference: 100,
+                child: Box::new(dict()),
+            },
+        ),
+        (
+            "a window over a dictionary",
+            Node::Slice {
+                child: Box::new(dict()),
+                start: 1,
+                len: 2,
+            },
+        ),
+        (
+            "run ends",
+            Node::RunEnd(RunEndNode::new(plain(), plain(), 0, 4)),
+        ),
+        (
+            "a sparse column",
+            Node::Sparse {
+                fill: 9,
+                patches: PatchProbe::new(
+                    Node::Primitive(Words::U32(&[1])),
+                    Node::Primitive(Words::U32(&[5])),
+                    0,
+                ),
+                len: 4,
+            },
+        ),
+        (
+            "chunks",
+            Node::Chunked {
+                chunks: vec![Chunk::new(0, plain())],
+                len: 4,
+            },
+        ),
+    ];
+    for (kind, node) in &zeroed {
+        assert!(!node.extends_unzeroed(), "{kind} read into a zeroed tail");
+    }
+}
+
 #[test]
 fn extend_into_appends_what_read_into_reads() {
     let check = |node: &Node<'_>, start: usize, len: usize| {

@@ -456,6 +456,22 @@ impl Node<'_> {
         }
     }
 
+    /// Whether [`Self::extend_into`] appends this node's values as it reads
+    /// them, none zeroed first: plain words, constants, sequences and
+    /// bit-packed values, and frames of reference and windows over one of
+    /// those. A batched run-end read walks more of its ends where they
+    /// append so ([`RunEndNode::read_indices_into`]).
+    pub(crate) fn extends_unzeroed(&self) -> bool {
+        match self {
+            Node::Primitive(_)
+            | Node::Constant { .. }
+            | Node::Sequence { .. }
+            | Node::BitPacked(_) => true,
+            Node::FoR { child, .. } | Node::Slice { child, .. } => child.extends_unzeroed(),
+            _ => false,
+        }
+    }
+
     /// The exact values at ascending logical `indices` (each shifted by
     /// `base_offset`), into `out`: batches FastLanes bit-packed chunks,
     /// dictionary codes/values, frame-of-reference additions, run-end walks,
