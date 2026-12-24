@@ -297,6 +297,34 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
             &indices[..indices.len().min(6)]
         );
     }
+    // Runs read together as planned (`RunReads`): each of
+    // `WHOLE_RUN_MIN_ROWS` rows or more whole, each stretch of shorter ones
+    // in one batched read, an empty one reading nothing; short and long runs
+    // side by side, across the first FastLanes chunk boundary, up to the
+    // array's end and past it empty.
+    let len = data.len();
+    let run = |start: usize, end: usize| start.min(len)..end.min(len);
+    let run_lists: [Vec<std::ops::Range<usize>>; 4] = [
+        vec![
+            run(0, 3),
+            run(5, 5),
+            run(10, 80),
+            run(81, 82),
+            run(90, 95),
+            run(1_000, 1_100),
+            run(len.saturating_sub(2), len),
+        ],
+        (0..len).step_by(9).map(|i| run(i, i + 4)).collect(),
+        (0..len).step_by(200).map(|i| run(i, i + 150)).collect(),
+        vec![run(0, 0), run(len, len)],
+    ];
+    for runs in run_lists {
+        let want: Vec<u64> = runs.iter().flat_map(Clone::clone).map(at).collect();
+        let mut out = vec![0; want.len()];
+        let planned = vortex_rdf_encoded_search::RunReads::new(runs.iter().cloned());
+        probe.read_runs(&planned, &mut out);
+        assert_eq!(out, want, "read_runs {:?}..", &runs[..runs.len().min(4)]);
+    }
 }
 
 /// `bounds_in` over the ascending `window` read from `start` against its own
