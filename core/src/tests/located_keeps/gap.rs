@@ -3,7 +3,9 @@
 //! run would decline to looks a keep up in the run's rows and checks the
 //! graph only at the rows its lookups find, or passes over the run: so the
 //! gate weighs a gap run's lookups as it weighs an exact run's, against the
-//! run's rows, before any statistics are read.
+//! run's rows, before any statistics are read, but only its first keep left
+//! to test, in column order: that match's read of every row takes a keep
+//! only a pass answers, first, over every row's graph.
 
 use super::*;
 
@@ -85,6 +87,44 @@ async fn a_gap_run_declines_lookups_as_an_exact_run_does() {
                 let probe = gap_probe(store, objects).await;
                 assert_located_or_declined(store, &probe, false, &what).await;
             }
+        }
+    }
+}
+
+/// A keep only a pass answers, before the run's lookup in column order,
+/// keeps a gap run: the general match's read of every row takes a probe's
+/// keeps in that order, each when called, so it would check the graph at
+/// every row of its view, passing it for the subjects, before it searched
+/// the objects. Over 20,000
+/// quads, `(? p ? g1)` kept to the first half of the subjects and to two
+/// adjacent objects tests the 200 rows those objects span, in two graphs
+/// as in one, and keeps the rows the general match keeps.
+#[tokio::test]
+async fn a_pass_before_a_lookup_keeps_the_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let indexes = vec![IndexType::SecondaryByCopy];
+    for graphs in [2, 1] {
+        let quads = gap_quads(20_000, |i| 1 + (i / 200) % graphs);
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
+        for (residency, store) in &stores {
+            let what = format!("{residency}: {graphs} graphs");
+            let (first, half) = (
+                code_of(store, "<http://example.org/s00000>").await,
+                code_of(store, "<http://example.org/s10000>").await,
+            );
+            let probe = gap_probe(store, [0, 1])
+                .await
+                .keep(QuadColumn::S, Keep::range(first..half));
+            assert_located_or_declined(store, &probe, true, &what).await;
+            let rec = Recorder::start();
+            store.count_probe(&probe).await.unwrap();
+            let tested = rec.picked(|event| match event {
+                Event::LocatedKeepTested(rows) => Some(*rows),
+                _ => None,
+            });
+            assert_eq!(tested, [200], "{what}: the rows the objects span");
         }
     }
 }
@@ -217,8 +257,8 @@ async fn a_gap_run_declines_whatever_its_zones_record() {
 /// on `s` and on `g`. Over [`zoned_quads`] with the first two zones' even
 /// subjects in `g1` and odd ones in `g2`, and the third's all in `g2`, it
 /// declines its first and last objects against its 24,576 rows, reading
-/// no statistics, and the general match, checking both slots at the rows
-/// its lookups find, keeps the row a keep of every row keeps.
+/// no statistics, and the general match keeps the row a keep of every row
+/// keeps (on file checking both slots at the rows its lookups find).
 #[tokio::test]
 async fn two_checks_decline_as_one_does() {
     use crate::store::test_hooks::ForcedZones;

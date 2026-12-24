@@ -317,10 +317,15 @@ set of subjects, which it locates in the subject-sorted quad table, past
 where it looks the keep up rather than pass over the view
 (`cheaper_than_pass`), a pass costing more than the run's test (a
 location's reads of its subjects' rows in every graph, which the run cannot
-count, taken to fit). A run checked against a slot past its prefix (below)
-declines as one that is not: that match checks the slot only at the rows
+count, taken to fit). A copy index's run checked against a slot past its
+prefix (below) declines as one that is not, but only for the first keep it
+would test, in column order: that match checks the slot only at the rows
 its lookups find ([matching.md §15](./matching.md#15-narrowing-beyond-a-pattern)),
-so its lookups cost what they cost with the slot free. So it does
+so its lookups cost what they cost with the slot free, but a read of every
+row takes the probe's keeps in column order, each when called, and a keep
+only a pass answers, first, would check the slot at every row of its view
+before any lookup (a window looks the keeps up first, and passes the others
+over the rows they find). So it does
 for a run longer than a checked run is read row by row (2^23 rows,
 `GAP_ROWS`). Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two

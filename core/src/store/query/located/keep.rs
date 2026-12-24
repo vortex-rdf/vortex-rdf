@@ -16,13 +16,16 @@
 //! maps of the table it is read from class those rows, only in the zones
 //! they leave unsettled.
 //! Before any set is listed, the run
-//! declines, for the general match, a keep that match looks up for less
-//! than the test costs: one on the slot the run sorts, which it searches,
-//! or a set of subjects, which it locates in the base, sorted by subject
-//! ([`Question::RunDecline`]), on a copy index's run only while that match
-//! looks the keep up rather than pass over its view, whose graph it checks
-//! on a gap run only at the rows its lookups find (`query/served/keep.rs`),
-//! so a gap run declines as an exact one does. The run also declines when
+//! declines, for the general match, its keeps left to test where one of
+//! them is a keep that match looks up for less than the test costs: one on
+//! the slot the run sorts, which it searches, or a set of subjects, which
+//! it locates in the base, sorted by subject ([`Question::RunDecline`]), on
+//! a copy index's run only while that match looks the keep up rather than
+//! pass over its view, whose graph it checks on a gap run only at the rows
+//! its lookups find (`query/served/keep.rs`). A read of every row of that
+//! match takes the keeps in column order, so on a copy index's run with
+//! checks, whose view would run them at every row under a pass before the
+//! lookup, the keep is the first in column order. The run also declines when
 //! longer than a checked run is read row by row ([`GAP_ROWS`],
 //! [`Question::RunLength`]). A run whose keeps
 //! are tested asks its base's statistics for them beside its checks: their
@@ -143,8 +146,8 @@ impl LocatedRun {
     /// span by binary search ([`searched`](Self::searched)), which applies
     /// a range, or a set of one code, whole. `false` then declines, for the
     /// general match, a run left with a keep that match looks up for less
-    /// ([`declines`](Self::declines)), or longer than a checked run is read
-    /// row by row ([`gap_rows`]): decided before any listing,
+    /// (a copy index's run with checks, its first: [`declines`](Self::declines)),
+    /// or longer than a checked run is read row by row ([`gap_rows`]): decided before any listing,
     /// by the store and the probe alone, never by its window. A run that
     /// answers turns a set on `p` or `o` it neither binds nor sorts into the
     /// rows its codes list in `store`'s own index of that slot
@@ -339,15 +342,26 @@ impl LocatedRun {
         .is_lookup()
     }
 
-    /// Whether the run declines its keeps left to test, `tested`, for the
-    /// general match whose view holds `view_rows` rows: one that match
-    /// looks up for less than the run's test costs
-    /// ([`looked_up`](Self::looked_up)).
+    /// Whether the run declines its keeps left to test, `tested`, in column
+    /// order, for the general match whose view holds `view_rows` rows: one
+    /// of them a keep that match looks up for less than the run's test
+    /// costs ([`looked_up`](Self::looked_up)), on a copy index's run with
+    /// checks the first. A window of that match looks its keeps up first
+    /// and passes the others over the rows they find, but a read of every
+    /// row takes them in column order, so a keep only a pass answers, first,
+    /// passes over its whole view before the lookup: as dear as the run's
+    /// test on another run, dearer on that one, whose checks the view then
+    /// runs at every row.
     fn declines(&self, tested: &[(usize, &Keep)], view_rows: u64) -> bool {
-        let rows = self.len();
-        tested
+        let checked_copy = !self.checks.is_empty()
+            && matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads);
+        let weighed = match checked_copy {
+            true => &tested[..tested.len().min(1)],
+            false => tested,
+        };
+        weighed
             .iter()
-            .any(|&(slot, keep)| self.looked_up(slot, keep, rows, view_rows))
+            .any(|&(slot, keep)| self.looked_up(slot, keep, self.len(), view_rows))
     }
 
     /// Whether `keep` on `slot` is applied whole by searching the run: on
