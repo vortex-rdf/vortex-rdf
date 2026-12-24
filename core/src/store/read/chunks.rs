@@ -49,8 +49,6 @@ use crate::store::{MemoryBase, SharedQuad, VortexRdfStore};
 
 #[cfg(feature = "file-io")]
 pub(super) mod file;
-#[cfg(test)]
-mod tests;
 
 /// A view's rows as struct chunks in the layout's primary dtype, each of at
 /// most the requested `batch_rows` rows. Like every chunk stream core hands
@@ -483,3 +481,6 @@ pub(in crate::store) fn extract_codes(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
