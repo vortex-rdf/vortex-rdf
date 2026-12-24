@@ -829,6 +829,35 @@ async fn a_served_views_subject_range_moves_before_a_graph_keep() {
     }
 }
 
+/// By copy, `big`'s served `?p??` view kept to a subject range holding
+/// every subject, with zone maps on and off: its 8,000 rows, brute force's,
+/// whatever path answers it, in every residency.
+#[tokio::test]
+async fn a_served_subject_range_of_every_subject_keeps_every_row() {
+    use crate::store::test_hooks::ForcedZones;
+
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for zones in [true, false] {
+        let _zones = ForcedZones::set(zones);
+        for (residency, store) in &stores {
+            let what = format!("{residency}, zones {zones}");
+            let [(name, pattern), _] = big_patterns(store).await;
+            let first = code_of(store, "<http://example.org/s0000>").await;
+            let last = code_of(store, "<http://example.org/s1999>").await;
+            let keeps = [(QuadColumn::S, Keep::range(first..last + 1))];
+            let mut want = brute(store, pattern, &keeps).await;
+            want.sort_unstable();
+            assert_eq!(want.len(), 8_000, "{what}: brute force");
+            let view = pattern_view(store, name).await;
+            let kept = view.keep(QuadColumn::S, &keeps[0].1).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), 8_000, "{what}: count");
+            let mut rows = row_list(&kept).await;
+            rows.sort_unstable();
+            assert_eq!(rows, want, "{what}: rows");
+        }
+    }
+}
+
 /// By copy, `big`'s probe kept to 50 subjects and to `"v1"`, with zones
 /// off and the gap rows forced to 1,000: its run, narrowed to `"v1"`'s
 /// 2,000 rows, does not move to the range's rows there and declines for
