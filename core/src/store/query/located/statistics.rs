@@ -3,7 +3,9 @@
 //! a keep left to test, for the whole table, then the zone maps class the
 //! run's zones against the slots and keeps left, and the zones of the rows
 //! it reads by row id against its graph checked there and its other keeps,
-//! asked once, when a read first needs them.
+//! asked once, when a read first needs them, or first for its checks alone
+//! where a gap run weighs a set of subjects again (`located/keep.rs`), then
+//! again with the keeps it tests.
 
 use super::keep::RunKeep;
 use super::plan::Tables;
@@ -21,7 +23,8 @@ use crate::zone_stats::codes::ZoneCodes;
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::rules::zones_enabled;
 use crate::zone_stats::zone_map::{ColumnZones, ZONE_ROWS, eq_on_bounds};
-use crate::zone_stats::zone_set::{ZoneCheck, ZoneSet};
+use crate::zone_stats::zone_set::{ZoneCheck, ZoneClass, ZoneSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What a located run knows of its base's statistics.
@@ -132,7 +135,8 @@ impl StatisticsSource {
 }
 
 /// `run`, if it answers its pattern, its statistics set ([`arm`]): asked
-/// when a read needs them, so a first page its first block fills asks none,
+/// when a read needs them, so a first page its first block fills asks none
+/// (unless the weighing of a set of subjects asked them, `located/keep.rs`),
 /// or at once when the run is longer than [`gap_rows`] and its zones may
 /// decide every check (each one positional), as whether it answers depends on
 /// what they decide. A shorter run reads its few rows faster than they answer
@@ -189,9 +193,11 @@ impl LocatedRun {
     /// zones are on, the run holds a zone's rows or more, and a zone map may
     /// class a check of it ([`Check::zoned`]) or a keep is left to test. A
     /// run's positions' zones class its checks and a sorted run's keeps as
-    /// one set, so statistics asked before its keeps were set (by [`admit`])
-    /// are asked again. A shorter run arms none, and tests its keeps row by
-    /// row unless [`admit`] armed it before a search narrowed it.
+    /// one set, so statistics asked before its keeps were set (by [`admit`],
+    /// or to weigh a set of subjects again) are asked again. A shorter run
+    /// arms none, and tests its keeps row by row unless [`admit`] armed it
+    /// before a search narrowed it and no weighing of a set of subjects
+    /// asked them since.
     pub(super) fn arm(&mut self, tables: &Tables<'_>) {
         let decidable = self.checks.iter().any(Check::zoned) || !self.keeps.is_empty();
         if !decidable || !zones_enabled() || self.len() < STATISTICS_ROWS {
@@ -279,6 +285,17 @@ pub(super) async fn decide_by_statistics(
         run.statistics = Statistics::Zoned(RunZones { positions, rows });
     }
     Ok(())
+}
+
+/// The rows of `positions` (of a run's table) in the zones the checks of
+/// `zones` leave to read: every row of a zone they pass whole or leave
+/// mixed, none of one they rule out, which a run's test skips.
+pub(super) fn left_rows(zones: &ZoneSet, positions: Range<u64>) -> u64 {
+    zones
+        .parts(positions)
+        .filter(|part| zones.class(part.zone) != ZoneClass::None)
+        .map(|part| part.rows.end - part.rows.start)
+        .sum()
 }
 
 /// The zone checks of `run`'s positions over its table ([`ZoneSet`]): its

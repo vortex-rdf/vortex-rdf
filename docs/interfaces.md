@@ -370,9 +370,16 @@ of the set holds, a code, which overstates a set whose other codes hold
 far fewer rows than its ends (the run then tests the span where that
 match costs less) and understates one whose other codes hold far more
 (that match then checks the run whole once the rows it finds are dense);
-else, with neither, every row of the run, so the set never declines. A
-set of subjects on a run sorted by another slot it weighs as a run with
-the slot free does. The general match also takes the probe of a run
+else, with neither, every row of the run, so the set never declines. A set
+of subjects on a run sorted by another slot it weighs as a run with the
+slot free does, then, where that declines it but not over every view (more
+than 64 subjects), reads the run's statistics and declines only where
+locating the set also costs less than a pass over the run's rows in the
+zones the check leaves to read (`left_rows`): every row of a zone it
+passes whole or leaves mixed, none of one it rules out, of the rows the
+run holds once its other keeps narrow it. The locations cost the
+same wherever those rows lie, but the run's test reads no zone the
+statistics rule out. The general match also takes the probe of a run
 longer than a checked run is read row by row (2^23 rows, `GAP_ROWS`).
 Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two
