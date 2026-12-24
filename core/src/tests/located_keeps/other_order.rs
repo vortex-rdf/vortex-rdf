@@ -73,24 +73,6 @@ async fn node_codes(
     codes
 }
 
-/// `pattern`'s probe with `keeps`.
-fn kept(pattern: CodePattern, keeps: &[(QuadColumn, Keep)]) -> Probe {
-    keeps
-        .iter()
-        .fold(Probe::from(pattern), |probe, (column, keep)| {
-            probe.keep(*column, keep.clone())
-        })
-}
-
-/// The rows of `pattern`'s unkept probe that `keeps` admit, in their order.
-async fn brute(
-    store: &VortexRdfStore,
-    pattern: CodePattern,
-    keeps: &[(QuadColumn, Keep)],
-) -> Vec<[TermCode; 4]> {
-    admitted(&probe_rows(store, &Probe::from(pattern)).await, keeps)
-}
-
 /// The three residencies of [`hub_quads`] under `index`.
 async fn hub_stores(index: IndexType) -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 3]) {
     residencies(&hub_quads(), LayoutStrategy::Dictionary, vec![index]).await

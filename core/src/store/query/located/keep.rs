@@ -4,12 +4,16 @@
 //! allows, as a served view's keep does (`query/served/keep.rs`). A slot the
 //! pattern binds holds one code over the run, which the keep admits or not;
 //! the slot the run sorts, the key after its bound prefix, is searched for
-//! the keep's span, which a range, or a set of one code, fills; a set or
-//! range on `p` or `o` that the run neither binds nor sorts is read from its
-//! codes' own runs in that slot's own index (a range's as one slice of it
-//! where its codes would cost more) where those cost less than the test,
-//! which a window ends at its last row ([`listed`](LocatedRun::listed)), or,
-//! on a reference run, by a window from where its test has cost more
+//! the keep's span, which a range, or a set of one code, fills; over a base
+//! sorted by subject, which holds a subject range's rows as one run, a
+//! reference run is cut to the positions listing those rows, and a copy
+//! index's run that would test the range moves to them where reading them
+//! costs less ([`moved_to_base`](LocatedRun::moved_to_base)); a set or range
+//! on `p` or `o` that the run neither binds nor sorts is read from its codes'
+//! own runs in that slot's own index (a range's as one slice of it where its
+//! codes would cost more) where those cost less than the test, which a window
+//! ends at its last row ([`listed`](LocatedRun::listed)), or, on a reference
+//! run, by a window from where its test has cost more
 //! ([`relisted`](LocatedRun::relisted)); any other keep is tested on the
 //! run's rows as its blocks are read, after the run's checks by row id
 //! ([`kept`](LocatedRun::kept)), where the zone maps of the table it is read
@@ -31,17 +35,18 @@
 
 use std::ops::Range;
 
-use super::plan::{Tables, sorted_slot};
+use super::column::Column;
+use super::plan::{Tables, sorted_run, sorted_slot};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, Rows, RunTable};
-use super::statistics::{gap_rows, passing};
+use super::statistics::{admit, gap_rows, passing};
 use crate::Probe;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::StoreTable;
 use crate::store::query::keep::{Keep, KeepTest, in_column_order};
-use crate::store::query::planner::{Question, RunLookup, decide};
-use crate::store::schema::QuadColumn;
+use crate::store::query::planner::{Question, RunLookup, decide, moves_to_some_base};
+use crate::store::schema::{QuadColumn, TermCode};
 use crate::zone_stats::codes::ZoneCodes;
 
 /// The general match's view of a located run's rows, as the run weighs
@@ -152,12 +157,17 @@ impl LocatedRun {
     /// by `store`'s bounds ([`settled_keeps`](VortexRdfStore::settled_keeps)),
     /// a keep holding none of its codes leaving no row before any other is
     /// searched and one holding every code dropped, then taken in column
-    /// order ([`in_column_order`]). A keep on a bound slot leaves the run as
-    /// it is or no row, by the bound code alone; one on the slot the run
-    /// sorts narrows it to the keep's
-    /// span by binary search ([`searched`](Self::searched)), which applies
-    /// a range, or a set of one code, whole. `false` then declines, for the
-    /// general match, a run left with a keep that match looks up for less
+    /// order ([`in_column_order`]) and applied ([`applied`](Self::applied)):
+    /// a keep on a bound slot leaves the run as it is or no row, by the
+    /// bound code alone; one the run searches narrows it to the keep's span
+    /// by binary search ([`searched`](Self::searched)), which applies a
+    /// range, or a set of one code, whole on the slot it sorts, and a
+    /// subject range on a reference run over a base sorted by subject. A
+    /// copy index's run that would test a subject range moves to the quad
+    /// table's rows of it instead, where reading them costs less, and its
+    /// keeps apply again there ([`moved_to_base`](Self::moved_to_base)).
+    /// It then declines, for the general match, a run left with a keep that
+    /// match looks up for less
     /// ([`declines`](Self::declines)), its read of a gap run's view weighed
     /// ([`still_declines`](Self::still_declines)), or longer than a checked
     /// run is read row by row ([`gap_rows`]): decided before any listing,
@@ -186,20 +196,17 @@ impl LocatedRun {
             self.clear_rows();
             return Ok(RunKept::Kept);
         };
-        let mut tested = Vec::new();
-        for (column, keep) in keeps.iter() {
-            if self.len() == 0 {
-                return Ok(RunKept::Kept);
-            }
-            let slot = column.index();
-            if let Some(code) = self.codes[slot] {
-                observe!(LocatedKeepPinned);
-                if !keep.admits(code) {
-                    self.clear_rows();
-                }
-            } else if !self.searched(slot, keep).await? {
-                tested.push((slot, keep));
-            }
+        let mut tested = self.applied(store, keeps.iter()).await?;
+        if self.moved_to_base(store, &tested).await? {
+            // A move binds no slot, so the keeps on bound slots, applied
+            // before it, hold of its rows too. Gathered first: a filter
+            // held across the searches' awaits would leave the future not
+            // `Send`.
+            let free: Vec<_> = keeps
+                .iter()
+                .filter(|(column, _)| self.codes[column.index()].is_none())
+                .collect();
+            tested = self.applied(store, free).await?;
         }
         let rows = self.len();
         if tested.is_empty() || rows == 0 {
@@ -253,6 +260,98 @@ impl LocatedRun {
             self.arm(&tables);
         }
         Ok(RunKept::Kept)
+    }
+
+    /// The run narrowed by the settled `keeps` that need no test, in order,
+    /// while it holds a row: a keep on a bound slot leaves the run or none
+    /// by the bound code, and one the run searches narrows it to the keep's
+    /// span ([`searched`](Self::searched)). The keeps left to test, each
+    /// beside its slot.
+    async fn applied<'k>(
+        &mut self,
+        store: &VortexRdfStore,
+        keeps: impl IntoIterator<Item = &'k (QuadColumn, Keep)>,
+    ) -> Result<Vec<(usize, &'k Keep)>> {
+        let mut tested = Vec::new();
+        for (column, keep) in keeps {
+            if self.len() == 0 {
+                break;
+            }
+            let slot = column.index();
+            if let Some(code) = self.codes[slot] {
+                observe!(LocatedKeepPinned);
+                if !keep.admits(code) {
+                    self.clear_rows();
+                }
+            } else if !self.searched(store, slot, keep).await? {
+                tested.push((slot, keep));
+            }
+        }
+        Ok(tested)
+    }
+
+    /// Whether the run, a sorted table's left to test a subject range among
+    /// `tested`, moved to the quad table's rows of the range: over a base
+    /// sorted by subject, which holds them as one run, found by two
+    /// searches ([`subject_rows`]), where checking the pattern's bound slots
+    /// at those rows costs less than testing the range at the run's
+    /// ([`Question::RunToBase`]). The moved run is the quad table's run of
+    /// those rows, checked there against every bound slot ([`sorted_run`])
+    /// and admitted as a planned run is ([`admit`]), its rows in base order:
+    /// one longer than [`gap_rows`] that its zones leave to check row by
+    /// row is not taken. Its keeps on free slots are to apply again, the
+    /// range then searched. A run that sorts the subject has already
+    /// searched the range (it is left to test only where a chunk declined)
+    /// and stays, as does one too short to move to any rows of the quad
+    /// table ([`moves_to_some_base`]), which is not searched for them.
+    /// Decided by the store and the keeps alone, never by a window.
+    async fn moved_to_base(
+        &mut self,
+        store: &VortexRdfStore,
+        tested: &[(usize, &Keep)],
+    ) -> Result<bool> {
+        let subject = QuadColumn::S.index();
+        let RunTable::Sorted { table, .. } = &self.table else {
+            return Ok(false);
+        };
+        if sorted_slot(*table, &self.codes) == Some(subject)
+            || !moves_to_some_base(self.len())
+            || !store.quads.subject_sorted()
+        {
+            return Ok(false);
+        }
+        let Some(range) = tested.iter().find_map(|&(slot, keep)| match keep {
+            Keep::Range(lo, hi) if slot == subject => Some([*lo, *hi]),
+            _ => None,
+        }) else {
+            return Ok(false);
+        };
+        // A located run's base has its tables (`located_run`), the quad
+        // table first.
+        let Some(tables) = Tables::of(store) else {
+            return Ok(false);
+        };
+        let Some(quads) = tables.sorted(0) else {
+            return Ok(false);
+        };
+        let Some(rows) = subject_rows(&quads[subject], range).await? else {
+            return Ok(false);
+        };
+        let base_rows = rows.end - rows.start;
+        if !decide(Question::RunToBase {
+            base_rows,
+            rows: self.len(),
+        })
+        .is_lookup()
+        {
+            return Ok(false);
+        }
+        // The quad table's run, led by no bound slot.
+        let Some(moved) = admit(sorted_run(self.codes, 0, 0, quads, rows), &tables).await? else {
+            return Ok(false);
+        };
+        *self = moved;
+        Ok(true)
     }
 
     /// Of a block's `rows`, which passed the run's positional checks and the
@@ -320,8 +419,9 @@ impl LocatedRun {
     /// a range by its bounds, on the slot a sorted run sorts or on the
     /// subject of a reference run, whose rows come in the quad table's order
     /// (by subject where the store sorts it, as the general match then
-    /// searches them; on another it tests the keep, so a decline costs the
-    /// run's test, never more than the general match); and a set of
+    /// searches them, and as the run then searches a range itself; on
+    /// another it tests the keep, so a decline costs the run's test, never
+    /// more than the general match); and a set of
     /// subjects, which it locates in the base, sorted by subject, and reads
     /// there in base order. On a copy index's run, whose view the general
     /// match serves, only while it looks them up rather than pass over the
@@ -405,10 +505,15 @@ impl LocatedRun {
     /// the slot a sorted run sorts, the run is narrowed to the keep's span,
     /// from the first row holding its first code to the last holding its
     /// last ([`span`](Self::span)), which holds exactly the rows a range, or
-    /// a set of one code, admits. `false` leaves a wider set to test on the
-    /// narrowed run, and a keep on any other slot, or one whose search a
-    /// chunk declines, to test on the run as it is.
-    async fn searched(&mut self, slot: usize, keep: &Keep) -> Result<bool> {
+    /// a set of one code, admits; a reference run over a base sorted by
+    /// subject is cut to a subject range's rows ([`cut`](Self::cut)).
+    /// `false` leaves a wider set to test on the narrowed run, and any other
+    /// keep, or one whose search a chunk declines, to test on the run as it
+    /// is.
+    async fn searched(&mut self, store: &VortexRdfStore, slot: usize, keep: &Keep) -> Result<bool> {
+        if matches!(self.table, RunTable::Reference { .. }) {
+            return self.cut(store, slot, keep).await;
+        }
         let Some(span) = self.span(slot, keep).await? else {
             return Ok(false);
         };
@@ -448,4 +553,67 @@ impl LocatedRun {
         };
         Ok(Some(from.start..if past_last { to.end } else { to.start }))
     }
+
+    /// Whether the run, a reference run, is cut to the quad table's rows of
+    /// `keep` on `slot`, a subject range over a base sorted by subject,
+    /// which applies it whole: the rows, one run of the base found by two
+    /// searches ([`subject_rows`]), and the run's positions listing them,
+    /// found by two more in its row ids, which ascend. The run keeps the
+    /// rows as its span, which a set or range listed from its other
+    /// reference index is cut to as well ([`RunTable::Reference`]), each
+    /// cut's within the last's. `false` for any other keep, or one whose
+    /// search a chunk declines.
+    async fn cut(&mut self, store: &VortexRdfStore, slot: usize, keep: &Keep) -> Result<bool> {
+        let subject = QuadColumn::S.index();
+        let (
+            RunTable::Reference {
+                rid, quads, span, ..
+            },
+            &Keep::Range(lo, hi),
+        ) = (&self.table, keep)
+        else {
+            return Ok(false);
+        };
+        if slot != subject || !store.quads.subject_sorted() {
+            return Ok(false);
+        }
+        let Some(rows) = subject_rows(&quads[subject], [lo, hi]).await? else {
+            return Ok(false);
+        };
+        let ids = rid.bounds_of(self.positions(), [rows.start, rows.end]);
+        let Some([from, to]) = ids.await? else {
+            return Ok(false);
+        };
+        let rows = match span {
+            Some(span) => shared(span, &rows),
+            None => rows,
+        };
+        observe!(LocatedKeepSearched);
+        self.narrow(from.start..to.start);
+        if let RunTable::Reference { span, .. } = &mut self.table {
+            *span = Some(rows);
+        }
+        Ok(true)
+    }
+}
+
+/// The rows `a` and `b` share: none, at the later start, where they share
+/// none.
+fn shared(a: &Range<u64>, b: &Range<u64>) -> Range<u64> {
+    let start = a.start.max(b.start);
+    start..a.end.min(b.end).max(start)
+}
+
+/// The quad table's rows whose subjects range over `lo..hi`, one run of a
+/// base sorted by subject, found by binary search in its subject column
+/// `subjects`: from the first row holding `lo` or a later code to the first
+/// holding `hi` or a later one. `None` where a chunk declines a search.
+async fn subject_rows(subjects: &Column, [lo, hi]: [TermCode; 2]) -> Result<Option<Range<u64>>> {
+    let Some(from) = subjects.lower_bound(lo).await? else {
+        return Ok(None);
+    };
+    let Some(to) = subjects.lower_bound(hi).await? else {
+        return Ok(None);
+    };
+    Ok(Some(from..to))
 }

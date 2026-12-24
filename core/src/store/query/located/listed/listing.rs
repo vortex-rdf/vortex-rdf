@@ -139,7 +139,7 @@ impl Listing {
             };
             return Some(listing.sliced(pays));
         }
-        let mut listing = Self::reference(tables, slot, keep)?;
+        let mut listing = Self::reference(tables, slot, keep, span)?;
         let index = REFERENCES.iter().position(|&(_, key)| key == slot)?;
         if let Some(code) = pins[GRAPH_SLOT]
             && let Some(graph) = tables.reference_graph(index)
@@ -147,23 +147,34 @@ impl Listing {
             listing.checked.push((graph.clone(), code));
             listing.covered |= 1 << GRAPH_SLOT;
         }
-        listing.span = span;
         listing.covered |= span_pins.unwrap_or(0) & pin_bits(pins);
         Some(listing.sliced(pays))
     }
 
     /// The listing of `keep`, a set or a range on `slot`, from the slot's
-    /// reference index alone, checking no pin: a reference run's keep, on
-    /// its other reference slot, which the run checks by id. A range of more
-    /// than two codes is listed as its slice. `None` for a slot with no
-    /// reference index, or a base without one.
-    pub(super) fn by_reference(tables: &Tables<'_>, slot: usize, keep: &Keep) -> Option<Self> {
-        Some(Self::reference(tables, slot, keep)?.sliced(|_| false))
+    /// reference index alone, checking no pin, within `span`'s quad-table
+    /// rows: a reference run's keep, on its other reference slot, which the
+    /// run checks by id, within the rows a subject range cut the run to. A
+    /// range of more than two codes is listed as its slice. `None` for a
+    /// slot with no reference index, or a base without one.
+    pub(super) fn by_reference(
+        tables: &Tables<'_>,
+        slot: usize,
+        keep: &Keep,
+        span: Option<Range<u64>>,
+    ) -> Option<Self> {
+        Some(Self::reference(tables, slot, keep, span)?.sliced(|_| false))
     }
 
     /// The listing of `keep` on `slot` from the slot's reference index,
-    /// checking no pin, a range left unsliced.
-    fn reference(tables: &Tables<'_>, slot: usize, keep: &Keep) -> Option<Self> {
+    /// within `span`'s quad-table rows, checking no pin, a range left
+    /// unsliced.
+    fn reference(
+        tables: &Tables<'_>,
+        slot: usize,
+        keep: &Keep,
+        span: Option<Range<u64>>,
+    ) -> Option<Self> {
         let index = REFERENCES.iter().position(|&(_, key)| key == slot)?;
         let [val, rid] = tables.reference(index)?;
         Some(Self {
@@ -174,7 +185,7 @@ impl Listing {
             reference: true,
             rid: rid.clone(),
             checked: Vec::new(),
-            span: None,
+            span,
             ascending: true,
             covered: 0,
         })
@@ -201,8 +212,8 @@ impl Listing {
 
     /// Whether each code's run is narrowed past its search: to the bound
     /// slots after the kept one, or cut to the span by binary search. A run
-    /// neither narrows (a reference run's, which the run checks by id) is
-    /// searched alone.
+    /// neither narrows (an uncut reference run's, which the run checks by
+    /// id) is searched alone.
     fn narrows(&self) -> bool {
         !self.narrowing.is_empty() || self.span.is_some() && self.ascending
     }

@@ -328,9 +328,14 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   it holds no more rows than the gap: at a gap of 7,999 rows `?p??`'s
 ///   reference run of 8,000 rows declines a range on `o`, and `?p?g`'s run
 ///   of 8,000 rows, its graph checked row by row, leaves the probe to the
-///   general match; at a gap of 8,000 rows that run tests a range on `s`
-///   (the copy index's run, sorted by `o`) or on `o` (the reference
-///   index's, whose slice costs more);
+///   general match; at a gap of 8,000 rows the reference index's run tests
+///   a range on `o`, whose slice costs more;
+/// - a range on `s` is searched in the subject-sorted base, whose rows of
+///   it are one run: a reference run is cut to the positions listing them,
+///   asking nothing, and a copy index's run that does not order `s`
+///   (`?p?g`'s, sorted by `o`) moves to them when, at 6 rows of its test
+///   each and 512 more, they cost less than its test, as the 200 products'
+///   1,200 rows do against its 8,000 and the 250 products' 1,500 do not;
 /// - a view reads a located keep's rows when, at 3 rows each, they cost no
 ///   more than its rows and 8,192 more: the catalog's 4,200 offers cost
 ///   more;
@@ -339,7 +344,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 30] = [
+pub(super) const CASES: [Case; 31] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -482,11 +487,19 @@ pub(super) const CASES: [Case; 30] = [
     ),
     // `?p?g`: the predicate's run, its graph checked row by row.
     case(
-        "?p?g s-range at a gap of 8,000 rows; copy: its run tests it",
+        "?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base",
         FeaturesInG1,
         S,
         ProductRange(200, 400),
         400,
+    )
+    .gap_rows(8_000),
+    case(
+        "?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it",
+        FeaturesInG1,
+        S,
+        ProductRange(200, 450),
+        500,
     )
     .gap_rows(8_000),
     case(
