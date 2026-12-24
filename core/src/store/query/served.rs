@@ -152,6 +152,25 @@ impl<'a> Served<'a> {
         })
     }
 
+    /// The rows a location of the view's subjects in the base is weighed
+    /// against, those of the pass it saves ([`Question::ServedLocate`],
+    /// [`Question::LocatedRowsRead`]): on file the view's rows, an unlocated
+    /// run located first ([`span`](Self::span)); in memory the most it may
+    /// hold ([`rows_at_most`](Self::rows_at_most)), its run's pending graph
+    /// check left pending, which that pass runs at every row of the run, as
+    /// a run no plan serves is weighed
+    /// ([`located_keep`](VortexRdfStore::located_keep)).
+    ///
+    /// [`Question::ServedLocate`]: crate::store::query::planner::Question::ServedLocate
+    /// [`Question::LocatedRowsRead`]: crate::store::query::planner::Question::LocatedRowsRead
+    async fn located_rows(&self) -> Result<usize> {
+        Ok(match &self.backend {
+            Backend::Memory { plan, .. } => plan.rows_at_most(),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.located_span().await?.len(),
+        })
+    }
+
     /// The index's `column`, searched through its cached probes: the
     /// component's in memory, the child's chunk probes on file. Sorted over
     /// the view's run where its key is the first the view's terms leave

@@ -448,9 +448,9 @@ async fn a_cut_reference_runs_set_lists_only_the_ranges_rows() {
 
 /// Under either index family, in every residency, every pattern of
 /// [`patterns`] kept to a subject range beside another keep answers brute
-/// force's rows and count, and, where its run answers rather than declines
-/// for the general match, each of its windows is its rows from the offset,
-/// in the run's order, whichever way the run reads them: the range of 1,500
+/// force's rows and count, and each of its windows is its rows from the
+/// offset, in the order they come in, whether its run answers, whichever
+/// way it reads them, or declines for the general match: the range of 1,500
 /// subjects, of 50 or of the last 1,700, beside a set of one object or two,
 /// of `rare`, of `g1` or of five subjects, a range of `"v1"` or of the four
 /// objects of `big`, of `rare` and the code after it, or of every code from
@@ -508,16 +508,10 @@ async fn subject_ranges_beside_other_keeps_answer_as_brute_force() {
                             want.len(),
                             "{what}: count"
                         );
-                        let rec = Recorder::start();
                         let rows = probe_rows(store, &probe).await;
-                        let declined = rec.count(&Event::LocatedKeepDeclined) > 0;
-                        drop(rec);
                         let mut sorted = rows.clone();
                         sorted.sort_unstable();
                         assert_eq!(sorted, want, "{what}: rows");
-                        if declined {
-                            continue;
-                        }
                         for (offset, limit) in
                             [(0, 7), (13, 40), (rows.len().saturating_sub(10), 50)]
                         {
