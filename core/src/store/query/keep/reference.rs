@@ -3,19 +3,21 @@
 //! `index:ref-p`, `??o?` by `index:ref-o`) leaves its run's ids unread and
 //! names its pattern (`query/matching`): its rows are those the pattern's
 //! located run holds, the run a probe of the same pattern reads
-//! (`query/located`). A keep on `p`, `o` or `g` of the view waits, the ids
-//! still unread ([`keep`]), but on a file run few enough rows to read point
-//! by point ([`read_by_points`]), and a read runs the waiting keeps on that
-//! run as a probe's keeps do: a keep on the other reference slot listed from
-//! that slot's own index where its codes and rows cost less than the run's
-//! test, a keep on a slot the pattern binds decided by the bound code, and
-//! any other tested at the run's rows as its blocks are read, a window or
-//! capped count walking them only to its last row. A read of every row that
-//! would test a keep at every row of the run passes over the run's ids
-//! instead, on either backend, the pass costing less (measured in memory;
-//! `pending.rs`). The kept rows are a view on the base, in base order
-//! ([`located_view`]), as a subject set located in the base leaves
-//! (`subjects.rs`).
+//! (`query/located`). A keep on `p`, `o` or `g` of the view, or a subject
+//! range over a base sorted by subject, waits, the ids still unread
+//! ([`keep`]), but on a file run few enough rows to read point by point
+//! ([`read_by_points`]), and a read runs the waiting keeps on that run as a
+//! probe's keeps do: a subject range cutting the run to the positions
+//! listing its rows, by searches alone, a keep on the other reference slot
+//! listed from that slot's own index where its codes and rows cost less
+//! than the run's test, a keep on a slot the pattern binds decided by the
+//! bound code, and any other tested at the run's rows as its blocks are
+//! read, a window or capped count walking them only to its last row. A
+//! read of every row that would test a keep at every row of a run no range
+//! cut passes over the run's ids instead, on either backend, the pass
+//! costing less (measured in memory; `pending.rs`). The kept rows are a
+//! view on the base, in base order ([`located_view`]), as a subject set
+//! located in the base leaves (`subjects.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`located_view`]: VortexRdfStore::located_view

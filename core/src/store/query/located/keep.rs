@@ -8,7 +8,8 @@
 //! sorted by subject, which holds a subject range's rows as one run, a
 //! reference run is cut to the positions listing those rows, and a copy
 //! index's run that would test the range moves to them where reading them
-//! costs less ([`moved_to_base`](LocatedRun::moved_to_base)); a set or range
+//! costs less ([`moved_to_base`](LocatedRun::moved_to_base)), a view's read
+//! taking a copy index's run only so ([`EveryRow::Passed`]); a set or range
 //! on `p` or `o` that the run neither binds nor sorts is read from its codes'
 //! own runs in that slot's own index (a range's as one slice of it where its
 //! codes would cost more) where those cost less than the test, which a window
@@ -111,8 +112,9 @@ pub(super) enum EveryRow {
     /// The run, testing the keep: a probe's read, which nothing else
     /// answers.
     Tested,
-    /// The caller's pass over the run's ids, which costs less: a
-    /// by-reference view's read.
+    /// The caller's pass over the run's ids, which costs less: a view's
+    /// read, which keeps the base's rows, so a run of another sorted table
+    /// left in its own order declines.
     Passed,
 }
 
@@ -170,11 +172,13 @@ impl LocatedRun {
     /// subject range on a reference run over a base sorted by subject. A
     /// copy index's run that would test a subject range moves to the quad
     /// table's rows of it instead, where reading them costs less, and its
-    /// keeps apply again there ([`moved_to_base`](Self::moved_to_base)).
-    /// It then declines, for the general match, a run left with a keep that
-    /// match looks up for less (a copy index's run with checks, its first:
-    /// [`declines`](Self::declines)), or longer than a checked run is read
-    /// row by row ([`gap_rows`]): decided before any listing,
+    /// keeps apply again there ([`moved_to_base`](Self::moved_to_base)). A
+    /// view's read (`every_row` [`EveryRow::Passed`]) declines a run of
+    /// another sorted table left in that table's order, whose rows are not
+    /// the base's. It then declines, for the general match, a run left with
+    /// a keep that match looks up for less (a copy index's run with checks,
+    /// its first: [`declines`](Self::declines)), or longer than a checked
+    /// run is read row by row ([`gap_rows`]): decided before any listing,
     /// by the store and the probe alone, never by its window. A run that
     /// answers turns a set or range on `p` or `o` it neither binds nor sorts
     /// into the rows its codes, or a range's slice, list in `store`'s own
@@ -215,6 +219,14 @@ impl LocatedRun {
             (tested, end_rows) = self.applied(store, free).await?;
         }
         let rows = self.len();
+        // A view keeps the base's rows: a run of another sorted table, left
+        // in that table's order, answers none of its reads.
+        if every_row == EveryRow::Passed
+            && rows > 0
+            && matches!(self.table, RunTable::Sorted { table, .. } if table != StoreTable::Quads)
+        {
+            return Ok(RunKept::Declined);
+        }
         if tested.is_empty() || rows == 0 {
             return Ok(RunKept::Kept);
         }
@@ -327,13 +339,7 @@ impl LocatedRun {
         tested: &[(usize, &Keep)],
     ) -> Result<bool> {
         let subject = QuadColumn::S.index();
-        let RunTable::Sorted { table, .. } = &self.table else {
-            return Ok(false);
-        };
-        if sorted_slot(*table, &self.codes) == Some(subject)
-            || !moves_to_some_base(self.len())
-            || !store.quads.subject_sorted()
-        {
+        if !self.may_move_to_base(store) {
             return Ok(false);
         }
         let Some(range) = tested.iter().find_map(|&(slot, keep)| match keep {
@@ -368,6 +374,20 @@ impl LocatedRun {
         };
         *self = moved;
         Ok(true)
+    }
+
+    /// Whether the run may move to the quad table's rows of a subject range
+    /// ([`moved_to_base`](Self::moved_to_base)), by the store and the run
+    /// alone, nothing read: a sorted table's run that does not sort the
+    /// subject, long enough to move to some rows of the quad table
+    /// ([`moves_to_some_base`]), over a base sorted by subject.
+    pub(super) fn may_move_to_base(&self, store: &VortexRdfStore) -> bool {
+        let RunTable::Sorted { table, .. } = &self.table else {
+            return false;
+        };
+        sorted_slot(*table, &self.codes) != Some(QuadColumn::S.index())
+            && moves_to_some_base(self.len())
+            && store.quads.subject_sorted()
     }
 
     /// Of a block's `rows`, which passed the run's positional checks and the

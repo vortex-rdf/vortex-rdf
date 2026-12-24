@@ -149,10 +149,10 @@ copy | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare 
 copy | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
 copy | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
 copy | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | probes: RunToBase lookup; probe match, views: nothing | known difference: paths
-copy | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | probes: RunToBase lookup; probe match, views: nothing | known difference: paths
-copy | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: RunLength pass, RunToBase pass; probe match, views: nothing | known difference: paths
-copy | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: RunLength pass, RunToBase pass; probe match, views: nothing | known difference: paths
+copy | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | all: RunToBase lookup
+copy | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | all: RunToBase lookup
+copy | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: RunLength pass, RunToBase pass; probe match, views: RunToBase pass | known difference: paths
+copy | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: RunLength pass, RunToBase pass; probe match, views: RunToBase pass | known difference: paths
 copy | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | all: nothing
 copy | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
 copy | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | probes: nothing; probe match, views: FoundRowsCheck lookup | known difference: paths

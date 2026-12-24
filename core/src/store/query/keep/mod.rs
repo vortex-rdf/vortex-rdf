@@ -154,6 +154,12 @@ impl VortexRdfStore {
     /// run sorts the subject behind the object, is located in the
     /// subject-sorted base instead, and kept as a view on the base, read in
     /// base order: finding its rows in the index would cost a search a row.
+    /// A subject range of such a whole view moves the view's pattern's run to
+    /// the base's rows of the range where checking the pattern's terms there
+    /// costs less than testing the range at the run's (asked when called,
+    /// none of the view's rows read, and asked alike by each read, whose
+    /// window or capped count reads those rows only to its last row), kept
+    /// as a view on the base, in base order; otherwise the pass tests it.
     /// A window, partition, keep or chained match of such a view tests its
     /// rows. In memory that pass reads the column through the serving
     /// component's probe; a column none reads (an encoding the probes
@@ -161,7 +167,9 @@ impl VortexRdfStore {
     /// subject set of a by-reference index's whole run (`?p??`, `??o?`),
     /// whose ids the match leaves unread, is located in the base the same
     /// way, none of the run's ids read, and a keep on its `p`, `o` or `g` (of
-    /// a pattern binding no subject) waits with them unread, but on file
+    /// a pattern binding no subject), or a subject range over a base sorted
+    /// by subject, which a read cuts the run to by searches alone, waits with
+    /// them unread, but on file
     /// where the run counts few enough rows to read point by point (at most
     /// 4,096), as a small selection's keep is read: such a keep reads the
     /// run's ids and is kept when called, where waiting it would walk the run
@@ -205,6 +213,19 @@ impl VortexRdfStore {
         if !self.has_pending_keeps() && self.served_lookup_waits(column, keep) {
             return Ok(self.with_waiting_lookup(column, keep));
         }
+        // A served view's subject range behind the run's key, asked now
+        // whether its run moves to the base's rows of it: if so a lookup
+        // waits, each read taking those rows, else the pass, as below.
+        // Boxed: the move's searches would otherwise enlarge every keep's
+        // future.
+        if !self.has_pending_keeps()
+            && let Some(moved) = Box::pin(self.served_range_moves(column, keep)).await?
+        {
+            if moved {
+                return Ok(self.with_waiting_lookup(column, keep));
+            }
+            return self.pass_waits(column, keep).await;
+        }
         // A keep no pass answers runs now, on the rows before the waiting
         // keeps, and its view carries them; any other keep waits with them.
         let unkept = self.without_pending_keeps();
@@ -230,8 +251,14 @@ impl VortexRdfStore {
         {
             return Ok(self.carrying_pending_keeps(kept));
         }
-        // A served pass in memory reads the column through a probe of the
-        // component: a column none reads is kept now, on the keeps' run.
+        self.pass_waits(column, keep).await
+    }
+
+    /// [`keep`](Self::keep) answered by a pass over the view's rows: waiting
+    /// with its other keeps, but where a served pass in memory reads the
+    /// column through a probe of the component and none reads it, kept now,
+    /// on the keeps' run.
+    async fn pass_waits(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
         if Served::of(&self.quads).is_some_and(|served| !served.passes(column)) {
             return self.resolved().await?.keep_now(column, keep).await;
         }

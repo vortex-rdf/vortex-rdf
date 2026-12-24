@@ -238,9 +238,11 @@ impl VortexRdfStore {
     /// The base rows, ascending, of the first `reach` matches (`usize::MAX`:
     /// every one) of `pattern` that every keep of `keeps` admits, read from
     /// the pattern's located run where a reference index holds it, whose
-    /// rows are the quad table's: the keeps applied as a probe's are
-    /// ([`LocatedRun::keep`]), the run walked from its start only as far as
-    /// its `reach`th kept row ([`PatternRows::Kept`]). Otherwise the caller
+    /// rows are the quad table's, or where a copy index's run moves to the
+    /// quad table's rows of a subject range among `keeps`: the keeps applied
+    /// as a probe's are ([`LocatedRun::keep`]), the run walked from its start
+    /// only as far as its `reach`th kept row ([`PatternRows::Kept`]), a
+    /// reach of no row reading none. Otherwise the caller
     /// passes over the rows the pattern matches: for any read where no
     /// reference run answers the pattern or the run declines its keeps for
     /// the general match ([`PatternRows::Declined`]), for this one where a
@@ -255,8 +257,17 @@ impl VortexRdfStore {
         let Some(mut run) = self.located_run(pattern).await? else {
             return Ok(PatternRows::Declined);
         };
-        // A sorted table's positions are its own rows, in its own order.
-        if !matches!(run.table, RunTable::Reference { .. }) {
+        // A sorted table's positions are its own rows, in its own order: its
+        // run answers only where it may move to the quad table's rows of a
+        // subject range, whose rows are the base's, in base order; the run
+        // declines once it does not.
+        let moves = || {
+            run.may_move_to_base(self)
+                && keeps.iter().any(|(column, keep)| {
+                    *column == QuadColumn::S && matches!(keep, Keep::Range(..))
+                })
+        };
+        if !matches!(run.table, RunTable::Reference { .. }) && !moves() {
             return Ok(PatternRows::Declined);
         }
         let limit = (reach != usize::MAX).then_some(reach);
