@@ -26,7 +26,7 @@ const NO_RUN_GRAPH: usize = 18;
 /// all seventeen graphs, more than a zone records, so the check neither
 /// skips a zone nor counts one from its record. Read from one file into
 /// memory and from the file.
-async fn served_stores() -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 2]) {
+pub(super) async fn served_stores() -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 2]) {
     let mut quads = zone_quads(Graphs::Seventeen);
     quads.push(make_quad(
         "http://example.org/other",
@@ -65,7 +65,7 @@ async fn wide_store() -> (tempfile::TempDir, VortexRdfStore) {
 }
 
 /// `(? type ? g{k})`, matched for its rows.
-async fn graph_view(store: &VortexRdfStore, k: usize) -> VortexRdfStore {
+pub(super) async fn graph_view(store: &VortexRdfStore, k: usize) -> VortexRdfStore {
     store
         .match_pattern(None, Some(&iri("type")), None, Some(&numbered_graph(k)))
         .await

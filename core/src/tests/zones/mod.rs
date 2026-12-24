@@ -4,6 +4,7 @@
 //! (`residual`, `pending_residual`, `bounds`), index runs checked inside
 //! their component (`component_runs`, `component_zones`), reference
 //! indexes' graph column (`reference_graphs`), file counts (`file_counts`),
+//! lookup keeps of a served run bound to a graph (`graph_lookups`),
 //! the recorded graphs (`value_counts`), the keep passes, of a view in
 //! base order (`keeps`) and of a served one (`served_keeps`), and the
 //! string layouts' zone maps (`string_zones`).
@@ -67,6 +68,7 @@ mod bounds;
 mod component_runs;
 mod component_zones;
 mod file_counts;
+mod graph_lookups;
 mod keeps;
 mod located;
 mod pending_residual;
