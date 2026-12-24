@@ -365,8 +365,8 @@ impl VortexRdfStore {
     /// This view's waiting keeps run over its every row, in order: the view
     /// they leave, with no keep waiting, in base order or, served, in its
     /// index's order. A by-reference view's run on the located run of its
-    /// pattern where that run lists a keep or tests nothing at its rows by
-    /// row id ([`pattern_kept`](Self::pattern_kept)), none of its ids read.
+    /// pattern where that run tests nothing at its rows by row id, each keep
+    /// listed ([`pattern_kept`](Self::pattern_kept)), none of its ids read.
     async fn run_pending_keeps_whole(&self) -> Result<Self> {
         let Some(pending) = &self.pending_keeps else {
             return Ok(self.clone());

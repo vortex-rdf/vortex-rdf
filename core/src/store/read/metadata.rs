@@ -124,9 +124,14 @@ pub struct ViewStatistics {
     /// terms.
     pub sort_order: Option<SortOrder>,
     /// Per column (`s`, `p`, `o`, `g`), the inclusive code range the view's
-    /// base rows are known to lie in (a pushed-down equality's code, a
-    /// subject run's first and last code), or `None` when nothing is known
-    /// without reading. Only the Dictionary layout has codes.
+    /// base rows are known to lie in, or `None` when nothing is known without
+    /// reading: the code a pushed-down equality binds the column to, or the
+    /// code the pattern binds it to of a match that left a run of at least
+    /// 1,024 rows unread on a view no copy index serves (a by-reference
+    /// `?p??` view's predicate, say), and a subject run's first and last
+    /// code. A range the rows lie in, not codes they are known to hold: a
+    /// view with no rows may still report one. Only the Dictionary layout has
+    /// codes.
     pub code_bounds: [Option<(TermCode, TermCode)>; 4],
     /// Per column (`s`, `p`, `o`, `g`), how many distinct values the view's
     /// rows hold, or `None` when nothing is known without reading.
@@ -242,13 +247,13 @@ impl VortexRdfStore {
         QuadColumn::ALL.map(|column| self.view_code_bounds(column))
     }
 
-    /// The inclusive range of codes this view's base rows hold in `column`,
-    /// where it is free to know: on an unserved view whose pending run names
-    /// its pattern, the code the match resolved for a column the pattern
-    /// binds ([`NamedRun`](crate::store::view::selection::NamedRun)); in
-    /// memory, the subject's first and last codes over a contiguous run of a
-    /// base sorted by it; on file, the code a pushed-down equality binds the
-    /// column to, while the view carries the filter. `None` for any other
+    /// The inclusive range of codes this view's base rows lie in, in
+    /// `column`, where it is free to know: on an unserved view whose pending
+    /// run names its pattern, the code the match resolved for a column the
+    /// pattern binds ([`NamedRun`](crate::store::view::selection::NamedRun));
+    /// in memory, the subject's first and last codes over a contiguous run of
+    /// a base sorted by it; on file, the code a pushed-down equality binds
+    /// the column to, while the view carries the filter. `None` for any other
     /// column or view, and on a layout other than Dictionary, which has no
     /// codes. The bounds a keep is settled by before its column's over the
     /// whole base ([`settled_by_bounds`](Self::settled_by_bounds)).
