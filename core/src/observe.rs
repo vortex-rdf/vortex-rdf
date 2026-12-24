@@ -158,6 +158,12 @@ pub(crate) enum Event {
     /// component's probes, as a file view's are: rows at positions (kept
     /// rows), or a run a point read takes, this many rows.
     ServedComponentPoints(usize),
+    /// A served view's rows that lie in runs of its index read run by run,
+    /// each run whole through the probes (in memory, the component's; on
+    /// file, those of the child's leaves the run spans), not row by row at
+    /// their positions: this many runs, holding this many rows, in one read
+    /// of the view's rows or one piece of a keep's pass over them.
+    ServedRunsRead { runs: usize, rows: usize },
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
     ServedRunChunks,

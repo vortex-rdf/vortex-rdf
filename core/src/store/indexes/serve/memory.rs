@@ -1,7 +1,8 @@
 //! [`InMemoryServePlan`]: a resolved in-memory view's quads sliced out of
 //! the answering index component's matched run, or read point by point
-//! through the component's probes: kept rows whatever their count, as a
-//! file view reads them, and a run when it is small.
+//! through the component's probes: kept rows, and the runs a keep's
+//! searches found, whatever their count, as a file view reads them, and a
+//! run when it is small.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,7 +16,9 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::Buffer;
 use vortex_mask::Mask;
 
-use super::{RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, positions_of};
+use super::{
+    PointRead, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, positions_of,
+};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::SortOrder;
@@ -298,45 +301,46 @@ impl InMemoryServePlan {
 
     /// The four `(s, p, o, g)` columns of the component's rows `read` takes,
     /// read point by point at their global positions through the component's
-    /// cached probes, with no slice or take: listed rows at their positions,
-    /// and a range whole. Each column as the `u64`s its probe reads, which
-    /// are the child's codes (a code column is `u64`, and a probe reads every
-    /// width as one), a range in one pass and positions a chunk of the column
-    /// at a time. The point read behind the decoded and the code-payload
-    /// serve and the chunk streams alike. `None` for a range a Vortex read
-    /// takes, and where a point read declines (a column no probe resolves,
-    /// such as a string copy's); the caller takes the rows off the component
-    /// ([`chunk`](Self::chunk)).
+    /// cached probes, with no slice or take: kept rows at their positions,
+    /// and a range or runs each run whole ([`PointRead`]). Each column as
+    /// the `u64`s its probe reads, which are the child's codes (a code
+    /// column is `u64`, and a probe reads every width as one), a run in one
+    /// pass and positions a chunk of the column at a time. The point read
+    /// behind the decoded and the code-payload serve and the chunk streams
+    /// alike. `None` for a range a Vortex read takes, and where a point read
+    /// declines (a column no probe resolves, such as a string copy's); the
+    /// caller takes the rows off the component ([`chunk`](Self::chunk)).
     fn point_columns(&self, read: &RowsRead) -> Option<[Buffer<TermCode>; 4]> {
-        if let RowsRead::VortexRange(_) = read {
+        let RowsRead::Points(points) = read else {
             return None;
-        }
-        let rows = PointRows::of(read);
+        };
+        let (rows, len) = (PointRows::of(read), points.len());
         let column = |name: &str| -> Option<Buffer<TermCode>> {
             let probe = self.probes.by_name(&self.array, name).flatten()?.probe();
-            let mut codes = vec![0; rows.len()];
+            let mut codes = vec![0; len];
             rows.read(probe, &mut codes);
             Some(Buffer::from(codes))
         };
         let [s, p, o, g] = PRIMARY_COLUMNS;
         let columns = [column(s)?, column(p)?, column(o)?, column(g)?];
+        rows.observe_runs();
         observe!(ServedComponentPoints(columns[0].len()));
         observe!(PointCodesRead(columns[0].len()));
         Some(columns)
     }
 
     /// The component's quad columns ([`quads`](Self::quads)) at the rows
-    /// `read` takes, not the row id: a slice of a range, or one take at
-    /// listed rows' positions (where no probe reads them point by point).
+    /// `read` takes, not the row id: a slice of a range, or one take at kept
+    /// rows' or runs' positions (where no probe reads them point by point).
     fn chunk(&self, read: &RowsRead) -> Result<ArrayRef> {
         Ok(match read {
-            RowsRead::Listed(positions) => {
-                let indices =
-                    PrimitiveArray::new(positions.clone(), Validity::NonNullable).into_array();
-                self.quads.take(indices)?
-            }
-            RowsRead::PointRange(range) | RowsRead::VortexRange(range) => {
+            RowsRead::Points(PointRead::Run(range)) | RowsRead::VortexRange(range) => {
                 self.quads.slice(range.start as usize..range.end as usize)?
+            }
+            RowsRead::Points(points) => {
+                let indices =
+                    PrimitiveArray::new(points.positions(), Validity::NonNullable).into_array();
+                self.quads.take(indices)?
             }
         })
     }
@@ -471,24 +475,29 @@ impl InMemoryServePlan {
 enum PointRows {
     /// A range.
     Range(Range<usize>),
+    /// Runs (ascending, disjoint, none empty).
+    Runs(Vec<Range<usize>>),
     /// Rows' positions.
     At(Vec<usize>),
 }
 
 impl PointRows {
-    /// The rows `read` takes, read point by point however wide: a range in
-    /// one pass, listed rows at their positions.
+    /// The rows `read` takes, read point by point however wide: a range,
+    /// and each of runs, in one pass, kept rows at their positions.
     fn of(read: &RowsRead) -> Self {
-        match read {
-            RowsRead::Listed(positions) => PointRows::At(
-                positions
-                    .iter()
+        let usize_range = |run: &Range<u64>| run.start as usize..run.end as usize;
+        let points = match read {
+            RowsRead::Points(points) => points,
+            RowsRead::VortexRange(range) => return PointRows::Range(usize_range(range)),
+        };
+        match points.runs() {
+            Some([run]) => PointRows::Range(usize_range(run)),
+            Some(runs) => PointRows::Runs(runs.iter().map(usize_range).collect()),
+            None => PointRows::At(
+                (points.positions().iter())
                     .map(|&position| position as usize)
                     .collect(),
             ),
-            RowsRead::PointRange(range) | RowsRead::VortexRange(range) => {
-                PointRows::Range(range.start as usize..range.end as usize)
-            }
         }
     }
 
@@ -496,25 +505,131 @@ impl PointRows {
     fn len(&self) -> usize {
         match self {
             PointRows::Range(range) => range.len(),
+            PointRows::Runs(runs) => runs.iter().map(Range::len).sum(),
             PointRows::At(positions) => positions.len(),
         }
     }
 
-    /// The `k`th row's position in the component.
-    fn position(&self, k: usize) -> u64 {
+    /// Calls `each` with every row's index among these rows and its
+    /// position in the component, in order.
+    fn each_position(&self, mut each: impl FnMut(usize, u64)) {
         match self {
-            PointRows::Range(range) => (range.start + k) as u64,
-            PointRows::At(positions) => positions[k] as u64,
+            PointRows::Range(range) => {
+                for (k, position) in range.clone().enumerate() {
+                    each(k, position as u64);
+                }
+            }
+            PointRows::Runs(runs) => {
+                let mut k = 0;
+                for run in runs {
+                    for position in run.clone() {
+                        each(k, position as u64);
+                        k += 1;
+                    }
+                }
+            }
+            PointRows::At(positions) => {
+                for (k, &position) in positions.iter().enumerate() {
+                    each(k, position as u64);
+                }
+            }
+        }
+    }
+
+    /// Calls `each` with every row's index among these rows, its position
+    /// in the component and its value in `codes` (one a row, as
+    /// [`read`](Self::read) fills it), in order: one loop over the codes
+    /// beside a range's, each run's or the listed positions, inlined into
+    /// the pass. Over 4,000-row runs a pass took 1.4 times the instructions
+    /// with this called out of line, and 2.2 times looking each code up by
+    /// its index beside chained iterators over the runs.
+    #[inline(always)]
+    fn each_coded(&self, codes: &[TermCode], mut each: impl FnMut(usize, u64, TermCode)) {
+        debug_assert_eq!(codes.len(), self.len(), "a code a row");
+        match self {
+            PointRows::Range(range) => {
+                for (k, &code) in codes.iter().enumerate() {
+                    each(k, (range.start + k) as u64, code);
+                }
+            }
+            PointRows::Runs(runs) => {
+                let mut k = 0;
+                for run in runs {
+                    for (position, &code) in run.clone().zip(&codes[k..k + run.len()]) {
+                        each(k, position as u64, code);
+                        k += 1;
+                    }
+                }
+            }
+            PointRows::At(positions) => {
+                for (k, (&position, &code)) in positions.iter().zip(codes).enumerate() {
+                    each(k, position as u64, code);
+                }
+            }
+        }
+    }
+
+    /// Calls `each` with every index of `picked` (indices among these rows,
+    /// ascending) beside its row's position in the component, in order: a
+    /// range's and listed rows' found at once, runs' in one walk over them.
+    fn each_position_of(&self, picked: &[usize], mut each: impl FnMut(usize, u64)) {
+        match self {
+            PointRows::Range(range) => {
+                for &k in picked {
+                    each(k, (range.start + k) as u64);
+                }
+            }
+            PointRows::Runs(runs) => {
+                // `run` holds the rows from index `first` on.
+                let (mut runs, mut run, mut first) = (runs.iter(), 0..0, 0);
+                for &k in picked {
+                    while k >= first + run.len() {
+                        first += run.len();
+                        run = runs.next().expect("a picked row among these").clone();
+                    }
+                    each(k, (run.start + (k - first)) as u64);
+                }
+            }
+            PointRows::At(positions) => {
+                for &k in picked {
+                    each(k, positions[k] as u64);
+                }
+            }
         }
     }
 
     /// The values `probe`'s column holds at these rows into `out` (one a
-    /// row): a range in one pass, positions in one batched read.
+    /// row): a range, and each of runs, in one pass, positions in one
+    /// batched read.
     fn read(&self, probe: &SortedProbe<'_>, out: &mut [u64]) {
         match self {
             PointRows::Range(range) => probe.read_into(range.start, out),
+            PointRows::Runs(runs) => {
+                let mut at = 0;
+                for run in runs {
+                    probe.read_into(run.start, &mut out[at..at + run.len()]);
+                    at += run.len();
+                }
+            }
             PointRows::At(positions) => probe.read_at(positions, out),
         }
+    }
+
+    /// Notes a read of these rows that takes runs whole
+    /// (`ServedRunsRead`): a range one run; listed rows, and no rows, note
+    /// nothing.
+    #[inline]
+    fn observe_runs(&self) {
+        observe!(
+            when self.len() > 0 && !matches!(self, PointRows::At(_)),
+            ServedRunsRead {
+                runs: match self {
+                    PointRows::Runs(runs) => runs.len(),
+                    _ => 1,
+                },
+                rows: self.len(),
+            }
+        );
     }
 }
 

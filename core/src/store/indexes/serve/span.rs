@@ -1,7 +1,9 @@
 //! What a served view covers of its index and how a read takes it: the
 //! view's span ([`ServedSpan`]: a range, the runs a keep's searches found,
-//! or the rows a narrowing kept, [`ServedRows`]), and the one choice both
-//! plans make between point reads and one Vortex read ([`RowsRead`]).
+//! or the rows a narrowing kept, [`ServedRows`]), the one choice both plans
+//! make between point reads and one Vortex read ([`RowsRead`]), and the rows
+//! a point read takes, runs whole and kept rows at their positions
+//! ([`PointRead`]).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -9,6 +11,10 @@ use std::sync::Arc;
 use vortex_buffer::{Buffer, BufferMut};
 
 use crate::error::Result;
+#[cfg(feature = "file-io")]
+use crate::observe::observe;
+#[cfg(any(test, feature = "file-io"))]
+use crate::store::array::batch_ranges;
 use crate::store::indexes::LazyRowIds;
 use crate::store::schema::RowId;
 use crate::store::view::selection::{point_sized, window_rows};
@@ -117,9 +123,10 @@ pub(crate) enum ServedSpan {
     /// point-read cap.
     Range(Range<u64>),
     /// The runs of the index a keep's searches found, several or one past
-    /// the point-read cap, or a window or partition of them: read point by
-    /// point at their rows, where a range that long would be sliced or
-    /// scanned.
+    /// the point-read cap, or a window or partition of them: read run by
+    /// run, each whole through the probes ([`PointRead::Runs`]), where a
+    /// range that long would be sliced or scanned, or, where they are short,
+    /// at their positions ([`SpanRuns::read`]).
     Runs(Arc<SpanRuns>),
     /// The rows a keep or a chained match tested and kept, a window or
     /// partition of them, or an unlocated run's rows where they are not
@@ -141,7 +148,7 @@ impl ServedSpan {
     /// The span of `runs` (ascending, disjoint runs of the index; adjacent
     /// ones merge, empty ones drop): a range for one within the point-read
     /// cap ([`point_sized`]), which a read takes in one pass, else the runs,
-    /// read point by point at their rows. No run is the empty range.
+    /// read run by run. No run is the empty range.
     pub(crate) fn of_runs(runs: impl IntoIterator<Item = Range<u64>>) -> Self {
         let mut merged: Vec<Range<u64>> = Vec::new();
         for run in runs.into_iter().filter(|run| !run.is_empty()) {
@@ -190,15 +197,16 @@ impl ServedSpan {
         }
     }
 
-    /// How a read takes rows `window` of the span (positions in it): runs'
-    /// and kept rows point by point, a range's as the whole range is read
-    /// ([`RowsRead`]).
+    /// How a read takes rows `window` of the span (positions in it): runs
+    /// cut to the window, each whole, or at their positions where they are
+    /// short ([`SpanRuns::read`]), and kept rows at their positions, point
+    /// by point; a range's as the whole range is read ([`RowsRead`]).
     pub(crate) fn read(&self, window: Range<usize>) -> RowsRead {
-        match self {
-            ServedSpan::Range(range) => RowsRead::window(range, window),
-            ServedSpan::Runs(runs) => RowsRead::Listed(positions_of(&runs.cut(window))),
-            ServedSpan::Kept(rows) => RowsRead::Listed(rows.positions.slice(window)),
-        }
+        RowsRead::Points(match self {
+            ServedSpan::Range(range) => return RowsRead::window(range, window),
+            ServedSpan::Runs(runs) => runs.read(window),
+            ServedSpan::Kept(rows) => PointRead::At(rows.positions.slice(window)),
+        })
     }
 
     /// The span's rows inside `runs` (ascending runs of the index inside
@@ -230,7 +238,7 @@ impl ServedSpan {
             ServedSpan::Range(range) => {
                 ServedSpan::Range(range.start + piece.start as u64..range.start + piece.end as u64)
             }
-            ServedSpan::Runs(runs) => ServedSpan::of_runs(runs.cut(piece)),
+            ServedSpan::Runs(runs) => ServedSpan::of_runs(runs.cut(piece).0),
             ServedSpan::Kept(rows) => ServedSpan::Kept(Arc::new(rows.slice(piece))),
         }
     }
@@ -252,6 +260,16 @@ impl ServedSpan {
     }
 }
 
+/// The fewest rows the runs a read touches average, their whole lengths
+/// counted, for it to take each whole ([`PointRead::of_runs`]). Shorter
+/// runs are read at their positions ([`PointRead::At`]), where a probe
+/// reads the rows of every run in one chunk in one batch, while a read of
+/// each run whole costs a probe call a run. Measured over objects of 4 to
+/// 4,000 subjects each, spread through their predicate: whole reads were
+/// slower at 4 and 8 rows a run, about as fast at 16 and 32, and 1.3 to 3
+/// times as fast from 64.
+const WHOLE_RUN_MIN_ROWS: usize = 64;
+
 /// The runs of a [`ServedSpan::Runs`] (ascending, disjoint, none empty)
 /// beside how many rows they hold.
 pub(crate) struct SpanRuns {
@@ -268,22 +286,31 @@ impl SpanRuns {
         }
     }
 
-    /// Rows `window` (positions in these rows) as runs of the index.
-    fn cut(&self, window: Range<usize>) -> Vec<Range<u64>> {
-        let mut cut = Vec::new();
-        let mut at = 0;
+    /// How a read takes rows `window` (positions in these rows): the runs
+    /// it touches, cut to it, each whole or at their positions by the
+    /// runs' whole lengths ([`PointRead::of_runs`]).
+    fn read(&self, window: Range<usize>) -> PointRead {
+        let (cut, touched) = self.cut(window);
+        PointRead::of_runs(cut, touched)
+    }
+
+    /// Rows `window` (positions in these rows) as runs of the index, beside
+    /// how many rows the runs it touches hold whole.
+    fn cut(&self, window: Range<usize>) -> (Vec<Range<u64>>, usize) {
+        let (mut cut, mut touched, mut at) = (Vec::new(), 0, 0);
         for run in &self.runs {
             let rows = (run.end - run.start) as usize;
             let (from, to) = (window.start.max(at), window.end.min(at + rows));
             if from < to {
                 cut.push(run.start + (from - at) as u64..run.start + (to - at) as u64);
+                touched += rows;
             }
             at += rows;
             if at >= window.end {
                 break;
             }
         }
-        cut
+        (cut, touched)
     }
 }
 
@@ -338,18 +365,16 @@ fn runs_within(span: &[Range<u64>], runs: &[Range<u64>]) -> Vec<Range<u64>> {
 
 /// How a read takes rows of a served view: the one decision both plans make
 /// between point reads through the index's probes and one Vortex read, for
-/// the view's span ([`ServedSpan::read`]). Listed rows (kept rows, or the
-/// runs a keep's searches found) are read point by point whatever their
-/// count, and so is a range within the point-read cap ([`point_sized`]); a
+/// the view's span ([`ServedSpan::read`]). Kept rows and the runs a keep's
+/// searches found are read point by point whatever their count, and so is a
+/// range within the point-read cap ([`point_sized`]) ([`PointRead`]); a
 /// wider range is read by one Vortex read, a slice of the component in
 /// memory and a scan of the child's range on file. A window of a range is
 /// read as the whole range is, so every window of a stream of it reads
 /// alike.
 pub(crate) enum RowsRead {
-    /// Listed rows at these positions of the index (ascending).
-    Listed(Buffer<u64>),
-    /// Rows of a range a point read takes.
-    PointRange(Range<u64>),
+    /// Rows a point read takes.
+    Points(PointRead),
     /// Rows of a range a Vortex read takes.
     VortexRange(Range<u64>),
 }
@@ -360,10 +385,134 @@ impl RowsRead {
     fn window(range: &Range<u64>, window: Range<usize>) -> Self {
         let rows = range.start + window.start as u64..range.start + window.end as u64;
         if point_sized(range.end - range.start) {
-            RowsRead::PointRange(rows)
+            RowsRead::Points(PointRead::Run(rows))
         } else {
             RowsRead::VortexRange(rows)
         }
+    }
+}
+
+/// The rows of the index a point read takes through its probes
+/// ([`RowsRead::Points`]), in the index's order: runs of the index, each
+/// read whole, where a probe reads a run's rows in one pass (a chunk
+/// unpacked, a dictionary's values decoded, once for the run), or rows at
+/// their positions: those a keep or a chained match tested and kept, which
+/// are not contiguous, and those of runs too short to read one by one.
+#[derive(Clone)]
+pub(crate) enum PointRead {
+    /// Rows at these positions of the index (ascending): kept rows, or
+    /// the rows of short runs.
+    At(Buffer<u64>),
+    /// One run of the index: a range within the point-read cap, or a window
+    /// of one.
+    Run(Range<u64>),
+    /// Runs of the index (ascending, disjoint, none empty): those a keep's
+    /// searches found, or a window of them.
+    Runs(Vec<Range<u64>>),
+}
+
+impl PointRead {
+    /// A read of `runs` (ascending, disjoint, none empty), cut from runs
+    /// that hold `touched` rows whole: each run whole where those average
+    /// at least [`WHOLE_RUN_MIN_ROWS`] rows, or there is one, else their
+    /// rows at their positions. A window straddling two long runs reads
+    /// them whole however short it cuts them; one over short runs reads
+    /// their rows at their positions however long the span's other runs.
+    fn of_runs(runs: Vec<Range<u64>>, touched: usize) -> Self {
+        if runs.len() > 1 && touched / WHOLE_RUN_MIN_ROWS < runs.len() {
+            PointRead::At(positions_of(&runs))
+        } else {
+            PointRead::Runs(runs)
+        }
+    }
+
+    /// How many rows these are.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            PointRead::At(positions) => positions.len(),
+            PointRead::Run(run) => (run.end - run.start) as usize,
+            PointRead::Runs(runs) => runs.iter().map(|run| (run.end - run.start) as usize).sum(),
+        }
+    }
+
+    /// The runs of the index these rows are, each read whole; `None` for
+    /// kept rows.
+    pub(crate) fn runs(&self) -> Option<&[Range<u64>]> {
+        match self {
+            PointRead::At(_) => None,
+            PointRead::Run(run) => Some(std::slice::from_ref(run)),
+            PointRead::Runs(runs) => Some(runs),
+        }
+    }
+
+    /// The rows' positions in the index, in order: kept rows' own (shared),
+    /// or a run's or runs' rows listed ([`positions_of`]).
+    pub(crate) fn positions(&self) -> Buffer<u64> {
+        match self {
+            PointRead::At(positions) => positions.clone(),
+            PointRead::Run(run) => positions_of(std::slice::from_ref(run)),
+            PointRead::Runs(runs) => positions_of(runs),
+        }
+    }
+
+    /// These rows in batches of `batch_rows` (not zero), in order, each of
+    /// that many rows but the last ([`batch_ranges`]): kept rows' positions
+    /// shared, a run cut where the batches end, and runs cut there in one
+    /// walk over them, where cutting each batch from the runs would walk
+    /// them again a batch, each batch of runs read whole or at their
+    /// positions by the lengths of the runs it touches
+    /// ([`PointRead::of_runs`]).
+    #[cfg(any(test, feature = "file-io"))]
+    pub(crate) fn batches(self, batch_rows: usize) -> Vec<PointRead> {
+        assert!(batch_rows > 0, "batches of no rows");
+        match self {
+            PointRead::At(positions) => batch_ranges(positions.len(), batch_rows)
+                .map(|batch| PointRead::At(positions.slice(batch)))
+                .collect(),
+            PointRead::Run(run) => batch_ranges((run.end - run.start) as usize, batch_rows)
+                .map(|batch| {
+                    PointRead::Run(run.start + batch.start as u64..run.start + batch.end as u64)
+                })
+                .collect(),
+            PointRead::Runs(runs) => {
+                let mut batches = Vec::new();
+                let (mut batch, mut touched) = (Vec::new(), 0);
+                let mut left = batch_rows as u64;
+                for mut run in runs {
+                    let rows = (run.end - run.start) as usize;
+                    while !run.is_empty() {
+                        let end = run.end.min(run.start + left);
+                        batch.push(run.start..end);
+                        touched += rows;
+                        left -= end - run.start;
+                        run.start = end;
+                        if left == 0 {
+                            let cut = std::mem::take(&mut batch);
+                            batches.push(PointRead::of_runs(cut, std::mem::take(&mut touched)));
+                            left = batch_rows as u64;
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    batches.push(PointRead::of_runs(batch, touched));
+                }
+                batches
+            }
+        }
+    }
+
+    /// Notes a read that takes these rows' runs whole
+    /// (`ServedRunsRead`): kept rows, and no rows, note nothing.
+    #[cfg(feature = "file-io")]
+    #[inline]
+    pub(crate) fn observe_runs(&self) {
+        observe!(
+            when self.len() > 0 && self.runs().is_some(),
+            ServedRunsRead {
+                runs: self.runs().map_or(0, <[Range<u64>]>::len),
+                rows: self.len(),
+            }
+        );
     }
 }
 
@@ -396,5 +545,185 @@ mod tests {
         });
         assert_eq!(dense.len(), 5_000);
         assert_eq!(dense.positions.as_slice()[..3], [0, 2, 4]);
+    }
+
+    /// The point read a read of a span takes ([`ServedSpan::read`]).
+    fn point_read(span: &ServedSpan, window: Range<usize>) -> PointRead {
+        match span.read(window) {
+            RowsRead::Points(read) => read,
+            RowsRead::VortexRange(range) => panic!("{range:?} read by Vortex"),
+        }
+    }
+
+    /// A read of runs takes them whole, cut to its window; a read of a
+    /// range within the point-read cap takes its window as one run; kept
+    /// rows are read at their positions.
+    #[test]
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "a read's runs are a list of ranges, and a read inside one run holds just one"
+    )]
+    fn a_span_reads_runs_whole_and_kept_rows_at_their_positions() {
+        let runs = ServedSpan::of_runs([300..500, 2_000..4_000, 4_100..4_200, 6_000..9_500]);
+        let read = point_read(&runs, 100..2_500);
+        let cut = [400..500, 2_000..4_000, 4_100..4_200, 6_000..6_200];
+        assert_eq!(read.runs(), Some(&cut[..]));
+        assert_eq!(read.len(), 2_400);
+        let inside = point_read(&runs, 500..900);
+        assert_eq!(inside.runs(), Some(&[2_300..2_700][..]), "inside a run");
+        assert_eq!(point_read(&runs, 0..0).runs(), Some(&[][..]), "no rows");
+
+        let range = ServedSpan::Range(100..400);
+        assert_eq!(point_read(&range, 10..20).runs(), Some(&[110..120][..]));
+
+        let kept = ServedSpan::Kept(Arc::new(ServedRows {
+            positions: Buffer::from(vec![1, 4, 9, 16]),
+            rids: Buffer::from(vec![7, 6, 5, 4]),
+        }));
+        let read = point_read(&kept, 1..3);
+        assert_eq!(read.runs(), None);
+        assert_eq!(read.positions().as_slice(), [4, 9]);
+    }
+
+    /// Runs averaging fewer than [`WHOLE_RUN_MIN_ROWS`] rows are read at
+    /// their positions, where the rows of several runs in one chunk are
+    /// read in one batch; at that average they are read whole, however a
+    /// window cuts them, and a window inside one run reads it whole however
+    /// short.
+    #[test]
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "a read's runs are a list of ranges, and a window inside one run holds just one"
+    )]
+    fn short_runs_read_at_their_positions() {
+        let short = ServedSpan::of_runs([3..5, 20..40, 41..42, 60..95]);
+        let read = point_read(&short, 1..25);
+        assert_eq!(read.runs(), None, "runs of 6 rows on average");
+        let cut = positions_of(&[4..5, 20..40, 41..42, 60..62]);
+        assert_eq!(read.positions().as_slice(), cut.as_slice());
+        assert_eq!(
+            point_read(&short, 5..9).runs(),
+            Some(&[23..27][..]),
+            "one run"
+        );
+
+        let rows = WHOLE_RUN_MIN_ROWS as u64;
+        let long = ServedSpan::of_runs([0..rows, 2 * rows..3 * rows]);
+        let both = 2 * WHOLE_RUN_MIN_ROWS;
+        assert_eq!(
+            point_read(&long, 0..both).runs(),
+            Some(&[0..rows, 2 * rows..3 * rows][..]),
+            "runs of the fewest rows read whole"
+        );
+        assert_eq!(
+            point_read(&long, both / 2 - 2..both / 2 + 2).runs(),
+            Some(&[rows - 2..rows, 2 * rows..2 * rows + 2][..]),
+            "a window cutting them short"
+        );
+        let fewer = ServedSpan::of_runs([0..rows - 1, 2 * rows..3 * rows]);
+        assert_eq!(point_read(&fewer, 0..both - 1).runs(), None, "a row fewer");
+    }
+
+    /// A span whose run of 100 times [`WHOLE_RUN_MIN_ROWS`] rows comes
+    /// before 20 runs of 2 rows: its runs average past the fewest rows.
+    fn mixed_runs() -> ServedSpan {
+        let long = 100 * WHOLE_RUN_MIN_ROWS as u64;
+        let short = (0..20).map(|i| 2 * long + 10 * i..2 * long + 10 * i + 2);
+        ServedSpan::of_runs(std::iter::once(0..long).chain(short))
+    }
+
+    /// A window decides by the runs it touches, their whole lengths
+    /// counted: over the short runs of a span whose runs average past
+    /// [`WHOLE_RUN_MIN_ROWS`], it reads their rows at their positions.
+    #[test]
+    fn a_window_decides_by_the_runs_it_touches() {
+        let (span, long) = (mixed_runs(), 100 * WHOLE_RUN_MIN_ROWS);
+        let short = point_read(&span, long..long + 40);
+        assert_eq!(short.runs(), None, "the short runs");
+        assert_eq!(short.len(), 40);
+        assert_eq!(
+            point_read(&span, long - 1..long + 2).runs().map(<[_]>::len),
+            Some(2),
+            "a long run's end"
+        );
+        assert_eq!(
+            point_read(&span, 0..long + 40).runs().map(<[_]>::len),
+            Some(21),
+            "every run"
+        );
+    }
+
+    /// The batches of a read of runs decide by the runs each touches: those
+    /// of a long run read it whole, those of short runs at their positions.
+    #[test]
+    fn batches_decide_by_the_runs_they_touch() {
+        let (span, long) = (mixed_runs(), 100 * WHOLE_RUN_MIN_ROWS);
+        // Batches of half the long run and the rows of 5 short runs.
+        let batches = point_read(&span, 0..long + 40).batches((long + 10) / 2);
+        let wholes: Vec<_> = batches
+            .iter()
+            .map(|batch| batch.runs().map(<[_]>::len))
+            .collect();
+        assert_eq!(
+            wholes,
+            [Some(1), Some(6), None],
+            "a long run's batch, its end beside 5 short runs, then short runs"
+        );
+        let rows: Vec<u64> = batches
+            .iter()
+            .flat_map(|batch| batch.positions().to_vec())
+            .collect();
+        assert_eq!(
+            rows,
+            positions_of(point_read(&span, 0..long + 40).runs().unwrap()).to_vec()
+        );
+    }
+
+    /// A point read in batches of any size holds its rows once, in order,
+    /// every batch but the last as many as asked: kept rows' positions,
+    /// and a run's and runs' rows cut where the batches end, no run empty.
+    #[test]
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "a batch's runs are a list of ranges, and the last batch across runs holds just one"
+    )]
+    fn point_reads_batch_their_rows_in_order() {
+        let reads = [
+            (
+                "kept rows",
+                PointRead::At(Buffer::from(vec![1, 4, 9, 16, 25, 36, 49])),
+            ),
+            ("a run", PointRead::Run(10..30)),
+            ("runs", PointRead::Runs(vec![3..5, 20..40, 41..42, 60..95])),
+            ("no rows", PointRead::Runs(Vec::new())),
+        ];
+        for (shape, read) in reads {
+            let positions = read.positions().to_vec();
+            assert_eq!(positions.len(), read.len(), "{shape}");
+            for batch_rows in [1, 2, 3, 7, read.len().max(1), read.len() + 5] {
+                let tag = format!("{shape} in batches of {batch_rows}");
+                let batches = read.clone().batches(batch_rows);
+                assert_eq!(batches.len(), read.len().div_ceil(batch_rows), "{tag}");
+                let rows: Vec<u64> = (batches.iter())
+                    .flat_map(|batch| batch.positions().to_vec())
+                    .collect();
+                assert_eq!(rows, positions, "{tag}");
+                for (n, batch) in batches.iter().enumerate() {
+                    let left = read.len() - n * batch_rows;
+                    assert_eq!(batch.len(), left.min(batch_rows), "{tag}: batch {n}");
+                    let runs = batch.runs().unwrap_or_default();
+                    assert!(runs.iter().all(|run| !run.is_empty()), "{tag}: {runs:?}");
+                }
+            }
+        }
+        let long = WHOLE_RUN_MIN_ROWS as u64;
+        let crossing =
+            PointRead::Runs(vec![0..long, 2 * long..3 * long]).batches(long as usize + 1);
+        assert_eq!(
+            crossing[0].runs(),
+            Some(&[0..long, 2 * long..2 * long + 1][..]),
+            "a batch across runs"
+        );
+        assert_eq!(crossing[1].runs(), Some(&[2 * long + 1..3 * long][..]));
     }
 }

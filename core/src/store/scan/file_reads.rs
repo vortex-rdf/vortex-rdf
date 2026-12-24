@@ -6,6 +6,7 @@
 //! no store state.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream};
@@ -81,8 +82,32 @@ struct PointRows<'a> {
     handles: Vec<Arc<vortex_rdf_encoded_search::ColumnChunks>>,
     eqs: CodeEqs,
     /// The rows read: those a filtered read's checks passed, or a served
-    /// read's positions, borrowed.
-    rows: Cow<'a, [u64]>,
+    /// read's rows, borrowed.
+    rows: ReadRows<'a>,
+}
+
+/// The rows a point read takes: listed rows (ascending), or runs of rows
+/// (ascending, disjoint, none empty), each read whole through the probes of
+/// the chunks it spans ([`ColumnChunks::values_in`]), where its rows listed
+/// would be found one by one.
+///
+/// [`ColumnChunks::values_in`]: vortex_rdf_encoded_search::ColumnChunks::values_in
+pub(crate) enum ReadRows<'a> {
+    /// Listed rows: those a filtered read's checks passed, or the rows a
+    /// served view kept.
+    At(Cow<'a, [u64]>),
+    /// Runs of a served view's rows.
+    Runs(&'a [Range<u64>]),
+}
+
+impl ReadRows<'_> {
+    /// How many rows these are.
+    fn len(&self) -> usize {
+        match self {
+            ReadRows::At(rows) => rows.len(),
+            ReadRows::Runs(runs) => runs.iter().map(|run| (run.end - run.start) as usize).sum(),
+        }
+    }
 }
 
 impl PointRows<'_> {
@@ -127,14 +152,15 @@ impl PointRows<'_> {
         Ok(Some(Self {
             handles,
             eqs,
-            rows: Cow::Owned(rows),
+            rows: ReadRows::At(Cow::Owned(rows)),
         }))
     }
 
     /// The rows' values of `columns`, the columns `handles` read, in
     /// their order, one value column each: a column the filter pins filled
-    /// with its code, every other read point by point ([`values_at`]), so no
-    /// column is read twice. `None` when a chunk the reads reach has no probe.
+    /// with its code, every other read point by point, listed rows at their
+    /// rows ([`values_at`]) and runs each whole, so no column is read twice.
+    /// `None` when a chunk the reads reach has no probe.
     async fn columns(
         &self,
         file: &NativeStoreFile,
@@ -142,12 +168,15 @@ impl PointRows<'_> {
     ) -> Result<Option<Vec<Vec<u64>>>> {
         let mut out = Vec::with_capacity(columns.len());
         for (handle, column) in self.handles.iter().zip(columns) {
-            let values = match self.eqs.code(column) {
-                Some(code) => vec![code; self.rows.len()],
-                None => match values_at(file, handle, &self.rows).await? {
-                    Some(values) => values,
-                    None => return Ok(None),
-                },
+            let read = match (self.eqs.code(column), &self.rows) {
+                (Some(code), _) => Some(vec![code; self.rows.len()]),
+                (None, ReadRows::At(rows)) => values_at(file, handle, rows).await?,
+                (None, ReadRows::Runs(runs)) => {
+                    (handle.values_in(runs, &file.segment_source(), file.session())).await?
+                }
+            };
+            let Some(values) = read else {
+                return Ok(None);
             };
             out.push(values);
         }
@@ -408,15 +437,14 @@ fn u64_struct(
     Ok(Some(named_struct(columns, children, len)?.into_array()))
 }
 
-/// The rows of a serving `component` at its child rows `positions`
-/// (ascending), every column of `columns` read, under no filter: what the
-/// component's point reads take. `None` for a column the file holds no chunk
-/// probes of.
+/// The rows of a serving `component` at its child rows `rows`, every
+/// column of `columns` read, under no filter: what the component's point
+/// reads take. `None` for a column the file holds no chunk probes of.
 fn component_points<'a>(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    positions: &'a [u64],
+    rows: ReadRows<'a>,
 ) -> Option<PointRows<'a>> {
     let handles = columns
         .iter()
@@ -425,7 +453,7 @@ fn component_points<'a>(
     Some(PointRows {
         handles,
         eqs: CodeEqs::default(),
-        rows: Cow::Borrowed(positions),
+        rows,
     })
 }
 
@@ -436,26 +464,26 @@ pub(crate) async fn component_point_values(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    positions: &[u64],
+    rows: ReadRows<'_>,
 ) -> Result<Option<Vec<Vec<u64>>>> {
-    match component_points(file, component, columns, positions) {
+    match component_points(file, component, columns, rows) {
         Some(rows) => rows.columns(file, columns).await,
         None => Ok(None),
     }
 }
 
-/// The component's `columns` at the child rows `positions` (ascending),
-/// read point by point through its cached chunk probes into one canonical
-/// child-named chunk, in the order of `positions`: a located run's rows, or
-/// the rows a narrowed served view kept of one. `Ok(None)` declines (a column
-/// or chunk without a probe).
+/// The component's `columns` at the child rows `rows`, read point by point
+/// through its cached chunk probes into one canonical child-named chunk, in
+/// the rows' order: a located run's rows, the runs a keep's searches found
+/// in one, or the rows a narrowed served view kept of one. `Ok(None)`
+/// declines (a column or chunk without a probe).
 pub(crate) async fn component_point_rows(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    positions: &[u64],
+    rows: ReadRows<'_>,
 ) -> Result<Option<ArrayRef>> {
-    let Some(points) = component_points(file, component, columns, positions) else {
+    let Some(points) = component_points(file, component, columns, rows) else {
         return Ok(None);
     };
     let Some(values) = points.columns(file, columns).await? else {

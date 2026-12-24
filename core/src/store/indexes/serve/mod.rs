@@ -26,7 +26,7 @@
 //! plan never touch them.
 //!
 //! What a served view covers of its index ([`ServedSpan`], [`ServedRows`])
-//! and how a read takes it ([`RowsRead`]) live in [`span`].
+//! and how a read takes it ([`RowsRead`], [`PointRead`]) live in [`span`].
 
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArray;
@@ -54,7 +54,9 @@ mod zones;
 #[cfg(feature = "file-io")]
 pub(crate) use file::{FileServePlan, PlanRead};
 pub(crate) use memory::InMemoryServePlan;
-pub(crate) use span::{RowsRead, ServedRows, ServedSpan, SpanRows, kept_buffer, positions_of};
+pub(crate) use span::{
+    PointRead, RowsRead, ServedRows, ServedSpan, SpanRows, kept_buffer, positions_of,
+};
 
 /// The decode both serve plans share. A serving child holds the whole quad
 /// under the primary column names ([`PRIMARY_COLUMNS`]) beside the primary
