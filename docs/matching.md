@@ -2010,16 +2010,16 @@ A set or range on `p` or `o` that a run or view neither pins nor orders (`o`
 of a subject's run in the quad table or of a predicate's in `index:ref-p`,
 `p` of an object's in `index:ospg` or `index:ref-o`, either over every row)
 can be read from that slot's own index instead of tested at every row
-([`Listing`](../core/src/store/query/located/listed/listing.rs#L30)): a copy
-whose key leads with the slot (`index:posg` for `p`, `index:ospg` for `o`),
-else the slot's reference index (`index:ref-p`, `index:ref-o`). Each code's
-run there holds every row with the code in that slot. A copy's run is
-narrowed by binary search to the codes the pattern pins after the slot in
-its key order, its other pins checked in place on its own columns; a
-reference run's graph, where the pattern pins one, is checked on its child's
-own `g`. Each run is cut to the rows from the run's or view's first to its
-last, by binary search where its row ids ascend, and the runs merge by row
-id: the kept rows, in base order.
+([`Listing`](../core/src/store/query/located/listed/listing.rs#L30)): a copy whose
+key leads with the slot (`index:posg` for `p`, `index:ospg` for `o`), else
+the slot's reference index (`index:ref-p`, `index:ref-o`). Each code's run
+there holds every row with the code in that slot. A copy's run is narrowed
+by binary search to the codes the pattern pins after the slot in its key
+order, its other pins checked in place on its own columns; a reference
+run's graph, where the pattern pins one, is checked on its child's own `g`.
+Each run is cut to the rows from the run's or view's first to its last, by
+binary search where its row ids ascend, and the runs merge by row id: the
+kept rows, in base order.
 
 A range lists one of two ways. Where the index narrows each code's run past
 its search (a copy's later key the pattern pins, or a span its row ids
@@ -2035,9 +2035,9 @@ code; the merge sorts them. The questions below count the codes a listing
 searches where they count a set's: the range's codes, or 2 for its slice,
 asked first with the fewest searches any listing of the keep makes.
 
-That order is the run's or view's own where it reads rows in row-id order: a
-quad-table run, a reference run and an unserved view, whatever the base. A
-run or served view read in `index:ospg`'s order reads them so only over a
+That order is the run's or view's own where it reads rows in row-id order:
+a quad-table run, a reference run and an unserved view, whatever the base.
+A run or served view read in `index:ospg`'s order reads them so only over a
 base in global `(s, p, o, g)` order (`subject_sorted`), and over any other
 tests its set or range instead. Two questions weigh the listing against what
 it replaces, each asked before the first search and again after each, from
@@ -2049,29 +2049,29 @@ so far:
   searches) at 64 rows of the test each and the rows they list at 2 each
   ([`listing_pays`](../core/src/store/query/planner/mod.rs#L429)). A window
   the estimate leaves to the test lists the rest of the run once the test
-  has cost as much (`Relisting`). A probe's keeps ask it, and a by-reference
-  view's waiting keeps, which run on the pattern's run;
+  has cost as much (`Relisting`). A probe's keeps ask it, and a
+  by-reference view's waiting keeps, which run on the pattern's run;
 - a view's (`ViewListing`), against a pass over its rows: its codes (a
   slice's two searches) at 256 rows each and the rows they list at 12 each,
   against its rows and the pass's fixed cost, 8,192 rows for a served view's
   pass and 2,048 for any other's
   ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L481)).
-  Measured over views of 200,000 and 2,000,000 rows (a store's every row, a
-  subject's, a graph's, and served; built in memory, on file and read into
-  memory from file) kept to 1 to 4,096 codes listing 1 to 64 rows each, the
-  rule took 0.7% to 2.3% longer than always taking the faster way; over
-  unserved views of 4 to 16,000 rows, 5.9%, where a served pass's fixed cost
-  took 9.3%, listing up to 30 codes for a view of a few hundred rows that
-  lists faster only to 2 to 8. A served `??o?` view asks it before its run
-  is located, any other view (`run_probe`'s among them) once the searches
-  and point reads of [§15.1](#151-keep--a-code-set-or-range-per-column)
-  decline the set, but for one whose match names its pattern
-  ([§10](#10-chained-matches)): its keeps, `run_probe`'s too, take the
-  by-reference run's path of
+  Measured over views of 200,000 and 2,000,000 rows (a store's every row,
+  a subject's, a graph's, and served; built in memory, on file and read
+  into memory from file) kept to 1 to 4,096 codes listing 1 to 64 rows
+  each, the rule took 0.7% to 2.3% longer than always taking the faster
+  way; over unserved views of 4 to 16,000 rows, 5.9%, where a served
+  pass's fixed cost took 9.3%, listing up to 30 codes for a view of a few
+  hundred rows that lists faster only to 2 to 8. A served `??o?` view
+  asks it before its run is located, any other view (`run_probe`'s among
+  them) once the searches and point reads of
+  [§15.1](#151-keep--a-code-set-or-range-per-column) decline the set, but
+  for one whose match names its pattern ([§10](#10-chained-matches)): its
+  keeps, `run_probe`'s too, take the by-reference run's path of
   [§15.1](#151-keep--a-code-set-or-range-per-column), waiting for the
-  pattern's located run, but for the general match a probe's count or codes
-  fall back to once its located run gave no answer (the run declined it, or
-  none applies), which passes over the run's ids.
+  pattern's located run, but for the general match a probe's count or
+  codes fall back to once its located run gave no answer (the run
+  declined it, or none applies), which passes over the run's ids.
 
 A view weighs its listing when the keep is called, against a pass over
 every row: a window read later stops a pass at its last row, but never
