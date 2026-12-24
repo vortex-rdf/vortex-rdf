@@ -34,6 +34,7 @@ mod indexes;
 mod indexes_file;
 mod kept_passes;
 mod leaf_geometry;
+mod listed_reads;
 mod locate_codes;
 mod located_keeps;
 mod located_windows;

@@ -1,6 +1,8 @@
 //! Gathering a view's rows out of an in-memory base: the slice/take
-//! pipeline, and the point-read path small selections take through
-//! encoded-search probes.
+//! pipeline, the point-read path small selections take through
+//! encoded-search probes, and the listed read a longer id list takes off a
+//! base whose columns stay encoded, a piece at a time through the same
+//! probes.
 
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, Struct, StructArray};
@@ -13,20 +15,105 @@ use vortex_rdf_encoded_search::SortedProbe;
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::store::probes::StructProbes;
+use crate::store::resident::CodeAccess;
+use crate::store::scan::column_pieces::{PIECE_ROWS, holds_codes, listed_codes};
 use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::{RowSelection, SCATTERED_POINT_READ_MAX_ROWS, point_sized};
 
 /// The rows of `base` that `selection` covers: the one place the in-memory
-/// reads turn a view into rows.
+/// reads turn a view into rows. A few rows are read point by point
+/// ([`gather_by_point_reads`]); a longer id list off a base whose columns
+/// stay encoded (`access`) a piece at a time ([`listed_rows`]); any other
+/// selection, or one either declines, by Vortex's slice or take.
 pub(crate) fn gather_selection(
     base: &ArrayRef,
     selection: &RowSelection,
     probes: Option<&StructProbes>,
+    access: CodeAccess,
 ) -> Result<ArrayRef> {
     if let Some(rows) = gather_by_point_reads(base, selection, probes)? {
         return Ok(rows);
     }
+    if access == CodeAccess::Encoded
+        && let RowSelection::Ids(ids) = selection
+        && let Some(rows) = listed_rows(base, ids, probes)?
+    {
+        return Ok(rows);
+    }
     selection.apply(base)
+}
+
+/// The rows of the struct `base` at `ids` (ascending), every column read
+/// a piece at a time ([`listed_codes_at`]) into one struct under `base`'s
+/// names, in its order: the rows one take gives, without the take's
+/// decode of each column whole, which on a base whose columns stay
+/// encoded is most of a long id list's read. `None` declines to the take
+/// as [`listed_codes_at`] does, or for a base that is not a struct.
+pub(crate) fn listed_rows(
+    base: &ArrayRef,
+    ids: &Buffer<RowId>,
+    probes: Option<&StructProbes>,
+) -> Result<Option<ArrayRef>> {
+    let Some(fields) = base.dtype().as_struct_fields_opt() else {
+        return Ok(None);
+    };
+    listed_rows_at(base, fields.names(), ids, probes)
+}
+
+/// The rows of the struct `base` at `ids` (ascending), its `names` columns
+/// alone in that order, each read a piece at a time ([`listed_codes_at`])
+/// into one struct: the rows [`listed_rows`] reads off a projection of
+/// `base`, read off `base` itself, whose probes its cache holds. `None`
+/// declines as [`listed_codes_at`] does.
+pub(crate) fn listed_rows_at(
+    base: &ArrayRef,
+    names: &FieldNames,
+    ids: &Buffer<RowId>,
+    probes: Option<&StructProbes>,
+) -> Result<Option<ArrayRef>> {
+    let columns: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    let Some(codes) = listed_codes_at(base, &columns, ids, probes)? else {
+        return Ok(None);
+    };
+    let children: Vec<ArrayRef> = codes
+        .into_iter()
+        .map(|codes| PrimitiveArray::new(codes, Validity::NonNullable).into_array())
+        .collect();
+    let rows = StructArray::try_new(names.clone(), children, ids.len(), Validity::NonNullable)?;
+    Ok(Some(rows.into_array()))
+}
+
+/// The code buffers of the struct `base`'s `columns`, in that order, at
+/// `ids` (ascending), each read a piece at a time through its probe in
+/// `probes` ([`listed_codes`]): a dense piece decoded, a sparse one's rows
+/// read through the probe. `None` declines, reading nothing: no `probes`,
+/// a cache that holds another array's probes, a column it declined (a
+/// string column, say) or a name `base` lacks, or a column not of 64-bit
+/// codes.
+pub(crate) fn listed_codes_at(
+    base: &ArrayRef,
+    columns: &[&str],
+    ids: &Buffer<RowId>,
+    probes: Option<&StructProbes>,
+) -> Result<Option<Vec<Buffer<TermCode>>>> {
+    let Some(probes) = probes else {
+        return Ok(None);
+    };
+    let mut cached = Vec::with_capacity(columns.len());
+    for name in columns {
+        match probes.by_name(base, name) {
+            Some(Some(probe)) if holds_codes(probe.array()) => cached.push(probe),
+            _ => return Ok(None),
+        }
+    }
+    let mut codes = Vec::with_capacity(columns.len());
+    for probe in cached {
+        let Some(column) = listed_codes(probe.array(), probe.probe(), ids, PIECE_ROWS)? else {
+            return Ok(None);
+        };
+        codes.push(column);
+    }
+    Ok(Some(codes))
 }
 
 /// The rows of `base` at the base row ids `ids`, in the order of `ids` (any
@@ -265,6 +352,8 @@ pub(crate) fn primitive_from_u64_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use vortex_array::arrays::{Primitive, VarBinViewArray};
     use vortex_buffer::Buffer;
 
@@ -388,5 +477,112 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Four `rows`-row code columns in `chunk_rows`-row chunks, `s` run-end
+    /// encoded chunk by chunk, as a struct base beside its warmed probes.
+    fn chunked_codes(rows: u64, chunk_rows: usize) -> (ArrayRef, Arc<StructProbes>) {
+        use vortex::encodings::runend::RunEnd;
+        use vortex_array::VortexSessionExecute as _;
+        use vortex_array::dtype::{DType, Nullability};
+
+        let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
+        let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
+        let values: [Vec<TermCode>; 4] = [
+            (0..rows).map(|i| i / 4).collect(),
+            (0..rows).map(|i| (i * 7) % 13).collect(),
+            (0..rows).map(|i| (i * 31 + i / 3) % 1_000).collect(),
+            (0..rows).map(|i| (i / 10) % 8).collect(),
+        ];
+        let children: Vec<ArrayRef> = values
+            .iter()
+            .enumerate()
+            .map(|(k, column)| {
+                let chunks = column
+                    .chunks(chunk_rows)
+                    .map(|part| {
+                        let chunk = PrimitiveArray::from_iter(part.iter().copied()).into_array();
+                        if k == 0 {
+                            RunEnd::encode(chunk, &mut ctx).unwrap().into_array()
+                        } else {
+                            chunk
+                        }
+                    })
+                    .collect();
+                crate::store::array::chunked_or_single(chunks, dtype.clone()).unwrap()
+            })
+            .collect();
+        let base = StructArray::try_new(
+            ["s", "p", "o", "g"].into(),
+            children,
+            rows as usize,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array();
+        let probes = StructProbes::new();
+        probes.warm(&base);
+        (base, probes)
+    }
+
+    /// An id list past the cap read listed holds the take's rows, every
+    /// column under the base's names in its order.
+    #[test]
+    fn listed_rows_match_the_take() {
+        use crate::store::read::chunks::extract_codes;
+
+        let (base, probes) = chunked_codes(6_000, 1_000);
+        let ids: Buffer<RowId> = (0..1_500).chain((2_000..6_000).step_by(37)).collect();
+        let rows = listed_rows(&base, &ids, Some(&probes))
+            .unwrap()
+            .expect("code columns are read listed");
+        let names = ["s", "p", "o", "g"];
+        let fields = rows.dtype().as_struct_fields_opt().unwrap().names().clone();
+        assert_eq!(
+            fields.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            names
+        );
+        let taken = RowSelection::Ids(ids.clone()).apply(&base).unwrap();
+        assert_eq!(
+            extract_codes(rows, &names).unwrap(),
+            extract_codes(taken, &names).unwrap()
+        );
+        assert_eq!(
+            listed_codes_at(&base, &["o", "s"], &ids, Some(&probes))
+                .unwrap()
+                .expect("code columns are read listed"),
+            extract_codes(
+                RowSelection::Ids(ids.clone()).apply(&base).unwrap(),
+                &["o", "s"]
+            )
+            .unwrap()
+        );
+    }
+
+    /// A string column declines the whole listed read to the take, as does
+    /// a base whose probes the caller has not.
+    #[test]
+    fn listed_rows_decline_without_code_probes() {
+        let n = 300u64;
+        let s = Buffer::from_iter(0..n).into_array();
+        let o = VarBinViewArray::from_iter_str((0..n).map(|i| format!("o{i}"))).into_array();
+        let strings = StructArray::try_new(
+            ["s", "o"].into(),
+            vec![s, o],
+            n as usize,
+            Validity::NonNullable,
+        )
+        .unwrap()
+        .into_array();
+        let probes = StructProbes::new();
+        probes.warm(&strings);
+        let ids: Buffer<RowId> = (0..n).collect();
+        assert!(
+            listed_rows(&strings, &ids, Some(&probes))
+                .unwrap()
+                .is_none()
+        );
+        let (codes, _) = chunked_codes(6_000, 1_000);
+        assert!(listed_rows(&codes, &ids, None).unwrap().is_none());
     }
 }

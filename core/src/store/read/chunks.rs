@@ -41,6 +41,7 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::{batch_ranges, field_as, into_struct_array};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
+use crate::store::resident::CodeAccess;
 use crate::store::scan::gather::{self, gather_rows_at};
 use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::store::view::selection::{SelectedRows, point_sized};
@@ -324,7 +325,10 @@ pub(super) fn gathered_code_chunks(
 /// base, one per window of base row ids (each id once, in any order), each
 /// read when its chunk is pulled: point by point straight into code buffers
 /// when the window is small ([`gather::point_codes_at`]), with no row struct
-/// built, else gathered as rows ([`gather_rows_at`]) and their codes read.
+/// built; a piece at a time straight into them when its ids ascend, each
+/// once ([`ascend_each_once`]), over a base whose columns stay encoded
+/// ([`gather::listed_codes_at`]); else gathered as rows ([`gather_rows_at`])
+/// and their codes read.
 fn gathered_base_code_chunks(
     memory: &MemoryBase,
     names: Vec<&'static str>,
@@ -333,6 +337,7 @@ fn gathered_base_code_chunks(
     let base = memory.base.clone();
     let projected = projected(&memory.base, &names)?;
     let probes = Arc::clone(&memory.probes);
+    let encoded = memory.code_access == CodeAccess::Encoded;
     Ok(stream::iter(windows.map(move |ids| {
         observe!(Gather {
             width: projected
@@ -346,6 +351,12 @@ fn gathered_base_code_chunks(
                 return Ok(codes);
             }
         }
+        if encoded
+            && ascend_each_once(&ids)
+            && let Some(codes) = gather::listed_codes_at(&base, &names, &ids, Some(&probes))?
+        {
+            return Ok(codes);
+        }
         extract_codes(gather_rows_at(&projected, &ids, Some(&probes))?, &names)
     }))
     .boxed())
@@ -355,7 +366,10 @@ fn gathered_base_code_chunks(
 /// ids (each id once, in any order), each gathered off `memory`'s base when
 /// its chunk is pulled: only the columns asked for, point by point off the
 /// base itself, through the probes it resolved once, when the window is small
-/// ([`gather::point_rows_at`]), else by one take ([`gather_rows_at`]).
+/// ([`gather::point_rows_at`]); a piece at a time through them when its ids
+/// ascend, each once ([`ascend_each_once`]), over a base whose columns stay
+/// encoded ([`gather::listed_rows_at`]); else by one take
+/// ([`gather_rows_at`]).
 pub(super) fn gathered_row_chunks(
     memory: &MemoryBase,
     columns: &[&'static str],
@@ -368,6 +382,7 @@ pub(super) fn gathered_row_chunks(
         .as_struct_fields_opt()
         .map(|fields| fields.names().clone());
     let probes = Arc::clone(&memory.probes);
+    let encoded = memory.code_access == CodeAccess::Encoded;
     Ok(stream::iter(windows.map(move |ids| {
         observe!(Gather {
             width: names.as_ref().map(|names| names.len())
@@ -380,9 +395,24 @@ pub(super) fn gathered_row_chunks(
                 return Ok(rows);
             }
         }
+        if let Some(names) = &names
+            && encoded
+            && ascend_each_once(&ids)
+            && let Some(rows) = gather::listed_rows_at(&base, names, &ids, Some(&probes))?
+        {
+            return Ok(rows);
+        }
         gather_rows_at(&projected, &ids, Some(&probes))
     }))
     .boxed())
+}
+
+/// Whether a window's `ids` ascend, each once, as the only window a stream
+/// reads a piece at a time must: a dense piece whose ids are as many as its
+/// span's rows is copied whole, and the walk takes its pieces in base
+/// order.
+fn ascend_each_once(ids: &[RowId]) -> bool {
+    ids.is_sorted_by(|a, b| a < b)
 }
 
 /// `ids` cut into consecutive windows of at most `batch_rows`, each a slice
@@ -451,3 +481,6 @@ pub(in crate::store) fn extract_codes(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

@@ -78,6 +78,14 @@ fn keep_test_matches_admits() {
             .collect();
         admitted_at.reverse();
         assert_eq!(at, admitted_at, "{keep:?}");
+        // Gathering rows, by each kind's own loop: the row of each item
+        // whose code `admits` admits, in order, after what `kept` holds.
+        let mut rows = vec![7];
+        test.admit_into(&mut rows, codes.iter().map(|&code| (code ^ 1, code)));
+        let admitted_rows: Vec<RowId> = std::iter::once(7)
+            .chain(admitted.iter().map(|&code| code ^ 1))
+            .collect();
+        assert_eq!(rows, admitted_rows, "{keep:?}");
     }
     assert!(matches!(one.test(rows), KeepTest::Bitmap { .. }));
     assert!(matches!(last.test(rows), KeepTest::Bitmap { .. }));
