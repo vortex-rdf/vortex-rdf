@@ -216,7 +216,7 @@ async fn test_open_errors_are_io_errors_naming_the_path_in_both_modes() {
     }
 }
 
-/// The session [`vortex_session`](crate::vortex_session) hands out opens a
+/// The session [`vortex_session`](crate::vortex_session()) hands out opens a
 /// store file through vortex's own reader: it holds the store's container
 /// layout, whose root is the quad table, and a scan of the file reads the
 /// store's codes in base row order.
