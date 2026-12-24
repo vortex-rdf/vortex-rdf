@@ -19,7 +19,9 @@
 //!    (`query/keep/subjects.rs`). A column pinned past that prefix is read
 //!    at those rows, which hold the subjects' rows in every graph, so a
 //!    graph-bound view is located only while those reads cost less than the
-//!    pass. The kept view is a view on the base, read in base order, since
+//!    pass, weighed in memory before the view's rows are found: a run's
+//!    graph check stays pending, which that pass would run at every row of
+//!    the run. The kept view is a view on the base, read in base order, since
 //!    finding those rows in the index would cost a search a row. On file a
 //!    search that reaches a chunk whose encoding the probes decline gives
 //!    up there. Behind no column pinned past the prefix how many subjects it
@@ -165,6 +167,8 @@ impl VortexRdfStore {
     /// Whether a lookup may answer is weighed first against the most rows the
     /// view may hold, so a keep only the pass answers finds none of its rows:
     /// an unlocated run stays unlocated, and a pending graph check pending.
+    /// In memory a location finds none either
+    /// ([`located_rows`](Served::located_rows)).
     /// `locate` is false behind a keep that waits: run as called, that keep's
     /// pass narrows the view first, and a narrowed view's subject set or keep
     /// on `p` or `o` is passed, its rows in the index's order. A search of a
@@ -225,44 +229,53 @@ impl VortexRdfStore {
         if !served.may_look_up(column, keep, locate) {
             return Ok(None);
         }
-        let span = served.span().await?;
-        if span.len() == 0 {
-            return Ok(Some((self.empty_view(), true)));
-        }
         if sorted {
+            let span = served.span().await?;
+            if span.len() == 0 {
+                return Ok(Some((self.empty_view(), true)));
+            }
             if let Some(kept) = served.searched(column, keep, &span, reach).await? {
                 observe!(ServedKeepSearched(kept.len()));
                 return self
                     .served_kept(&served, kept)
                     .map(|kept| Some((kept, false)));
             }
-        } else if let (QuadColumn::S, Keep::Set(codes)) = (column, keep)
-            && decide(Question::ServedLocate {
-                subjects: codes.len(),
-                rows: span.len(),
-            })
-            .is_lookup()
-        {
-            let pins = keys.pins();
-            let located = self
-                .quads
-                .backend
-                .located_subjects(&pins, codes.as_slice(), span.len(), reach)
-                .await?;
-            match located {
-                Located::Rows(rows) => return Ok(Some((self.located_view(rows), false))),
-                // How many subjects it located depends on the reach; the
-                // pass's rows, read off the base, keep base order for all.
-                Located::GaveUp => {
-                    if let Some(passed) = self.served_pass(&served, column, keep).await? {
-                        let kept = passed.served_on_base().await?;
-                        return Ok(Some((kept, true)));
-                    }
-                }
-                Located::Declined => {}
-            }
+            return Ok(None);
         }
-        Ok(None)
+        // Behind the run's key a lookup answers a subject set alone, located
+        // in the base and weighed against the rows of the pass it saves,
+        // which in memory leaves the view's rows unfound.
+        let (QuadColumn::S, Keep::Set(codes)) = (column, keep) else {
+            return Ok(None);
+        };
+        let rows = served.located_rows().await?;
+        if rows == 0 {
+            return Ok(Some((self.empty_view(), true)));
+        }
+        if !decide(Question::ServedLocate {
+            subjects: codes.len(),
+            rows,
+        })
+        .is_lookup()
+        {
+            return Ok(None);
+        }
+        let pins = keys.pins();
+        let located = self
+            .quads
+            .backend
+            .located_subjects(&pins, codes.as_slice(), rows, reach)
+            .await?;
+        match located {
+            Located::Rows(rows) => Ok(Some((self.located_view(rows), false))),
+            // How many subjects it located depends on the reach; the pass's
+            // rows, read off the base, keep base order for all.
+            Located::GaveUp => match self.served_pass(&served, column, keep).await? {
+                Some(passed) => Ok(Some((passed.served_on_base().await?, true))),
+                None => Ok(None),
+            },
+            Located::Declined => Ok(None),
+        }
     }
 
     /// Whether this served view's keep of `column` to `keep` is a lookup

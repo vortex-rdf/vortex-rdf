@@ -80,10 +80,11 @@ pub(super) struct IndexProbe<'a> {
 ///
 /// A bound graph is checked inside the run where the component keeps its
 /// graph column's zone map and zones are on ([`GraphCheck`]), except on a
-/// view only `windowed` whose run's ids do not ascend (a copy family's): a
-/// window takes its matches in base order, which would find every match of
-/// such a run first, while the residual over the run's ids in base order
-/// reaches the window through the base's zones. A checked run's ids are its
+/// view only `windowed` whose run's ids do not ascend (a copy family's): the
+/// caller says so only of a view something else narrows too, whose window
+/// takes its matches in base order, which would find every match of such a
+/// run first, while the residual over the run's ids in base order reaches
+/// the window through the base's zones. A checked run's ids are its
 /// matching rows ([`CheckedRun`]), found when a consumer needs them; a
 /// serving probe's plan pins the graph too, and serves those rows, found on
 /// its first read, or a window's alone

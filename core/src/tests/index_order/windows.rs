@@ -422,3 +422,180 @@ async fn string_served_positions_scan_their_span() {
         );
     }
 }
+
+/// 2,000 subjects, `s0000` to `s1999`, each with four `big` objects, two of
+/// them in `g0` and two in `g1`, and two `small` ones in `g0`: the run of
+/// `big` a bound graph narrows to half its rows.
+fn checked_run_quads() -> Vec<Quad> {
+    let mut quads = Vec::new();
+    for i in 0..2_000 {
+        let subject = format!("http://example.org/s{i:04}");
+        for k in 0..4 {
+            let (object, graph) = (format!("v{k}"), numbered_graph(k % 2));
+            quads.push(make_quad(
+                &subject,
+                "http://example.org/big",
+                &object,
+                graph,
+            ));
+        }
+        for k in 0..2 {
+            let object = format!("w{k}");
+            let small = "http://example.org/small";
+            quads.push(make_quad(&subject, small, &object, numbered_graph(0)));
+        }
+    }
+    quads
+}
+
+/// The codes, in a store of [`checked_run_quads`], of `big`, of `g1`, then of
+/// each subject `subjects` numbers, in that order.
+async fn checked_run_codes(store: &VortexRdfStore, subjects: &[usize]) -> Vec<TermCode> {
+    let dict = store.dict_reader().unwrap();
+    let mut spellings = vec![
+        "<http://example.org/big>".to_string(),
+        "<http://example.org/g1>".to_string(),
+    ];
+    spellings.extend(
+        subjects
+            .iter()
+            .map(|i| format!("<http://example.org/s{i:04}>")),
+    );
+    let mut codes = Vec::new();
+    for spelling in &spellings {
+        codes.push(dict.encode(spelling).await.unwrap().expect(spelling));
+    }
+    codes
+}
+
+/// A probe's code rows through the general match (`run_probe`), or through
+/// the probe reads (`probe_codes`), in its order.
+async fn checked_rows(store: &VortexRdfStore, probe: &Probe, general: bool) -> Vec<[TermCode; 4]> {
+    match general {
+        true => row_list(&store.run_probe(probe).await.unwrap()).await,
+        false => probe_rows(store, probe).await,
+    }
+}
+
+/// Every window of a probe whose run its graph check narrows is the slice
+/// of the probe's whole read from the window's offset, and its count that
+/// slice's rows: through the general match and the probe reads, plain and
+/// with subject keeps its run declines, in every residency and under either
+/// index. Over 2,000 subjects of four `big` objects each, half of them in
+/// `g1`, `(? big ? g1)`: whole, and kept to its first 1,500 subjects and to
+/// five subjects, four of them in the range. By copy in memory, where the
+/// graph is checked inside the run, the run serves every read of the match
+/// in the index's order, a window as far as its last row.
+#[tokio::test]
+async fn windows_of_a_checked_run_are_slices_of_its_read() {
+    let quads = checked_run_quads();
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![index]).await;
+        for (residency, store) in &stores {
+            let codes = checked_run_codes(store, &[0, 1_500, 3, 120, 700, 1_400, 1_800]).await;
+            let whole = Probe::from(CodePattern::new(None, Some(codes[0]), None, Some(codes[1])));
+            let kept = whole
+                .clone()
+                .keep(QuadColumn::S, Keep::range(codes[2]..codes[3]))
+                .keep(QuadColumn::S, Keep::set(codes[4..].to_vec()));
+            let cases = [
+                (
+                    "whole",
+                    whole,
+                    4_000,
+                    vec![
+                        (0, Some(7)),
+                        (1, Some(3)),
+                        (100, Some(50)),
+                        (3_990, Some(50)),
+                        (5, None),
+                    ],
+                ),
+                (
+                    "kept",
+                    kept,
+                    8,
+                    vec![
+                        (0, Some(7)),
+                        (0, Some(3)),
+                        (1, Some(3)),
+                        (3, Some(4)),
+                        (6, Some(5)),
+                        (2, None),
+                    ],
+                ),
+            ];
+            for (label, probe, len, windows) in cases {
+                for (via, general) in [("general match", true), ("probe reads", false)] {
+                    let what = format!("{index:?}, {residency}, {label} through the {via}");
+                    let rows = checked_rows(store, &probe, general).await;
+                    assert_eq!(rows.len(), len, "{what}: its rows");
+                    for (offset, limit) in windows.iter().copied() {
+                        let window = probe.clone().window(offset, limit);
+                        let end = limit.map_or(len, |limit| len.min(offset + limit));
+                        let got = checked_rows(store, &window, general).await;
+                        assert_eq!(
+                            got,
+                            rows[offset..end],
+                            "{what}: the window ({offset}, {limit:?})"
+                        );
+                        let count = store.count_probe(&window).await.unwrap();
+                        assert_eq!(
+                            count,
+                            end - offset,
+                            "{what}: the window's ({offset}, {limit:?}) count"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A small subject set kept of a whole run its graph check narrows is
+/// located in the base, which is sorted by subject, and every read of the
+/// probe takes it from there, in base order: its whole read, its windows,
+/// its counts, through the general match and the probe reads. In memory none
+/// of them checks the run's graph, which a location needs none of the run's
+/// rows for: by copy, `(? big ? g1)` of [`checked_run_quads`] kept to five
+/// subjects, two rows of each in `g1`.
+#[tokio::test]
+async fn subjects_kept_of_a_checked_run_leave_its_check_unrun() {
+    let quads = checked_run_quads();
+    let copy = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let codes = checked_run_codes(store, &[3, 120, 700, 1_400, 1_800]).await;
+        let probe = Probe::from(CodePattern::new(None, Some(codes[0]), None, Some(codes[1])))
+            .keep(QuadColumn::S, Keep::set(codes[2..].to_vec()));
+        for (via, general) in [("general match", true), ("probe reads", false)] {
+            let what = format!("{residency}, through the {via}");
+            let rec = Recorder::start();
+            let rows = checked_rows(store, &probe, general).await;
+            let window = checked_rows(store, &probe.clone().window(3, Some(4)), general).await;
+            let count = store.count_probe(&probe).await.unwrap();
+            let capped = store
+                .count_probe(&probe.clone().window(1, Some(5)))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 10, "{what}: its rows");
+            assert!(rows.is_sorted(), "{what}: its rows in base order");
+            assert_eq!(window, rows[3..7], "{what}: its window");
+            assert_eq!((count, capped), (10, 5), "{what}: its counts");
+            assert!(
+                rec.count_where(|e| matches!(e, Event::SubjectsLocated(_))) > 0,
+                "{what}: its subjects located in the base"
+            );
+            if *residency != "on file" {
+                let checked: u64 = rec
+                    .picked(|e| match e {
+                        Event::ComponentChecked(rows) => Some(*rows),
+                        _ => None,
+                    })
+                    .iter()
+                    .sum();
+                assert_eq!(checked, 0, "{what}: rows of the run checked");
+            }
+        }
+    }
+}
