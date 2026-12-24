@@ -102,6 +102,34 @@ fn patch_searches_happen_only_between_the_first_and_last_patched_positions() {
     assert_eq!(patch_searches_by(|| assert_eq!(empty.lookup(0), None)), 0);
 }
 
+/// A batched read merges its patches by reading each patched position in
+/// its range once, however many indices lie between two patches: rereading
+/// the current patch's position at every index cost one decode of the
+/// patch positions an index (bit-packed here, one unpacked value a read).
+#[test]
+fn a_patch_merge_reads_each_patched_position_once() {
+    use crate::bitpacked::{packed_16, unpacked_by};
+    let mut words = Vec::new();
+    // Positions 100, 900 and 5,000, the last past every index read.
+    let probe = PatchProbe::new(
+        Node::BitPacked(packed_16(&[100, 900, 5_000], &mut words)),
+        Node::Primitive(Words::U32(&[1, 9, 50])),
+        0,
+    );
+    let indices: Vec<usize> = (0..1_000).collect();
+    let mut out = vec![0u64; indices.len()];
+    let reads = unpacked_by(|| probe.overwrite_indices(&indices, 0, &mut out));
+    let mut want = vec![0u64; indices.len()];
+    (want[100], want[900]) = (1, 9);
+    assert_eq!(out, want);
+    // The search for the first patch in range reads at most two positions
+    // of three, the merge each of the three once.
+    assert!(
+        reads <= 5,
+        "{reads} patched positions read for 1,000 indices"
+    );
+}
+
 #[test]
 fn sequence_value_at_wide_domain() {
     let n = seq(u64::MAX - 10, 2, 6);

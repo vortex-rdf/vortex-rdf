@@ -161,7 +161,9 @@ impl PatchProbe<'_> {
 
     /// Write the replacement value of every patched position among ascending
     /// logical `indices` (each shifted by `base_offset`) into its slot in
-    /// `out`: one search for the first patch in range, then a sorted merge.
+    /// `out`: one search for the first patch in range, then a sorted merge
+    /// that reads each patched position in range once, the indices before
+    /// it passed over by compares alone.
     pub(crate) fn overwrite_indices(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
         if indices.is_empty() {
             return;
@@ -173,26 +175,27 @@ impl PatchProbe<'_> {
             return;
         }
         patch_searched();
-        let mut at = self.indices.lower_bound(first);
+        let position = |j: usize| (shift + indices[j]) as u64;
         let mut j = 0;
-        let plen = self.indices.len();
-        while at < plen && j < indices.len() {
-            let pkey = self.indices.value_at(at);
-            if pkey > last {
+        for at in self.indices.lower_bound(first)..self.indices.len() {
+            let patched = self.indices.value_at(at);
+            if patched > last {
                 break;
             }
-            let target = (shift + indices[j]) as u64;
-            if pkey < target {
-                at += 1;
-            } else if pkey > target {
+            // No index passes `last`, the last one's position, so the
+            // indices before the patch end at the last index at most.
+            while position(j) < patched {
                 j += 1;
-            } else {
-                let val = self.values.value_at(at);
-                while j < indices.len() && (shift + indices[j]) as u64 == pkey {
-                    out[j] = val;
+            }
+            if position(j) == patched {
+                let value = self.values.value_at(at);
+                while j < indices.len() && position(j) == patched {
+                    out[j] = value;
                     j += 1;
                 }
-                at += 1;
+                if j == indices.len() {
+                    break;
+                }
             }
         }
     }
