@@ -463,7 +463,7 @@ async fn a_narrowed_or_waiting_served_views_subject_range_is_passed() {
         );
         let view = pattern_view(store, name).await;
         let narrowed = view.window(0, 7_000).await.unwrap();
-        let mut want_narrowed = admitted(&row_list(&narrowed).await, &[range.clone()]);
+        let mut want_narrowed = admitted(&row_list(&narrowed).await, std::slice::from_ref(&range));
         want_narrowed.sort_unstable();
         let mut want_waiting = brute(store, pattern, &[g1.clone(), range.clone()]).await;
         want_waiting.sort_unstable();
@@ -590,5 +590,97 @@ async fn a_served_subject_range_over_an_unsorted_quad_table_is_passed() {
         assert_eq!(rows, want, "{what}: rows");
         assert!(picks(&rec, "RunToBase").is_empty(), "{what}: no move");
         assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
+    }
+}
+
+/// The subject-range benches' store (`subject_range_file` in
+/// `benches/benchmark.rs`): 20,000 subjects, each typed one of four
+/// classes in turn and named, 40,000 quads.
+fn bench_range_quads() -> Vec<Quad> {
+    (0..20_000)
+        .flat_map(|i| {
+            let subject = iri_subject(&format!("range/s{i:05}"));
+            let class = iri(&format!("range/class{}", i % 4));
+            let name = iri(&format!("range/n{i:05}"));
+            [
+                Quad::new(
+                    subject.clone(),
+                    iri("range/type"),
+                    Term::NamedNode(class),
+                    GraphName::DefaultGraph,
+                ),
+                Quad::new(
+                    subject,
+                    iri("range/name"),
+                    Term::NamedNode(name),
+                    GraphName::DefaultGraph,
+                ),
+            ]
+        })
+        .collect()
+}
+
+/// The subject-range benches' reads (`view_keep_subject_range_count` and
+/// `view_keep_subject_range_window` in `benches/benchmark.rs`) read only
+/// the range's rows, the path the benches mean to time, which they cannot
+/// see: `(? type ? ?)` kept to 200 of its 20,000 subjects moves its run, by
+/// copy, to their 400 rows of the quad table (`RunToBase`) and waits as a
+/// lookup each read answers from them, and by reference waits for each
+/// read to cut the run to them, none of its ids read. Counted, and read to
+/// its tenth row, in every residency.
+#[tokio::test]
+async fn the_subject_range_view_benches_read_the_range() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = bench_range_quads();
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let layout = LayoutStrategy::Dictionary;
+        let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let lo = code_of(store, "<http://example.org/range/s10000>").await;
+            let hi = code_of(store, "<http://example.org/range/s10200>").await;
+            let range = Keep::range(lo..hi);
+            let kind = iri("range/type");
+            let view = matched_view(store, None, Some(&kind), None, None).await;
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            match index {
+                IndexType::SecondaryByCopy => {
+                    assert_eq!(picks(&rec, "RunToBase"), [Pick::Lookup], "{what}: moved");
+                    assert_eq!(rec.count(&Event::LookupWaiting), 1, "{what}: waits");
+                }
+                _ => assert_eq!(rec.count(&Event::KeepPending), 1, "{what}: waits"),
+            }
+            drop(rec);
+            // Each bench keeps afresh: a read runs a fresh view's keep, not
+            // the run an earlier read kept for the view and its clones.
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), 200, "{what}: count");
+            let fresh = view.keep(QuadColumn::S, &range).await.unwrap();
+            let window = fresh.window(0, 10).await.unwrap();
+            assert_eq!(row_list(&window).await.len(), 10, "{what}: window");
+            match index {
+                IndexType::SecondaryByCopy => {
+                    assert_eq!(moves_read(&rec), [200, 10], "{what}: the moved rows read");
+                    assert_eq!(served_passes(&rec), 0, "{what}: no pass");
+                }
+                _ => {
+                    assert_eq!(
+                        rec.count(&Event::PendingKeepsLocated(200)),
+                        1,
+                        "{what}: the count cut the run"
+                    );
+                    assert_eq!(
+                        rec.count(&Event::PendingKeepsLocated(10)),
+                        1,
+                        "{what}: the window walked to its tenth row"
+                    );
+                    assert_eq!(ids_read(&rec), 0, "{what}: no id read");
+                }
+            }
+            assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+        }
     }
 }

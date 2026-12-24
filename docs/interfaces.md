@@ -381,6 +381,18 @@ store and the probe alone, never on its window, so every window of one
 probe comes in the same order. A code past the
 dictionary, or one no quad holds at its position, matches nothing.
 
+A view of a pattern binding no subject takes a subject range the way a
+probe of that pattern does, over a quad table sorted by subject: the
+reference run its match left unread waits with the range, and a read cuts
+it to the positions listing the range's rows; a copy index's whole run
+that sorts the subject behind its key (`?p??` and `?p?g` on `index:posg`)
+moves to the quad table's rows of the range where `RunToBase` says they
+cost less than testing the range at the run's rows, decided when `keep`
+is called and alike by each read. Either way the kept view is a view on
+the quad table, in its order, and a `window` or capped count reads the
+range's rows only to its last row; where the run does not move, the view's
+pass tests the range in the index's order.
+
 Bound slots that are no such prefix, a bound slot after a free one
 (`(? p o g)` on `index:posg`, `(s p ? g)` or `(s ? o ?)` on the quad table),
 are the run of the table's longest bound prefix, its rows checked against
