@@ -89,6 +89,13 @@ impl VortexRdfStore {
         // the view below `INDEX_ROUTING_MIN_ROWS` rows they are filtered
         // column-wise instead (the view has lost any serve plan already).
         let worth_indexing = !prefix_narrowed || selection.len(base_len) >= INDEX_ROUTING_MIN_ROWS;
+        // On a view nothing else narrows (it started unrestricted, no prefix
+        // narrowed it) a run its graph check narrows is the sole restriction,
+        // as a copy family resolves every role it is probed for, and serves
+        // the view whatever the match is for (below): a window walks the run
+        // in its plan's order, its graph checked as far as it reaches. Only a
+        // view something else narrows takes a window's matches in base order.
+        let windowed = need.windows() && !(unrefined && !prefix_narrowed);
         let (mut resolved, mut serve) = (None, None);
         if !selection.is_empty(base_len) && pat.any_bound() && worth_indexing {
             match resolve_indexes_in_memory(
@@ -97,7 +104,7 @@ impl VortexRdfStore {
                 &self.layout,
                 pat,
                 codes,
-                need.windows(),
+                windowed,
             )? {
                 // The probed term is absent from the data: nothing matches.
                 IndexResolution::Empty => {
@@ -132,13 +139,14 @@ impl VortexRdfStore {
         // now.
         let sole = unrefined && !prefix_narrowed && !pat.any_bound();
         // A run its graph check narrowed keeps only some of the rows its plan
-        // covers: the plan serves a view read row by row, the run its sole
-        // restriction, the check left pending for its first read or window
-        // to run as far as it reaches; else the run's ids answer.
+        // covers: the plan serves the run its sole restriction, whatever the
+        // match is for, the check left pending for its first read, count or
+        // window to run as far as it reaches, so each window of the match is
+        // a slice of its read, in the plan's order; else the run's ids answer.
         if matches!(
             &resolved,
             Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(_)))
-        ) && !(sole && need == IdsNeed::Rows)
+        ) && !sole
         {
             serve = None;
         }

@@ -1,5 +1,6 @@
 package org.vortexrdf;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -38,7 +39,19 @@ public final class TermDictionary {
 	 */
 	public long encode(String term) {
 		Objects.requireNonNull(term, "term");
-		return store.callLong(h -> Native.encode(h, term));
+		byte[] utf8 = utf8(term);
+		return store.callLong(h -> utf8 == null ? VortexRdfStore.ABSENT : Native.encode(h, utf8));
+	}
+
+	/** A term's UTF-8; null for one with an unpaired surrogate, which has none and which getBytes writes as a '?'. */
+	private static byte[] utf8(String term) {
+		for (int i = 0, point; i < term.length(); i += Character.charCount(point)) {
+			point = term.codePointAt(i);
+			if (point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE) {
+				return null;
+			}
+		}
+		return term.getBytes(StandardCharsets.UTF_8);
 	}
 
 	/**
@@ -47,7 +60,8 @@ public final class TermDictionary {
 	 * @param code the term's code
 	 */
 	public String decode(long code) {
-		return store.call(h -> Native.decode(h, code));
+		byte[] utf8 = store.call(h -> Native.decode(h, code));
+		return utf8 == null ? null : new String(utf8, StandardCharsets.UTF_8);
 	}
 
 	/**

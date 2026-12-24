@@ -226,15 +226,20 @@ impl Store {
         }
     }
 
-    /// The N-Triples spelling of a code, or `None` for a code outside the dictionary.
-    pub fn decode(&self, code: u64) -> Result<Option<String>> {
+    /// What `read` makes of a code's N-Triples spelling, lent to it where it was decompressed; `None` for a code
+    /// outside the dictionary.
+    pub fn decode_with<T>(&self, code: u64, mut read: impl FnMut(&str) -> T) -> Result<Option<T>> {
+        let mut term = None;
+        let visit = |_, spelling: Option<&str>| term = spelling.map(&mut read);
         match &self.resident {
-            Some(dict) => Ok(dict.decode(code)),
-            None => runtime().block_on(self.dict()?.decode(code)),
+            Some(dict) => dict.decode_many_with(&[code], visit),
+            None => runtime().block_on(self.dict()?.decode_many_with(&[code], visit))?,
         }
+        Ok(term)
     }
 
-    /// [`decode`](Self::decode) of each code, in order, for codes in any order and with repeats.
+    /// The N-Triples spelling of each code, in order, for codes in any order and with repeats; `None` for a code
+    /// outside the dictionary.
     pub fn decode_many(&self, codes: &[u64]) -> Result<Vec<Option<String>>> {
         match &self.resident {
             Some(dict) => Ok(dict.decode_many(codes)),
