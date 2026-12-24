@@ -151,6 +151,28 @@ impl InMemoryServePlan {
         }
     }
 
+    /// The run, while its graph check is pending (no read has found the
+    /// rows it keeps): what a lookup of the view searches or locates
+    /// against before it checks the rows it found ([`span_in`](Self::span_in)).
+    /// `None` once they are found, and for a run no check narrows.
+    pub(crate) fn pending_run(&self) -> Option<Range<u64>> {
+        match &self.span {
+            PlanSpan::Checked(checked) if checked.found_span().is_none() => Some(self.run.clone()),
+            _ => None,
+        }
+    }
+
+    /// The view's rows among the component rows `runs` (ascending runs of
+    /// the run), in the component's order: cut from its span, or, while the
+    /// run's graph check is pending, those the check keeps of `runs`,
+    /// checked there alone ([`CheckedRun::served_in`]).
+    pub(crate) fn span_in(&self, runs: &[Range<u64>]) -> Result<ServedSpan> {
+        match &self.span {
+            PlanSpan::Known(span) => Ok(span.in_runs(runs)),
+            PlanSpan::Checked(checked) => checked.served_in(runs),
+        }
+    }
+
     /// Rows `offset..offset + limit` of the view's, in the component's
     /// order: what a window of the view covers, cut from its
     /// [`span`](Self::span), or, while the run's graph check is pending, the

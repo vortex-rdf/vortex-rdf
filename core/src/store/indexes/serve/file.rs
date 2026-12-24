@@ -366,7 +366,21 @@ impl FileServePlan {
         holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
     ) -> Result<ServedRows> {
         let span = self.located_span().await?;
-        let (rows, read) = self.span_columns(file, &span, columns).await?;
+        self.rows_where_in(file, &span, columns, holds).await
+    }
+
+    /// The rows of `span` (rows of the view's run) where `holds` holds of
+    /// the child's `columns` there, in the child's order: the columns read
+    /// once at those rows, beside their rids
+    /// ([`span_columns`](Self::span_columns)).
+    async fn rows_where_in(
+        &self,
+        file: &NativeStoreFile,
+        span: &ServedSpan,
+        columns: &[&'static str],
+        holds: impl FnOnce(&ArrayRef) -> Result<Mask>,
+    ) -> Result<ServedRows> {
+        let (rows, read) = self.span_columns(file, span, columns).await?;
         let holding = holds(&read)?;
         let tested = rows.positions_and_rids().zip(0..);
         Ok(ServedRows::collect(tested, rows.len(), |(row, i)| {
