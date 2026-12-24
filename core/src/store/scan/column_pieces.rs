@@ -77,17 +77,15 @@ impl PieceRows<'_> {
         }
     }
 
-    /// Copy the selected rows' codes into `out`, one a selected row, out of
+    /// Append the selected rows' codes to `out`, one a selected row, out of
     /// `decoded`, the decoded codes of the rows from `first` on.
-    fn copy_decoded(&self, out: &mut [TermCode], decoded: &[TermCode], first: usize) {
+    fn extend_decoded(&self, out: &mut Vec<TermCode>, decoded: &[TermCode], first: usize) {
         match self {
             PieceRows::Stretch(rows) => {
-                out.copy_from_slice(&decoded[rows.start - first..rows.end - first]);
+                out.extend_from_slice(&decoded[rows.start - first..rows.end - first]);
             }
             PieceRows::Ids(ids) => {
-                for (slot, &id) in out.iter_mut().zip(ids.iter()) {
-                    *slot = decoded[id as usize - first];
-                }
+                out.extend(ids.iter().map(|&id| decoded[id as usize - first]));
             }
         }
     }
@@ -215,33 +213,35 @@ pub(crate) fn listed_codes(
         return Ok(None);
     }
     let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-    let mut codes: Vec<TermCode> = vec![0; ids.len()];
+    // The codes, a piece's appended as the walk reaches it: a dense piece's
+    // copied out of its span, a sparse piece's places zeroed until the
+    // probe reads them, so no code is written twice but those.
+    let mut codes: Vec<TermCode> = Vec::with_capacity(ids.len());
     // The rows of the pieces read through the probe, at most every id's,
     // and the places their codes take in `codes`, adjacent places joined.
     let mut probed: Vec<usize> = Vec::with_capacity(ids.len());
     let mut places: Vec<Range<usize>> = Vec::new();
-    // Where the next piece's codes start in `codes`.
-    let mut at = 0;
     let mut decoded = 0;
     for_each_piece(column, SelectedRows::Ids(ids), piece_rows, |piece| {
         let rows = piece.rows();
         let n = rows.selected();
+        let at = codes.len();
         if piece.decodes() {
             let span = piece.decode(&mut ctx)?;
             let first = piece.span().start;
-            rows.copy_decoded(&mut codes[at..at + n], span.as_slice::<TermCode>(), first);
+            rows.extend_decoded(&mut codes, span.as_slice::<TermCode>(), first);
             decoded += n;
         } else {
             rows.push_rows(&mut probed);
+            codes.resize(at + n, 0);
             match places.last_mut() {
                 Some(place) if place.end == at => place.end += n,
                 _ => places.push(at..at + n),
             }
         }
-        at += n;
         Ok(())
     })?;
-    debug_assert_eq!(at, ids.len(), "every id names a row of the column");
+    debug_assert_eq!(codes.len(), ids.len(), "every id names a row of the column");
     if probed.len() == codes.len() {
         probe.read_at(&probed, &mut codes);
     } else if !probed.is_empty() {
