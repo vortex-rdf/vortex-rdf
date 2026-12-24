@@ -12,11 +12,12 @@
 //! ([`probes`]). Every number is accounted for, so a spec that drifts from `Probe.java`'s is [`MALFORMED`], a fault of
 //! the binding, rather than read as another probe.
 
-use jni::Env;
 use jni::objects::{JLongArray, JObjectArray, JString};
 use jni::sys::jlong;
+use jni::{Env, EnvUnowned};
 use vortex_rdf_core::{Keep, Probe, QuadColumn, Slot};
 
+use crate::exceptions::{call, call_without_env};
 use crate::{Failure, code};
 
 /// A spec the Java side never sends: a fault of the binding, not of the caller.
@@ -45,6 +46,23 @@ pub(crate) fn java_probe(
         false => Some(java_spec(env, narrowing)?),
     };
     probe(&terms, codes, narrowing.as_deref())
+}
+
+/// [`call`]s `read` with the one probe the Java side sent ([`java_probe`]). A probe that binds codes alone and narrows
+/// nothing, as a join sends one a row, came whole in its four arguments, so its read attaches no [`Env`]
+/// ([`call_without_env`]).
+pub(crate) fn call_with_probe<'local, T: Default + 'local>(
+    env: &mut EnvUnowned<'local>,
+    terms: &JObjectArray<'local, JString<'local>>,
+    codes: [jlong; 4],
+    narrowing: &JLongArray<'local>,
+    read: impl FnOnce(Probe) -> Result<T, Failure>,
+) -> T {
+    if terms.is_null() && narrowing.is_null() {
+        call_without_env(env, |_| read(probe(&[], codes, None)?))
+    } else {
+        call(env, |env| read(java_probe(env, terms, codes, narrowing)?))
+    }
 }
 
 /// The probes of a batch, as the Java side sends them ([`probes`]): `terms` (`Probe.terms(List)`) beside `specs`
