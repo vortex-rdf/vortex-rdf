@@ -859,20 +859,6 @@ fn probe_count(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
-/// `LIMIT 64` through the probe API: `run_probe` of a predicate-bound
-/// pattern windowed to 64 rows, its codes gathered.
-#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
-fn probe_window(bencher: divan::Bencher, residency: &DictResidency) {
-    let (store, probe) = predicate_probe(*residency, Some(64));
-    bencher.bench(|| {
-        rt().block_on(async {
-            let view = store.run_probe(&probe).await.expect("run_probe");
-            let columns = view.code_columns_gathered().await.expect("gather");
-            black_box(columns[0].len())
-        })
-    });
-}
-
 /// The store of `residency` beside subject 0's probe of codes (`s ? ? ?`,
 /// the subject's ten rows) kept to the objects of two of its rows, cut to
 /// `limit` rows: a join's per-binding probe under a `VALUES` block or a
@@ -1683,11 +1669,16 @@ fn narrow_match_many(bencher: divan::Bencher, residency: &DictResidency) {
 //
 // The reads behind the bindings' `match_codes` / `matchCodes` (`run_probe`, then
 // `code_columns_gathered`) and Python's `match_code_chunks` (`run_probe`, then
-// every chunk of `code_chunks`), timed twice per shape on one warm Dictionary
-// store: `*_plain_*` as it is, `*_limit_*` windowed to a `limit` above the
-// shape's own rows, so the window cannot cut one. Both cells of a pair return
-// the same rows; the gap between them is what the window route costs, or saves,
-// for that shape and read.
+// every chunk of `code_chunks`), timed per shape on one warm Dictionary store:
+// `*_plain_*` as it is and, where a window is built, `*_limit_*` windowed to a
+// `limit` above the shape's own rows, so the window cannot cut one. Both cells
+// of a pair return the same rows; the gap between them is what the window
+// route costs, or saves, for that shape and read. A window that cannot cut a
+// row is built only over a filter a mapped file reads by its masks first, or
+// a compare an in-memory view leaves pending; of any other view `run_probe`
+// hands back the matched view itself, the plain cell's path (core's
+// `test_run_probe_window_that_cannot_cut_is_the_matched_view`), so those
+// shapes have a plain cell alone.
 // ══════════════════════════════════════════════════════════════════════════
 
 /// A shape of the limit pairs: a pattern's bound roles (Subject, Predicate,
@@ -1820,11 +1811,12 @@ fn run_limit_pair(
     bencher.bench(|| black_box(read(&probe)));
 }
 
-/// The limit-pair cells: one `read (index, source, [shapes]) => plain / limit`
-/// row per config, `read` a [`PairRead`], naming the config's two benchmark
-/// functions, each swept over the row's shapes.
+/// The limit-pair cells: one `read (index, source, [shapes]) => plain` row per
+/// config, `read` a [`PairRead`], naming the config's plain benchmark function,
+/// swept over the row's shapes, then `/ limit [shapes]` where some of those
+/// shapes build a window, naming its limit function, swept over them.
 macro_rules! limit_pairs {
-    ($($read:ident ($index:expr, $source:expr, [$($shape:ident),+]) => $plain:ident / $limit:ident,)*) => {
+    ($($read:ident ($index:expr, $source:expr, [$($shape:ident),+]) => $plain:ident $(/ $limit:ident [$($windowed:ident),+])?,)*) => {
         $(
             #[divan::bench(args = [$(LimitShape::$shape),+], sample_count = QUERY_SAMPLES)]
             fn $plain(bencher: divan::Bencher, shape: &LimitShape) {
@@ -1832,27 +1824,34 @@ macro_rules! limit_pairs {
                 run_limit_pair(bencher, stringify!($plain), $source, $index, read, *shape, side);
             }
 
-            #[divan::bench(args = [$(LimitShape::$shape),+], sample_count = QUERY_SAMPLES)]
-            fn $limit(bencher: divan::Bencher, shape: &LimitShape) {
-                let (read, side) = (PairRead::$read, PairSide::Limited);
-                run_limit_pair(bencher, stringify!($limit), $source, $index, read, *shape, side);
-            }
+            $(
+                #[divan::bench(args = [$(LimitShape::$windowed),+], sample_count = QUERY_SAMPLES)]
+                fn $limit(bencher: divan::Bencher, shape: &LimitShape) {
+                    let (read, side) = (PairRead::$read, PairSide::Limited);
+                    run_limit_pair(bencher, stringify!($limit), $source, $index, read, *shape, side);
+                }
+            )?
         )*
     };
 }
 
 limit_pairs!(
-    // The one-shot read, file stores.
-    Gathered (Index::None, Source::File, [S, SP, SPO, SPG, P, PO, O, G, PG]) => match_codes_plain_dict_noindex_file / match_codes_limit_dict_noindex_file,
-    Gathered (Index::ByCopy, Source::File, [P, PO, O]) => match_codes_plain_dict_bycopy_file / match_codes_limit_dict_bycopy_file,
-    Gathered (Index::ByReference, Source::File, [P, PO]) => match_codes_plain_dict_byref_file / match_codes_limit_dict_byref_file,
-    // The one-shot read, in-memory stores.
-    Gathered (Index::None, Source::InMemory, [SPG, P, PO]) => match_codes_plain_dict_noindex_mem / match_codes_limit_dict_noindex_mem,
-    Gathered (Index::ByCopy, Source::InMemory, [P, PO]) => match_codes_plain_dict_bycopy_mem / match_codes_limit_dict_bycopy_mem,
+    // The one-shot read, file stores. With no index, the located runs `S`,
+    // `SP`, `SPO` and `SPG` build no window, and the other shapes are filters
+    // read by their masks first. By copy each shape is a served run, and by
+    // reference `P` is a run and `PO` one row's id: no window either.
+    Gathered (Index::None, Source::File, [S, SP, SPO, SPG, P, PO, O, G, PG]) => match_codes_plain_dict_noindex_file / match_codes_limit_dict_noindex_file [P, PO, O, G, PG],
+    Gathered (Index::ByCopy, Source::File, [P, PO, O]) => match_codes_plain_dict_bycopy_file,
+    Gathered (Index::ByReference, Source::File, [P, PO]) => match_codes_plain_dict_byref_file,
+    // The one-shot read, in-memory stores. With no index, `P` and `PO` leave
+    // a compare pending, and `SPG`'s located run leaves none; by copy, `P`
+    // and `PO` are served runs.
+    Gathered (Index::None, Source::InMemory, [SPG, P, PO]) => match_codes_plain_dict_noindex_mem / match_codes_limit_dict_noindex_mem [P, PO],
+    Gathered (Index::ByCopy, Source::InMemory, [P, PO]) => match_codes_plain_dict_bycopy_mem,
     // The chunk stream, the no-index file store.
-    Chunks (Index::None, Source::File, [P, PO, O, G]) => chunks_codes_plain_dict_noindex_file / chunks_codes_limit_dict_noindex_file,
+    Chunks (Index::None, Source::File, [P, PO, O, G]) => chunks_codes_plain_dict_noindex_file / chunks_codes_limit_dict_noindex_file [P, PO, O, G],
     // The chunk stream, the by-copy file store: P, PO and O are index-served runs.
-    Chunks (Index::ByCopy, Source::File, [P, PO, O]) => chunks_codes_plain_dict_bycopy_file / chunks_codes_limit_dict_bycopy_file,
+    Chunks (Index::ByCopy, Source::File, [P, PO, O]) => chunks_codes_plain_dict_bycopy_file,
 );
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -2012,6 +2011,20 @@ const SERVED_REUSED_READS: &[ServedRead] = &[
 /// which `match_cold_*` and `match_warm_*` already time with the match.
 const SERVED_FRESH_READS: &[ServedRead] = SERVED_REUSED_READS.split_last().unwrap().1;
 
+/// The reads timed on a fresh match of the file store: [`SERVED_FRESH_READS`]
+/// but [`ServedRead::Chunks`], which `chunks_codes_plain_dict_bycopy_file[P]`
+/// times on the same store and view, matched the same way.
+const SERVED_FRESH_FILE_READS: &[ServedRead] = &[
+    ServedRead::CutWindow,
+    ServedRead::DeepWindow,
+    ServedRead::KeepSparse,
+    ServedRead::KeepDense,
+    ServedRead::KeepSubjects,
+    ServedRead::CountKeep,
+    ServedRead::Partitions,
+    ServedRead::ChunksSmall,
+];
+
 /// When a served-read cell matches its view.
 #[derive(Copy, Clone)]
 enum ServedMatch {
@@ -2149,7 +2162,7 @@ macro_rules! served_reads {
 }
 
 served_reads!(
-    served_fresh_file(File, Fresh, SERVED_FRESH_READS),
+    served_fresh_file(File, Fresh, SERVED_FRESH_FILE_READS),
     served_fresh_mem(InMemory, Fresh, SERVED_FRESH_READS),
     served_reused_file(File, Reused, SERVED_REUSED_READS),
     served_reused_mem(InMemory, Reused, SERVED_REUSED_READS),
