@@ -57,7 +57,20 @@ pub(crate) fn listed_rows(
     let Some(fields) = base.dtype().as_struct_fields_opt() else {
         return Ok(None);
     };
-    let names = fields.names();
+    listed_rows_at(base, fields.names(), ids, probes)
+}
+
+/// The rows of the struct `base` at `ids` (ascending), its `names` columns
+/// alone in that order, each read a piece at a time ([`listed_codes_at`])
+/// into one struct: the rows [`listed_rows`] reads off a projection of
+/// `base`, read off `base` itself, whose probes its cache holds. `None`
+/// declines as [`listed_codes_at`] does.
+pub(crate) fn listed_rows_at(
+    base: &ArrayRef,
+    names: &FieldNames,
+    ids: &Buffer<RowId>,
+    probes: Option<&StructProbes>,
+) -> Result<Option<ArrayRef>> {
     let columns: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
     let Some(codes) = listed_codes_at(base, &columns, ids, probes)? else {
         return Ok(None);
