@@ -1,14 +1,17 @@
 //! JNI entry points for `org.vortexrdf.Native`, the package-private native methods behind the public
 //! `org.vortexrdf` classes. Thin: every function converts its arguments, calls [`engine::Store`] inside
 //! [`call`], and returns its answer; an error or a panic becomes a Java exception
-//! ([`ThrowJavaException`](exceptions::ThrowJavaException)) and never unwinds into the JVM.
+//! ([`ThrowJavaException`](exceptions::ThrowJavaException)) and never unwinds into the JVM. The calls a query makes
+//! most attach no `Env` ([`call_without_env`]): a search or count by codes, a stream's next codes, and a term's
+//! encode or decode.
 //!
 //! Conventions: a store handle is the address of a boxed [`engine::Store`] (the Java side owns it and never calls
 //! after `close`); a stream handle is the address of a boxed [`Stream`], which the Java side frees once, through
 //! its `NativeStream`; a cancel token handle is the address of a boxed [`Token`], which the Java side frees once,
 //! through its `CancelToken`'s cleaner, and a read takes `0` for no token; a term code is a non-negative `long`, a
 //! negative one is no code (a free position), and [`ABSENT`] is the code of a term the dictionary lacks; a `null`
-//! string is a free position, while `""` is the default graph.
+//! string is a free position, while `""` is the default graph; a single term is encoded from and decoded to a `byte[]`
+//! of its UTF-8.
 //!
 //! Probes cross as their terms, four per probe, beside their specs ([`probes`]). Terms come back in packed
 //! chunks (`Payload.java`, [`java_payload`]): the UTF-8 text of a chunk's distinct terms once, and an `int` per
@@ -29,16 +32,17 @@ pub mod streams;
 use std::sync::atomic::Ordering;
 
 use convert::{
-    code, direct_rows, java_codes, java_longs, java_payload, java_strings, limits, size,
+    bytes, code, direct_rows, java_bytes, java_codes, java_longs, java_payload, java_strings,
+    limits, size,
 };
 use engine::Store;
-use exceptions::call;
+use exceptions::{call, call_without_env};
 use handles::{OPEN_HANDLES, Stream, cancel_token, store, token_of};
 use jni::EnvUnowned;
-use jni::objects::{JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString};
-use jni::sys::{jboolean, jint, jlong};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray, JObject, JObjectArray, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use payload::Pace;
-use probes::{java_probe, java_probes};
+use probes::{call_with_probe, java_probe, java_probes};
 use vortex_rdf_core::blocking::Token;
 use vortex_rdf_core::default_lookahead;
 
@@ -126,8 +130,7 @@ pub extern "system" fn Java_org_vortexrdf_Native_count<'local>(
     narrowing: JLongArray<'local>,
     token: jlong,
 ) -> jlong {
-    call(&mut env, |env| {
-        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+    call_with_probe(&mut env, &terms, [s, p, o, g], &narrowing, |probe| {
         let token = token_of(token)?;
         Ok(store(h).count(probe, token.as_ref())? as jlong)
     })
@@ -309,8 +312,9 @@ pub extern "system" fn Java_org_vortexrdf_Native_codeStreamNext<'local>(
     buf: JByteBuffer<'local>,
     max_rows: jint,
 ) -> jint {
-    call(&mut env, |env| {
-        let out = direct_rows(env, &buf, max_rows, "codeStreamNext")?;
+    call_without_env(&mut env, |env| {
+        // SAFETY: `CodeChunks.next` has checked that the buffer holds the rows.
+        let out = unsafe { direct_rows(env, &buf, max_rows, "codeStreamNext") }?;
         // SAFETY: the Java side passes a stream `codeStreamOpen` returned, before freeing it, one call at a
         // time (its `NativeStream` serializes them).
         let Stream::Codes(codes) = (unsafe { Stream::get(stream) }) else {
@@ -416,29 +420,27 @@ pub extern "system" fn Java_org_vortexrdf_Native_encode<'local>(
     mut env: EnvUnowned<'local>,
     _: JClass<'local>,
     h: jlong,
-    term: JString<'local>,
+    term: JByteArray<'local>,
 ) -> jlong {
-    call(&mut env, |env| {
-        let code = store(h).encode(&term.try_to_string(env)?)?;
+    call_without_env(&mut env, |env| {
+        let code = store(h).encode(str::from_utf8(&bytes(env, &term))?)?;
         Ok(code.map_or(ABSENT, |c| c as jlong))
     })
 }
 
+/// A code's term; `null` for a negative code or one outside the dictionary.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vortexrdf_Native_decode<'local>(
     mut env: EnvUnowned<'local>,
     _: JClass<'local>,
     h: jlong,
     c: jlong,
-) -> JString<'local> {
-    call(&mut env, |env| {
-        Ok(
-            match code(c).map(|c| store(h).decode(c)).transpose()?.flatten() {
-                Some(term) => JString::from_str(env, term)?,
-                None => JString::null(),
-            },
-        )
-    })
+) -> jbyteArray {
+    let term = call_without_env(&mut env, |env| match code(c) {
+        Some(c) => Ok(store(h).decode_with(c, |term| java_bytes(env, term.as_bytes()))?),
+        None => Ok(None),
+    });
+    term.unwrap_or(std::ptr::null_mut())
 }
 
 /// Each code's term, one `String` apiece (`null` for a negative code or one outside the dictionary): the
@@ -532,11 +534,11 @@ pub extern "system" fn Java_org_vortexrdf_Native_matchCodes<'local>(
     max_rows: jint,
     token: jlong,
 ) -> jint {
-    call(&mut env, |env| {
-        let out = direct_rows(env, &buf, max_rows, "matchCodes")?;
-        let probe = java_probe(env, &terms, [s, p, o, g], &narrowing)?;
+    // SAFETY: `VortexRdfStore.matchCodes` has checked that the buffer holds the rows.
+    let out = unsafe { direct_rows(&env, &buf, max_rows, "matchCodes") };
+    call_with_probe(&mut env, &terms, [s, p, o, g], &narrowing, |probe| {
         let token = token_of(token)?;
-        Ok(store(h).match_codes(probe, out, token.as_ref())? as jint)
+        Ok(store(h).match_codes(probe, out?, token.as_ref())? as jint)
     })
 }
 

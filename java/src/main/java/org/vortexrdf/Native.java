@@ -108,10 +108,11 @@ final class Native {
 	/** {defaultGraph or ABSENT, literals start, end, iris start, end, blanks start, end}. */
 	static native long[] ranges(long handle);
 
-	/** A term's code; {@link VortexRdfStore#ABSENT} when the dictionary lacks it. */
-	static native long encode(long handle, String term);
+	/** The code of a term, given its UTF-8; {@link VortexRdfStore#ABSENT} when the dictionary lacks it. */
+	static native long encode(long handle, byte[] term);
 
-	static native String decode(long handle, long code);
+	/** A code's term, its UTF-8; null for a negative code or one outside the dictionary. */
+	static native byte[] decode(long handle, long code);
 
 	/** Each code's term, one string apiece (null for a negative code or one outside the dictionary). */
 	static native String[] decodeStrings(long handle, long[] codes);

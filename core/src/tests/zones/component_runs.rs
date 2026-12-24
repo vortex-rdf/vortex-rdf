@@ -182,38 +182,50 @@ async fn component_counts_read_no_ids() {
     }
 }
 
-/// By reference, a 64-row window from the middle of `(? type ? g1)` on
-/// `Graphs::Alternating` counts the zones before it and reads the graphs of
-/// at most the two zones it spans, and answers as with zones off.
+/// By reference and by copy, a 64-row window from the middle of
+/// `(? type ? g1)` on `Graphs::Alternating`, the run the view's sole
+/// restriction, counts the zones before it and reads the graphs of at most
+/// the two zones it spans, and answers as with zones off. By copy it walks
+/// the run in the index's order, served off the component, its graph
+/// checked there as far as the window reaches, and leaves nothing to the
+/// residual.
 #[tokio::test]
 async fn component_windows_jump_by_zone_counts() {
-    let store = built_store(
-        zone_quads(Graphs::Alternating),
-        LayoutStrategy::Dictionary,
-        IndexConfig::Reference.types(),
-    )
-    .await;
     let window = Probe {
         offset: RUN / 8,
         limit: Some(64),
         ..Probe::new(None, Some(iri("type")), None, Some(numbered_graph(1)))
     };
-    let read = || async { quads_of(&store.run_probe(&window).await.unwrap()).await };
-    let (rows, rec) = zones_agree("the window", read).await;
-    assert_eq!(rows.len(), 64);
-    let checked = rec.rows(|e| match e {
-        Event::ComponentChecked(rows) => Some(*rows),
-        _ => None,
-    });
-    assert!(
-        (1..=2 * ZONE_ROWS as u64).contains(&checked),
-        "{checked} graphs read inside the component"
-    );
-    assert!(
-        rids_decoded(&rec) <= 2 * ZONE_ROWS,
-        "{} row ids decoded",
-        rids_decoded(&rec)
-    );
+    for index in [IndexConfig::Reference, IndexConfig::Copy] {
+        let name = index.name();
+        let store = built_store(
+            zone_quads(Graphs::Alternating),
+            LayoutStrategy::Dictionary,
+            index.types(),
+        )
+        .await;
+        let read = || async { quads_of(&store.run_probe(&window).await.unwrap()).await };
+        let (rows, rec) = zones_agree(&format!("{name}: the window"), read).await;
+        assert_eq!(rows.len(), 64, "{name}");
+        let checked = rec.rows(|e| match e {
+            Event::ComponentChecked(rows) => Some(*rows),
+            _ => None,
+        });
+        assert!(
+            (1..=2 * ZONE_ROWS as u64).contains(&checked),
+            "{name}: {checked} graphs read inside the component"
+        );
+        assert!(
+            rids_decoded(&rec) <= 2 * ZONE_ROWS,
+            "{name}: {} row ids decoded",
+            rids_decoded(&rec)
+        );
+        assert_eq!(
+            rec.count(&Event::ResidualDeferred),
+            0,
+            "{name}: nothing left to the residual"
+        );
+    }
 }
 
 /// A window of no rows of a checked run counts no zone: no record, no
@@ -518,15 +530,14 @@ async fn component_runs_compare_their_unrecorded_zone_alone() {
 
 /// `(? type ? g1)` by copy on `Graphs::Stretches`, the `type` run's objects
 /// in the reverse of its subjects' order: `index:posg` lists the run by
-/// object, so its rows do not ascend, and the checked run's counts and
-/// windows still answer in base order, as with zones off. A window with no
-/// limit reaches every match, so it checks the run inside the component and
-/// takes its rows from its sorted ids. Read row by row, the checked run is
-/// served off the component, in its order: the rows zones off reads in base
-/// order. So is it kept (a probe's keeps, whatever its window): a kept
-/// window takes the rows read row by row from its offset.
+/// object, so its rows do not ascend. With zones on, the run is the view's
+/// sole restriction, served off the component with its graph checked there,
+/// so every read comes in the index's order: its rows, and each window (with
+/// a limit or none, kept or not) a slice of them. With zones off, the graph
+/// is compared at base rows and every read comes in base order, each window
+/// a slice of those rows. The counts and the rows are the same either way.
 #[tokio::test]
-async fn copy_pg_answers_as_with_zones_off() {
+async fn copy_pg_windows_are_slices_of_its_rows() {
     let quads: Vec<Quad> = zone_quads(Graphs::Stretches)
         .into_iter()
         .enumerate()
@@ -571,56 +582,65 @@ async fn copy_pg_answers_as_with_zones_off() {
     let (on, on_reads, on_count) = read(true).await;
     let (off, off_reads, off_count) = read(false).await;
     assert_eq!(
-        (on.count, on.capped, &on.windows),
-        (off.count, off.capped, &off.windows),
-        "counts and windows, as with zones off"
+        (on.count, on.capped, on_count),
+        (off.count, off.capped, off_count),
+        "counts, as with zones off"
     );
-    let sorted = |rows: &[String]| {
-        let mut rows = rows.to_vec();
-        rows.sort_unstable();
-        rows
+    // The windows `probe_answers` reads, each a slice of the rows read whole.
+    let slices = |rows: &[String]| {
+        let n = rows.len();
+        let mut windows = Vec::new();
+        for offset in [0, n / 2, n.saturating_sub(1)] {
+            for limit in [1, 64] {
+                windows.push(rows[offset..(offset + limit).min(n)].to_vec());
+            }
+        }
+        windows.push(rows[n / 2..].to_vec());
+        windows
     };
-    assert_eq!(
-        sorted(&on.rows),
-        sorted(&off.rows),
-        "rows, as with zones off"
-    );
-    assert_eq!(on_count, off_count, "the kept window's count");
+    for (zones, answers) in [("on", &on), ("off", &off)] {
+        assert_eq!(
+            answers.rows.len(),
+            answers.count,
+            "zones {zones}: every row"
+        );
+        assert_eq!(
+            answers.windows,
+            slices(&answers.rows),
+            "zones {zones}: each window a slice of the rows"
+        );
+    }
     {
         let _zones = ForcedZones::set(true);
         let served = store.run_probe(&probe).await.unwrap();
         assert_eq!(served_component(&served), Some("index:posg"));
     }
-    let lens = [RUN / 4, RUN / 4 - RUN / 8, 64];
-    for (((label, len), (on_rows, checked)), (off_rows, unchecked)) in ["rows", "wide", "kept"]
+    let (on_rows, off_rows) = (&on_reads[0].0, &off_reads[0].0);
+    assert_eq!(on_rows.len(), RUN / 4, "graph 1's rows");
+    let mut sorted = on_rows.clone();
+    sorted.sort_unstable();
+    assert_eq!(off_rows, &sorted, "zones off: the rows in base order");
+    let mut by_index = sorted;
+    by_index.sort_unstable_by_key(|row| (row[1], row[2], row[0], row[3]));
+    assert_eq!(
+        on_rows, &by_index,
+        "zones on: the rows in the index's order"
+    );
+    let cuts = [0..RUN / 4, RUN / 8..RUN / 4, RUN / 8..RUN / 8 + 64];
+    for ((label, cut), ((on_read, checked), (off_read, unchecked))) in ["rows", "wide", "kept"]
         .into_iter()
-        .zip(lens)
-        .zip(&on_reads)
-        .zip(&off_reads)
+        .zip(cuts)
+        .zip(on_reads.iter().zip(&off_reads))
     {
-        assert_eq!(on_rows.len(), len, "{label}: graph 1's rows");
-        let mut sorted = on_rows.clone();
-        sorted.sort_unstable();
-        match label {
-            "rows" => {
-                let mut by_index = sorted.clone();
-                by_index.sort_unstable_by_key(|row| (row[1], row[2], row[0], row[3]));
-                assert_eq!(on_rows, &by_index, "{label}: the index's order");
-                assert_eq!(&sorted, off_rows, "{label}: zones off, in base order");
-            }
-            "wide" => {
-                assert_eq!(on_rows, off_rows, "{label}: as with zones off");
-                assert_eq!(on_rows, &sorted, "{label}: base row order");
-            }
-            _ => {
-                let from = RUN / 8;
-                assert_eq!(
-                    on_rows[..],
-                    on_reads[0].0[from..from + len],
-                    "{label}: the rows read row by row, from its offset"
-                );
-            }
-        }
+        assert_eq!(
+            on_read,
+            &on_rows[cut.clone()],
+            "{label}: zones on, a slice of the rows"
+        );
+        assert_eq!(
+            off_read, &off_rows[cut],
+            "{label}: zones off, a slice of the rows"
+        );
         assert!(
             *checked > 0,
             "{label}: checked inside the component with zones on"
@@ -670,37 +690,4 @@ async fn unzoned_components_keep_the_residual() {
             );
         }
     }
-}
-
-/// By copy, a run's ids follow its copy's order, so a window of its matches
-/// in base order would find every match first: a window of `(? type ? g1)`
-/// leaves the graph to the residual over the run's ids, whose zones over base
-/// order reach the window (as with zones off), and reads no graph inside the
-/// component.
-#[tokio::test]
-async fn copy_windows_leave_the_graph_to_the_residual() {
-    let store = built_store(
-        zone_quads(Graphs::Alternating),
-        LayoutStrategy::Dictionary,
-        IndexConfig::Copy.types(),
-    )
-    .await;
-    let window = Probe {
-        offset: RUN / 8,
-        limit: Some(64),
-        ..Probe::new(None, Some(iri("type")), None, Some(numbered_graph(1)))
-    };
-    let read = || async { quads_of(&store.run_probe(&window).await.unwrap()).await };
-    let (rows, rec) = zones_agree("the window", read).await;
-    assert_eq!(rows.len(), 64);
-    assert_eq!(
-        rec.count_where(|e| matches!(e, Event::ComponentChecked(_))),
-        0,
-        "no graph read inside the component"
-    );
-    assert_eq!(
-        rec.count(&Event::ResidualDeferred),
-        1,
-        "the graph left to the residual, pending for the window"
-    );
 }

@@ -249,15 +249,18 @@ def test_open(benchmark, store_paths, variant):
 
 
 @pytest.mark.benchmark
-@pytest.mark.parametrize("op", ["get_quads", "match_codes", "match_columns"])
+@pytest.mark.parametrize("op", ["match_codes", "match_columns"])
 def test_readpath(benchmark, stores, op):
     """The read entry points on the unindexed store for one selective pattern
-    (S), isolating the boundary cost each carries.
+    (S), isolating the boundary cost each carries. `get_quads` of the same
+    store and pattern is timed by `test_query_warm_triples` (pattern `S`,
+    variant `dict`).
 
     `match_codes` is the lazy one — u64 columns, no term strings — so it is the
-    Python analogue of the JS suite's `readpath::matchCodes`. The other two
-    materialize terms, which in JS is `readpath::getQuads_decoded`; the
-    bindings have no lazy quad object, so there is no undecoded `get_quads`.
+    Python analogue of the JS suite's `readpath::matchCodes`. `match_columns`
+    materializes terms, as `get_quads` does, which in JS is
+    `readpath::getQuads_decoded`; the bindings have no lazy quad object, so
+    there is no undecoded `get_quads`.
     """
     store = stores["triples::dict"]
     p = TRIPLE_PATTERNS[0]  # S
@@ -421,18 +424,6 @@ def test_readback_to_bytes(benchmark, stores):
 def test_readback_from_bytes(benchmark, stores):
     data = stores["triples::dict_bycopy"].to_bytes()
     benchmark(lambda: VortexRdfStore.from_bytes(data))
-
-
-@pytest.mark.benchmark
-def test_readback_open(benchmark, tmp_path_factory, data):
-    """Opening an already-built file — the operation with no JS counterpart,
-    since the wasm bindings have no file-backed store.
-
-    Measures the same operation as `test_open[dict_bycopy]` on a file built
-    inside the task; both ids are tracked on CodSpeed and kept for continuity.
-    """
-    out = _build(data["cube"], tmp_path_factory.mktemp("open") / "out.vortex", "dict_bycopy")
-    benchmark(lambda: VortexRdfStore(out))
 
 
 # ─── pushdown::<op> (Python-only) ───────────────────────────────────────────

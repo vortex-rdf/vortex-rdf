@@ -165,7 +165,7 @@ fn decode_payload_matches_decode() {
             codes.extend([u64::MAX, codes[0], codes[3], codes[0]]);
             let check = |from: usize, payload: &vortex_rdf_jni::payload::Payload, n: usize| {
                 for i in 0..n {
-                    let want = store.decode(codes[from + i]).unwrap();
+                    let want = store.decode_with(codes[from + i], str::to_owned).unwrap();
                     assert_eq!(
                         term(payload, i),
                         want.as_deref(),
@@ -232,7 +232,10 @@ fn in_memory_lookups_answer_in_place_as_the_file_does() {
             codes[0],
             codes[3],
         ]);
-        let decoded: Vec<Option<String>> = codes.iter().map(|&c| file.decode(c).unwrap()).collect();
+        let decoded: Vec<Option<String>> = codes
+            .iter()
+            .map(|&c| file.decode_with(c, str::to_owned).unwrap())
+            .collect();
         let malformed = file.encode("\"unterminated").unwrap_err().to_string();
         let ranges = file.ranges().unwrap();
 
@@ -244,7 +247,11 @@ fn in_memory_lookups_answer_in_place_as_the_file_does() {
                 assert_eq!(memory.encode(term).unwrap(), *want, "{tag}: encode {term}");
             }
             for (&code, want) in codes.iter().zip(&decoded) {
-                assert_eq!(memory.decode(code).unwrap(), *want, "{tag}: decode {code}");
+                assert_eq!(
+                    memory.decode_with(code, str::to_owned).unwrap(),
+                    *want,
+                    "{tag}: decode {code}"
+                );
             }
             assert_eq!(
                 memory.decode_many(&codes).unwrap(),
@@ -391,11 +398,14 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 );
             }
             assert_eq!(
-                store.decode(codes[0]).unwrap().as_deref(),
+                store
+                    .decode_with(codes[0], str::to_owned)
+                    .unwrap()
+                    .as_deref(),
                 Some(distinct.iter().next().unwrap().as_str())
             );
             assert_eq!(store.encode("<http://example.org/absent>").unwrap(), None);
-            assert_eq!(store.decode(terms + 5).unwrap(), None);
+            assert_eq!(store.decode_with(terms + 5, str::to_owned).unwrap(), None);
 
             for pattern in patterns(&quads) {
                 let r = as_refs(&pattern);
@@ -412,7 +422,10 @@ fn code_patterns_match_a_scan_on_dictionary_stores() {
                 let spell = |row: &[u8; ROW_BYTES]| -> Quad {
                     std::array::from_fn(|i| {
                         let code = code_at(row, i);
-                        store.decode(code).unwrap().expect("a stored code decodes")
+                        store
+                            .decode_with(code, str::to_owned)
+                            .unwrap()
+                            .expect("a stored code decodes")
                     })
                 };
                 let mut seen = BTreeSet::new();

@@ -13,6 +13,7 @@ use vortex_array::{ArrayRef, MaskFuture};
 use vortex_buffer::Buffer;
 use vortex_expr::root;
 use vortex_functions::expr::select;
+use vortex_rdf_encoded_search::RunReads;
 
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::available_parallelism;
@@ -81,8 +82,34 @@ struct PointRows<'a> {
     handles: Vec<Arc<vortex_rdf_encoded_search::ColumnChunks>>,
     eqs: CodeEqs,
     /// The rows read: those a filtered read's checks passed, or a served
-    /// read's positions, borrowed.
-    rows: Cow<'a, [u64]>,
+    /// read's rows, borrowed.
+    rows: ReadRows<'a>,
+}
+
+/// The rows a point read takes: listed rows (ascending), or runs of rows
+/// planned by their lengths ([`RunReads`]) once for every column read at
+/// them, each read through the probes of the chunks it spans
+/// ([`ColumnChunks::values_in`]: a long run in one pass a leaf at a time, a
+/// stretch of short ones at their rows in one batched read a leaf at a
+/// time), where their rows listed would each be found by its chunk.
+///
+/// [`ColumnChunks::values_in`]: vortex_rdf_encoded_search::ColumnChunks::values_in
+pub(crate) enum ReadRows<'a> {
+    /// Listed rows: those a filtered read's checks passed, or the rows a
+    /// served view kept.
+    At(Cow<'a, [u64]>),
+    /// Runs of a served view's rows, planned.
+    Runs(RunReads),
+}
+
+impl ReadRows<'_> {
+    /// How many rows these are.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            ReadRows::At(rows) => rows.len(),
+            ReadRows::Runs(runs) => runs.len(),
+        }
+    }
 }
 
 impl PointRows<'_> {
@@ -127,14 +154,17 @@ impl PointRows<'_> {
         Ok(Some(Self {
             handles,
             eqs,
-            rows: Cow::Owned(rows),
+            rows: ReadRows::At(Cow::Owned(rows)),
         }))
     }
 
     /// The rows' values of `columns`, the columns `handles` read, in
     /// their order, one value column each: a column the filter pins filled
-    /// with its code, every other read point by point ([`values_at`]), so no
-    /// column is read twice. `None` when a chunk the reads reach has no probe.
+    /// with its code, every other read point by point, listed rows at their
+    /// rows ([`values_at`]) and runs by their lengths
+    /// ([`ColumnChunks::values_in`](vortex_rdf_encoded_search::ColumnChunks::values_in)),
+    /// so no column is read twice.
+    /// `None` when a chunk the reads reach has no probe.
     async fn columns(
         &self,
         file: &NativeStoreFile,
@@ -142,12 +172,15 @@ impl PointRows<'_> {
     ) -> Result<Option<Vec<Vec<u64>>>> {
         let mut out = Vec::with_capacity(columns.len());
         for (handle, column) in self.handles.iter().zip(columns) {
-            let values = match self.eqs.code(column) {
-                Some(code) => vec![code; self.rows.len()],
-                None => match values_at(file, handle, &self.rows).await? {
-                    Some(values) => values,
-                    None => return Ok(None),
-                },
+            let read = match (self.eqs.code(column), &self.rows) {
+                (Some(code), _) => Some(vec![code; self.rows.len()]),
+                (None, ReadRows::At(rows)) => values_at(file, handle, rows).await?,
+                (None, ReadRows::Runs(runs)) => {
+                    (handle.values_in(runs, &file.segment_source(), file.session())).await?
+                }
+            };
+            let Some(values) = read else {
+                return Ok(None);
             };
             out.push(values);
         }
@@ -408,16 +441,19 @@ fn u64_struct(
     Ok(Some(named_struct(columns, children, len)?.into_array()))
 }
 
-/// The rows of a serving `component` at its child rows `positions`
-/// (ascending), every column of `columns` read, under no filter: what the
-/// component's point reads take. `None` for a column the file holds no chunk
-/// probes of.
+/// The rows of a serving `component` at its child rows `rows`, every
+/// column of `columns` read, under no filter: what the component's point
+/// reads take. `None` for a column the file holds no chunk probes of.
 fn component_points<'a>(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    positions: &'a [u64],
+    rows: ReadRows<'a>,
 ) -> Option<PointRows<'a>> {
+    #[cfg(test)]
+    if crate::store::test_hooks::forced_point_reads_decline() == Some(true) {
+        return None;
+    }
     let handles = columns
         .iter()
         .map(|c| file.component_column_chunks(component, c))
@@ -425,7 +461,7 @@ fn component_points<'a>(
     Some(PointRows {
         handles,
         eqs: CodeEqs::default(),
-        rows: Cow::Borrowed(positions),
+        rows,
     })
 }
 
@@ -436,26 +472,26 @@ pub(crate) async fn component_point_values(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    positions: &[u64],
+    rows: ReadRows<'_>,
 ) -> Result<Option<Vec<Vec<u64>>>> {
-    match component_points(file, component, columns, positions) {
+    match component_points(file, component, columns, rows) {
         Some(rows) => rows.columns(file, columns).await,
         None => Ok(None),
     }
 }
 
-/// The component's `columns` at the child rows `positions` (ascending),
-/// read point by point through its cached chunk probes into one canonical
-/// child-named chunk, in the order of `positions`: a located run's rows, or
-/// the rows a narrowed served view kept of one. `Ok(None)` declines (a column
-/// or chunk without a probe).
+/// The component's `columns` at the child rows `rows`, read point by point
+/// through its cached chunk probes into one canonical child-named chunk, in
+/// the rows' order: a located run's rows, the runs a keep's searches found
+/// in one, or the rows a narrowed served view kept of one. `Ok(None)`
+/// declines (a column or chunk without a probe).
 pub(crate) async fn component_point_rows(
     file: &NativeStoreFile,
     component: &str,
     columns: &[&'static str],
-    positions: &[u64],
+    rows: ReadRows<'_>,
 ) -> Result<Option<ArrayRef>> {
-    let Some(points) = component_points(file, component, columns, positions) else {
+    let Some(points) = component_points(file, component, columns, rows) else {
         return Ok(None);
     };
     let Some(values) = points.columns(file, columns).await? else {

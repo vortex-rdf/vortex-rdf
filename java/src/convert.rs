@@ -1,10 +1,14 @@
 //! The values that cross between Java and the engine: sizes and term codes from `int`s and `long`s, the
-//! arrays a read returns (a chunk's packed payload among them, [`java_payload`]), and the rows of a direct
-//! buffer a read writes codes into ([`direct_rows`]).
+//! arrays a read returns (a chunk's packed payload among them, [`java_payload`]), the rows of a direct buffer a
+//! read writes codes into ([`direct_rows`]), and a term's bytes ([`bytes`], [`java_bytes`]). The rows and the bytes
+//! are for the calls that attach no [`Env`] ([`call_without_env`](crate::exceptions::call_without_env)), so they go
+//! through the JVM's own functions.
 
-use jni::Env;
-use jni::objects::{JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString};
-use jni::sys::{jint, jlong};
+use jni::objects::{
+    JByteArray, JByteBuffer, JIntArray, JLongArray, JObject, JObjectArray, JString,
+};
+use jni::sys::{jbyteArray, jint, jlong, jsize};
+use jni::{Env, EnvUnowned};
 
 use crate::Failure;
 use crate::payload::{Limits, Payload, ROW_BYTES};
@@ -89,27 +93,57 @@ pub(crate) fn java_strings<'local, 'a>(
 }
 
 /// The first `max_rows` rows of the direct buffer `buf`, `ROW_BYTES` each, for `call` to write codes into; an
-/// error naming `call` when `buf` is not a direct buffer of that many rows.
-pub(crate) fn direct_rows<'a>(
-    env: &Env<'_>,
+/// error naming `call` when `buf` is not a direct buffer.
+///
+/// # Safety
+///
+/// A direct `buf` holds `max_rows` rows, as the Java side checks before the call (`VortexRdfStore.checkCodeBuffer`).
+pub(crate) unsafe fn direct_rows<'a>(
+    env: &EnvUnowned<'_>,
     buf: &JByteBuffer<'_>,
     max_rows: jint,
     call: &str,
 ) -> Result<&'a mut [[u8; ROW_BYTES]], Failure> {
-    let not_a_buffer = || format!("{call}: not a direct buffer of 32 * maxRows bytes");
-    let addr = env
-        .get_direct_buffer_address(buf)
-        .map_err(|_| not_a_buffer())?;
-    let capacity = env
-        .get_direct_buffer_capacity(buf)
-        .map_err(|_| not_a_buffer())?;
-    let rows = size(max_rows);
-    if rows.checked_mul(ROW_BYTES).is_none_or(|len| len > capacity) {
-        return Err(not_a_buffer().into());
+    let env = env.as_raw();
+    // SAFETY: the environment and the buffer are the ones the JVM passed this native call.
+    let addr = unsafe { ((**env).v1_4.GetDirectBufferAddress)(env, buf.as_raw()) };
+    if addr.is_null() {
+        return Err(format!("{call}: not a direct buffer").into());
     }
-    // SAFETY: the buffer's memory holds `rows` rows (checked above) and stays valid for the native call, the
+    let rows = size(max_rows);
+    // SAFETY: the buffer's memory holds `rows` rows (the caller's promise) and stays valid for the native call, the
     // Java caller holding the buffer.
     Ok(unsafe { std::slice::from_raw_parts_mut(addr.cast::<[u8; ROW_BYTES]>(), rows) })
+}
+
+/// The bytes of a `byte[]`.
+pub(crate) fn bytes(env: &EnvUnowned<'_>, array: &JByteArray<'_>) -> Vec<u8> {
+    let (env, array) = (env.as_raw(), array.as_raw());
+    // SAFETY: the environment and the array are the ones the JVM passed this native call, and the vector has room
+    // for the array's length, which never changes.
+    unsafe {
+        let len = ((**env).v1_1.GetArrayLength)(env, array);
+        let mut bytes = vec![0u8; size(len)];
+        ((**env).v1_1.GetByteArrayRegion)(env, array, 0, len, bytes.as_mut_ptr().cast());
+        bytes
+    }
+}
+
+/// A `byte[]` of `bytes`, for a call to return at once: null when the JVM cannot allocate it, its
+/// `OutOfMemoryError` pending.
+pub(crate) fn java_bytes(env: &EnvUnowned<'_>, bytes: &[u8]) -> jbyteArray {
+    let env = env.as_raw();
+    // More bytes than an array holds ask for the longest one, which the JVM refuses the same way.
+    let len = jsize::try_from(bytes.len()).unwrap_or(jsize::MAX);
+    // SAFETY: the environment is the one the JVM passed this native call, and the array holds `len` bytes, no more
+    // than `bytes` does.
+    unsafe {
+        let array = ((**env).v1_1.NewByteArray)(env, len);
+        if !array.is_null() {
+            ((**env).v1_1.SetByteArrayRegion)(env, array, 0, len, bytes.as_ptr().cast());
+        }
+        array
+    }
 }
 
 /// A term code from a `long`: `None` for `-1` (and any negative value).

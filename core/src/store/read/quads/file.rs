@@ -60,20 +60,20 @@ impl VortexRdfStore {
         // names (see `FileServePlan`).
         if let Some(plan) = plan {
             return match plan.read()? {
-                // Rows taken point by point (kept rows, or a small located
-                // run), as one chunk.
-                PlanRead::Points(positions) => {
+                // Rows taken point by point (kept rows, runs a keep's
+                // searches found, or a small located run), as one chunk.
+                PlanRead::Points(rows) => {
                     let decoder = plan.decoder();
                     // A Dictionary copy's rows decode from their code
                     // buffers, read as the bindings' code read reads them; a
                     // string copy's from its rows.
                     let chunk = if decoder.decodes_codes() {
-                        match plan.codes_at(file, &positions).await {
+                        match plan.codes_at(file, &rows).await {
                             Ok(codes) => decoder.decode_codes_async::<T>(&codes).await,
                             Err(e) => vec![Err(e)],
                         }
                     } else {
-                        match plan.rows_at(file, &positions).await {
+                        match plan.rows_at(file, &rows).await {
                             Ok(rows) => decoder.decode_columns_async::<T>(&rows).await,
                             Err(e) => vec![Err(e)],
                         }

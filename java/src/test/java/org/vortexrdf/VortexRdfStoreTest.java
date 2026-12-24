@@ -205,6 +205,30 @@ class VortexRdfStoreTest {
 		}
 	}
 
+	/** A malformed term is the caller's mistake, raised as one, and the dictionary answers on. */
+	@Test
+	void aMalformedTermIsRefused() {
+		try (VortexRdfStore store = open("dictionary", false)) {
+			TermDictionary dict = store.dictionary().get();
+			assertThrows(IllegalArgumentException.class, () -> dict.encode("not a term"));
+			assertEquals("<http://example.org/s1>", dict.decode(dict.encode("<http://example.org/s1>")));
+		}
+	}
+
+	/** No store holds half a surrogate pair, which UTF-8 cannot spell: what is put in its place would find another term. */
+	@Test
+	void aTermWithAnUnpairedSurrogateIsAbsent() {
+		try (VortexRdfStore store = open("dictionary", false)) {
+			TermDictionary dict = store.dictionary().get();
+			String stored = "\"asked? lost \uFFFD\uFFFD\uFFFD\"";
+			assertNotEquals(VortexRdfStore.ABSENT, dict.encode(stored));
+			for (String half : new String[] { "\uD83D", "\uDE00" }) {
+				assertEquals(VortexRdfStore.ABSENT, dict.encode(stored.replace("?", half)));
+				assertEquals(VortexRdfStore.ABSENT, dict.encode(stored.replace("\uFFFD\uFFFD\uFFFD", half)));
+			}
+		}
+	}
+
 	@Test
 	void engineCountersNameEveryValueAndStayZeroWhenOff() {
 		Map<String, Long> counters = VortexRdfStore.engineCounters();

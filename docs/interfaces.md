@@ -58,9 +58,9 @@ ids per chunk, or, over a Dictionary base whose columns stay encoded (a
 store read off a file or adopted from bytes, which every take decodes
 again), read off the index component, a window of the run's rows per
 chunk; on file they are the index child's own chunks (its located
-range, its kept rows' positions, or its filtered scan), except a
-TypedObject store's `row_chunks`, taken from the base a window of ids at a
-time.
+range, its kept rows' positions, the runs a keep's searches found, or its
+filtered scan), except a TypedObject store's `row_chunks`, taken from the
+base a window of ids at a time.
 
 `code_columns_gathered` is the one-shot form, for a match the caller has
 counted and will consume whole: one call answers all four columns,
