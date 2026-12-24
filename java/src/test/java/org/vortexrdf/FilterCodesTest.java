@@ -253,6 +253,11 @@ class FilterCodesTest {
 		assertEquals("Invalid input: filterCodesAll needs at least one predicate",
 				assertThrows(IllegalArgumentException.class, () -> dict.filterCodesAll(List.of(), every))
 						.getMessage());
+		// Half a surrogate pair, which would cross as another text: refused, as Python's binding refuses it.
+		for (TermPredicate half : List.of(TermPredicate.of("contains", "\"\uD83D\""), TermPredicate.of("regex", "\uDE00"))) {
+			assertThrows(IllegalArgumentException.class, () -> dict.filterCodes(half, every), half.kind());
+			assertThrows(IllegalArgumentException.class, () -> dict.filterCodesAll(List.of(gt, half), every), half.kind());
+		}
 		assertThrows(NullPointerException.class, () -> dict.filterCodes(null, every));
 		assertThrows(NullPointerException.class, () -> dict.filterCodes(gt, null));
 		assertThrows(NullPointerException.class, () -> dict.filterCodesAll(null, every));

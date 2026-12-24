@@ -93,7 +93,11 @@ pub(in crate::store) fn gather_column(prim: &PrimitiveArray, ids: &[RowId]) -> B
     gather(prim, ids)
 }
 
-/// The codes of `prim` at `ids`, in the order of `ids`.
+/// The codes of `prim` at `ids`, in the order of `ids`. Always inlined,
+/// however the crate's codegen units fall: called out of line, as one build
+/// left it, each four-column gather ([`gather_codes`]) costs 69 more
+/// instructions, 1.2 % of a served in-memory read of small chunks.
+#[inline(always)]
 fn gather(prim: &PrimitiveArray, ids: &[RowId]) -> Buffer<TermCode> {
     let slice = prim.as_slice::<TermCode>();
     Buffer::from_iter(ids.iter().map(|&i| slice[i as usize]))
@@ -307,10 +311,17 @@ impl VortexRdfStore {
     /// An in-memory view's base rows in base row order, every primary
     /// column, `memory` its base: its exact selection (see
     /// [`base_read`](Self::base_read)) gathered, point by point through the
-    /// base's probes when the selection is small.
+    /// base's probes when the selection is small, and a piece at a time
+    /// through them when it is a longer id list off a base whose columns
+    /// stay encoded ([`gather_selection`]).
     pub(in crate::store) fn in_memory_base_rows(&self, memory: &MemoryBase) -> Result<ArrayRef> {
         let selection = self.quads.selection.rows()?;
-        gather_selection(&memory.base, &selection, Some(&memory.probes))
+        gather_selection(
+            &memory.base,
+            &selection,
+            Some(&memory.probes),
+            memory.code_access,
+        )
     }
 
     /// An unserved in-memory Dictionary view's base rows, `memory` its

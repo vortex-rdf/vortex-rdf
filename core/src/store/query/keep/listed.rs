@@ -1,6 +1,6 @@
 //! An unserved view's set or range keep on `p` or `o` that its own lookups
-//! leave to a pass (in memory a binary search of a sorted run, on file point
-//! reads at a small selection), listed from that slot's own index instead:
+//! leave to a pass (a binary search of a sorted run, on file point reads at
+//! a small selection too), listed from that slot's own index instead:
 //! each kept code's run cut to the view's first to last row, or a range's one
 //! slice where its codes cost more, the runs merged by row id
 //! ([`view_listing`](VortexRdfStore::view_listing)) and intersected with the

@@ -294,6 +294,10 @@ pub(crate) enum Event {
     /// struct built and read back, this many of them: an unserved view's off
     /// its base, a served view's off its index child.
     PointCodesRead(usize),
+    /// An in-memory column read at an id list past the point cap a piece
+    /// at a time, through its probe: `rows` read, `decoded` of them copied
+    /// out of decoded pieces, the rest read through the probe.
+    ListedColumnRead { rows: usize, decoded: usize },
     /// A point read resolved a column's encoded-search probe for itself, the
     /// store's probe cache not answering for the array it reads (a transient
     /// one: served rows, a projection of the base).
