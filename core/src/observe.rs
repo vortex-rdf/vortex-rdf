@@ -306,7 +306,9 @@ pub(crate) enum Event {
     /// run by the bound code alone: the run as it is, or no row.
     LocatedKeepPinned,
     /// A probe's keep on the slot its located run sorts, the run narrowed by
-    /// binary search to the keep's span.
+    /// binary search to the keep's span; or a subject range on a reference
+    /// run over a base sorted by subject, the run cut to the positions
+    /// listing the base's rows of the range.
     LocatedKeepSearched,
     /// A set keep on `p` or `o` read from its codes' own runs in that
     /// slot's own index (a copy whose key leads with it, else its reference

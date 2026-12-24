@@ -171,15 +171,17 @@ async fn a_listed_runs_graph_check_reads_only_its_mixed_zones() {
 /// 0..40,000, its objects in order, graph 1's then graph 2's), taken in
 /// column order (the graph keep is listed first), each read only in the
 /// zones that leave it mixed, at the rows the keeps before it left: the
-/// object range, from `o20480`, reads the run's rows in zone 2, where it
-/// starts, and zone 4, which the type run's object leaves mixed, and drops
-/// the rows before it; the graph keep, of graph 2, then reads the run's
-/// rows in zones 2 and 4, where graphs 1 and 2 meet, but in zone 2 only
-/// the half the range left. With zones off each reads every row the one
-/// before it left.
+/// object range, from `o20480`, priced out of its listing, reads the run's
+/// rows in zone 2, where it starts, and zone 4, which the type run's object
+/// leaves mixed, and drops the rows before it; the graph keep, of graph 2,
+/// then reads the run's rows in zones 2 and 4, where graphs 1 and 2 meet,
+/// but in zone 2 only the half the range left. Listed instead, as its slice
+/// of `index:ref-o`, the range reads none of the run's rows, and the graph
+/// keep reads the same rows of those it lists. With zones off each reads
+/// every row the one before it left.
 #[tokio::test]
 async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
-    use crate::store::test_hooks::ForcedZones;
+    use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
 
     if !locate_enabled() {
         return;
@@ -196,32 +198,43 @@ async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
             .keep(QuadColumn::G, Keep::set([g2]))
             .keep(QuadColumn::O, Keep::range(first..past));
         let count = || async { store.count_probe(&probe).await.unwrap() };
-        let (counted, rec) = zones_agree(tag, count).await;
-        assert_eq!(counted, RUN - from, "{tag}: the rows from o{from}");
-        assert_eq!(rec.count(&Event::ProbeLocated), 1, "{tag}: the run answers");
-        let objects = ZONE_ROWS + zone_4;
-        let graphs = (3 * ZONE_ROWS - from) + zone_4;
-        assert_eq!(
-            keep_rows_read(&rec),
-            (objects + graphs) as u64,
-            "{tag}: each keep's mixed zones, at the rows the one before it left"
-        );
-        drop(rec);
-        answers_as_rows_do(tag, store, &probe, RUN - from).await;
-        let _off = ForcedZones::set(false);
-        let rec = Recorder::start();
-        count().await;
-        let read = (RUN + RUN - from) as u64;
-        assert_eq!(keep_rows_read(&rec), read, "{tag}: zones off");
+        for listed in [false, true] {
+            let what = format!("{tag}, {}", if listed { "listed" } else { "tested" });
+            let _costs = ForcedListingTestRows::set(if listed { (0, 0) } else { (1 << 32, 0) });
+            let (counted, rec) = zones_agree(&what, count).await;
+            assert_eq!(counted, RUN - from, "{what}: the rows from o{from}");
+            assert_eq!(
+                rec.count(&Event::ProbeLocated),
+                1,
+                "{what}: the run answers"
+            );
+            let listings = rec.count_where(|e| matches!(e, Event::LocatedKeepListed(_)));
+            assert_eq!(listings, usize::from(listed), "{what}: the range's listing");
+            let objects = if listed { 0 } else { ZONE_ROWS + zone_4 };
+            let graphs = (3 * ZONE_ROWS - from) + zone_4;
+            assert_eq!(
+                keep_rows_read(&rec),
+                (objects + graphs) as u64,
+                "{what}: each keep's mixed zones, at the rows the one before it left"
+            );
+            drop(rec);
+            answers_as_rows_do(&what, store, &probe, RUN - from).await;
+            let _off = ForcedZones::set(false);
+            let rec = Recorder::start();
+            count().await;
+            let read = if listed { RUN - from } else { RUN + RUN - from };
+            assert_eq!(keep_rows_read(&rec), read as u64, "{what}: zones off");
+        }
     }
 }
 
 /// A probe with more keeps than a zone class has bits for, 28 past the
 /// checks': none is classed by zones, and each is tested at every row the
 /// keeps before it left, the last, which alone narrows the run, included.
-/// By copy the keeps are on subjects, which the run tests; by reference on
-/// objects, as a reference run leaves a subject range to the general match,
-/// which searches it.
+/// By copy the keeps are on subjects, every subject of the run, whose rows
+/// of the quad table are too many to move the run to, so it tests them; by
+/// reference on objects, as a reference run over a base sorted by subject
+/// cuts a subject range out by search, testing none of its rows.
 #[tokio::test]
 async fn keeps_past_a_class_bits_are_each_tested() {
     if !locate_enabled() {
@@ -316,10 +329,11 @@ async fn keeps_past_a_class_bits_beside_a_graph_check_by_id() {
 }
 
 /// A subject range kept on `index:posg`'s type run, which sorts its rows by
-/// subject within the one object: the run's subject zones class it, on
-/// file and in memory, so only its rows in the two zones that hold
-/// subjects on both sides of the range are read, and the zone of subjects
-/// within it is taken.
+/// subject within the one object, of 10,000 subjects, too many to check in
+/// the quad table for less than the run's test (`RunToBase`): the run's
+/// subject zones class it, on file and in memory, so only its rows in the
+/// two zones that hold subjects on both sides of the range are read, and
+/// the zone of subjects within it is taken.
 #[tokio::test]
 async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
     if !locate_enabled() {
@@ -403,10 +417,11 @@ async fn a_first_page_its_first_block_fills_asks_no_statistics() {
 
 /// A first page its first block leaves short goes on zone by zone from
 /// where that block ends, once the statistics it then asks class its keep:
-/// subjects `s05000` to `s05099` kept on the type run, whose first 4,096
-/// rows hold none of them, so the rows tested are that block's and the
-/// run's next 5,056 rows, the rest of zone 5, which holds the page, on file
-/// and in memory; the block is not tested again.
+/// subjects `s05000` to `s24999` kept on the type run (too many to check in
+/// the quad table for less than the run's test), whose first 4,096 rows
+/// hold none of them, so the rows tested are that block's and the run's
+/// next 5,056 rows, the rest of zone 5, which holds the page, on file and
+/// in memory; the block is not tested again.
 #[tokio::test]
 async fn a_first_page_past_its_first_block_goes_on_zone_by_zone() {
     if !locate_enabled() {
@@ -415,7 +430,7 @@ async fn a_first_page_past_its_first_block_goes_on_zone_by_zone() {
     let (_dirs, stores) = long_stores(&[IndexConfig::Copy]).await;
     for (tag, store) in &stores {
         let from = code_of(store, "<http://example.org/s05000>").await;
-        let to = code_of(store, "<http://example.org/s05100>").await;
+        let to = code_of(store, "<http://example.org/s25000>").await;
         let probe = type_probe(store, vec![(QuadColumn::S, Keep::range(from..to))])
             .await
             .window(0, Some(10));
@@ -437,10 +452,11 @@ async fn a_first_page_past_its_first_block_goes_on_zone_by_zone() {
 }
 
 /// A first page going on zone by zone keeps the matches its first block
-/// found: subjects `s04090` to `s04199` kept on the type run, whose first
-/// 4,096 rows hold six of them, so the page is `s04090` to `s04099`, those
-/// six and the first four of the rest of zone 5, the one part tested after
-/// the block, on file and in memory.
+/// found: subjects `s04090` to `s24999` kept on the type run (too many to
+/// check in the quad table for less than the run's test), whose first 4,096
+/// rows hold six of them, so the page is `s04090` to `s04099`, those six
+/// and the first four of the rest of zone 5, the one part tested after the
+/// block, on file and in memory.
 #[tokio::test]
 async fn a_first_page_going_on_zone_by_zone_keeps_its_first_blocks_matches() {
     if !locate_enabled() {
@@ -453,7 +469,7 @@ async fn a_first_page_going_on_zone_by_zone_keeps_its_first_blocks_matches() {
             subjects.push(code_of(store, &format!("<http://example.org/s{n:05}>")).await);
         }
         let from = code_of(store, "<http://example.org/s04090>").await;
-        let to = code_of(store, "<http://example.org/s04200>").await;
+        let to = code_of(store, "<http://example.org/s25000>").await;
         let probe = type_probe(store, vec![(QuadColumn::S, Keep::range(from..to))])
             .await
             .window(0, Some(10));

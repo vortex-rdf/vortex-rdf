@@ -136,7 +136,7 @@ impl VortexRdfStore {
 
     /// The keep of this in-memory view, `memory` its base, where a binary
     /// search answers it ([`keep_sorted_run`](Self::keep_sorted_run)), or
-    /// else a listing of a set on `p` or `o` from that slot's own index
+    /// else a listing of a keep on `p` or `o` from that slot's own index
     /// ([`listed_keep`](Self::listed_keep)): over the rows a compare left
     /// pending still has to compare, which stays pending over the rows it
     /// admits, as a file view's pending filter waits on the rows a keep

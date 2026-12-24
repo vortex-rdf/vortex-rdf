@@ -161,7 +161,7 @@ impl Group {
 type Asked = BTreeSet<(&'static str, Pick)>;
 
 /// Every kind of question, each of which some read must ask with each pick.
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 14] = [
     "ServedSearch",
     "ServedLocate",
     "LocatedRowsRead",
@@ -169,6 +169,7 @@ const KINDS: [&str; 13] = [
     "RunLength",
     "RunDecline",
     "CopyGapDecline",
+    "RunToBase",
     "MemorySearch",
     "FileLocate",
     "FilePoints",

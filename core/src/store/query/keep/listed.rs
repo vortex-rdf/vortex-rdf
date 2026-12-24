@@ -1,7 +1,8 @@
-//! An unserved view's set keep on `p` or `o` that its own lookups leave to a
-//! pass (in memory a binary search of a sorted run, on file point reads at a
-//! small selection), listed from that slot's own index instead: each kept
-//! code's run cut to the view's first to last row, the runs merged by row id
+//! An unserved view's set or range keep on `p` or `o` that its own lookups
+//! leave to a pass (in memory a binary search of a sorted run, on file point
+//! reads at a small selection), listed from that slot's own index instead:
+//! each kept code's run cut to the view's first to last row, or a range's one
+//! slice where its codes cost more, the runs merged by row id
 //! ([`view_listing`](VortexRdfStore::view_listing)) and intersected with the
 //! view's rows, wherever the codes and the rows they list cost less than the
 //! pass
@@ -19,11 +20,11 @@ use crate::store::view::selection::RowSelection;
 
 impl VortexRdfStore {
     /// `rows` (of a base of `base_len` rows) narrowed to those whose
-    /// `column` holds one of `keep`'s codes, a set on `p` or `o`: the rows
-    /// listed from that slot's own index within the first to the last of
-    /// `rows` ([`view_listing`](Self::view_listing)), weighed against a pass
-    /// over `rows`, intersected with them. `None` for the pass: any other
-    /// keep, a by-reference view, or a listing that declines.
+    /// `column` holds a code `keep` admits, a set or range on `p` or `o`: the
+    /// rows listed from that slot's own index within the first to the last
+    /// of `rows` ([`view_listing`](Self::view_listing)), weighed against a
+    /// pass over `rows`, intersected with them. `None` for the pass: any
+    /// other keep, a by-reference view, or a listing that declines.
     pub(super) async fn listed_keep(
         &self,
         column: QuadColumn,
@@ -31,9 +32,9 @@ impl VortexRdfStore {
         rows: &RowSelection,
         base_len: usize,
     ) -> Result<Option<RowSelection>> {
-        let (QuadColumn::P | QuadColumn::O, Keep::Set(codes)) = (column, keep) else {
+        if !matches!(column, QuadColumn::P | QuadColumn::O) {
             return Ok(None);
-        };
+        }
         if self.run_pattern().is_some() {
             return Ok(None);
         }
@@ -47,7 +48,7 @@ impl VortexRdfStore {
             rows => rows.as_rows(base_len).span(),
         };
         let pins = [None; 4];
-        let Some(listing) = self.view_listing(column, codes, &pins, span, selected, false) else {
+        let Some(listing) = self.view_listing(column, keep, &pins, span, selected, false) else {
             return Ok(None);
         };
         // Boxed: its searches and reads would otherwise enlarge every keep's

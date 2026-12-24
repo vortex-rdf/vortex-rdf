@@ -3,14 +3,17 @@
 //! before either output is allocated, and its build side ([`CodeGroups`]),
 //! which joins a left column slice by slice and can gather the joined
 //! columns. Two ascending columns take one merge pass over their equal-code
-//! runs; otherwise the right column is grouped by code, under a table over
-//! its codes' span when one fits ([`dense_table_fits`]) or a hash map of its
-//! distinct codes, and the left column probes it in order. Pairs come out in
-//! nested-loop order whichever path runs.
+//! runs; otherwise the right rows are grouped by code, under a table over a
+//! span of codes when one fits ([`dense_table_fits`]) or a hash map of
+//! distinct codes, and the left column probes them in order. The codes are
+//! the right column's own, unless the left column is much smaller and the
+//! right one costly to group ([`CodeGroups::for_join`]): then they are the
+//! left column's, and the right rows no left row can match are dropped.
+//! Pairs come out in nested-loop order whichever path runs.
 
 use std::ops::Range;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_buffer::Buffer;
 
 use super::dense_table_fits;
@@ -36,11 +39,13 @@ fn row(i: usize) -> u64 {
 /// The matching row pairs of two key columns as parallel index columns
 /// `(left_idx, right_idx)`: for every left row in order, each right row with
 /// the same code in the right column's order (nested-loop order, whichever
-/// strategy runs). The right column is grouped once ([`CodeGroups`]) and the
-/// left probed in order; two ascending columns take one merge pass. A
-/// counting pass ([`join_count`]) sizes each output, allocated once; a count
-/// past `max_pairs` is refused before either is allocated, as `Err(pairs)`,
-/// and `None` admits any count.
+/// strategy runs). The right rows are grouped once and the left probed in
+/// order, the groups keyed by the right column's codes or, when the left
+/// column is much smaller and the right one costly to group, by the left
+/// column's; two ascending columns take one merge pass. A counting pass
+/// ([`join_count`]) sizes each output, allocated once; a count past
+/// `max_pairs` is refused before either is allocated, as `Err(pairs)`, and
+/// `None` admits any count.
 pub fn equi_join_indices(
     left: &[TermCode],
     right: &[TermCode],
@@ -51,7 +56,7 @@ pub fn equi_join_indices(
     } else if left.is_sorted() && right.is_sorted() {
         merge_join(left, right, max_pairs)?
     } else {
-        CodeGroups::build(right).pairs(left, max_pairs)?
+        CodeGroups::for_join(left, right).pairs(left, max_pairs)?
     };
     Ok((Buffer::from(out_l), Buffer::from(out_r)))
 }
@@ -65,7 +70,7 @@ pub fn join_count(left: &[TermCode], right: &[TermCode]) -> usize {
     } else if left.is_sorted() && right.is_sorted() {
         merge_join_len(left, right)
     } else {
-        CodeGroups::build(right).count(left)
+        CodeGroups::for_join(left, right).count(left)
     }
 }
 
@@ -202,12 +207,14 @@ struct Groups {
 
 impl Groups {
     /// Groups a column's rows by `row_slots`, the slot of each row in order
-    /// (each below `slots`), with two counting passes; slot `slots` is left
-    /// empty.
+    /// (each at most `slots`), with two counting passes. A row in slot
+    /// `slots`, the empty one, is dropped: its code has no slot of its own.
     fn build(slots: usize, row_slots: impl Iterator<Item = usize> + Clone) -> Self {
         let mut starts = vec![0usize; slots + 2];
         for k in row_slots.clone() {
-            starts[k + 1] += 1;
+            if k < slots {
+                starts[k + 1] += 1;
+            }
         }
         for k in 0..slots {
             starts[k + 1] += starts[k];
@@ -216,9 +223,10 @@ impl Groups {
         let mut fill = starts[..slots].to_vec();
         let mut rows = vec![0u64; starts[slots]];
         for (r, k) in row_slots.enumerate() {
-            let at = &mut fill[k];
-            rows[*at] = row(r);
-            *at += 1;
+            if let Some(at) = fill.get_mut(k) {
+                rows[*at] = row(r);
+                *at += 1;
+            }
         }
         Groups { starts, rows }
     }
@@ -237,10 +245,11 @@ impl Groups {
 }
 
 impl RightIndex<Span> {
-    /// A table over `right`'s codes, which `span` covers.
+    /// `right`'s rows grouped under a table over `span`: the span of its own
+    /// codes, or of the left column it is joined with, which drops the right
+    /// rows whose code is outside it.
     fn dense(right: &[TermCode], span: Span) -> Self {
-        // A code's offset from `min` is below `width`, which is a `usize`.
-        let groups = Groups::build(span.width, right.iter().map(|&c| (c - span.min) as usize));
+        let groups = Groups::build(span.width, right.iter().map(|&c| span.slot(c)));
         RightIndex {
             slots: span,
             groups,
@@ -263,6 +272,54 @@ impl RightIndex<Hashed> {
         RightIndex {
             slots: Hashed(map),
             groups,
+        }
+    }
+
+    /// `right`'s rows grouped under a map over the distinct codes of `keys`,
+    /// the left column it is joined with, numbered in first-seen order; a
+    /// right row whose code `keys` lacks is dropped. Each right row's slot is
+    /// looked up once.
+    fn hashed_by(keys: &[TermCode], right: &[TermCode]) -> Self {
+        let mut map = FxHashMap::default();
+        for &code in keys {
+            let next = map.len();
+            map.entry(code).or_insert(next);
+        }
+        let slots = Hashed(map);
+        let row_slots: Vec<usize> = right.iter().map(|&code| slots.slot(code)).collect();
+        let groups = Groups::build(slots.0.len(), row_slots.iter().copied());
+        RightIndex { slots, groups }
+    }
+}
+
+/// Codes a strided sample of a hashed column reads to tell whether it holds
+/// many distinct codes.
+const DISTINCT_SAMPLE: usize = 256;
+
+/// Repeats among the [`DISTINCT_SAMPLE`] codes that still tell a column of
+/// many distinct codes: at most 8 stands for some thousands of codes or more.
+const SAMPLE_REPEATS: usize = 8;
+
+/// Whether grouping `codes` by their own codes costs more than reading them
+/// through a much smaller column's slots: under a table (`span`, from
+/// [`Span::of`]) wider than the 65,536 slots [`dense_table_fits`] lets any
+/// column take, whose passes leave the caches, or under a map of many
+/// distinct codes, which a strided sample of [`DISTINCT_SAMPLE`] codes
+/// repeating at most [`SAMPLE_REPEATS`] times stands for. A column shorter
+/// than the sample is never costly.
+fn costly_to_group(codes: &[TermCode], span: Option<&Span>) -> bool {
+    match span {
+        Some(span) => span.width > 1 << 16,
+        None => {
+            let step = (codes.len() / DISTINCT_SAMPLE).max(1);
+            let mut seen = FxHashSet::default();
+            let distinct = codes
+                .iter()
+                .step_by(step)
+                .take(DISTINCT_SAMPLE)
+                .filter(|&&code| seen.insert(code))
+                .count();
+            distinct + SAMPLE_REPEATS >= DISTINCT_SAMPLE
         }
     }
 }
@@ -370,10 +427,42 @@ impl CodeGroups {
     /// The rows of `right` grouped by code: under a table over its codes'
     /// span when one fits, else under a hashed map of its distinct codes.
     pub fn build(right: &[TermCode]) -> Self {
-        CodeGroups(match Span::of(right) {
+        CodeGroups::over_span(right, Span::of(right))
+    }
+
+    /// [`build`](Self::build), given `right`'s span from [`Span::of`].
+    fn over_span(right: &[TermCode], span: Option<Span>) -> Self {
+        CodeGroups(match span {
             Some(span) => Grouping::Dense(RightIndex::dense(right, span)),
             None => Grouping::Hashed(RightIndex::hashed(right)),
         })
+    }
+
+    /// The groups a one-shot join of `left` against `right` probes with
+    /// `left`. They are keyed by `right`'s own codes ([`build`](Self::build)),
+    /// unless `right` is costly to group by them ([`costly_to_group`]) and
+    /// `left` is much smaller: at most half of `right`'s rows when a table
+    /// over its codes fits, at most an eighth when they need a map. Then the
+    /// right rows are grouped under a table or map over `left`'s codes, and
+    /// the ones no slot takes are dropped: reading `right` through `left`'s
+    /// slots costs about one lookup a row, far less than grouping `right` by
+    /// its own codes. The pairs are the same either way.
+    /// Groups keyed by `left` answer `left`'s probes only: another column
+    /// may hold a code whose right rows they dropped.
+    fn for_join(left: &[TermCode], right: &[TermCode]) -> Self {
+        let span = Span::of(right);
+        if left.len() <= right.len() / 2 && costly_to_group(right, span.as_ref()) {
+            match Span::of(left) {
+                Some(left_span) => {
+                    return CodeGroups(Grouping::Dense(RightIndex::dense(right, left_span)));
+                }
+                None if left.len() <= right.len() / 8 => {
+                    return CodeGroups(Grouping::Hashed(RightIndex::hashed_by(left, right)));
+                }
+                None => {}
+            }
+        }
+        CodeGroups::over_span(right, span)
     }
 
     /// The number of right rows grouped.

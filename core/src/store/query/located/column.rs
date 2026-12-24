@@ -90,6 +90,21 @@ impl Column {
         }
     }
 
+    /// The first row holding `code` or a later one, the whole column sorted:
+    /// the column's length where every row holds an earlier one. `None`
+    /// declines: a file chunk the search crosses has no probe.
+    pub(super) async fn lower_bound(&self, code: TermCode) -> Result<Option<u64>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => Ok(chunks.lower_bound(code, source, session).await?),
+            Probes::Memory(probe) => Ok(Some(probe.probe().lower_bound(code) as u64)),
+        }
+    }
+
     /// The rows of `within`, which the column sorts, holding `code`, as
     /// [`bounds`](Self::bounds) finds them in the whole column.
     pub(super) async fn bounds_in(

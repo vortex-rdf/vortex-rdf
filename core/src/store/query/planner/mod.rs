@@ -4,7 +4,9 @@
 //! with a [`Pick`]. Each question is priced by its own rule, at rates
 //! measured for that choice alone ([`rates`]). The code that asks keeps its
 //! own checks of whether a question applies, in the order it makes them,
-//! and asks again where its facts change.
+//! and asks again where its facts change. One question's facts cost a
+//! search to find, which [`moves_to_some_base`] spares a run no answer would
+//! move.
 //!
 //! Three other choices of how a read goes are made where they apply, not
 //! here: whether a probe's located run applies at all, the caps up to which
@@ -20,10 +22,11 @@ mod view_listing_tests;
 use crate::observe::observe;
 use crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS;
 use rates::{
-    CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ, FOUND_ROW_TEST_ROWS,
-    GAP_SERVE_TEST_ROWS, LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS, LOCATED_CODE_ROWS,
-    LOCATED_TEST_ROWS, PASS_FIXED_ROWS, PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES,
-    SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS, WHOLE_COLUMN_SEARCH_READS,
+    BASE_ROW_TEST_ROWS, CHECKED_ROW_ROWS, DECODED_PASS_FIXED_READS, DECODED_ROWS_PER_READ,
+    FOUND_ROW_TEST_ROWS, GAP_SERVE_TEST_ROWS, LISTED_CODE_TEST_ROWS, LISTED_ROW_TEST_ROWS,
+    LOCATED_CODE_ROWS, LOCATED_TEST_ROWS, MOVED_RUN_FIXED_ROWS, PASS_FIXED_ROWS,
+    PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
+    WHOLE_COLUMN_SEARCH_READS,
 };
 use rates::{FOUND_ROW_ROWS_IN_MEMORY, FOUND_ROW_ROWS_ON_FILE, FOUND_RUN_ROWS, PENDING_CODE_ROWS};
 #[cfg(feature = "file-io")]
@@ -144,6 +147,12 @@ pub(crate) enum Question {
         view_rows: u64,
         rows: u64,
     },
+    /// Whether a copy index's located run of `rows` rows, left to test a
+    /// subject range, moves to the range's `base_rows` rows of the quad table
+    /// sorted by subject, checked there at the columns its pattern binds
+    /// (`query/located/keep.rs`). `Lookup` moves, `Pass` tests the range on
+    /// the run. Priced by [`moves_to_base`].
+    RunToBase { base_rows: u64, rows: u64 },
     /// Whether a keep on the column that orders a window of `window_rows`
     /// rows of the sorted base, a column of `column_rows` rows, is searched
     /// in that window rather than left to what `declined` does over the
@@ -169,13 +178,14 @@ pub(crate) enum Question {
     /// reads points, `Pass` passes.
     #[cfg(feature = "file-io")]
     FilePoints { selected: usize },
-    /// Whether a set of `codes` codes on `p` or `o` of a located run of
-    /// `rows` rows, a slot the run neither binds nor sorts, is listed from
-    /// its codes' own runs in that slot's own index (a copy whose key leads
-    /// with it, else its reference index) rather than tested over the run,
-    /// for a window reaching `reach` of the run's matches (`usize::MAX`: all
-    /// of them) whose test reads `first` rows at least
-    /// (`query/located/listed.rs`): asked before the first search, and after
+    /// Whether a set or range on `p` or `o` of a located run of `rows` rows,
+    /// a slot the run neither binds nor sorts, is listed from its codes' own
+    /// runs in that slot's own index (a copy whose key leads with it, else
+    /// its reference index) rather than tested over the run, for a window
+    /// reaching `reach` of the run's matches (`usize::MAX`: all of them)
+    /// whose test reads `first` rows at least (`query/located/listed.rs`):
+    /// `codes` counts the codes the listing searches, a set's, a range's or
+    /// 2 for a range's one slice. Asked before the first search, and after
     /// each with the first `searched` codes' runs having listed `listed`
     /// rows, which past a checked run's `gap_rows` end the listing. `Lookup`
     /// lists, `Pass` tests. Priced by [`listing_pays`].
@@ -189,24 +199,26 @@ pub(crate) enum Question {
         gap_rows: u64,
     },
     /// Whether a window that a [`Listing`](Self::Listing) left to test a
-    /// set of `codes` codes on a reference run, having tested the first
-    /// `tested` of its `rows` rows, lists the rest of them now
-    /// (`query/located/listed.rs`): the codes' searches while they are not
-    /// yet searched (`listed`: `None`), then the listing of the rows they
-    /// list. `Lookup` relists, `Pass` keeps testing. Priced by
-    /// [`relisting_pays`].
+    /// set or range on a reference run, its listing searching `codes` codes
+    /// (2 for a range's slice), having tested the first `tested` of its
+    /// `rows` rows, lists the rest of them now (`query/located/listed.rs`):
+    /// the codes' searches while they are not yet searched (`listed`:
+    /// `None`), then the listing of the rows they list. `Lookup` relists,
+    /// `Pass` keeps testing. Priced by [`relisting_pays`].
     Relisting {
         codes: usize,
         listed: Option<u64>,
         tested: u64,
         rows: u64,
     },
-    /// Whether a set of `codes` codes on `p` or `o` is listed for a view
-    /// from its codes' own runs in that slot's own index rather than tested
-    /// over the view's `rows` rows (`query/located/listed.rs`), by a served
-    /// pass where `served`: asked before the first search, and after each
-    /// with the `searched` codes' runs listing `listed` rows between them.
-    /// `Lookup` lists, `Pass` passes. Priced by [`view_listing_pays`].
+    /// Whether a set or range on `p` or `o` is listed for a view from its
+    /// codes' own runs in that slot's own index rather than tested over the
+    /// view's `rows` rows (`query/located/listed.rs`), by a served pass where
+    /// `served`: `codes` counts the codes the listing searches, a set's, a
+    /// range's or 2 for a range's one slice. Asked before the first search,
+    /// and after each with the `searched` codes' runs listing `listed` rows
+    /// between them. `Lookup` lists, `Pass` passes. Priced by
+    /// [`view_listing_pays`].
     ViewListing {
         codes: usize,
         searched: usize,
@@ -225,6 +237,7 @@ impl Question {
             Self::ServedLocate { .. } => "ServedLocate",
             Self::LocatedRowsRead { .. } => "LocatedRowsRead",
             Self::FoundRowsCheck { .. } => "FoundRowsCheck",
+            Self::RunToBase { .. } => "RunToBase",
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
             Self::CopyGapDecline { .. } => "CopyGapDecline",
@@ -279,6 +292,7 @@ pub(crate) fn decide(question: Question) -> Pick {
             view_rows,
             rows,
         } => copy_gap_declines(codes, found, view_rows, rows),
+        Question::RunToBase { base_rows, rows } => moves_to_base(base_rows, rows),
         Question::MemorySearch {
             codes,
             window_rows,
@@ -405,6 +419,28 @@ fn copy_gap_declines(codes: usize, found: u64, view_rows: u64, rows: u64) -> boo
             < rows
 }
 
+/// Whether checking a subject range's `base_rows` rows of the quad table,
+/// at [`BASE_ROW_TEST_ROWS`] rows of a located run's test each and
+/// [`MOVED_RUN_FIXED_ROWS`] more, costs less than the run's test of its
+/// `rows` rows. A keep the run searched that the moved rows test instead
+/// (a range, or a set of one code, on the slot the run sorts) is not
+/// counted: its test adds about a row of the run's test to each row moved,
+/// so a move costs at most about 7/6 of staying.
+fn moves_to_base(base_rows: u64, rows: u64) -> bool {
+    base_rows
+        .saturating_mul(BASE_ROW_TEST_ROWS)
+        .saturating_add(MOVED_RUN_FIXED_ROWS)
+        < rows
+}
+
+/// Whether a copy index's located run of `rows` rows moves to any subject
+/// range's rows of the quad table: whether it would to none of them, which
+/// cost least ([`Question::RunToBase`]). The run's range is searched for in
+/// the quad table, and the question asked, only where this holds.
+pub(crate) fn moves_to_some_base(rows: u64) -> bool {
+    moves_to_base(0, rows)
+}
+
 // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
 
 /// Whether searching a window of `window_rows` rows (a run of the sorted
@@ -465,9 +501,9 @@ fn set_is_located(codes: usize, rows: usize) -> bool {
     codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
 }
 
-// ── A reference run's set, listed (`query/located/listed.rs`) ───────────
+// ── A reference run's set or range, listed (`query/located/listed.rs`) ──
 
-/// Whether listing a set keep's `codes` codes, whose runs list `listed`
+/// Whether listing a keep's `codes` codes, whose runs list `listed`
 /// rows between them, costs less than the run's test of the `tested` rows
 /// it reads ([`LISTED_CODE_TEST_ROWS`] a code, [`LISTED_ROW_TEST_ROWS`] a
 /// row listed, or what a test forced on this thread). Over 604 reads
@@ -489,7 +525,7 @@ fn listing_costs_less(codes: usize, listed: u64, tested: u64) -> bool {
         < tested
 }
 
-/// Whether listing a set of `codes` codes on a located run of `rows` rows
+/// Whether listing a keep of `codes` codes on a located run of `rows` rows
 /// costs less than the run's test for a window reaching `reach` of its
 /// matches (`usize::MAX`: all of them), its first `searched` codes' runs
 /// having listed `listed` rows ([`listing_costs_less`]): weighed before the
@@ -519,7 +555,7 @@ fn listing_pays(
     listing_costs_less(codes, listed, tested.max(first).min(rows))
 }
 
-/// Whether a window that [`listing_pays`] left to test a set of `codes`
+/// Whether a window that [`listing_pays`] left to test a keep of `codes`
 /// codes on a reference run, having read the first `tested` of the run's
 /// `rows` rows without filling, takes its next step to list the rest of
 /// them instead: while the codes are not yet searched (`listed`: `None`),
@@ -527,7 +563,7 @@ fn listing_pays(
 /// they have shown the rows their runs list, the listing, once the test has
 /// cost more than all of it. Either step is taken only while it costs less
 /// than the rest of the run's test. That estimate takes the rows the codes
-/// list as all in the run, so a set the run rarely holds would have the
+/// list as all in the run, so a keep the run rarely holds would have the
 /// window read the whole run; this way a window costs about twice the
 /// cheaper of its test and the listing at most, and the rows of the block
 /// it reads past a step.
@@ -541,9 +577,9 @@ fn relisting_pays(codes: usize, listed: Option<u64>, tested: u64, rows: u64) -> 
     }
 }
 
-// ── A view's set, listed (`query/located/listed.rs`) ────────────────────
+// ── A view's set or range, listed (`query/located/listed.rs`) ───────────
 
-/// Whether listing a set keep's `codes` codes for a view, the runs of the
+/// Whether listing a keep's `codes` codes for a view, the runs of the
 /// first `searched` listing `listed` rows between them, costs no more than
 /// a pass over the view's `rows` rows, its fixed cost included: a served
 /// pass's ([`PASS_FIXED_ROWS`]) where `served`, else an unserved one's

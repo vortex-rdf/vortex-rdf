@@ -1,25 +1,28 @@
-//! A set keep on `p` or `o` that a located run neither binds nor sorts,
-//! read from its codes' own runs in that slot's own index
+//! A set or range keep on `p` or `o` that a located run neither binds nor
+//! sorts, read from its codes' own runs in that slot's own index
 //! ([`LocatedRun::listed`]): a copy index whose key leads with the slot
 //! (`index:posg` for `p`, `index:ospg` for `o`), each code's run narrowed by
-//! binary search to the run's bound slots after it in the copy's order,
-//! else the slot's reference index, whose code's run lists, ascending,
-//! every quad-table row holding the code there ([`Listing`]). The codes'
-//! runs, merged by row id, list the rows the keep admits in row-id order:
-//! a reference run's own order, a quad-table run's, and an `index:ospg`
-//! run's over a base in global `(s, p, o, g)` order. Cut to a quad-table
-//! run's positions, and checked by id against the run's pattern where the
-//! index leaves a bound slot unchecked, they are the run's rows the keep
-//! admits: a window, count or stream of them cuts the rows the run's test
-//! of the keep would, in the same order. Listing costs a search a code and
-//! the rows the codes list, against the test's read of the kept slot at
-//! every row of the run, or as far as a window's last row, and is taken
-//! only where it costs less ([`Question::Listing`]). That estimate takes
-//! the rows the codes list for rows of the run, so a window a reference
-//! run leaves to test lists the rest of the run once the test has cost as
-//! much as the listing ([`LocatedRun::relisted`]): a set the run rarely
-//! holds costs a window about twice the cheaper way at most, not a read of
-//! every row.
+//! binary search to the run's bound slots after it in the copy's order, else
+//! the slot's reference index, whose code's run lists, ascending, every
+//! quad-table row holding the code there. A range lists by its codes where
+//! the bound slots after it, or the run's positions, narrow each code's run
+//! and their searches cost less, else as the one slice of the index its
+//! bounds' two searches find, its rows checked for the bound slots, and cut
+//! to the run's positions, as they are read ([`Listing`]). The codes' runs,
+//! merged by row id, list the rows the keep admits in row-id order: a
+//! reference run's own order, a quad-table run's, and an `index:ospg` run's
+//! over a base in global `(s, p, o, g)` order. Cut to a quad-table run's
+//! positions, and checked by id against the run's pattern where the index
+//! leaves a bound slot unchecked, they are the run's rows the keep admits: a
+//! window, count or stream of them cuts the rows the run's test of the keep
+//! would, in the same order. Listing costs a search a code, or a slice's two,
+//! and the rows the codes list, against the test's read of the kept slot at
+//! every row of the run, or as far as a window's last row, and is taken only
+//! where it costs less ([`Question::Listing`]). That estimate takes the rows
+//! the codes list for rows of the run, so a window a reference run leaves to
+//! test lists the rest of the run once the test has cost as much as the
+//! listing ([`LocatedRun::relisted`]): a keep the run rarely holds costs a
+//! window about twice the cheaper way at most, not a read of every row.
 
 use std::ops::Range;
 
@@ -40,13 +43,13 @@ use crate::store::schema::{QuadColumn, TermCode};
 
 mod listing;
 
-use listing::{Listing, pin_bits};
+use listing::{Listing, Searched, pin_bits};
 
-/// A view's set keep whose listing the planner takes before a search
-/// ([`view_listing`](VortexRdfStore::view_listing)), its rows read by
-/// [`rows`](Self::rows).
+/// A view's set or range keep whose listing the planner takes before a
+/// search ([`view_listing`](VortexRdfStore::view_listing)), its rows read
+/// by [`rows`](Self::rows).
 pub(in crate::store::query) struct ViewListing {
-    /// The set's listing from the kept slot's own index.
+    /// The keep's listing from the kept slot's own index.
     listing: Listing,
     /// The rows of the view whose pass the listing is weighed against.
     view_rows: usize,
@@ -71,7 +74,7 @@ impl VortexRdfStore {
     pub(in crate::store::query) fn view_listing(
         &self,
         column: QuadColumn,
-        codes: &Buffer<TermCode>,
+        keep: &Keep,
         pins: &[Option<TermCode>; 4],
         span: Option<Range<u64>>,
         view_rows: usize,
@@ -83,11 +86,12 @@ impl VortexRdfStore {
         let tables = Tables::base(self);
         let span = span.map(|span| (span, 0));
         let sorted = self.quads.subject_sorted();
-        let listing = Listing::of(&tables, column.index(), codes, pins, span, sorted)?;
+        let pays = |codes| weigh_view_listing(codes, view_rows, served)(0, 0);
+        let listing = Listing::of(&tables, column.index(), keep, pins, span, sorted, pays)?;
         if served && listing.covered() != pin_bits(pins) {
             return None;
         }
-        if !weigh_view_listing(codes.len(), view_rows, served)(0, 0) {
+        if !weigh_view_listing(listing.searches(), view_rows, served)(0, 0) {
             return None;
         }
         Some(ViewListing {
@@ -104,7 +108,7 @@ impl ViewListing {
     /// ([`Question::ViewListing`]). `None` declines: a listing that costs
     /// more once searched, or a file chunk that declines a search.
     pub(in crate::store::query) async fn rows(self) -> Result<Option<Vec<u64>>> {
-        let weigh = weigh_view_listing(self.listing.codes.len(), self.view_rows, self.served);
+        let weigh = weigh_view_listing(self.listing.searches(), self.view_rows, self.served);
         let Some((runs, listed)) = self.listing.searched_runs(weigh).await? else {
             return Ok(None);
         };
@@ -112,9 +116,9 @@ impl ViewListing {
     }
 }
 
-/// [`Question::ViewListing`] of a set of `codes` codes for a view of `rows`
-/// rows, `served` or not: asked with the codes searched so far and the rows
-/// their runs list.
+/// [`Question::ViewListing`] of a keep listed by `codes` searches for a view
+/// of `rows` rows, `served` or not: asked with the searches made so far and
+/// the rows their runs list.
 fn weigh_view_listing(codes: usize, rows: usize, served: bool) -> impl Fn(usize, u64) -> bool {
     move |searched, listed| {
         decide(Question::ViewListing {
@@ -128,29 +132,31 @@ fn weigh_view_listing(codes: usize, rows: usize, served: bool) -> impl Fn(usize,
     }
 }
 
-/// Whether `slot` has an index of its own a set on it may be listed from:
-/// `p` or `o`.
+/// Whether `slot` has an index of its own a set or range on it may be
+/// listed from: `p` or `o`.
 fn listable(slot: usize) -> bool {
     slot == QuadColumn::P.index() || slot == QuadColumn::O.index()
 }
 
-/// A set keep a reference run tests that a window may still list
+/// A set or range keep a reference run tests that a window may still list
 /// ([`relisted`](LocatedRun::relisted)): passed up for the rows the window
-/// was estimated to reach, its listing costs less than the test of every
-/// row of the run.
+/// was estimated to reach, its listing, weighed with the rows it lists
+/// where the window searched it, costs less than the test of every row of
+/// the run.
 pub(super) struct Relisting {
-    /// The set's listing from the kept slot's reference index.
+    /// The keep's listing from the kept slot's reference index.
     listing: Listing,
     /// The keep's bit among the run's keeps left to test ([`RunKeep::bit`]).
     pub(super) keep: u32,
-    /// The codes' runs in `val`, and the rows they list, once searched.
+    /// The codes' runs in `val`, and the rows they list, once searched: by
+    /// the window that passed up a slice it found, else by the relisting.
     searched: Option<(Vec<Range<u64>>, u64)>,
 }
 
-/// A sorted run's set whose listing the planner takes before a search
-/// ([`sorted_listing`](LocatedRun::sorted_listing)).
+/// A sorted run's set or range whose listing the planner takes before a
+/// search ([`sorted_listing`](LocatedRun::sorted_listing)).
 struct SortedListing<'a> {
-    /// The set's place among the keeps left to test.
+    /// The keep's place among the keeps left to test.
     keep: usize,
     /// Its listing from the kept slot's own index.
     listing: Listing,
@@ -159,10 +165,10 @@ struct SortedListing<'a> {
     quads: Option<&'a Columns>,
 }
 
-/// [`Question::Listing`] of a set of `codes` codes on a run of `rows` rows
-/// for a window reaching `reach` of its matches, whose test reads `first`
-/// rows at least: asked with the codes searched so far and the rows their
-/// runs list.
+/// [`Question::Listing`] of a keep listed by `codes` searches (a set's or
+/// a range's codes, or a slice's two) on a run of `rows` rows for a window
+/// reaching `reach` of its matches, whose test reads `first` rows at least:
+/// asked with the searches made so far and the rows their runs list.
 fn weigh_listing(codes: usize, rows: u64, reach: usize, first: u64) -> impl Fn(usize, u64) -> bool {
     move |searched, listed| {
         decide(Question::Listing {
@@ -179,22 +185,24 @@ fn weigh_listing(codes: usize, rows: u64, reach: usize, first: u64) -> impl Fn(u
 }
 
 impl LocatedRun {
-    /// Of `tested`, the `(slot, keep)`s left to test on the run, the place
-    /// of the one whose rows the run becomes, `None` for none: the first
-    /// set on `p` or `o` the run neither binds nor sorts whose codes and
-    /// the rows they list cost less than the run's test for a window
-    /// reaching `reach` of its matches (`usize::MAX`: all of them;
+    /// Of `tested`, the `(slot, keep)`s left to test on the run, the place of
+    /// the one whose rows the run becomes, `None` for none: the first set or
+    /// range on `p` or `o` the run neither binds nor sorts whose searches and
+    /// the rows they list cost less than the run's test for a window reaching
+    /// `reach` of its matches (`usize::MAX`: all of them;
     /// [`Question::Listing`]), weighed before any search and again after
     /// each, and list at most a checked run's rows ([`gap_rows`]). A
-    /// reference run lists the set on its other reference slot from that
-    /// slot's reference index, and leaves the first set a window passes up,
-    /// where a read of every row would list it, for the window to list once
-    /// its test costs more ([`Relisting`]). A sorted run lists from the
-    /// slot's own index ([`Listing::of`]), within its positions where they
-    /// are quad-table rows; an `index:ospg` run, whose positions are not,
-    /// only while no keep's search has `narrowed` it, and over a base in
-    /// global `(s, p, o, g)` order, its own then. The run is then the rows
-    /// listed, merged by row id ([`listed_run`]).
+    /// reference run lists the keep on its other reference slot from that
+    /// slot's reference index, a range as the slice its bounds' two searches
+    /// find, and leaves the first keep a window passes up for the window to
+    /// list once its test costs more ([`Relisting`]), where a read of every
+    /// row would list it: weighed before a search, and with the rows listed
+    /// where the window searched it. A sorted run lists from the slot's own
+    /// index ([`Listing::of`]), a range by its codes or as its slice, within
+    /// its positions where they are quad-table rows; an `index:ospg` run,
+    /// whose positions are not, only while no keep's search has `narrowed`
+    /// it, and over a base in global `(s, p, o, g)` order, its own then. The
+    /// run is then the rows listed, merged by row id ([`listed_run`]).
     pub(super) async fn listed(
         &mut self,
         store: &VortexRdfStore,
@@ -209,7 +217,7 @@ impl LocatedRun {
                     return Ok(None);
                 };
                 // Boxed: its searches and reads would otherwise enlarge every
-                // keep's future, a run's whose sets the planner passes up too.
+                // keep's future, a run's whose listing is passed up too.
                 Box::pin(self.sorted_listed(store, tested, reach, narrowed, found)).await
             }
             RunTable::Listed { .. } => Ok(None),
@@ -227,35 +235,63 @@ impl LocatedRun {
         // The rows the window's test reads at least, and a read of every
         // row's.
         let (first, every) = (self.first_block(reach), self.first_block(usize::MAX));
-        let RunTable::Reference { rid, quads, table } = &self.table else {
+        let RunTable::Reference {
+            rid,
+            quads,
+            table,
+            span,
+        } = &self.table
+        else {
             return Ok(None);
         };
-        for (keep, &(slot, set)) in tested.iter().enumerate() {
-            let Keep::Set(codes) = set else {
+        for (keep, &(slot, kept)) in tested.iter().enumerate() {
+            if !listable(slot) {
                 continue;
-            };
-            let weigh = |reach, first| weigh_listing(codes.len(), rows, reach, first);
+            }
+            // A reference run lists a range past two codes as its slice, even
+            // within a span its codes' runs would be cut to, and this is the
+            // listing's search count.
+            let codes = Listing::least_searches(kept);
+            let weigh = |reach, first| weigh_listing(codes, rows, reach, first);
             let now = weigh(reach, first)(0, 0);
-            let later =
+            let mut later =
                 reach != usize::MAX && self.relisting.is_none() && weigh(usize::MAX, every)(0, 0);
             if !now && !later {
                 continue;
             }
-            let Some(relisting) = Relisting::of(store, slot, codes, keep_bit(keep)) else {
+            let Some(mut relisting) =
+                Relisting::of(store, slot, kept, span.clone(), keep_bit(keep))
+            else {
                 continue;
             };
             let listing = &relisting.listing;
-            // Boxed: its searches and reads would otherwise enlarge every
-            // keep's future, a sorted run's too.
-            if now
-                && let Some((runs, listed)) =
-                    Box::pin(listing.searched_runs(weigh(reach, first))).await?
-            {
-                let ids = Box::pin(listing.listed_ids(&runs, listed)).await?;
-                let other = other_reference(rid, run, *table);
-                let tested = (Vec::new(), Statistics::Settled);
-                *self = listed_run(self.codes, quads, other, 0, ids, tested);
-                return Ok(Some(keep));
+            if now {
+                // The codes searched and the rows they list as the window
+                // passes the listing up, which a read of every row is then
+                // weighed with.
+                let mut seen = (0, 0);
+                let weigh_now = weigh(reach, first);
+                // Boxed: its searches and reads would otherwise enlarge every
+                // keep's future, a sorted run's too.
+                let searched = Box::pin(listing.searched_or_found(|searched, listed| {
+                    seen = (searched, listed);
+                    weigh_now(searched, listed)
+                }))
+                .await?;
+                match searched {
+                    Searched::Taken(runs, listed) => {
+                        let ids = Box::pin(listing.listed_ids(&runs, listed)).await?;
+                        let other = other_reference(rid, run, *table);
+                        let tested = (Vec::new(), Statistics::Settled);
+                        *self = listed_run(self.codes, quads, other, 0, ids, tested);
+                        return Ok(Some(keep));
+                    }
+                    // A slice passed up once found, which a later read of the
+                    // run lists, if it does, without searching it again.
+                    Searched::Found(runs, listed) => relisting.searched = Some((runs, listed)),
+                    Searched::Ended => {}
+                }
+                later = later && weigh(usize::MAX, every)(seen.0, seen.1);
             }
             if later {
                 self.relisting = Some(Box::new(relisting));
@@ -264,13 +300,15 @@ impl LocatedRun {
         Ok(None)
     }
 
-    /// Of `tested` from its `from`th on, the first set a sorted run may list
-    /// whose listing the planner takes before a search, with that listing
-    /// ([`listed`](Self::listed)): asked here, unboxed, so a run whose sets
-    /// it passes up costs no listing's future, and before the listing's
-    /// tables are found. `None` for none, or a run whose positions a set may
-    /// not list within: an `index:ospg` run a keep's search has `narrowed`,
-    /// or over a base in no global order, or a run of any other copy.
+    /// Of `tested` from its `from`th on, the first set or range a sorted run
+    /// may list whose listing the planner takes before a search, with that
+    /// listing ([`listed`](Self::listed)): asked here, unboxed, so a run
+    /// whose keeps it passes up costs no listing's future, and before the
+    /// listing's tables are found, at the fewest searches any listing of the
+    /// keep makes ([`Listing::least_searches`]). `None` for none, or a run
+    /// whose positions a keep may not list within: an `index:ospg` run a
+    /// keep's search has `narrowed`, or over a base in no global order, or a
+    /// run of any other copy.
     fn sorted_listing<'s>(
         &self,
         store: &'s VortexRdfStore,
@@ -283,16 +321,12 @@ impl LocatedRun {
             return None;
         };
         let sorted_slot = sorted_slot(*table, &self.codes);
-        let sets = tested.iter().enumerate().skip(from);
-        let mut sets = sets
-            .filter_map(|(keep, &(slot, set))| match set {
-                Keep::Set(codes) if listable(slot) && sorted_slot != Some(slot) => {
-                    Some((keep, slot, codes))
-                }
-                _ => None,
-            })
+        let keeps = tested.iter().enumerate().skip(from);
+        let mut keeps = keeps
+            .filter(|&(_, &(slot, _))| listable(slot) && sorted_slot != Some(slot))
+            .map(|(keep, &(slot, kept))| (keep, slot, kept))
             .peekable();
-        sets.peek()?;
+        keeps.peek()?;
         // A quad-table run's base is in global order (`located_run`); an
         // `index:ospg` run's positions are not quad-table rows, and its order
         // is theirs only over a base in global order.
@@ -302,8 +336,8 @@ impl LocatedRun {
             _ => return None,
         }
         let (rows, first) = (self.len(), self.first_block(reach));
-        for (keep, slot, codes) in sets {
-            if !weigh_listing(codes.len(), rows, reach, first)(0, 0) {
+        for (keep, slot, kept) in keeps {
+            if !weigh_listing(Listing::least_searches(kept), rows, reach, first)(0, 0) {
                 continue;
             }
             // A located run's base has its tables (`located_run`).
@@ -319,7 +353,8 @@ impl LocatedRun {
             };
             let sorted = store.quads.subject_sorted();
             let pins = &self.codes;
-            if let Some(listing) = Listing::of(&tables, slot, codes, pins, span, sorted) {
+            let pays = |codes| weigh_listing(codes, rows, reach, first)(0, 0);
+            if let Some(listing) = Listing::of(&tables, slot, kept, pins, span, sorted, pays) {
                 return Some(SortedListing {
                     keep,
                     listing,
@@ -330,9 +365,10 @@ impl LocatedRun {
         None
     }
 
-    /// [`listed`](Self::listed) of a sorted run from the set `found` names
-    /// ([`sorted_listing`](Self::sorted_listing)) on: its codes searched
-    /// while the planner takes the listing, else the next set's.
+    /// [`listed`](Self::listed) of a sorted run from the keep `found` names
+    /// ([`sorted_listing`](Self::sorted_listing)) on: its codes, or its
+    /// slice's bounds, searched while the planner takes the listing, else
+    /// the next keep's.
     async fn sorted_listed(
         &mut self,
         store: &VortexRdfStore,
@@ -348,7 +384,7 @@ impl LocatedRun {
                 ref listing,
                 quads,
             } = found;
-            let weigh = weigh_listing(listing.codes.len(), rows, reach, first);
+            let weigh = weigh_listing(listing.searches(), rows, reach, first);
             if let Some((runs, listed)) = listing.searched_runs(weigh).await? {
                 let ids = listing.listed_ids(&runs, listed).await?;
                 let quads = match (quads, &self.table) {
@@ -367,15 +403,16 @@ impl LocatedRun {
     }
 
     /// Whether the run, its first `at` positions tested without filling a
-    /// window, is now the rest of its rows its set lists ([`Relisting`]),
-    /// from its row at `at` on: its codes searched once the test has cost
-    /// more rows than their searches, then listed once it has cost more
-    /// than the whole listing, each while it costs less than the rest of
-    /// the test ([`Question::Relisting`]). The rows before `at` are the
-    /// test's, so a window, count or stream of the run goes on where it was,
-    /// the rows listed checked by id as [`listed`](Self::listed) checks
-    /// them. A search that shows the listing costs more than the rest of the
-    /// test, or that a file chunk declines, leaves the run to its test.
+    /// window, is now the rest of its rows its keep lists ([`Relisting`]),
+    /// from its row at `at` on: its codes, or its slice's bounds unless the
+    /// window found them, searched once the test has cost more rows than
+    /// their searches, then listed once it has cost more than the whole
+    /// listing, each while it costs less than the rest of the test
+    /// ([`Question::Relisting`]). The rows before `at` are the test's, so a
+    /// window, count or stream of the run goes on where it was, the rows
+    /// listed checked by id as [`listed`](Self::listed) checks them. A search
+    /// that shows the listing costs more than the rest of the test, or that a
+    /// file chunk declines, leaves the run to its test.
     pub(super) async fn relisted(&mut self, at: u64) -> Result<bool> {
         match self.relisting {
             // Boxed: its searches and reads would otherwise enlarge every
@@ -385,16 +422,20 @@ impl LocatedRun {
         }
     }
 
-    /// [`relisted`](Self::relisted) of a run with a set to list.
+    /// [`relisted`](Self::relisted) of a run with a set or range to list.
     async fn relist(&mut self, at: u64) -> Result<bool> {
         let (rows, run) = (self.len(), self.positions());
         let every = self.first_block(usize::MAX);
-        let (RunTable::Reference { rid, quads, table }, Some(relisting)) =
-            (&self.table, &mut self.relisting)
+        let (
+            RunTable::Reference {
+                rid, quads, table, ..
+            },
+            Some(relisting),
+        ) = (&self.table, &mut self.relisting)
         else {
             return Ok(false);
         };
-        let codes = relisting.listing.codes.len();
+        let codes = relisting.listing.searches();
         let searched = match relisting.searched.take() {
             Some(searched) => searched,
             None if !decide(Question::Relisting {
@@ -444,21 +485,23 @@ impl LocatedRun {
 }
 
 impl Relisting {
-    /// The listing of a set of `codes` on `slot`, the keep of bit `keep`
-    /// left to test on a reference run: on the run's other reference slot,
-    /// whose index `store` holds. `None` on any other slot.
+    /// The listing of `keep`, a set or a range on `slot`, the keep of bit
+    /// `bit` left to test on a reference run: on the run's other reference
+    /// slot, whose index `store` holds, within the quad-table rows a subject
+    /// range cut the run to, its `span`. `None` on any other slot.
     fn of(
         store: &VortexRdfStore,
         slot: usize,
-        codes: &Buffer<TermCode>,
-        keep: u32,
+        keep: &Keep,
+        span: Option<Range<u64>>,
+        bit: u32,
     ) -> Option<Self> {
         // The kept slot's own reference index, the other one: the run's key
         // is bound.
-        let listing = Listing::by_reference(&Tables::of(store)?, slot, codes)?;
+        let listing = Listing::by_reference(&Tables::of(store)?, slot, keep, span)?;
         Some(Self {
             listing,
-            keep,
+            keep: bit,
             searched: None,
         })
     }
@@ -476,7 +519,7 @@ fn other_reference(
     Some((*key, OtherReference { rid, run }))
 }
 
-/// A run's rows that a set lists, `ids` (ascending quad-table rows), as a
+/// A run's rows that a keep lists, `ids` (ascending quad-table rows), as a
 /// run testing `keeps` with `statistics` ([`RunTable::Listed`]), the quad
 /// table's columns (`quads`) reading them: every slot `codes` binds that
 /// the listing did not cover (`covered`, its bits) checked by id, the one
