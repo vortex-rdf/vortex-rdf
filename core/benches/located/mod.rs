@@ -33,10 +33,14 @@
 //!
 //! Their reads are an engine's, paging through a match: the count, the first
 //! page, a page from the middle of the matches, and every match streamed a
-//! page at a time. `copy_pg` is also counted on the mapped file through
-//! `match_pattern` (`size`): the view `index:posg` serves, its graph left to
-//! the plan, which counts the graph column inside the `type` run and reads no
-//! row id.
+//! page at a time, of `copy_pog`, `copy_sg`, `ref_pg` and `ref_og` on the
+//! mapped files and of `copy_pog`, `ref_pg` and `ref_og` loaded in memory.
+//! `copy_pg` is counted on the mapped file through `match_pattern` (`size`)
+//! alone: the view `index:posg` serves, its graph left to the plan, which
+//! counts the graph column inside the `type` run and reads no row id. Its code
+//! reads would time `copy_pog`'s path again: every `type` row's object is
+//! `Taxon`, so both runs are the same rows, checked against the graph the
+//! same way.
 //!
 //! **Graph-bound general matches** (`scattered_*`, `whole_*`) are read
 //! through `match_pattern`: no index serves them, so on a file the general
@@ -420,9 +424,9 @@ impl fmt::Debug for Cell {
     }
 }
 
-/// The located cells: each checked run's four code reads, mapped by copy
-/// and by reference and loaded in memory, the served count of `copy_pg` on
-/// the mapped file, and the general matches' counts, rows and middle page.
+/// The located cells: the checked runs' four code reads, mapped and loaded
+/// in memory (`copy_sg` mapped only), the served count of `copy_pg` on the
+/// mapped file, and the general matches' counts, rows and middle page.
 pub(crate) fn cells() -> Vec<Cell> {
     use DictResidency::{FileBacked, Resident};
     const CODE_READS: [Read; 4] = [Read::Count, Read::FirstPage, Read::MiddlePage, Read::Stream];
@@ -437,7 +441,7 @@ pub(crate) fn cells() -> Vec<Cell> {
     for run in [Run::CopyPog, Run::CopySg, Run::RefPg, Run::RefOg] {
         add(run, FileBacked, &CODE_READS);
     }
-    for run in [Run::CopyPog, Run::CopyPg, Run::RefPg, Run::RefOg] {
+    for run in [Run::CopyPog, Run::RefPg, Run::RefOg] {
         add(run, Resident, &CODE_READS);
     }
     add(Run::CopyPg, FileBacked, &[Read::MatchCount]);

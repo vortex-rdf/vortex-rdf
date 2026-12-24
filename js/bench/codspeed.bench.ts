@@ -233,11 +233,12 @@ async function benchQuery(triples: Quad[], quads: Quad[]): Promise<void> {
 }
 
 /** readpath::<variant> — the read entry points on the default store for one
- * selective pattern (S), isolating the boundary cost each carries: getQuads
- * (materialized array), match (lazy stream drain), matchCodes (code columns
- * as Float64Arrays, no term strings), matchCodeChunks (the same columns
- * pulled through the chunk iterable until it ends: one chunk at the default
- * chunk size). Directly supports read-path tuning.
+ * selective pattern (S), isolating the boundary cost each carries: match (lazy
+ * stream drain), matchCodes (code columns as Float64Arrays, no term strings),
+ * matchCodeChunks (the same columns pulled through the chunk iterable until it
+ * ends: one chunk at the default chunk size). getQuads (materialized array) of
+ * the same store and pattern is `query_warm_dict::S`. Directly supports
+ * read-path tuning.
  *
  * The `_decoded` variants additionally read every term's `.value`. They are the
  * only benchmarks in this file that exercise term decoding at all — the others
@@ -255,7 +256,6 @@ async function benchReadPath(triples: Quad[], realistic: Quad[]): Promise<void> 
     const p = TRIPLE_PATTERNS[0]; // S
     const f = FULL_SCAN_PATTERN;
     await runGroup(READ_OPTS, (b) => {
-        b.add('readpath::getQuads', async () => { await store.getQuads(p.s, p.p, p.o, p.g); });
         b.add('readpath::match_stream', async () => { await drain(store.match(p.s, p.p, p.o, p.g)); });
         b.add('readpath::matchCodes', async () => { await store.matchCodes(p.s, p.p, p.o, p.g); });
         b.add('readpath::matchCodeChunks', async () => {
@@ -272,15 +272,14 @@ async function benchReadPath(triples: Quad[], realistic: Quad[]): Promise<void> 
     storeReal.free();
 }
 
-/** readback::<op> — serialize/deserialize the store across the boundary:
- * toBytes (IPC out), fromBytes (IPC in), toRdf (N-Quads out). */
+/** readback::<op> — serialize the store across the boundary: toBytes (IPC
+ * out), toRdf (N-Quads out). fromBytes (IPC in) of the same store's bytes is
+ * `open::dict`. */
 async function benchReadback(triples: Quad[]): Promise<void> {
     const store = await VortexRdfStore.fromQuads(triples, { layout: 'dictionary' });
-    const bytes = await store.toBytes();
     await runGroup(READ_OPTS, (b) => {
         b.add('readback::toBytes', async () => { await store.toBytes(); });
         b.add('readback::toRdf_nquads', async () => { await store.toRdf('nquads'); });
-        b.add('readback::fromBytes', ...making(() => VortexRdfStore.fromBytes(bytes), free));
     });
     store.free();
 }
