@@ -87,8 +87,10 @@ no-index | ??o? s-set of 99; no-index in memory: searched, cheaper than the comp
 no-index | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare | file | all: FileLocate lookup
 no-index | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | memory | all: MemorySearch pass
 no-index | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | file | all: FileLocate lookup
-no-index | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | memory | all: MemorySearch lookup
-no-index | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | file | all: nothing
+no-index | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | all: MemorySearch lookup
+no-index | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | all: nothing
+no-index | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | all: MemorySearch lookup
+no-index | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | all: nothing
 no-index | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | all: MemorySearch lookup
 no-index | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
 no-index | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | all: nothing
@@ -147,8 +149,10 @@ copy | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare 
 copy | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
 copy | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
 copy | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | file | probes: RunDecline pass, RunLength pass; probe match, views: ServedSearch pass | known difference: paths
-copy | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: RunLength pass; probe match: MemorySearch lookup; views: nothing | known difference: paths
-copy | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: RunLength pass; probe match, views: nothing | known difference: paths
+copy | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | probes: RunToBase lookup; probe match: MemorySearch lookup; views: nothing | known difference: paths
+copy | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | probes: RunToBase lookup; probe match, views: nothing | known difference: paths
+copy | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: RunLength pass, RunToBase pass; probe match: MemorySearch lookup; views: nothing | known difference: paths
+copy | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: RunLength pass, RunToBase pass; probe match, views: nothing | known difference: paths
 copy | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | probes, probe match: MemorySearch lookup; views: nothing | known difference: paths
 copy | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
 copy | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | all: nothing
@@ -193,12 +197,12 @@ reference | ?p?? o-range of 197 features; reference: tested, its slice costs mor
 reference | ?p?? o-range of 197 features; reference: tested, its slice costs more | file | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: FilePoints pass, Listing lookup, Listing pass, RunLength pass | known difference: paths
 reference | ?po? s-set of 10 | memory | probes: RunDecline pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 reference | ?po? s-set of 10 | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate lookup | known difference: paths
-reference | ?po? s-range | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
-reference | ?po? s-range | file | probes: RunDecline lookup, RunLength pass; probe match, views: nothing | known difference: paths
+reference | ?po? s-range | memory | probes: nothing; probe match, views: MemorySearch lookup | known difference: paths
+reference | ?po? s-range | file | all: nothing
 reference | ??o? s-set of 10, 2 of them of the type | memory | probes: RunDecline pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 reference | ??o? s-set of 10, 2 of them of the type | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate lookup | known difference: paths
-reference | ??o? s-range | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
-reference | ??o? s-range | file | probes: RunDecline lookup, RunLength pass; probe match, views: nothing | known difference: paths
+reference | ??o? s-range | memory | probes: nothing; probe match, views: MemorySearch lookup | known difference: paths
+reference | ??o? s-range | file | all: nothing
 reference | ??o? p-set of rdf:type | memory | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: ViewListing lookup, ViewListing pass | known difference: paths
 reference | ??o? p-set of rdf:type | file | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: FilePoints lookup, ViewListing lookup, ViewListing pass | known difference: paths
 reference | ??o? p-set of rdfs:label: none | memory | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: ViewListing lookup, ViewListing pass | known difference: paths
@@ -207,8 +211,10 @@ reference | ??o? s-set of 99; no-index in memory: searched, cheaper than the com
 reference | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate pass, FilePoints lookup | known difference: paths
 reference | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | memory | probes: RunDecline pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 reference | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate pass, FilePoints lookup | known difference: paths
-reference | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: MemorySearch lookup, RunDecline lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
-reference | ?p?g s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: RunDecline lookup, RunLength pass; probe match, views: nothing | known difference: paths
+reference | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | probes: nothing; probe match, views: MemorySearch lookup | known difference: paths
+reference | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | all: nothing
+reference | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: nothing; probe match, views: MemorySearch lookup | known difference: paths
+reference | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | all: nothing
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | all: MemorySearch lookup
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | all: Listing lookup, Listing pass, RunLength pass

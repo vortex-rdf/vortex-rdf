@@ -235,15 +235,22 @@ impl LocatedRun {
         // The rows the window's test reads at least, and a read of every
         // row's.
         let (first, every) = (self.first_block(reach), self.first_block(usize::MAX));
-        let RunTable::Reference { rid, quads, table } = &self.table else {
+        let RunTable::Reference {
+            rid,
+            quads,
+            table,
+            span,
+        } = &self.table
+        else {
             return Ok(None);
         };
         for (keep, &(slot, kept)) in tested.iter().enumerate() {
             if !listable(slot) {
                 continue;
             }
-            // A reference index narrows no code's run: a range lists as its
-            // slice, past two codes, and this is the listing's search count.
+            // A reference run lists a range past two codes as its slice, even
+            // within a span its codes' runs would be cut to, and this is the
+            // listing's search count.
             let codes = Listing::least_searches(kept);
             let weigh = |reach, first| weigh_listing(codes, rows, reach, first);
             let now = weigh(reach, first)(0, 0);
@@ -252,7 +259,9 @@ impl LocatedRun {
             if !now && !later {
                 continue;
             }
-            let Some(mut relisting) = Relisting::of(store, slot, kept, keep_bit(keep)) else {
+            let Some(mut relisting) =
+                Relisting::of(store, slot, kept, span.clone(), keep_bit(keep))
+            else {
                 continue;
             };
             let listing = &relisting.listing;
@@ -417,8 +426,12 @@ impl LocatedRun {
     async fn relist(&mut self, at: u64) -> Result<bool> {
         let (rows, run) = (self.len(), self.positions());
         let every = self.first_block(usize::MAX);
-        let (RunTable::Reference { rid, quads, table }, Some(relisting)) =
-            (&self.table, &mut self.relisting)
+        let (
+            RunTable::Reference {
+                rid, quads, table, ..
+            },
+            Some(relisting),
+        ) = (&self.table, &mut self.relisting)
         else {
             return Ok(false);
         };
@@ -474,11 +487,18 @@ impl LocatedRun {
 impl Relisting {
     /// The listing of `keep`, a set or a range on `slot`, the keep of bit
     /// `bit` left to test on a reference run: on the run's other reference
-    /// slot, whose index `store` holds. `None` on any other slot.
-    fn of(store: &VortexRdfStore, slot: usize, keep: &Keep, bit: u32) -> Option<Self> {
+    /// slot, whose index `store` holds, within the quad-table rows a subject
+    /// range cut the run to, its `span`. `None` on any other slot.
+    fn of(
+        store: &VortexRdfStore,
+        slot: usize,
+        keep: &Keep,
+        span: Option<Range<u64>>,
+        bit: u32,
+    ) -> Option<Self> {
         // The kept slot's own reference index, the other one: the run's key
         // is bound.
-        let listing = Listing::by_reference(&Tables::of(store)?, slot, keep)?;
+        let listing = Listing::by_reference(&Tables::of(store)?, slot, keep, span)?;
         Some(Self {
             listing,
             keep: bit,

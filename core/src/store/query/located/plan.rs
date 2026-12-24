@@ -38,6 +38,35 @@ pub(super) fn sorted_slot(table: StoreTable, codes: &[Option<TermCode>; 4]) -> O
     order.iter().copied().find(|&slot| codes[slot].is_none())
 }
 
+/// The run at `found` of sorted table `table` (a [`TABLES`] index), whose
+/// key order leads with `prefix` of `codes`' bound slots: its rows checked,
+/// at the table's own columns `columns`, against the bound slots past
+/// those, in the table's order. An exact run, led by every bound slot,
+/// checks none.
+pub(super) fn sorted_run(
+    codes: [Option<TermCode>; 4],
+    table: usize,
+    prefix: usize,
+    columns: &Columns,
+    found: Range<u64>,
+) -> LocatedRun {
+    let (store_table, order) = &TABLES[table];
+    let checks = order[prefix..]
+        .iter()
+        .filter_map(|&slot| {
+            let code = codes[slot]?;
+            let column = columns[slot].clone();
+            let kind = CheckKind::Positional { column };
+            Some(Check { slot, code, kind })
+        })
+        .collect();
+    let table = RunTable::Sorted {
+        columns: columns.clone(),
+        table: *store_table,
+    };
+    LocatedRun::new(codes, found, table, checks)
+}
+
 /// The columns of the tables a located run is found in, each table's
 /// resolved on its first search and kept with its base: a file's
 /// ([`NativeStoreFile::located_tables`]) or an in-memory base's
@@ -239,11 +268,7 @@ impl VortexRdfStore {
             let Some(found) = locate_run(columns, order, prefix, &codes).await? else {
                 continue;
             };
-            let table = RunTable::Sorted {
-                columns: columns.clone(),
-                table: *store_table,
-            };
-            return Ok(Some(LocatedRun::new(codes, found, table, Vec::new())));
+            return Ok(Some(sorted_run(codes, table, prefix, columns, found)));
         }
         // The bound reference slots' runs, each searched once and only for a
         // step that uses it: the gap step weighs the runs of the slots past
@@ -271,20 +296,7 @@ impl VortexRdfStore {
                 .await?
                 .filter(|found| !shorter_reference(found))
             {
-                let checks = order[prefix..]
-                    .iter()
-                    .filter_map(|&slot| {
-                        let code = codes[slot]?;
-                        let column = columns[slot].clone();
-                        let kind = CheckKind::Positional { column };
-                        Some(Check { slot, code, kind })
-                    })
-                    .collect();
-                let table = RunTable::Sorted {
-                    columns: columns.clone(),
-                    table: TABLES[table].0,
-                };
-                let located = LocatedRun::new(codes, found, table, checks);
+                let located = sorted_run(codes, table, prefix, columns, found);
                 if let Some(located) = admit(located, &tables).await? {
                     return Ok(Some(located));
                 }
@@ -389,6 +401,7 @@ pub(super) fn by_reference(
         rid: rid.clone(),
         quads: quads.clone(),
         table,
+        span: None,
     };
     Some(LocatedRun::new(codes, run, table, checks))
 }

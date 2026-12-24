@@ -286,17 +286,26 @@ keeps apply to its run: a keep on a slot the pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range or a set of one
-code wholly; a set or range on `p` or `o` that the run neither binds nor
-is sorted by (`o` of a subject's run in the quad table or of a predicate's
-in `index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`)
-becomes the rows its codes' runs list (a range whose codes cost more, its
-one slice: the rows from the start of its low code's run to the start of its
-high code's) in that slot's own index (a copy whose key leads with it, else
-its reference index; an `index:ospg` run only over a quad table in global
-`(s, p, o, g)` order, its own order then), merged by row id and checked
-against the pattern, where its codes (a slice's two searches), at 64 rows
-of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list, at 2
-each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
+code wholly; a range on `s` of another run, over a quad table sorted by
+subject, which holds the range's rows as one run of its own, is found there
+by two binary searches: a reference run, whose row ids ascend, is cut by two
+more to the positions listing those rows, and a copy index's run moves to
+them, checked against the pattern's bound slots at the quad table's columns,
+where, at 6 rows of the run's test each and 512 more, they cost less than
+that test (`RunToBase`) and the moved run answers as a planned one does
+(past `GAP_ROWS` rows only where zones decide its checks), its rows then in
+base order; a set or range on `p` or `o` that the run neither binds nor is
+sorted by (`o` of a subject's run in the quad table or of a predicate's in
+`index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`) becomes
+the rows its codes' runs list (a range whose codes cost more, its one slice:
+the rows from the start of its low code's run to the start of its high
+code's) in that slot's own index (a copy whose key leads with it, else its
+reference index; an `index:ospg` run only over a quad table in global `(s,
+p, o, g)` order, its own order then; a reference run cut to a subject range
+only within the range's rows), merged by row id and checked against the
+pattern, where its codes (a slice's two searches), at 64 rows of the test
+each (`LISTED_CODE_TEST_ROWS`), and the rows they list, at 2 each
+(`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
 taken as spread evenly over the run. A window that estimate leaves to the
 test lists the rest of the run once its test has read more rows than the
@@ -313,12 +322,13 @@ class those rows' zones against it, as they class a check's. The general
 match takes the probe instead, before any set or range is listed, where it
 looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
-sorted by, or on the subject of a reference run, whose rows come in the
-quad table's order, which it searches (a set code by code, a range by its
-bounds), past 64 rows of the run a search (`SEARCHED_TEST_ROWS`); and a
-set of subjects, which it locates in the subject-sorted quad table, past
-64 rows a subject (`LOCATED_TEST_ROWS`); on a copy index's run, only
-where it looks the keep up rather than pass over the view
+sorted by, or on the subject of a reference run that does not cut it out
+(above), whose rows come in the quad table's order, which it searches (a
+set code by code, a range by its bounds), past 64 rows of the run a
+search (`SEARCHED_TEST_ROWS`); and a set of subjects, which it locates in
+the subject-sorted quad table, past 64 rows a subject
+(`LOCATED_TEST_ROWS`); on a copy index's run, only where it looks the
+keep up rather than pass over the view
 (`cheaper_than_pass`), a pass costing more than the run's test (a
 location's reads of its subjects' rows in every graph, which the run cannot
 count, taken to fit); and on a
