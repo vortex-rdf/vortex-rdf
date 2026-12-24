@@ -8,12 +8,12 @@
 //!
 //! The plans are typed by backend, as only the acquisition of the matched
 //! columns differs: [`InMemoryServePlan`] slices the matched run of an
-//! in-memory component, and [`FileServePlan`] (in `file.rs`) scans the index
-//! child, its located run by row range, else under a pushed-down
-//! term-equality filter. Each backend's base (`MemoryBase`, `FileBase`)
-//! carries only its own plan type, and both plans decode through
-//! [`ServeDecode`] and read as [`RowsRead`] decides, so the choice between
-//! point reads and one Vortex read is shared.
+//! in-memory component, and [`FileServePlan`] (in `file.rs`, its scans in
+//! `file/scan.rs`) scans the index child, its located run by row range, else
+//! under a pushed-down term-equality filter. Each backend's base
+//! (`MemoryBase`, `FileBase`) carries only its own plan type, and both plans
+//! decode through [`ServeDecode`] and read as [`RowsRead`] decides, so the
+//! choice between point reads and one Vortex read is shared.
 //!
 //! A plan reproduces exactly the view's rows: the run the resolution's row
 //! ids name, or the part of it a window, keep, partition or chained match
@@ -26,7 +26,8 @@
 //! plan never touch them.
 //!
 //! What a served view covers of its index ([`ServedSpan`], [`ServedRows`])
-//! and how a read takes it ([`RowsRead`], [`PointRead`]) live in [`span`].
+//! lives in [`span`], and how a read takes it ([`RowsRead`], [`PointRead`])
+//! in [`read`].
 
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArray;
@@ -48,6 +49,7 @@ use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
 mod file;
 mod memory;
 mod pass;
+mod read;
 mod span;
 mod zones;
 
@@ -55,10 +57,9 @@ mod zones;
 pub(crate) use file::{FileServePlan, PlanRead};
 pub(crate) use memory::InMemoryServePlan;
 #[cfg(test)]
-pub(crate) use span::whole_runs;
-pub(crate) use span::{
-    PointRead, RowsRead, ServedRows, ServedSpan, SpanRows, kept_buffer, positions_of,
-};
+pub(crate) use read::whole_runs;
+pub(crate) use read::{PointRead, RowsRead, positions_of};
+pub(crate) use span::{ServedRows, ServedSpan, SpanRows, kept_buffer};
 
 /// The decode both serve plans share. A serving child holds the whole quad
 /// under the primary column names ([`PRIMARY_COLUMNS`]) beside the primary

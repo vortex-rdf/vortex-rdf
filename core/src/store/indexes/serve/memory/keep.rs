@@ -424,48 +424,9 @@ mod tests {
     use vortex_buffer::Buffer;
     use vortex_rdf_encoded_search::OwnedSortedProbe;
 
-    use super::super::PointRows;
     use super::codes_in_pieces;
     use crate::observe::{Event, Recorder};
     use crate::store::indexes::serve::{ServedRows, ServedSpan};
-    use crate::store::schema::TermCode;
-
-    /// Rows walk in order, each with its index among them and its position
-    /// in the component, beside its code where the walk takes codes: a
-    /// range's, several runs' and listed rows' alike. A walk of picked
-    /// indices finds each one's position, across runs too.
-    #[test]
-    fn point_rows_walk_their_rows_in_order() {
-        let shapes = [
-            ("a range", PointRows::Range(10..14), vec![10, 11, 12, 13]),
-            (
-                "runs",
-                PointRows::Runs(vec![3..5, 20..23, 40..41]),
-                vec![3, 4, 20, 21, 22, 40],
-            ),
-            ("listed rows", PointRows::At(vec![2, 7, 9]), vec![2, 7, 9]),
-        ];
-        for (shape, rows, positions) in &shapes {
-            let want: Vec<(usize, u64)> = positions.iter().copied().enumerate().collect();
-            let mut walked = Vec::new();
-            rows.each_position(|k, position| walked.push((k, position)));
-            assert_eq!(walked, want, "{shape}: each position");
-
-            let codes: Vec<TermCode> = positions.iter().map(|&position| position * 10).collect();
-            let mut coded = Vec::new();
-            rows.each_coded(&codes, |k, position, code| coded.push((k, position, code)));
-            let want_coded: Vec<(usize, u64, TermCode)> = (want.iter())
-                .map(|&(k, position)| (k, position, position * 10))
-                .collect();
-            assert_eq!(coded, want_coded, "{shape}: each coded");
-
-            let picked: Vec<usize> = (0..positions.len()).step_by(2).collect();
-            let mut found = Vec::new();
-            rows.each_position_of(&picked, |k, position| found.push((k, position)));
-            let want_found: Vec<(usize, u64)> = picked.iter().map(|&k| (k, positions[k])).collect();
-            assert_eq!(found, want_found, "{shape}: each picked position");
-        }
-    }
 
     /// A pass over a span in pieces of any size offers each of its rows
     /// once, in order, with the row's index among the span's rows, its
