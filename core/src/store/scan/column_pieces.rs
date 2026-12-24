@@ -31,7 +31,7 @@ pub(crate) const PIECE_ROWS: usize = 1 << 16;
 const POINT_IDS_PER_PIECE: usize = 16;
 
 /// One piece's selected rows: every row of a stretch, or a run of an
-/// ascending id list.
+/// ascending id list, each id once.
 pub(crate) enum PieceRows<'a> {
     Stretch(Range<usize>),
     Ids(&'a [RowId]),
@@ -78,16 +78,26 @@ impl PieceRows<'_> {
     }
 
     /// Append the selected rows' codes to `out`, one a selected row, out of
-    /// `decoded`, the decoded codes of the rows from `first` on.
+    /// `decoded`, the decoded codes of the rows from `first` on. Ids that
+    /// leave no gap, as a window's rows do, are copied as a stretch is.
     fn extend_decoded(&self, out: &mut Vec<TermCode>, decoded: &[TermCode], first: usize) {
-        match self {
-            PieceRows::Stretch(rows) => {
-                out.extend_from_slice(&decoded[rows.start - first..rows.end - first]);
-            }
-            PieceRows::Ids(ids) => {
-                out.extend(ids.iter().map(|&id| decoded[id as usize - first]));
-            }
+        let span = self.span();
+        if let PieceRows::Ids(ids) = self
+            && ids.len() != span.len()
+        {
+            out.extend(ids.iter().map(|&id| decoded[id as usize - first]));
+            return;
         }
+        // Every row of a stretch, or ids as many as their span's rows:
+        // ascending and each once, they leave no gap.
+        debug_assert!(
+            match self {
+                PieceRows::Ids(ids) => ids.is_sorted_by(|a, b| a < b),
+                PieceRows::Stretch(_) => true,
+            },
+            "ids ascend, each once"
+        );
+        out.extend_from_slice(&decoded[span.start - first..span.end - first]);
     }
 }
 
@@ -455,6 +465,40 @@ mod tests {
         })
         .unwrap();
         assert_eq!(decoded, 3);
+    }
+
+    /// A decoded piece's selected rows take their codes out of its span,
+    /// whose first row need not be the column's: every row of a stretch,
+    /// ids that leave no gap (copied whole), and ids with gaps.
+    #[test]
+    fn a_decoded_piece_appends_its_rows_codes() {
+        // The span 100..110, decoded.
+        let decoded: Vec<TermCode> = (100..110).map(|row| 10 * row).collect();
+        let gapless: [RowId; 4] = [103, 104, 105, 106];
+        let gapped: [RowId; 4] = [100, 102, 103, 109];
+        let cases: [(&str, PieceRows<'_>, Vec<TermCode>); 3] = [
+            (
+                "stretch",
+                PieceRows::Stretch(101..104),
+                vec![1_010, 1_020, 1_030],
+            ),
+            (
+                "gapless",
+                PieceRows::Ids(&gapless),
+                vec![1_030, 1_040, 1_050, 1_060],
+            ),
+            (
+                "gapped",
+                PieceRows::Ids(&gapped),
+                vec![1_000, 1_020, 1_030, 1_090],
+            ),
+        ];
+        for (name, rows, want) in cases {
+            let mut out = vec![7];
+            rows.extend_decoded(&mut out, &decoded, 100);
+            assert_eq!(out[0], 7, "{name}");
+            assert_eq!(out[1..], want[..], "{name}");
+        }
     }
 
     /// The codes `column()` holds at `ids`.
