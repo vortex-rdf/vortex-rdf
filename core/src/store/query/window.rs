@@ -8,23 +8,17 @@
 //! and stops at the first split that fills it, and one that finds it cuts no
 //! row keeps the view, the filter's evaluation with it. A window over a view
 //! whose keeps wait ([`keep`](VortexRdfStore::keep)) runs them only as far
-//! as its last row.
+//! as its last row. What a window reads of a file view's filter is in
+//! `file`.
 
 #[cfg(feature = "file-io")]
-use std::sync::Arc;
-
-#[cfg(feature = "file-io")]
-use vortex_buffer::Buffer;
+mod file;
 
 use crate::debug;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
-#[cfg(feature = "file-io")]
-use crate::store::scan::{file_filter, read_plan};
 use crate::store::view::selection::{RowSelection, ViewSelection};
-#[cfg(feature = "file-io")]
-use crate::store::{FileBase, FileFilter};
 
 impl VortexRdfStore {
     /// The view's rows after skipping `offset` and taking at most `limit`.
@@ -179,80 +173,6 @@ impl VortexRdfStore {
         Ok(cut)
     }
 
-    /// Whether this view's one-shot reads take its pending filter by the
-    /// filter's masks first ([`ExactRead::Masks`](read_plan::ExactRead::Masks)):
-    /// a file view with no serve plan and no masks a window kept, an exact
-    /// selection, and a filter of code equalities over columns with chunk
-    /// probes, at a selection the reads by id decline. The choice those
-    /// reads make, made here without reading.
-    #[cfg(feature = "file-io")]
-    pub(in crate::store) fn reads_masks_first(&self) -> Result<bool> {
-        let (
-            Some(FileBase {
-                file,
-                filter: FileFilter::Pending(filter),
-                serve: None,
-                ..
-            }),
-            ViewSelection::Exact(selection),
-        ) = (self.quads.file(), &self.quads.selection)
-        else {
-            return Ok(false);
-        };
-        let primary = self.layout.strategy().primary_column_names();
-        read_plan::ExactRead::reads_masks(file, primary, Some(filter), selection)
-    }
-
-    /// `window(0, limit)` of a file view with a filter its selected rows must
-    /// still pass, an exact selection and no serve plan: the filter's masks,
-    /// a pending filter's evaluated in file order up to the split that brings
-    /// the matches to `limit` ([`file_filter::split_masks_until`]), the ones
-    /// a window kept taken as they are, the filter not evaluated again.
-    /// `None` for any other view.
-    ///
-    /// With `limit` matches the window is their ids, in base order, with no
-    /// filter (only the codes its equalities pin, for the reads by id). With
-    /// fewer it cuts no row: the view keeps its filter with the masks kept
-    /// for its reads ([`FileFilter::Kept`]) where the masks are smaller than
-    /// the matches' ids ([`SplitMasks::smaller_than_ids`]) and the filter is
-    /// one the reads by id check ([`read_plan::point_readable`]), else holds
-    /// those ids the same way.
-    #[cfg(feature = "file-io")]
-    async fn filter_window(&self, limit: usize) -> Result<Option<Self>> {
-        let (Some(base), ViewSelection::Exact(selection)) =
-            (self.quads.file(), &self.quads.selection)
-        else {
-            return Ok(None);
-        };
-        debug_assert!(
-            base.serve.is_none(),
-            "a served view's window is cut in its index's order first"
-        );
-        let file = &base.file;
-        let masks = match &base.filter {
-            FileFilter::Kept { masks, .. } => Arc::clone(masks),
-            FileFilter::Pending(filter) => {
-                Arc::new(file_filter::split_masks_until(file, filter, selection, limit).await?)
-            }
-            FileFilter::None | FileFilter::Resolved(_) => return Ok(None),
-        };
-        let found = masks.kept();
-        let primary = self.layout.strategy().primary_column_names();
-        let keep_masks = found < limit
-            && masks.smaller_than_ids()
-            && read_plan::point_readable(file, primary, base.filter.over_selection());
-        let quads = if keep_masks {
-            self.quads.with_evaluated_masks(masks)
-        } else {
-            // The matches' ids, the filter resolved into them: no filter
-            // left, only the codes it pinned, for the reads by id.
-            let ids = Buffer::from(masks.first_ids(found.min(limit)));
-            let selection = ViewSelection::Exact(RowSelection::from_ids(ids));
-            self.quads.with_selection(selection).with_filter_resolved()
-        };
-        Ok(Some(self.derived(quads)))
-    }
-
     /// The base's window over its exact `selection`: a position range over
     /// the selection; or, under a file filter, the window of the first
     /// matches: a pending filter's evaluated only as far as the window
@@ -264,20 +184,13 @@ impl VortexRdfStore {
         limit: usize,
     ) -> Result<RowSelection> {
         let base_len = self.quads.base_len();
+        // Only the matches the window can reach are read.
         #[cfg(feature = "file-io")]
-        if let Some(base) = self.quads.file() {
-            // Only the matches the window can reach are read.
-            let want = offset.saturating_add(limit);
-            let found = match &base.filter {
-                FileFilter::Kept { masks, .. } => Some(Buffer::from(masks.first_ids(want))),
-                FileFilter::Pending(filter) => Some(
-                    file_filter::first_matching_rows(&base.file, filter, selection, want).await?,
-                ),
-                FileFilter::None | FileFilter::Resolved(_) => None,
-            };
-            if let Some(found) = found {
-                return Ok(RowSelection::Ids(found).window(offset, limit, base_len));
-            }
+        if let Some(found) = self
+            .first_matches_file(selection, offset.saturating_add(limit))
+            .await?
+        {
+            return Ok(RowSelection::Ids(found).window(offset, limit, base_len));
         }
         Ok(selection.window(offset, limit, base_len))
     }
