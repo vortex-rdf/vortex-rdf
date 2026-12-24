@@ -45,7 +45,7 @@ pub use crate::common::quad::{RawQuad, SharedQuad};
 
 pub(crate) use view::{Backend, MemoryBase, QuadsSource};
 #[cfg(feature = "file-io")]
-pub(crate) use view::{FileBase, FileFilter};
+pub(crate) use view::{ConstantRun, FileBase, FileFilter};
 
 /// The next store generation (see [`VortexRdfStore::generation`]), from one
 /// process-wide counter: two stores share a generation only when one was

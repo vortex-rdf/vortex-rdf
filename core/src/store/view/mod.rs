@@ -135,6 +135,33 @@ pub(crate) struct FileBase {
     /// but a set of subjects a keep locates in the base, which drops it
     /// (`query/served/keep.rs`).
     pub(crate) serve: Option<FileServePlan>,
+    /// Rows of the file whose first columns hold one value each, as the
+    /// match that located a bound subject's run left them
+    /// ([`ConstantRun`]); `None` where none is known. A fact about the
+    /// file's rows, not the view's, so every view derived from this one
+    /// carries it whatever rows it selects.
+    pub(crate) constant_run: Option<ConstantRun>,
+}
+
+/// Rows of a file sorted by `(s, p, o, g)` over which its first `columns`
+/// columns in that order hold one value each: a bound subject's run, and
+/// the roles behind the subject its match narrowed it by. Any run inside
+/// them is ordered by the next column, so a keep on that column searches
+/// it with no read of the columns before it.
+#[cfg(feature = "file-io")]
+#[derive(Clone, Debug)]
+pub(crate) struct ConstantRun {
+    pub(crate) rows: std::ops::Range<u64>,
+    pub(crate) columns: usize,
+}
+
+#[cfg(feature = "file-io")]
+impl ConstantRun {
+    /// Whether `run` lies inside these rows, every column before `column`
+    /// constant over them.
+    pub(crate) fn orders(&self, run: &std::ops::Range<u64>, column: QuadColumn) -> bool {
+        column.index() <= self.columns && self.rows.start <= run.start && run.end <= self.rows.end
+    }
 }
 
 /// The filter a file view's selected rows pass: none, pending, evaluated by
@@ -460,6 +487,7 @@ impl QuadsSource {
                 file: Arc::clone(&base.file),
                 filter,
                 serve,
+                constant_run: base.constant_run.clone(),
             }),
         }
     }
