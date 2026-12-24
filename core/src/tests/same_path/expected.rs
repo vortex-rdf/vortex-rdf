@@ -2,7 +2,7 @@
 
 /// The reasons a known difference may give, each explained in
 /// [`EXPECTED`]'s doc.
-pub(super) const REASONS: [&str; 4] = ["paths", "pinned", "reach", "chunks"];
+pub(super) const REASONS: [&str; 3] = ["paths", "reach", "chunks"];
 
 /// What a case's reads ask the planner, a line by index set, case and
 /// residency (`memory` for the stores built in memory and read into memory,
@@ -39,9 +39,6 @@ pub(super) const REASONS: [&str; 4] = ["paths", "pinned", "reach", "chunks"];
 ///   probe and by a by-reference view (`run_probe`'s on such a run too), and
 ///   as a view's (`ViewListing`) by any other view (`run_probe`'s on any
 ///   other run too);
-/// - `pinned`: an unserved file view weighs reading its rows point by point
-///   for a keep on a slot its pattern pins, which the probe's located run
-///   keeps without asking;
 /// - `reach`: a window reaches 64 rows, so it weighs a listing against a
 ///   shorter test than a count does, and relisting the rows past that test;
 /// - `chunks`: a chunked read weighs relisting at each chunk's end.
@@ -177,7 +174,7 @@ reference | ?p?? o-range of 40 features at a gap of 7,999 rows; reference: its r
 reference | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | memory | probes: RunDecline pass, RunLength pass; probe match, view window: MemorySearch pass, RunDecline pass, RunLength pass, ServedLocate pass; view count: MemorySearch pass, ServedLocate pass | known difference: paths
 reference | ?p?? s-set of 127; indexed views: passed, locating its subjects costs more | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate lookup, ServedLocate pass | known difference: paths
 reference | ?p?? p-set of its own predicate | memory | all: nothing
-reference | ?p?? p-set of its own predicate | file | probes: nothing; probe match, views: FilePoints pass | known difference: pinned
+reference | ?p?? p-set of its own predicate | file | all: nothing
 reference | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | memory | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
 reference | ?p?? s-set of 7; indexed probes: the run declines it, its lookups cost less than the test | file | probes: RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: ServedLocate lookup | known difference: paths
 reference | ?p?? s-set of 8; indexed probes: the run tests it, the test costs less than its lookups | memory | probes: RunDecline pass, RunLength pass; probe match, views: ServedLocate lookup | known difference: paths

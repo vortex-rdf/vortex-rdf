@@ -19,7 +19,7 @@ use vortex_buffer::Buffer;
 use crate::error::Result;
 use crate::store::indexes::LazyRowIds;
 use crate::store::layouts::OwnedQuadPattern;
-use crate::store::schema::RowId;
+use crate::store::schema::{RowId, TermCode};
 use crate::store::view::pending::PendingResidual;
 pub(crate) use rows::{RowSelection, SelectedRows};
 
@@ -47,11 +47,25 @@ pub(crate) enum ViewSelection {
     /// which never computes the ids.
     Pending {
         ids: LazyRowIds,
-        matches: Option<Arc<OwnedQuadPattern>>,
+        matches: Option<Arc<NamedRun>>,
     },
     /// An in-memory residual compare not yet run: a read compares it once
     /// and keeps the matches, a count or a window only as far as it reaches.
     Residual(Arc<PendingResidual>),
+}
+
+/// The pattern a pending selection's ids are the matches of
+/// ([`ViewSelection::Pending`]'s `matches`), beside the code its match
+/// resolved for each role it binds, by column
+/// ([`QuadColumn::index`](crate::QuadColumn::index)): every row of the
+/// matches holds that code there, so a keep on that column is settled by it
+/// with no read and no second search. `None` for a role the pattern leaves
+/// unbound, and for every role under the string layouts, which have no
+/// codes.
+#[derive(Debug)]
+pub(crate) struct NamedRun {
+    pub(crate) pattern: OwnedQuadPattern,
+    pub(crate) codes: [Option<TermCode>; 4],
 }
 
 impl ViewSelection {

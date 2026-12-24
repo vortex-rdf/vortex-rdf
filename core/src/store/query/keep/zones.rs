@@ -182,10 +182,11 @@ impl VortexRdfStore {
     /// where they hold none of its codes, `Some(true)` where they hold only
     /// its codes, `None` where they hold some, or no exact bounds are known.
     /// The view's own bounds where it knows them for free
-    /// ([`view_code_bounds`](Self::view_code_bounds): a code a file view's
-    /// pushed-down equality binds, a subject-sorted in-memory run's first
-    /// and last subjects) settle it as a pinned code does, and where they
-    /// settle nothing the base's, which hold them, settle nothing either;
+    /// ([`view_code_bounds`](Self::view_code_bounds): the code an unserved
+    /// pending run's named pattern binds, a code a file view's pushed-down
+    /// equality binds, a subject-sorted in-memory run's first and last
+    /// subjects) settle it as a pinned code does, and where they settle
+    /// nothing the base's, which hold them, settle nothing either;
     /// else the column's over the whole base
     /// ([`Backend::column_bounds`](crate::store::Backend::column_bounds)),
     /// which hold only its codes only with zones on (with them off they

@@ -22,7 +22,7 @@ use crate::store::layouts::{OwnedQuadPattern, PatternCodes, Prepared, QuadPatter
 use crate::store::predicate_counts::{HeldPredicate, PredicateCounts};
 use crate::store::query::served::Served;
 use crate::store::schema::QuadColumn;
-use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::store::view::selection::{NamedRun, RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
 use crate::zone_stats::zone_map::eq_on_bounds;
 
@@ -124,7 +124,7 @@ impl VortexRdfStore {
             matches: Some(first),
             ..
         } = &self.quads.selection
-            && let Some(both) = first.and(pattern)
+            && let Some(both) = first.pattern.and(pattern)
         {
             return self.match_both(both, need).await;
         }
@@ -175,13 +175,21 @@ impl VortexRdfStore {
         // for its rows, which a caller may chain on, or for a probe's keeps,
         // which may locate its subjects in the base, names the pattern where
         // its run is wide enough that computing the ids costs more than
-        // keeping the pattern.
+        // keeping the pattern, beside the codes the match resolved for it:
+        // a graph the match dropped included, as every row holds it.
         if every_row
             && matches!(need, IdsNeed::Rows | IdsNeed::Kept)
             && let ViewSelection::Pending { ids, matches } = &mut matched.quads.selection
             && ids.len_if_known().is_none_or(|rows| rows >= CHAIN_MIN_ROWS)
         {
-            *matches = Some(Arc::new(OwnedQuadPattern::of(pattern)));
+            let mut resolved = [None; 4];
+            for term in pattern.bound_roles() {
+                resolved[term.role().index()] = codes.probe_code(term)?;
+            }
+            *matches = Some(Arc::new(NamedRun {
+                pattern: OwnedQuadPattern::of(pattern),
+                codes: resolved,
+            }));
         }
         let counted = every_row && matched.counted_by_predicate(base_pattern);
         Ok(matched.holding_predicate(predicate_counts, counted))
