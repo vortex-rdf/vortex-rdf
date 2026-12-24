@@ -2,7 +2,7 @@
 //! descriptor-source-strategy triple ([`NativeComponentWrite`]) a write
 //! consumes, and the per-child write strategies.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use vortex_array::dtype::DType;
@@ -250,7 +250,7 @@ enum Fallback {
 }
 
 /// A column's leaf pipeline: the per-column pipeline
-/// `WriteStrategyBuilder::build` assembles (vortex-file 0.97, `strategy.rs`)
+/// `WriteStrategyBuilder::build` assembles (vortex-file 0.99, `strategy.rs`)
 /// step for step, all but the constant step it starts with: repartition into
 /// 8 Ki-row blocks, zone statistics per block, dictionary encoding or its
 /// `fallback`, coalescing into whole blocks of `codes_target` bytes (a
@@ -273,7 +273,9 @@ fn leaf_pipeline(
     use vortex_layout::layouts::dict::writer::{DictLayoutOptions, DictStrategy};
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+    use vortex_layout::layouts::zoned::writer::{
+        ZoneMapOptions, ZonedLayoutOptions, ZonedStrategy,
+    };
 
     let compressor = store_compressor();
     let flat = FlatLayoutStrategy::default();
@@ -326,13 +328,17 @@ fn leaf_pipeline(
         },
         full_compressor,
     );
-    let mut zones = ZonedLayoutOptions {
-        block_size: NonZeroUsize::new(ZONE_ROWS).expect("a zone is not empty"),
-        aggregate_fns,
-        ..Default::default()
+    let zone_len = u32::try_from(ZONE_ROWS)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .expect("a zone is 8,192 rows");
+    let zone_map = match aggregate_fns {
+        Some(aggregates) => ZoneMapOptions::new(zone_len, aggregates.iter().cloned()),
+        None => ZoneMapOptions::default_with_zone_len(zone_len),
     };
+    let mut zones = ZonedLayoutOptions::default().with_default_zone_maps([zone_map]);
     if let Some(concurrency) = concurrency {
-        zones.concurrency = concurrency;
+        zones = zones.with_concurrency(concurrency);
     }
     RepartitionStrategy::new(
         ZonedStrategy::new(dict, compress_then_flat, zones),
@@ -398,18 +404,19 @@ fn string_column_strategy(concurrency: NonZeroUsize) -> Arc<dyn vortex_layout::L
 }
 
 /// The zone aggregates of a graph column (`g`, a `u64` term code): the zoned
-/// writer's defaults for a `u64` column (exact `max` and `min`, then the NaN
-/// and null counts), and `vortexrdf.value_counts`, each zone's graphs with
-/// their rows ([`value_counts`](crate::zone_stats::value_counts::value_counts)).
+/// writer's defaults for a `u64` column (exact `max` and `min`, then the null
+/// count; no NaN count, which has no state for an integer column and which
+/// the writer refuses to list), and `vortexrdf.value_counts`, each zone's
+/// graphs with their rows
+/// ([`value_counts`](crate::zone_stats::value_counts::value_counts)).
 pub(crate) fn graph_column_aggregates() -> Arc<[vortex_array::aggregate_fn::AggregateFnRef]> {
-    use vortex_aggregates::{max::Max, min::Min, nan_count::NanCount, null_count::NullCount};
+    use vortex_aggregates::{max::Max, min::Min, null_count::NullCount};
     use vortex_array::aggregate_fn::{
         AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts,
     };
     Arc::from([
         Max.bind(NumericalAggregateOpts::skip_nans()),
         Min.bind(NumericalAggregateOpts::skip_nans()),
-        NanCount.bind(EmptyOptions),
         NullCount.bind(EmptyOptions),
         crate::zone_stats::value_counts::value_counts(),
     ])
@@ -432,25 +439,32 @@ fn records_value_counts() -> bool {
 /// the file-backed dictionary reads. With `zone_rows` (the window length) the
 /// term column gets one zone per window, recording the window's exact first
 /// and last term (`vortex.min()`/`vortex.max()`); `None`, for chunks of uneven
-/// length, writes no zone map.
+/// length, writes no zone map, and so does a window of more rows than a zone
+/// can span (`u32::MAX`).
 pub(crate) fn dict_child_strategy(
     zone_rows: Option<std::num::NonZeroUsize>,
 ) -> Arc<dyn vortex_layout::LayoutStrategy> {
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::struct_::StructStrategy;
-    use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+    use vortex_layout::layouts::zoned::writer::{
+        ZoneMapOptions, ZonedLayoutOptions, ZonedStrategy,
+    };
 
     let leaves = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
-    let terms: Arc<dyn vortex_layout::LayoutStrategy> = match zone_rows {
-        Some(block_size) => Arc::new(ZonedStrategy::new(
+    let zone_len = zone_rows.and_then(|rows| NonZeroU32::try_from(rows).ok());
+    let terms: Arc<dyn vortex_layout::LayoutStrategy> = match zone_len {
+        Some(zone_len) => Arc::new(ZonedStrategy::new(
             leaves,
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size,
-                aggregate_fns: Some(crate::zone_stats::zone_map::exact_bound_aggregates()),
-                concurrency: std::num::NonZeroUsize::MIN,
-            },
+            ZonedLayoutOptions::default()
+                .with_default_zone_maps([ZoneMapOptions::new(
+                    zone_len,
+                    crate::zone_stats::zone_map::exact_bound_aggregates()
+                        .iter()
+                        .cloned(),
+                )])
+                .with_concurrency(NonZeroUsize::MIN),
         )),
         None => Arc::new(leaves),
     };

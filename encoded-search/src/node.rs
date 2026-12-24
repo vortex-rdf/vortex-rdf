@@ -86,7 +86,7 @@ pub(crate) fn patch_searches_by(f: impl FnOnce()) -> usize {
 /// A read searches `indices` only for positions between the first and last
 /// patched ones, read once at resolution: no patch lies outside them, which
 /// a compare finds, as Vortex's own patch take checks before it searches.
-/// Vortex 0.97 bit-packs run ends whole, and a full leaf's last end, its row
+/// Vortex 0.99 bit-packs run ends whole, and a full leaf's last end, its row
 /// count, is one bit wider than the others: the only patch, which every run
 /// search would otherwise search for at each probe of the ends.
 pub(crate) struct PatchProbe<'a> {

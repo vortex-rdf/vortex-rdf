@@ -87,7 +87,7 @@ async fn built_zones_match_the_written_file_typed_object() {
 /// with every column zoned every 7 rows: zones a foreign writer could
 /// record, which no 8,192-row zone of an in-memory copy lines up with.
 async fn seven_row_zoned_file(base: vortex_array::ArrayRef) -> Vec<u8> {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
@@ -95,10 +95,7 @@ async fn seven_row_zoned_file(base: vortex_array::ArrayRef) -> Vec<u8> {
     let zoned = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(7).unwrap(),
-            ..Default::default()
-        },
+        ZonedLayoutOptions::with_one_default_zone(NonZeroU32::new(7).unwrap()),
     );
     file_written_with(base, std::sync::Arc::new(zoned)).await
 }

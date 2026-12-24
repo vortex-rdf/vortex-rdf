@@ -404,7 +404,7 @@ fn probes_runend_bitpacked_children() {
 
 #[test]
 fn probes_runend_ends_with_the_last_end_patched() {
-    // The shape Vortex 0.97 writes for a full leaf's run ends: bit-packed at
+    // The shape Vortex 0.99 writes for a full leaf's run ends: bit-packed at
     // the width of all but the last end, which equals the row count and is
     // one bit wider, so it rides as the only patch. Run searches read ends
     // on both sides of the patched position.

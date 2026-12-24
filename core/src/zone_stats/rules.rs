@@ -16,8 +16,9 @@ use vortex_session::VortexSession;
 /// functions only, so Vortex's own pruning applies it in every filtered scan.
 /// A zone past the aggregate's limit records null, and a column without the
 /// statistic has none in scope: both leave the proof undecided. Given only
-/// for a non-nullable `u64` column (the aggregate's input) and a non-null
-/// `u64` literal, and not while `VORTEX_RDF_ZONES=0` ([`zones_switch`]).
+/// for a non-nullable `u64` column (the graph columns the store writes) and
+/// a non-null `u64` literal, and not while `VORTEX_RDF_ZONES=0`
+/// ([`zones_switch`]).
 /// A located run and the in-memory residual apply the same records
 /// themselves, decoded once
 /// ([`ColumnZones::holds`](crate::zone_stats::zone_map::ColumnZones::holds)).
