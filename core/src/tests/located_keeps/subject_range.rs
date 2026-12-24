@@ -452,7 +452,11 @@ async fn a_cut_reference_runs_set_lists_only_the_ranges_rows() {
 /// for the general match, each of its windows is its rows from the offset,
 /// in the run's order, whichever way the run reads them: the range of 1,500
 /// subjects, of 50 or of the last 1,700, beside a set of one object or two,
-/// of `rare`, of `g1` or of five subjects, or a second range.
+/// of `rare`, of `g1` or of five subjects, a range of `"v1"` or of the four
+/// objects of `big`, of `rare` and the code after it, or of every code from
+/// `rare` up to `small`, which a reference run of `"v1"` lists as its slice,
+/// its rows outside the subject range dropped as read, or a second range of
+/// subjects.
 #[tokio::test]
 async fn subject_ranges_beside_other_keeps_answer_as_brute_force() {
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
@@ -460,7 +464,12 @@ async fn subject_ranges_beside_other_keeps_answer_as_brute_force() {
         for (residency, store) in &stores {
             let v1 = code_of(store, "\"v1\"").await;
             let v2 = code_of(store, "\"v2\"").await;
+            let v0 = code_of(store, "\"v0\"").await;
+            let w0 = code_of(store, "\"w0\"").await;
+            assert_eq!(w0 - v0, 4, "{index:?}, {residency}: big's four objects");
             let rare = code_of(store, "<http://example.org/rare>").await;
+            let small = code_of(store, "<http://example.org/small>").await;
+            assert!(small - rare > 2, "{index:?}, {residency}: rare's slice");
             let g1 = code_of(store, "<http://example.org/g1>").await;
             let last = code_of(store, "<http://example.org/s1999>").await;
             let mut five = Vec::new();
@@ -479,6 +488,10 @@ async fn subject_ranges_beside_other_keeps_answer_as_brute_force() {
                 (QuadColumn::P, Keep::set([rare])),
                 (QuadColumn::G, Keep::set([g1])),
                 (QuadColumn::S, Keep::set(five)),
+                (QuadColumn::O, Keep::range(v1..v1 + 1)),
+                (QuadColumn::O, Keep::range(v0..w0)),
+                (QuadColumn::P, Keep::range(rare..rare + 2)),
+                (QuadColumn::P, Keep::range(rare..small)),
                 (QuadColumn::S, subjects(store, 200, 1_700).await),
             ];
             for (name, pattern) in patterns(store).await {
