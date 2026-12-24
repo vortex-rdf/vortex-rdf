@@ -3,7 +3,7 @@
 //!
 //! Vortex's writer computes each chunk's file statistics before the chunk
 //! reaches the quad table's strategy, one chunk a core at once
-//! (`accumulate_stats`, vortex-layout 0.97), so on a machine of many cores it
+//! (`accumulate_stats`, vortex-layout 0.99), so on a machine of many cores it
 //! would pull as many chunks off the build's merge while the column pipelines
 //! are still busy. A gated stream ([`gate`]) polls the build's chunks only
 //! while fewer than its permits are out; the quad table's strategy returns a
