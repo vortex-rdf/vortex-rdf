@@ -2,8 +2,6 @@
 //! resolutions, a pushed-down filter and a pruned row range, composed into
 //! the derived view whose next scan reads the rows.
 
-use std::ops::Range;
-
 use vortex_expr::{Expression, and};
 use web_time::Instant;
 
@@ -16,7 +14,7 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::scan::file_exprs::PushedFilter;
 use crate::store::scan::{file_exprs, file_filter, file_reads, subject_runs};
 use crate::store::view::selection::{RowSelection, ViewSelection};
-use crate::store::{FileBase, FileFilter, VortexRdfStore};
+use crate::store::{Backend, ConstantRun, FileBase, FileFilter, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The file backend of [`match_base`](Self::match_base), `base` the
@@ -47,7 +45,8 @@ impl VortexRdfStore {
         // declines a bound subject). The subject leaves the pattern, the roles
         // behind it narrow the run the same way, and whatever is still bound
         // rides the narrowed range; a decline leaves the pattern intact.
-        let subject_range = Self::locate_subject(file, codes, &mut pat, t).await?;
+        let located = Self::locate_subject(file, codes, &mut pat, t).await?;
+        let subject_range = located.as_ref().map(|run| run.rows.clone());
         // With the subject already resolved to a tiny range, an index
         // resolution for the residual terms costs more than it saves (its
         // scan costs the rows matching its component), as in memory.
@@ -205,25 +204,29 @@ impl VortexRdfStore {
         );
         // The more-restricted file view, whose rows the next scan reads. It
         // shares the file, and so the index children further chained matches
-        // use.
-        Ok(self.derived(
-            self.quads
-                .file_with(base, FileFilter::pending(filter), selection, serve),
-        ))
+        // use, and carries the located run's constant prefix.
+        let mut quads = self
+            .quads
+            .file_with(base, FileFilter::pending(filter), selection, serve);
+        if let (Some(run), Backend::File(file_base)) = (located, &mut quads.backend) {
+            file_base.constant_run = Some(run);
+        }
+        Ok(self.derived(quads))
     }
 
     /// A bound subject's exact row run in a sorted file: the subject column's
     /// encoded chunks binary-searched through their cached chunk probes, then
     /// the run narrowed by the roles behind the subject in sort order through
     /// their columns' chunk probes, the file mirror of the in-memory prefix
-    /// probe. The subject and every answered role leave `pat`. `None`, with
-    /// `pat` intact, when no subject is bound or the location declines.
+    /// probe. The subject and every answered role leave `pat`; the run comes
+    /// back with them as its constant columns. `None`, with `pat` intact,
+    /// when no subject is bound or the location declines.
     pub(super) async fn locate_subject(
         file: &NativeStoreFile,
         codes: &mut PatternCodes,
         pat: &mut QuadPattern<'_>,
         t: Option<Instant>,
-    ) -> Result<Option<Range<u64>>> {
+    ) -> Result<Option<ConstantRun>> {
         let Some(subject) = pat.subject else {
             return Ok(None);
         };
@@ -239,7 +242,10 @@ impl VortexRdfStore {
                 "[match_pattern] File prefix of {answered} more roles bounded by chunk probes"
             );
         }
-        Ok(Some(range))
+        Ok(Some(ConstantRun {
+            rows: range,
+            columns: 1 + answered,
+        }))
     }
 
     /// `existing` narrowed to the envelope zone-map pruning collapses

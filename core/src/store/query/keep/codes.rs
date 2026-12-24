@@ -9,7 +9,7 @@ use vortex_buffer::Buffer;
 
 #[cfg(feature = "file-io")]
 use crate::store::scan::file_keeps::ChunkTest;
-use crate::store::schema::TermCode;
+use crate::store::schema::{RowId, TermCode};
 
 /// Which term codes a [`keep`](crate::VortexRdfStore::keep) admits in a column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +219,25 @@ impl KeepTest {
             KeepTest::Sorted(codes) => retain_admitted(items, code_of, in_set(codes)),
         }
     }
+
+    /// Pushes onto `kept` the row of each `(row, code)` of `items` whose
+    /// code the keep admits, in order. The test's kind is matched once, as
+    /// [`retain`](Self::retain) matches it, so each kind's loop holds its
+    /// bounds rather than reading the test again at every row.
+    #[inline]
+    pub(in crate::store::query) fn admit_into(
+        &self,
+        kept: &mut Vec<RowId>,
+        items: impl Iterator<Item = (RowId, TermCode)>,
+    ) {
+        match self {
+            KeepTest::Range(lo, hi) => push_admitted(kept, items, in_range(*lo, *hi)),
+            KeepTest::Bitmap { lo, hi, bits } => {
+                push_admitted(kept, items, in_bitmap(*lo, *hi, bits))
+            }
+            KeepTest::Sorted(codes) => push_admitted(kept, items, in_set(codes)),
+        }
+    }
 }
 
 /// A range's test ([`KeepTest::admits`]).
@@ -267,6 +286,22 @@ fn retain_admitted<T: Copy>(
         }
     }
     items.truncate(kept);
+}
+
+/// [`KeepTest::admit_into`] by one kind's test, `admits`: a plain loop over
+/// the items, which a filtering iterator's extend is not always compiled
+/// to.
+#[inline]
+fn push_admitted(
+    kept: &mut Vec<RowId>,
+    items: impl Iterator<Item = (RowId, TermCode)>,
+    admits: impl Fn(TermCode) -> bool,
+) {
+    for (row, code) in items {
+        if admits(code) {
+            kept.push(row);
+        }
+    }
 }
 
 #[cfg(test)]

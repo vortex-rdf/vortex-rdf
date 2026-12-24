@@ -192,6 +192,7 @@ impl VortexRdfStore {
                 file,
                 filter: FileFilter::Pending(filter),
                 serve: None,
+                ..
             }),
             ViewSelection::Exact(selection),
         ) = (self.quads.file(), &self.quads.selection)
