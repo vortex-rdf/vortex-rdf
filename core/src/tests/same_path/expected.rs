@@ -33,13 +33,12 @@ pub(super) const REASONS: [&str; 4] = ["paths", "pinned", "reach", "chunks"];
 ///   up, when kept, and a read the run declines, or a read of every row
 ///   whose keep the run would test at every row, asks the view's own
 ///   questions too. `run_probe` always takes the general match, matched for
-///   a window or count: in memory, a run its graph check narrows is then
-///   read by its ids, unserved; its keeps on `p`, `o` or `g` of a
-///   by-reference run read as that view's are. A set or range on `p` or `o`
-///   listed from that slot's own index is weighed as a located run's
-///   listing (`Listing`) by a probe and by a by-reference view
-///   (`run_probe`'s on such a run too), and as a view's (`ViewListing`) by
-///   any other view (`run_probe`'s on any other run too);
+///   a window or count: its keeps on `p`, `o` or `g` of a by-reference run
+///   read as that view's are. A set or range on `p` or `o` listed from that
+///   slot's own index is weighed as a located run's listing (`Listing`) by a
+///   probe and by a by-reference view (`run_probe`'s on such a run too), and
+///   as a view's (`ViewListing`) by any other view (`run_probe`'s on any
+///   other run too);
 /// - `pinned`: an unserved file view weighs reading its rows point by point
 ///   for a keep on a slot its pattern pins, which the probe's located run
 ///   keeps without asking;

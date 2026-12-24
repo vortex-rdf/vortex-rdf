@@ -189,10 +189,9 @@ impl LocatedRun {
     /// zones are on, the run holds a zone's rows or more, and a zone map may
     /// class a check of it ([`Check::zoned`]) or a keep is left to test. A
     /// run's positions' zones class its checks and a sorted run's keeps as
-    /// one set, so statistics asked before its keeps were set (by [`admit`],
-    /// or by a keep weighing its decline) are asked again. A shorter run arms
-    /// none, and tests its keeps row by row unless [`admit`] armed it before
-    /// a search narrowed it.
+    /// one set, so statistics asked before its keeps were set (by [`admit`])
+    /// are asked again. A shorter run arms none, and tests its keeps row by
+    /// row unless [`admit`] armed it before a search narrowed it.
     pub(super) fn arm(&mut self, tables: &Tables<'_>) {
         let decidable = self.checks.iter().any(Check::zoned) || !self.keeps.is_empty();
         if !decidable || !zones_enabled() || self.len() < STATISTICS_ROWS {

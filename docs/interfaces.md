@@ -338,17 +338,23 @@ that match checks the slot only at the rows its lookups find
 read of every row takes the probe's keeps in column order, each when
 called, and a keep only a pass answers, first, would check the slot at
 every row of its view before any lookup (a window looks the keeps up
-first, and passes the others over the rows they find). A set of subjects
-it weighs as a run with the slot free does; a set on the slot it is sorted
-by declines where that match's searches, over a run whose rows it leaves
-pending, and its checks of the rows they find cost less than the run's test
-of the rows the set spans: 2,048 rows of that test, 64 a code and 3 a row
-found (`copy_gap_declines`), the rows found by the predicate's rows an
-object on `index:posg`'s runs sorted by object, else by the fewer rows
-either end code holds, and only where those searches cost less than a
-pass over the view at 160 rows of it a code. So it does
-for a run longer than a checked run is read row by row (2^23 rows,
-`GAP_ROWS`). Any other probe goes through the general match, a code slot
+first, and passes the others over the rows they find). A set on the slot
+it is sorted by, subjects included, declines where that match's searches,
+over a run whose rows it leaves pending, and its checks of the rows they
+find cost less than the run's test of the rows the set spans: 2,048 rows
+of that test, 64 a code and 3 a row found (`copy_gap_declines`), and only
+where those searches cost less than a pass over the view at 160 rows of
+it a code. The rows found are the predicate's rows an object on
+`index:posg`'s runs sorted by object; else the fewer rows either end code
+of the set holds, a code, which overstates a set whose other codes hold
+far fewer rows than its ends (the run then tests the span where that
+match costs less) and understates one whose other codes hold far more
+(that match then checks the run whole once the rows it finds are dense);
+else, with neither, every row of the run, so the set never declines. A
+set of subjects on a run sorted by another slot it weighs as a run with
+the slot free does. The general match also takes the probe of a run
+longer than a checked run is read row by row (2^23 rows, `GAP_ROWS`).
+Any other probe goes through the general match, a code slot
 taken as its own resolution (no dictionary search). Which of the two
 answers, and the order the general match reads its rows in, depend on the
 store and the probe alone, never on its window, so every window of one

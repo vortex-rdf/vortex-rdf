@@ -309,7 +309,9 @@ async fn a_gap_run_declines_whatever_its_zones_record() {
 /// subjects in `g1` and odd ones in `g2`, and the third's all in `g2`, it
 /// declines its first and last objects against its 24,576 rows, reading
 /// no statistics, and the general match keeps the row a keep of every row
-/// keeps (on file checking both slots at the rows its lookups find).
+/// keeps (on file checking both slots at the rows its lookups find). The
+/// file holds no predicate's counts, so the rows its searches find are
+/// priced by the rows its end objects hold.
 #[tokio::test]
 async fn two_checks_decline_as_one_does() {
     use crate::store::test_hooks::ForcedZones;

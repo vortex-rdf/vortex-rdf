@@ -43,7 +43,8 @@ use crate::zone_stats::zone_set::ZoneSet;
 /// ([`Served::lookup_rows`]): the rows the view covers, once found, or,
 /// while its run's graph check (in memory) or location (on file) is
 /// pending, the run, none of it read: the lookup then checks only the rows
-/// it found ([`Served::rows_in`]).
+/// it found where that costs less than checking the run, else the run whole
+/// ([`Served::rows_in`]).
 pub(in crate::store::query) enum LookupRows {
     Found(ServedSpan),
     Pending(Range<u64>),
