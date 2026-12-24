@@ -43,7 +43,6 @@ impl VortexRdfStore {
     /// expression: its code list is per query, and every distinct expression
     /// would pin new entries in vortex's identity-keyed reader caches; the
     /// test runs on the values read.
-    #[cfg(feature = "file-io")]
     pub(super) async fn keep_file(
         &self,
         base: &FileBase,
@@ -70,7 +69,6 @@ impl VortexRdfStore {
     /// ([`read_sorted_run`](Self::read_sorted_run)), the filter left
     /// pending; the empty view for a selection of no row. `None` where only
     /// a pass answers it ([`passed_file`](Self::passed_file)).
-    #[cfg(feature = "file-io")]
     pub(super) async fn keep_without_pass_file(
         &self,
         base: &FileBase,
@@ -157,7 +155,6 @@ impl VortexRdfStore {
     /// order, the pass stopping at the split that brings them, or every one
     /// for `usize::MAX`. Each keep's column reads no row of a zone its zone
     /// checks settle ([`keep_zone_set`]).
-    #[cfg(feature = "file-io")]
     pub(super) async fn passed_file(
         &self,
         base: &FileBase,
@@ -203,7 +200,6 @@ impl VortexRdfStore {
 
     /// The view of `base`'s rows `narrowed` (of its `row_count`) under
     /// `filter`, exact and unserved: the empty view where none is left.
-    #[cfg(feature = "file-io")]
     fn file_kept(
         &self,
         base: &FileBase,
@@ -224,7 +220,6 @@ impl VortexRdfStore {
     /// search inside its sorted run found
     /// ([`keep_sorted_run_file`](Self::keep_sorted_run_file)), the pending
     /// filter left pending over them.
-    #[cfg(feature = "file-io")]
     fn file_searched(&self, base: &FileBase, narrowed: RowSelection, row_count: usize) -> Self {
         observe!(SortedRunKeep);
         let filter = FileFilter::pending(base.filter.over_selection().cloned());
@@ -236,7 +231,6 @@ impl VortexRdfStore {
     /// a keep after a located one (a few subjects' runs) reads a few rows
     /// where the pass would evaluate every split they touch. `None` declines
     /// to the pass.
-    #[cfg(feature = "file-io")]
     async fn keep_by_points(
         file: &NativeStoreFile,
         filter: Option<&crate::store::scan::file_exprs::PushedFilter>,
@@ -268,7 +262,6 @@ impl VortexRdfStore {
     /// `None` declines to the stream: the file is not sorted by `s`, a chunk
     /// has no probe, or the set is too large to look up code by code (see
     /// [`Question::FileLocate`]).
-    #[cfg(feature = "file-io")]
     async fn keep_located(
         file: &NativeStoreFile,
         selection: &RowSelection,
@@ -312,7 +305,6 @@ impl VortexRdfStore {
     /// `None` declines to the next way the file keeps the view: a set too
     /// large to search code by code, or a column whose chunks have no
     /// probe.
-    #[cfg(feature = "file-io")]
     async fn keep_sorted_run_file(
         file: &NativeStoreFile,
         selection: &RowSelection,
@@ -346,7 +338,6 @@ impl VortexRdfStore {
     /// Whether `column` orders it is for
     /// [`known_sorted_run`](Self::known_sorted_run) and
     /// [`read_sorted_run`](Self::read_sorted_run) to tell.
-    #[cfg(feature = "file-io")]
     fn sorted_run_file(
         file: &NativeStoreFile,
         selection: &RowSelection,
@@ -368,7 +359,6 @@ impl VortexRdfStore {
     /// roles behind it ([`ConstantRun`](crate::store::ConstantRun)), or it
     /// is every row and the footer's bounds hold one value a column. The
     /// keep searches such a run before any other way.
-    #[cfg(feature = "file-io")]
     fn known_sorted_run(
         base: &FileBase,
         selection: &RowSelection,
@@ -400,7 +390,6 @@ impl VortexRdfStore {
     /// pass the search may spare, where before them a run that declines
     /// would pay them for nothing. `None` for an earlier column that varies
     /// or whose chunks have no probe.
-    #[cfg(feature = "file-io")]
     async fn read_sorted_run(
         base: &FileBase,
         selection: &RowSelection,
