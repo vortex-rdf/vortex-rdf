@@ -48,7 +48,11 @@
 //!    each read takes from those rows, a window or capped count only to its
 //!    last row, the kept view a view on the base, in base order; where it
 //!    does not, or the run is too short to move to any rows of the base, the
-//!    pass answers it (5), in the index's order, for every read alike.
+//!    pass answers it (5), in the index's order, for every read alike. A keep
+//!    of the column the run is sorted by (2), kept with the range or after
+//!    it while its move waits, searches first instead, and the pass answers
+//!    the range (5) over the rows that search leaves, the run not moved: the
+//!    move is weighed against the whole run, which the search narrows.
 //! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
 //!    `??og`, whose graph is pinned past both), is listed from its own
 //!    index for a set or range kept of the view's whole run while no keep
@@ -383,6 +387,40 @@ impl VortexRdfStore {
         Ok(Some(
             self.served_moved_rows(&served, keep, 0).await?.is_some(),
         ))
+    }
+
+    /// Whether this served view's subject range `keep` of `column`, kept of
+    /// its whole run, waits behind a keep of `later` the run searches
+    /// ([`served_searches`](Self::served_searches)) rather than ask whether
+    /// its run moves ([`served_range_moves`](Self::served_range_moves)):
+    /// the move is weighed against the whole run, which the search narrows
+    /// first, so the range is passed over the rows the search leaves, as a
+    /// view no move answers passes it. False for a view no plan serves, one
+    /// keeps wait on, another keep, or no later keep the run searches.
+    pub(in crate::store::query) fn served_range_defers(
+        &self,
+        column: QuadColumn,
+        keep: &Keep,
+        later: &[(QuadColumn, Keep)],
+    ) -> bool {
+        column == QuadColumn::S
+            && matches!(keep, Keep::Range(..))
+            && !self.has_pending_keeps()
+            && self.served_lookup_locates(column)
+            && later
+                .iter()
+                .any(|(column, keep)| self.served_searches(*column, keep))
+    }
+
+    /// Whether this served view's run answers the keep of `column` to `keep`
+    /// by searching the column it is sorted by
+    /// ([`KeyRole::Sorted`]): a range, or a set whose searches cost less than
+    /// testing the view's rows ([`Question::ServedSearch`]). False for a view
+    /// no plan serves.
+    pub(in crate::store::query) fn served_searches(&self, column: QuadColumn, keep: &Keep) -> bool {
+        Served::of(&self.quads).is_some_and(|served| {
+            served.keys().role(column) == KeyRole::Sorted && served.may_look_up(column, keep, false)
+        })
     }
 
     /// The base rows, ascending, of the first `reach` rows of this served

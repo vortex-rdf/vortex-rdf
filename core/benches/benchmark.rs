@@ -1279,6 +1279,60 @@ fn view_keep_subject_range_window(bencher: divan::Bencher, at: &RangeStore) {
     });
 }
 
+/// The subject-range store of `at` beside its predicate `name` and the
+/// keeps of [`view_keep_subject_range_and_name`]: [`subject_range_view`]'s
+/// range of 200 subjects and the name `n10100`, which one of them holds.
+fn subject_range_and_name(
+    at: RangeStore,
+) -> (
+    VortexRdfStore,
+    NamedNode,
+    Vec<(QuadColumn, vortex_rdf_core::Keep)>,
+) {
+    let (store, _, range) = subject_range_view(at);
+    let name = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let spelling = format!("<{}>", range_iri("n10100").as_str());
+        dict.encode(&spelling)
+            .await
+            .unwrap()
+            .expect("a name's code")
+    });
+    let keeps = vec![
+        (QuadColumn::S, range),
+        (QuadColumn::O, vortex_rdf_core::Keep::set([name])),
+    ];
+    (store, range_iri("name"), keeps)
+}
+
+/// `LIMIT 10` of the view `(? name ? ?)` kept in one `keep_many` to
+/// [`subject_range_view`]'s 200 subjects and to the name `n10100`, which
+/// one of them holds: `match_pattern`, `keep_many`, `window(0, 10)` and the
+/// window's code columns, run afresh each iteration. By copy the name is
+/// searched in the run, which `index:posg` sorts by it, and the range is
+/// passed over the one row that leaves, its run's move not weighed and none
+/// of the range's 400 rows of the base read: the core test
+/// `the_subject_range_and_name_bench_searches_the_name` holds that path,
+/// which a bench cannot see.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_keep_subject_range_and_name(bencher: divan::Bencher, at: &RangeStore) {
+    let (store, name, keeps) = subject_range_and_name(*at);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&name), None, None)
+                .await
+                .expect("match name")
+                .keep_many(&keeps)
+                .await
+                .expect("keep");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
 /// Nodes of the by-reference tree ([`tree_file`]).
 const TREE_NODES: usize = 20_000;
 

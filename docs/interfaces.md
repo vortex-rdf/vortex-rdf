@@ -391,7 +391,9 @@ cost less than testing the range at the run's rows, decided when `keep`
 is called and alike by each read. Either way the kept view is a view on
 the quad table, in its order, and a `window` or capped count reads the
 range's rows only to its last row; where the run does not move, the view's
-pass tests the range in the index's order.
+pass tests the range in the index's order. A keep on the column the copy
+run is sorted by, kept with the range or after it, searches the run first,
+and the pass tests the range at the rows it leaves, the run not moved.
 
 Bound slots that are no such prefix, a bound slot after a free one
 (`(? p o g)` on `index:posg`, `(s p ? g)` or `(s ? o ?)` on the quad table),
