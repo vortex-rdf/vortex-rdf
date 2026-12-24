@@ -1,7 +1,6 @@
-//! The planner's questions, answered as the rules they replace answered
-//! them: each rule's own cases restated as questions, and every question
-//! checked against a copy of its rule over values at and around each
-//! boundary.
+//! The planner's questions, answered by their rules: each rule's own cases
+//! restated as questions, and every question checked against a copy of its
+//! rule over values at and around each boundary.
 
 use std::ops::Range;
 
@@ -402,18 +401,37 @@ fn memory_search_matches_today() {
     });
 }
 
-/// A set is looked up while it has at most one code per sixteen rows of
-/// the selection, rounded up.
+/// A set is looked up while it has at most one code per 16 rows of the
+/// selection, rounded up, or, if fewer, 64 codes plus one per 24 of the
+/// selection's first 87,382 rows and one per 128 rows past them.
 #[test]
 fn located_sets_are_bounded_by_the_selection() {
     let located = |codes, rows| decide(Question::FileLocate { codes, rows }).is_lookup();
+    assert!(!located(1, 0));
     assert!(located(1, 1));
     assert!(located(1, 16));
     assert!(!located(2, 16));
     assert!(located(2, 17));
-    assert!(located(500_000, 8_000_000));
-    assert!(!located(500_001, 8_000_000));
-    assert!(!located(1, 0));
+    assert!(located(188, 3_000));
+    assert!(!located(189, 3_000));
+    // From 3,072 rows the pass is the cheaper.
+    assert!(located(192, 3_072));
+    assert!(!located(193, 3_072));
+    assert!(located(234, 4_096));
+    assert!(!located(235, 4_096));
+    // A split's rows: 3,640 codes for them.
+    assert!(located(3_704, 87_382));
+    assert!(!located(3_705, 87_382));
+    assert!(!located(3_705, 87_509));
+    assert!(located(3_705, 87_510));
+    assert!(located(5_365, 300_000));
+    assert!(!located(5_366, 300_000));
+    assert!(located(65_521, 8_000_000));
+    assert!(!located(65_522, 8_000_000));
+    assert!(!located(usize::MAX, 8_000_000));
+    // At the most rows, one code per 128 of them, without overflow.
+    assert!(located(usize::MAX / 256, usize::MAX));
+    assert!(!located(usize::MAX / 64, usize::MAX));
 }
 
 /// A keep reads the rows it tests point by point up to 4,096 of them.
@@ -427,8 +445,8 @@ fn point_reads_take_at_most_4096_rows() {
     assert_eq!(decide(Question::FilePoints { selected: 4_097 }), Pick::Pass);
 }
 
-/// Questions 5 and 6 answer as the rules they replace, at every value and
-/// pair of values around each boundary.
+/// Questions 5 and 6 answer as their rules' copies, at every value and pair
+/// of values around each boundary.
 #[test]
 fn file_questions_match_today() {
     let values = values();
@@ -642,7 +660,9 @@ fn values() -> Vec<u64> {
         let power = 1u64 << k;
         values.extend([power - 1, power, power + 1]);
     }
-    for boundary in [3u64, 8, 16, 64, 256, 512, 2_730, 2_731, 4_096, 8_192] {
+    for boundary in [
+        3u64, 8, 16, 64, 256, 512, 2_730, 2_731, 4_096, 8_192, 87_382,
+    ] {
         values.extend([boundary - 1, boundary, boundary + 1]);
     }
     let max = u64::from(u32::MAX);
@@ -691,9 +711,10 @@ fn pairs_then_samples(n: usize, samples: usize, mut check: impl FnMut(&[u64])) {
 }
 
 /// The rules the questions replace, their code as it read before the
-/// planner, to check the planner's answers against. Each rate's
-/// measurements are documented with the planner's own, in `rates.rs`.
-/// When a rule is changed on purpose, change or delete its copy here.
+/// planner or as changed on purpose since, to check the planner's answers
+/// against. Each rate's measurements are documented with the planner's own,
+/// in `rates.rs`. When a rule is changed on purpose, change or delete its
+/// copy here.
 mod today {
     use super::Declined;
 
@@ -798,13 +819,31 @@ mod today {
 
     // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
 
-    /// Selected rows one code of a subject set keep is worth on file.
-    const LOCATED_SET_ROWS_PER_CODE: usize = 16;
+    /// The rows read point by point one code located costs as much as.
+    const POINT_ROWS_PER_CODE: usize = 16;
+
+    /// What a pass costs before its rows, in codes located.
+    const PASS_SETUP_CODES: usize = 64;
+
+    /// The rows of a split.
+    const SPLIT_PASS_ROWS: usize = 87_382;
+
+    /// The rows of a selection's first split one code located costs as much
+    /// as passing over.
+    const SPLIT_ROWS_PER_CODE: usize = 24;
+
+    /// The rows past its first split one code located costs as much as
+    /// passing over.
+    const PARALLEL_ROWS_PER_CODE: usize = 128;
 
     /// Whether a subject set of `codes` codes is looked up code by code over a
     /// selection of `rows` rows.
     pub(crate) fn set_is_located(codes: usize, rows: usize) -> bool {
-        codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
+        let points = rows.div_ceil(POINT_ROWS_PER_CODE);
+        let pass = PASS_SETUP_CODES
+            + rows.min(SPLIT_PASS_ROWS) / SPLIT_ROWS_PER_CODE
+            + rows.saturating_sub(SPLIT_PASS_ROWS) / PARALLEL_ROWS_PER_CODE;
+        codes <= points.min(pass)
     }
 
     /// The most selected rows a keep tests by point reads.
