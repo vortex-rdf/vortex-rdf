@@ -210,7 +210,8 @@ pub(crate) fn for_each_piece<'a>(
 /// another share. What an in-memory read of an id list past the point cap
 /// reads, where one take would decode the column's chunks whole. `None` for
 /// a column not of non-nullable 64-bit codes, which its caller reads its
-/// own way.
+/// own way, and for ids past the column's rows, which its caller's take
+/// reports.
 pub(crate) fn listed_codes(
     column: &ArrayRef,
     probe: &SortedProbe<'_>,
@@ -251,7 +252,11 @@ pub(crate) fn listed_codes(
         }
         Ok(())
     })?;
-    debug_assert_eq!(codes.len(), ids.len(), "every id names a row of the column");
+    if codes.len() != ids.len() {
+        // An id past the column's rows, which no piece holds: the caller's
+        // take reports it, where these codes would come back short.
+        return Ok(None);
+    }
     if probed.len() == codes.len() {
         probe.read_at(&probed, &mut codes);
     } else if !probed.is_empty() {
@@ -545,6 +550,31 @@ mod tests {
             let (codes, reads) = listed(ids);
             assert_eq!(codes, codes_at(ids), "{name}");
             assert_eq!(reads, vec![(ids.len(), decoded)], "{name}");
+        }
+    }
+
+    /// Ids past the column's rows, which no piece holds, are not read: the
+    /// caller's take reports them, where a listed read would come back
+    /// short. A sparse list and a dense one, each ending past the column.
+    #[test]
+    fn listed_codes_decline_ids_past_the_column() {
+        let column = column();
+        let probe = SortedProbe::resolve(&column).expect("the column has a probe");
+        let sparse: Buffer<RowId> = (0..ROWS as RowId)
+            .step_by(101)
+            .chain([ROWS as RowId])
+            .collect();
+        let dense: Buffer<RowId> = (5_500..ROWS as RowId + 3).collect();
+        for (name, ids) in [("sparse", &sparse), ("dense", &dense)] {
+            let rec = Recorder::start();
+            let codes = listed_codes(&column, &probe, ids, 500).unwrap();
+            assert!(
+                codes.is_none(),
+                "{name}: {:?} codes",
+                codes.map(|c| c.len())
+            );
+            let read = |event: &Event| matches!(event, Event::ListedColumnRead { .. });
+            assert_eq!(rec.count_where(read), 0, "{name}");
         }
     }
 
