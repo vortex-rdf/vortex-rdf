@@ -14,7 +14,8 @@
 //!    graph pinned past a free key) filters and no read has narrowed yet
 //!    (its graph check pending in memory, unlocated on file) is searched
 //!    whole, and the term is checked at the rows the searches find alone
-//!    ([`Served::lookup_rows`]): under a bound graph the keep costs what it
+//!    ([`Served::lookup_rows`]), or over the run once where that costs less
+//!    ([`Served::rows_in`]): under a bound graph the keep costs what it
 //!    costs on the union, plus checking the graph of the rows it found.
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
@@ -66,6 +67,8 @@
 //! the index (2) or a location behind no column pinned past the base's
 //! prefix (3) answers, no keep a pass answers before it, stops it once it
 //! has found the rows the read reaches: they are the kept rows' first. A
+//! run whose rows are pending (2) is searched for every code whatever the
+//! read reaches, its runs holding other rows than the view's. A
 //! view's set of at least 128 codes (`WAITING_LOOKUP_MIN_CODES`) kept of
 //! its whole run with no keep waiting before it, searched (2) in a column a
 //! pass reads behind no column pinned past a free one, or located (3)
@@ -235,7 +238,7 @@ impl VortexRdfStore {
         }
         // The rows the lookup searches or locates against: a run whose graph
         // check or location is pending stays so, the lookup checking only
-        // the rows it finds.
+        // the rows it finds where that costs less than checking the run.
         let rows = served.lookup_rows().await?;
         if rows.len() == 0 {
             return Ok(Some((self.empty_view(), true)));
@@ -380,6 +383,7 @@ impl Served<'_> {
             (KeyRole::Sorted, Keep::Set(codes)) => decide(Question::ServedSearch {
                 codes: codes.len(),
                 rows: at_most,
+                pending: self.pending_run().is_some(),
             })
             .is_lookup(),
             (KeyRole::Behind, Keep::Set(codes)) => {
@@ -404,7 +408,8 @@ impl Served<'_> {
     /// ([`SortedColumn::runs`](crate::store::query::keep::SortedColumn::runs)),
     /// then the view's rows inside them ([`Served::rows_in`]): cut from the
     /// rows the view covers, no row id read, or, over a run whose graph
-    /// check or location is pending, checked at those runs alone. Over a
+    /// check or location is pending, checked at those runs alone where that
+    /// costs less than checking the run. Over a
     /// range of the index the runs are the view's rows, so a set's searches
     /// stop once they hold `reach`; runs, kept rows or a pending run may
     /// hold only part of theirs, so every code is searched. `None` declines
@@ -422,6 +427,7 @@ impl Served<'_> {
             && !decide(Question::ServedSearch {
                 codes: codes.len(),
                 rows: rows.len(),
+                pending: matches!(rows, LookupRows::Pending(_)),
             })
             .is_lookup()
         {

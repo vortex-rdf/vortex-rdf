@@ -135,7 +135,8 @@ impl VortexRdfStore {
         // covers: the plan serves a view read row by row or kept (a probe's
         // keeps), the run its sole restriction, the check left pending for
         // its first read or window to run as far as it reaches, and for a
-        // lookup to check only the rows it finds; else the run's ids answer.
+        // lookup to check only the rows it finds where that costs less than
+        // checking the run; else the run's ids answer.
         if matches!(
             &resolved,
             Some(ResolvedRowIds::Lazy(LazyRowIds::Checked(_)))

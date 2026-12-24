@@ -25,6 +25,7 @@ use rates::{
     PROBED_PASS_FIXED_READS, PROJECTED_SEARCHES, SEARCHED_CODE_ROWS, SEARCHED_TEST_ROWS,
     WHOLE_COLUMN_SEARCH_READS,
 };
+use rates::{FOUND_ROW_ROWS_IN_MEMORY, FOUND_ROW_ROWS_ON_FILE, FOUND_RUN_ROWS, PENDING_CODE_ROWS};
 #[cfg(feature = "file-io")]
 use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
 
@@ -74,9 +75,16 @@ pub(crate) enum Declined {
 pub(crate) enum Question {
     /// Whether a set of `codes` codes on the slot a served view's run sorts
     /// is searched in that run rather than tested over its `rows` rows
-    /// (`query/served/keep.rs`). `Lookup` searches, `Pass` passes. Priced by
-    /// [`cheaper_than_pass`] at [`SEARCHED_CODE_ROWS`] a code.
-    ServedSearch { codes: usize, rows: usize },
+    /// (`query/served/keep.rs`), `pending` where no read has found the run's
+    /// rows yet, so the rows each code's search finds are checked too.
+    /// `Lookup` searches, `Pass` passes. Priced by [`cheaper_than_pass`] at
+    /// [`SEARCHED_CODE_ROWS`] a code, and [`PENDING_CODE_ROWS`] more where
+    /// `pending`.
+    ServedSearch {
+        codes: usize,
+        rows: usize,
+        pending: bool,
+    },
     /// Whether a set of `subjects` subjects is located in the subject-sorted
     /// base rather than tested over the view's `rows` rows
     /// (`query/served/keep.rs`, `query/keep/subjects.rs`). `Lookup` locates,
@@ -89,6 +97,19 @@ pub(crate) enum Question {
     /// `Lookup` reads them, `Pass` passes. Priced by [`cheaper_than_pass`]
     /// at [`CHECKED_ROW_ROWS`] a row.
     LocatedRowsRead { located: usize, view_rows: usize },
+    /// Whether a lookup of a served view whose run's rows are pending (its
+    /// graph check in memory, its location on file) checks the `found` rows
+    /// its searches found, in `runs` runs, alone, rather than finding the
+    /// run's rows whole, its `rows` rows checked once and kept for the
+    /// view's later reads, and cutting them (`query/served.rs`): `on_file`
+    /// for a file's view. `Lookup` checks the rows found, `Pass` the run.
+    /// Priced by [`found_rows_cost_less`].
+    FoundRowsCheck {
+        found: u64,
+        runs: usize,
+        rows: u64,
+        on_file: bool,
+    },
     /// Whether a located run of `rows` rows with keeps left to test is
     /// longer than a checked run is read row by row, `gap_rows`
     /// (`query/located/keep.rs`): past them, not at them. `Lookup` declines
@@ -189,6 +210,7 @@ impl Question {
             Self::ServedSearch { .. } => "ServedSearch",
             Self::ServedLocate { .. } => "ServedLocate",
             Self::LocatedRowsRead { .. } => "LocatedRowsRead",
+            Self::FoundRowsCheck { .. } => "FoundRowsCheck",
             Self::RunLength { .. } => "RunLength",
             Self::RunDecline { .. } => "RunDecline",
             Self::MemorySearch { .. } => "MemorySearch",
@@ -208,8 +230,13 @@ impl Question {
 #[inline(always)]
 pub(crate) fn decide(question: Question) -> Pick {
     let lookup = match question {
-        Question::ServedSearch { codes, rows } => {
-            cheaper_than_pass(codes, SEARCHED_CODE_ROWS, rows)
+        Question::ServedSearch {
+            codes,
+            rows,
+            pending,
+        } => {
+            let checked = if pending { PENDING_CODE_ROWS } else { 0 };
+            cheaper_than_pass(codes, SEARCHED_CODE_ROWS + checked, rows)
         }
         Question::ServedLocate { subjects, rows } => {
             cheaper_than_pass(subjects, LOCATED_CODE_ROWS, rows)
@@ -217,6 +244,12 @@ pub(crate) fn decide(question: Question) -> Pick {
         Question::LocatedRowsRead { located, view_rows } => {
             cheaper_than_pass(located, CHECKED_ROW_ROWS, view_rows)
         }
+        Question::FoundRowsCheck {
+            found,
+            runs,
+            rows,
+            on_file,
+        } => found_rows_cost_less(found, runs, rows, on_file),
         Question::RunLength { rows, gap_rows } => rows > gap_rows,
         Question::RunDecline {
             lookups,
@@ -274,6 +307,24 @@ pub(crate) fn decide(question: Question) -> Pick {
 /// does. Each allows 64 lookups plus one per 128 rows.
 fn cheaper_than_pass(lookups: usize, cost: usize, rows: usize) -> bool {
     lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
+}
+
+/// Whether checking the `found` rows a lookup found over a pending run, in
+/// `runs` runs, alone costs less than the run's whole check of its `rows`
+/// rows, in rows of that check: a row found at
+/// [`FOUND_ROW_ROWS_ON_FILE`] on file (`on_file`), where it is read point
+/// by point and the run by range, and [`FOUND_ROW_ROWS_IN_MEMORY`] in
+/// memory, and each run found at [`FOUND_RUN_ROWS`] more.
+fn found_rows_cost_less(found: u64, runs: usize, rows: u64, on_file: bool) -> bool {
+    let per_row = if on_file {
+        FOUND_ROW_ROWS_ON_FILE
+    } else {
+        FOUND_ROW_ROWS_IN_MEMORY
+    };
+    found
+        .saturating_mul(per_row)
+        .saturating_add((runs as u64).saturating_mul(FOUND_RUN_ROWS))
+        < rows
 }
 
 // ── A located run (`query/located/keep.rs`) ─────────────────────────────

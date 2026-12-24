@@ -317,6 +317,11 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   general match; at a gap of 8,000 rows that run tests a range on `s`
 ///   (the copy index's run, sorted by `o`) or on `o` (the reference
 ///   index's);
+/// - a view whose run's rows are pending checks the rows a lookup finds
+///   there alone when, at a row of the run's check each in memory and three
+///   on file and 48 more a run, they cost fewer rows than the run: of
+///   `?p?g`'s 8,000 rows, 40 features' 800 do, and 399 features' 7,980 do
+///   not;
 /// - a view reads a located keep's rows when, at 3 rows each, they cost no
 ///   more than its rows and 8,192 more: the catalog's 4,200 offers cost
 ///   more;
@@ -325,7 +330,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 26] = [
+pub(super) const CASES: [Case; 27] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -483,6 +488,13 @@ pub(super) const CASES: [Case; 26] = [
         O,
         Features(spread(20, 3, 50)),
         30,
+    ),
+    case(
+        "?p?g o-range of 399 features; copy views: checked whole, the rows found costing more",
+        FeaturesInG1,
+        O,
+        FeatureRange(0, 399),
+        3_990,
     ),
     case(
         "?p?g s-set of 6, 3 of them in g1",

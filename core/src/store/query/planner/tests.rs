@@ -11,7 +11,14 @@ use super::{Declined, Pick, Question, RunLookup, decide};
 /// does a location its subjects.
 #[test]
 fn lookups_are_bounded_by_the_pass() {
-    let search = |codes, rows| decide(Question::ServedSearch { codes, rows }).is_lookup();
+    let search = |codes, rows| {
+        decide(Question::ServedSearch {
+            codes,
+            rows,
+            pending: false,
+        })
+        .is_lookup()
+    };
     let locate = |subjects, rows| decide(Question::ServedLocate { subjects, rows }).is_lookup();
     assert!(search(64, 0));
     assert!(!search(65, 0));
@@ -24,6 +31,54 @@ fn lookups_are_bounded_by_the_pass() {
     assert!(locate(8_256, 1 << 20));
     assert!(!locate(8_257, 1 << 20));
     assert!(!locate(usize::MAX, 1 << 20));
+}
+
+/// Over a run whose rows are pending, a search takes up to 51 codes plus
+/// one per 160 rows of the run: each code's search, and the check of the
+/// rows it finds.
+#[test]
+fn pending_searches_pay_their_checks() {
+    let search = |codes, rows| {
+        decide(Question::ServedSearch {
+            codes,
+            rows,
+            pending: true,
+        })
+        .is_lookup()
+    };
+    assert!(search(51, 0));
+    assert!(!search(52, 0));
+    assert!(search(52, 128));
+    assert!(search(1_378, 212_342));
+    assert!(!search(1_379, 212_342));
+    assert!(!search(usize::MAX, 1 << 20));
+}
+
+/// A lookup over a pending run checks the rows it found alone while, at a
+/// row of the run's whole check each in memory and three on file, and 48
+/// more a run, they cost fewer rows than the run: else the run is checked
+/// whole.
+#[test]
+fn found_rows_are_bounded_by_the_run() {
+    let alone = |found, runs, rows, on_file| {
+        decide(Question::FoundRowsCheck {
+            found,
+            runs,
+            rows,
+            on_file,
+        })
+        .is_lookup()
+    };
+    assert!(alone(800, 1, 8_000, false));
+    assert!(alone(7_951, 1, 8_000, false));
+    assert!(!alone(7_952, 1, 8_000, false));
+    assert!(!alone(7_980, 1, 8_000, false));
+    assert!(alone(2_650, 1, 8_000, true));
+    assert!(!alone(2_651, 1, 8_000, true));
+    assert!(alone(100, 10, 781, true));
+    assert!(!alone(100, 10, 780, true));
+    assert!(!alone(0, 0, 0, false));
+    assert!(!alone(u64::MAX, usize::MAX, u64::MAX, true));
 }
 
 /// A graph-bound location reads its subjects' rows in every graph up to
@@ -116,7 +171,11 @@ fn forced_lookup_rows_price_only_the_run_test() {
     };
     assert_eq!(decide(decline), Pick::Lookup);
     assert_eq!(
-        decide(Question::ServedSearch { codes: 65, rows: 0 }),
+        decide(Question::ServedSearch {
+            codes: 65,
+            rows: 0,
+            pending: false,
+        }),
         Pick::Pass
     );
     let copy = Question::RunDecline {
@@ -137,7 +196,11 @@ fn served_and_run_questions_match_today() {
     for &a in &values {
         for &b in &values {
             let (n, r) = (wide(a), wide(b));
-            let search = decide(Question::ServedSearch { codes: n, rows: r });
+            let search = decide(Question::ServedSearch {
+                codes: n,
+                rows: r,
+                pending: false,
+            });
             assert_eq!(
                 search.is_lookup(),
                 today::cheaper_than_pass(n, today::SEARCHED_CODE_ROWS, r),

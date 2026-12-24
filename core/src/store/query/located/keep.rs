@@ -313,7 +313,8 @@ impl LocatedRun {
     /// match serves, only while it looks them up rather than pass over the
     /// `view_rows` rows of its view, the run's positions before its keeps:
     /// on a gap run the most it may hold, as the general match weighs its
-    /// lookups, which check the graph only at the rows they find. Any other
+    /// lookups, which check the graph only at the rows they find where that
+    /// costs less than checking the run. Any other
     /// keep it tests at every row, as the run does. It is asked before any
     /// set is listed ([`keep`](Self::keep)), so never of a listed run.
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, view_rows: u64) -> bool {

@@ -48,7 +48,7 @@ pub(crate) enum IdsNeed {
     /// located in the base ([`located_keep`](VortexRdfStore::located_keep))
     /// whatever the read takes of what it keeps, and a run its graph check
     /// narrowed served as `Rows`' is, so that a lookup of its keeps checks
-    /// only the rows it finds.
+    /// only the rows it finds where that costs less than checking the run.
     Kept,
 }
 

@@ -37,6 +37,41 @@ pub(super) const LOCATED_CODE_ROWS: usize = 128;
 /// and 0.3 to 0.6 in memory.
 pub(super) const CHECKED_ROW_ROWS: usize = 3;
 
+// ── A served view's pending run (`query/served.rs`) ─────────────────────
+
+/// What a row a lookup found over a pending run costs checked alone, in
+/// rows of the run's whole check, in memory: the graph compared over each
+/// run found as over the whole run. Over ranges finding 10 to 99% of
+/// BSBM-10K's `index:posg` run of `bsbm:productFeature` (212,342 rows)
+/// under one of four graphs, a row found cost 0.85 to 1.0 rows of the whole
+/// check.
+pub(super) const FOUND_ROW_ROWS_IN_MEMORY: u64 = 1;
+
+/// What a row a lookup found over a pending run costs checked alone, in
+/// rows of the run's location, on file: the residual columns read at each
+/// row found, point by point, where the location reads the run's rows by
+/// range. Over ranges finding 6 to 99% of that run, a row found cost 2.5 to
+/// 4.7 rows of the location, the two costing alike at about 63,000 rows
+/// found (30%).
+pub(super) const FOUND_ROW_ROWS_ON_FILE: u64 = 3;
+
+/// What a run a lookup found over a pending run costs checked alone, beside
+/// its rows, in rows of the run's whole check or location: a compare set up
+/// over it in memory, its reads on file. Over sets of 1,024 and 1,722 codes
+/// spread over that run (a run each), a run cost about 46 rows on file and
+/// 54 to 65 in memory.
+pub(super) const FOUND_RUN_ROWS: u64 = 48;
+
+/// What one code of a set costs beyond its search ([`SEARCHED_CODE_ROWS`])
+/// over a run whose rows are pending, in rows of the pass: the check of the
+/// rows its search finds (the graph compared in memory, the residual
+/// columns read on file), where a pass finds the run's rows once. On that
+/// run under one of four graphs (20 rows a code), a set's searches and
+/// checks cost as much as the pass at 1,350 to 1,650 codes spread over it,
+/// counted, windowed or read whole, in memory and on file, where the
+/// searches alone would have at 1,722: 160 rows a code.
+pub(super) const PENDING_CODE_ROWS: usize = 32;
+
 // ── A located run (`query/located/keep.rs`) ─────────────────────────────
 
 /// What the general match's search of a keep costs, in rows of a located
