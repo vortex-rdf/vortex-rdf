@@ -1,6 +1,7 @@
-//! The rates the keep planner prices its questions at, each in rows of the
-//! pass or test its lookup is weighed against. Each comes from its own
-//! measurement, so the rates are not interchangeable.
+//! The rates the keep planner prices its questions at, and the sizes where
+//! they change, each in the unit its name gives: most in rows of the pass or
+//! test its lookup is weighed against. Each comes from its own measurement,
+//! so the rates are not interchangeable.
 
 // ── A served view (`query/served/keep.rs`) ──────────────────────────────
 
@@ -166,13 +167,53 @@ pub(super) const WHOLE_COLUMN_SEARCH_READS: usize = 8;
 
 // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
 
-/// The selected rows one code of a subject set keep is worth when choosing
-/// between looking the set up and streaming the column: a lookup costs two
-/// binary searches over the mapped chunk metadata per code, whatever the
-/// selection, the stream a little per selected row plus a fixed scan, and the
-/// two meet near this many rows per code.
+/// The rows read point by point one code of a subject set located costs as
+/// much as: locating a code is two binary searches over the mapped chunk
+/// metadata, whatever the selection, and a point read costs a little a row.
+/// Point reads are what a declined location leaves on a selection of at
+/// most [`POINT_KEEP_MAX_ROWS`] rows sparse in its splits. Over windows of
+/// 10 to 300 rows on the seven stores at [`PASS_SETUP_CODES`], kept to sets
+/// of 2 to 256 codes, the 616 reads priced so (counts and whole reads) took
+/// 1.7% longer in all than the faster choice in each.
 #[cfg(feature = "file-io")]
-pub(super) const LOCATED_SET_ROWS_PER_CODE: usize = 16;
+pub(super) const POINT_ROWS_PER_CODE: usize = 16;
+
+/// What a pass costs before its rows, in codes located: setting up the read
+/// of the splits a selection touches. A pass is what a declined location
+/// leaves on a selection too large or too dense for point reads. With
+/// [`SPLIT_ROWS_PER_CODE`] and [`PARALLEL_ROWS_PER_CODE`], fitted together
+/// to 945 reads on seven stores of 300,000 to 4.6 M rows: BSBM-10K, a
+/// BSBM-shaped base, a store of 1 M subjects, generated stores of hubs and
+/// of wide subjects, and one of six rows a subject, by copy and by
+/// reference. The reads were counts, windows of 10 rows and whole reads of
+/// selections holding 1% to all of a store's subjects, kept to sets of 4
+/// codes to all of them; priced so, they took 3.9% longer in all than the
+/// faster choice in each. There a located code cost about 200 ns, and the
+/// cheapest pass 14 µs, over 2,200 rows of the store of hubs.
+#[cfg(feature = "file-io")]
+pub(super) const PASS_SETUP_CODES: usize = 64;
+
+/// The rows of a split, as those stores' files split: the scan cuts the
+/// writer's leaves of 262,144 rows into three even splits, each at most its
+/// ideal 100,000 rows. A pass over a range of at most this many rows reads
+/// one split, on one worker. Past it, the splits read in parallel
+/// ([`PARALLEL_ROWS_PER_CODE`]). An id list's rows may lie in several
+/// splits, so they read in parallel sooner than this prices.
+#[cfg(feature = "file-io")]
+pub(super) const SPLIT_PASS_ROWS: usize = 87_382;
+
+/// The rows of a selection's first [`SPLIT_PASS_ROWS`] whose pass costs as
+/// much as locating one code. On those stores a pass within one split cost
+/// 2.4 to 16 ns a row in all, its setup included.
+#[cfg(feature = "file-io")]
+pub(super) const SPLIT_ROWS_PER_CODE: usize = 24;
+
+/// The rows past a selection's first [`SPLIT_PASS_ROWS`] whose pass costs
+/// as much as locating one code. Their splits read on the runtime's
+/// workers, four where measured; a pass over many splits cost 0.1 to 1.8 ns
+/// a row in all.
+#[cfg(feature = "file-io")]
+pub(super) const PARALLEL_ROWS_PER_CODE: usize = 128;
 
 /// The most selected rows a keep tests by point reads at the rows rather
 /// than a pass over the splits holding them
