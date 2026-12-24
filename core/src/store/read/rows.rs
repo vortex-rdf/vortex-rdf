@@ -93,7 +93,11 @@ pub(in crate::store) fn gather_column(prim: &PrimitiveArray, ids: &[RowId]) -> B
     gather(prim, ids)
 }
 
-/// The codes of `prim` at `ids`, in the order of `ids`.
+/// The codes of `prim` at `ids`, in the order of `ids`. Always inlined,
+/// however the crate's codegen units fall: called out of line, as one build
+/// left it, each four-column gather ([`gather_codes`]) costs 69 more
+/// instructions, 1.2 % of a served in-memory read of small chunks.
+#[inline(always)]
 fn gather(prim: &PrimitiveArray, ids: &[RowId]) -> Buffer<TermCode> {
     let slice = prim.as_slice::<TermCode>();
     Buffer::from_iter(ids.iter().map(|&i| slice[i as usize]))
