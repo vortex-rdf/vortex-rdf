@@ -1327,6 +1327,51 @@ fn view_keep_range_listed_count(bencher: divan::Bencher, residency: &DictResiden
     });
 }
 
+/// `COUNT` of the by-reference view `(? sub ?)` kept on the predicate to
+/// `{sub, type}`, which holds the code the pattern binds: `match_pattern`,
+/// `keep` and `size`, run afresh each iteration, the keep settled by that
+/// code when called and the count taking the run's width, none of its
+/// 19,999 ids read. A bench cannot see the path it times: the core test
+/// `a_keep_holding_the_bound_code_keeps_the_view` holds that such a keep
+/// is settled.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn view_keep_bound_count(bencher: divan::Bencher, residency: &DictResidency) {
+    use vortex_rdf_core::Keep;
+    let store = rt().block_on(residency.open(&tree_file()));
+    let sub = tree_iri("sub");
+    let keep = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let mut codes = Vec::new();
+        for name in ["sub", "type"] {
+            let spelling = format!("<{}>", tree_iri(name).as_str());
+            let code = dict.encode(&spelling).await.unwrap();
+            codes.push(code.expect("a tree predicate's code"));
+        }
+        let keep = Keep::set(codes);
+        let kept = store
+            .match_pattern(None, Some(&sub), None, None)
+            .await
+            .expect("match sub")
+            .keep(QuadColumn::P, &keep)
+            .await
+            .expect("keep");
+        assert_eq!(kept.size().await.unwrap(), 19_999, "the tree's parents");
+        keep
+    });
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&sub), None, None)
+                .await
+                .expect("match sub")
+                .keep(QuadColumn::P, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
 /// The rows of the set keep a reference run lists ([`listed_keep_probe`])
 /// through the general match: `run_probe`, whose view leaves the keep
 /// waiting with none of the run's 19,999 ids read, and the view's code
