@@ -2129,7 +2129,7 @@ switches to a listing the keep passed up.
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs) |
 | `empty_view` | [`core/src/store/mod.rs`](../core/src/store/mod.rs) |
 | `size`, `size_capped`, `exists`, `selection_count` | [`core/src/store/read/count.rs`](../core/src/store/read/count.rs) |
-| `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
+| `Probe` (with `Probe::parse`, `Probe::from_slots`), `count_many`, `default_lookahead`, `run_probe`, `count_probe` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
 | `DictReader`, `DictSnapshot`, `prefix_range`, tolerant `encode` | [`core/src/store/layouts/dictionary/handles.rs`](../core/src/store/layouts/dictionary/handles.rs), [`term_dict.rs`](../core/src/store/layouts/dictionary/term_dict.rs) |
 | `TermPredicate`, `Verdict`, `KindRanges`, the verdict rules, the regex subset | [`core/src/store/layouts/dictionary/predicates/mod.rs`](../core/src/store/layouts/dictionary/predicates/mod.rs), [`numeric.rs`](../core/src/store/layouts/dictionary/predicates/numeric.rs), [`literal.rs`](../core/src/store/layouts/dictionary/predicates/literal.rs), [`text.rs`](../core/src/store/layouts/dictionary/predicates/text.rs), [`regex_filter/mod.rs`](../core/src/store/layouts/dictionary/predicates/regex_filter/mod.rs) |
 | The RDF/XSD datatype IRIs the predicates and the TypedObject layout share | [`core/src/common/vocab.rs`](../core/src/common/vocab.rs) |
