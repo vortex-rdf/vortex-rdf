@@ -41,7 +41,7 @@ pub(super) struct LocatedRun {
     /// positions' zones leave a keep unclassed
     /// ([`window_of_matches`](Self::window_of_matches)).
     pub(super) keeps: Vec<RunKeep>,
-    /// A set among the keeps left to test that a window may still list
+    /// A set or range left to test that a window may still list
     /// ([`relisted`](Self::relisted)), passed up for the rows the window
     /// was estimated to reach.
     pub(super) relisting: Option<Box<Relisting>>,
@@ -71,7 +71,7 @@ pub(super) enum RunTable {
         quads: Columns,
         table: StoreTable,
     },
-    /// The quad-table rows a set keep's codes list in that slot's own index
+    /// The quad-table rows a set or range keep lists in that slot's own index
     /// (`located/listed.rs`): `ids` lists them, ascending, one a position,
     /// and the quad table's columns (`quads`) read them, as a reference
     /// run's are read at its `rid`s.

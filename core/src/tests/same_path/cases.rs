@@ -306,7 +306,21 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   they list, at 2 each, cost fewer than the rows a count tests: of
 ///   `?p??`'s reference run of 8,000 rows, 76 features (1,520 rows) do, 77
 ///   (1,540 rows) do not, unless listing is free; of the catalog's 4,200
-///   rows, 3 offers do, 2,100 do not;
+///   rows, 3 offers do, 2,100 do not; a range lists from a reference index
+///   as its slice, two searches and the rows between them: of `?p??`'s run,
+///   196 features (3,920 rows) do for a count, 197 (3,940 rows) do not; of
+///   `?p?g`'s run of 8,000 rows, 100 features (2,000 rows) do for a count,
+///   not for a window, whose test reads at least its first block of 4,096
+///   rows, and 200 features (4,000 rows) do not;
+/// - a window that passes up a listing a read of every row would take
+///   searches it again once its test has read more rows than the searches
+///   cost, unless it found a range's slice, which it keeps, and lists it
+///   once it has read more than the whole listing costs: with the codes at
+///   1 row each and the rows they list at 3, a window's chunks of 25 rows
+///   search the 76 features it passed up after 16 searches again at 100
+///   rows, but fill before the 4,636 rows their 1,520 rows' listing costs;
+///   the slice of a range of 100 features they do not search again, and
+///   fill before the 4,128 rows its 2,000 rows' listing costs;
 /// - in memory, a set searched in the subject-sorted base pays when its
 ///   searches, 14 probe reads a code, cost fewer than a pending compare's
 ///   read of its 16,200 rows (1,012 reads): 72 subjects do, 73 do not;
@@ -316,7 +330,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   of 8,000 rows, its graph checked row by row, leaves the probe to the
 ///   general match; at a gap of 8,000 rows that run tests a range on `s`
 ///   (the copy index's run, sorted by `o`) or on `o` (the reference
-///   index's);
+///   index's, whose slice costs more);
 /// - a view reads a located keep's rows when, at 3 rows each, they cost no
 ///   more than its rows and 8,192 more: the catalog's 4,200 offers cost
 ///   more;
@@ -325,7 +339,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 26] = [
+pub(super) const CASES: [Case; 30] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -395,6 +409,28 @@ pub(super) const CASES: [Case; 26] = [
         1_540,
     )
     .listing_rows((0, 0)),
+    case(
+        "?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks",
+        Shape::Features,
+        O,
+        Features(spread(0, 76, 5)),
+        1_520,
+    )
+    .listing_rows((1, 3)),
+    case(
+        "?p?? o-range of 196 features; reference: listed as its slice",
+        Shape::Features,
+        O,
+        FeatureRange(0, 196),
+        3_920,
+    ),
+    case(
+        "?p?? o-range of 197 features; reference: tested, its slice costs more",
+        Shape::Features,
+        O,
+        FeatureRange(0, 197),
+        3_940,
+    ),
     // `?po?`: the copy index's run is sorted by `s`; a reference index's is
     // in base order, its other bound slot checked row by row.
     case(
@@ -465,18 +501,25 @@ pub(super) const CASES: [Case; 26] = [
         "?p?g o-range at a gap of 8,000 rows; reference: its run tests it",
         FeaturesInG1,
         O,
-        FeatureRange(20, 60),
-        400,
+        FeatureRange(0, 200),
+        2_000,
     )
     .gap_rows(8_000),
     case(
         "?p?g o-range at a gap of 7,999 rows; reference: its run declines it",
         FeaturesInG1,
         O,
-        FeatureRange(20, 60),
-        400,
+        FeatureRange(0, 200),
+        2_000,
     )
     .gap_rows(7_999),
+    case(
+        "?p?g o-range of 100 features; reference: listed for a count, its slice searched once",
+        FeaturesInG1,
+        O,
+        FeatureRange(0, 100),
+        1_000,
+    ),
     case(
         "?p?g o-set of 3",
         FeaturesInG1,
