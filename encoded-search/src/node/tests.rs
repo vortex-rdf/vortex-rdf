@@ -46,7 +46,7 @@ fn quotients_past_the_index_width_clamp_to_len() {
 
 /// A patch probe searches its indices only for a position between its
 /// first and last patched ones: no patch sits outside them, which a
-/// compare finds. A full leaf's run ends, as Vortex 0.97 writes them,
+/// compare finds. A full leaf's run ends, as Vortex 0.99 writes them,
 /// carry their last end as the only patch, so every run search reads
 /// positions outside the range.
 #[test]

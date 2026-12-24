@@ -875,7 +875,7 @@ nothing.
 with its rows (`vortexrdf.value_counts`, at most 16 per zone:
 [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)). The
 store registers a falsifier of `g = c` over them,
-[`ValueCountsFalsifier`](../core/src/zone_stats/rules.rs#L25), which Vortex's
+[`ValueCountsFalsifier`](../core/src/zone_stats/rules.rs#L26), which Vortex's
 pruning applies beside the bounds. A zone whose bounds contain `c` but whose
 recorded graphs don't is excluded too. So graphs spread across the zones (many
 graphs, each zone holding a few, their codes interleaved) prune as well as
@@ -1592,7 +1592,7 @@ row. A search's limit below, and a location's, is about the set size at
 which the two were measured to cost the same (over runs of 31,776 and
 212,342 rows, a location's graph reads over graph-bound views of 20,096 and
 200,096), in memory and on file
-([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L357)).
+([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L360)).
 
 Before any of the ways below, served or not, the keep asks for its
 column's bounds: the **view's own** where they are free to know, the code a
@@ -1635,8 +1635,8 @@ Any other view is narrowed in the first way that applies:
 | memory | `s` of a base sorted by it, over an id list (a predicate-bound match's rows, say) | binary search over the whole sorted column by its encoding, a set's searches priced at 8 probe reads a code against the pass below, counted by its rows alone, the admitted runs then intersected with the ids: no selected row is read |
 | memory | a set or range on `p` or `o` that no row above answers, on a store with a copy whose key leads with the slot or with the slot's reference index | listed from that index ([§15.5](#155-a-set-or-range-listed-from-its-slots-own-index)): each code's run cut to the view's first to last row, or a range's one slice where its codes cost more, the runs merged by row id and intersected with the view's rows, where its codes and the rows they list cost no more than the pass below; a compare left pending stays pending over them ([`listed_keep`](../core/src/store/query/keep/listed.rs#L28)) |
 | memory | anything else | one pass over the selected rows of the column, run when a read of the view needs it (below), its zones classed first over a selection wider than a zone (8,192 rows), as the residual compare classes them ([§6.3](#63-residual-column-filtering)): the rows of a zone whose bounds, or recorded graphs, hold none of the keep's codes are skipped, those of a zone holding only its codes taken untested, and the rest passed: a run of rows (every row, or a range) a run of mixed zones at a time, so none of its rows is listed to be tested, an id list at once; the kept rows merged in base order ([`keep_by_zones`](../core/src/store/query/keep/zones.rs#L248)); with zones off the bounds alone skip zones and none is taken. The column is read in place from its canonical primitive when one is materialized; else a piece at a time (at most 65,536 rows of one chunk, a shared wrapper's source decoded, never its cache filled), a piece with more than 16 selected rows, at least one per 16 rows from its first to its last (per 8 in a run-end piece or a window of one), decoded and compared, any other's selected rows read through the cached probe in one batched read, as is a selection of at most `SCATTERED_POINT_READ_MAX_ROWS` (256) rows whole; a set tests a bitmap over its span when dense (the span within 8 bits per member, or within 256 codes per selected row up to 2^23 codes), a binary search when sparse |
-| file | `s` of a file sorted by it: a range, or a set of at most one code per 16 selected rows | located: the admitted rows are runs of the sorted column, found by binary search over its chunks' last values and then in a chunk through its probe, and intersected with the selection — no column is read, and a pending filter stays pending |
-| file | the selection is a run of a file sorted by `(s, p, o, g)` that `column` orders, as in memory, every earlier column known constant over it with no read: the run lies inside the rows a match located for a bound subject and the roles behind it that it narrowed the run by (`<hub> ? ?` kept on `p`, `<hub> <hp3> ?` on `o`), or it is every row and the footer's bounds hold one value a column: a range, or a set of at most one code per 16 rows of the run | searched: one bounded search per code inside the run through the column's chunk probes, which fetch only the leaves the searches cross (two lower bounds for a range), the runs intersected with the selection — no other column is read, and a pending filter stays pending ([`keep_sorted_run_file`](../core/src/store/query/keep/file.rs#L316)) |
+| file | `s` of a file sorted by it: a range, or a set of at most one code per 16 selected rows or, if fewer, 64 codes plus one per 24 of the first 87,382 selected rows and one per 128 past them | located: the admitted rows are runs of the sorted column, found by binary search over its chunks' last values and then in a chunk through its probe, and intersected with the selection — no column is read, and a pending filter stays pending |
+| file | the selection is a run of a file sorted by `(s, p, o, g)` that `column` orders, as in memory, every earlier column known constant over it with no read: the run lies inside the rows a match located for a bound subject and the roles behind it that it narrowed the run by (`<hub> ? ?` kept on `p`, `<hub> <hp3> ?` on `o`), or it is every row and the footer's bounds hold one value a column: a range, or a set of at most one code per 16 rows of the run or, if fewer, 64 codes plus one per 24 of its first 87,382 rows and one per 128 past them | searched: one bounded search per code inside the run through the column's chunk probes, which fetch only the leaves the searches cross (two lower bounds for a range), the runs intersected with the selection — no other column is read, and a pending filter stays pending ([`keep_sorted_run_file`](../core/src/store/query/keep/file.rs#L316)) |
 | file | a selection of at most `POINT_KEEP_MAX_ROWS` (4,096) rows, at most one per `POINT_READ_ROWS` (256) rows of the splits holding them, as a keep after a located one leaves | point reads: a pending filter is checked at the rows first, as stage 5 checks it ([§7.3](#73-what-ends-up-on-the-view)), then the column is read at the rows that pass through its chunk probes and each tested ([`kept_point_ids`](../core/src/store/scan/file_reads.rs#L286)): no split is spawned, masked or decoded. A filter point reads cannot test, or a column without chunk probes, declines to the pass below |
 | file | a set or range on `p` or `o` that no row above answers | listed as in memory (above), a pending filter left pending over the rows listed |
 | file | a run of a file sorted by `(s, p, o, g)` as the search above takes, but an earlier column not known constant over it (the predicate of `<catalog> ? ?` kept on `o`) | searched as above once the column's first and last rows, read through its chunk probes, show it constant: two reads a column, made only where a pass is all that is left, so a keep the point reads or the listing above answer (`<hub> ? ?` kept on `o` with an index, the hub's predicates varying) reads none of them |
@@ -2064,7 +2064,7 @@ so far:
 - a located run's (`Listing`), against the run's test of the kept slot at
   every row, or as far as a window's last row: its codes (a slice's two
   searches) at 64 rows of the test each and the rows they list at 2 each
-  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L558)). A window
+  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L572)). A window
   the estimate leaves to the test lists the rest of the run once the test
   has cost as much (`Relisting`). A probe's keeps ask it, and a
   by-reference view's waiting keeps, which run on the pattern's run;
@@ -2072,7 +2072,7 @@ so far:
   slice's two searches) at 256 rows each and the rows they list at 12 each,
   against its rows and the pass's fixed cost, 8,192 rows for a served view's
   pass and 2,048 for any other's
-  ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L610)).
+  ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L624)).
   Measured over views of 200,000 and 2,000,000 rows (a store's every row,
   a subject's, a graph's, and served; built in memory, on file and read
   into memory from file) kept to 1 to 4,096 codes listing 1 to 64 rows

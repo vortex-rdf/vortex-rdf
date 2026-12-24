@@ -1,8 +1,9 @@
 //! On file, a keep on the column that orders a run of the `(s, p, o, g)`
 //! sorted base — every earlier column constant over the run, as a
 //! subject-bound match leaves — is a binary search inside the run, as in
-//! memory: a range always, a set of at most one code per 16 rows of the run.
-//! Every keep equals brute force over the view's rows.
+//! memory: a range always, a set of at most one code per 16 rows of the run
+//! or, if fewer, 64 codes plus one per 24 of its first 87,382 rows and one
+//! per 128 past them. Every keep equals brute force over the view's rows.
 
 use super::narrowing::brute_keep;
 use super::*;

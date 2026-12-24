@@ -30,7 +30,10 @@ use rates::{
 };
 use rates::{FOUND_ROW_ROWS_IN_MEMORY, FOUND_ROW_ROWS_ON_FILE, FOUND_RUN_ROWS, PENDING_CODE_ROWS};
 #[cfg(feature = "file-io")]
-use rates::{LOCATED_SET_ROWS_PER_CODE, POINT_KEEP_MAX_ROWS};
+use rates::{
+    PARALLEL_ROWS_PER_CODE, PASS_SETUP_CODES, POINT_KEEP_MAX_ROWS, POINT_ROWS_PER_CODE,
+    SPLIT_PASS_ROWS, SPLIT_ROWS_PER_CODE,
+};
 
 /// What [`decide`] picks for a [`Question`]: the side its rule prices as
 /// the lookup, or the pass that lookup is weighed against. Each question
@@ -507,15 +510,26 @@ fn searches_cost_less(
 // ── On file (`query/keep/file.rs`) ──────────────────────────────────────
 
 /// Whether a set of `codes` codes on the subject column is looked up code by
-/// code over a selection of `rows` rows rather than streamed, or a set on the
-/// column that orders a file run of `rows` rows is searched in the run
-/// rather than read point by point or passed: while it has at most one code
-/// per [`LOCATED_SET_ROWS_PER_CODE`] rows, rounded up, so at least one code
-/// over any non-empty selection. Either costs a bounded search through the
-/// column's chunk probes a code.
+/// code over a selection of `rows` rows rather than declined: while it has
+/// no more codes than the cheaper of the keeps a decline leaves is worth in
+/// codes located. Point reads are worth one per [`POINT_ROWS_PER_CODE`] rows;
+/// a pass [`PASS_SETUP_CODES`], one per [`SPLIT_ROWS_PER_CODE`] of the first
+/// [`SPLIT_PASS_ROWS`] rows and one per [`PARALLEL_ROWS_PER_CODE`] past them.
+/// Point reads are the cheaper below 3,072 rows, within their reach
+/// ([`POINT_KEEP_MAX_ROWS`]). A selection that small but dense in its splits
+/// is passed rather than read point by point, so fewer of its codes are
+/// located than its pass would pay for.
+///
+/// A set on the column that orders a file run of `rows` rows is searched in
+/// the run, rather than declined, on the same terms
+/// ([`Question::FileSearch`]).
 #[cfg(feature = "file-io")]
 fn set_is_located(codes: usize, rows: usize) -> bool {
-    codes <= rows.div_ceil(LOCATED_SET_ROWS_PER_CODE)
+    let points = rows.div_ceil(POINT_ROWS_PER_CODE);
+    let pass = PASS_SETUP_CODES
+        + rows.min(SPLIT_PASS_ROWS) / SPLIT_ROWS_PER_CODE
+        + rows.saturating_sub(SPLIT_PASS_ROWS) / PARALLEL_ROWS_PER_CODE;
+    codes <= points.min(pass)
 }
 
 // ── A reference run's set or range, listed (`query/located/listed.rs`) ──

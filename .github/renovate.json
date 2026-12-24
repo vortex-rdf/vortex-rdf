@@ -28,6 +28,14 @@
       "platformAutomerge": true
     },
     {
+      "description": "The Vortex crates release together and share types: one update for all of them",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["vortex", "vortex-*", "!vortex-rdf-*"],
+      "groupName": "vortex",
+      "groupSlug": "vortex",
+      "automerge": false
+    },
+    {
       "description": "Group and automerge npm non-major dependencies",
       "matchManagers": ["npm"],
       "matchUpdateTypes": ["minor", "patch"],

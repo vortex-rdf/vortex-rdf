@@ -66,7 +66,7 @@ fn counts_and_finds_unpack_as_reads_do() {
     }
 }
 
-/// The shape Vortex 0.97 writes for a full leaf's run ends: ascending
+/// The shape Vortex 0.99 writes for a full leaf's run ends: ascending
 /// values bit-packed at the width of all but the last, which is one bit
 /// wider and rides as the only patch, its value a constant as Vortex
 /// stores constant patch values. Reads before the last position, and a

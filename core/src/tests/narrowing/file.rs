@@ -914,7 +914,7 @@ async fn s_keeps_match_brute_force(store: &VortexRdfStore, views: &[(&str, Vorte
             Keep::set([lo + 5, lo + 40_000, lo + 80_001, lo + 159_999]),
             true,
         ),
-        ("2,000", Keep::set((lo..hi).step_by(80)), true),
+        ("500", Keep::set((lo..hi).step_by(320)), true),
         ("20,000", Keep::set((lo..hi).step_by(8)), false),
     ];
     for (tag, view) in &views {
