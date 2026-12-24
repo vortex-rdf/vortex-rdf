@@ -9,10 +9,13 @@ mod node;
 mod owned;
 mod resolve;
 mod runend;
+mod runs;
 mod search;
 mod words;
 
 pub use owned::OwnedSortedProbe;
+use runs::RunRead;
+pub use runs::{RunReads, WHOLE_RUN_MIN_ROWS};
 
 #[cfg(feature = "layout")]
 mod layout;
@@ -272,6 +275,33 @@ impl<'a> SortedProbe<'a> {
                 self.read_into(indices[i], &mut out[i..i + run]);
             }
             i += run;
+        }
+    }
+
+    /// The exact values at the rows of `runs`, in order, into `out` (one a
+    /// row), as `runs` plans them: each run of at least
+    /// [`WHOLE_RUN_MIN_ROWS`] rows read whole ([`Self::read_into`]), and each
+    /// stretch of shorter runs at its listed rows in one batched read
+    /// ([`Self::read_at`]), which unpacks a FastLanes chunk once for every
+    /// run of the stretch inside it. Needs no sort order.
+    ///
+    /// # Panics
+    /// Panics if a run's rows reach past `self.len()`, or `out` is not as
+    /// long as the runs' rows.
+    pub fn read_runs(&self, runs: &RunReads, out: &mut [u64]) {
+        assert_eq!(out.len(), runs.len(), "one value per row");
+        let mut at = 0;
+        for read in runs.reads() {
+            match read {
+                RunRead::Whole(run) => {
+                    self.read_into(run.start, &mut out[at..at + run.len()]);
+                    at += run.len();
+                }
+                RunRead::Listed(rows) => {
+                    self.read_at(rows, &mut out[at..at + rows.len()]);
+                    at += rows.len();
+                }
+            }
         }
     }
 

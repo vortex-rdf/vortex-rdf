@@ -158,11 +158,16 @@ pub(crate) enum Event {
     /// component's probes, as a file view's are: rows at positions (kept
     /// rows), or a run a point read takes, this many rows.
     ServedComponentPoints(usize),
-    /// A served view's rows that lie in runs of its index read run by run,
-    /// each run whole through the probes (in memory, the component's; on
-    /// file, those of the child's leaves the run spans), not row by row at
-    /// their positions: this many runs, holding this many rows, in one read
-    /// of the view's rows or one piece of a keep's pass over them.
+    /// A served view's runs of its index that a read hands its probes
+    /// holding at least [`WHOLE_RUN_MIN_ROWS`](vortex_rdf_encoded_search::WHOLE_RUN_MIN_ROWS)
+    /// rows, those the probes read whole, each in one pass, where they read
+    /// shorter ones at their rows, a stretch of them in one batched read:
+    /// this many runs, holding this many rows, in one read of the view's
+    /// rows or one piece of a keep's pass over them. The runs as the read
+    /// cuts them (a window in memory, a batch on file), planned once for
+    /// every column read at them
+    /// ([`RunReads`](vortex_rdf_encoded_search::RunReads)); on file a run
+    /// read whole is read a leaf's piece at a time.
     ServedRunsRead { runs: usize, rows: usize },
     /// A chunk stream (code or row chunks) of a served view, read in its
     /// index's order as its serve plan decides ([`ServedRead`](crate::store::read::served::ServedRead)).
@@ -391,10 +396,24 @@ pub(crate) enum Event {
 }
 
 /// Marks a point a test watches: `observe!(Variant…)` records
-/// `Event::Variant…` while a [`Recorder`] lives on this thread, and
-/// `observe!(when cond, Variant…)` only where `cond` holds. In builds other
-/// than tests it compiles to nothing, the event and the condition included.
+/// `Event::Variant…` while a [`Recorder`] lives on this thread,
+/// `observe!(when cond, Variant…)` only where `cond` holds, and
+/// `observe!(let pattern = value; when cond, Variant…)` binds `value`, once
+/// and only while recording, for the condition and the event. In builds
+/// other than tests it compiles to nothing, the event, the value and the
+/// condition included.
 macro_rules! observe {
+    (let $bind:pat = $value:expr; when $cond:expr, $($event:tt)*) => {
+        #[cfg(test)]
+        {
+            if $crate::observe::recording() {
+                let $bind = $value;
+                if $cond {
+                    $crate::observe::note($crate::observe::Event::$($event)*);
+                }
+            }
+        }
+    };
     (when $cond:expr, $($event:tt)*) => {
         #[cfg(test)]
         {

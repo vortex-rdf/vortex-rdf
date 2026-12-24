@@ -26,7 +26,9 @@ use vortex_layout::layouts::struct_::StructStrategy;
 use vortex_layout::segments::{SegmentFuture, SegmentId, SegmentSinkRef, SegmentSource};
 use vortex_layout::sequence::{SendableSequentialStream, SequencePointer};
 use vortex_layout::{LayoutRef, LayoutStrategy, LayoutWriterContext};
-use vortex_rdf_encoded_search::{ColumnChunks, NodeKind, SortedProbe, fetch_flat, flat_leaves};
+use vortex_rdf_encoded_search::{
+    ColumnChunks, NodeKind, RunReads, SortedProbe, fetch_flat, flat_leaves,
+};
 use vortex_session::VortexSession;
 
 /// A dictionary strategy with the given codes and values strategies and a
@@ -60,6 +62,11 @@ fn struct_strategy<S: LayoutStrategy>(field: S) -> Arc<dyn LayoutStrategy> {
         Arc::new(FlatLayoutStrategy::default()),
         Arc::new(field),
     ))
+}
+
+/// File rows' runs planned for reading ([`RunReads`]).
+fn planned(runs: &[std::ops::Range<u64>]) -> RunReads {
+    RunReads::new(runs.iter().map(|run| run.start as usize..run.end as usize))
 }
 
 /// A segment source that forwards each request to `inner`, counting the
@@ -343,8 +350,11 @@ async fn column_chunks_match_canonical() {
 
 /// Runs of rows read whole agree with the canonical data, in the runs'
 /// order: none, one inside a leaf, one over the whole column, many short
-/// runs inside one leaf, runs straddling each leaf boundary, and runs
-/// that end in one leaf beside runs that start in the next.
+/// runs inside one leaf, runs straddling each leaf boundary, runs that end
+/// in one leaf beside runs that start in the next, long runs beside short
+/// ones across a boundary, a long run the boundary cuts into short pieces,
+/// empty runs (one at the column's end), which read nothing, and runs out
+/// of order.
 #[tokio::test(flavor = "multi_thread")]
 async fn column_chunks_read_runs_whole() {
     let session = writer_session();
@@ -379,10 +389,25 @@ async fn column_chunks_read_runs_whole() {
             b + 5..b + 6,
             len - 2..len,
         ],
+        vec![
+            b - 900..b - 100,
+            b - 90..b - 88,
+            b - 80..b + 70,
+            b + 75..b + 79,
+            b + 90..b + 1_000,
+        ],
+        // A run past the fewest rows a whole read takes, read whole though
+        // the boundary cuts it into two pieces short of them, between short
+        // runs read at their rows.
+        vec![b - 14..b - 12, b - 10..b + 60, b + 62..b + 63],
+        vec![0..0, 5..9, 9..9, b..b, b + 1..b + 2, len..len],
+        // Out of order: short runs listed together across the leaves
+        // backwards, a long run over the boundary, a short run before both.
+        vec![b + 10..b + 14, 5..9, b - 30..b + 50, 1..3],
     ];
     for runs in cases {
         let got = column
-            .values_in(&runs, &source, &session)
+            .values_in(&planned(&runs), &source, &session)
             .await
             .unwrap()
             .expect("all chunks are probeable");
@@ -590,7 +615,7 @@ async fn column_chunks_decline_unsupported_leaf() {
     assert_eq!((column.chunk_count(), column.fetched_chunks()), (1, 1));
     assert_eq!(
         column
-            .values_in(&[0..10, 20..30], &source, &session)
+            .values_in(&planned(&[0..10, 20..30]), &source, &session)
             .await
             .unwrap(),
         None,

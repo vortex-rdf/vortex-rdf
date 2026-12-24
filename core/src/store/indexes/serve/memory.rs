@@ -30,7 +30,7 @@ use crate::store::probes::StructProbes;
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::zone_map::ColumnZones;
-use vortex_rdf_encoded_search::SortedProbe;
+use vortex_rdf_encoded_search::{RunReads, SortedProbe};
 
 mod keep;
 
@@ -301,28 +301,26 @@ impl InMemoryServePlan {
 
     /// The four `(s, p, o, g)` columns of the component's rows `read` takes,
     /// read point by point at their global positions through the component's
-    /// cached probes, with no slice or take: kept rows at their positions,
-    /// and a range or runs each run whole ([`PointRead`]). Each column as
-    /// the `u64`s its probe reads, which are the child's codes (a code
-    /// column is `u64`, and a probe reads every width as one), a run in one
-    /// pass and positions a chunk of the column at a time. The point read
-    /// behind the decoded and the code-payload serve and the chunk streams
-    /// alike. `None` for a range a Vortex read takes, and where a point read
-    /// declines (a column no probe resolves, such as a string copy's); the
-    /// caller takes the rows off the component ([`chunk`](Self::chunk)).
+    /// cached probes, with no slice or take ([`PointRead`]): kept rows at
+    /// their positions a chunk of the column at a time, a range in one pass,
+    /// and runs planned by their lengths once for all four ([`RunReads`]: a
+    /// long run in one pass, a stretch of short ones at their rows in one
+    /// batched read).
+    /// Each column as the `u64`s its probe reads, which are the child's codes
+    /// (a code column is `u64`, and a probe reads every width as one). The
+    /// point read behind the decoded and the code-payload serve and the chunk
+    /// streams alike. `None` for a range a Vortex read takes, and where a
+    /// point read declines (a column no probe resolves, such as a string
+    /// copy's); the caller takes the rows off the component
+    /// ([`chunk`](Self::chunk)).
     fn point_columns(&self, read: &RowsRead) -> Option<[Buffer<TermCode>; 4]> {
-        let RowsRead::Points(points) = read else {
+        let RowsRead::Points(_) = read else {
             return None;
         };
-        let (rows, len) = (PointRows::of(read), points.len());
-        let column = |name: &str| -> Option<Buffer<TermCode>> {
-            let probe = self.probes.by_name(&self.array, name).flatten()?.probe();
-            let mut codes = vec![0; len];
-            rows.read(probe, &mut codes);
-            Some(Buffer::from(codes))
-        };
-        let [s, p, o, g] = PRIMARY_COLUMNS;
-        let columns = [column(s)?, column(p)?, column(o)?, column(g)?];
+        let [s, p, o, g] = PRIMARY_COLUMNS.map(|name| self.component_probe(name));
+        let probes = [s?, p?, o?, g?];
+        let rows = PointRows::of(read);
+        let columns = rows.read_columns(probes).map(Buffer::from);
         rows.observe_runs();
         observe!(ServedComponentPoints(columns[0].len()));
         observe!(PointCodesRead(columns[0].len()));
@@ -482,8 +480,8 @@ enum PointRows {
 }
 
 impl PointRows {
-    /// The rows `read` takes, read point by point however wide: a range,
-    /// and each of runs, in one pass, kept rows at their positions.
+    /// The rows `read` takes, read point by point however wide: a range in
+    /// one pass, runs as runs, kept rows at their positions.
     fn of(read: &RowsRead) -> Self {
         let usize_range = |run: &Range<u64>| run.start as usize..run.end as usize;
         let points = match read {
@@ -599,36 +597,50 @@ impl PointRows {
     }
 
     /// The values `probe`'s column holds at these rows into `out` (one a
-    /// row): a range, and each of runs, in one pass, positions in one
-    /// batched read.
+    /// row): a range in one pass, runs as planned by their lengths
+    /// ([`RunReads`]: a long one in one pass, a stretch of short ones in one
+    /// batched read), positions in one batched read.
     fn read(&self, probe: &SortedProbe<'_>, out: &mut [u64]) {
         match self {
             PointRows::Range(range) => probe.read_into(range.start, out),
-            PointRows::Runs(runs) => {
-                let mut at = 0;
-                for run in runs {
-                    probe.read_into(run.start, &mut out[at..at + run.len()]);
-                    at += run.len();
-                }
-            }
+            PointRows::Runs(runs) => probe.read_runs(&RunReads::new(runs.iter().cloned()), out),
             PointRows::At(positions) => probe.read_at(positions, out),
         }
     }
 
-    /// Notes a read of these rows that takes runs whole
-    /// (`ServedRunsRead`): a range one run; listed rows, and no rows, note
-    /// nothing.
+    /// The values each of `probes`' columns holds at these rows, one a row,
+    /// read as [`read`](Self::read) reads one column, with runs planned once
+    /// for them all: listing a stretch of short runs' rows costs about what
+    /// one column's read at them does.
+    fn read_columns<const N: usize>(&self, probes: [&SortedProbe<'_>; N]) -> [Vec<u64>; N] {
+        let planned = match self {
+            PointRows::Runs(runs) => Some(RunReads::new(runs.iter().cloned())),
+            PointRows::Range(_) | PointRows::At(_) => None,
+        };
+        let len = planned.as_ref().map_or_else(|| self.len(), RunReads::len);
+        probes.map(|probe| {
+            let mut out = vec![0; len];
+            match &planned {
+                Some(planned) => probe.read_runs(planned, &mut out),
+                None => self.read(probe, &mut out),
+            }
+            out
+        })
+    }
+
+    /// Notes the runs a read of these rows takes whole, by their lengths
+    /// (`whole_runs`, `ServedRunsRead`): listed rows, short runs and no rows
+    /// note nothing.
     #[inline]
     fn observe_runs(&self) {
         observe!(
-            when self.len() > 0 && !matches!(self, PointRows::At(_)),
-            ServedRunsRead {
-                runs: match self {
-                    PointRows::Runs(runs) => runs.len(),
-                    _ => 1,
-                },
-                rows: self.len(),
-            }
+            let (runs, rows) = match self {
+                PointRows::Range(range) => super::whole_runs([range.len()]),
+                PointRows::Runs(runs) => super::whole_runs(runs.iter().map(Range::len)),
+                PointRows::At(_) => (0, 0),
+            };
+            when runs > 0,
+            ServedRunsRead { runs, rows }
         );
     }
 }

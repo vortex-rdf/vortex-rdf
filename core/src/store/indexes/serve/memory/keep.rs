@@ -470,9 +470,10 @@ mod tests {
     /// A pass over a span in pieces of any size offers each of its rows
     /// once, in order, with the row's index among the span's rows, its
     /// position and the code the column holds there: a range, short runs,
-    /// long runs and kept rows alike, each piece one read, and a piece over
-    /// long runs reads each whole. A pass over a part of the rows offers
-    /// that part's alone, indexed among the span's.
+    /// long runs, both mixed and kept rows alike, each piece one read, and
+    /// a piece reads each long run it holds whole, short runs beside it or
+    /// not. A pass over a part of the rows offers that part's alone,
+    /// indexed among the span's.
     #[test]
     fn a_pass_in_pieces_offers_every_row_once_in_order() {
         // Not sorted: a pass reads codes, it searches none.
@@ -480,8 +481,10 @@ mod tests {
         let array = PrimitiveArray::new(Buffer::from(column.clone()), Validity::NonNullable);
         let probe = OwnedSortedProbe::resolve(array.into_array()).expect("a u64 column resolves");
         let short_runs = [3..5, 20..40, 41..42, 60..95];
-        // Averaging `WHOLE_RUN_MIN_ROWS` rows or more: each read whole.
+        // Each of `WHOLE_RUN_MIN_ROWS` rows or more: each read whole.
         let long_runs = [100..170, 200..280, 300..380];
+        // One run read whole among four too short.
+        let mixed_runs = [0..2, 5..6, 10..90, 92..95, 99..100];
         let kept = ServedRows {
             positions: Buffer::from(vec![1, 4, 9, 16, 25, 36, 49, 64, 81]),
             rids: Buffer::from(vec![9, 8, 7, 6, 5, 4, 3, 2, 1]),
@@ -507,6 +510,12 @@ mod tests {
                 ServedSpan::of_runs(long_runs.clone()),
                 long_runs.into_iter().flatten().collect(),
                 vec![3],
+            ),
+            (
+                "mixed runs",
+                ServedSpan::of_runs(mixed_runs.clone()),
+                mixed_runs.into_iter().flatten().collect(),
+                vec![1],
             ),
             (
                 "kept rows",

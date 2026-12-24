@@ -54,6 +54,8 @@ mod zones;
 #[cfg(feature = "file-io")]
 pub(crate) use file::{FileServePlan, PlanRead};
 pub(crate) use memory::InMemoryServePlan;
+#[cfg(test)]
+pub(crate) use span::whole_runs;
 pub(crate) use span::{
     PointRead, RowsRead, ServedRows, ServedSpan, SpanRows, kept_buffer, positions_of,
 };

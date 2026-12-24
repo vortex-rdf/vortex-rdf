@@ -6,7 +6,6 @@
 //! no store state.
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream};
@@ -14,6 +13,7 @@ use vortex_array::{ArrayRef, MaskFuture};
 use vortex_buffer::Buffer;
 use vortex_expr::root;
 use vortex_functions::expr::select;
+use vortex_rdf_encoded_search::RunReads;
 
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::available_parallelism;
@@ -87,25 +87,27 @@ struct PointRows<'a> {
 }
 
 /// The rows a point read takes: listed rows (ascending), or runs of rows
-/// (ascending, disjoint, none empty), each read whole through the probes of
-/// the chunks it spans ([`ColumnChunks::values_in`]), where its rows listed
-/// would be found one by one.
+/// planned by their lengths ([`RunReads`]) once for every column read at
+/// them, each read through the probes of the chunks it spans
+/// ([`ColumnChunks::values_in`]: a long run in one pass a leaf at a time, a
+/// stretch of short ones at their rows in one batched read a leaf at a
+/// time), where their rows listed would each be found by its chunk.
 ///
 /// [`ColumnChunks::values_in`]: vortex_rdf_encoded_search::ColumnChunks::values_in
 pub(crate) enum ReadRows<'a> {
     /// Listed rows: those a filtered read's checks passed, or the rows a
     /// served view kept.
     At(Cow<'a, [u64]>),
-    /// Runs of a served view's rows.
-    Runs(&'a [Range<u64>]),
+    /// Runs of a served view's rows, planned.
+    Runs(RunReads),
 }
 
 impl ReadRows<'_> {
     /// How many rows these are.
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             ReadRows::At(rows) => rows.len(),
-            ReadRows::Runs(runs) => runs.iter().map(|run| (run.end - run.start) as usize).sum(),
+            ReadRows::Runs(runs) => runs.len(),
         }
     }
 }
@@ -159,7 +161,9 @@ impl PointRows<'_> {
     /// The rows' values of `columns`, the columns `handles` read, in
     /// their order, one value column each: a column the filter pins filled
     /// with its code, every other read point by point, listed rows at their
-    /// rows ([`values_at`]) and runs each whole, so no column is read twice.
+    /// rows ([`values_at`]) and runs by their lengths
+    /// ([`ColumnChunks::values_in`](vortex_rdf_encoded_search::ColumnChunks::values_in)),
+    /// so no column is read twice.
     /// `None` when a chunk the reads reach has no probe.
     async fn columns(
         &self,
