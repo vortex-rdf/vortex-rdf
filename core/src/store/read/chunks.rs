@@ -49,6 +49,8 @@ use crate::store::{MemoryBase, SharedQuad, VortexRdfStore};
 
 #[cfg(feature = "file-io")]
 pub(super) mod file;
+#[cfg(test)]
+mod tests;
 
 /// A view's rows as struct chunks in the layout's primary dtype, each of at
 /// most the requested `batch_rows` rows. Like every chunk stream core hands
@@ -325,9 +327,10 @@ pub(super) fn gathered_code_chunks(
 /// base, one per window of base row ids (each id once, in any order), each
 /// read when its chunk is pulled: point by point straight into code buffers
 /// when the window is small ([`gather::point_codes_at`]), with no row struct
-/// built; a piece at a time straight into them when its ids ascend over a
-/// base whose columns stay encoded ([`gather::listed_codes_at`]); else
-/// gathered as rows ([`gather_rows_at`]) and their codes read.
+/// built; a piece at a time straight into them when its ids ascend, each
+/// once ([`ascend_each_once`]), over a base whose columns stay encoded
+/// ([`gather::listed_codes_at`]); else gathered as rows ([`gather_rows_at`])
+/// and their codes read.
 fn gathered_base_code_chunks(
     memory: &MemoryBase,
     names: Vec<&'static str>,
@@ -351,7 +354,7 @@ fn gathered_base_code_chunks(
             }
         }
         if encoded
-            && ids.is_sorted()
+            && ascend_each_once(&ids)
             && let Some(codes) = gather::listed_codes_at(&base, &names, &ids, Some(&probes))?
         {
             return Ok(codes);
@@ -366,8 +369,9 @@ fn gathered_base_code_chunks(
 /// its chunk is pulled: only the columns asked for, point by point off the
 /// base itself, through the probes it resolved once, when the window is small
 /// ([`gather::point_rows_at`]); a piece at a time through them when its ids
-/// ascend over a base whose columns stay encoded
-/// ([`gather::listed_rows_at`]); else by one take ([`gather_rows_at`]).
+/// ascend, each once ([`ascend_each_once`]), over a base whose columns stay
+/// encoded ([`gather::listed_rows_at`]); else by one take
+/// ([`gather_rows_at`]).
 pub(super) fn gathered_row_chunks(
     memory: &MemoryBase,
     columns: &[&'static str],
@@ -395,7 +399,7 @@ pub(super) fn gathered_row_chunks(
         }
         if let Some(names) = &names
             && encoded
-            && ids.is_sorted()
+            && ascend_each_once(&ids)
             && let Some(rows) = gather::listed_rows_at(&base, names, &ids, Some(&probes))?
         {
             return Ok(rows);
@@ -403,6 +407,14 @@ pub(super) fn gathered_row_chunks(
         gather_rows_at(&projected, &ids, Some(&probes))
     }))
     .boxed())
+}
+
+/// Whether a window's `ids` ascend, each once, as the only window a stream
+/// reads a piece at a time must: a dense piece whose ids are as many as its
+/// span's rows is copied whole, and the walk takes its pieces in base
+/// order.
+fn ascend_each_once(ids: &[RowId]) -> bool {
+    ids.is_sorted_by(|a, b| a < b)
 }
 
 /// `ids` cut into consecutive windows of at most `batch_rows`, each a slice
