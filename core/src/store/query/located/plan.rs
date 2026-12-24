@@ -42,7 +42,8 @@ pub(super) fn sorted_slot(table: StoreTable, codes: &[Option<TermCode>; 4]) -> O
 /// key order leads with `prefix` of `codes`' bound slots: its rows checked,
 /// at the table's own columns `columns`, against the bound slots past
 /// those, in the table's order. An exact run, led by every bound slot,
-/// checks none.
+/// checks none, and [`located_run`](VortexRdfStore::located_run) builds it
+/// where it finds it.
 pub(super) fn sorted_run(
     codes: [Option<TermCode>; 4],
     table: usize,
@@ -268,7 +269,13 @@ impl VortexRdfStore {
             let Some(found) = locate_run(columns, order, prefix, &codes).await? else {
                 continue;
             };
-            return Ok(Some(sorted_run(codes, table, prefix, columns, found)));
+            // Built here, not by `sorted_run`: an exact run checks nothing, and
+            // the call would cost a point search 2% of its instructions.
+            let table = RunTable::Sorted {
+                columns: columns.clone(),
+                table: *store_table,
+            };
+            return Ok(Some(LocatedRun::new(codes, found, table, Vec::new())));
         }
         // The bound reference slots' runs, each searched once and only for a
         // step that uses it: the gap step weighs the runs of the slots past

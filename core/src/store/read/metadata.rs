@@ -243,19 +243,32 @@ impl VortexRdfStore {
     }
 
     /// The inclusive range of codes this view's base rows hold in `column`,
-    /// where it is free to know: in memory, the subject's first and last
-    /// codes over a contiguous run of a base sorted by it; on file, the code
-    /// a pushed-down equality binds the column to, while the view carries
-    /// the filter. `None` for any other column or view, and on a layout
-    /// other than Dictionary, which has no codes. The bounds a keep is
-    /// settled by before its column's over the whole base
-    /// ([`settled_by_bounds`](Self::settled_by_bounds)).
+    /// where it is free to know: on an unserved view whose pending run names
+    /// its pattern, the code the match resolved for a column the pattern
+    /// binds ([`NamedRun`](crate::store::view::selection::NamedRun)); in
+    /// memory, the subject's first and last codes over a contiguous run of a
+    /// base sorted by it; on file, the code a pushed-down equality binds the
+    /// column to, while the view carries the filter. `None` for any other
+    /// column or view, and on a layout other than Dictionary, which has no
+    /// codes. The bounds a keep is settled by before its column's over the
+    /// whole base ([`settled_by_bounds`](Self::settled_by_bounds)).
     pub(in crate::store) fn view_code_bounds(
         &self,
         column: QuadColumn,
     ) -> Option<(TermCode, TermCode)> {
         if self.layout.strategy() != LayoutStrategy::Dictionary {
             return None;
+        }
+        // A served view is left to its serve plan's keep, which settles the
+        // columns its run's key pins.
+        if let ViewSelection::Pending {
+            matches: Some(named),
+            ..
+        } = &self.quads.selection
+            && let Some(code) = named.codes[column.index()]
+            && self.quads.served_component().is_none()
+        {
+            return Some((code, code));
         }
         match &self.quads.backend {
             Backend::InMemory(MemoryBase { base, probes, .. }) => {

@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 mod adoption;
 mod atomic_write;
 mod batches;
+mod bound_slot_keeps;
 mod build_memory;
 mod builders;
 mod chained;

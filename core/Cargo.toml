@@ -26,7 +26,9 @@ vortex-functions.workspace = true
 vortex-aggregates.workspace = true
 vortex-file.workspace = true
 vortex-scan.workspace = true
-vortex-buffer.workspace = true
+# On here, not only through the Vortex crates that turn it on: code columns
+# go to Arrow without a copy (`Buffer::into_arrow_scalar_buffer`).
+vortex-buffer = { workspace = true, features = ["arrow"] }
 # Memory-mapped store files (`VortexRdfStore::from_file`); enabled by `file-io`
 # together with vortex-buffer's `memmap2` feature (`ByteBuffer: From<Mmap>`).
 memmap2 = { version = "0.9", optional = true }
