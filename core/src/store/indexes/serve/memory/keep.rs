@@ -182,9 +182,7 @@ fn kept_in_parts(
             PartPass::Skip => {}
             PartPass::Take => {
                 let rows = PointRows::of(&span.read(part.clone()));
-                for (k, i) in part.clone().enumerate() {
-                    keep(i, rows.position(k));
-                }
+                rows.each_position(|k, position| keep(part.start + k, position));
             }
             PartPass::Test => {
                 let each = |i, position, code| {
@@ -218,9 +216,10 @@ fn codes_in_pieces(
         codes.resize(read.len(), 0);
         read.read(probe, codes);
         observe!(ServedPassRead(codes.len()));
-        for (k, &code) in codes.iter().enumerate() {
-            each(piece.start + k, read.position(k), code);
-        }
+        read.observe_runs();
+        read.each_coded(codes, |k, position, code| {
+            each(piece.start + k, position, code)
+        });
     }
 }
 
@@ -273,12 +272,12 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
     fn take(&mut self, rows: &PointRows, rids: Option<&[RowId]>) -> bool {
         self.kept.tested += rows.len();
         kept_in_piece(rows, &self.probes, &self.admits, &mut self.scratch);
-        for &k in &self.scratch.kept {
-            self.kept.positions.push(rows.position(k));
+        rows.each_position_of(&self.scratch.kept, |k, position| {
+            self.kept.positions.push(position);
             if let Some(rids) = rids {
                 self.kept.rids.push(rids[k]);
             }
-        }
+        });
         !self.kept.reached()
     }
 
@@ -330,9 +329,7 @@ impl<'p, A: Fn(usize, TermCode) -> bool> ReachingKeep<'p, A> {
     /// Keeps `rows` untested, every one of them passing, beside their base
     /// row ids where `rids` lists them (one a row).
     fn take_untested(&mut self, rows: &PointRows, rids: Option<&[RowId]>) {
-        self.kept
-            .positions
-            .extend((0..rows.len()).map(|k| rows.position(k)));
+        rows.each_position(|_, position| self.kept.positions.push(position));
         if let Some(rids) = rids {
             self.kept.rids.extend_from_slice(rids);
         }
@@ -396,6 +393,7 @@ fn kept_in_piece(
     codes.resize(rows.len(), 0);
     rows.read(first, codes);
     observe!(ServedPassRead(codes.len()));
+    rows.observe_runs();
     // A plain loop: `extend` over a filter of the rows costs about 1.7 times
     // as much a row.
     for (k, &code) in codes.iter().enumerate() {
@@ -408,7 +406,7 @@ fn kept_in_piece(
             break;
         }
         at.clear();
-        at.extend(kept.iter().map(|&k| rows.position(k) as usize));
+        rows.each_position_of(kept, |_, position| at.push(position as usize));
         codes.resize(at.len(), 0);
         probe.read_at(at, codes);
         let mut codes = codes.iter();
@@ -426,41 +424,107 @@ mod tests {
     use vortex_buffer::Buffer;
     use vortex_rdf_encoded_search::OwnedSortedProbe;
 
+    use super::super::PointRows;
     use super::codes_in_pieces;
     use crate::observe::{Event, Recorder};
     use crate::store::indexes::serve::{ServedRows, ServedSpan};
+    use crate::store::schema::TermCode;
+
+    /// Rows walk in order, each with its index among them and its position
+    /// in the component, beside its code where the walk takes codes: a
+    /// range's, several runs' and listed rows' alike. A walk of picked
+    /// indices finds each one's position, across runs too.
+    #[test]
+    fn point_rows_walk_their_rows_in_order() {
+        let shapes = [
+            ("a range", PointRows::Range(10..14), vec![10, 11, 12, 13]),
+            (
+                "runs",
+                PointRows::Runs(vec![3..5, 20..23, 40..41]),
+                vec![3, 4, 20, 21, 22, 40],
+            ),
+            ("listed rows", PointRows::At(vec![2, 7, 9]), vec![2, 7, 9]),
+        ];
+        for (shape, rows, positions) in &shapes {
+            let want: Vec<(usize, u64)> = positions.iter().copied().enumerate().collect();
+            let mut walked = Vec::new();
+            rows.each_position(|k, position| walked.push((k, position)));
+            assert_eq!(walked, want, "{shape}: each position");
+
+            let codes: Vec<TermCode> = positions.iter().map(|&position| position * 10).collect();
+            let mut coded = Vec::new();
+            rows.each_coded(&codes, |k, position, code| coded.push((k, position, code)));
+            let want_coded: Vec<(usize, u64, TermCode)> = (want.iter())
+                .map(|&(k, position)| (k, position, position * 10))
+                .collect();
+            assert_eq!(coded, want_coded, "{shape}: each coded");
+
+            let picked: Vec<usize> = (0..positions.len()).step_by(2).collect();
+            let mut found = Vec::new();
+            rows.each_position_of(&picked, |k, position| found.push((k, position)));
+            let want_found: Vec<(usize, u64)> = picked.iter().map(|&k| (k, positions[k])).collect();
+            assert_eq!(found, want_found, "{shape}: each picked position");
+        }
+    }
 
     /// A pass over a span in pieces of any size offers each of its rows
     /// once, in order, with the row's index among the span's rows, its
-    /// position and the code the column holds there: a range, runs and kept
-    /// rows alike, each piece one read. A pass over a part of the rows
-    /// offers that part's alone, indexed among the span's.
+    /// position and the code the column holds there: a range, short runs,
+    /// long runs, both mixed and kept rows alike, each piece one read, and
+    /// a piece reads each long run it holds whole, short runs beside it or
+    /// not. A pass over a part of the rows offers that part's alone,
+    /// indexed among the span's.
     #[test]
     fn a_pass_in_pieces_offers_every_row_once_in_order() {
         // Not sorted: a pass reads codes, it searches none.
-        let column: Vec<u64> = (0..100).map(|row| row * 37 % 101).collect();
+        let column: Vec<u64> = (0..400).map(|row| row * 37 % 401).collect();
         let array = PrimitiveArray::new(Buffer::from(column.clone()), Validity::NonNullable);
         let probe = OwnedSortedProbe::resolve(array.into_array()).expect("a u64 column resolves");
-        let runs = [3..5, 20..40, 41..42, 60..95];
+        let short_runs = [3..5, 20..40, 41..42, 60..95];
+        // Each of `WHOLE_RUN_MIN_ROWS` rows or more: each read whole.
+        let long_runs = [100..170, 200..280, 300..380];
+        // One run read whole among four too short.
+        let mixed_runs = [0..2, 5..6, 10..90, 92..95, 99..100];
         let kept = ServedRows {
             positions: Buffer::from(vec![1, 4, 9, 16, 25, 36, 49, 64, 81]),
             rids: Buffer::from(vec![9, 8, 7, 6, 5, 4, 3, 2, 1]),
         };
+        // Each shape's rows, and the runs each read whole notes, read in
+        // one piece.
         let spans = [
-            ("a range", ServedSpan::Range(10..90), (10..90).collect()),
-            ("no rows", ServedSpan::Range(5..5), Vec::new()),
             (
-                "runs",
-                ServedSpan::of_runs(runs.clone()),
-                runs.into_iter().flatten().collect(),
+                "a range",
+                ServedSpan::Range(10..90),
+                (10..90).collect(),
+                vec![1],
+            ),
+            ("no rows", ServedSpan::Range(5..5), Vec::new(), vec![]),
+            (
+                "short runs",
+                ServedSpan::of_runs(short_runs.clone()),
+                short_runs.into_iter().flatten().collect(),
+                vec![],
+            ),
+            (
+                "long runs",
+                ServedSpan::of_runs(long_runs.clone()),
+                long_runs.into_iter().flatten().collect(),
+                vec![3],
+            ),
+            (
+                "mixed runs",
+                ServedSpan::of_runs(mixed_runs.clone()),
+                mixed_runs.into_iter().flatten().collect(),
+                vec![1],
             ),
             (
                 "kept rows",
                 ServedSpan::Kept(Arc::new(kept.clone())),
                 kept.positions.to_vec(),
+                vec![],
             ),
         ];
-        for (shape, span, positions) in &spans {
+        for (shape, span, positions, whole) in &spans {
             let want: Vec<(usize, u64, u64)> = (positions.iter().enumerate())
                 .map(|(i, &position)| (i, position, column[position as usize]))
                 .collect();
@@ -501,6 +565,13 @@ mod tests {
                     "{tag}: a read a piece"
                 );
                 assert!(pieces.iter().all(|&rows| rows <= piece_rows), "{tag}");
+                if piece_rows >= positions.len() {
+                    let runs = rec.picked(|e| match e {
+                        Event::ServedRunsRead { runs, .. } => Some(*runs),
+                        _ => None,
+                    });
+                    assert_eq!(&runs, whole, "{tag}: the runs read whole");
+                }
             }
         }
     }

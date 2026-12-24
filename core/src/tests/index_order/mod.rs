@@ -2,8 +2,9 @@
 //! and the views cut from them stay served. [`ids`] holds the lazy id caches
 //! a served view carries, which count and narrow a run without sorting its
 //! ids into base order; [`reads`] a served view's streams, one-shot reads and
-//! export; [`windows`] its windows and partitions; [`keeps`] its keeps; and
-//! [`chained`] a pattern matched on a narrowed one. Most cases run over the
+//! export; [`windows`] its windows and partitions; [`keeps`] its keeps;
+//! [`runs`] the reads of the runs a keep's searches found; and [`chained`]
+//! a pattern matched on a narrowed one. Most cases run over the
 //! same store in memory and on file ([`served_stores`]).
 
 use super::*;
@@ -12,6 +13,7 @@ mod chained;
 mod ids;
 mod keeps;
 mod reads;
+mod runs;
 mod windows;
 
 /// How many times `rec` saw a pending selection's ids sorted into base order.

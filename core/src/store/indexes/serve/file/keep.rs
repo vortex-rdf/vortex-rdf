@@ -19,7 +19,7 @@ use crate::observe::observe;
 use crate::store::indexes::base_row;
 use crate::store::indexes::serve::pass::{PassRows, span_pieces};
 use crate::store::indexes::serve::zones::{PartPass, Parts, ZoneTally, read_runs};
-use crate::store::indexes::serve::{ServedRows, ServedSpan, SpanRows};
+use crate::store::indexes::serve::{PointRead, ServedRows, ServedSpan, SpanRows};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::extract_codes;
 use crate::store::scan::pieces::{FIRST_PIECE_ROWS, growing_pieces};
@@ -193,7 +193,8 @@ impl FileServePlan {
             observe!(ServedRunPiece(piece.clone()));
             let (found, found_rids) = self.run_rows_in(piece.clone()).await?;
             if !found.is_empty() {
-                let codes = extract_codes(self.columns_at(file, columns, &found).await?, columns)?;
+                let rows = PointRead::At(found.clone());
+                let codes = extract_codes(self.columns_at(file, columns, &rows).await?, columns)?;
                 pass.take(0..found.len(), &codes, |k| {
                     (found[k], base_row(found_rids[k]))
                 });

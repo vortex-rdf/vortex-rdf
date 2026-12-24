@@ -12,6 +12,7 @@
 
 mod keep;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::ArrayRef;
@@ -30,12 +31,43 @@ use crate::store::indexes::StoreTable;
 use crate::store::indexes::{InMemoryServePlan, ServedKeys, ServedRows, ServedSpan};
 use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::query::keep::{Keep, KeepTest, SortedColumn, keeps_zone_set};
+use crate::store::query::planner::{Question, decide};
 use crate::store::scan::residual::{asks_statistics, mask_for};
 use crate::store::schema::QuadColumn;
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{MemoryBase, QuadsSource, VortexRdfStore};
 use crate::zone_stats::zone_map::ColumnZones;
 use crate::zone_stats::zone_set::ZoneSet;
+
+/// The rows a lookup of a served view searches in or locates against
+/// ([`Served::lookup_rows`]): the rows the view covers, once found, or,
+/// while its run's graph check (in memory) or location (on file) is
+/// pending, the run, none of it read: the lookup then checks only the rows
+/// it found where that costs less than checking the run, else the run whole
+/// ([`Served::rows_in`]).
+pub(in crate::store::query) enum LookupRows {
+    Found(ServedSpan),
+    Pending(Range<u64>),
+}
+
+impl LookupRows {
+    /// The rows a lookup weighs its cost against: the view's, or the most a
+    /// pending run may hold.
+    fn len(&self) -> usize {
+        match self {
+            LookupRows::Found(span) => span.len(),
+            LookupRows::Pending(run) => usize::try_from(run.end - run.start).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The index rows from the first the view may hold to the last.
+    fn extent(&self) -> Range<u64> {
+        match self {
+            LookupRows::Found(span) => span.extent(),
+            LookupRows::Pending(run) => run.clone(),
+        }
+    }
+}
 
 /// A served view's plan beside its base: what every narrowing of the view
 /// reads and builds through.
@@ -150,6 +182,68 @@ impl<'a> Served<'a> {
             #[cfg(feature = "file-io")]
             Backend::File { plan, .. } => plan.located_span().await?,
         })
+    }
+
+    /// The rows a lookup of the view searches or locates against
+    /// ([`LookupRows`]): the run, read no further, while its graph check
+    /// (in memory, [`InMemoryServePlan::pending_run`]) or location (on
+    /// file, [`FileServePlan::pending_run`]) is pending; else the rows the
+    /// view covers ([`span`](Self::span)).
+    async fn lookup_rows(&self) -> Result<LookupRows> {
+        Ok(match self.pending_run() {
+            Some(run) => LookupRows::Pending(run),
+            None => LookupRows::Found(self.span().await?),
+        })
+    }
+
+    /// The view's run while no read has found its rows (its graph check
+    /// pending in memory, unlocated on file).
+    fn pending_run(&self) -> Option<Range<u64>> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.pending_run(),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.pending_run(),
+        }
+    }
+
+    /// The view's rows among the index rows `runs` (ascending runs a lookup
+    /// found among `rows`): cut from the rows the view covers, or, over a
+    /// pending run, checked at `runs` alone where that costs less than the
+    /// run's whole check ([`Question::FoundRowsCheck`]): in memory by the
+    /// run's graph check ([`InMemoryServePlan::span_in`]), on file by the
+    /// residual terms read there ([`FileServePlan::pending_rows_in`]).
+    /// Else the run's rows are found whole, once for the view's later reads
+    /// ([`span`](Self::span)), and cut.
+    async fn rows_in(&self, rows: &LookupRows, runs: &[Range<u64>]) -> Result<ServedSpan> {
+        let run = match rows {
+            LookupRows::Found(span) => return Ok(span.in_runs(runs)),
+            LookupRows::Pending(run) => run,
+        };
+        let (found_rows, found_runs) = runs
+            .iter()
+            .filter(|run| !run.is_empty())
+            .fold((0, 0), |(rows, n), run| {
+                (rows + (run.end - run.start), n + 1)
+            });
+        if found_runs == 0 {
+            return Ok(ServedSpan::Range(0..0));
+        }
+        let on_file = !matches!(self.backend, Backend::Memory { .. });
+        if !decide(Question::FoundRowsCheck {
+            found: found_rows,
+            runs: found_runs,
+            rows: run.end - run.start,
+            on_file,
+        })
+        .is_lookup()
+        {
+            return Ok(self.span().await?.in_runs(runs));
+        }
+        match &self.backend {
+            Backend::Memory { plan, .. } => plan.span_in(runs),
+            #[cfg(feature = "file-io")]
+            Backend::File { base, plan } => plan.pending_rows_in(&base.file, runs).await,
+        }
     }
 
     /// The index's `column`, searched through its cached probes: the
