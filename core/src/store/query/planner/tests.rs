@@ -10,7 +10,14 @@ use super::{Declined, Pick, Question, RunLookup, decide, moves_to_some_base};
 /// does a location its subjects.
 #[test]
 fn lookups_are_bounded_by_the_pass() {
-    let search = |codes, rows| decide(Question::ServedSearch { codes, rows }).is_lookup();
+    let search = |codes, rows| {
+        decide(Question::ServedSearch {
+            codes,
+            rows,
+            pending: false,
+        })
+        .is_lookup()
+    };
     let locate = |subjects, rows| decide(Question::ServedLocate { subjects, rows }).is_lookup();
     assert!(search(64, 0));
     assert!(!search(65, 0));
@@ -23,6 +30,54 @@ fn lookups_are_bounded_by_the_pass() {
     assert!(locate(8_256, 1 << 20));
     assert!(!locate(8_257, 1 << 20));
     assert!(!locate(usize::MAX, 1 << 20));
+}
+
+/// Over a run whose rows are pending, a search takes up to 51 codes plus
+/// one per 160 rows of the run: each code's search, and the check of the
+/// rows it finds.
+#[test]
+fn pending_searches_pay_their_checks() {
+    let search = |codes, rows| {
+        decide(Question::ServedSearch {
+            codes,
+            rows,
+            pending: true,
+        })
+        .is_lookup()
+    };
+    assert!(search(51, 0));
+    assert!(!search(52, 0));
+    assert!(search(52, 128));
+    assert!(search(1_378, 212_342));
+    assert!(!search(1_379, 212_342));
+    assert!(!search(usize::MAX, 1 << 20));
+}
+
+/// A lookup over a pending run checks the rows it found alone while, at a
+/// row of the run's whole check each in memory and three on file, and 48
+/// more a run, they cost fewer rows than the run: else the run is checked
+/// whole.
+#[test]
+fn found_rows_are_bounded_by_the_run() {
+    let alone = |found, runs, rows, on_file| {
+        decide(Question::FoundRowsCheck {
+            found,
+            runs,
+            rows,
+            on_file,
+        })
+        .is_lookup()
+    };
+    assert!(alone(800, 1, 8_000, false));
+    assert!(alone(7_951, 1, 8_000, false));
+    assert!(!alone(7_952, 1, 8_000, false));
+    assert!(!alone(7_980, 1, 8_000, false));
+    assert!(alone(2_650, 1, 8_000, true));
+    assert!(!alone(2_651, 1, 8_000, true));
+    assert!(alone(100, 10, 781, true));
+    assert!(!alone(100, 10, 780, true));
+    assert!(!alone(0, 0, 0, false));
+    assert!(!alone(u64::MAX, usize::MAX, u64::MAX, true));
 }
 
 /// A graph-bound location reads its subjects' rows in every graph up to
@@ -50,7 +105,6 @@ fn lookups_beat_a_located_test_past_their_rows() {
             lookup,
             copy: false,
             view_rows: 0,
-            checked: 0,
             rows,
         })
         .is_lookup()
@@ -88,7 +142,6 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
             lookup,
             copy: true,
             view_rows,
-            checked: 0,
             rows,
         })
     };
@@ -102,24 +155,31 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
     assert_eq!(run(65, RunLookup::Located, 128, 4_161), Pick::Lookup);
 }
 
-/// The checks the general match reads first, at every row of a gap run's
-/// view, count at half a row of the run's test each.
+/// A copy index's gap run declines a set on the slot it sorts only while
+/// the general match searches the set rather than pass over its view, at
+/// 160 rows of that pass a code, beyond its fixed 8,192, and serves it for
+/// less than the run's test of the set's span: 2,048 rows of that test, 64
+/// a code and 3 a row its searches find.
 #[test]
-fn checks_read_first_halve_the_rows_tested() {
-    let run = |checked| {
-        decide(Question::RunDecline {
-            lookups: 1,
-            lookup: RunLookup::Searched,
-            copy: false,
-            view_rows: 0,
-            checked,
-            rows: 129,
+fn gap_runs_decline_while_the_general_match_serves_for_less() {
+    let gap = |codes, found, view_rows, rows| {
+        decide(Question::CopyGapDecline {
+            codes,
+            found,
+            view_rows,
+            rows,
         })
     };
-    // 128 checks leave 65 rows tested, more than a search's 64.
-    assert_eq!(run(128), Pick::Lookup);
-    // 130 leave 64, no more.
-    assert_eq!(run(130), Pick::Pass);
+    // Two codes finding 200 rows cost 2,048 + 128 + 600 = 2,776 rows.
+    assert_eq!(gap(2, 200, 0, 2_776), Pick::Pass);
+    assert_eq!(gap(2, 200, 0, 2_777), Pick::Lookup);
+    // 51 codes cost 8,160 rows of the pass, within its 8,192; 52 cost 8,320,
+    // which fit a view of 128 rows.
+    assert_eq!(gap(51, 0, 0, u64::MAX), Pick::Lookup);
+    assert_eq!(gap(52, 0, 0, u64::MAX), Pick::Pass);
+    assert_eq!(gap(52, 0, 128, u64::MAX), Pick::Lookup);
+    // The rows found saturate the cost rather than wrap it.
+    assert_eq!(gap(1, u64::MAX, u64::MAX, u64::MAX), Pick::Pass);
 }
 
 /// A copy index's run moves to a subject range's rows of the quad table
@@ -146,8 +206,8 @@ fn a_run_of_512_rows_moves_to_no_base_rows() {
 }
 
 /// A lookup price forced on the thread prices the run's test of the
-/// general match's lookups, and neither the served questions nor the
-/// served price inside a copy run's decline.
+/// general match's lookups, a gap run's searches as any run's, and neither
+/// the served questions nor the served price inside a copy run's decline.
 #[test]
 fn forced_lookup_rows_price_only_the_run_test() {
     let _rows = crate::store::test_hooks::ForcedLookupTestRows::set(1);
@@ -156,12 +216,15 @@ fn forced_lookup_rows_price_only_the_run_test() {
         lookup: RunLookup::Located,
         copy: false,
         view_rows: 0,
-        checked: 0,
         rows: 17,
     };
     assert_eq!(decide(decline), Pick::Lookup);
     assert_eq!(
-        decide(Question::ServedSearch { codes: 65, rows: 0 }),
+        decide(Question::ServedSearch {
+            codes: 65,
+            rows: 0,
+            pending: false,
+        }),
         Pick::Pass
     );
     let copy = Question::RunDecline {
@@ -169,10 +232,17 @@ fn forced_lookup_rows_price_only_the_run_test() {
         lookup: RunLookup::Searched,
         copy: true,
         view_rows: 0,
-        checked: 0,
         rows: 1 << 20,
     };
     assert_eq!(decide(copy), Pick::Pass);
+    // 2,048 + 2 + 600 rows, where 64 a search would cost 2,776.
+    let gap = Question::CopyGapDecline {
+        codes: 2,
+        found: 200,
+        view_rows: 0,
+        rows: 2_651,
+    };
+    assert_eq!(decide(gap), Pick::Lookup);
 }
 
 /// Questions 1 to 3, 7 and 8 answer as the rules they replace, at every
@@ -183,7 +253,11 @@ fn served_and_run_questions_match_today() {
     for &a in &values {
         for &b in &values {
             let (n, r) = (wide(a), wide(b));
-            let search = decide(Question::ServedSearch { codes: n, rows: r });
+            let search = decide(Question::ServedSearch {
+                codes: n,
+                rows: r,
+                pending: false,
+            });
             assert_eq!(
                 search.is_lookup(),
                 today::cheaper_than_pass(n, today::SEARCHED_CODE_ROWS, r),
@@ -214,8 +288,8 @@ fn served_and_run_questions_match_today() {
             assert_eq!(length.is_lookup(), a > b, "length {a} {b}");
         }
     }
-    pairs_then_samples(4, 200_000, |facts| {
-        let &[lookups, view_rows, checked, rows] = facts else {
+    pairs_then_samples(3, 200_000, |facts| {
+        let &[lookups, view_rows, rows] = facts else {
             unreachable!()
         };
         let lookups = wide(lookups);
@@ -237,12 +311,10 @@ fn served_and_run_questions_match_today() {
                     lookup,
                     copy,
                     view_rows,
-                    checked,
                     rows,
                 };
-                let want = today::run_declines(
-                    lookups, per_lookup, per_pass, copy, view_rows, checked, rows,
-                );
+                let want =
+                    today::run_declines(lookups, per_lookup, per_pass, copy, view_rows, rows);
                 assert_eq!(decide(question).is_lookup(), want, "{question:?}");
             }
         }
@@ -683,10 +755,6 @@ mod today {
         (lookups as u64).saturating_mul(per_lookup) < rows
     }
 
-    /// Rows of its view the general match checks first, per row of a gap run's
-    /// test.
-    pub(crate) const GAP_VIEW_ROWS_PER_TEST_ROW: u64 = 2;
-
     /// `looked_up`'s weighing of a located run's keep.
     pub(crate) fn run_declines(
         lookups: usize,
@@ -694,13 +762,11 @@ mod today {
         per_pass: usize,
         copy: bool,
         view_rows: u64,
-        checked: u64,
         rows: u64,
     ) -> bool {
         let view = usize::try_from(view_rows).unwrap_or(usize::MAX);
-        let tested = rows.saturating_sub(checked / GAP_VIEW_ROWS_PER_TEST_ROW);
         (!copy || cheaper_than_pass(lookups, per_pass, view))
-            && lookups_cost_less(lookups, per_lookup, tested)
+            && lookups_cost_less(lookups, per_lookup, rows)
     }
 
     // ── In memory (`query/keep/memory/mod.rs`) ──────────────────────────────
