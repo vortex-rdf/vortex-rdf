@@ -5,7 +5,10 @@
 //! can test whether a zone holds a value (the store's falsifier of `g = c`).
 //! The store writes it into the zone maps of its graph columns, and a build
 //! counts an in-memory graph column's zones with the same [`Counts`], in the
-//! pass that compresses the column.
+//! pass that compresses the column. It counts a `u64` column of either
+//! nullability, since Vortex's zone writer aggregates a column in its
+//! nullable form; a zone with a null row has no value to count there and is
+//! left unrecorded, as one past `max_values` is.
 
 use std::fmt::{self, Display, Formatter};
 
@@ -235,11 +238,7 @@ impl AggregateFnVTable for ValueCounts {
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        matches!(
-            input_dtype,
-            DType::Primitive(PType::U64, Nullability::NonNullable)
-        )
-        .then(state_dtype)
+        matches!(input_dtype, DType::Primitive(PType::U64, _)).then(state_dtype)
     }
 
     fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
@@ -311,7 +310,7 @@ impl AggregateFnVTable for ValueCounts {
         args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &Columnar,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         let max = args.options.max_values;
         match batch {
@@ -321,7 +320,11 @@ impl AggregateFnVTable for ValueCounts {
                 None => *partial = Counts::TooMany,
             },
             Columnar::Canonical(Canonical::Primitive(p)) => {
-                partial.add_all(p.as_slice::<u64>(), max);
+                if p.all_valid(ctx)? {
+                    partial.add_all(p.as_slice::<u64>(), max);
+                } else {
+                    *partial = Counts::TooMany;
+                }
             }
             Columnar::Canonical(_) => {
                 vortex_bail!(
@@ -360,6 +363,7 @@ mod tests {
     use vortex_array::{ArrayRef, IntoArray as _, VortexSessionExecute as _};
 
     const U64: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
+    const NULLABLE_U64: DType = DType::Primitive(PType::U64, Nullability::Nullable);
 
     fn options() -> ValueCountsOptions {
         ValueCountsOptions {
@@ -373,8 +377,14 @@ mod tests {
 
     /// The state the aggregate records over `batches`, decoded.
     fn recorded(batches: &[ArrayRef]) -> Option<Vec<(u64, u32)>> {
+        recorded_as(U64, batches)
+    }
+
+    /// The state the aggregate records over `batches` of a `dtype` column,
+    /// decoded.
+    fn recorded_as(dtype: DType, batches: &[ArrayRef]) -> Option<Vec<(u64, u32)>> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let mut acc = Accumulator::try_new(ValueCounts, options(), U64).unwrap();
+        let mut acc = Accumulator::try_new(ValueCounts, options(), dtype).unwrap();
         for batch in batches {
             acc.accumulate(batch, &mut ctx).unwrap();
         }
@@ -393,6 +403,37 @@ mod tests {
     fn constant_input_counts_its_length() {
         let constant = ConstantArray::new(7u64, 8192).into_array();
         assert_eq!(recorded(&[constant]), Some(vec![(7, 8192)]));
+    }
+
+    /// A zone map aggregates the nullable form of its column (Vortex's zoned
+    /// writer), but hands it a zone whose rows are all defined as the column
+    /// stores it: a graph column, which holds no null, comes as a non-nullable
+    /// `u64` batch to a nullable `u64`'s aggregate, and its values count as
+    /// the column's own.
+    #[test]
+    fn counts_a_non_nullable_batch_under_a_nullable_column() {
+        assert_eq!(
+            recorded_as(NULLABLE_U64, &[values([5, 3, 5])]),
+            Some(vec![(3, 1), (5, 2)])
+        );
+    }
+
+    /// A nullable batch without nulls counts the same.
+    #[test]
+    fn counts_a_nullable_column_without_nulls() {
+        let batch = PrimitiveArray::from_option_iter([Some(5u64), Some(3), Some(5)]).into_array();
+        assert_eq!(
+            recorded_as(NULLABLE_U64, &[batch]),
+            Some(vec![(3, 1), (5, 2)])
+        );
+    }
+
+    /// A null row has no value to count: its zone is left unrecorded, as a
+    /// null constant's is, not recorded without it.
+    #[test]
+    fn a_null_row_records_nothing() {
+        let batch = PrimitiveArray::from_option_iter([Some(5u64), None, Some(5)]).into_array();
+        assert_eq!(recorded_as(NULLABLE_U64, &[batch]), None);
     }
 
     #[test]
@@ -511,14 +552,17 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_non_nullable_u64() {
-        assert_eq!(
-            ValueCounts.return_dtype(&options(), &U64),
-            Some(state_dtype())
-        );
+    fn accepts_only_u64() {
+        for dtype in [U64, NULLABLE_U64] {
+            assert_eq!(
+                ValueCounts.return_dtype(&options(), &dtype),
+                Some(state_dtype()),
+                "{dtype}"
+            );
+        }
         for dtype in [
             DType::Primitive(PType::U32, Nullability::NonNullable),
-            DType::Primitive(PType::U64, Nullability::Nullable),
+            DType::Primitive(PType::U32, Nullability::Nullable),
             DType::Utf8(Nullability::NonNullable),
         ] {
             assert_eq!(

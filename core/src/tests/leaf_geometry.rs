@@ -228,7 +228,7 @@ async fn column_encodings(bytes: Vec<u8>, column: &str) -> Vec<String> {
         .collect()
 }
 
-/// The two steps of Vortex's stock pipeline (vortex-file 0.97) the id-column
+/// The two steps of Vortex's stock pipeline (vortex-file 0.99) the id-column
 /// override leaves out on purpose, so that at 1 MiB and 1 MiB it differs from
 /// the stock pipeline in these columns only, and an upgrade that changes
 /// either step shows here:

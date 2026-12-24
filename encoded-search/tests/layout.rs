@@ -48,7 +48,7 @@ fn dict_strategy<C: LayoutStrategy, V: LayoutStrategy>(
         FlatLayoutStrategy::default(),
         DictLayoutOptions {
             constraints: DictLayoutConstraints {
-                max_len,
+                max_len: max_len.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -119,18 +119,25 @@ impl<S: LayoutStrategy> LayoutStrategy for EmptyChunkAfterFirst<S> {
     {
         use futures::StreamExt as _;
         use vortex_layout::sequence::{
-            SequentialStream as _, SequentialStreamAdapter, SequentialStreamExt as _,
+            SequentialChunk, SequentialStream as _, SequentialStreamAdapter,
+            SequentialStreamExt as _,
         };
 
         let dtype = stream.dtype().clone();
         let mut first = true;
         let stream = stream.flat_map(move |item| {
             let items = match item {
-                Ok((id, chunk)) if std::mem::take(&mut first) => {
+                Ok(chunk) if std::mem::take(&mut first) => {
+                    let (id, array, definedness) = chunk.into_parts();
                     let mut ids = id.descend();
                     let (chunk_id, empty_id) = (ids.advance(), ids.advance());
-                    let empty = chunk.slice(0..0).map(|empty| (empty_id, empty));
-                    vec![Ok((chunk_id, chunk)), empty]
+                    let empty = array
+                        .slice(0..0)
+                        .map(|empty| SequentialChunk::fully_defined(empty_id, empty));
+                    vec![
+                        SequentialChunk::try_new(chunk_id, array, definedness),
+                        empty,
+                    ]
                 }
                 other => vec![other],
             };

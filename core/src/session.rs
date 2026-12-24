@@ -156,7 +156,6 @@ mod tests {
     use vortex_aggregates::bounded_min::BoundedMin;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
-    use vortex_aggregates::nan_count::NanCount;
     use vortex_aggregates::null_count::NullCount;
     use vortex_array::aggregate_fn::AggregateFnVTable as _;
     use vortex_edition::{ComponentKind, EditionSessionExt as _};
@@ -247,8 +246,9 @@ mod tests {
     ///
     /// The writer's zoned strategies leave the aggregates to Vortex, which
     /// records bounded max and min on strings, max and min on other columns,
-    /// and NaN and null counts on every column (vortex-layout's
-    /// `default_zoned_aggregate_fns`, which it does not export).
+    /// and the null count on every column; it records the NaN count only on
+    /// float columns, which the store has none of (vortex-layout's
+    /// `default_aggregates_with_state`, which it does not export).
     #[test]
     fn write_editions_cover_writer_zone_aggregates() {
         let enabled = ids(ComponentKind::Aggregate);
@@ -257,7 +257,6 @@ mod tests {
             BoundedMin.id(),
             Max.id(),
             Min.id(),
-            NanCount.id(),
             NullCount.id(),
         ] {
             let id = id.to_string();

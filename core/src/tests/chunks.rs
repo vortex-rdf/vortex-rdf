@@ -471,9 +471,9 @@ async fn test_chunks_file_backed_match_gathered() {
 }
 
 /// A file view of more exact ids than a file reads point by point, sparse in
-/// their split — every 20th subject of 20,000 — is read by taking its ids, as the
+/// their split — every 25th subject of 20,000 — is read by taking its ids, as the
 /// whole-view gather is, one chunk's ids per take: at 256 rows a chunk each
-/// export's first pull takes one window of its 1,000 ids through the chunk
+/// export's first pull takes one window of its 800 ids through the chunk
 /// probes and the whole stream four, and the exports answer the codes of
 /// the same keep on the store loaded whole.
 #[tokio::test]
@@ -486,10 +486,10 @@ async fn test_chunks_take_sparse_file_ids() {
     let loaded = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
     let dict = file.dict_reader().unwrap();
     let (lo, hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
-    let keep = Keep::set((lo..hi).step_by(20));
+    let keep = Keep::set((lo..hi).step_by(25));
     let view = file.keep(QuadColumn::S, &keep).await.unwrap();
     let expected = base_ordered_codes(&loaded.keep(QuadColumn::S, &keep).await.unwrap()).await;
-    assert_eq!(expected.len(), 1_000);
+    assert_eq!(expected.len(), 800);
 
     let takes = |e: &Event| {
         *e == Event::Take {
@@ -533,7 +533,7 @@ async fn test_chunks_choose_a_file_read_once() {
     let dict = file.dict_reader().unwrap();
     let (lo, hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
     let sparse = file
-        .keep(QuadColumn::S, &Keep::set((lo..hi).step_by(20)))
+        .keep(QuadColumn::S, &Keep::set((lo..hi).step_by(64)))
         .await
         .unwrap();
     let (_runs_dir, runs_path) =
