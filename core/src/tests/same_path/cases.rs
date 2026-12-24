@@ -557,7 +557,7 @@ pub(super) const CASES: [Case; 31] = [
     // `s???`: the catalog's run in the base, sorted by `p` alone as far as
     // its key goes: a set on `o` is listed from `o`'s own index, or tested.
     case(
-        "s??? o-set of 3 offers; indexed probes: listed",
+        "s??? o-set of 3 offers; indexed probes and file views: listed",
         Shape::Catalog,
         O,
         KeepOf::Offers(spread(100, 3, 1_000)),

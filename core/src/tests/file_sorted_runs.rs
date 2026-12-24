@@ -23,6 +23,21 @@ fn subjects_by_predicates() -> Vec<Quad> {
         .collect()
 }
 
+/// 256 quads: subjects `s0`..`s3`, each with predicates `p0`..`p3`, each
+/// over objects `o00`..`o15`: a subject's run is 64 rows, a predicate's 16.
+fn subjects_by_predicate_runs() -> Vec<Quad> {
+    (0..256)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{}", i / 64),
+                &format!("http://example.org/p{}", i / 16 % 4),
+                &format!("o{:02}", i % 16),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
 /// `quads` written with `indexes` and opened off the file, beside the
 /// `TempDir` that holds it.
 async fn file_store(quads: Vec<Quad>, indexes: Indexes) -> (tempfile::TempDir, VortexRdfStore) {
@@ -103,19 +118,9 @@ async fn sorted_run_keeps_engage_on_file() {
 /// over the subject's whole run, where `p` varies, it is not.
 #[tokio::test]
 async fn a_file_run_of_one_predicate_searches_its_objects() {
-    let quads: Vec<Quad> = (0..256)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/s{}", i / 64),
-                &format!("http://example.org/p{}", i / 16 % 4),
-                &format!("o{:02}", i % 16),
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect();
     for index in IndexConfig::ALL {
         let tag = index.name();
-        let (_dir, store) = file_store(quads.clone(), index.types()).await;
+        let (_dir, store) = file_store(subjects_by_predicate_runs(), index.types()).await;
         let o = codes(&store, (0..16).map(|i| format!("\"o{i:02}\""))).await;
         let (s1, p2) = (iri_subject("s1"), iri("p2"));
         let pair = matched_view(&store, Some(&s1), Some(&p2), None, None).await;
@@ -129,6 +134,34 @@ async fn a_file_run_of_one_predicate_searches_its_objects() {
         let rows = sorted_rows(&subject).await;
         let keep = Keep::set([o[5]]);
         assert_kept(&subject, &rows, QuadColumn::O, &keep, false, tag).await;
+    }
+}
+
+/// A keep on `o` over a subject's run whose match bound no predicate is
+/// listed from the object's own index before the run's ends are read to
+/// tell whether `p` varies over it: no leaf of the predicate column is
+/// fetched. With no index nothing short of a pass is left, so the ends are
+/// read; `p` varies, and the pass keeps the rows.
+#[tokio::test]
+async fn a_run_past_its_matched_prefix_is_listed_unread() {
+    for index in IndexConfig::ALL {
+        let tag = index.name();
+        let (_dir, store) = file_store(subjects_by_predicate_runs(), index.types()).await;
+        let o = codes(&store, (0..16).map(|i| format!("\"o{i:02}\""))).await;
+        let keep = Keep::set([o[5]]);
+        let subject = matched_view(&store, Some(&iri_subject("s1")), None, None, None).await;
+        let rec = Recorder::start();
+        let narrowed = subject.keep(QuadColumn::O, &keep).await.unwrap();
+        narrowed.size().await.unwrap();
+        assert_eq!(rec.count(&Event::SortedRunKeep), 0, "{tag}");
+        drop(rec);
+        let file = store.debug_native_file().unwrap();
+        let fetched = file.column_chunks("p").unwrap().fetched_chunks();
+        let read = usize::from(matches!(index, IndexConfig::NoIndex));
+        assert_eq!(fetched, read, "{tag}: predicate leaves");
+        let rows = sorted_rows(&subject).await;
+        let kept = brute_keep(&rows, QuadColumn::O, &keep);
+        assert_eq!(sorted_rows(&narrowed).await, kept, "{tag}");
     }
 }
 
