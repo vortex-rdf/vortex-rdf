@@ -1,6 +1,8 @@
 //! How a native call's failure or panic reaches Java: [`call`] runs a native method's body under
 //! [`ThrowJavaException`], which raises it as a Java exception typed by its cause and never lets it unwind
-//! into the JVM.
+//! into the JVM. [`call_without_env`] does the same for a body that needs no [`Env`].
+
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use jni::errors::ErrorPolicy;
 use jni::objects::{JString, JThrowable, JValue};
@@ -109,4 +111,18 @@ pub(crate) fn call<'local, T: Default + 'local>(
     body: impl FnOnce(&mut Env<'local>) -> Result<T, Failure>,
 ) -> T {
     env.with_env(body).resolve::<ThrowJavaException>()
+}
+
+/// [`call`] for the calls a query makes most, whose body asks nothing of the JVM but `convert`'s raw functions:
+/// attaching an [`Env`] is a good part of what a small read costs, so only a failure or a panic attaches one, to be
+/// raised.
+pub(crate) fn call_without_env<'local, T: Default + 'local>(
+    env: &mut EnvUnowned<'local>,
+    body: impl FnOnce(&EnvUnowned<'local>) -> Result<T, Failure>,
+) -> T {
+    match catch_unwind(AssertUnwindSafe(|| body(env))) {
+        Ok(Ok(value)) => value,
+        Ok(Err(failure)) => call(env, |_| Err(failure)),
+        Err(panic) => call(env, |_| resume_unwind(panic)),
+    }
 }

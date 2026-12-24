@@ -17,7 +17,8 @@ pub type Quad = [String; 4];
 
 /// Spellings that are hard to carry across JNI: escapes (tab, quote, backslash, NUL and another control
 /// character), characters outside the BMP in a literal and in an IRI, BMP characters of two and three UTF-8
-/// bytes, a zero-width space, a region language tag and a blank object.
+/// bytes, a zero-width space, a region language tag, a blank object, and what stands in for half a surrogate pair:
+/// the '?' Java encodes, and the three U+FFFD that decoding its modified UTF-8 gives.
 const SPELLINGS: &[[&str; 4]] = &[
     [
         "<http://example.org/s1>",
@@ -48,6 +49,12 @@ const SPELLINGS: &[[&str; 4]] = &[
         "<http://example.org/p2>",
         "\"nul \\u0000 ctl \\u0001\"",
         "<http://example.org/g2>",
+    ],
+    [
+        "<http://example.org/s5>",
+        "<http://example.org/p2>",
+        "\"asked? lost \u{FFFD}\u{FFFD}\u{FFFD}\"",
+        "",
     ],
 ];
 

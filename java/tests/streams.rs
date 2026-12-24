@@ -115,7 +115,10 @@ fn code_streams_yield_the_match_in_read_order() {
                             .iter()
                             .map(|codes| {
                                 codes.map(|c| {
-                                    store.decode(c).unwrap().expect("a stored code decodes")
+                                    store
+                                        .decode_with(c, str::to_owned)
+                                        .unwrap()
+                                        .expect("a stored code decodes")
                                 })
                             })
                             .collect();
@@ -186,7 +189,7 @@ fn streams_outlive_their_store_handle() {
             let reader = Store::open(&path, false).unwrap();
             let spelled: Vec<Quad> = drain_codes(codes, 100)
                 .iter()
-                .map(|codes| codes.map(|c| reader.decode(c).unwrap().unwrap()))
+                .map(|codes| codes.map(|c| reader.decode_with(c, str::to_owned).unwrap().unwrap()))
                 .collect();
             assert_eq!(spelled, want, "{} codes", built.name);
         }
