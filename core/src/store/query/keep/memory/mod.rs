@@ -525,8 +525,8 @@ fn keep_by_pieces(
 impl PieceRows<'_> {
     /// Push onto `kept` the selected rows whose code the keep's `test`
     /// admits, reading it from `codes`, the decoded codes of the rows from
-    /// `first` on: by plain loops, which a filtering iterator's extend is
-    /// not always compiled to.
+    /// `first` on, the test's kind matched once
+    /// ([`KeepTest::admit_into`]).
     fn admit_decoded(
         &self,
         kept: &mut Vec<RowId>,
@@ -536,18 +536,12 @@ impl PieceRows<'_> {
     ) {
         match self {
             PieceRows::Stretch(_) => {
-                for (at, &code) in codes.iter().enumerate() {
-                    if test.admits(code) {
-                        kept.push((first + at) as RowId);
-                    }
-                }
+                let rows = (first as RowId..).zip(codes.iter().copied());
+                test.admit_into(kept, rows);
             }
             PieceRows::Ids(ids) => {
-                for &id in ids.iter() {
-                    if test.admits(codes[id as usize - first]) {
-                        kept.push(id);
-                    }
-                }
+                let rows = ids.iter().map(|&id| (id, codes[id as usize - first]));
+                test.admit_into(kept, rows);
             }
         }
     }
@@ -570,11 +564,8 @@ impl PieceRows<'_> {
         codes.clear();
         codes.resize(rows.len(), 0);
         probe.read_at(rows, codes);
-        for (&row, &code) in rows.iter().zip(codes.iter()) {
-            if test.admits(code) {
-                kept.push(row as RowId);
-            }
-        }
+        let rows = rows.iter().zip(codes.iter());
+        test.admit_into(kept, rows.map(|(&row, &code)| (row as RowId, code)));
     }
 }
 
