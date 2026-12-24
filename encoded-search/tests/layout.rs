@@ -341,6 +341,60 @@ async fn column_chunks_match_canonical() {
     );
 }
 
+/// Runs of rows read whole agree with the canonical data, in the runs'
+/// order: none, one inside a leaf, one over the whole column, many short
+/// runs inside one leaf, runs straddling each leaf boundary, and runs
+/// that end in one leaf beside runs that start in the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn column_chunks_read_runs_whole() {
+    let session = writer_session();
+    let data: Vec<u32> = (0..600_000).map(|i| (i / 11) as u32).collect();
+    let chunks: Vec<ArrayRef> = data
+        .chunks(200_000)
+        .map(|c| struct_chunk(&[("s", c)]))
+        .collect();
+    let file = write_file(&session, chunks, None).await;
+    let root = file.footer().layout().clone();
+    let boundaries: Vec<u64> = flat_leaves(&data_node(&root, "s"))
+        .expect("the column's leaves")
+        .iter()
+        .map(|leaf| leaf.row_offset)
+        .filter(|&start| start > 0)
+        .collect();
+    assert!(!boundaries.is_empty(), "fixture must have a leaf boundary");
+    let column =
+        ColumnChunks::from_struct_layout(&root, "s").expect("the written shape must resolve");
+    let source = file.segment_source();
+    let (len, b) = (data.len() as u64, boundaries[0]);
+    let cases: Vec<Vec<std::ops::Range<u64>>> = vec![
+        vec![],
+        vec![5..9],
+        vec![0..len],
+        (0..200).map(|k| 10 + 7 * k..13 + 7 * k).collect(),
+        boundaries.iter().map(|&b| b - 3..b + 3).collect(),
+        vec![
+            b - 40..b - 30,
+            b - 2..b,
+            b..b + 1,
+            b + 5..b + 6,
+            len - 2..len,
+        ],
+    ];
+    for runs in cases {
+        let got = column
+            .values_in(&runs, &source, &session)
+            .await
+            .unwrap()
+            .expect("all chunks are probeable");
+        let want: Vec<u64> = runs
+            .iter()
+            .flat_map(Clone::clone)
+            .map(|row| u64::from(data[row as usize]))
+            .collect();
+        assert_eq!(got, want, "{} runs from {:?}", runs.len(), runs.first());
+    }
+}
+
 /// Only non-nullable unsigned-integer fields of the struct resolve.
 #[tokio::test(flavor = "multi_thread")]
 async fn column_chunks_decline_unsupported_fields() {
@@ -534,6 +588,14 @@ async fn column_chunks_decline_unsupported_leaf() {
     );
     // A leaf whose encoding declined was fetched all the same.
     assert_eq!((column.chunk_count(), column.fetched_chunks()), (1, 1));
+    assert_eq!(
+        column
+            .values_in(&[0..10, 20..30], &source, &session)
+            .await
+            .unwrap(),
+        None,
+        "runs over a declining leaf"
+    );
     let rows = [0, 7, 2_048, 4_095];
     let taken = column.take(&rows, &source, &session).await.unwrap();
     let want: Vec<u32> = rows.iter().map(|&r| data[r as usize]).collect();

@@ -120,6 +120,61 @@ impl ColumnChunks {
         Ok(Some(values))
     }
 
+    /// Exact values at the rows of `runs` (ascending, disjoint, none empty),
+    /// in order: each chunk leaf the runs reach fetched (and cached) once for
+    /// every piece of them inside it, and each piece read in one pass
+    /// through the leaf's probe ([`SortedProbe::read_into`]), where
+    /// [`Self::values_at`] at the runs' rows would find each row's leaf and
+    /// read the rows as scattered ones. Needs no sort order. `Ok(None)` when
+    /// a leaf the runs reach declines the probe.
+    ///
+    /// # Panics
+    /// Panics if a run ends past `self.row_count()`.
+    pub async fn values_in(
+        &self,
+        runs: &[Range<u64>],
+        source: &Arc<dyn SegmentSource>,
+        session: &VortexSession,
+    ) -> VortexResult<Option<Vec<u64>>> {
+        // The runs ascend, so the last one's end bounds them all.
+        if let Some(last) = runs.last() {
+            assert!(last.end <= self.row_count, "run {last:?} out of bounds");
+        }
+        let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
+        let mut values = vec![0; len];
+        let (mut i, mut at) = (0, 0);
+        // The first row still to read: a run's start, or a leaf's where the
+        // run goes on into it.
+        let mut from = runs.first().map_or(0, |run| run.start);
+        while i < runs.len() {
+            debug_assert!(!runs[i].is_empty(), "an empty run");
+            let idx = self.leaf_holding(from);
+            let leaf = &self.chunks[idx];
+            let Some(probe) = self.chunk_probe(idx, source, session).await? else {
+                return Ok(None);
+            };
+            while i < runs.len() && from < leaf.end() {
+                let to = runs[i].end.min(leaf.end());
+                let rows = (to - from) as usize;
+                // The local row is below the leaf's row count, which its
+                // fetch checked fits a `usize`.
+                probe.probe().read_into(
+                    (from - leaf.row_offset) as usize,
+                    &mut values[at..at + rows],
+                );
+                at += rows;
+                if to < runs[i].end {
+                    // The run goes on into the next leaf.
+                    from = to;
+                } else {
+                    i += 1;
+                    from = runs.get(i).map_or(from, |run| run.start);
+                }
+            }
+        }
+        Ok(Some(values))
+    }
+
     /// The values at `rows` (ascending), as one array of the column's dtype:
     /// each leaf holding some of them takes them from its array in the wire
     /// encoding (the take kernels decode only what they touch), and only
