@@ -11,6 +11,7 @@ use vortex_buffer::Buffer;
 
 use crate::error::{Result, VortexRdfError};
 use crate::store::array::{batch_ranges, rechunk};
+use crate::store::indexes::serve::PointRead;
 use crate::store::indexes::{FileServePlan, PlanRead};
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::file::cut_each;
@@ -32,9 +33,9 @@ pub(super) fn code_chunks(
     let read = plan.read()?;
     let (plan, file) = (plan.clone(), Arc::clone(file));
     let codes = match read {
-        // Kept rows, or a point-sized run: each batch's codes
-        // point by point, straight into code buffers.
-        PlanRead::Points(positions) => point_batches(positions, batch_rows, move |batch| {
+        // Kept rows, or runs: each batch's codes point by point,
+        // straight into code buffers.
+        PlanRead::Points(rows) => point_batches(rows, batch_rows, move |batch| {
             let (plan, file) = (plan.clone(), Arc::clone(&file));
             async move { plan.codes_at(&file, &batch).await }
         }),
@@ -66,12 +67,12 @@ pub(super) async fn row_chunks(
     }
     let read = plan.read()?;
     let (plan, file) = (plan.clone(), Arc::clone(file));
-    // Kept rows, or a point-sized run: each batch's rows point by
-    // point; else the plan's scan, split by split.
+    // Kept rows, or runs: each batch's rows point by point; else
+    // the plan's scan, split by split.
     let chunks = match read {
-        PlanRead::Points(positions) => {
+        PlanRead::Points(rows) => {
             let plan = plan.clone();
-            point_batches(positions, batch_rows, move |batch| {
+            point_batches(rows, batch_rows, move |batch| {
                 let (plan, file) = (plan.clone(), Arc::clone(&file));
                 async move { plan.rows_at(&file, &batch).await }
             })
@@ -102,20 +103,19 @@ async fn typed_rows(
         .boxed())
 }
 
-/// The plan's rows at `positions`, `batch_rows` of them a batch, each batch
-/// read by `read` when it is pulled: a served file stream's point reads.
+/// The plan's rows `rows`, `batch_rows` of them a batch
+/// ([`PointRead::batches`]), each batch read by `read` when it is pulled: a
+/// served file stream's point reads.
 fn point_batches<T, Fut>(
-    positions: Buffer<u64>,
+    rows: PointRead,
     batch_rows: usize,
-    read: impl Fn(Buffer<u64>) -> Fut + Send + 'static,
+    read: impl Fn(PointRead) -> Fut + Send + 'static,
 ) -> BoxStream<'static, Result<T>>
 where
     T: Send + 'static,
     Fut: Future<Output = Result<T>> + Send + 'static,
 {
-    stream::iter(batch_ranges(positions.len(), batch_rows))
-        .then(move |batch| read(positions.slice(batch)))
-        .boxed()
+    stream::iter(rows.batches(batch_rows)).then(read).boxed()
 }
 
 /// The base's `columns` at the base row ids `ids` (any order, each once, not

@@ -203,6 +203,13 @@ override_hook! {
     /// chunk its searches cross has no probe.
     LOCATION_DECLINES: bool, forced_location_declines, ForcedLocationDeclines;
 
+    /// While alive, a served view's point reads of its index's columns
+    /// decline on this thread when `true` (`serve/memory.rs`,
+    /// `scan/file_reads.rs`), as they do where a column or a chunk of it has
+    /// no probe: a take at the rows' positions reads them in memory, a scan
+    /// at their row indices on file.
+    POINT_READS_DECLINE: bool, forced_point_reads_decline, ForcedPointReadsDecline;
+
     /// While alive, this thread's reads decide their checked rows zone by
     /// zone (`true`) or row by row (`false`), whatever `VORTEX_RDF_ZONES`
     /// says.
