@@ -8,8 +8,12 @@
 //! in base order (`served/keep.rs`, through `query/keep/subjects.rs`).
 //! Each is written once over [`Served`], the view's plan beside its base: the
 //! one place a narrowing reads through a backend (the view's rows, the
-//! index's columns at them) and builds the narrowed view.
+//! index's columns at them) and builds the narrowed view. A file view's
+//! [`Served`], and the window and partitions that await its plan's reads,
+//! are in `file`.
 
+#[cfg(feature = "file-io")]
+mod file;
 mod keep;
 
 use std::ops::Range;
@@ -109,25 +113,6 @@ impl<'a> Served<'a> {
         let plan = memory.serve.as_ref()?;
         let backend = Backend::Memory { memory, plan };
         Some((Served { quads, backend }, plan))
-    }
-
-    /// [`of`](Self::of) a file view, beside its base and plan.
-    #[cfg(feature = "file-io")]
-    fn file(quads: &'a QuadsSource) -> Option<(Self, &'a FileBase, &'a FileServePlan)> {
-        let base = quads.file()?;
-        let plan = base.serve.as_ref()?;
-        let backend = Backend::File { base, plan };
-        Some((Served { quads, backend }, base, plan))
-    }
-
-    /// A file served view beside its span, its run located.
-    #[cfg(feature = "file-io")]
-    async fn file_span(quads: &'a QuadsSource) -> Result<Option<(Self, ServedSpan)>> {
-        let Some((served, _, plan)) = Self::file(quads) else {
-            return Ok(None);
-        };
-        let span = plan.located_span().await?;
-        Ok(Some((served, span)))
     }
 
     /// Whether a narrowing left the view part of its run (a window, keep,
@@ -451,26 +436,6 @@ impl VortexRdfStore {
         self.served_window_of(&served, rows).map(Some)
     }
 
-    /// The window of a view a file plan serves, itself served: rows
-    /// `offset..offset + limit` of the view in its index's order, an
-    /// unlocated run's first rows read in pieces up to them and any other
-    /// window cut from the run, located first
-    /// ([`window_span`](FileServePlan::window_span)), built as
-    /// [`served_window_of`](Self::served_window_of) builds it. `None` for a
-    /// view no file plan serves.
-    #[cfg(feature = "file-io")]
-    pub(in crate::store) async fn served_window_file(
-        &self,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Option<Self>> {
-        let Some((served, _, plan)) = Served::file(&self.quads) else {
-            return Ok(None);
-        };
-        let rows = plan.window_span(offset, limit).await?;
-        self.served_window_of(&served, rows).map(Some)
-    }
-
     /// The window of a served view (`served`) over `rows`, its rows the
     /// window holds, itself served: a part of its range (whose ids are read
     /// off those rows of the rid column alone: in memory at once, on file on
@@ -502,21 +467,6 @@ impl VortexRdfStore {
             return Ok(None);
         };
         let span = plan.span()?.clone();
-        self.served_partitions_of(&served, &span, n)
-    }
-
-    /// A view a file plan serves cut into served windows, as
-    /// [`served_partitions_of`](Self::served_partitions_of) cuts it, an
-    /// unlocated run located first. `None` for a view no file plan serves,
-    /// or with no row.
-    #[cfg(feature = "file-io")]
-    pub(in crate::store) async fn served_partitions_file(
-        &self,
-        n: usize,
-    ) -> Result<Option<Vec<Self>>> {
-        let Some((served, span)) = Served::file_span(&self.quads).await? else {
-            return Ok(None);
-        };
         self.served_partitions_of(&served, &span, n)
     }
 
