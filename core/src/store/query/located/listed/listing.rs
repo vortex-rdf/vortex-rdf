@@ -1,7 +1,9 @@
-//! [`Listing`]: a set of codes on `p` or `o` read from their runs in the
-//! slot's own index, each code's run searched once and the runs' rows,
-//! checked in place, merged by row id: a located run's set and a view's
-//! alike list through it.
+//! [`Listing`]: a set's or a range's codes on `p` or `o` read from the
+//! slot's own index, the rows they hold checked in place and merged by row
+//! id: a set's codes each searched once, a range as its codes, each searched
+//! as a set's is, or as the index's one slice from its first code up to its
+//! end, found by two searches. A located run's keep and a view's alike list
+//! through it.
 
 use std::ops::Range;
 
@@ -11,23 +13,27 @@ use super::super::column::Column;
 use super::super::plan::{REFERENCES, TABLES, Tables};
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::query::keep::Keep;
 use crate::store::schema::{GRAPH_SLOT, TermCode};
 
-/// A set of `codes` on `slot` read from their runs in the slot's own index,
+/// A set's or a range's codes on `slot` read from the slot's own index,
 /// merged by row id ([`listed_ids`](Self::listed_ids)): a copy whose key
 /// leads with the slot, each code's run narrowed by binary search to the
 /// bound slots after it in the copy's key order, the bound slots past those
 /// checked in place on the copy's own columns; else the slot's reference
 /// index, a bound graph checked in place on its child's own `g` where it
-/// holds one. Every row listed lies in `span`'s quad-table rows: each run
-/// cut to them by binary search where its row ids ascend, else its rows
-/// outside them dropped as read.
+/// holds one. A range's slice is narrowed by no search: every bound slot
+/// its codes' runs would be narrowed to is checked in place. Every row
+/// listed lies in `span`'s quad-table rows: each run cut to them by binary
+/// search where its row ids ascend, else its rows outside them dropped as
+/// read.
 pub(super) struct Listing {
     /// The kept slot, named only by the searches' events, which tests alone
     /// record.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) slot: usize,
-    pub(super) codes: Buffer<TermCode>,
+    /// What the listing searches the index's kept column for.
+    listed: Listed,
     /// The index's column of the kept slot, which it sorts.
     lead: Column,
     /// The bound slots after the kept one leading a copy's key order, in
@@ -50,9 +56,42 @@ pub(super) struct Listing {
     covered: u32,
 }
 
+/// What [`searched_or_found`](Listing::searched_or_found) makes of a
+/// listing's runs.
+pub(super) enum Searched {
+    /// Taken by the weighing: the runs, and the rows they list.
+    Taken(Vec<Range<u64>>, u64),
+    /// Passed up by the weighing once found: a range's slice, which its two
+    /// searches find before it is weighed.
+    Found(Vec<Range<u64>>, u64),
+    /// Ended by the weighing before every run was found, or by a file chunk
+    /// that declines a search.
+    Ended,
+}
+
+/// What a listing searches its index's kept column for.
+enum Listed {
+    /// A set's codes, ascending, each searched once.
+    Set(Buffer<TermCode>),
+    /// A range's codes, each searched as a set's code is.
+    Codes(Range<TermCode>),
+    /// A range's slice: the rows from its first code up to its end.
+    Slice(Range<TermCode>),
+}
+
+impl Listed {
+    /// A set's codes, or a range's.
+    fn of(keep: &Keep) -> Self {
+        match keep {
+            Keep::Set(codes) => Self::Set(codes.clone()),
+            Keep::Range(lo, hi) => Self::Codes(*lo..*hi),
+        }
+    }
+}
+
 impl Listing {
-    /// The listing of a set of `codes` on `slot` (`p` or `o`), over rows
-    /// whose bound slots are `pins` (`slot` among the free ones), within
+    /// The listing of `keep`, a set or a range on `slot` (`p` or `o`), over
+    /// rows whose bound slots are `pins` (`slot` among the free ones), within
     /// `span`'s quad-table rows, every one of which holds the pins of the
     /// span's bits: from a copy whose key leads with `slot`, else from the
     /// slot's reference index. A copy lists rows holding every pin, a
@@ -61,15 +100,19 @@ impl Listing {
     /// a copy's run of its bound prefix lists its row ids ascending where its
     /// key order past the prefix ascends in `(s, p, o, g)` position too
     /// (`index:ospg` past `o` or `(o, s)`, `index:posg` past `(p, o)`), as a
-    /// reference index's run of a code always does. `None` for any other
-    /// slot, or with neither index.
+    /// reference index's run of a code always does. A range of more than two
+    /// codes is listed as its codes where the index narrows each code's run
+    /// past its search and `pays(codes)` (the planner takes a listing that
+    /// searches that many codes before any search), else as its slice.
+    /// `None` for any other slot, or with neither index.
     pub(super) fn of(
         tables: &Tables<'_>,
         slot: usize,
-        codes: &Buffer<TermCode>,
+        keep: &Keep,
         pins: &[Option<TermCode>; 4],
         span: Option<(Range<u64>, u32)>,
         sorted: bool,
+        pays: impl FnOnce(usize) -> bool,
     ) -> Option<Self> {
         let (span, span_pins) = span.unzip();
         let copy = TABLES.iter().position(|&(_, order)| order[0] == slot);
@@ -82,9 +125,9 @@ impl Listing {
                 .take_while(|&&key| pins[key].is_some())
                 .count();
             let pinned = |&key: &usize| Some((columns[key].clone(), pins[key]?));
-            return Some(Self {
+            let listing = Self {
                 slot,
-                codes: codes.clone(),
+                listed: Listed::of(keep),
                 lead: columns[slot].clone(),
                 narrowing: order[1..prefix].iter().filter_map(pinned).collect(),
                 reference: false,
@@ -93,9 +136,10 @@ impl Listing {
                 span,
                 ascending: sorted && order[prefix..].is_sorted(),
                 covered: pin_bits(pins),
-            });
+            };
+            return Some(listing.sliced(pays));
         }
-        let mut listing = Self::by_reference(tables, slot, codes)?;
+        let mut listing = Self::reference(tables, slot, keep)?;
         let index = REFERENCES.iter().position(|&(_, key)| key == slot)?;
         if let Some(code) = pins[GRAPH_SLOT]
             && let Some(graph) = tables.reference_graph(index)
@@ -105,23 +149,26 @@ impl Listing {
         }
         listing.span = span;
         listing.covered |= span_pins.unwrap_or(0) & pin_bits(pins);
-        Some(listing)
+        Some(listing.sliced(pays))
     }
 
-    /// The listing of a set of `codes` on `slot` from the slot's reference
-    /// index alone, checking no pin: a reference run's set, on its other
-    /// reference slot, which the run checks by id. `None` for a slot with
-    /// no reference index, or a base without one.
-    pub(super) fn by_reference(
-        tables: &Tables<'_>,
-        slot: usize,
-        codes: &Buffer<TermCode>,
-    ) -> Option<Self> {
+    /// The listing of `keep`, a set or a range on `slot`, from the slot's
+    /// reference index alone, checking no pin: a reference run's keep, on
+    /// its other reference slot, which the run checks by id. A range of more
+    /// than two codes is listed as its slice. `None` for a slot with no
+    /// reference index, or a base without one.
+    pub(super) fn by_reference(tables: &Tables<'_>, slot: usize, keep: &Keep) -> Option<Self> {
+        Some(Self::reference(tables, slot, keep)?.sliced(|_| false))
+    }
+
+    /// The listing of `keep` on `slot` from the slot's reference index,
+    /// checking no pin, a range left unsliced.
+    fn reference(tables: &Tables<'_>, slot: usize, keep: &Keep) -> Option<Self> {
         let index = REFERENCES.iter().position(|&(_, key)| key == slot)?;
         let [val, rid] = tables.reference(index)?;
         Some(Self {
             slot,
-            codes: codes.clone(),
+            listed: Listed::of(keep),
             lead: val.clone(),
             narrowing: Vec::new(),
             reference: true,
@@ -133,34 +180,130 @@ impl Listing {
         })
     }
 
+    /// This listing, a range of more than two codes listed as its slice
+    /// unless the index narrows each code's run past its search and
+    /// `pays(codes)`: the slice's rows are then checked in place for the
+    /// bound slots its codes' runs would be narrowed to, and dropped as read
+    /// outside the span, their row ids ascending only code by code.
+    fn sliced(mut self, pays: impl FnOnce(usize) -> bool) -> Self {
+        let Listed::Codes(range) = &self.listed else {
+            return self;
+        };
+        let codes = range_codes(range);
+        if codes <= 2 || self.narrows() && pays(codes) {
+            return self;
+        }
+        self.listed = Listed::Slice(range.clone());
+        self.checked.append(&mut self.narrowing);
+        self.ascending = false;
+        self
+    }
+
+    /// Whether each code's run is narrowed past its search: to the bound
+    /// slots after the kept one, or cut to the span by binary search. A run
+    /// neither narrows (a reference run's, which the run checks by id) is
+    /// searched alone.
+    fn narrows(&self) -> bool {
+        !self.narrowing.is_empty() || self.span.is_some() && self.ascending
+    }
+
+    /// The codes the listing searches its index for: a set's, a range's
+    /// listed code by code, or two, a range's slice's first code and end.
+    pub(super) fn searches(&self) -> usize {
+        match &self.listed {
+            Listed::Set(codes) => codes.len(),
+            Listed::Codes(range) => range_codes(range),
+            Listed::Slice(_) => 2,
+        }
+    }
+
+    /// The fewest codes a listing of `keep` searches its index for, which
+    /// a caller weighs before building it: a set's codes, and a range's up
+    /// to two, its slice's, where a listing narrowing each code's run may
+    /// search them all.
+    pub(super) fn least_searches(keep: &Keep) -> usize {
+        match keep {
+            Keep::Set(codes) => codes.len(),
+            Keep::Range(lo, hi) => range_codes(&(*lo..*hi)).min(2),
+        }
+    }
+
     /// The bits (`1 << slot`) of the bound slots every row listed holds,
     /// which the rows need not be checked for.
     pub(super) fn covered(&self) -> u32 {
         self.covered
     }
 
-    /// The runs the codes (ascending) hold in the index, each searched once
-    /// and then [`narrowed`](Self::narrowed), and the rows they list between
-    /// them, `weigh(searched, listed)` asked after each search with the
-    /// codes searched so far and the rows their runs list: `false` ends the
-    /// listing. A code repeated, in a set built as `Keep::Set` directly, is
+    /// The runs the listing's codes hold in the index, and the rows they
+    /// list between them, `weigh(searched, listed)` asked with the codes
+    /// searched so far and the rows their runs list: `false` ends the
+    /// listing. A set's or a range's codes (ascending) are each searched once
+    /// and then [`narrowed`](Self::narrowed), the weighing asked after each
+    /// search; a code repeated, in a set built as `Keep::Set` directly, is
     /// searched once and counted with its repeats, so `searched` counts the
-    /// codes as given, as the weighing's code count does. `None` where it
-    /// ends, or a file chunk declines a search.
+    /// codes as given, as the weighing's code count does. A range's slice is
+    /// one run, found by searching its first code and its end, the weighing
+    /// asked once, after both, as of two codes. `None` where it ends, or a
+    /// file chunk declines a search.
     pub(super) async fn searched_runs(
         &self,
         mut weigh: impl FnMut(usize, u64) -> bool,
     ) -> Result<Option<(Vec<Range<u64>>, u64)>> {
-        let mut runs = Vec::with_capacity(self.codes.len());
+        match &self.listed {
+            Listed::Set(codes) => {
+                let same = codes.chunk_by(|a, b| a == b);
+                let codes_searched = same.map(|same| (same[0], same.len()));
+                self.searched_codes(codes_searched, codes.len(), weigh)
+                    .await
+            }
+            Listed::Codes(range) => {
+                let codes = range.clone().map(|code| (code, 1));
+                self.searched_codes(codes, 0, weigh).await
+            }
+            Listed::Slice(range) => {
+                let found = self.found_slice(range.clone()).await?;
+                Ok(found.filter(|&(_, listed)| weigh(2, listed)))
+            }
+        }
+    }
+
+    /// [`searched_runs`](Self::searched_runs) for a window that may pass the
+    /// listing up and list it later: a range's slice, which its two searches
+    /// find before it is weighed, is handed back where the weighing passes
+    /// it up, for the later listing to take without searching it again.
+    pub(super) async fn searched_or_found(
+        &self,
+        mut weigh: impl FnMut(usize, u64) -> bool,
+    ) -> Result<Searched> {
+        let Listed::Slice(range) = &self.listed else {
+            return Ok(match self.searched_runs(weigh).await? {
+                Some((runs, listed)) => Searched::Taken(runs, listed),
+                None => Searched::Ended,
+            });
+        };
+        Ok(match self.found_slice(range.clone()).await? {
+            Some((runs, listed)) if weigh(2, listed) => Searched::Taken(runs, listed),
+            Some((runs, listed)) => Searched::Found(runs, listed),
+            None => Searched::Ended,
+        })
+    }
+
+    /// The runs `codes`, each with its repeats, hold in the index, each
+    /// searched once and then narrowed, as
+    /// [`searched_runs`](Self::searched_runs) lists a set's or a range's,
+    /// into a vector of `capacity`.
+    async fn searched_codes(
+        &self,
+        codes: impl Iterator<Item = (TermCode, usize)>,
+        capacity: usize,
+        mut weigh: impl FnMut(usize, u64) -> bool,
+    ) -> Result<Option<(Vec<Range<u64>>, u64)>> {
+        let mut runs = Vec::with_capacity(capacity);
         let mut listed = 0;
-        // A set with no bound slot to narrow its runs to and no span to cut
-        // them to (a reference run's, which the run checks by id) is searched
-        // in each code's run alone.
-        let narrows = !self.narrowing.is_empty() || self.span.is_some() && self.ascending;
+        let narrows = self.narrows();
         let mut searched = 0;
-        for same in self.codes.chunk_by(|a, b| a == b) {
-            let code = same[0];
-            searched += same.len();
+        for (code, repeats) in codes {
+            searched += repeats;
             if self.reference {
                 observe!(ReferenceSearched { slot: self.slot });
             }
@@ -182,6 +325,29 @@ impl Listing {
             }
         }
         Ok(Some((runs, listed)))
+    }
+
+    /// A range's slice: the index's one run from the start of `range`'s
+    /// first code to the start of its end, found by two searches, and the
+    /// rows it lists, which the caller weighs as of two codes. `None` where
+    /// a file chunk declines a search.
+    async fn found_slice(&self, range: Range<TermCode>) -> Result<Option<(Vec<Range<u64>>, u64)>> {
+        let mut starts = [0; 2];
+        for (start, code) in starts.iter_mut().zip([range.start, range.end]) {
+            if self.reference {
+                observe!(ReferenceSearched { slot: self.slot });
+            }
+            let Some(run) = self.lead.bounds(code).await? else {
+                return Ok(None);
+            };
+            *start = run.start;
+        }
+        let [from, to] = starts;
+        let listed = to.saturating_sub(from);
+        Ok(Some((
+            Vec::from_iter((from < to).then_some(from..to)),
+            listed,
+        )))
     }
 
     /// `run`, the index's rows holding a code in the kept slot, narrowed key
@@ -243,6 +409,12 @@ impl Listing {
         debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
         Ok(ids)
     }
+}
+
+/// The codes from `range`'s first up to its end: none past an end at or
+/// below its first, and `usize::MAX` for more than a `usize` counts.
+fn range_codes(range: &Range<TermCode>) -> usize {
+    usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(usize::MAX)
 }
 
 /// The bits (`1 << slot`) of the slots `pins` binds.

@@ -128,6 +128,156 @@ async fn set_keeps_on_reference_runs_list_their_codes() {
     }
 }
 
+/// A range keep on the other reference slot of a reference run is read
+/// from that slot's index as a set is, wherever it answers (its costs
+/// forced to nothing): as the index's one slice from the range's first code
+/// to its end, found by two searches, or, a range of one code, by that
+/// code's search. Its rows are the unkept probe's rows it admits, in their
+/// order, window for window and chunk for chunk, and its count counts them.
+/// A keep beside it is tested on the rows it lists, a second range on its
+/// slot too, a pinned one leaves it to list, a range running past the
+/// dictionary lists to the index's end, and an empty or inverted range
+/// leaves no row, listing nothing.
+#[tokio::test]
+async fn range_keeps_on_reference_runs_list_their_slice() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = keep_quads();
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let past = store.dict_reader().unwrap().len() as TermCode + 3;
+        let all = row_list(store).await;
+        let [_, p, o, g] = all[all.len() / 2];
+        let (preds, objects, graphs) = (
+            slot_codes(&all, 1),
+            slot_codes(&all, 2),
+            slot_codes(&all, 3),
+        );
+        let four_objects = (QuadColumn::O, Keep::range(objects[1]..objects[5]));
+        let predicate = CodePattern::new(None, Some(p), None, None);
+        // (pattern, keeps, tested, the listed slot, its index's searches)
+        let cases = [
+            // `index:ref-p`'s run of `p`, alone and checked on `g`.
+            (predicate, vec![four_objects.clone()], false, 2, 2),
+            (
+                CodePattern::new(None, Some(p), None, Some(g)),
+                vec![four_objects.clone()],
+                false,
+                2,
+                2,
+            ),
+            // `index:ref-o`'s run of `o`, its last two predicates kept by a
+            // range running past the dictionary.
+            (
+                CodePattern::new(None, None, Some(o), None),
+                vec![(QuadColumn::P, Keep::range(preds[1]..past))],
+                false,
+                1,
+                2,
+            ),
+            // A keep left to test beside the listed one.
+            (
+                predicate,
+                vec![
+                    (QuadColumn::G, Keep::range(graphs[1]..graphs[3])),
+                    four_objects.clone(),
+                ],
+                true,
+                2,
+                2,
+            ),
+            // Two ranges on one slot: the first listed, the second tested
+            // on the rows it lists.
+            (
+                predicate,
+                vec![
+                    four_objects.clone(),
+                    (QuadColumn::O, Keep::range(objects[4]..objects[6])),
+                ],
+                true,
+                2,
+                2,
+            ),
+            // A pinned keep beside the listed one.
+            (
+                predicate,
+                vec![(QuadColumn::P, Keep::range(p..p + 1)), four_objects.clone()],
+                false,
+                2,
+                2,
+            ),
+            // A range of one code is that code: one search.
+            (
+                predicate,
+                vec![(QuadColumn::O, Keep::range(objects[1]..objects[1] + 1))],
+                false,
+                2,
+                1,
+            ),
+            // A range running past the dictionary.
+            (
+                predicate,
+                vec![(QuadColumn::O, Keep::range(objects[1]..past))],
+                false,
+                2,
+                2,
+            ),
+        ];
+        for (pattern, keeps, tested, slot, searches) in cases {
+            let what = format!("{residency}: {pattern:?}, keeps {keeps:?}");
+            let probe = Probe::from(pattern);
+            let unkept = probe_rows(store, &probe).await;
+            let kept = Probe { keeps, ..probe };
+            let want = admitted(&unkept, &kept.keeps);
+            assert!(
+                !want.is_empty() && want.len() < unkept.len(),
+                "{what}: the keeps keep some of the run's {} rows",
+                unkept.len()
+            );
+            let first = assert_kept_reads(store, &kept, &want, &what).await;
+            let count = |pick: &dyn Fn(&Event) -> bool| first.iter().filter(|e| pick(e)).count();
+            assert_eq!(
+                count(&|event| *event == Event::ProbeLocated),
+                1,
+                "{what}: the run"
+            );
+            assert_eq!(
+                count(&|event| matches!(event, Event::LocatedKeepListed(_))),
+                1,
+                "{what}: listed"
+            );
+            assert_eq!(
+                count(&|event| matches!(event, Event::LocatedKeepTested(_))),
+                usize::from(tested),
+                "{what}: tested"
+            );
+            assert_eq!(
+                count(&|event| *event == Event::ReferenceSearched { slot }),
+                searches,
+                "{what}: searches"
+            );
+            for empty in [Keep::set([]), Keep::Range(objects[5], objects[1])] {
+                let what = format!("{what}, beside {empty:?}");
+                let empty = kept.clone().keep(QuadColumn::O, empty);
+                let mut rec = Recorder::start();
+                assert!(probe_rows(store, &empty).await.is_empty(), "{what}: empty");
+                assert!(
+                    !rec.take()
+                        .iter()
+                        .any(|event| matches!(event, Event::LocatedKeepListed(_))),
+                    "{what}: an empty keep lists nothing"
+                );
+                assert_eq!(store.count_probe(&empty).await.unwrap(), 0, "{what}");
+            }
+        }
+    }
+}
+
 /// A hub subject `<h>` with 101 quads, `<h> <q{i}> "x"` for `i` below 5,
 /// `<h> <q{i}> "y{i}"` past them and `<h> <q0> "z"`, beside `<a> <q0> "x"`,
 /// `<a> <q2> "x"` and `<b> <q2> "x"`, in the default graph: `"x"`'s run in
@@ -281,6 +431,52 @@ async fn listing_weighs_its_codes_and_rows_against_the_test() {
             let _costs = ForcedListingTestRows::set(costs);
             let kept = probe.clone().keep(QuadColumn::O, Keep::set(objects));
             let want = admitted(&unkept, &kept.keeps);
+            assert_listing(store, &kept, &want, outcome, &what).await;
+        }
+    }
+}
+
+/// A range's slice is weighed as a set's codes are, its two searches taken
+/// for its codes: on the tree's run of `sub` (399 rows), the range from
+/// `n0001` up to `n0005` (four parents, a set of whom costs 400 rows before
+/// any search at 100 rows a code) lists its 20 children while its two
+/// searches and their rows cost less than the run's rows, and is tested
+/// past that, before any search or after both; a range of one code is
+/// weighed as that code alone.
+#[tokio::test]
+async fn a_ranges_slice_weighs_two_searches_and_its_rows() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(400);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let first = code_of(store, "<http://example.org/n0001>").await;
+        let second = code_of(store, "<http://example.org/n0002>").await;
+        let fifth = code_of(store, "<http://example.org/n0005>").await;
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 399, "{residency}: sub's run");
+        let range = Keep::range(first..fifth);
+        for (costs, keep, outcome, children) in [
+            // 2 × 100 + 20 × 1 = 220 rows of the test, against 399.
+            ((100, 1), range.clone(), (true, 2), 20),
+            // 2 × 100 + 20 × 10 = 400, once both searches show its rows.
+            ((100, 10), range.clone(), (false, 2), 20),
+            // 2 × 200 = 400, before any search.
+            ((200, 1), range.clone(), (false, 0), 20),
+            // 100 + 5 × 1 = 105 rows, after its one search.
+            ((100, 1), Keep::range(first..second), (true, 1), 5),
+        ] {
+            let what = format!("{residency}: costs {costs:?}, {keep:?}");
+            let _costs = ForcedListingTestRows::set(costs);
+            let kept = probe.clone().keep(QuadColumn::O, keep);
+            let want = admitted(&unkept, &kept.keeps);
+            assert_eq!(want.len(), children, "{what}: the parents' children");
             assert_listing(store, &kept, &want, outcome, &what).await;
         }
     }
@@ -571,7 +767,9 @@ async fn a_window_lists_the_rest_once_its_test_costs_the_listing() {
 /// no other in its first two blocks (12,288 rows), and takes the rest from
 /// the listing, which lists the first five too, cut at the row the test
 /// stopped at: its rows, count and chunks are the test's, each row once. A
-/// range kept before the set, short of `n1998`, is still tested on the rows
+/// range kept before the set, short of `n1998`, is searched first, its slice
+/// of `index:ref-o` too long for even a read of every row to list, so the
+/// window leaves its relisting to the set; it is still tested on the rows
 /// listed, which it leaves none of.
 #[tokio::test]
 async fn a_window_goes_on_from_its_test_to_its_listing() {
@@ -633,6 +831,74 @@ async fn a_window_goes_on_from_its_test_to_its_listing() {
     }
 }
 
+/// A window relists a range's slice as it does a set's codes. Over `sub`'s
+/// 19,999 rows in a tree of 20,000 nodes, the range from `n1990` up to
+/// `n1998` holds 88 codes (`n1990` to `n1997`, and the 80 nodes `n19900` to
+/// `n19979` spelled between them), and its slice of `index:ref-o` the 40
+/// children of `n1990` to `n1997` (`n9951` to `n9990`), every one past the
+/// run's first two blocks. At 2,040 rows a search and one a row listed, a
+/// window of one row or of three takes the slice's two searches, 4,080
+/// rows, to cost less than its test, searches it, and passes it up at
+/// 4,120 rows against the first block's 4,096, keeping the slice it found.
+/// Its test reads that block and lists the rest of the run from that slice,
+/// searching it no more, once it has read two blocks (12,288 rows), past the
+/// slice's 4,120. Its rows, count and chunks are the test's.
+#[tokio::test]
+async fn a_window_relists_a_ranges_slice() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((2_040, 1));
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let from = code_of(store, "<http://example.org/n1990>").await;
+        let to = code_of(store, "<http://example.org/n1998>").await;
+        assert_eq!(to - from, 88, "{residency}: the range's codes");
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        assert_eq!(unkept.len(), 19_999, "{residency}: sub's run");
+        let kept = probe.keep(QuadColumn::O, Keep::range(from..to));
+        let every = admitted(&unkept, &kept.keeps);
+        assert_eq!(every.len(), 40, "{residency}: the parents' children");
+        for (offset, limit) in [(0, 1), (1, 2)] {
+            let what = format!("{residency}: window {offset}, {limit}");
+            let windowed = kept.clone().window(offset, Some(limit));
+            let want = &every[offset..offset + limit];
+            let mut rec = Recorder::start();
+            assert_eq!(probe_rows(store, &windowed).await, want, "{what}: rows");
+            let events = rec.take();
+            assert_eq!(
+                tested_then_listed(&events),
+                (12_288, Some(40)),
+                "{what}: rows tested, then listed"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| **event == Event::ReferenceSearched { slot: 2 })
+                    .count(),
+                2,
+                "{what}: the slice's two searches, at the start alone"
+            );
+            assert_eq!(
+                store.count_probe(&windowed).await.unwrap(),
+                want.len(),
+                "{what}: count"
+            );
+            assert_eq!(
+                chunked_rows(store, &windowed, 2).await,
+                want,
+                "{what}: chunks"
+            );
+        }
+    }
+}
+
 /// The listed-keep benches' probe (`listed_keep_probe` in
 /// `benches/benchmark.rs`) lists its set under the measured costs, the
 /// path the benches mean to time, which they cannot see: `(? sub ?)` over
@@ -664,6 +930,39 @@ async fn the_listed_keep_benches_list() {
             let what = format!("{residency}: limit {limit:?}");
             let windowed = kept.clone().window(0, limit);
             assert_listing(store, &windowed, &want, (true, 8), &what).await;
+        }
+    }
+}
+
+/// The listed-range bench's probe (`probe_keep_range_listed_count` in
+/// `benches/benchmark.rs`) lists its range under the measured costs, the
+/// path the bench means to time, which it cannot see: `(? sub ?)` over a
+/// tree of 20,000 nodes by reference, its 19,999 rows kept to the 40
+/// children of the parents `n0000` to `n0007`, counted and read to 64
+/// rows, searches the range's slice of `index:ref-o` (two searches) and
+/// lists its 40 rows.
+#[tokio::test]
+async fn the_listed_range_benches_list() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = tree_quads(20_000);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let sub = code_of(store, "<http://example.org/sub>").await;
+        let lo = code_of(store, "<http://example.org/n0000>").await;
+        let hi = code_of(store, "<http://example.org/n0008>").await;
+        assert_eq!(hi - lo, 8, "{residency}: eight parents' codes");
+        let probe = Probe::from(CodePattern::new(None, Some(sub), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        let kept = probe.keep(QuadColumn::O, Keep::range(lo..hi));
+        let want = admitted(&unkept, &kept.keeps);
+        assert_eq!(want.len(), 40, "{residency}: five children a parent");
+        for limit in [None, Some(64)] {
+            let what = format!("{residency}: limit {limit:?}");
+            let windowed = kept.clone().window(0, limit);
+            assert_listing(store, &windowed, &want, (true, 2), &what).await;
         }
     }
 }

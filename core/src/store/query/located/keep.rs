@@ -1,32 +1,31 @@
-//! A probe's keeps on the located run of its pattern
-//! ([`LocatedRun::keep`]), settled first by the store's bounds and taken in
-//! column order, as `keep_many`'s are: each keep narrows the run by the
-//! cheapest step its slot allows, as a served view's keep does
-//! (`query/served/keep.rs`).
-//! A slot the pattern binds holds one code over the run, which the keep
-//! admits or not; the slot the run sorts, the key after its bound prefix,
-//! is searched for the keep's span, which a range, or a set of one code,
-//! fills; a set on `p` or `o` that the run neither binds nor sorts is read
-//! from its codes' own runs in that slot's own index where those cost less
-//! than the test, which a window ends at its last row
-//! ([`listed`](LocatedRun::listed)), or, on a reference run, by a window
-//! from where its test has cost more ([`relisted`](LocatedRun::relisted));
-//! any other keep is tested on the run's rows as its blocks are read, after
-//! the run's checks by row id ([`kept`](LocatedRun::kept)), where the zone
-//! maps of the table it is read from class those rows, only in the zones
-//! they leave unsettled.
-//! Before any set is listed, the run
-//! declines, for the general match, a keep that match looks up for less
-//! than the test costs: one on the slot the run sorts, which it searches,
-//! or a set of subjects, which it locates in the base, sorted by subject
-//! ([`Question::RunDecline`]), on a copy index's run only while that match
-//! looks the keep up rather than pass over its view, its read of a gap
-//! run's checks counted in ([`still_declines`](LocatedRun::still_declines)).
-//! So does a run longer than a checked run is read row by row
-//! ([`GAP_ROWS`], [`Question::RunLength`]). A run whose keeps
-//! are tested asks its base's statistics for them beside its checks: their
-//! whole columns' bounds settle a keep for every row, and the zone maps
-//! class the run's rows against the keeps left (`located/statistics.rs`).
+//! A probe's keeps on the located run of its pattern ([`LocatedRun::keep`]),
+//! settled first by the store's bounds and taken in column order, as
+//! `keep_many`'s are: each keep narrows the run by the cheapest step its slot
+//! allows, as a served view's keep does (`query/served/keep.rs`). A slot the
+//! pattern binds holds one code over the run, which the keep admits or not;
+//! the slot the run sorts, the key after its bound prefix, is searched for
+//! the keep's span, which a range, or a set of one code, fills; a set or
+//! range on `p` or `o` that the run neither binds nor sorts is read from its
+//! codes' own runs in that slot's own index (a range's as one slice of it
+//! where its codes would cost more) where those cost less than the test,
+//! which a window ends at its last row ([`listed`](LocatedRun::listed)), or,
+//! on a reference run, by a window from where its test has cost more
+//! ([`relisted`](LocatedRun::relisted)); any other keep is tested on the
+//! run's rows as its blocks are read, after the run's checks by row id
+//! ([`kept`](LocatedRun::kept)), where the zone maps of the table it is read
+//! from class those rows, only in the zones they leave unsettled. Before any
+//! keep is listed, the run declines, for the general match, a keep that match
+//! looks up for less than the test costs: one on the slot the run sorts,
+//! which it searches, or a set of subjects, which it locates in the base,
+//! sorted by subject ([`Question::RunDecline`]), on a copy index's run only
+//! while that match looks the keep up rather than pass over its view, its
+//! read of a gap run's checks counted in
+//! ([`still_declines`](LocatedRun::still_declines)). So does a run longer
+//! than a checked run is read row by row ([`GAP_ROWS`],
+//! [`Question::RunLength`]). A run whose keeps are tested asks its base's
+//! statistics for them beside its checks: their whole columns' bounds settle
+//! a keep for every row, and the zone maps class the run's rows against the
+//! keeps left (`located/statistics.rs`).
 //!
 //! [`GAP_ROWS`]: super::statistics::GAP_ROWS
 
@@ -128,8 +127,8 @@ pub(super) enum EveryRow {
 pub(super) enum RunKept {
     /// Declined for the general match, by the store and the keeps alone.
     Declined,
-    /// Narrowed by the keeps, a set listed, and any keep left to test set
-    /// up at the run's rows.
+    /// Narrowed by the keeps, a set or range listed, and any keep left to
+    /// test set up at the run's rows.
     Kept,
     /// A read of every row left to the caller's pass ([`EveryRow::Passed`])
     /// before the run's test of the keeps left is set up.
@@ -163,18 +162,18 @@ impl LocatedRun {
     /// ([`still_declines`](Self::still_declines)), or longer than a checked
     /// run is read row by row ([`gap_rows`]): decided before any listing,
     /// by the store and the probe alone, never by its window. A run that
-    /// answers turns a set on `p` or `o` it neither binds nor sorts into the
-    /// rows its codes list in `store`'s own index of that slot
-    /// ([`listed`](Self::listed)), where they cost less than the test of
-    /// the rows the probe's window reaches (all of them without a limit,
-    /// none for a window taking no row), or, a reference run, leaves one a
-    /// window passes up for the window to list once its test costs more
-    /// ([`relisted`](Self::relisted)). Every other keep is left to test on
-    /// the run's rows as its blocks are read ([`kept`](Self::kept)), the
-    /// statistics, asked when a read first needs them, deciding the run's
-    /// checks and those keeps ([`arm`](Self::arm)), as they decide a listed
-    /// run's. A read of every row of a reference run left with a keep to
-    /// test is left first, where `every_row` passes it.
+    /// answers turns a set or range on `p` or `o` it neither binds nor sorts
+    /// into the rows its codes, or a range's slice, list in `store`'s own
+    /// index of that slot ([`listed`](Self::listed)), where they cost less
+    /// than the test of the rows the probe's window reaches (all of them
+    /// without a limit, none for a window taking no row), or, a reference
+    /// run, leaves one a window passes up for the window to list once its
+    /// test costs more ([`relisted`](Self::relisted)). Every other keep is
+    /// left to test on the run's rows as its blocks are read
+    /// ([`kept`](Self::kept)), the statistics, asked when a read first needs
+    /// them, deciding the run's checks and those keeps ([`arm`](Self::arm)),
+    /// as they decide a listed run's. A read of every row of a reference run
+    /// left with a keep to test is left first, where `every_row` passes it.
     pub(super) async fn keep(
         &mut self,
         store: &VortexRdfStore,
@@ -217,7 +216,7 @@ impl LocatedRun {
             observe!(LocatedKeepDeclined);
             return Ok(RunKept::Declined);
         }
-        // A run lists one set at most, and is then a listed run. A window
+        // A run lists one keep at most, and is then a listed run. A window
         // taking no row reads none of the run, which no listing beats.
         let narrowed = self.positions() != view;
         if probe.limit != Some(0)
@@ -328,8 +327,8 @@ impl LocatedRun {
     /// match serves, only while it looks them up rather than pass over the
     /// rows of its view, `general`, whose checks it reads first on a gap run.
     /// Any other keep it tests at every row, as the run does. It is asked
-    /// before any set is listed ([`keep`](Self::keep)), so never of a listed
-    /// run.
+    /// before any set or range is listed ([`keep`](Self::keep)), so never of
+    /// a listed run.
     fn looked_up(&self, slot: usize, keep: &Keep, rows: u64, general: GeneralView) -> bool {
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {

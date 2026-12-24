@@ -286,20 +286,23 @@ keeps apply to its run: a keep on a slot the pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range or a set of one
-code wholly; a set on `p` or `o` that the run neither binds nor is sorted
-by (`o` of a subject's run in the quad table or of a predicate's in
-`index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`)
-becomes the rows its codes' runs list in that slot's own index (a copy
-whose key leads with it, else its reference index; an `index:ospg` run
-only over a quad table in global `(s, p, o, g)` order, its own order then),
-merged by row id and checked against the pattern, where its codes, at 64
-rows of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list,
-at 2 each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
+code wholly; a set or range on `p` or `o` that the run neither binds nor
+is sorted by (`o` of a subject's run in the quad table or of a predicate's
+in `index:ref-p`, `p` of an object's in `index:ospg` or `index:ref-o`)
+becomes the rows its codes' runs list (a range whose codes cost more, its
+one slice: the rows from the start of its low code's run to the start of its
+high code's) in that slot's own index (a copy whose key leads with it, else
+its reference index; an `index:ospg` run only over a quad table in global
+`(s, p, o, g)` order, its own order then), merged by row id and checked
+against the pattern, where its codes (a slice's two searches), at 64 rows
+of the test each (`LISTED_CODE_TEST_ROWS`), and the rows they list, at 2
+each (`LISTED_ROW_TEST_ROWS`), cost fewer rows than the test reads:
 the whole run, or for a window as far as its last row, the keep's rows
 taken as spread evenly over the run. A window that estimate leaves to the
 test lists the rest of the run once its test has read more rows than the
 listing costs, having searched the codes once it read more than their
-searches cost (`relisting_pays`), so a set whose rows the run seldom holds
+searches cost (`relisting_pays`), or kept the slice it found as it
+passed the listing up, so a set whose rows the run seldom holds
 costs a window about twice the cheaper way at most, not a read of every
 row. Any other keep is tested on the run's rows as they are read, after
 its checks, as far as the statistics (below) leave it to: the column's
@@ -307,7 +310,8 @@ whole bounds empty the run where no row can admit the keep and drop the
 keep where every row does, and the zone maps of the table the rows are read
 from (a sorted table's own, the quad table's at a reference or listed run's row ids)
 class those rows' zones against it, as they class a check's. The general
-match takes the probe instead, before any set is listed, where it looks a keep's rows
+match takes the probe instead, before any set or range is listed, where it
+looks a keep's rows
 up for less than the run's test costs: a keep on the slot the run is
 sorted by, or on the subject of a reference run, whose rows come in the
 quad table's order, which it searches (a set code by code, a range by its
