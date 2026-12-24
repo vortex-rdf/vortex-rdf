@@ -181,10 +181,10 @@ async fn test_kept_masks_never_outlive_a_derivation() {
         let rows = row_list(&twin).await;
         assert_eq!(row_list(&view).await, rows, "{shape}: the twin's rows");
         // A subject set of one code per sixteen of the view's rows is
-        // located: the rule counts a set's codes against the selection's
-        // rows, here every row of the file. One with the codes of two in
-        // every three of the store's subjects, odd and even rows' alike, more
-        // than one per sixteen of those rows, is streamed.
+        // located: the rule weighs a set's codes against the selection's
+        // rows, here every row of the file, 746 codes' worth for its 16,384
+        // rows. One with the codes of two in every three of the store's
+        // subjects, odd and even rows' alike, more than that, is streamed.
         let located = Keep::set(rows.iter().step_by(16).map(|row| row[0]));
         let streamed = Keep::set((s_lo..s_hi).filter(|code| (code - s_lo) % 3 != 0));
         let objects = Keep::set([o0, o5]);
