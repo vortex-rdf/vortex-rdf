@@ -289,8 +289,8 @@ written by Vortex's default write strategy, so each column becomes:
 column
  └─ Zoned                 one statistics row per 8,192-row block
      ├─ stats table       min / max (strings: truncated to 64 bytes),
-     │                    null count, NaN count; on a graph column (`g`),
-     │                    also the block's graphs with their rows
+     │                    null count; on a graph column (`g`), also the
+     │                    block's graphs with their rows
      │                    (`vortexrdf.value_counts`: at most 16, null past)
      └─ data
          └─ Chunked       row ranges coalesced toward ~1 MiB of data
@@ -314,7 +314,9 @@ a codes child). The array inside each leaf is whatever the writer's compressor
 chose for that chunk — constant, run-end, frame-of-reference and bit-packing,
 dictionary, FSST for strings, … — the store pins no encoding for the quad
 columns and reads whatever it finds. The file-level Statistics block
-additionally carries per-column min, max, sum, null count and NaN count.
+additionally carries, for each quad column, its min and max (a string
+column's cut to 64 bytes, so they read back as inexact), its null count
+and its uncompressed size in bytes.
 
 What the store reads from this structure:
 
@@ -366,7 +368,7 @@ that share one symbol table, trained on a sample of the terms: the
 distinct terms of least stable hash, up to 65,536 terms and 16 MiB, which
 is the whole column when it is within both
 ([serialization.md §7](serialization.md#7-columns-per-layout)). The child is written
-through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L436)):
+through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L444)):
 a Struct over a Zoned layout whose data is a Chunked layout of Flat leaves,
 **one leaf per window, written verbatim** — no sampling, no re-encoding. The
 zone map holds **one zone per window** with the exact aggregates
