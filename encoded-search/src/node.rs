@@ -414,6 +414,36 @@ impl Node<'_> {
         }
     }
 
+    /// The values at `start..start + len`, appended to `out`, each written
+    /// once: [`Self::read_into`] writes over a buffer its caller filled
+    /// first, and zeroing thousands of values costs about what reading them
+    /// does. Plain words, constants, frames of reference, windows and
+    /// bit-packed values append as they read; any other kind reads into a
+    /// zeroed tail.
+    pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        out.reserve(len);
+        match self {
+            Node::Primitive(w) => w.extend_into(start, len, out),
+            Node::Constant { value, .. } => out.resize(out.len() + len, *value),
+            Node::FoR { reference, child } => {
+                let at = out.len();
+                child.extend_into(start, len, out);
+                for o in &mut out[at..] {
+                    *o = reference.saturating_add(*o);
+                }
+            }
+            Node::BitPacked(p) => p.extend_into(start, len, out),
+            Node::Slice {
+                child, start: at, ..
+            } => child.extend_into(at + start, len, out),
+            _ => {
+                let at = out.len();
+                out.resize(at + len, 0);
+                self.read_into(start, &mut out[at..]);
+            }
+        }
+    }
+
     /// The exact values at ascending logical `indices` (each shifted by
     /// `base_offset`), into `out`: batches FastLanes bit-packed chunks,
     /// dictionary codes/values, frame-of-reference additions, run-end walks,

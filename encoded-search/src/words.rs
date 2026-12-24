@@ -59,6 +59,18 @@ impl Words<'_> {
         }
     }
 
+    /// The words at `start..start + len`, widened, appended to `out`.
+    #[inline]
+    pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        let end = start + len;
+        match self {
+            Words::U8(s) => out.extend(s[start..end].iter().map(|&w| u64::from(w))),
+            Words::U16(s) => out.extend(s[start..end].iter().map(|&w| u64::from(w))),
+            Words::U32(s) => out.extend(s[start..end].iter().map(|&w| u64::from(w))),
+            Words::U64(s) => out.extend_from_slice(&s[start..end]),
+        }
+    }
+
     /// The words at `start..start + len` equal to `needle`, into `sink` as
     /// the offsets `base + k` of the words at `start + k`. A needle wider
     /// than the words matches none of them.

@@ -12,15 +12,28 @@ use std::sync::OnceLock;
 /// A batched read buffers the ends of the runs its indices span, and walks
 /// them, when they number at most this many per index
 /// ([`RunEndNode::read_indices_into`]). Past that, reading every end costs
-/// more than galloping to each index's run.
-const BUFFERED_RUNS_PER_INDEX: usize = 4;
-
-/// The runs a batched read buffers whatever its index count: so few ends
-/// cost less to read at once than to search.
-const BUFFERED_RUNS_MIN: usize = 64;
+/// more than galloping to each index's run. A gallop's step reads one end
+/// alone, a walk reads each end once, in bulk, and gallops through them:
+/// over 3,278 runs of plain ends, a row every 8 runs cost 168,000
+/// instructions galloped and 66,000 walked, and the two met at 128 runs a
+/// row; over 60,000 runs of bit-packed ends with patches they met between
+/// 256 and 512 (callgrind).
+const BUFFERED_RUNS_PER_INDEX: usize = 128;
 
 /// The most runs a batched read buffers: 512 KiB of `u64` ends.
 const BUFFERED_RUNS_MAX: usize = 65_536;
+
+/// Whether a batched read of `indices` rows spanning `span_runs` runs walks
+/// their ends, read at once, rather than gallop from each row's run to the
+/// next ([`RunEndNode::read_indices_into`]): at most
+/// [`BUFFERED_RUNS_PER_INDEX`] runs a row, and never more than
+/// [`BUFFERED_RUNS_MAX`].
+fn walks_ends(span_runs: usize, indices: usize) -> bool {
+    span_runs
+        <= indices
+            .saturating_mul(BUFFERED_RUNS_PER_INDEX)
+            .min(BUFFERED_RUNS_MAX)
+}
 
 /// `vortex.runend`: `ends` holds the end of each run, ascending and
 /// exclusive, in the runs' own positions, and `values` each run's value.
@@ -84,9 +97,7 @@ impl<'a> RunEndNode<'a> {
     /// `out`, as [`Node::read_indices_into`] reads them. The first and last
     /// indices' runs are found once; the runs between are walked through
     /// their ends, read into one buffer, when they are few for the indices
-    /// read (at most [`BUFFERED_RUNS_PER_INDEX`] each, or
-    /// [`BUFFERED_RUNS_MIN`], and never more than [`BUFFERED_RUNS_MAX`]),
-    /// and galloped through otherwise.
+    /// read ([`walks_ends`]), and galloped through otherwise.
     pub(crate) fn read_indices_into(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
         let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
             return;
@@ -102,11 +113,7 @@ impl<'a> RunEndNode<'a> {
         }
         let last_run = run_from(ends, first_run + 1, last_pos);
         let span_runs = last_run - first_run + 1;
-        let buffered = indices
-            .len()
-            .saturating_mul(BUFFERED_RUNS_PER_INDEX)
-            .clamp(BUFFERED_RUNS_MIN, BUFFERED_RUNS_MAX);
-        if span_runs <= buffered {
+        if walks_ends(span_runs, indices.len()) {
             self.read_walking(indices, shift, first_run, span_runs, out);
         } else {
             self.read_galloping(indices, shift, first_run, last_run, out);
@@ -114,8 +121,11 @@ impl<'a> RunEndNode<'a> {
     }
 
     /// [`Self::read_indices_into`] by walking the ends of the `span_runs`
-    /// runs from `first_run`, read into one buffer: each run an index
-    /// reaches is noted once, and the noted runs' values read in one batch.
+    /// runs from `first_run`, read into one buffer as they decode, never
+    /// zeroed first: from each index's run the next index's is galloped to
+    /// ([`gallop_past`]), each run an index reaches noted once, and the
+    /// noted runs' values read in one batch, straight into `out` when every
+    /// index has a run of its own.
     fn read_walking(
         &self,
         indices: &[usize],
@@ -124,26 +134,31 @@ impl<'a> RunEndNode<'a> {
         span_runs: usize,
         out: &mut [u64],
     ) {
-        let mut ends = vec![0u64; span_runs];
-        self.ends.read_into(first_run, &mut ends);
+        let mut ends = Vec::with_capacity(span_runs);
+        self.ends.extend_into(first_run, span_runs, &mut ends);
         let mut hit_runs: Vec<usize> = Vec::with_capacity(indices.len().min(span_runs));
-        let mut slots: Vec<usize> = Vec::with_capacity(indices.len());
+        // Until the values replace it, each index's slot holds the place of
+        // its run among the noted ones.
         let mut r = 0usize;
-        for &index in indices {
+        for (o, &index) in out.iter_mut().zip(indices) {
             let pos = (shift + index) as u64;
-            while ends[r] <= pos {
-                r += 1;
+            if ends[r] <= pos {
+                r = gallop_past(&ends, r + 1, pos);
             }
             if hit_runs.last() != Some(&r) {
                 hit_runs.push(r);
             }
-            slots.push(hit_runs.len() - 1);
+            *o = (hit_runs.len() - 1) as u64;
         }
-        let mut hit_values = vec![0u64; hit_runs.len()];
-        self.values
-            .read_indices_into(&hit_runs, first_run, &mut hit_values);
-        for (o, slot) in out.iter_mut().zip(slots) {
-            *o = hit_values[slot];
+        if hit_runs.len() == out.len() {
+            self.values.read_indices_into(&hit_runs, first_run, out);
+        } else {
+            let mut hit_values = vec![0u64; hit_runs.len()];
+            self.values
+                .read_indices_into(&hit_runs, first_run, &mut hit_values);
+            for o in out.iter_mut() {
+                *o = hit_values[*o as usize];
+            }
         }
     }
 
@@ -357,6 +372,24 @@ fn run_from(ends: &Node<'_>, from: usize, pos: u64) -> usize {
     from + partition(ends.len() - from, |r| ends.value_at(from + r) <= pos)
 }
 
+/// The first of `ends` from `from` on that passes `pos`, galloped to:
+/// probes a step apart, the step doubling, then a bisection of the last
+/// step. A walk's next row lies a few runs on, which this finds in a few
+/// compares, where stepping compares every end between and a bisection of
+/// all the ends left a dozen. The last of `ends` passes `pos`, as a walk's
+/// span ends at the run holding its last row; corrupt ends that do not
+/// find the run one past them, which reads no further than the buffer.
+#[inline]
+fn gallop_past(ends: &[u64], from: usize, pos: u64) -> usize {
+    let (mut lo, mut probe, mut step) = (from, from, 1);
+    while probe < ends.len() && ends[probe] <= pos {
+        lo = probe + 1;
+        probe = lo + step;
+        step <<= 1;
+    }
+    lo + ends[lo..probe.min(ends.len())].partition_point(|&end| end <= pos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +397,42 @@ mod tests {
 
     fn run_end<'a>(ends: Node<'a>, values: Node<'a>, offset: usize, len: usize) -> Node<'a> {
         Node::RunEnd(RunEndNode::new(ends, values, offset, len))
+    }
+
+    /// A batched read walks the ends of the runs its rows span up to 128
+    /// runs a row and at most 65,536 runs, and gallops past that: a gallop
+    /// costs a search's steps a row, each a read of one end, where a walk
+    /// reads each end once, in bulk.
+    #[test]
+    fn a_batched_read_walks_up_to_128_runs_a_row() {
+        assert!(walks_ends(128 * 410, 410), "128 runs a row");
+        assert!(!walks_ends(128 * 410 + 1, 410), "past 128 runs a row");
+        assert!(walks_ends(128, 1), "a single row's 128 runs");
+        assert!(!walks_ends(129, 1), "a single row past 128 runs");
+        assert!(walks_ends(65_536, 2_000), "the most runs walked");
+        assert!(!walks_ends(65_537, 2_000), "past the most runs walked");
+    }
+
+    /// A gallop through a walk's buffered ends finds the first end from a
+    /// run on that passes a position, as a step-by-step walk finds it: the
+    /// run itself, the next one, one a few doublings away and the last.
+    #[test]
+    fn a_gallop_finds_the_first_end_past_a_position() {
+        let ends = [3u64, 7, 10, 12, 20, 21, 22, 40, 41, 90];
+        for from in 0..ends.len() {
+            // A walk gallops from the run after one whose end the position
+            // reaches, so no earlier end passes it; the last end passes
+            // every position.
+            let earliest = from.checked_sub(1).map_or(0, |run| ends[run]);
+            for pos in earliest..ends[ends.len() - 1] {
+                let want = from + ends[from..].iter().take_while(|&&end| end <= pos).count();
+                assert_eq!(
+                    gallop_past(&ends, from, pos),
+                    want,
+                    "from {from}, pos {pos}"
+                );
+            }
+        }
     }
 
     /// Run ends that do not ascend (only a corrupt or crafted file holds
@@ -548,11 +617,57 @@ mod tests {
         }
     }
 
+    /// Reads that walk the buffered ends ([`walks_ends`]) find each row's
+    /// run whether rows share runs, sit in adjacent runs, skip dozens or
+    /// come in clumps far apart, each value the row's own, at an offset and
+    /// shifted by a base offset.
+    #[test]
+    fn walked_reads_find_each_rows_run() {
+        // 3,000 runs of three rows, each valued by its run's number.
+        let runs = 3_000u64;
+        let ends: Vec<u64> = (1..=runs).map(|run| 3 * run).collect();
+        let values: Vec<u64> = (0..runs).collect();
+        let node = run_end(
+            Node::Primitive(Words::U64(&ends)),
+            Node::Primitive(Words::U64(&values)),
+            2,
+            3 * runs as usize - 2,
+        );
+        let last = node.len() - 1;
+        let lists: [(&str, Vec<usize>); 4] = [
+            ("every row", (0..=last).collect()),
+            ("every 3rd row", (0..=last).step_by(3).collect()),
+            ("every 100th row", (0..=last).step_by(100).collect()),
+            ("clumps", vec![5, 6, 7, 300, 301, 302, 303, 1_200, 1_500]),
+        ];
+        for (shape, indices) in &lists {
+            for base_offset in [0, 1] {
+                let indices: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&index| index + base_offset <= last)
+                    .collect();
+                // Row `i`, shifted by the base offset, sits at stored
+                // position `i + 2`, three rows a run: run `(i + 2) / 3`.
+                let run = |index: usize| (index + base_offset).div_ceil(3);
+                let span = run(indices[indices.len() - 1]) - run(indices[0]) + 1;
+                assert!(walks_ends(span, indices.len()), "{shape} walks");
+                let mut out = vec![0u64; indices.len()];
+                node.read_indices_into(&indices, base_offset, &mut out);
+                let want: Vec<u64> = indices
+                    .iter()
+                    .map(|&index| node.value_at(base_offset + index))
+                    .collect();
+                assert_eq!(out, want, "{shape}, base offset {base_offset}");
+            }
+        }
+    }
+
     /// Reads sparse over a run-end column's runs take the galloping search
     /// from the previous row's run rather than the walk over every end
     /// between the first row and the last: a list spanning more runs than
-    /// [`BUFFERED_RUNS_PER_INDEX`] per row read (and at least
-    /// [`BUFFERED_RUNS_MIN`]), or more than [`BUFFERED_RUNS_MAX`] runs. Each
+    /// [`BUFFERED_RUNS_PER_INDEX`] per row read, or more than
+    /// [`BUFFERED_RUNS_MAX`] runs ([`walks_ends`]). Each
     /// value is the row's own, for adjacent rows, repeated ones, jumps across
     /// thousands of runs and the column's last row, at an offset and shifted
     /// by a base offset.
@@ -587,6 +702,11 @@ mod tests {
                     .copied()
                     .filter(|&index| index + base_offset <= last)
                     .collect();
+                // Row `i`, shifted by the base offset, sits at stored
+                // position `i + 2`, three rows a run: run `(i + 2) / 3`.
+                let run = |index: usize| (index + base_offset).div_ceil(3);
+                let span = run(indices[indices.len() - 1]) - run(indices[0]) + 1;
+                assert!(!walks_ends(span, indices.len()), "{shape} gallops");
                 let mut out = vec![0u64; indices.len()];
                 node.read_indices_into(&indices, base_offset, &mut out);
                 let want: Vec<u64> = indices

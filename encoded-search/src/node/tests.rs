@@ -130,6 +130,84 @@ fn a_patch_merge_reads_each_patched_position_once() {
     );
 }
 
+/// A range appended to a buffer ([`Node::extend_into`]) holds what a read
+/// into a zeroed buffer holds, after what the buffer held: for plain words
+/// of each width, a constant, a frame of reference, a window, bit-packed
+/// values with patches, one by one and across chunks, and the kinds read
+/// into a zeroed tail (a run-end column, chunks).
+#[test]
+fn extend_into_appends_what_read_into_reads() {
+    let check = |node: &Node<'_>, start: usize, len: usize| {
+        let mut want = vec![0u64; len];
+        node.read_into(start, &mut want);
+        let mut out = vec![7u64, 8];
+        node.extend_into(start, len, &mut out);
+        assert_eq!(out[..2], [7, 8], "start {start}, len {len}");
+        assert_eq!(out[2..], want[..], "start {start}, len {len}");
+    };
+    let (u8s, u16s) = ([1u8, 2, 250, 4], [1u16, 600, 3, 4]);
+    let (u32s, u64s) = ([1u32, 70_000, 3, 4], [1u64, u64::MAX, 3, 4]);
+    check(&Node::Primitive(Words::U8(&u8s)), 1, 3);
+    check(&Node::Primitive(Words::U16(&u16s)), 0, 4);
+    check(&Node::Primitive(Words::U32(&u32s)), 1, 2);
+    check(&Node::Primitive(Words::U64(&u64s)), 1, 3);
+    check(&Node::Primitive(Words::U64(&u64s)), 2, 0);
+    check(&Node::Constant { value: 9, len: 5 }, 1, 4);
+    let for_ = Node::FoR {
+        reference: 100,
+        child: Box::new(Node::Primitive(Words::U32(&u32s))),
+    };
+    check(&for_, 0, 4);
+    check(
+        &Node::Slice {
+            child: Box::new(for_),
+            start: 1,
+            len: 3,
+        },
+        1,
+        2,
+    );
+
+    // 3,000 values over three FastLanes chunks, patched at three positions.
+    let values: Vec<u32> = (0..3_000).collect();
+    let mut words = Vec::new();
+    crate::bitpacked::packed_16(&values, &mut words);
+    let patches = PatchProbe::new(
+        Node::Primitive(Words::U32(&[5, 1_500, 2_999])),
+        Node::Primitive(Words::U64(&[100_000, 200_000, 300_000])),
+        0,
+    );
+    let packed = Node::BitPacked(
+        crate::bitpacked::PackedNode::new(Words::U32(&words), 16, 0, 3_000, Some(patches))
+            .expect("16-bit words"),
+    );
+    for (start, len) in [(3, 2_997), (1_499, 3), (1_000, 100), (0, 1_024)] {
+        check(&packed, start, len);
+    }
+
+    check(
+        &Node::RunEnd(RunEndNode::new(
+            Node::Primitive(Words::U32(&[3, 7, 10])),
+            Node::Primitive(Words::U32(&[10, 20, 30])),
+            1,
+            9,
+        )),
+        2,
+        6,
+    );
+    check(
+        &Node::Chunked {
+            chunks: vec![
+                Chunk::new(0, Node::Primitive(Words::U32(&[1, 2, 3, 4]))),
+                Chunk::new(4, Node::Primitive(Words::U32(&[50, 60, 70]))),
+            ],
+            len: 7,
+        },
+        2,
+        4,
+    );
+}
+
 #[test]
 fn sequence_value_at_wide_domain() {
     let n = seq(u64::MAX - 10, 2, 6);
