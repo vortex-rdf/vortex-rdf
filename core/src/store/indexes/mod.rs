@@ -516,9 +516,10 @@ pub(crate) enum ResolvedRowIds {
 /// declaration (preference) order. `Declined` when none applies, and the
 /// store falls back to a mask scan.
 ///
-/// `windowed` says the caller only windows the view (or caps its count): a
-/// run whose ids do not ascend then leaves its bound graph to the residual,
-/// as [`resolve::resolve_in_memory`] says.
+/// `windowed` says the caller only windows the view (or caps its count), and
+/// something besides the run narrows it (a chained match, the prefix probe),
+/// so no plan serves it: a run whose ids do not ascend then leaves its bound
+/// graph to the residual, as [`resolve::resolve_in_memory`] says.
 pub(crate) fn resolve_indexes_in_memory(
     indexes: &[IndexType],
     components: &[IndexComponent],
