@@ -307,10 +307,17 @@ impl VortexRdfStore {
     /// An in-memory view's base rows in base row order, every primary
     /// column, `memory` its base: its exact selection (see
     /// [`base_read`](Self::base_read)) gathered, point by point through the
-    /// base's probes when the selection is small.
+    /// base's probes when the selection is small, and a piece at a time
+    /// through them when it is a longer id list off a base whose columns
+    /// stay encoded ([`gather_selection`]).
     pub(in crate::store) fn in_memory_base_rows(&self, memory: &MemoryBase) -> Result<ArrayRef> {
         let selection = self.quads.selection.rows()?;
-        gather_selection(&memory.base, &selection, Some(&memory.probes))
+        gather_selection(
+            &memory.base,
+            &selection,
+            Some(&memory.probes),
+            memory.code_access,
+        )
     }
 
     /// An unserved in-memory Dictionary view's base rows, `memory` its

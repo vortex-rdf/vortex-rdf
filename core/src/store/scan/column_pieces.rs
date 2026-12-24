@@ -1,18 +1,23 @@
 //! A code column's selected rows a piece at a time: what the in-memory keep
-//! pass tests (`keep_by_pieces`). A piece is at most [`PIECE_ROWS`] rows of
-//! one of the column's chunks; one whose selected rows are dense
-//! ([`Piece::decodes`]) has the rows from its first selected row to its
-//! last decoded at once, any other has its selected rows read through the
-//! column's probe.
+//! pass tests (`keep_by_pieces`), and what an in-memory read of an id list
+//! past the point cap reads ([`listed_codes`]). A piece is at most
+//! [`PIECE_ROWS`] rows of one of the column's chunks; one whose selected
+//! rows are dense ([`Piece::decodes`]) has the rows from its first selected
+//! row to its last decoded at once, any other has its selected rows read
+//! through the column's probe.
 
 use std::ops::Range;
 
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::Buffer;
+use vortex_rdf_encoded_search::SortedProbe;
 
 use crate::error::Result;
+use crate::observe::observe;
 use crate::store::query::planner::rates::{KEEP_DECODE_ROWS_PER_ID, RUN_END_DECODE_ROWS_PER_ID};
-use crate::store::schema::RowId;
+use crate::store::schema::{RowId, TermCode};
 use crate::store::view::selection::SelectedRows;
 
 /// Rows of one chunk of a column decoded at once: a longer chunk is cut
@@ -64,11 +69,26 @@ impl PieceRows<'_> {
     }
 
     /// Push the selected rows onto `rows`, in order: the rows a batched
-    /// probe read reads.
+    /// probe read reads ([`SortedProbe::read_at`]).
     pub(crate) fn push_rows(&self, rows: &mut Vec<usize>) {
         match self {
             PieceRows::Stretch(stretch) => rows.extend(stretch.clone()),
             PieceRows::Ids(ids) => rows.extend(ids.iter().map(|&id| id as usize)),
+        }
+    }
+
+    /// Copy the selected rows' codes into `out`, one a selected row, out of
+    /// `decoded`, the decoded codes of the rows from `first` on.
+    fn copy_decoded(&self, out: &mut [TermCode], decoded: &[TermCode], first: usize) {
+        match self {
+            PieceRows::Stretch(rows) => {
+                out.copy_from_slice(&decoded[rows.start - first..rows.end - first]);
+            }
+            PieceRows::Ids(ids) => {
+                for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                    *slot = decoded[id as usize - first];
+                }
+            }
         }
     }
 }
@@ -174,6 +194,82 @@ pub(crate) fn for_each_piece<'a>(
     Ok(())
 }
 
+/// The codes of `column` at `ids` (ascending), a piece of at most
+/// `piece_rows` rows at a time ([`for_each_piece`]): a dense piece's rows
+/// copied out of its decoded span, every other piece's read through
+/// `probe` in one batched read once the walk ends
+/// ([`SortedProbe::read_at`]), which does once the work rows near one
+/// another share. What an in-memory read of an id list past the point cap
+/// reads, where one take would decode the column's chunks whole. `None` for
+/// a column not of non-nullable 64-bit codes, which its caller reads its
+/// own way.
+pub(crate) fn listed_codes(
+    column: &ArrayRef,
+    probe: &SortedProbe<'_>,
+    ids: &Buffer<RowId>,
+    piece_rows: usize,
+) -> Result<Option<Buffer<TermCode>>> {
+    use vortex_array::VortexSessionExecute as _;
+
+    if !holds_codes(column) {
+        return Ok(None);
+    }
+    let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
+    let mut codes: Vec<TermCode> = vec![0; ids.len()];
+    // The rows of the pieces read through the probe, at most every id's,
+    // and the places their codes take in `codes`, adjacent places joined.
+    let mut probed: Vec<usize> = Vec::with_capacity(ids.len());
+    let mut places: Vec<Range<usize>> = Vec::new();
+    // Where the next piece's codes start in `codes`.
+    let mut at = 0;
+    let mut decoded = 0;
+    for_each_piece(column, SelectedRows::Ids(ids), piece_rows, |piece| {
+        let rows = piece.rows();
+        let n = rows.selected();
+        if piece.decodes() {
+            let span = piece.decode(&mut ctx)?;
+            let first = piece.span().start;
+            rows.copy_decoded(&mut codes[at..at + n], span.as_slice::<TermCode>(), first);
+            decoded += n;
+        } else {
+            rows.push_rows(&mut probed);
+            match places.last_mut() {
+                Some(place) if place.end == at => place.end += n,
+                _ => places.push(at..at + n),
+            }
+        }
+        at += n;
+        Ok(())
+    })?;
+    debug_assert_eq!(at, ids.len(), "every id names a row of the column");
+    if probed.len() == codes.len() {
+        probe.read_at(&probed, &mut codes);
+    } else if !probed.is_empty() {
+        let mut reads = vec![0; probed.len()];
+        probe.read_at(&probed, &mut reads);
+        let mut from = 0;
+        for place in places {
+            let to = from + place.len();
+            codes[place].copy_from_slice(&reads[from..to]);
+            from = to;
+        }
+    }
+    observe!(ListedColumnRead {
+        rows: ids.len(),
+        decoded
+    });
+    Ok(Some(Buffer::from(codes)))
+}
+
+/// Whether `column` holds non-nullable 64-bit codes, the values a listed
+/// read writes as they are ([`listed_codes`]).
+pub(crate) fn holds_codes(column: &ArrayRef) -> bool {
+    matches!(
+        column.dtype(),
+        DType::Primitive(PType::U64, Nullability::NonNullable)
+    )
+}
+
 /// Whether a piece with `selected` selected rows among the `span` rows from
 /// its first selected row to its last is decoded rather than have its
 /// selected rows read through the probe: more than
@@ -240,6 +336,7 @@ mod tests {
     use vortex_array::{IntoArray as _, VortexSessionExecute as _};
     use vortex_buffer::Buffer;
 
+    use crate::observe::{Event, Recorder};
     use crate::store::array::chunked_or_single;
     use crate::store::schema::TermCode;
 
@@ -358,5 +455,65 @@ mod tests {
         })
         .unwrap();
         assert_eq!(decoded, 3);
+    }
+
+    /// The codes `column()` holds at `ids`.
+    fn codes_at(ids: &[RowId]) -> Vec<TermCode> {
+        ids.iter().map(|&id| id / 3).collect()
+    }
+
+    /// [`listed_codes`] at `ids` of `column()`, through its probe, in
+    /// 500-row pieces, beside the column reads it records, each as its rows
+    /// and the rows of them decoded.
+    fn listed(ids: &Buffer<RowId>) -> (Vec<TermCode>, Vec<(usize, usize)>) {
+        let column = column();
+        let probe = SortedProbe::resolve(&column).expect("the column has a probe");
+        let rec = Recorder::start();
+        let codes = listed_codes(&column, &probe, ids, 500)
+            .unwrap()
+            .expect("a code column is read");
+        let reads = rec.picked(|event| match event {
+            Event::ListedColumnRead { rows, decoded } => Some((*rows, *decoded)),
+            _ => None,
+        });
+        (codes.to_vec(), reads)
+    }
+
+    /// A listed read gives each id's code, in order: a dense piece's out of
+    /// its decoded span, every other piece's through the probe. Dense ids,
+    /// sparse ids, and sparse pieces on either side of a dense run-end
+    /// piece, whose rows land in their own places.
+    #[test]
+    fn listed_codes_match_the_column() {
+        let dense: Buffer<RowId> = (0..1_000).filter(|i| i % 8 != 7).collect();
+        let sparse: Buffer<RowId> = (0..ROWS as RowId).step_by(101).collect();
+        let mixed: Buffer<RowId> = (0..2_000)
+            .step_by(101)
+            .chain(2_100..2_400)
+            .chain((4_000..6_000).step_by(101))
+            .collect();
+        let cases = [
+            ("dense", &dense, dense.len()),
+            ("sparse", &sparse, 0),
+            ("mixed", &mixed, 300),
+        ];
+        for (name, ids, decoded) in cases {
+            let (codes, reads) = listed(ids);
+            assert_eq!(codes, codes_at(ids), "{name}");
+            assert_eq!(reads, vec![(ids.len(), decoded)], "{name}");
+        }
+    }
+
+    /// A column narrower than a code's 64 bits is not read: its caller
+    /// takes it instead.
+    #[test]
+    fn listed_codes_decline_a_narrow_column() {
+        let column = PrimitiveArray::from_iter((0..1_000u32).map(|i| i / 3)).into_array();
+        let probe = SortedProbe::resolve(&column).expect("the column has a probe");
+        let ids: Buffer<RowId> = (0..1_000).step_by(3).collect();
+        let rec = Recorder::start();
+        assert!(listed_codes(&column, &probe, &ids, 500).unwrap().is_none());
+        let read = |event: &Event| matches!(event, Event::ListedColumnRead { .. });
+        assert_eq!(rec.count_where(read), 0);
     }
 }
