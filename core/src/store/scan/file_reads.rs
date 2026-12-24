@@ -450,6 +450,10 @@ fn component_points<'a>(
     columns: &[&'static str],
     rows: ReadRows<'a>,
 ) -> Option<PointRows<'a>> {
+    #[cfg(test)]
+    if crate::store::test_hooks::forced_point_reads_decline() == Some(true) {
+        return None;
+    }
     let handles = columns
         .iter()
         .map(|c| file.component_column_chunks(component, c))

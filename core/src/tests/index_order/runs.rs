@@ -6,12 +6,14 @@
 //! read hands over, as it cuts them ([`Event::ServedRunsRead`]): those the
 //! probes read whole, where they read the shorter ones between them at
 //! their rows, a stretch of them in one batched read (encoded-search's own
-//! tests pin how they read them). In memory, where the index
-//! component's columns are encoded, and on file.
+//! tests pin how they read them). Where no probe reads the index's
+//! columns, a take or a scan reads them at their positions. In memory,
+//! where the index component's columns are encoded, and on file.
 
 use vortex_rdf_encoded_search::WHOLE_RUN_MIN_ROWS;
 
 use super::*;
+use crate::store::test_hooks::ForcedPointReadsDecline;
 
 /// The runs of at least [`WHOLE_RUN_MIN_ROWS`] rows and their rows, of
 /// each read `rec` saw hand any to the probes ([`Event::ServedRunsRead`]),
@@ -267,6 +269,39 @@ async fn a_searched_views_long_run_reads_whole_beside_short_ones() {
             "{residency}: the quads"
         );
         assert_eq!(runs_read(&rec), [(1, 600)], "{residency}: the quads' read");
+    }
+}
+
+/// A searched view whose index's columns no probe reads, as where a chunk
+/// of them has none, reads its runs all the same: a take at their
+/// positions in memory, a scan at their row indices on file, none through
+/// the probes.
+#[tokio::test]
+async fn a_searched_views_runs_read_where_no_probe_reads_them() {
+    for (residency, _dir, store) in point_read_stores().await {
+        let (kept, rows, _) = searched_view(&store).await;
+        let quads = kept.quads_vec().await.unwrap();
+        let _declines = ForcedPointReadsDecline::set(true);
+
+        let rec = Recorder::start();
+        assert_eq!(row_list(&kept).await, rows, "{residency}: the rows");
+        let (chunked, _) = collect_code_chunks(&kept, &QuadColumn::ALL, 64).await;
+        assert_eq!(chunked, rows, "{residency}: the chunks' rows");
+        assert_eq!(
+            kept.quads_vec().await.unwrap(),
+            quads,
+            "{residency}: the quads"
+        );
+        assert_eq!(runs_read(&rec), [], "{residency}: none through the probes");
+        let (taken, scanned) = (
+            rec.count_where(|e| matches!(e, Event::ServedComponentChunk(_))),
+            rec.count_where(|e| matches!(e, Event::ServedPositionsScanned(_))),
+        );
+        if residency == "on file" {
+            assert!(scanned > 0, "{residency}: scans at the runs' rows");
+        } else {
+            assert!(taken > 0, "{residency}: takes at the runs' positions");
+        }
     }
 }
 

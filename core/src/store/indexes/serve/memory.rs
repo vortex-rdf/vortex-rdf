@@ -317,6 +317,10 @@ impl InMemoryServePlan {
         let RowsRead::Points(_) = read else {
             return None;
         };
+        #[cfg(test)]
+        if crate::store::test_hooks::forced_point_reads_decline() == Some(true) {
+            return None;
+        }
         let [s, p, o, g] = PRIMARY_COLUMNS.map(|name| self.component_probe(name));
         let probes = [s?, p?, o?, g?];
         let rows = PointRows::of(read);
