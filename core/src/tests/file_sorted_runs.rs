@@ -61,6 +61,52 @@ async fn predicate_codes(store: &VortexRdfStore) -> Vec<TermCode> {
     codes(store, terms).await
 }
 
+/// 256 quads: subjects `s0`, `s1`, each with predicates `p0`, `p1`, each
+/// over objects `o0`, `o1`, each in the default graph and the named graphs
+/// `g01`..`g31`: an `(s, p, o)` run is 32 rows, one row a graph, the default
+/// graph's first.
+fn subjects_by_graphs() -> Vec<Quad> {
+    (0..256)
+        .map(|i| {
+            let graph = match i % 32 {
+                0 => GraphName::DefaultGraph,
+                g => iri_graph(&format!("g{g:02}")),
+            };
+            make_quad(
+                &format!("http://example.org/s{}", i / 128),
+                &format!("http://example.org/p{}", i / 64 % 2),
+                &format!("o{}", i / 32 % 2),
+                graph,
+            )
+        })
+        .collect()
+}
+
+/// The codes of the default graph (the spelling `""`, the smallest) and of
+/// the named graphs `g01`..`g31`, in the order the column sorts them.
+async fn graph_codes(store: &VortexRdfStore) -> Vec<TermCode> {
+    let named = (1..32).map(|g| format!("<http://example.org/g{g:02}>"));
+    codes(store, std::iter::once(String::new()).chain(named)).await
+}
+
+/// 128 quads: subjects `s0`..`s3`, each with 32 of the predicates
+/// `p00`..`p63`, the even ones for an even subject and the odd ones for an
+/// odd: a subject's run lacks every predicate of the other parity, though
+/// the column's bounds hold them all.
+fn subjects_by_alternate_predicates() -> Vec<Quad> {
+    (0..128)
+        .map(|i| {
+            let (s, j) = (i / 32, i % 32);
+            make_quad(
+                &format!("http://example.org/s{s}"),
+                &format!("http://example.org/p{:02}", 2 * j + s % 2),
+                "o0",
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
 /// `view` kept on `column` by `keep` and counted, as `searched` says the
 /// keep is answered: by a binary search inside a sorted run, or not; the
 /// kept rows equal brute force over `rows`, the view's.
@@ -222,5 +268,136 @@ async fn a_pending_filter_stays_on_a_searched_run() {
         let p = predicate_codes(&store).await;
         let keep = Keep::range(p[2]..p[8]);
         assert_kept(&view, &rows, QuadColumn::P, &keep, true, tag).await;
+    }
+}
+
+/// Inside a run of one subject's one predicate's one object, a keep on `g`,
+/// the last column of the sort, is searched, the default graph's code among
+/// those it finds; a set of three codes in 32 rows takes the next way.
+#[tokio::test]
+async fn a_file_run_of_one_object_searches_its_graphs() {
+    for index in IndexConfig::ALL {
+        let tag = index.name();
+        let (_dir, store) = file_store(subjects_by_graphs(), index.types()).await;
+        let g = graph_codes(&store).await;
+        let (s1, p1) = (iri_subject("s1"), iri("p1"));
+        let o1 = Term::Literal(Literal::new_simple_literal("o1"));
+        let run = matched_view(&store, Some(&s1), Some(&p1), Some(&o1), None).await;
+        assert_eq!(run.debug_selection_range(), Some(224..256), "{tag}");
+        let rows = sorted_rows(&run).await;
+        let default_graph = brute_keep(&rows, QuadColumn::G, &Keep::set([g[0]]));
+        assert_eq!(default_graph.len(), 1, "{tag}: the default graph's row");
+        for (keep, searched) in [
+            (Keep::range(g[3]..g[9]), true),
+            (Keep::set([g[0]]), true),
+            (Keep::set([g[7], g[31]]), true),
+            (Keep::set([g[1], g[2], g[3]]), false),
+        ] {
+            assert_kept(&run, &rows, QuadColumn::G, &keep, searched, tag).await;
+        }
+    }
+}
+
+/// A window of a subject's run is searched for a keep on `g` where its
+/// first and last rows show `p` and `o` constant over it, the match having
+/// bound the subject alone; a window across two objects is not, and either
+/// keeps the rows brute force does.
+#[tokio::test]
+async fn a_window_of_one_object_searches_its_graphs_by_its_ends() {
+    for index in IndexConfig::ALL {
+        let tag = index.name();
+        let (_dir, store) = file_store(subjects_by_graphs(), index.types()).await;
+        let g = graph_codes(&store).await;
+        let subject = matched_view(&store, Some(&iri_subject("s1")), None, None, None).await;
+        assert_eq!(subject.debug_selection_range(), Some(128..256), "{tag}");
+        for (offset, searched) in [(80, false), (96, true)] {
+            let window = subject.window(offset, 32).await.unwrap();
+            let rows = sorted_rows(&window).await;
+            let tag = format!("{tag}, window at {offset}");
+            for keep in [Keep::range(g[3]..g[9]), Keep::set([g[5]])] {
+                assert_kept(&window, &rows, QuadColumn::G, &keep, searched, &tag).await;
+            }
+        }
+    }
+}
+
+/// Codes a run lacks, though the column's bounds hold them, are searched
+/// for and found nowhere: the view is empty, with no error. Codes past the
+/// column's bounds are settled by them before any search: empty too.
+#[tokio::test]
+async fn a_keep_the_run_lacks_empties_a_searched_run() {
+    for index in IndexConfig::ALL {
+        let tag = index.name();
+        let quads = subjects_by_alternate_predicates();
+        let (_dir, store) = file_store(quads, index.types()).await;
+        let p = codes(
+            &store,
+            (0..64).map(|i| format!("<http://example.org/p{i:02}>")),
+        )
+        .await;
+        let s2 = matched_view(&store, Some(&iri_subject("s2")), None, None, None).await;
+        assert_eq!(s2.debug_selection_range(), Some(64..96), "{tag}");
+        let rows = sorted_rows(&s2).await;
+        let lacked = [
+            Keep::set([p[33]]),
+            Keep::set([p[63]]),
+            Keep::set([p[1], p[3]]),
+            Keep::range(p[1]..p[2]),
+        ];
+        for keep in &lacked {
+            assert!(brute_keep(&rows, QuadColumn::P, keep).is_empty(), "{tag}");
+            assert_kept(&s2, &rows, QuadColumn::P, keep, true, tag).await;
+        }
+        let above = codes(&store, ["<http://example.org/s0>".to_string()]).await;
+        let below = codes(&store, ["\"o0\"".to_string()]).await;
+        for keep in [Keep::set(above), Keep::range(below[0]..p[0])] {
+            assert!(brute_keep(&rows, QuadColumn::P, &keep).is_empty(), "{tag}");
+            let rec = Recorder::start();
+            s2.keep(QuadColumn::P, &keep).await.unwrap();
+            let settled = rec.picked(|e| match e {
+                Event::KeepSettled { none } => Some(*none),
+                _ => None,
+            });
+            assert_eq!(settled, [true], "{tag}: keep {keep:?} settled empty");
+            drop(rec);
+            assert_kept(&s2, &rows, QuadColumn::P, &keep, false, tag).await;
+        }
+    }
+}
+
+/// A file whose predicate column has no chunk probes is not searched: a
+/// keep on `p` takes the next way the file keeps a view. With probes on
+/// every chunk but the last, a run inside the last chunk is not searched
+/// either, its search declining where it reaches that chunk, and a run
+/// before it is; every keep equals brute force.
+#[tokio::test]
+async fn a_column_without_chunk_probes_is_not_searched() {
+    let quads = subjects_by_predicates();
+    let cases = [
+        ("no probes", Unprobed::Column("p"), "s3", false),
+        ("last chunk unprobed", Unprobed::LastChunk("p"), "s7", false),
+        ("last chunk unprobed", Unprobed::LastChunk("p"), "s3", true),
+    ];
+    for (shape, unprobed, subject, searched) in cases {
+        let (_dir, path) = write_chunked_store(&quads, 32, None, false, Some(unprobed)).await;
+        let store = VortexRdfStore::from_file(&path).await.unwrap();
+        let probed = store.debug_quad_column_chunks("p").is_some();
+        assert_eq!(
+            probed,
+            matches!(unprobed, Unprobed::LastChunk(_)),
+            "{shape}"
+        );
+        let run = matched_view(&store, Some(&iri_subject(subject)), None, None, None).await;
+        let rows = sorted_rows(&run).await;
+        assert_eq!(rows.len(), 32, "{shape}, {subject}");
+        let p = predicate_codes(&store).await;
+        let tag = format!("{shape}, {subject}");
+        for keep in [
+            Keep::range(p[2]..p[5]),
+            Keep::set([p[4]]),
+            Keep::set([p[3], p[30]]),
+        ] {
+            assert_kept(&run, &rows, QuadColumn::P, &keep, searched, &tag).await;
+        }
     }
 }
