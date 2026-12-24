@@ -435,9 +435,12 @@ mod tests {
                 );
             }
         }
-        let listed = (QuadColumn::O, &cases[3].1);
-        let ranged = (QuadColumn::O, &cases[0].1);
-        assert!(!every_row_tested(bound, &[ranged, listed]), "a listed set");
+        // A keep the run tests beside one it lists: not every keep tested.
+        let (tested, listed) = ((QuadColumn::G, &cases[2].1), (QuadColumn::O, &cases[3].1));
+        assert!(
+            !every_row_tested(bound, &[tested, listed]),
+            "a tested range, a listed set"
+        );
         assert!(!every_row_tested(bound, &[]), "no keep");
     }
 }
