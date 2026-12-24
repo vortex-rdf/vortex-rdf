@@ -314,9 +314,13 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   rows, and 200 features (4,000 rows) do not;
 /// - a window that passes up a listing a read of every row would take
 ///   searches it again once its test has read more rows than the searches
-///   cost, and lists it once it has read more than the whole listing costs:
-///   a window's chunks of 25 rows search a range's two codes again at 150
-///   rows, but fill before the 4,128 rows its 2,000 rows' listing costs;
+///   cost, unless it found a range's slice, which it keeps, and lists it
+///   once it has read more than the whole listing costs: with the codes at
+///   1 row each and the rows they list at 3, a window's chunks of 25 rows
+///   search the 76 features it passed up after 16 searches again at 100
+///   rows, but fill before the 4,636 rows their 1,520 rows' listing costs;
+///   the slice of a range of 100 features they do not search again, and
+///   fill before the 4,128 rows its 2,000 rows' listing costs;
 /// - in memory, a set searched in the subject-sorted base pays when its
 ///   searches, 14 probe reads a code, cost fewer than a pending compare's
 ///   read of its 16,200 rows (1,012 reads): 72 subjects do, 73 do not;
@@ -335,7 +339,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 29] = [
+pub(super) const CASES: [Case; 30] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -405,6 +409,14 @@ pub(super) const CASES: [Case; 29] = [
         1_540,
     )
     .listing_rows((0, 0)),
+    case(
+        "?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks",
+        Shape::Features,
+        O,
+        Features(spread(0, 76, 5)),
+        1_520,
+    )
+    .listing_rows((1, 3)),
     case(
         "?p?? o-range of 196 features; reference: listed as its slice",
         Shape::Features,
@@ -502,7 +514,7 @@ pub(super) const CASES: [Case; 29] = [
     )
     .gap_rows(7_999),
     case(
-        "?p?g o-range of 100 features; reference: listed for a count, searched again by chunks",
+        "?p?g o-range of 100 features; reference: listed for a count, its slice searched once",
         FeaturesInG1,
         O,
         FeatureRange(0, 100),

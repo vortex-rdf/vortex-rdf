@@ -56,6 +56,19 @@ pub(super) struct Listing {
     covered: u32,
 }
 
+/// What [`searched_or_found`](Listing::searched_or_found) makes of a
+/// listing's runs.
+pub(super) enum Searched {
+    /// Taken by the weighing: the runs, and the rows they list.
+    Taken(Vec<Range<u64>>, u64),
+    /// Passed up by the weighing once found: a range's slice, which its two
+    /// searches find before it is weighed.
+    Found(Vec<Range<u64>>, u64),
+    /// Ended by the weighing before every run was found, or by a file chunk
+    /// that declines a search.
+    Ended,
+}
+
 /// What a listing searches its index's kept column for.
 enum Listed {
     /// A set's codes, ascending, each searched once.
@@ -234,7 +247,7 @@ impl Listing {
     /// file chunk declines a search.
     pub(super) async fn searched_runs(
         &self,
-        weigh: impl FnMut(usize, u64) -> bool,
+        mut weigh: impl FnMut(usize, u64) -> bool,
     ) -> Result<Option<(Vec<Range<u64>>, u64)>> {
         match &self.listed {
             Listed::Set(codes) => {
@@ -247,8 +260,32 @@ impl Listing {
                 let codes = range.clone().map(|code| (code, 1));
                 self.searched_codes(codes, 0, weigh).await
             }
-            Listed::Slice(range) => self.searched_slice(range.clone(), weigh).await,
+            Listed::Slice(range) => {
+                let found = self.found_slice(range.clone()).await?;
+                Ok(found.filter(|&(_, listed)| weigh(2, listed)))
+            }
         }
+    }
+
+    /// [`searched_runs`](Self::searched_runs) for a window that may pass the
+    /// listing up and list it later: a range's slice, which its two searches
+    /// find before it is weighed, is handed back where the weighing passes
+    /// it up, for the later listing to take without searching it again.
+    pub(super) async fn searched_or_found(
+        &self,
+        mut weigh: impl FnMut(usize, u64) -> bool,
+    ) -> Result<Searched> {
+        let Listed::Slice(range) = &self.listed else {
+            return Ok(match self.searched_runs(weigh).await? {
+                Some((runs, listed)) => Searched::Taken(runs, listed),
+                None => Searched::Ended,
+            });
+        };
+        Ok(match self.found_slice(range.clone()).await? {
+            Some((runs, listed)) if weigh(2, listed) => Searched::Taken(runs, listed),
+            Some((runs, listed)) => Searched::Found(runs, listed),
+            None => Searched::Ended,
+        })
     }
 
     /// The runs `codes`, each with its repeats, hold in the index, each
@@ -291,13 +328,10 @@ impl Listing {
     }
 
     /// A range's slice: the index's one run from the start of `range`'s
-    /// first code to the start of its end, found by two searches, the
-    /// weighing asked once, after both, as of two codes.
-    async fn searched_slice(
-        &self,
-        range: Range<TermCode>,
-        mut weigh: impl FnMut(usize, u64) -> bool,
-    ) -> Result<Option<(Vec<Range<u64>>, u64)>> {
+    /// first code to the start of its end, found by two searches, and the
+    /// rows it lists, which the caller weighs as of two codes. `None` where
+    /// a file chunk declines a search.
+    async fn found_slice(&self, range: Range<TermCode>) -> Result<Option<(Vec<Range<u64>>, u64)>> {
         let mut starts = [0; 2];
         for (start, code) in starts.iter_mut().zip([range.start, range.end]) {
             if self.reference {
@@ -310,9 +344,6 @@ impl Listing {
         }
         let [from, to] = starts;
         let listed = to.saturating_sub(from);
-        if !weigh(2, listed) {
-            return Ok(None);
-        }
         Ok(Some((
             Vec::from_iter((from < to).then_some(from..to)),
             listed,

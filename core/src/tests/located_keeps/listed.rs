@@ -839,10 +839,10 @@ async fn a_window_goes_on_from_its_test_to_its_listing() {
 /// run's first two blocks. At 2,040 rows a search and one a row listed, a
 /// window of one row or of three takes the slice's two searches, 4,080
 /// rows, to cost less than its test, searches it, and passes it up at
-/// 4,120 rows against the first block's 4,096. Its test reads that block,
-/// searches the slice again, and lists the rest of the run once it has read
-/// two blocks (12,288 rows), past the slice's 4,120. Its rows, count and
-/// chunks are the test's.
+/// 4,120 rows against the first block's 4,096, keeping the slice it found.
+/// Its test reads that block and lists the rest of the run from that slice,
+/// searching it no more, once it has read two blocks (12,288 rows), past the
+/// slice's 4,120. Its rows, count and chunks are the test's.
 #[tokio::test]
 async fn a_window_relists_a_ranges_slice() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -882,8 +882,8 @@ async fn a_window_relists_a_ranges_slice() {
                     .iter()
                     .filter(|event| **event == Event::ReferenceSearched { slot: 2 })
                     .count(),
-                4,
-                "{what}: searches, at the start and at the first block"
+                2,
+                "{what}: the slice's two searches, at the start alone"
             );
             assert_eq!(
                 store.count_probe(&windowed).await.unwrap(),

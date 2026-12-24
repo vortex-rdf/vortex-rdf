@@ -43,7 +43,7 @@ use crate::store::schema::{QuadColumn, TermCode};
 
 mod listing;
 
-use listing::{Listing, pin_bits};
+use listing::{Listing, Searched, pin_bits};
 
 /// A view's set keep whose listing the planner takes before a search
 /// ([`view_listing`](VortexRdfStore::view_listing)), its rows read by
@@ -148,7 +148,8 @@ pub(super) struct Relisting {
     listing: Listing,
     /// The keep's bit among the run's keeps left to test ([`RunKeep::bit`]).
     pub(super) keep: u32,
-    /// The codes' runs in `val`, and the rows they list, once searched.
+    /// The codes' runs in `val`, and the rows they list, once searched: by
+    /// the window that passed up a slice it found, else by the relisting.
     searched: Option<(Vec<Range<u64>>, u64)>,
 }
 
@@ -251,7 +252,7 @@ impl LocatedRun {
             if !now && !later {
                 continue;
             }
-            let Some(relisting) = Relisting::of(store, slot, kept, keep_bit(keep)) else {
+            let Some(mut relisting) = Relisting::of(store, slot, kept, keep_bit(keep)) else {
                 continue;
             };
             let listing = &relisting.listing;
@@ -263,17 +264,23 @@ impl LocatedRun {
                 let weigh_now = weigh(reach, first);
                 // Boxed: its searches and reads would otherwise enlarge every
                 // keep's future, a sorted run's too.
-                if let Some((runs, listed)) = Box::pin(listing.searched_runs(|searched, listed| {
+                let searched = Box::pin(listing.searched_or_found(|searched, listed| {
                     seen = (searched, listed);
                     weigh_now(searched, listed)
                 }))
-                .await?
-                {
-                    let ids = Box::pin(listing.listed_ids(&runs, listed)).await?;
-                    let other = other_reference(rid, run, *table);
-                    let tested = (Vec::new(), Statistics::Settled);
-                    *self = listed_run(self.codes, quads, other, 0, ids, tested);
-                    return Ok(Some(keep));
+                .await?;
+                match searched {
+                    Searched::Taken(runs, listed) => {
+                        let ids = Box::pin(listing.listed_ids(&runs, listed)).await?;
+                        let other = other_reference(rid, run, *table);
+                        let tested = (Vec::new(), Statistics::Settled);
+                        *self = listed_run(self.codes, quads, other, 0, ids, tested);
+                        return Ok(Some(keep));
+                    }
+                    // A slice passed up once found, which a later read of the
+                    // run lists, if it does, without searching it again.
+                    Searched::Found(runs, listed) => relisting.searched = Some((runs, listed)),
+                    Searched::Ended => {}
                 }
                 later = later && weigh(usize::MAX, every)(seen.0, seen.1);
             }
@@ -388,15 +395,15 @@ impl LocatedRun {
 
     /// Whether the run, its first `at` positions tested without filling a
     /// window, is now the rest of its rows its keep lists ([`Relisting`]),
-    /// from its row at `at` on: its codes, or its slice's bounds, searched
-    /// once the test has cost more rows than their searches, then listed once
-    /// it has cost more than the whole listing, each while it costs less than
-    /// the rest of the test ([`Question::Relisting`]). The rows before `at`
-    /// are the test's, so a window, count or stream of the run goes on where
-    /// it was, the rows listed checked by id as [`listed`](Self::listed)
-    /// checks them. A search that shows the listing costs more than the rest
-    /// of the test, or that a file chunk declines, leaves the run to its
-    /// test.
+    /// from its row at `at` on: its codes, or its slice's bounds unless the
+    /// window found them, searched once the test has cost more rows than
+    /// their searches, then listed once it has cost more than the whole
+    /// listing, each while it costs less than the rest of the test
+    /// ([`Question::Relisting`]). The rows before `at` are the test's, so a
+    /// window, count or stream of the run goes on where it was, the rows
+    /// listed checked by id as [`listed`](Self::listed) checks them. A search
+    /// that shows the listing costs more than the rest of the test, or that a
+    /// file chunk declines, leaves the run to its test.
     pub(super) async fn relisted(&mut self, at: u64) -> Result<bool> {
         match self.relisting {
             // Boxed: its searches and reads would otherwise enlarge every

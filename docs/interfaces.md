@@ -301,7 +301,8 @@ run, or for a window as far as its last row, the keep's rows taken as
 spread evenly over the run. A window that estimate leaves to the test
 lists the rest of the run once its test has read more rows than the
 listing costs, having searched the codes once it read more than their
-searches cost (`relisting_pays`), so a set whose rows the run seldom holds
+searches cost (`relisting_pays`), or kept the slice it found as it
+passed the listing up, so a set whose rows the run seldom holds
 costs a window about twice the cheaper way at most, not a read of every
 row. Any other keep is tested on the run's rows as they are read, after
 its checks, as far as the statistics (below) leave it to: the column's

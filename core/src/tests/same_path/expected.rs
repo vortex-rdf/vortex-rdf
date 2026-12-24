@@ -65,6 +65,8 @@ no-index | ?p?? o-set of 77; reference: tested, listing costs more | memory | al
 no-index | ?p?? o-set of 77; reference: tested, listing costs more | file | all: FilePoints pass
 no-index | ?p?? o-set of 77, listing free; reference: listed | memory | all: nothing
 no-index | ?p?? o-set of 77, listing free; reference: listed | file | all: FilePoints pass
+no-index | ?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks | memory | all: nothing
+no-index | ?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks | file | all: FilePoints pass
 no-index | ?p?? o-range of 196 features; reference: listed as its slice | memory | all: nothing
 no-index | ?p?? o-range of 196 features; reference: listed as its slice | file | all: FilePoints pass
 no-index | ?p?? o-range of 197 features; reference: tested, its slice costs more | memory | all: nothing
@@ -93,8 +95,8 @@ no-index | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | me
 no-index | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | all: FilePoints pass
 no-index | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 no-index | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints pass
-no-index | ?p?g o-range of 100 features; reference: listed for a count, searched again by chunks | memory | all: nothing
-no-index | ?p?g o-range of 100 features; reference: listed for a count, searched again by chunks | file | all: FilePoints pass
+no-index | ?p?g o-range of 100 features; reference: listed for a count, its slice searched once | memory | all: nothing
+no-index | ?p?g o-range of 100 features; reference: listed for a count, its slice searched once | file | all: FilePoints pass
 no-index | ?p?g o-set of 3 | memory | all: nothing
 no-index | ?p?g o-set of 3 | file | all: FilePoints pass
 no-index | ?p?g s-set of 6, 3 of them in g1 | memory | all: MemorySearch lookup
@@ -123,6 +125,8 @@ copy | ?p?? o-set of 77; reference: tested, listing costs more | memory | probes
 copy | ?p?? o-set of 77; reference: tested, listing costs more | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-set of 77, listing free; reference: listed | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-set of 77, listing free; reference: listed | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks | memory | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
+copy | ?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks | file | probes: RunDecline lookup, RunLength pass, ServedSearch lookup; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?? o-range of 196 features; reference: listed as its slice | memory | all: nothing
 copy | ?p?? o-range of 196 features; reference: listed as its slice | file | all: nothing
 copy | ?p?? o-range of 197 features; reference: tested, its slice costs more | memory | all: nothing
@@ -151,8 +155,8 @@ copy | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory
 copy | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | all: nothing
 copy | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 copy | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: nothing
-copy | ?p?g o-range of 100 features; reference: listed for a count, searched again by chunks | memory | all: nothing
-copy | ?p?g o-range of 100 features; reference: listed for a count, searched again by chunks | file | all: nothing
+copy | ?p?g o-range of 100 features; reference: listed for a count, its slice searched once | memory | all: nothing
+copy | ?p?g o-range of 100 features; reference: listed for a count, its slice searched once | file | all: nothing
 copy | ?p?g o-set of 3 | memory | probes: RunDecline lookup, RunDecline pass, RunLength pass; probe match: nothing; views: ServedSearch lookup | known difference: paths
 copy | ?p?g o-set of 3 | file | probes: RunDecline lookup, RunDecline pass, RunLength pass; probe match, views: ServedSearch lookup | known difference: paths
 copy | ?p?g s-set of 6, 3 of them in g1 | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
@@ -181,6 +185,8 @@ reference | ?p?? o-set of 77; reference: tested, listing costs more | memory | p
 reference | ?p?? o-set of 77; reference: tested, listing costs more | file | probe count: Listing lookup, Listing pass, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, view window: FilePoints pass, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints pass, Listing lookup, Listing pass, RunLength pass | known difference: paths, reach
 reference | ?p?? o-set of 77, listing free; reference: listed | memory | all: Listing lookup, RunLength pass
 reference | ?p?? o-set of 77, listing free; reference: listed | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints pass, Listing lookup, RunLength pass | known difference: paths
+reference | ?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks | memory | probe count, view count: Listing lookup, RunLength pass; probe window, probe match, view window: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe chunks: Listing lookup, Listing pass, Relisting lookup, Relisting pass, RunLength pass | known difference: reach, chunks
+reference | ?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks | file | probe count: Listing lookup, RunLength pass; probe window: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe chunks: Listing lookup, Listing pass, Relisting lookup, Relisting pass, RunLength pass; probe match, view window: FilePoints pass, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints pass, Listing lookup, RunLength pass | known difference: paths, reach, chunks
 reference | ?p?? o-range of 196 features; reference: listed as its slice | memory | probe count, view count: Listing lookup, RunLength pass; probe window, probe chunks, probe match, view window: Listing lookup, Listing pass, Relisting pass, RunLength pass | known difference: reach
 reference | ?p?? o-range of 196 features; reference: listed as its slice | file | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, view window: FilePoints pass, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints pass, Listing lookup, RunLength pass | known difference: paths, reach
 reference | ?p?? o-range of 197 features; reference: tested, its slice costs more | memory | all: Listing lookup, Listing pass, RunLength pass
@@ -209,8 +215,8 @@ reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | m
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, Listing pass, RunLength pass | known difference: paths
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | file | all: FilePoints lookup
-reference | ?p?g o-range of 100 features; reference: listed for a count, searched again by chunks | memory | probe count, view count: Listing lookup, RunLength pass; probe window, probe match, view window: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe chunks: Listing lookup, Listing pass, Relisting lookup, Relisting pass, RunLength pass | known difference: reach, chunks
-reference | ?p?g o-range of 100 features; reference: listed for a count, searched again by chunks | file | probe count: Listing lookup, RunLength pass; probe window: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe chunks: Listing lookup, Listing pass, Relisting lookup, Relisting pass, RunLength pass; probe match, view window: FilePoints lookup, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths, reach, chunks
+reference | ?p?g o-range of 100 features; reference: listed for a count, its slice searched once | memory | probe count, view count: Listing lookup, RunLength pass; probe window, probe chunks, probe match, view window: Listing lookup, Listing pass, Relisting pass, RunLength pass | known difference: reach
+reference | ?p?g o-range of 100 features; reference: listed for a count, its slice searched once | file | probe count: Listing lookup, RunLength pass; probe window, probe chunks: Listing lookup, Listing pass, Relisting pass, RunLength pass; probe match, view window: FilePoints lookup, Listing lookup, Listing pass, Relisting pass, RunLength pass; view count: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths, reach
 reference | ?p?g o-set of 3 | memory | all: Listing lookup, RunLength pass
 reference | ?p?g o-set of 3 | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths
 reference | ?p?g s-set of 6, 3 of them in g1 | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
