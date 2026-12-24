@@ -6,7 +6,9 @@
 //! own checks of whether a question applies, in the order it makes them,
 //! and asks again where its facts change. One question's facts cost a
 //! search to find, which [`moves_to_some_base`] spares a run no answer would
-//! move.
+//! move, and a second asking of another a read of a run's statistics, which
+//! [`locates_over_any_view`] spares a set of subjects whose answer no view
+//! changes.
 //!
 //! Three other choices of how a read goes are made where they apply, not
 //! here: whether a probe's located run applies at all, the caps up to which
@@ -126,7 +128,9 @@ pub(crate) enum Question {
     /// `rows` rows would test, in `lookups` lookups of kind `lookup`, for
     /// less than the run's test (`query/located/keep.rs`): on a `copy`
     /// index's run only while it looks them up rather than pass over the
-    /// `view_rows` rows of its view. `Lookup` declines the keep to the
+    /// `view_rows` rows of its view, or, asked again of a gap run's set of
+    /// subjects, the run's rows its statistics leave it to read. `Lookup`
+    /// declines the keep to the
     /// general match, `Pass` tests it on the run. Priced by
     /// [`run_declines`]. A set on the slot a copy index's gap run sorts asks
     /// [`CopyGapDecline`](Self::CopyGapDecline) instead.
@@ -396,8 +400,7 @@ fn lookups_test_rows(lookups: usize, per_lookup: u64) -> u64 {
 /// [`LOCATED_TEST_ROWS`] a subject located). On a copy index's run
 /// (`copy`), whose view the general match serves, only while it looks the
 /// keep up rather than pass over the rows of its view, `view_rows`
-/// ([`cheaper_than_pass`]: [`SEARCHED_CODE_ROWS`] a code searched,
-/// [`LOCATED_CODE_ROWS`] a subject located), as that pass costs more than
+/// ([`looks_up_rather_than_pass`]), as that pass costs more than
 /// the run's test: by copy, over a predicate's 99,999 rows kept to 256 to
 /// 1,024 objects, 1.5 to 1.9 times on file and 5.4 to 5.8 in memory. The
 /// rows a location reads in every graph, where the view binds one
@@ -405,16 +408,41 @@ fn lookups_test_rows(lookups: usize, per_lookup: u64) -> u64 {
 /// run declines as though they fit the pass, and the general match passes
 /// over a view whose kept subjects hold more rows in other graphs. On a
 /// copy index's gap run the general match checks the graph only at the rows
-/// its locations find, so a set of subjects is weighed as on an exact run;
-/// a set on the slot that run sorts is weighed by [`copy_gap_declines`].
+/// its locations find, so a set of subjects is weighed as on an exact run,
+/// then, unless any view would locate it ([`locates_over_any_view`]), again
+/// with the run's rows its statistics leave it to read as `view_rows`,
+/// which its test reads; a set on the slot that run sorts is weighed by
+/// [`copy_gap_declines`].
 fn run_declines(lookups: usize, lookup: RunLookup, copy: bool, view_rows: u64, rows: u64) -> bool {
-    let (per_lookup, per_pass) = match lookup {
-        RunLookup::Searched => (SEARCHED_TEST_ROWS, SEARCHED_CODE_ROWS),
-        RunLookup::Located => (LOCATED_TEST_ROWS, LOCATED_CODE_ROWS),
+    let per_lookup = match lookup {
+        RunLookup::Searched => SEARCHED_TEST_ROWS,
+        RunLookup::Located => LOCATED_TEST_ROWS,
+    };
+    (!copy || looks_up_rather_than_pass(lookups, lookup, view_rows))
+        && lookups_test_rows(lookups, per_lookup) < rows
+}
+
+/// Whether the general match looks up `lookups` keeps of kind `lookup` on a
+/// copy index's run rather than pass over the `view_rows` rows of its view
+/// ([`cheaper_than_pass`]: [`SEARCHED_CODE_ROWS`] a code searched,
+/// [`LOCATED_CODE_ROWS`] a subject located).
+fn looks_up_rather_than_pass(lookups: usize, lookup: RunLookup, view_rows: u64) -> bool {
+    let per_pass = match lookup {
+        RunLookup::Searched => SEARCHED_CODE_ROWS,
+        RunLookup::Located => LOCATED_CODE_ROWS,
     };
     let view = usize::try_from(view_rows).unwrap_or(usize::MAX);
-    (!copy || cheaper_than_pass(lookups, per_pass, view))
-        && lookups_test_rows(lookups, per_lookup) < rows
+    cheaper_than_pass(lookups, per_pass, view)
+}
+
+/// Whether the general match locates `lookups` subjects on a copy index's
+/// run rather than pass over its view, whatever rows the view holds:
+/// whether it would over a view of none ([`looks_up_rather_than_pass`]). A
+/// gap run that declines a set of subjects reads its statistics, to weigh
+/// the set again over the rows its zones leave it to read, only where this
+/// fails.
+pub(crate) fn locates_over_any_view(lookups: usize) -> bool {
+    looks_up_rather_than_pass(lookups, RunLookup::Located, 0)
 }
 
 /// Whether the general match finds the rows a set on the slot a copy

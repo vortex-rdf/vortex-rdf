@@ -4,7 +4,9 @@
 
 use std::ops::Range;
 
-use super::{Declined, Pick, Question, RunLookup, decide, moves_to_some_base};
+use super::{
+    Declined, Pick, Question, RunLookup, decide, locates_over_any_view, moves_to_some_base,
+};
 
 /// A search takes up to 64 codes plus one per 128 rows of the view, as
 /// does a location its subjects.
@@ -153,6 +155,33 @@ fn copy_runs_decline_only_where_the_general_match_looks_up_for_less() {
     assert_eq!(run(65, RunLookup::Located, 127, 1 << 20), Pick::Pass);
     // Over 128 rows they fit, and the test of 4,161 rows costs more than 4,160.
     assert_eq!(run(65, RunLookup::Located, 128, 4_161), Pick::Lookup);
+}
+
+/// The general match locates 64 subjects on a copy index's run rather than
+/// pass over any view, one of no rows too, at 128 rows of the pass each
+/// within its fixed 8,192, but not 65 over a view of none (8,320 rows): as a
+/// run's decline prices them.
+#[test]
+fn copy_runs_locate_64_subjects_over_any_view() {
+    let declines = |lookups| {
+        decide(Question::RunDecline {
+            lookups,
+            lookup: RunLookup::Located,
+            copy: true,
+            view_rows: 0,
+            rows: u64::MAX,
+        })
+        .is_lookup()
+    };
+    for lookups in [0, 1, 64, 65, 1_000] {
+        assert_eq!(
+            locates_over_any_view(lookups),
+            declines(lookups),
+            "{lookups}"
+        );
+    }
+    assert!(locates_over_any_view(64));
+    assert!(!locates_over_any_view(65));
 }
 
 /// A copy index's gap run declines a set on the slot it sorts only while
@@ -783,7 +812,7 @@ mod today {
         (lookups as u64).saturating_mul(per_lookup) < rows
     }
 
-    /// `looked_up`'s weighing of a located run's keep.
+    /// A located run's weighing of a keep it declines (`declining`).
     pub(crate) fn run_declines(
         lookups: usize,
         per_lookup: u64,
