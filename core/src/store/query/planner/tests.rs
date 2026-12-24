@@ -344,6 +344,33 @@ fn located_sets_are_bounded_by_the_selection() {
     assert!(!located(1, 0));
 }
 
+/// A file run searches a range whatever its rows, and a set as a subject
+/// set is located: while it has at most one code per sixteen rows of the
+/// run, rounded up.
+#[test]
+fn file_searches_take_ranges_and_sets_as_located() {
+    let search = |codes, rows| decide(Question::FileSearch { codes, rows }).is_lookup();
+    for rows in [0, 1, 8_000_000] {
+        assert!(search(None, rows), "a range over {rows} rows");
+    }
+    for (codes, rows) in [
+        (1, 1),
+        (1, 16),
+        (2, 16),
+        (2, 17),
+        (500_000, 8_000_000),
+        (500_001, 8_000_000),
+    ] {
+        assert_eq!(
+            search(Some(codes), rows),
+            today::set_is_located(codes, rows),
+            "{codes} codes over {rows} rows"
+        );
+    }
+    assert!(search(Some(2), 17));
+    assert!(!search(Some(2), 16));
+}
+
 /// A keep reads the rows it tests point by point up to 4,096 of them.
 #[test]
 fn point_reads_take_at_most_4096_rows() {

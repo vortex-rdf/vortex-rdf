@@ -1,13 +1,19 @@
 //! The file backend of [`keep`](VortexRdfStore::keep): on a file sorted by
-//! subject a keep on `s` is located as runs in the mapped leaf metadata, so
-//! nothing is read and a pending filter stays pending; any other keep, and
-//! any the location declines, is one pass over the view's splits: the
-//! pending filter, then the column read at the rows it left and tested.
+//! subject a keep on `s` is located as runs in the mapped leaf metadata, and
+//! a keep on the column that orders a run of the sorted file is searched
+//! inside the run through the column's chunk probes, so no other column is
+//! read and a pending filter stays pending; a small selection is read point
+//! by point; any other keep, and any those decline, is one pass over the
+//! view's splits: the pending filter, then the column read at the rows it
+//! left and tested.
+
+use std::ops::Range;
 
 use super::zones::keep_zone_set;
 use super::{Keep, SortedColumn};
 use crate::debug;
 use crate::error::Result;
+use crate::observe::observe;
 use crate::store::indexes::StoreTable;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::query::planner::{Question, decide};
@@ -15,7 +21,7 @@ use crate::store::scan::file_keeps::KeptColumn;
 use crate::store::scan::residual::asks_statistics;
 use crate::store::scan::{file_keeps, file_reads, subject_runs};
 use crate::store::schema::QuadColumn;
-use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::store::view::selection::{RowSelection, SelectedRows, ViewSelection};
 use crate::store::{FileBase, FileFilter, VortexRdfStore};
 
 impl VortexRdfStore {
@@ -23,9 +29,12 @@ impl VortexRdfStore {
     /// keep on `s` is first located (see [`keep_located`](Self::keep_located)):
     /// the rows it admits are runs of the sorted column, found in the mapped
     /// leaf metadata, so the selection narrows to them and a pending filter
-    /// stays pending. A small selection is read point by point
+    /// stays pending. A keep on the column that orders a run of a file sorted
+    /// by `(s, p, o, g)` is searched inside the run
+    /// ([`keep_sorted_run_file`](Self::keep_sorted_run_file)), the filter
+    /// pending too. A small selection is read point by point
     /// ([`keep_by_points`](Self::keep_by_points)). Every other keep, and any
-    /// both decline, is one pass over the splits the view's rows touch
+    /// those decline, is one pass over the splits the view's rows touch
     /// ([`passed_file`](Self::passed_file)): deferred row ids materialize,
     /// then each split evaluates the pending filter, reads the column at the
     /// rows it left and tests them (a range by Vortex's `between` kernel over
@@ -49,8 +58,10 @@ impl VortexRdfStore {
 
     /// The keep of this file view, `base` its base, where no pass over its
     /// splits answers it: located on a file sorted by subject (a keep on
-    /// `s`, [`keep_located`](Self::keep_located)), the pending filter left
-    /// pending, or read point by point at a small selection
+    /// `s`, [`keep_located`](Self::keep_located)) or searched inside a run
+    /// of the sorted file that its column orders
+    /// ([`keep_sorted_run_file`](Self::keep_sorted_run_file)), the pending
+    /// filter left pending, or read point by point at a small selection
     /// ([`keep_by_points`](Self::keep_by_points)), the filter consumed, or
     /// else a keep on `p` or `o` listed from that slot's own index
     /// ([`listed_keep`](Self::listed_keep)), the filter left pending; the
@@ -77,6 +88,18 @@ impl VortexRdfStore {
             debug::step!(
                 t,
                 "[keep] {:?} located as runs of the sorted column",
+                column
+            );
+            let filter = FileFilter::pending(filter.cloned());
+            return Ok(Some(self.file_kept(base, filter, narrowed, row_count)));
+        }
+        if let Some(narrowed) =
+            Self::keep_sorted_run_file(file, &selection, column, keep, row_count).await?
+        {
+            observe!(SortedRunKeep);
+            debug::step!(
+                t,
+                "[keep] {:?} narrowed by binary search inside a sorted run",
                 column
             );
             let filter = FileFilter::pending(filter.cloned());
@@ -244,5 +267,96 @@ impl VortexRdfStore {
             }
             Keep::Set(_) => None,
         })
+    }
+
+    /// The keep by binary search inside a run of a file sorted by `(s, p,
+    /// o, g)`, as in memory ([`SortedColumn::runs`]): when the selection is
+    /// a run that `column` orders
+    /// ([`sorted_run_window_file`](Self::sorted_run_window_file)) and its
+    /// searches cost less than reading the run's rows point by point or
+    /// passing them ([`Question::FileSearch`]), each a bounded search
+    /// through the column's chunk probes, which fetch only the leaves the
+    /// searches touch. The runs are intersected with the selection; no
+    /// other column is read, and a pending filter stays pending beside them.
+    ///
+    /// `None` declines to the next way the file keeps the view: any other
+    /// selection, a set too large to search code by code, or a column
+    /// whose chunks have no probe.
+    #[cfg(feature = "file-io")]
+    async fn keep_sorted_run_file(
+        file: &NativeStoreFile,
+        selection: &RowSelection,
+        column: QuadColumn,
+        keep: &Keep,
+        row_count: usize,
+    ) -> Result<Option<RowSelection>> {
+        let Some(window) = Self::sorted_run_window_file(file, selection, column, row_count).await?
+        else {
+            return Ok(None);
+        };
+        let search = Question::FileSearch {
+            codes: match keep {
+                Keep::Set(codes) => Some(codes.len()),
+                Keep::Range(..) => None,
+            },
+            rows: (window.end - window.start) as usize,
+        };
+        if !decide(search).is_lookup() {
+            return Ok(None);
+        }
+        let Some(chunks) = file.column_chunks(column.name()) else {
+            return Ok(None);
+        };
+        let runs = SortedColumn::File { chunks, file }
+            .runs(window, keep, usize::MAX)
+            .await?;
+        Ok(runs.map(|runs| selection.clone().intersect_runs(&runs)))
+    }
+
+    /// The run [`keep_sorted_run_file`](Self::keep_sorted_run_file)
+    /// searches: the selection itself when it is a run of a file sorted by
+    /// `(s, p, o, g)` that `column` orders, every earlier column of that
+    /// order constant over it, as a subject-bound match leaves. Each earlier
+    /// column is read at the run's first and last rows through its chunk
+    /// probes, but over a run of every row, which the footer's bounds
+    /// answer: one value from the smallest to the largest, or more than
+    /// one, with no leaf fetched. `None` for a keep on `s`
+    /// ([`keep_located`](Self::keep_located)'s), any other selection, a file
+    /// not sorted, or an earlier column whose chunks have no probe.
+    #[cfg(feature = "file-io")]
+    async fn sorted_run_window_file(
+        file: &NativeStoreFile,
+        selection: &RowSelection,
+        column: QuadColumn,
+        row_count: usize,
+    ) -> Result<Option<Range<u64>>> {
+        if column == QuadColumn::S || !file.quads_sorted() {
+            return Ok(None);
+        }
+        let run = match selection.as_rows(row_count) {
+            SelectedRows::Run(run) if !run.is_empty() => run.start as u64..run.end as u64,
+            _ => return Ok(None),
+        };
+        let every_row = run == (0..row_count as u64);
+        let source = file.segment_source();
+        for earlier in &QuadColumn::ALL[..column.index()] {
+            if every_row && let Some((min, max)) = file.column_bounds(*earlier) {
+                if min != max {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let Some(chunks) = file.column_chunks(earlier.name()) else {
+                return Ok(None);
+            };
+            let first = chunks.value_at(run.start, &source, file.session()).await?;
+            let last = chunks
+                .value_at(run.end - 1, &source, file.session())
+                .await?;
+            if first.is_none() || first != last {
+                return Ok(None);
+            }
+        }
+        Ok(Some(run))
     }
 }
