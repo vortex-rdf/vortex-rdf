@@ -129,7 +129,7 @@ impl VortexRdfStore {
         for term in pattern.as_pattern().bound_roles() {
             bound[term.role().index()] = true;
         }
-        if every_row_tested(bound, &pending.passes())
+        if every_row_tested(bound, &pending.passes(), self.quads.subject_sorted())
             && (reach == usize::MAX || self.passes_read_ids()?)
         {
             return Ok(None);

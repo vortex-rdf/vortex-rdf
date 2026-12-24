@@ -212,10 +212,15 @@ impl VortexRdfStore {
         if let Some(kept) = unkept.located_keep(column, keep).await? {
             return Ok(self.carrying_pending_keeps(kept));
         }
-        // A keep on another slot of a by-reference run waits, the run's ids
-        // unread, for a read to run it on the pattern's located run; on
-        // file, a run few enough to read point by point is kept now.
-        if column != QuadColumn::S && unkept.run_pattern().is_some() && !unkept.read_by_points()? {
+        // A keep on another slot of a by-reference run, or a subject range
+        // over a base sorted by subject, which the run is cut to, waits, the
+        // run's ids unread, for a read to run it on the pattern's located
+        // run; on file, a run few enough to read point by point is kept now.
+        let cut = matches!(keep, Keep::Range(..)) && self.quads.subject_sorted();
+        if (column != QuadColumn::S || cut)
+            && unkept.run_pattern().is_some()
+            && !unkept.read_by_points()?
+        {
             return Ok(self.with_pending_keep(column, keep));
         }
         let first = !self.has_pending_keeps();

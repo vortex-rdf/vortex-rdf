@@ -215,12 +215,12 @@ reference | ??o? s-set of 99; no-index in memory: searched, cheaper than the com
 reference | ??o? s-set of 99; no-index in memory: searched, cheaper than the compare | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate pass, FilePoints lookup | known difference: paths
 reference | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | memory | probes: RunDecline pass, RunLength pass; probe match, views: MemorySearch pass | known difference: paths
 reference | ??o? s-set of 100; no-index in memory: compared, cheaper than the searches | file | probes: RunDecline pass, RunLength pass; probe match, views: FileLocate pass, FilePoints lookup | known difference: paths
-reference | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | probes: nothing; probe match, views: MemorySearch lookup | known difference: paths
-reference | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | all: nothing
-reference | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | probes: nothing; probe match, views: MemorySearch lookup | known difference: paths
-reference | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | all: nothing
+reference | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | memory | all: nothing
+reference | ?p?g s-range at a gap of 8,000 rows; copy: its run moves to the base | file | probes: nothing; probe match, views: FilePoints lookup | known difference: paths
+reference | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | memory | all: nothing
+reference | ?p?g wider s-range at a gap of 8,000 rows; copy: its run tests it | file | probes: nothing; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | memory | all: MemorySearch lookup
-reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | all: nothing
+reference | ?p?g s-range at a gap of 7,999 rows; copy: its run declines it | file | probes: nothing; probe match, views: FilePoints lookup | known difference: paths
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | memory | all: Listing lookup, Listing pass, RunLength pass
 reference | ?p?g o-range at a gap of 8,000 rows; reference: its run tests it | file | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, Listing pass, RunLength pass | known difference: paths
 reference | ?p?g o-range at a gap of 7,999 rows; reference: its run declines it | memory | all: nothing

@@ -187,7 +187,9 @@ impl LocatedRun {
     /// ([`kept`](Self::kept)), the statistics, asked when a read first needs
     /// them, deciding the run's checks and those keeps ([`arm`](Self::arm)),
     /// as they decide a listed run's. A read of every row of a reference run
-    /// left with a keep to test is left first, where `every_row` passes it.
+    /// left with a keep to test is left first, where `every_row` passes it,
+    /// but on a run cut to a subject range's rows, whose test reads those
+    /// rows alone.
     pub(super) async fn keep(
         &mut self,
         store: &VortexRdfStore,
@@ -236,10 +238,12 @@ impl LocatedRun {
         }
         let rows = self.len();
         let tests_rows = !tested.is_empty() && rows > 0;
+        // A run cut to a subject range's rows tests them alone, where the
+        // pass would read every id of the run.
         if tests_rows
             && every_row == EveryRow::Passed
             && probe.limit.is_none()
-            && matches!(self.table, RunTable::Reference { .. })
+            && matches!(self.table, RunTable::Reference { span: None, .. })
         {
             return Ok(RunKept::Passed);
         }

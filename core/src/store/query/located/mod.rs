@@ -59,19 +59,21 @@ pub fn locate_enabled() -> bool {
 /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)): no
 /// keep on a bound slot, which its code decides, nor a set or range on `p`
 /// or `o`, which the run may list from that slot's own index
-/// ([`LocatedRun::keep`]). A reference run searches only a subject range
-/// over a base sorted by subject, which a view's keep finds in the base at
-/// once rather than leave waiting (`query/keep/mod.rs`). Decided before the
-/// pattern's codes or its run are looked up.
+/// ([`LocatedRun::keep`]), nor, over a base sorted by subject
+/// (`subject_sorted`), a subject range, which the run is cut to, the one
+/// keep a reference run searches. Decided before the pattern's codes or
+/// its run are looked up.
 pub(in crate::store::query) fn every_row_tested(
     bound: [bool; 4],
     keeps: &[(QuadColumn, &Keep)],
+    subject_sorted: bool,
 ) -> bool {
     !keeps.is_empty()
         && keeps.iter().all(|(column, keep)| {
             let slot = column.index();
             let listed = plan::REFERENCES.iter().any(|&(_, key)| key == slot);
-            !bound[slot] && !keep.is_empty() && !listed
+            let cut = subject_sorted && *column == QuadColumn::S && matches!(keep, Keep::Range(..));
+            !bound[slot] && !keep.is_empty() && !listed && !cut
         })
 }
 
@@ -263,12 +265,15 @@ impl VortexRdfStore {
             probe = probe.keep(*column, (*keep).clone());
         }
         // A read of every row takes the run only where it lists a set or
-        // range or tests nothing at its rows by row id, neither a keep nor a
-        // bound slot, on either backend: testing every row by id costs more
-        // than the pass over the run's ids (about 1.6 times, measured in
-        // memory on a 200,000-row run). The run leaves one with a keep to
+        // range, is cut to a subject range's rows, or tests nothing at its
+        // rows by row id, neither a keep nor a bound slot, on either
+        // backend: testing every row by id costs more than the pass over the
+        // run's ids (about 1.6 times, measured in memory on a 200,000-row
+        // run), but a cut run's test reads the range's rows alone, where the
+        // pass reads every id of the run. The run leaves one with a keep to
         // test before it sets up the test; one checking a bound slot by row
-        // id is left here.
+        // id is left here (a view's pattern binding two slots of a reference
+        // run reads its ids when matched, so no view's run is cut there).
         match run.keep(self, &probe, EveryRow::Passed).await? {
             RunKept::Declined => return Ok(PatternRows::Declined),
             RunKept::Passed => return Ok(PatternRows::Passed),
@@ -426,7 +431,7 @@ mod tests {
         ];
         for (column, keep, tested) in &cases {
             let keeps = [(*column, keep)];
-            assert_eq!(every_row_tested(bound, &keeps), *tested, "{column:?}");
+            assert_eq!(every_row_tested(bound, &keeps, true), *tested, "{column:?}");
             let every = store.located_pattern_rows(pattern, &keeps, usize::MAX);
             let every = every.await.unwrap();
             if *tested {
@@ -440,9 +445,25 @@ mod tests {
         // A keep the run tests beside one it lists: not every keep tested.
         let (tested, listed) = ((QuadColumn::G, &cases[2].1), (QuadColumn::O, &cases[3].1));
         assert!(
-            !every_row_tested(bound, &[tested, listed]),
+            !every_row_tested(bound, &[tested, listed], true),
             "a tested range, a listed set"
         );
-        assert!(!every_row_tested(bound, &[]), "no keep");
+        assert!(!every_row_tested(bound, &[], true), "no keep");
+        // A subject range over a base sorted by subject is cut, not tested,
+        // whatever else is kept; over one that is not, it is tested.
+        let range = Keep::range(s7..s7 + 1);
+        let cut = (QuadColumn::S, &range);
+        assert!(
+            !every_row_tested(bound, &[cut], true),
+            "a cut subject range"
+        );
+        assert!(
+            !every_row_tested(bound, &[cut, tested], true),
+            "a cut subject range, a tested one"
+        );
+        assert!(
+            every_row_tested(bound, &[cut], false),
+            "a subject range over a base not sorted by subject"
+        );
     }
 }
