@@ -3,28 +3,23 @@
 //! served view's plan reads beside them ([`ComponentRun`]); and the run that
 //! keeps only its bound graph's rows, checked inside its component
 //! ([`CheckedRun`]). The in-memory runs, with the rows a narrowing left of
-//! one ([`NarrowedRun`]), are in [`memory`].
+//! one ([`NarrowedRun`]), are in [`memory`]; a file's ids, an index child's
+//! deferred scan or located runs of its rid column, are in `file`.
 
+#[cfg(feature = "file-io")]
+mod file;
 mod memory;
 
 pub(crate) use memory::{CheckedRun, ComponentRun, NarrowedRun};
 
-#[cfg(feature = "file-io")]
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "file-io")]
-use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
 
 use super::get_or_try_init;
-#[cfg(feature = "file-io")]
-use super::rid_reads::{read_located_rids, read_located_runs_rids, scan_index_row_ids};
 use super::row_ids::{self, run_order_row_ids, sorted_row_ids};
 use crate::error::Result;
 use crate::observe::observe;
-#[cfg(feature = "file-io")]
-use crate::store::persist::native_file::{ChildReader, NativeStoreFile};
 use crate::store::schema::RowId;
 use crate::store::view::selection::window_rows;
 
@@ -63,54 +58,11 @@ pub(crate) enum LazyRowIds {
         ids: Buffer<RowId>,
         sorted: OnceLock<Buffer<RowId>>,
     },
-    /// File-backed: the rid-only pushed-down scan of the index child
-    /// ([`scan_index_row_ids`]) the eager path would have run at match time,
-    /// its ids kept in `sorted` for every clone. The child binds through its
-    /// file's memo under its own name, so the deferred scan binds with the
-    /// same identity every plan and eager scan of this component uses (see
-    /// `BoundExprMemo`). `located` is the run of child rows the constraints
-    /// select, when the resolver located it: exactly the rows the scan keeps,
-    /// so its width is the ids' count. It answers
-    /// [`len_if_known`](LazyRowIds::len_if_known) and nothing else: a serving
-    /// child's rids follow its own sort order, so no window of the run is a
-    /// window of its ids.
+    /// File-backed: an index child's ids, read on first need and kept for
+    /// every clone ([`FileRowIds`](file::FileRowIds): the child's deferred
+    /// scan, or one or more located runs of its rid column).
     #[cfg(feature = "file-io")]
-    IndexChild {
-        child: ChildReader,
-        constraints: Vec<(&'static str, Scalar)>,
-        located: Option<Range<u64>>,
-        sorted: Arc<OnceLock<Buffer<RowId>>>,
-    },
-    /// File-backed: a located run of an index child's rid column, read on
-    /// first need through [`read_located_rids`] and kept in `sorted` for
-    /// every clone; its width is known up front, so a count reads none of
-    /// it. `ascending` when the run's rids are already in row order, which a
-    /// window of it reads by position.
-    #[cfg(feature = "file-io")]
-    LocatedRun {
-        file: Arc<NativeStoreFile>,
-        child: ChildReader,
-        range: Range<u64>,
-        ascending: bool,
-        sorted: Arc<OnceLock<Buffer<RowId>>>,
-    },
-    /// File-backed: two or more runs of an index child's rows, ascending,
-    /// that a narrowing of a served view kept or that a reference child's
-    /// own `g` narrowed a located run to; their rids read on first need in
-    /// one pass ([`read_located_runs_rids`]: the runs' span a piece at a
-    /// time, or their rows alone where they are sparse in it), and kept in
-    /// `sorted` for every clone; their count is known up front, so a count
-    /// reads none of them. `ascending` when the rids are in row order across
-    /// the runs (the runs of one value of a reference child), which a window
-    /// of them reads by position.
-    #[cfg(feature = "file-io")]
-    LocatedRuns {
-        file: Arc<NativeStoreFile>,
-        child: ChildReader,
-        runs: Arc<[Range<u64>]>,
-        ascending: bool,
-        sorted: Arc<OnceLock<Buffer<RowId>>>,
-    },
+    File(file::FileRowIds),
 }
 
 impl LazyRowIds {
@@ -135,9 +87,7 @@ impl LazyRowIds {
             LazyRowIds::Narrowed(run) => &run.sorted,
             LazyRowIds::Unsorted { sorted, .. } => sorted,
             #[cfg(feature = "file-io")]
-            LazyRowIds::IndexChild { sorted, .. }
-            | LazyRowIds::LocatedRun { sorted, .. }
-            | LazyRowIds::LocatedRuns { sorted, .. } => sorted,
+            LazyRowIds::File(ids) => ids.sorted_cell(),
         }
     }
 
@@ -147,64 +97,6 @@ impl LazyRowIds {
         LazyRowIds::Unsorted {
             ids,
             sorted: OnceLock::new(),
-        }
-    }
-
-    /// Lazy ids scanned from a file's index child on first need, counted by
-    /// `located`, the constraints' run of child rows when the resolver
-    /// located it.
-    #[cfg(feature = "file-io")]
-    pub(crate) fn from_index_child_scan(
-        child: ChildReader,
-        constraints: Vec<(&'static str, Scalar)>,
-        located: Option<Range<u64>>,
-    ) -> Self {
-        LazyRowIds::IndexChild {
-            child,
-            constraints,
-            located,
-            sorted: Arc::default(),
-        }
-    }
-
-    /// Lazy ids over the located run `range` of a file index `child`;
-    /// `ascending` when the run's rids are already in row order, as a
-    /// [`window`](Self::window) of them requires (a reference child's within
-    /// one value; a copy child's follow its own sort order, never taken to
-    /// ascend).
-    #[cfg(feature = "file-io")]
-    pub(crate) fn from_located_run(
-        file: Arc<NativeStoreFile>,
-        child: ChildReader,
-        range: Range<u64>,
-        ascending: bool,
-    ) -> Self {
-        LazyRowIds::LocatedRun {
-            file,
-            child,
-            range,
-            ascending,
-            sorted: Arc::default(),
-        }
-    }
-
-    /// Lazy ids over `runs` (two or more, ascending) of a file index
-    /// `child`, read on first need; `ascending` when their rids are in row
-    /// order across the runs, as a [`window`](Self::window) of them
-    /// requires.
-    #[cfg(feature = "file-io")]
-    pub(crate) fn from_located_runs(
-        file: Arc<NativeStoreFile>,
-        child: ChildReader,
-        runs: &[Range<u64>],
-        ascending: bool,
-    ) -> Self {
-        LazyRowIds::LocatedRuns {
-            file,
-            child,
-            runs: runs.into(),
-            ascending,
-            sorted: Arc::default(),
         }
     }
 
@@ -238,38 +130,7 @@ impl LazyRowIds {
             // counts and reads the rest in growing runs until it fills.
             LazyRowIds::Checked(run) if run.ascending => run.window(offset, limit)?,
             #[cfg(feature = "file-io")]
-            LazyRowIds::LocatedRun {
-                file,
-                child,
-                range,
-                ascending: true,
-                ..
-            } => match window_rows(offset, limit, range.end - range.start) {
-                Some(rows) => {
-                    let rows = range.start + rows.start..range.start + rows.end;
-                    read_located_rids(file, child, rows, true).await?
-                }
-                None => Buffer::empty(),
-            },
-            // Runs whose rids ascend across them, as one run's do: the
-            // window's rows are taken from the runs one after another.
-            #[cfg(feature = "file-io")]
-            LazyRowIds::LocatedRuns {
-                file,
-                child,
-                runs,
-                ascending: true,
-                ..
-            } => {
-                let width = runs.iter().map(|run| run.end - run.start).sum();
-                match window_rows(offset, limit, width) {
-                    Some(rows) => {
-                        let runs = runs_window(runs, rows);
-                        read_located_runs_rids(file, child, &runs, true).await?
-                    }
-                    None => Buffer::empty(),
-                }
-            }
+            LazyRowIds::File(ids) => return ids.window(offset, limit).await,
             _ => return Ok(None),
         };
         Ok(Some(ids))
@@ -289,7 +150,8 @@ impl LazyRowIds {
     /// How many rows the ids cover, counted without I/O: what
     /// [`len_if_known`](Self::len_if_known) knows, and a run checked against
     /// its graph's matches, counted zone by zone and kept
-    /// ([`CheckedRun::count`]). `None` for a file child's ids not read yet.
+    /// ([`CheckedRun::count`]). `None` for an unlocated file child scan's
+    /// ids not read yet.
     pub(crate) fn count(&self) -> Result<Option<usize>> {
         match self {
             LazyRowIds::Checked(run) => run.count().map(Some),
@@ -324,18 +186,7 @@ impl LazyRowIds {
             LazyRowIds::Narrowed(run) => Some(run.len),
             LazyRowIds::Unsorted { ids, .. } => Some(ids.len()),
             #[cfg(feature = "file-io")]
-            LazyRowIds::IndexChild {
-                located, sorted, ..
-            } => sorted
-                .get()
-                .map(Buffer::len)
-                .or_else(|| located.as_ref().map(|run| (run.end - run.start) as usize)),
-            #[cfg(feature = "file-io")]
-            LazyRowIds::LocatedRun { range, .. } => Some((range.end - range.start) as usize),
-            #[cfg(feature = "file-io")]
-            LazyRowIds::LocatedRuns { runs, .. } => {
-                Some(runs.iter().map(|run| (run.end - run.start) as usize).sum())
-            }
+            LazyRowIds::File(ids) => ids.len_if_known(),
         }
     }
 
@@ -349,42 +200,6 @@ impl LazyRowIds {
             LazyRowIds::Checked(run) => Some(run.rids.len()),
             _ => self.len_if_known(),
         }
-    }
-
-    /// The ids, computed and cached on the first call; the awaiting form,
-    /// which also runs a file child's deferred read.
-    #[cfg(feature = "file-io")]
-    pub(crate) async fn materialized_async(&self) -> Result<Buffer<RowId>> {
-        if let Some(ids) = self.sorted_cell().get() {
-            return Ok(ids.clone());
-        }
-        let ids = match self {
-            LazyRowIds::Component(_)
-            | LazyRowIds::Checked(_)
-            | LazyRowIds::Narrowed(_)
-            | LazyRowIds::Unsorted { .. } => {
-                return self.materialized();
-            }
-            LazyRowIds::IndexChild {
-                child, constraints, ..
-            } => scan_index_row_ids(child, constraints).await?,
-            LazyRowIds::LocatedRun {
-                file,
-                child,
-                range,
-                ascending,
-                ..
-            } => read_located_rids(file, child, range.clone(), *ascending).await?,
-            LazyRowIds::LocatedRuns {
-                file,
-                child,
-                runs,
-                ascending,
-                ..
-            } => read_located_runs_rids(file, child, runs, *ascending).await?,
-        };
-        observe!(IdsSorted(ids.len()));
-        Ok(self.sorted_cell().get_or_init(|| ids).clone())
     }
 
     /// The ids, computed and cached on the first call; the synchronous form,
@@ -422,9 +237,7 @@ impl LazyRowIds {
                 LazyRowIds::Narrowed(run) => row_ids::sorted_copy(&run.run_order()?)?,
                 LazyRowIds::Unsorted { ids, .. } => row_ids::sorted_copy(ids)?,
                 #[cfg(feature = "file-io")]
-                LazyRowIds::IndexChild { .. }
-                | LazyRowIds::LocatedRun { .. }
-                | LazyRowIds::LocatedRuns { .. } => {
+                LazyRowIds::File(_) => {
                     unreachable!(
                         "an in-memory view only ever carries a component's pending ids, and \
                          the file match reads a file run's ids before it folds them"
@@ -435,24 +248,4 @@ impl LazyRowIds {
             Ok(ids)
         })
     }
-}
-
-/// The child rows at positions `rows` (not empty, within the runs' rows) of
-/// `runs` taken one after another: the runs a window of them reads.
-#[cfg(feature = "file-io")]
-fn runs_window(runs: &[Range<u64>], rows: Range<u64>) -> Vec<Range<u64>> {
-    let mut window = Vec::new();
-    let mut at = 0;
-    for run in runs {
-        let next = at + (run.end - run.start);
-        let (from, to) = (rows.start.max(at), rows.end.min(next));
-        if from < to {
-            window.push(run.start + (from - at)..run.start + (to - at));
-        }
-        if next >= rows.end {
-            break;
-        }
-        at = next;
-    }
-    window
 }

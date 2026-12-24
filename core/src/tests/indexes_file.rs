@@ -167,8 +167,8 @@ async fn test_copy_index_file_serving_wide_located_run_stays_pending() {
         .map(|chunk| chunk.len())
         .collect()
         .await;
-    // The splits share one width, the last taking the remainder (`file.rs`'s
-    // own tests pin the width for each worker count).
+    // The splits share one width, the last taking the remainder
+    // (`serve/file/scan.rs`'s own tests pin the width for each worker count).
     assert!(chunks.len() >= 2, "{chunks:?}");
     let split = chunks[0];
     assert_eq!(
