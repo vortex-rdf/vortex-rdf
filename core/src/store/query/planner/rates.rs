@@ -287,15 +287,18 @@ pub(super) const LISTED_CODE_TEST_ROWS: u64 = 64;
 /// rows of the cheapest test; rows a code lists one to a few, apart in the
 /// quad table, cost up to 55 ns, and one long run's as little as 5 ns. At
 /// the least of those, a set lists while its rows are fewer than about
-/// half those its test reads ([`listing_costs_less`](super::listing_costs_less)).
+/// half those its test reads ([`listing_costs_less`]).
+///
+/// [`listing_costs_less`]: super::rules::listing_costs_less
 pub(super) const LISTED_ROW_TEST_ROWS: u64 = 2;
 
 /// The search from which a listing takes the codes not yet searched to list
-/// as many rows each as those searched did
-/// ([`listing_pays`](super::listing_pays)): before it, a long run among the
-/// first codes would end a listing the others make cheap; from it, a set of
-/// runs too long to list ends at that search rather than near its last,
-/// where the rows listed alone would show it.
+/// as many rows each as those searched did ([`listing_pays`]): before it, a
+/// long run among the first codes would end a listing the others make cheap;
+/// from it, a set of runs too long to list ends at that search rather than
+/// near its last, where the rows listed alone would show it.
+///
+/// [`listing_pays`]: super::rules::listing_pays
 pub(super) const PROJECTED_SEARCHES: usize = 16;
 
 // ── A view's set, listed (`query/located/listed.rs`) ────────────────────
