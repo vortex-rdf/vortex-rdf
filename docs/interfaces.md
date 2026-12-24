@@ -99,9 +99,9 @@ run their batches of probes, through core's `blocking` module (the
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
-[`Probe::from_slots`](../core/src/store/query/batch.rs#L111) parses one
+[`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L93) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L436):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L276):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -111,7 +111,7 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L493) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L333) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -504,7 +504,7 @@ integration can register the file through vortex's own data source over it
 
 | Concern | File |
 |---|---|
-| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs) |
+| `Probe`, `count_probe`, `probe_statistics`, `probe_codes`, `probe_code_chunks`, `probe_rows`, `probe_row_chunks`, `QuadRows` | [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs), [`batch/probe.rs`](../core/src/store/query/batch/probe.rs) |
 | `locate_codes`, `CodePattern`, `LocatedCodes` | [`core/src/store/query/located/mod.rs`](../core/src/store/query/located/mod.rs) |
 | `row_chunks`, `code_chunks`, `decode_row_chunk` | [`core/src/store/read/chunks.rs`](../core/src/store/read/chunks.rs) |
 | `view_statistics`, `index_components`, `generation` | [`core/src/store/read/metadata.rs`](../core/src/store/read/metadata.rs) |
