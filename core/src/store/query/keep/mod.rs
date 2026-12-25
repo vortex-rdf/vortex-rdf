@@ -232,11 +232,9 @@ impl VortexRdfStore {
         // whether its run moves to the base's rows of it: if so a lookup
         // waits, each read taking those rows, else the pass, as below.
         // Boxed: the move's searches would otherwise enlarge every keep's
-        // future.
-        if !self.has_pending_keeps()
-            && let Some(moved) = Box::pin(self.served_range_moves(column, keep)).await?
-        {
-            if moved {
+        // future; weighed first, so no other keep allocates it.
+        if !self.has_pending_keeps() && self.served_range_may_move(column, keep) {
+            if Box::pin(self.served_range_moves(keep)).await? {
                 return Ok(self.with_waiting_lookup(column, keep));
             }
             return self.pass_waits(column, keep).await;

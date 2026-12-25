@@ -440,16 +440,10 @@ async fn a_search_kept_behind_a_waiting_pass_runs_when_called() {
 }
 
 /// `6,000` quads of [`served_quads`]' shape built in memory by copy, the
-/// `column` of `index:posg` recoded in an encoding no probe reads (pcodec),
-/// as [`pco_coded_build`] recodes a base column: neither a search nor a
-/// pass over the `p0` run's `column` has a probe to read it through.
+/// `column` of `index:posg` recoded in an encoding no probe reads (pcodec,
+/// [`with_pco_component_column`]): neither a search nor a pass over the
+/// `p0` run's `column` has a probe to read it through.
 async fn unprobed_posg_store(column: QuadColumn) -> VortexRdfStore {
-    use crate::store::indexes::IndexComponent;
-    use vortex::encodings::pco::Pco;
-    use vortex_array::arrays::struct_::StructArrayExt as _;
-    use vortex_array::arrays::{PrimitiveArray, StructArray};
-    use vortex_array::{IntoArray as _, VortexSessionExecute as _};
-
     let mut built = build_array::<SortedInMemoryBuilder>(
         quad_stream(graph_modular_quads(6_000, 6, 3, 11, &graphs())),
         LayoutStrategy::Dictionary,
@@ -457,35 +451,7 @@ async fn unprobed_posg_store(column: QuadColumn) -> VortexRdfStore {
     )
     .await
     .unwrap();
-    let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
-    for component in &mut built.components {
-        if component.identity.name != "index:posg" {
-            continue;
-        }
-        let rows = component.rows().unwrap();
-        let names = rows.names().clone();
-        let children: Vec<vortex_array::ArrayRef> = names
-            .iter()
-            .map(|name| {
-                let child = rows.unmasked_field_by_name(name.as_ref()).unwrap().clone();
-                if name.as_ref() != column.name() {
-                    return child;
-                }
-                let codes = child.execute::<PrimitiveArray>(&mut ctx).unwrap();
-                Pco::from_primitive(codes.as_view(), 3, 0, &mut ctx)
-                    .unwrap()
-                    .into_array()
-            })
-            .collect();
-        let recoded = StructArray::try_new(
-            names,
-            children,
-            rows.len(),
-            vortex_array::validity::Validity::NonNullable,
-        )
-        .unwrap();
-        *component = IndexComponent::built(component.identity, recoded);
-    }
+    with_pco_component_column(&mut built, "index:posg", column);
     VortexRdfStore::from_built(built).unwrap()
 }
 

@@ -39,6 +39,7 @@ use vortex_buffer::Buffer;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
+use crate::store::indexes::StoreTable;
 use crate::store::schema::TermCode;
 use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
 use keep::{EveryRow, RunKept};
@@ -296,6 +297,47 @@ impl VortexRdfStore {
         }
         let rows = run.window_ids(0, limit).await?.into_ids();
         Ok(PatternRows::Kept(rows))
+    }
+
+    /// Whether the run of `pattern` (`?p??` or `?p?g`) in `index:posg`, the
+    /// copy that sorts the subject behind its key, of `run_rows` rows,
+    /// moves to the quad table's rows of the subject range `keep`, as its
+    /// located run's keep would move it ([`moved_run`](keep::moved_run)):
+    /// asked of the run's row count, the run itself not located, as a
+    /// served view's run, whose rows its plan located, is asked at its keep
+    /// ([`served_range_moves`](Self::served_range_moves)). Decided by the
+    /// store and the range alone, as each read's located run decides it.
+    /// False where no run is located ([`locate_enabled`]), for another keep,
+    /// a run too short to move to any rows of the quad table, or a base not
+    /// sorted by subject. `None` where the located run may not be that run,
+    /// nor answer unread, for the caller to ask it: the base reads
+    /// `index:posg` through no probe, or the run checks `?p?g`'s graph row
+    /// by row past [`gap_rows`](statistics::gap_rows), answering only where
+    /// its zones decide the check.
+    pub(in crate::store::query) async fn run_moves_to_base(
+        &self,
+        pattern: CodePattern,
+        keep: &Keep,
+        run_rows: u64,
+    ) -> Result<Option<bool>> {
+        let Keep::Range(lo, hi) = keep else {
+            return Ok(Some(false));
+        };
+        if !locate_enabled()
+            || !self.quads.subject_sorted()
+            || !crate::store::query::planner::moves_to_some_base(run_rows)
+        {
+            return Ok(Some(false));
+        }
+        let tables = plan::Tables::base(self);
+        let codes = pattern.slots();
+        let probed = plan::sorted_table(StoreTable::Posg).and_then(|posg| tables.sorted(posg));
+        let checked = codes[QuadColumn::G.index()].is_some() && run_rows > statistics::gap_rows();
+        if probed.is_none() || checked {
+            return Ok(None);
+        }
+        let moved = keep::moved_run(codes, [*lo, *hi], run_rows, &tables);
+        Ok(Some(moved.await?.is_some()))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed

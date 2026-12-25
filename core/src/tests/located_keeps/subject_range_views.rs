@@ -829,6 +829,52 @@ async fn a_served_views_subject_range_moves_before_a_graph_keep() {
     }
 }
 
+/// By copy, in memory, `big`'s served views over an `index:posg` whose `p`
+/// no probe reads (pcodec): the match finds `big`'s run by a search of its
+/// own, but no located run reads `index:posg` through its probes, so a
+/// keep of 50 subjects asks no move, as a probe of the pattern asks none,
+/// and the pass answers it with brute force's rows.
+#[tokio::test]
+async fn a_served_run_no_probe_locates_asks_no_move() {
+    if !locate_enabled() {
+        return;
+    }
+    let mut built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(range_quads()),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await
+    .unwrap();
+    with_pco_component_column(&mut built, "index:posg", QuadColumn::P);
+    let store = VortexRdfStore::from_built(built).unwrap();
+    for (name, pattern) in big_patterns(&store).await {
+        let view = pattern_view(&store, name).await;
+        assert!(served_component(&view).is_some(), "{name}: served");
+        let keeps = [(QuadColumn::S, subjects(&store, 100, 150).await)];
+        let mut want = brute(&store, pattern, &keeps).await;
+        want.sort_unstable();
+        let rec = Recorder::start();
+        let kept_view = view.keep(QuadColumn::S, &keeps[0].1).await.unwrap();
+        let mut rows = row_list(&kept_view).await;
+        rows.sort_unstable();
+        assert_eq!(rows, want, "{name}: the view's rows");
+        assert!(
+            picks(&rec, "RunToBase").is_empty(),
+            "{name}: the view asks no move"
+        );
+        assert!(moves_read(&rec).is_empty(), "{name}: no moved rows");
+        let rec = Recorder::start();
+        let mut rows = probe_rows(&store, &kept(pattern, &keeps)).await;
+        rows.sort_unstable();
+        assert_eq!(rows, want, "{name}: the probe's rows");
+        assert!(
+            picks(&rec, "RunToBase").is_empty(),
+            "{name}: the probe asks no move"
+        );
+    }
+}
+
 /// By copy, `big`'s served `?p??` view kept to a subject range holding
 /// every subject, with zone maps on and off: its 8,000 rows, brute force's,
 /// whatever path answers it, in every residency.

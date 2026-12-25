@@ -353,23 +353,7 @@ impl LocatedRun {
         let Some(tables) = Tables::of(store) else {
             return Ok(false);
         };
-        let Some(quads) = tables.sorted(0) else {
-            return Ok(false);
-        };
-        let Some(rows) = subject_rows(&quads[subject], range).await? else {
-            return Ok(false);
-        };
-        let base_rows = rows.end - rows.start;
-        if !decide(Question::RunToBase {
-            base_rows,
-            rows: self.len(),
-        })
-        .is_lookup()
-        {
-            return Ok(false);
-        }
-        // The quad table's run, led by no bound slot.
-        let Some(moved) = admit(sorted_run(self.codes, 0, 0, quads, rows), &tables).await? else {
+        let Some(moved) = moved_run(self.codes, range, self.len(), &tables).await? else {
             return Ok(false);
         };
         *self = moved;
@@ -691,6 +675,42 @@ impl LocatedRun {
 fn shared(a: &Range<u64>, b: &Range<u64>) -> Range<u64> {
     let start = a.start.max(b.start);
     start..a.end.min(b.end).max(start)
+}
+
+/// The quad table's run of the rows of the subject range `range` in
+/// `tables`' base, sorted by subject, found by two searches
+/// ([`subject_rows`]), where checking `codes`' bound slots at those rows
+/// costs less than testing the range at a run's `run_rows` rows
+/// ([`Question::RunToBase`]): checked there against every bound slot
+/// ([`sorted_run`]) and admitted as a planned run is ([`admit`]), its rows
+/// in base order. Decided by the store and the range alone, so a run whose
+/// rows are known asks it unlocated
+/// ([`run_moves_to_base`](VortexRdfStore::run_moves_to_base)). `None`
+/// where the run stays: a chunk declines a search, the move costs more, or
+/// the moved run is not admitted.
+pub(super) async fn moved_run(
+    codes: [Option<TermCode>; 4],
+    range: [TermCode; 2],
+    run_rows: u64,
+    tables: &Tables<'_>,
+) -> Result<Option<LocatedRun>> {
+    let Some(quads) = tables.sorted(0) else {
+        return Ok(None);
+    };
+    let Some(rows) = subject_rows(&quads[QuadColumn::S.index()], range).await? else {
+        return Ok(None);
+    };
+    let base_rows = rows.end - rows.start;
+    if !decide(Question::RunToBase {
+        base_rows,
+        rows: run_rows,
+    })
+    .is_lookup()
+    {
+        return Ok(None);
+    }
+    // The quad table's run, led by no bound slot.
+    admit(sorted_run(codes, 0, 0, quads, rows), tables).await
 }
 
 /// The quad table's rows whose subjects range over `lo..hi`, one run of a

@@ -162,6 +162,19 @@ impl<'a> Served<'a> {
         }
     }
 
+    /// The rows of the match's run its resolution located, whatever the
+    /// view's span (the plans' `run_rows`): those a located run of the
+    /// view's pattern holds, which a move to the base is weighed against.
+    /// `None` where a file's location declined; a match in memory always
+    /// locates its run.
+    pub(in crate::store::query) fn run_rows(&self) -> Option<usize> {
+        match &self.backend {
+            Backend::Memory { plan, .. } => Some(plan.run_rows()),
+            #[cfg(feature = "file-io")]
+            Backend::File { plan, .. } => plan.run_rows(),
+        }
+    }
+
     /// Whether a pass over the view's rows reads `column`: on file always,
     /// in memory where a probe of the component reads it.
     pub(in crate::store::query) fn passes(&self, column: QuadColumn) -> bool {

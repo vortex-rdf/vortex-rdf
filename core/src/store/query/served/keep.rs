@@ -43,16 +43,19 @@
 //!    the range, found by two searches of its subjects, where checking the
 //!    pattern's terms at those rows costs less than testing the range at the
 //!    run's ([`Question::RunToBase`], `query/located/keep.rs`): asked when
-//!    the keep is called, none of the view's rows found, and again by each
-//!    read, which decides alike. Where it moves, the range waits as a lookup
-//!    each read takes from those rows, a window or capped count only to its
-//!    last row, the kept view a view on the base, in base order; where it
-//!    does not, or the run is too short to move to any rows of the base, the
-//!    pass answers it (5), in the index's order, for every read alike. A keep
-//!    of the column the run is sorted by (2), kept with the range or after
-//!    it while its move waits, searches first instead, and the pass answers
-//!    the range (5) over the rows that search leaves, the run not moved: the
-//!    move is weighed against the whole run, which the search narrows.
+//!    the keep is called, of the run's rows its plan located, none of the
+//!    view's rows found, the run located then only where it may not answer
+//!    unread (`?p?g`'s graph checked row by row past the gap, or no probe
+//!    reading `index:posg`), and again by each read, whose located run
+//!    decides alike. Where it moves, the range waits as a lookup each read
+//!    takes from those rows, a window or capped count only to its last row,
+//!    the kept view a view on the base, in base order; where it does not, or
+//!    the run is too short to move to any rows of the base, the pass answers
+//!    it (5), in the index's order, for every read alike. A keep of the
+//!    column the run is sorted by (2), kept with the range or after it while
+//!    its move waits, searches first instead, and the pass answers the range
+//!    (5) over the rows that search leaves, the run not moved: the move is
+//!    weighed against the whole run, which the search narrows.
 //! 4. A predicate, which `index:ospg` sorts behind the subject (`??o?`, and
 //!    `??og`, whose graph is pinned past both), is listed from its own
 //!    index for a set or range kept of the view's whole run while no keep
@@ -361,32 +364,52 @@ impl VortexRdfStore {
         Served::of(&self.quads).is_some_and(|served| served.keys().role(column) == KeyRole::Behind)
     }
 
-    /// Whether this served view's subject range `keep`, kept of its whole
-    /// run, behind the run's key, is a lookup (see the module docs): its
-    /// pattern's run moves to the base's rows of the range
-    /// ([`served_moved_rows`](Self::served_moved_rows)), asked for none of
-    /// its rows, so a read takes them in base order where the move answers
-    /// and the pass tests the view's rows in the index's order where it
-    /// does not, each read alike. `None` where no move is asked: a view no
-    /// plan serves, another keep, a narrowed view, a run too short to move
-    /// to any rows of the base, or a base not sorted by subject.
-    pub(in crate::store::query) async fn served_range_moves(
+    /// Whether this served view's `keep` of `column` asks whether its run
+    /// moves ([`served_range_moves`](Self::served_range_moves)): a subject
+    /// range kept of its whole run, behind the run's key. False for a view
+    /// no plan serves, another keep, a narrowed view, a run too short to
+    /// move to any rows of the base, or a base not sorted by subject.
+    /// Weighed before the move's future is boxed, so a keep that asks
+    /// nothing allocates none: a set fails it at the keep's kind.
+    pub(in crate::store::query) fn served_range_may_move(
         &self,
         column: QuadColumn,
         keep: &Keep,
-    ) -> Result<Option<bool>> {
+    ) -> bool {
+        matches!(keep, Keep::Range(..))
+            && Served::of(&self.quads).is_some_and(|served| {
+                served.keys().role(column) == KeyRole::Behind
+                    && served.may_look_up(column, keep, true)
+            })
+    }
+
+    /// Whether this served view's subject range `keep`, one
+    /// [`served_range_may_move`](Self::served_range_may_move) admits, is a
+    /// lookup (see the module docs): its pattern's run moves to the base's
+    /// rows of the range, asked of the run's rows its plan located, the run
+    /// not located again and none of its rows read
+    /// ([`run_moves_to_base`](Self::run_moves_to_base)), as each read's
+    /// located run moves it ([`served_moved_rows`](Self::served_moved_rows)),
+    /// so a read takes them in base order where the move answers and the
+    /// pass tests the view's rows in the index's order where it does not,
+    /// each read alike. Where a file's location declined, or that located
+    /// run may not be the plan's run, nor answer unread, the keep asks it
+    /// as each read does.
+    pub(in crate::store::query) async fn served_range_moves(&self, keep: &Keep) -> Result<bool> {
         let Some(served) = Served::of(&self.quads) else {
-            return Ok(None);
+            return Ok(false);
         };
-        if !matches!(keep, Keep::Range(..))
-            || served.keys().role(column) != KeyRole::Behind
-            || !served.may_look_up(column, keep, true)
-        {
-            return Ok(None);
+        if let Some(rows) = served.run_rows() {
+            let [subject, predicate, object, graph] = served.keys().pins();
+            let pattern = CodePattern::new(subject, predicate, object, graph);
+            if let Some(moves) = self.run_moves_to_base(pattern, keep, rows as u64).await? {
+                return Ok(moves);
+            }
         }
-        Ok(Some(
-            self.served_moved_rows(&served, keep, 0).await?.is_some(),
-        ))
+        // Boxed: the run's location would otherwise enlarge the future of
+        // every move asked above.
+        let moved = Box::pin(self.served_moved_rows(&served, keep, 0)).await?;
+        Ok(moved.is_some())
     }
 
     /// Whether this served view's subject range `keep` of `column`, kept of
