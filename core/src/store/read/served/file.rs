@@ -10,14 +10,15 @@ use futures::stream::{self, BoxStream, StreamExt};
 use vortex_buffer::Buffer;
 
 use crate::error::{Result, VortexRdfError};
-use crate::store::array::{batch_ranges, rechunk};
+use crate::store::array::rechunk;
 use crate::store::indexes::serve::PointRead;
 use crate::store::indexes::{FileServePlan, PlanRead};
 use crate::store::persist::native_file::NativeStoreFile;
-use crate::store::read::chunks::file::cut_each;
-use crate::store::read::chunks::{CodeChunkStream, RowChunkStream, id_windows};
+use crate::store::read::chunks::{
+    CodeChunkStream, RowChunkStream, code_batches, cut_each, id_windows,
+};
 use crate::store::scan::{file_reads::take_file_rows, file_scans::stream_rows};
-use crate::store::schema::{QuadColumn, RowId, TermCode};
+use crate::store::schema::{QuadColumn, RowId};
 use crate::store::{LayoutStrategy, VortexRdfStore};
 
 /// The served file view's code chunks of `columns`, `batch_rows` rows each,
@@ -45,7 +46,9 @@ pub(super) fn code_chunks(
             .map(move |chunk| chunk.and_then(|chunk| plan.decoder().chunk_codes(&chunk, &columns)))
             .boxed(),
     };
-    Ok(cut_each(codes, move |codes| code_slices(codes, batch_rows)))
+    Ok(cut_each(codes, move |codes| {
+        code_batches(codes, batch_rows)
+    }))
 }
 
 /// The served file view's base rows of at least `columns`, `batch_rows` rows
@@ -147,19 +150,4 @@ async fn file_rows_in_order(
     }
     rows.take(PrimitiveArray::new(Buffer::from(back), Validity::NonNullable).into_array())
         .map_err(VortexRdfError::Vortex)
-}
-
-/// The code columns `codes` (at least one, as a code chunk asks for) cut
-/// into slices of at most `batch_rows` rows, sharing their buffers, each cut
-/// when it is reached: a served file chunk's code chunks.
-fn code_slices(
-    codes: Vec<Buffer<TermCode>>,
-    batch_rows: usize,
-) -> impl Iterator<Item = Result<Vec<Buffer<TermCode>>>> + Send + 'static {
-    batch_ranges(codes[0].len(), batch_rows).map(move |rows| {
-        Ok(codes
-            .iter()
-            .map(|column| column.slice(rows.clone()))
-            .collect())
-    })
 }

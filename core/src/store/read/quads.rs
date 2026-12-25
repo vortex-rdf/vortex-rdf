@@ -237,14 +237,15 @@ fn flattened<T>(total: usize, chunks: impl IntoIterator<Item = Vec<Result<T>>>) 
 }
 
 /// The most rows a chunk of an in-memory view's chunk stream holds (`quads`,
-/// `shared_quad_chunks`, the N-Triples/N-Quads export): a stream holds one
-/// chunk's decoded rows, not the view's.
+/// `shared_quad_chunks`, the N-Triples/N-Quads export), and the most a served
+/// view's code or row stream reads ahead off its index component: a stream
+/// holds one chunk's decoded rows, not the view's.
 const IN_MEMORY_CHUNK_ROWS: usize = 65_536;
 
 /// The rows [`chunk_stream`](VortexRdfStore::chunk_stream) cuts an in-memory
-/// view's chunks to: [`IN_MEMORY_CHUNK_ROWS`], or what a test forced on this
-/// thread.
-fn in_memory_chunk_rows() -> usize {
+/// view's chunks to, and the most a served stream reads ahead off its index
+/// component: [`IN_MEMORY_CHUNK_ROWS`], or what a test forced on this thread.
+pub(super) fn in_memory_chunk_rows() -> usize {
     #[cfg(test)]
     if let Some(rows) = crate::store::test_hooks::forced_chunk_rows() {
         return rows;

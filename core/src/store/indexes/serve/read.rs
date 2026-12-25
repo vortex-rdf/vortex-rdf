@@ -22,9 +22,11 @@ use vortex_rdf_encoded_search::WHOLE_RUN_MIN_ROWS;
 /// wider range is read by one Vortex read, a slice of the component in
 /// memory and a scan of the child's range on file. A window of a range is
 /// read as the whole range is, so every window of a stream of it reads
-/// alike.
+/// alike, and an in-memory stream reads a wider range ahead, a piece of
+/// whole windows at a time ([`ServedSpan::pieces`]).
 ///
 /// [`ServedSpan::read`]: super::ServedSpan::read
+/// [`ServedSpan::pieces`]: super::ServedSpan::pieces
 pub(crate) enum RowsRead {
     /// Rows a point read takes.
     Points(PointRead),

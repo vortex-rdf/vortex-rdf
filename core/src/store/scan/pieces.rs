@@ -7,7 +7,9 @@
 //! its selection in them (`view::pending`), or in runs of its zones that grow
 //! alike in the rows they read ([`growing_runs`]), and a window of an
 //! unlocated served file run's first rows reads the run in them
-//! (`serve::file`).
+//! (`serve::file`). A stream that may stop at its first windows reads an
+//! in-memory served run in pieces that grow alike, each a whole number of its
+//! windows and at most a chunk's rows ([`window_pieces`]).
 
 use std::ops::Range;
 
@@ -72,6 +74,32 @@ pub(crate) fn growing_runs(
         }
         size = size.saturating_mul(PIECE_GROWTH);
         Some(run)
+    })
+}
+
+/// Rows `0..len` cut into pieces of whole `window`-row windows, in order: the
+/// first piece one window and each later one [`PIECE_GROWTH`] times the one
+/// before, up to the most whole windows `cap` holds (one window when it holds
+/// none), the last piece cut at `len`. The windows a stream cuts from them are
+/// those it would cut from the rows: a stream stopped after its first windows
+/// has read about as many rows as it handed out, and one read to the end
+/// holds one piece at a time, at most `cap` rows or one window.
+pub(crate) fn window_pieces(
+    len: usize,
+    window: usize,
+    cap: usize,
+) -> impl Iterator<Item = Range<usize>> {
+    // A window of no rows would never end the rows.
+    let window = window.max(1);
+    let most = (cap / window).max(1) * window;
+    let (mut start, mut size) = (0, window);
+    std::iter::from_fn(move || {
+        (start < len).then(|| {
+            let piece = start..start.saturating_add(size).min(len);
+            start = piece.end;
+            size = size.saturating_mul(PIECE_GROWTH as usize).min(most);
+            piece
+        })
     })
 }
 
@@ -149,5 +177,28 @@ mod tests {
             growing_pieces([0..100], 100).collect::<Vec<_>>(),
             [(0, 0..100)]
         );
+    }
+
+    /// A stream's pieces start at one window and grow fourfold in whole
+    /// windows, up to the whole windows the cap holds, the last cut at the
+    /// rows' end: a cap of a window or less reads a window a piece, and no
+    /// rows give none.
+    #[test]
+    fn window_pieces_grow_fourfold_to_the_cap() {
+        let pieces = |len, window, cap| window_pieces(len, window, cap).collect::<Vec<_>>();
+        assert!(pieces(0, 64, 1_024).is_empty());
+        assert_eq!(pieces(100, 64, 1_024), [0..64, 64..100]);
+        assert_eq!(
+            pieces(3_000, 64, 1_024),
+            [0..64, 64..320, 320..1_344, 1_344..2_368, 2_368..3_000]
+        );
+        // A cap of ten and a half windows holds ten.
+        assert_eq!(
+            pieces(2_000, 100, 1_050),
+            [0..100, 100..500, 500..1_500, 1_500..2_000]
+        );
+        for cap in [50, 100] {
+            assert_eq!(pieces(250, 100, cap), [0..100, 100..200, 200..250]);
+        }
     }
 }
