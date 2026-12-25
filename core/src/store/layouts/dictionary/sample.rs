@@ -1,24 +1,22 @@
-//! The FSST training sample of a dictionary's terms (#224). The symbol
-//! table a dictionary is compressed with must not depend on how a build
-//! split its terms into batches, so it is trained on a sample any split
-//! draws identically: the distinct terms of least [`stable_hash`], up to
-//! [`SAMPLE_TERMS`] terms and [`SAMPLE_BYTES`] bytes. A dictionary within
-//! both limits is its own sample, trained on in byte order as the whole
-//! column always was, so its bytes do not change.
+//! The FSST training sample of an out-of-core string-layout build's terms:
+//! the one symbol table its block store
+//! ([`BlockStore`](crate::store::builders::batches::BlockStore)) is
+//! compressed with must not depend on how the build split its terms into
+//! batches, so it is trained on a sample any split draws identically: the
+//! distinct terms of least [`stable_hash`], up to [`SAMPLE_TERMS`] terms and
+//! [`SAMPLE_BYTES`] bytes. A dictionary trains no sample: each of its
+//! windows is compressed with a table trained on that window's terms
+//! ([`WindowBuilder`](super::windows::WindowBuilder)).
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::collections::BTreeSet;
 
 use vortex_array::arrays::VarBinViewArray;
-use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
-use vortex_array::dtype::{DType, Nullability};
-use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_error::VortexResult;
 use vortex_fsst::{FSSTArray, fsst_compress, fsst_train_compressor};
 
+use super::windows::TermColumn;
 use crate::error::Result;
-use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 
 /// Terms a sample holds at most.
@@ -29,9 +27,7 @@ pub(crate) const SAMPLE_BYTES: usize = 16 << 20;
 
 /// What drawing a sample holds at most beside the terms it borrows: its
 /// least keys, one more than [`SAMPLE_TERMS`], in a buffer cut back
-/// whenever it fills twice over ([`least`]). The build's budget counts it,
-/// and wasm32 has no budget.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+/// whenever it fills twice over ([`least`]). The build's budget counts it.
 pub(crate) const DRAWN_KEYS_BYTES: usize =
     2 * (SAMPLE_TERMS + 1) * std::mem::size_of::<Key<&'static str>>();
 
@@ -85,7 +81,6 @@ fn least<'a>(
     terms: impl IntoIterator<Item = &'a str>,
     below: Option<Key<&str>>,
 ) -> Vec<Key<&'a str>> {
-    observe!(SampleDrawn);
     let (max_terms, max_bytes) = limits();
     let keep = max_terms.saturating_add(1);
     let terms = terms.into_iter();
@@ -117,34 +112,12 @@ fn cut<'a>(keys: &mut Vec<Key<&'a str>>, keep: usize) -> Key<&'a str> {
     greatest
 }
 
-/// The longest prefix of `ordered`, ascending keys, within a sample's
-/// limits, and the key right past it when they leave one out.
-fn take_prefix<T: AsRef<str>>(
-    ordered: impl Iterator<Item = Key<T>>,
-) -> (Vec<Key<T>>, Option<Key<T>>) {
-    let (max_terms, max_bytes) = limits();
-    let mut picked = Vec::new();
-    let mut bytes = 0;
-    for key in ordered {
-        let len = key.1.as_ref().len();
-        if picked.len() == max_terms || bytes + len > max_bytes {
-            return (picked, Some(key));
-        }
-        bytes += len;
-        picked.push(key);
-    }
-    (picked, None)
-}
-
 /// The training sample of a set of distinct terms: of the terms no longer
 /// than the byte limit, ordered by [`Key`], the longest prefix within both
 /// limits. The terms past the byte limit could never be sampled, so they are
 /// no candidates and end nothing. A set's batches folded in one by one
 /// ([`absorb`](Self::absorb)) leave the sample of the set: the out-of-core
-/// build folds in each batch as it closes. A build that trains while it
-/// holds its terms draws their sample borrowed ([`TermCompressor::train`]),
-/// so wasm32, which builds in memory, has no use for one.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+/// build folds in each batch as it closes.
 pub(crate) struct TermSample {
     picked: BTreeSet<Key>,
     /// The bytes of the terms picked.
@@ -155,7 +128,6 @@ pub(crate) struct TermSample {
     past: Option<Key>,
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl TermSample {
     /// The sample of no terms.
     pub(crate) fn new() -> Self {
@@ -215,7 +187,7 @@ impl TermSample {
     }
 }
 
-/// A trained FSST compressor, held behind the one call a dictionary makes
+/// A trained FSST compressor, held behind the one call a block store makes
 /// of it: vortex-fsst does not export the compressor's type, and naming it
 /// would take a dependency on the `fsst-rs` crate it wraps.
 pub(crate) struct TermCompressor {
@@ -227,35 +199,6 @@ pub(crate) struct TermCompressor {
 type CompressFn = dyn Fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<FSSTArray> + Send + Sync;
 
 impl TermCompressor {
-    /// A compressor trained on the sample of `terms`, which are distinct:
-    /// the one a [`TermSample`] that absorbed them trains, drawn without
-    /// copying a term out, for a build that trains while it holds its terms.
-    /// Terms whose candidates fit both limits are their own sample: they are
-    /// counted first, and then trained on in byte order with none hashed.
-    pub(crate) fn train<'a, I>(terms: I) -> Result<Self>
-    where
-        I: IntoIterator<Item = &'a str>,
-        I::IntoIter: Clone,
-    {
-        let (max_terms, max_bytes) = limits();
-        let terms = terms.into_iter();
-        let candidates = terms.clone().filter(|t| t.len() <= max_bytes);
-        let mut held = (0, 0);
-        let fits = candidates.clone().all(|term| {
-            held = (held.0 + 1, held.1 + term.len());
-            held.0 <= max_terms && held.1 <= max_bytes
-        });
-        if fits {
-            let mut all: Vec<&str> = candidates.collect();
-            all.sort_unstable();
-            return Self::train_in_order(all);
-        }
-        let (picked, _) = take_prefix(least(terms, None).into_iter());
-        let mut picked: Vec<&str> = picked.into_iter().map(|(_, term)| term).collect();
-        picked.sort_unstable();
-        Self::train_in_order(picked)
-    }
-
     /// A compressor trained on `terms` in the order given: a sample's, in
     /// byte order.
     fn train_in_order(terms: Vec<&str>) -> Result<Self> {
@@ -273,42 +216,13 @@ impl TermCompressor {
         Ok((self.compress)(array, ctx)?)
     }
 
-    /// The terms `column` gathered, FSST-compressed into one array: a
-    /// dictionary window, or a block of a build's block store.
+    /// The terms `column` gathered, FSST-compressed into one array: a block
+    /// of a build's block store.
     pub(crate) fn compress_column(&self, column: TermColumn) -> Result<FSSTArray> {
-        let mut builder = column.0;
-        let terms = builder.finish_into_varbinview().into_array();
-        self.compress(&terms, &mut VORTEX_SESSION.create_execution_ctx())
-    }
-}
-
-/// Terms gathered for a [`TermCompressor`] to compress together, a
-/// dictionary window or a block of a build's block store: each is copied
-/// once, as it arrives, into the string column the compressor reads, so a
-/// filling window is held once.
-pub(crate) struct TermColumn(VarBinViewBuilder);
-
-impl TermColumn {
-    pub(crate) fn new() -> Self {
-        Self(VarBinViewBuilder::with_capacity_in(
-            DType::Utf8(Nullability::NonNullable),
-            0,
-            BufferAllocatorRef::statically_allocated(),
-        ))
-    }
-
-    /// Append `term`.
-    pub(crate) fn push(&mut self, term: &str) {
-        self.0.append_value(term);
-    }
-
-    /// The terms gathered.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.compress(
+            &column.into_array(),
+            &mut VORTEX_SESSION.create_execution_ctx(),
+        )
     }
 }
 
