@@ -1597,7 +1597,7 @@ row. A search's limit below, and a location's, is about the set size at
 which the two were measured to cost the same (over runs of 31,776 and
 212,342 rows, a location's graph reads over graph-bound views of 20,096 and
 200,096), in memory and on file
-([`cheaper_than_pass`](../core/src/store/query/planner/mod.rs#L364)).
+([`cheaper_than_pass`](../core/src/store/query/planner/rules.rs#L34)).
 
 Before any of the ways below, served or not, the keep asks for its
 column's bounds: the **view's own** where they are free to know, the code
@@ -2071,7 +2071,7 @@ so far:
 - a located run's (`Listing`), against the run's test of the kept slot at
   every row, or as far as a window's last row: its codes (a slice's two
   searches) at 64 rows of the test each and the rows they list at 2 each
-  ([`listing_pays`](../core/src/store/query/planner/mod.rs#L600)). A window
+  ([`listing_pays`](../core/src/store/query/planner/rules.rs#L285)). A window
   the estimate leaves to the test lists the rest of the run once the test
   has cost as much (`Relisting`). A probe's keeps ask it, and a
   by-reference view's waiting keeps, which run on the pattern's run;
@@ -2079,7 +2079,7 @@ so far:
   slice's two searches) at 256 rows each and the rows they list at 12 each,
   against its rows and the pass's fixed cost, 8,192 rows for a served view's
   pass and 2,048 for any other's
-  ([`view_listing_pays`](../core/src/store/query/planner/mod.rs#L652)).
+  ([`view_listing_pays`](../core/src/store/query/planner/rules.rs#L337)).
   Measured over views of 200,000 and 2,000,000 rows (a store's every row,
   a subject's, a graph's, and served; built in memory, on file and read
   into memory from file) kept to 1 to 4,096 codes listing 1 to 64 rows
