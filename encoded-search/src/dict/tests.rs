@@ -238,10 +238,11 @@ fn dict_bounds_through_permuted_values() {
 }
 
 /// A dictionary whose codes are stored as runs is searched run by run,
-/// each run's value read through the dictionary, whole or within a
-/// window: a bisection of the composed values would search the codes'
-/// run ends again at each of its steps. The dictionary's values need not
-/// ascend, only the values the codes name in order.
+/// each run's value read through the dictionary, for both bounds or one,
+/// whole or within a window: a bisection of the composed values would
+/// search the codes' run ends again at each of its steps. The
+/// dictionary's values need not ascend, only the values the codes name in
+/// order.
 #[test]
 fn a_dictionary_over_run_codes_searches_its_runs() {
     use crate::bitpacked::packed_16;
@@ -271,9 +272,11 @@ fn a_dictionary_over_run_codes_searches_its_runs() {
     let most = 2 * 12 + 2;
     let whole = 0..3 * runs as usize;
     for (window, needle, want) in [
+        (whole.clone(), 0, (0, 3)),
         (whole.clone(), 5_000, (1_500, 1_503)),
         (whole.clone(), 5_001, (1_503, 1_503)),
         (whole.clone(), 20_470, (6_141, 6_144)),
+        (whole.clone(), 20_471, (6_144, 6_144)),
         (1_000..4_000, 5_000, (1_500, 1_503)),
         (1_000..4_000, 3_330, (1_000, 1_002)),
         (1_000..4_000, 0, (1_000, 1_000)),
@@ -293,6 +296,62 @@ fn a_dictionary_over_run_codes_searches_its_runs() {
         if window == whole {
             let reads = unpacked_by(|| assert_eq!(probe.bounds(needle), want, "{needle}"));
             assert!(reads <= most, "needle {needle}: {reads} reads of the ends");
+            // The runs found, one bound reads one end: the end of the run
+            // before the bound's.
+            let reads = unpacked_by(|| {
+                assert_eq!(probe.lower_bound(needle), want.0, "{needle}");
+                assert_eq!(probe.upper_bound(needle), want.1, "{needle}");
+            });
+            assert!(reads <= 2, "needle {needle}: {reads} reads of the ends");
         }
+    }
+}
+
+/// A dictionary whose codes are a window of runs, as a chunk of a column
+/// read into memory holds its share of the file's run codes, is searched
+/// among the window's runs only, for both bounds or one.
+#[test]
+fn a_dictionary_over_a_window_of_run_codes_searches_the_windows_runs() {
+    use crate::bitpacked::packed_16;
+    use crate::runend::RunEndNode;
+    // The runs of `a_dictionary_over_run_codes_searches_its_runs`, run `r`
+    // naming `10 * r` in rows `3r..3r + 3`, seen through rows
+    // 1,000..4,000: the window starts and ends inside a run.
+    let runs = 2_048u64;
+    let ends: Vec<u32> = (1..=runs as u32).map(|run| 3 * run).collect();
+    let codes: Vec<u64> = (0..runs).map(|run| run * 1_463 % runs).collect();
+    let dictionary: Vec<u64> = (0..runs).map(|code| 10 * (7 * code % runs)).collect();
+    let mut words = Vec::new();
+    let (offset, len) = (1_000, 3_000);
+    let probe = crate::SortedProbe {
+        root: Node::Dict(DictNode::new(
+            Node::RunEnd(RunEndNode::new(
+                Node::BitPacked(packed_16(&ends, &mut words)),
+                Node::Primitive(Words::U64(&codes)),
+                offset,
+                len,
+            )),
+            Node::Primitive(Words::U64(&dictionary)),
+        )),
+    };
+    let column: Vec<u64> = (offset..offset + len)
+        .map(|row| 10 * (row / 3) as u64)
+        .collect();
+    // Below the window; its first value, whose run starts before it; one
+    // inside it; one absent; its last value, whose run ends past it; and
+    // one past it.
+    for needle in [0, 3_330, 5_000, 5_001, 13_330, 20_000] {
+        let want = (
+            column.partition_point(|&v| v < needle),
+            column.partition_point(|&v| v <= needle),
+        );
+        assert_eq!(probe.bounds(needle), want, "{needle}");
+        // The window's runs found, one bound reads one end: the end of
+        // the run before the bound's.
+        let reads = unpacked_by(|| {
+            assert_eq!(probe.lower_bound(needle), want.0, "{needle}");
+            assert_eq!(probe.upper_bound(needle), want.1, "{needle}");
+        });
+        assert!(reads <= 2, "needle {needle}: {reads} reads of the ends");
     }
 }

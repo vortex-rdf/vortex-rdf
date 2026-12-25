@@ -244,9 +244,17 @@ impl<'a> RunEndNode<'a> {
     /// First index whose value is `>= needle`: one search of the window's
     /// run values; requires ascending order.
     pub(crate) fn lower_bound(&self, needle: u64) -> usize {
+        self.lower_bound_by(needle, |value| value)
+    }
+
+    /// [`Self::lower_bound`] among the values `value_of` makes of the runs'
+    /// stored values, as [`Self::bounds`] takes them: the first run holding
+    /// a value `>= needle` by one search of the window's runs, the bound
+    /// from `ends`. Requires the made values ascending, run by run.
+    pub(crate) fn lower_bound_by(&self, needle: u64, value_of: impl Fn(u64) -> u64) -> usize {
         let values = &*self.values;
         let (first, span) = self.window_runs();
-        let k = search_ascending(span, |k| values.value_at(first + k), needle);
+        let k = search_ascending(span, |k| value_of(values.value_at(first + k)), needle);
         self.run_start(first + k)
     }
 

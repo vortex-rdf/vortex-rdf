@@ -408,6 +408,155 @@ fn chunked_boundary_selection() {
     assert_eq!(n.value_at(5), 3);
 }
 
+/// A chunked node's bounds are its lower and upper bounds: for a value
+/// held in one chunk, one whose rows run on through a whole chunk into
+/// the next, values below, between and past the chunks' own, and a node
+/// of no chunks.
+#[test]
+fn chunked_bounds_match_the_bounds_taken_apart() {
+    // chunks [1, 2, 2], [2, 2, 2] and [2, 3, 5]: the value 2 runs on
+    // through the middle chunk.
+    let chunks = vec![
+        Chunk::new(0, Node::Primitive(Words::U32(&[1, 2, 2]))),
+        Chunk::new(3, Node::Primitive(Words::U32(&[2, 2, 2]))),
+        Chunk::new(6, Node::Primitive(Words::U32(&[2, 3, 5]))),
+    ];
+    let n = Node::Chunked { chunks, len: 9 };
+    assert_eq!(n.bounds(2), (1, 7));
+    for needle in (0..=6).chain([u64::MAX]) {
+        let apart = (n.lower_bound(needle), n.upper_bound(needle));
+        assert_eq!(n.bounds(needle), apart, "{needle}");
+    }
+    let none = Node::Chunked {
+        chunks: Vec::new(),
+        len: 0,
+    };
+    assert_eq!(none.bounds(0), (0, 0));
+    assert_eq!(none.bounds(7), (0, 0));
+}
+
+/// A chunked column's bounds are searched in the chunks holding them,
+/// found by the chunks' last values: one chunk holding both by its own
+/// bounds, and a value whose rows run on into the next chunk by its first
+/// chunk's lower bound and its last chunk's upper bound, as the column's
+/// bounds taken apart search them. A needle past every value searches no
+/// chunk.
+#[test]
+fn a_chunked_columns_bounds_search_the_chunks_holding_them() {
+    use crate::bitpacked::{packed_16, unpacked_by};
+    // Three chunks of 1,024 runs of three rows, each a dictionary over
+    // run codes, as a column read into memory from a file of several
+    // chunks holds them: chunk `c`'s run `j` holds `2 * (1,023c + j)` in
+    // rows `3,072c + 3j..3,072c + 3j + 3`, so each chunk's first value
+    // repeats the last of the chunk before it. The dictionaries hold
+    // their values out of order: run `j` takes the code `7j mod 1,024`,
+    // and code `k` names run `439k mod 1,024`'s value (439 is 7's
+    // inverse mod 1,024).
+    let value = |chunk: u32, run: u32| 2 * (1_023 * chunk + run);
+    let ends: Vec<u32> = (1..=1_024).map(|run| 3 * run).collect();
+    let codes: Vec<u64> = (0..1_024).map(|run| 7 * run % 1_024).collect();
+    let dictionaries: Vec<Vec<u32>> = (0..3)
+        .map(|chunk| {
+            (0..1_024)
+                .map(|code| value(chunk, 439 * code % 1_024))
+                .collect()
+        })
+        .collect();
+    let mut words: Vec<[Vec<u32>; 2]> = (0..3).map(|_| Default::default()).collect();
+    let chunks = words
+        .iter_mut()
+        .zip(&dictionaries)
+        .enumerate()
+        .map(|(chunk, ([ends_words, values_words], dictionary))| {
+            let codes = RunEndNode::new(
+                Node::BitPacked(packed_16(&ends, ends_words)),
+                Node::Primitive(Words::U64(&codes)),
+                0,
+                3_072,
+            );
+            let values = Node::BitPacked(packed_16(dictionary, values_words));
+            let dictionary = DictNode::new(Node::RunEnd(codes), values);
+            Chunk::new(3_072 * chunk, Node::Dict(dictionary))
+        })
+        .collect();
+    let probe = crate::SortedProbe {
+        root: Node::Chunked { chunks, len: 9_216 },
+    };
+    let Node::Chunked { chunks, .. } = &probe.root else {
+        unreachable!("a chunked column");
+    };
+    let column: Vec<u64> = (0..3)
+        .flat_map(|chunk| (0..1_024).flat_map(move |run| [u64::from(value(chunk, run)); 3]))
+        .collect();
+    // Each needle, with the chunks holding its lower and upper bounds
+    // (none past every value).
+    let cases: &[(u64, Option<(usize, usize)>)] = &[
+        (0, Some((0, 0))),
+        (1, Some((0, 0))),
+        (1_000, Some((0, 0))),
+        (2_046, Some((0, 1))),
+        (2_047, Some((1, 1))),
+        (3_001, Some((1, 1))),
+        (4_092, Some((1, 2))),
+        (5_000, Some((2, 2))),
+        (6_138, Some((2, 2))),
+        (6_139, None),
+    ];
+    let want = |needle: u64| {
+        (
+            column.partition_point(|&v| v < needle),
+            column.partition_point(|&v| v <= needle),
+        )
+    };
+    // Each chunk's last value is read once, then kept, as are its runs.
+    for &(needle, _) in cases {
+        probe.bounds(needle);
+    }
+    let reads: Vec<(u64, usize)> = cases
+        .iter()
+        .map(|&(needle, _)| {
+            let reads = unpacked_by(|| assert_eq!(probe.bounds(needle), want(needle), "{needle}"));
+            (needle, reads)
+        })
+        .collect();
+    let searched: Vec<(u64, usize)> = cases
+        .iter()
+        .map(|&(needle, held)| {
+            let reads = unpacked_by(|| match held {
+                None => {}
+                Some((low, high)) if low == high => {
+                    chunks[low].node.bounds(needle);
+                }
+                Some((low, high)) => {
+                    chunks[low].node.lower_bound(needle);
+                    chunks[high].node.upper_bound(needle);
+                }
+            });
+            (needle, reads)
+        })
+        .collect();
+    assert_eq!(reads, searched, "reads of the column and of its chunks");
+    // A search of a chunk's 1,024 runs reads at most 11 of their
+    // dictionary values, its bounds two more to find the needle's last
+    // run, and each bound one end.
+    for (&(needle, held), &(_, reads)) in cases.iter().zip(&reads) {
+        let most = match held {
+            None => 0,
+            Some((low, high)) if low == high => 11 + 2 + 2,
+            Some(_) => 2 * (11 + 1),
+        };
+        assert!(reads <= most, "needle {needle}: {reads} reads");
+        // The column's bounds taken apart search the same chunks, a bound
+        // each.
+        let apart = unpacked_by(|| {
+            assert_eq!(probe.lower_bound(needle), want(needle).0, "{needle}");
+            assert_eq!(probe.upper_bound(needle), want(needle).1, "{needle}");
+        });
+        let most = if held.is_some() { 2 * (11 + 1) } else { 0 };
+        assert!(apart <= most, "needle {needle}: {apart} reads apart");
+    }
+}
+
 #[test]
 fn words_needle_above_width_max() {
     let n = Node::Primitive(Words::U8(&[1, 2, 3]));
