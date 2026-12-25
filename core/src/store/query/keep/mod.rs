@@ -30,9 +30,13 @@
 //!
 //! A keep only a pass over a view's rows answers waits on the view
 //! (`pending.rs`), no row tested, while one a search, a location or point
-//! reads answer narrows its rows at once, beneath any keep waiting; on a
-//! served view a subject set kept behind a waiting keep waits too, so its
-//! rows stay in the index's order. A window of the view runs the waiting
+//! reads answer narrows its rows at once, beneath any keep waiting, but on
+//! a served view one of a column `keep_many` runs before a waiting keep's
+//! plans them all as `keep_many` does (elsewhere a subject set is located
+//! or searched beneath waiting keeps), so keeps called one at a time read
+//! alike in any order but behind a keep that ran when called, which is not
+//! planned again. A
+//! window of the view runs the waiting
 //! keeps only as far as its last row, a capped count only until it reaches
 //! its cap, in one pass that stops there, as a probe's keeps are passed: an
 //! unserved view's in base order, a served one's in the index's order, a
@@ -92,11 +96,23 @@ impl VortexRdfStore {
     ///
     /// A keep that only a pass over the view's rows answers waits on the
     /// view, none of its rows tested (a pending view's deferred row ids
-    /// still materialize first, as below): the view `keep` returns holds it,
-    /// and a later keep that a binary search, a location or point reads
-    /// answer narrows the rows beneath it at once, so the kept rows are those
-    /// the keeps leave run when called, in the same order (base order, or a
-    /// served view's index's order). A [`window`](Self::window) of the view
+    /// still materialize first, as below): the view `keep` returns holds it.
+    /// A later keep of its column or a later one that a binary search, a
+    /// location or point reads answer narrows the rows beneath it at once,
+    /// so the kept rows are those the keeps leave run when called, in the
+    /// same order (base order, or a served view's index's order); on a
+    /// served view, one of a column [`keep_many`] runs before a waiting
+    /// keep's plans them all as `keep_many` does, over the rows beneath
+    /// them, whether or not a read ran them: a subject set kept after the
+    /// view's waiting keeps is located in the base, in base order, as when
+    /// kept first (on any other view, a subject set is located or searched
+    /// beneath waiting keeps, and nothing is planned again).
+    /// Where a read ran them, the keep narrows their run instead wherever
+    /// planning again would only pass the rows beneath them: where every
+    /// keep would wait again as a pass, the same rows in the same order, and
+    /// in memory for a column no probe of the serving component reads, kept
+    /// now. A
+    /// [`window`](Self::window) of the view
     /// runs the waiting keeps only as far as its last row, and a
     /// [`size_capped`](Self::size_capped) count only until it reaches its
     /// cap, in one pass over the rows in that order that stops there; any
@@ -105,20 +121,19 @@ impl VortexRdfStore {
     /// clones, as does a window's or count's pass that keeps fewer rows than
     /// it reaches for. Until then [`view_statistics`](Self::view_statistics)
     /// bounds the rows by those before the keeps, with `pending_filter` set.
-    /// On a served view a subject set kept behind a waiting keep waits too,
-    /// rather than being located in the base, and in memory a keep on a
-    /// column no probe of the serving component reads runs when called, the
-    /// keeps waiting before it with it. A set of at least 128 codes kept
-    /// of a served view's whole run, with no keep waiting before it, that
-    /// the binary search below answers (but for consecutive codes, searched
-    /// as the range they fill) behind no column pinned past a free one,
-    /// or the location in the base behind no column pinned past the base's
-    /// prefix, waits too: a window or capped count stops its lookups once
-    /// they have found the rows it reaches, the kept rows' first, any other
-    /// read runs them over every code, as above, and a later keep runs them
-    /// first, as they ran when called. A located set's view is a view on the
-    /// base, in base order, before the read as after it. The paths below are
-    /// those a keep takes when it runs.
+    /// In memory a keep on a column no probe of the serving component reads
+    /// runs when called, the keeps waiting before it with it. A set of at
+    /// least 128 codes kept of a served view's whole run, with no keep
+    /// waiting before it, that the binary search below answers (but for
+    /// consecutive codes, searched as the range they fill) behind no column
+    /// pinned past a free one, or the location in the base behind no column
+    /// pinned past the base's prefix, waits too: a window or capped count
+    /// stops its lookups once they have found the rows it reaches, the kept
+    /// rows' first, any other read runs them over every code, as above, and
+    /// a later keep runs them first, as they ran when called, but one of an
+    /// earlier column, which plans them with it. A located set's view is a
+    /// view on the base, in base order, before the read as after it. The
+    /// paths below are those a keep takes when it runs.
     ///
     /// In memory the keep is a binary search when the selected rows are a
     /// run of the sorted base that `column` orders (a bound prefix of the
@@ -204,6 +219,7 @@ impl VortexRdfStore {
     /// another column of a pattern binding the subject) materialize first.
     ///
     /// [`match_pattern`]: Self::match_pattern
+    /// [`keep_many`]: Self::keep_many
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
         self.ensure_code_view("keep")?;
         if keep.is_empty() {
@@ -211,6 +227,43 @@ impl VortexRdfStore {
         }
         if let Some(all) = self.settled_by_bounds(column, keep) {
             return Ok(if all { self.clone() } else { self.empty_view() });
+        }
+        // On a served view, a keep `keep_many` runs before one waiting plans
+        // them all as `keep_many` does, over the rows beneath them, whether
+        // or not a read ran them: there a subject set is located only as the
+        // view's first keep. On any other view (by reference, with no index
+        // or of a pattern no copy serves), it is located or searched beneath
+        // waiting keeps, so planning again would build the view this keep
+        // builds. Where a read ran them, this keep narrows
+        // their run instead wherever planning again would only pass the rows
+        // beneath them, every one tested again for the run's fewer: a keep
+        // of a column no probe of the view in memory reads, kept now, or
+        // keeps that all wait again as passes, which read as the run
+        // narrowed does.
+        // Boxed, the view and the keeps with it: `keep_many` keeps through
+        // this function. The planned view is dropped before the run's keep,
+        // so this future holds no view across it.
+        if self.waits_past(column)
+            && let Some(served) = Served::of(&self.quads)
+        {
+            if !served.passes(column)
+                && let Some(run) = self.resolved_if_run()
+            {
+                return Box::pin(run.keep(column, keep)).await;
+            }
+            let mut keeps = self.waiting_keeps();
+            keeps.push((column, keep.clone()));
+            let count = keeps.len();
+            let unkept = self.without_pending_keeps();
+            let planned = Box::pin(async move { unkept.keep_many(&keeps).await }).await?;
+            let Some(run) = self
+                .resolved_if_run()
+                .filter(|_| planned.waits_as_passes(count))
+            else {
+                return Ok(planned);
+            };
+            drop(planned);
+            return Box::pin(run.keep(column, keep)).await;
         }
         // Waiting keeps a read has run over every row: keep their run.
         if let Some(run) = self.resolved_if_run() {
@@ -307,7 +360,10 @@ impl VortexRdfStore {
     /// kept first, but its subject range waits as a pass behind a later keep
     /// its run searches, its move not weighed
     /// ([`served_range_defers`](Self::served_range_defers)), as a later call
-    /// of that keep leaves it. The keeps only a pass answers wait together,
+    /// of that keep leaves it. Keeps called one at a time read alike but
+    /// behind a keep that ran when called: on a served view, those waiting
+    /// are planned again with a keep this runs before them
+    /// ([`keep`](Self::keep)). The keeps only a pass answers wait together,
     /// and a window or capped count of the view tests them all in one pass
     /// that stops at its last row.
     pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {

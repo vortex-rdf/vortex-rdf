@@ -330,13 +330,16 @@ impl RunStore {
             .prefix_range("\"object ")
             .await
             .unwrap();
-        let ids = self
+        let objects = self
             .store
             .keep(QuadColumn::O, &Keep::set([o_lo + 1, o_lo + 5]))
             .await
             .unwrap();
-        // Read once, so its keep has run: the id list a keep of it meets.
-        ids.size().await.unwrap();
+        // A window of its every row, which runs its keep: the id list a keep
+        // of it meets, no keep waiting on it (a subject keep of a view with
+        // the objects' keep waiting, read or not, plans the two together).
+        let rows = objects.size().await.unwrap();
+        let ids = objects.window(0, rows).await.unwrap();
         vec![
             View {
                 tag: "whole",
@@ -931,13 +934,15 @@ async fn s_keeps_match_brute_force(store: &VortexRdfStore, views: &[(&str, Vorte
     let (o_lo, _) = dict.prefix_range("\"object ").await.unwrap();
     let (lo, hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
     let mut views = views.to_vec();
-    views.push((
-        "ids",
-        store
-            .keep(QuadColumn::O, &Keep::set([o_lo + 1, o_lo + 5]))
-            .await
-            .unwrap(),
-    ));
+    // A window of its every row, which runs its keep: an id list, no keep
+    // waiting on it (a subject keep of a view with the objects' keep
+    // waiting, read or not, plans the two together).
+    let objects = store
+        .keep(QuadColumn::O, &Keep::set([o_lo + 1, o_lo + 5]))
+        .await
+        .unwrap();
+    let rows = objects.size().await.unwrap();
+    views.push(("ids", objects.window(0, rows).await.unwrap()));
     // (name, keep, looked up rather than streamed)
     let keeps = [
         ("first half", Keep::range(lo..lo + (hi - lo) / 2), true),

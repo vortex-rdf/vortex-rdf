@@ -295,6 +295,100 @@ async fn a_subject_set_listed_after_a_pass_is_located_first() {
     }
 }
 
+/// Keeps called one at a time keep the rows `keep_many` keeps, in every
+/// order of every list, whether or not a read runs each keep before the
+/// next, in every residency of every index set; and in its order wherever
+/// the subjects are kept before the objects, which `index:posg` searches
+/// when called, so no keep that ran is behind a keep of an earlier column
+/// (one that waits is planned again with it). Keeps waiting before one
+/// `keep_many` runs first, the graphs (a pass on the view `index:posg`
+/// serves) before the subjects or the objects, are planned again with it,
+/// and a read's run is narrowed only where they would all wait again as
+/// passes: the rows and their order are `keep_many`'s either way.
+#[tokio::test]
+async fn keeps_called_one_at_a_time_read_as_keep_many_in_every_order() {
+    let (_dirs, stores) = stores().await;
+    for (name, store) in &stores {
+        let rows = row_list(&p0(store).await).await;
+        for list in lists(&rows) {
+            let want = row_list(&p0(store).await.keep_many(&list).await.unwrap()).await;
+            assert_eq!(
+                sorted(want.clone()),
+                sorted(admitted(&rows, &list)),
+                "{name}"
+            );
+            for order in orders(&list) {
+                let at = |column| order.iter().position(|(c, _)| *c == column);
+                let planned = at(QuadColumn::S)
+                    .zip(at(QuadColumn::O))
+                    .is_none_or(|(s, o)| s < o);
+                for read in [false, true] {
+                    let kept = one_at_a_time(p0(store).await, &order, read).await;
+                    let what = format!("{name}: {order:?}, read {read}");
+                    if planned {
+                        assert_eq!(kept, want, "{what}");
+                    } else {
+                        assert_eq!(sorted(kept), sorted(want.clone()), "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The rows of `view` kept by each keep of `keeps` in turn, one call at a
+/// time, the view read after each where `read` is set.
+async fn one_at_a_time(
+    view: VortexRdfStore,
+    keeps: &[(QuadColumn, Keep)],
+    read: bool,
+) -> Vec<[TermCode; 4]> {
+    let mut kept = view;
+    for (column, keep) in keeps {
+        kept = kept.keep(*column, keep).await.unwrap();
+        if read {
+            kept.size().await.unwrap();
+        }
+    }
+    row_list(&kept).await
+}
+
+/// Only a served view plans a keep again with the keeps waiting on it:
+/// there a subject set is located only as the view's first keep, so one
+/// kept after waiting graphs is located in the base, the graphs planned
+/// again over its rows, a view on the base. By reference and with no index,
+/// a subject set is located or searched beneath waiting keeps, so planning
+/// the graphs again would build the view the subject keep builds: they wait
+/// as they did, and no keep waits again.
+#[tokio::test]
+async fn only_a_served_view_plans_a_keep_again_with_the_waiting_ones() {
+    let (_dirs, stores) = stores().await;
+    let (mut served, mut unserved) = (0, 0);
+    for (name, store) in &stores {
+        let view = p0(store).await;
+        let rows = row_list(&view).await;
+        let [subjects, _, graphs] = keeps_of(&rows);
+        let rec = Recorder::start();
+        let waiting = view.keep(graphs.0, &graphs.1).await.unwrap();
+        let waited = rec.count_where(|e| matches!(e, Event::KeepPending));
+        let kept = waiting.keep(subjects.0, &subjects.1).await.unwrap();
+        if waited == 1 && served_component(&view).is_some() {
+            assert_eq!(served_component(&kept), None, "{name}: on the base");
+            served += 1;
+        } else if waited == 1 {
+            let again = rec.count_where(|e| matches!(e, Event::KeepPending));
+            assert_eq!(again, 1, "{name}: no keep waits again");
+            unserved += 1;
+        }
+        let want = sorted(admitted(&rows, &[graphs, subjects]));
+        assert_eq!(sorted(row_list(&kept).await), want, "{name}");
+    }
+    assert!(
+        served > 0 && unserved > 0,
+        "graphs wait on either kind of view"
+    );
+}
+
 /// A list holding a keep that settles the view empty, one holding no code
 /// or one past every code of its column, reads as that keep alone does in
 /// every residency of every index set: no keep before it is looked up or

@@ -165,12 +165,16 @@ async fn a_by_reference_views_cut_run_tests_its_other_keeps_at_the_slice() {
             let mut want = brute(store, pattern, &keeps).await;
             want.sort_unstable();
             let rec = Recorder::start();
-            let kept = keep_each(&view, &keeps).await;
-            assert_eq!(
-                rec.count(&Event::KeepPending),
-                keeps.len(),
-                "{what}: every keep waits"
-            );
+            let mut kept = view.clone();
+            for (column, keep) in &keeps {
+                // Each keep waits when called: a subject range kept after the
+                // objects plans the two together, both waiting again.
+                let waited = rec.count(&Event::KeepPending);
+                kept = kept.keep(*column, keep).await.unwrap();
+                let waiting = rec.count(&Event::KeepPending);
+                assert!(waiting > waited, "{what}: {column:?} waits");
+            }
+            assert_eq!(ids_read(&rec), 0, "{what}: no keep read an id");
             assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
             assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
             assert!(read_through_the_run(&rec), "{what}: read through the run");
@@ -442,14 +446,14 @@ async fn a_short_served_runs_subject_range_asks_no_move() {
     }
 }
 
-/// By copy, a served view narrowed by a window of 7,000 rows, and one with
-/// a keep of the graph `g1` waiting, kept to 50 subjects: the rows each
-/// covers are a part of the run the quad table does not know, so no move
-/// is asked and the served pass tests them, as before. The rows are those
-/// of the narrowed view the range admits, or brute force's, in every
-/// residency.
+/// By copy, a served view narrowed by a window of 7,000 rows kept to 50
+/// subjects: the rows it covers are a part of the run the quad table does
+/// not know, so no move is asked and the served pass tests them, as before.
+/// One with a keep of the graph `g1` waiting plans the range with it, as
+/// `keep_many` plans the two: the move asked as `keep_many` asks it, and
+/// the same rows in the same order, brute force's. In every residency.
 #[tokio::test]
-async fn a_narrowed_or_waiting_served_views_subject_range_is_passed() {
+async fn a_narrowed_served_views_subject_range_is_passed() {
     if !locate_enabled() {
         return;
     }
@@ -462,29 +466,37 @@ async fn a_narrowed_or_waiting_served_views_subject_range_is_passed() {
             Keep::set([code_of(store, "<http://example.org/g1>").await]),
         );
         let view = pattern_view(store, name).await;
+        let what = format!("{residency}: {name}, a window of 7,000 rows");
         let narrowed = view.window(0, 7_000).await.unwrap();
-        let mut want_narrowed = admitted(&row_list(&narrowed).await, std::slice::from_ref(&range));
-        want_narrowed.sort_unstable();
-        let mut want_waiting = brute(store, pattern, &[g1.clone(), range.clone()]).await;
-        want_waiting.sort_unstable();
-        for (what, before, want) in [
-            ("a window of 7,000 rows", narrowed, want_narrowed),
-            (
-                "g1 waiting",
-                view.keep(g1.0, &g1.1).await.unwrap(),
-                want_waiting,
-            ),
-        ] {
-            let what = format!("{residency}: {name}, {what}");
-            let rec = Recorder::start();
-            let kept = before.keep(range.0, &range.1).await.unwrap();
-            let mut rows = row_list(&kept).await;
-            rows.sort_unstable();
-            assert_eq!(rows, want, "{what}: rows");
-            assert!(picks(&rec, "RunToBase").is_empty(), "{what}: no move");
-            assert_eq!(rec.count(&Event::LookupWaiting), 0, "{what}: no lookup");
-            assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
-        }
+        let mut want = admitted(&row_list(&narrowed).await, std::slice::from_ref(&range));
+        want.sort_unstable();
+        let rec = Recorder::start();
+        let kept = narrowed.keep(range.0, &range.1).await.unwrap();
+        let mut rows = row_list(&kept).await;
+        rows.sort_unstable();
+        assert_eq!(rows, want, "{what}: rows");
+        assert!(picks(&rec, "RunToBase").is_empty(), "{what}: no move");
+        assert_eq!(rec.count(&Event::LookupWaiting), 0, "{what}: no lookup");
+        assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
+        drop(rec);
+        let what = format!("{residency}: {name}, g1 waiting");
+        let keeps = [g1.clone(), range.clone()];
+        let rec = Recorder::start();
+        let planned = view.keep_many(&keeps).await.unwrap();
+        let moved = picks(&rec, "RunToBase");
+        drop(rec);
+        let rec = Recorder::start();
+        let kept = view.keep(g1.0, &g1.1).await.unwrap();
+        let kept = kept.keep(range.0, &range.1).await.unwrap();
+        assert_eq!(picks(&rec, "RunToBase"), moved, "{what}: keep_many's move");
+        drop(rec);
+        let rows = row_list(&kept).await;
+        assert_eq!(rows, row_list(&planned).await, "{what}: keep_many's rows");
+        let mut rows = rows;
+        rows.sort_unstable();
+        let mut want = brute(store, pattern, &keeps).await;
+        want.sort_unstable();
+        assert_eq!(rows, want, "{what}: brute force's rows");
     }
 }
 
@@ -681,6 +693,53 @@ async fn the_subject_range_view_benches_read_the_range() {
                 }
             }
             assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+        }
+    }
+}
+
+/// The view `view_keep_object_then_subject` benches: `(? range/name ? ?)`
+/// kept to 400 names, every 50th, then to the first 100 of their subjects,
+/// one keep at a time. The names wait as a pass over the view's 20,000
+/// rows (more codes than the 220 a search of them answers), by copy and by
+/// reference; either way the subjects are planned with them, located in
+/// the base first, so the view is one on the base holding the 100
+/// subjects' rows and the names are tested at those rows alone.
+#[tokio::test]
+async fn the_object_then_subject_benches_locate_the_subjects() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = bench_range_quads();
+    let named: Vec<usize> = (0..20_000).step_by(50).collect();
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let layout = LayoutStrategy::Dictionary;
+        let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let mut names = Vec::new();
+            for i in &named {
+                let spelling = format!("<http://example.org/range/n{i:05}>");
+                names.push(code_of(store, &spelling).await);
+            }
+            let mut subjects = Vec::new();
+            for i in &named[..100] {
+                let spelling = format!("<http://example.org/range/s{i:05}>");
+                subjects.push(code_of(store, &spelling).await);
+            }
+            let name = iri("range/name");
+            let view = matched_view(store, None, Some(&name), None, None).await;
+            let rec = Recorder::start();
+            let by_name = view.keep(QuadColumn::O, &Keep::set(names)).await.unwrap();
+            assert_eq!(rec.count(&Event::KeepPending), 1, "{what}: the names wait");
+            let kept = by_name
+                .keep(QuadColumn::S, &Keep::set(subjects))
+                .await
+                .unwrap();
+            let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+            assert_eq!(located, 1, "{what}: the subjects located");
+            assert_eq!(served_component(&kept), None, "{what}: on the base");
+            drop(rec);
+            assert_eq!(kept.size().await.unwrap(), 100, "{what}: count");
         }
     }
 }

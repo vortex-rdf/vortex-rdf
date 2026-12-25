@@ -2,14 +2,24 @@
 //! answers is not run when called: the view [`keep`] returns holds it, in
 //! order with every keep after it. A keep a lookup answers
 //! (`keep_without_pass`) still runs at once, on the view without its waiting
-//! keeps, and the view it returns carries them on; a served view's subject
-//! set behind a waiting keep waits too, since one located in the base comes
-//! back in base order. So does a served view's lookup of enough codes that
-//! finds the kept rows in order, the first first, called with no keep
-//! waiting (`served_lookup_waits`): a search of its run, or a location of
-//! its subjects in the base, whose kept view reads off the base in base
-//! order; its own read may stop it; any keep after it runs it first, as it
-//! ran when called. A read runs the waiting keeps
+//! keeps, and the view it returns carries them on. A served view's lookup
+//! of enough codes that finds the kept rows in order, the first first,
+//! called with no keep waiting, waits too (`served_lookup_waits`): a search
+//! of its run, or a location of its subjects in the base, whose kept view
+//! reads off the base in base order; its own read may stop it; a keep after
+//! it runs it first, as it ran when called. But on a served view a keep
+//! that `keep_many` runs before a waiting one, of an earlier column, plans
+//! them all as `keep_many` does, over the rows beneath them, whether or not
+//! a read ran them ([`waits_past`](VortexRdfStore::waits_past)): its subject
+//! set kept after keeps that wait is located in the base first, as it is
+//! when kept first (elsewhere a subject set is located or searched beneath
+//! waiting keeps). Where a read ran them, the keep narrows their run
+//! instead wherever planning again would only pass the rows beneath them,
+//! every one tested again for the run's fewer: where the keeps would all
+//! wait again as passes
+//! ([`waits_as_passes`](VortexRdfStore::waits_as_passes)), the same rows in
+//! the same order, and in memory for a column no probe of the serving
+//! component reads, kept now. A read runs the waiting keeps
 //! first ([`resolved`]): over every row, once for the view and its clones,
 //! which share the run in their [`PendingKeeps`]; a window or capped count,
 //! only as far as it reaches ([`pending_reaching`]). Every view a read
@@ -145,6 +155,42 @@ impl VortexRdfStore {
     pub(super) fn with_waiting_lookup(&self, column: QuadColumn, keep: &Keep) -> Self {
         observe!(LookupWaiting);
         self.with_waiting(Waiting::Lookup((column, keep.clone())))
+    }
+
+    /// Whether a keep waiting on this view, the lookup's or a pass's, is of
+    /// a column `keep_many` runs after `column`
+    /// ([`in_column_order`](super::in_column_order)).
+    pub(super) fn waits_past(&self, column: QuadColumn) -> bool {
+        let after = |waiting: &QuadColumn| waiting.index() > column.index();
+        self.pending_keeps
+            .as_deref()
+            .is_some_and(|pending| match &pending.waiting {
+                Waiting::Passes(keeps) => keeps.iter().any(|(waiting, _)| after(waiting)),
+                Waiting::Lookup((waiting, _)) => after(waiting),
+            })
+    }
+
+    /// Every keep waiting on this view, the lookup or the passes, in the
+    /// order they were called; none where no keep waits.
+    pub(super) fn waiting_keeps(&self) -> Vec<(QuadColumn, Keep)> {
+        match self
+            .pending_keeps
+            .as_deref()
+            .map(|pending| &pending.waiting)
+        {
+            Some(Waiting::Passes(keeps)) => keeps.clone(),
+            Some(Waiting::Lookup(lookup)) => vec![lookup.clone()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether `count` keeps wait on this view, each one only a pass
+    /// answers: what [`keep_many`](VortexRdfStore::keep_many) leaves of
+    /// `count` keeps it found no other way to keep.
+    pub(super) fn waits_as_passes(&self, count: usize) -> bool {
+        self.pending_keeps.as_deref().is_some_and(
+            |pending| matches!(&pending.waiting, Waiting::Passes(keeps) if keeps.len() == count),
+        )
     }
 
     /// Whether a lookup waits on this view.
