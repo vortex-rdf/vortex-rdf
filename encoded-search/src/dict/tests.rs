@@ -192,6 +192,32 @@ fn run_len_finds_where_a_run_ends() {
     }
 }
 
+/// Values under a frame of reference read their runs as plain values do:
+/// one value unpacked a run, and the reference added to every row once.
+#[test]
+fn ascending_runs_over_a_frame_of_reference() {
+    let words = packed_values(1);
+    let values = Node::FoR {
+        reference: 1_000,
+        child: Box::new(Node::BitPacked(
+            PackedNode::new(Words::U32(&words), 7, 0, FL_CHUNK, None).expect("a packed node"),
+        )),
+    };
+    let (short, long) = (50 * DICT_RUN_ROWS, 75 * DICT_RUN_ROWS);
+    let codes: Vec<u16> = [(0, short), (100, long), (199, long)]
+        .into_iter()
+        .flat_map(|(code, rows)| std::iter::repeat_n(code, rows))
+        .collect();
+    let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(&codes)), values));
+    let mut out = vec![0; codes.len()];
+    let unpacked = unpacked_by(|| dict.read_into(0, &mut out));
+    let want: Vec<u64> = (codes.iter())
+        .map(|&code| 1_000 + u64::from(code % 100))
+        .collect();
+    assert_eq!(out, want, "each row its value plus the reference");
+    assert_eq!(unpacked, 3, "one value a run");
+}
+
 #[test]
 fn dict_bounds_through_permuted_values() {
     // codes [1, 1, 3, 3, 0, 2, 2] over values [5, 1, 7, 2]
