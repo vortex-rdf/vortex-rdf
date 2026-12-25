@@ -320,6 +320,10 @@ pub(crate) enum Event {
     /// A probe's count, window or chunks answered from the located run of
     /// its pattern (`probe_run`), not through the general match.
     ProbeLocated,
+    /// A view's code read answered from its rows read as a located run of
+    /// the quad table (`located/view.rs`), not through the base read: rows
+    /// that are one run of base rows, neither served nor filtered.
+    ViewLocated,
     /// A probe's keep on a slot its pattern binds, decided on its located
     /// run by the bound code alone: the run as it is, or no row.
     LocatedKeepPinned,

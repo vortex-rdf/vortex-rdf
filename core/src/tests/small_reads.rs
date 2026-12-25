@@ -214,15 +214,17 @@ async fn read_codes(
         .collect()
 }
 
-/// A Dictionary view of a few rows reads them point by point straight into
-/// code buffers, with no row struct built and read back, through every read:
-/// the quad reads decode them from those buffers, and the bindings' code
-/// reads (one-shot, or a stream of chunks of any columns) hand them out. On
-/// file, in memory and over adopted bytes, with no index (a subject's rows
-/// searched on the base, a predicate's and an object's read by a pending
-/// filter's masks, split by split in a stream), a reference index or a copy
-/// (a view the copy serves read off its run). Each read returns the view's
-/// rows in the order its one-shot code read has them.
+/// A Dictionary view of a few rows reads them straight into code buffers,
+/// with no row struct built and read back, through every read: the quad
+/// reads decode them from buffers read point by point, and the bindings'
+/// code reads (one-shot, or a stream of chunks of any columns) hand them
+/// out, read point by point, or for a subject's rows, one run of the base,
+/// as a located run through the quad table's chunk probes. On file, in
+/// memory and over adopted bytes, with no index (a subject's rows searched
+/// on the base, a predicate's and an object's read by a pending filter's
+/// masks, split by split in a stream), a reference index or a copy (a view
+/// the copy serves read off its run). Each read returns the view's rows in
+/// the order its one-shot code read has them.
 #[tokio::test]
 async fn small_reads_land_in_code_buffers() {
     // Ten quads a subject, two thousand subjects; objects recur every 997
@@ -304,11 +306,17 @@ async fn small_reads_land_in_code_buffers() {
                         .map(|row| columns.iter().map(|c| row[c.index()]).collect())
                         .collect();
                     assert_eq!(got, asked, "{tag} {api}");
-                    assert_eq!(
-                        point_codes(&rec),
-                        want.len(),
-                        "{tag} {api}: read into code buffers"
-                    );
+                    if *pattern == "S" {
+                        assert_eq!(rec.count(&Event::ViewLocated), 1, "{tag} {api}: located");
+                        assert_eq!(rec.count(&Event::ExactRead), 0, "{tag} {api}: no file read");
+                        assert_eq!(point_codes(&rec), 0, "{tag} {api}: no point read");
+                    } else {
+                        assert_eq!(
+                            point_codes(&rec),
+                            want.len(),
+                            "{tag} {api}: read into code buffers"
+                        );
+                    }
                 }
             }
         }

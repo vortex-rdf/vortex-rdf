@@ -419,7 +419,9 @@ async fn test_chunks_cut_a_run_per_pull() {
 
 /// A slice that fails to cut is its chunk's error item, after the chunks
 /// before it, wherever rows are cut into chunks: an in-memory store's row
-/// chunks, and a file scan's split through both exports.
+/// chunks, and a file scan's split through both exports (code chunks of a
+/// dense id list, which is scanned; a whole store's read it as a located
+/// run, which cuts nothing).
 #[tokio::test]
 async fn test_chunks_surface_a_failed_cut() {
     let hooked = |(chunks, message): (usize, String)| {
@@ -438,8 +440,9 @@ async fn test_chunks_surface_a_failed_cut() {
         let before = hooked(chunks_before_error(mapped.row_chunks(7).unwrap()).await);
         assert_eq!(before, 2, "a file scan's row chunks");
         drop(fail);
+        let dense = mapped.debug_with_ids((0..20_000).step_by(2));
         let _fail = FailingCut::after(2);
-        let codes = mapped.code_chunks(&QuadColumn::ALL, 7).unwrap();
+        let codes = dense.code_chunks(&QuadColumn::ALL, 7).unwrap();
         assert_eq!(
             hooked(chunks_before_error(codes).await),
             2,
@@ -514,9 +517,11 @@ async fn test_chunks_take_sparse_file_ids() {
 
 /// A file view's chunk stream chooses its read ([`ExactRead::of`]) once, on
 /// its first pull, whichever read it is: the take of sparse exact ids, the
-/// point read of a point-sized filtered run, and the scan of an unrestricted
-/// view, through both exports. With the split limit forced to zero a scan
-/// spawns its splits, which tells the scan apart from the reads by id.
+/// point read of a point-sized filtered run, and the scan of dense ones,
+/// through both exports. An unrestricted view's row chunks scan, chosen
+/// once; its code chunks read it as a located run (`located/view.rs`) and
+/// choose none. With the split limit forced to zero a scan spawns its
+/// splits, which tells the scan apart from the reads by id.
 ///
 /// [`ExactRead::of`]: crate::store::scan::read_plan::ExactRead::of
 #[tokio::test]
@@ -542,6 +547,7 @@ async fn test_chunks_choose_a_file_read_once() {
     let s = iri_subject("s");
     let plain = plain_literal("plain");
     let point_run = matched_view(&runs, Some(&s), None, Some(&plain), None).await;
+    let dense = file.debug_with_ids((0..20_000).step_by(2));
 
     // (view, taken by id, scanned)
     let reads = [
@@ -552,7 +558,7 @@ async fn test_chunks_choose_a_file_read_once() {
             false,
             false,
         ),
-        ("unrestricted view, scanned", &file, false, true),
+        ("dense ids, scanned", &dense, false, true),
     ];
     let _limit = ForcedLimit::set(0);
     let chosen = |e: &Event| *e == Event::ExactRead;
@@ -586,6 +592,30 @@ async fn test_chunks_choose_a_file_read_once() {
             "{tag}: scanned"
         );
     }
+    let rec = Recorder::start();
+    let codes = file.code_chunks(&QuadColumn::ALL, 256).unwrap();
+    let (chunks, _, total) = drain_counted(codes, chosen).await;
+    assert!(
+        !chunks.is_empty(),
+        "unrestricted view: code_chunks read rows"
+    );
+    assert_eq!(total, 0, "unrestricted view: code_chunks choose no read");
+    assert_eq!(
+        rec.count(&Event::ViewLocated),
+        1,
+        "unrestricted view: located"
+    );
+    let rows = file.row_chunks(256).unwrap();
+    let (_, first, total) = drain_counted(rows, chosen).await;
+    assert_eq!(
+        (first, total),
+        (1, 1),
+        "unrestricted view: row_chunks chooses its read once"
+    );
+    assert!(
+        rec.count(&Event::SplitSpawned) > 0,
+        "unrestricted view: row_chunks scanned"
+    );
 }
 
 /// A subject run on a sorted file whose bound role past a gap in the

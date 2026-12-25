@@ -1368,6 +1368,19 @@ parallelism in flight, inline for one. `row_chunks` and `code_chunks` read only
 their own columns at the kept rows, each split's read filling the ones the
 filter pins as above; the filter's columns are read to evaluate it.
 
+A code read (`code_chunks`, `code_columns_gathered`) of a view whose rows are
+one run of base rows, neither served nor left to a filter — a subject's match
+over a base sorted by subject, a window of such a view, the whole store —
+reads them as a probe reads its located run
+([`located/view.rs`](../core/src/store/query/located/view.rs)): through the
+quad table's chunk probes, a block at a time, only the columns asked, each
+block cut from the run's positions unread, since no position needs a check.
+On file it reads on the polling task, with no split scan spawned and no row
+struct built to read the codes back out of; in memory it reads a base whose
+columns stay encoded (read off a file or adopted from bytes), the shared
+cache's primitives still sliced zero-copy. The quad reads and `row_chunks`,
+which decode terms or hand out rows, read such a view as the table has it.
+
 `LazyRowIds` caches into a shared `OnceLock`, so the first consumer that needs
 the ids pays for them once and every clone of the view reads them back for free.
 
