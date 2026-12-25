@@ -107,10 +107,17 @@ impl VortexRdfStore {
     /// walks, as a larger run whose ids some other read read always does: no
     /// pass over its ids costs less.
     fn passes_read_ids(&self) -> Result<bool> {
-        let ViewSelection::Pending { ids, .. } = &self.quads.selection else {
-            return Ok(false);
-        };
-        Ok(ids.is_read() && self.read_by_points()?)
+        Ok(self.ids_read() && self.read_by_points()?)
+    }
+
+    /// Whether a read sorted this pending view's ids into base order, by
+    /// this view or any clone ([`LazyRowIds::is_read`]): a keep then cuts
+    /// or passes over the ids read rather than walk the run. `false` for
+    /// any other selection.
+    ///
+    /// [`LazyRowIds::is_read`]: crate::store::indexes::LazyRowIds::is_read
+    pub(super) fn ids_read(&self) -> bool {
+        matches!(&self.quads.selection, ViewSelection::Pending { ids, .. } if ids.is_read())
     }
 
     /// The view the keeps of `pending` leave of this by-reference view's

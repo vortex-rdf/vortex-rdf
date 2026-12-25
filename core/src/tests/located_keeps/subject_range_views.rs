@@ -283,6 +283,50 @@ async fn a_read_by_reference_views_count_is_its_run() {
     }
 }
 
+/// By reference, `big`'s view read whole, its 8,000 ids sorted into base
+/// order, and a clone of it made before the read, which shares them: a
+/// range of 50 subjects kept on either runs when called, by a binary
+/// search of the ids read (in memory) or the range's rows of the base
+/// intersected with them (on file), nothing left to wait and no id read
+/// again; its count, rows and a window are brute force's, in every
+/// residency.
+#[tokio::test]
+async fn a_read_by_reference_views_subject_range_is_searched_in_its_ids() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let [(name, pattern), _] = big_patterns(store).await;
+        let range = subjects(store, 100, 150).await;
+        let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        want.sort_unstable();
+        let view = pattern_view(store, name).await;
+        let clone = view.clone();
+        assert_eq!(row_list(&view).await.len(), 8_000, "{residency}: read");
+        assert_eq!(
+            view.debug_row_ids_materialized(),
+            Some(true),
+            "{residency}: the view's ids read"
+        );
+        for (which, unkept) in [("the view", &view), ("its clone", &clone)] {
+            let what = format!("{residency}: {name}, {which}");
+            let rec = Recorder::start();
+            let kept = unkept.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(rec.count(&Event::KeepPending), 0, "{what}: kept now");
+            if *residency != "on file" {
+                assert_eq!(rec.count(&Event::SortedRunKeep), 1, "{what}: searched");
+            }
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            let window = kept.window(5, 20).await.unwrap();
+            assert_eq!(row_list(&window).await, want[5..25], "{what}: window");
+            assert!(!read_through_the_run(&rec), "{what}: no run read");
+            assert_eq!(ids_read(&rec), 0, "{what}: no id read again");
+        }
+    }
+}
+
 /// By reference, a range of 300 subjects beside a set of two objects on
 /// `big`'s view, called in either order: a read of every row cuts the run
 /// to the range's 1,200 rows and tests the set at those rows alone, where a

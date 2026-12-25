@@ -322,8 +322,10 @@ impl VortexRdfStore {
         // A keep on another slot of a by-reference run, or a subject range
         // over a base sorted by subject, which the run is cut to, waits, the
         // run's ids unread, for a read to run it on the pattern's located
-        // run; on file, a run few enough to read point by point is kept now.
-        let cut = matches!(keep, Keep::Range(..)) && self.quads.subject_sorted();
+        // run; on file, a run few enough to read point by point is kept now,
+        // and a range whose run's ids a read sorted is searched among them.
+        let cut =
+            matches!(keep, Keep::Range(..)) && self.quads.subject_sorted() && !unkept.ids_read();
         if (column != QuadColumn::S || cut)
             && unkept.run_pattern().is_some()
             && !unkept.read_by_points()?
