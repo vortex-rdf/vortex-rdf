@@ -80,10 +80,21 @@ pub(super) enum RunTable {
         span: Option<Range<u64>>,
     },
     /// The quad-table rows a set or range keep lists in that slot's own index
-    /// (`located/listed.rs`): `ids` lists them, ascending, one a position,
-    /// and the quad table's columns (`quads`) read them, as a reference
-    /// run's are read at its `rid`s.
-    Listed { ids: Buffer<u64>, quads: Columns },
+    /// (`located/listed.rs`): `ids` lists them, one a position, and the quad
+    /// table's columns (`quads`) read them, as a reference run's are read at
+    /// its `rid`s. They ascend, but where `ends` holds where each run of the
+    /// keep's codes that the checks in place leave rows of ends among them:
+    /// those runs, each ascending, then come as the index lists them, for a
+    /// count to take unmerged, unread where nothing is left to check, else
+    /// walked a run at a time where they are long enough
+    /// ([`counts_unmerged`](LocatedRun::counts_unmerged)). A count over
+    /// shorter runs, and any other read, merges them first
+    /// ([`merge_listed`](LocatedRun::merge_listed)).
+    Listed {
+        ids: Buffer<u64>,
+        ends: Option<Box<[u64]>>,
+        quads: Columns,
+    },
 }
 
 impl RunTable {
@@ -510,9 +521,16 @@ fn repeated(code: TermCode, rows: &Rows) -> Buffer<TermCode> {
     Buffer::from(filled(code, rows.len() as usize))
 }
 
-/// A listed run's rows at its positions `at`, shared with its list.
+/// A listed run's rows at its positions `at`, shared with its list: rows
+/// that ascend, as every read of them takes them, none reaching past one
+/// of the codes' runs a count walks unmerged ([`RunTable::Listed`]).
 fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
-    ids.slice(at.start as usize..at.end as usize)
+    let ids = ids.slice(at.start as usize..at.end as usize);
+    debug_assert!(
+        ids.is_sorted_by(|a, b| a < b),
+        "listed rows read across two runs"
+    );
+    ids
 }
 
 /// `column`'s values at `rows` (ascending), read for `check` (counted as

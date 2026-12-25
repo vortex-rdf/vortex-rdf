@@ -10,9 +10,10 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
-use super::{LocatedRun, Rows};
+use super::{LocatedRun, Rows, RunTable};
 use crate::CodeChunkStream;
 use crate::error::Result;
+use crate::store::indexes::{bitmap_sorts, sort_unique_ids};
 use crate::store::query::located::LocatedCodes;
 use crate::store::query::located::statistics::Statistics;
 use crate::store::read::window_cursor::WindowCursor;
@@ -127,13 +128,22 @@ impl LocatedRun {
     /// ([`window_ids`](Self::window_ids)), asks them once it has read
     /// [`FIRST_GAP_BLOCK`] rows, then starts over where they cut the run
     /// from its positions, goes on zone by zone from the rows it has read
-    /// where they class it, and goes on a block at a time otherwise.
+    /// where they class it, and goes on a block at a time otherwise. A walk
+    /// keeping no row, a count's, takes the codes' runs a listing left as
+    /// they come unmerged where nothing is left to check, reading none of
+    /// them, or where they are long enough to walk a run at a time, no block
+    /// past a run's end ([`counts_unmerged`](Self::counts_unmerged),
+    /// [`walk_end`](Self::walk_end)); a count over shorter runs, and any walk
+    /// keeping rows, merges them first.
     pub(in crate::store::query::located) async fn window_of_matches(
         &mut self,
         offset: usize,
         limit: Option<usize>,
         whole: bool,
     ) -> Result<(u64, Rows)> {
+        if !self.counts_unmerged(limit) {
+            self.merge_listed();
+        }
         if let Some(zones) = self.zoned() {
             let cursor = WindowCursor::new(offset, limit);
             return self.zoned_window(zones, cursor, 0, whole).await;
@@ -176,7 +186,7 @@ impl LocatedRun {
                 at = 0;
                 continue;
             }
-            let next = at.saturating_add(block).min(self.len());
+            let next = at.saturating_add(block).min(self.walk_end(at));
             let kept = self.block(at..next).await?.into_ids();
             cursor.take(&kept);
             at = next;
@@ -184,6 +194,79 @@ impl LocatedRun {
         }
         let (window, total) = cursor.finish(at >= self.len());
         Ok((total.at_least() as u64, Rows::Ids(window)))
+    }
+
+    /// The end of the block a walk of the run's matches from its row `at`
+    /// may read to: where the listing left its codes' runs as they come
+    /// ([`RunTable::Listed`]), the end of the run holding that row, each
+    /// run's rows ascending though the runs are not; otherwise the run's.
+    fn walk_end(&self, at: u64) -> u64 {
+        match &self.table {
+            RunTable::Listed {
+                ends: Some(ends), ..
+            } => {
+                let from = self.positions.start + at;
+                let end = ends[ends.partition_point(|&end| end <= from)];
+                end.min(self.positions.end) - self.positions.start
+            }
+            _ => self.len(),
+        }
+    }
+
+    /// Whether a walk for `limit` takes the codes' runs a listing left as
+    /// they come ([`RunTable::Listed`]) unmerged: a count's (`limit` 0),
+    /// which keeps no row, where nothing is left to check, so it reads none
+    /// of them, or where they are long enough to walk a run at a time
+    /// ([`runs_worth_walking`](Self::runs_worth_walking)).
+    fn counts_unmerged(&self, limit: Option<usize>) -> bool {
+        limit == Some(0) && (self.exact() || self.runs_worth_walking())
+    }
+
+    /// Whether the codes' runs a listing left as they come
+    /// ([`RunTable::Listed`]) are long enough for a count that checks rows
+    /// to walk them a run at a time, a block each, rather than merge them:
+    /// [`WALKED_RUN_ROWS`] rows or more on average, or
+    /// [`WALKED_BITMAP_RUN_ROWS`] where their rows lie close enough for
+    /// their merge to set them as a bitmap's bits ([`bitmap_sorts`]),
+    /// cheaper a row than comparing them. False where it left none so.
+    fn runs_worth_walking(&self) -> bool {
+        let RunTable::Listed {
+            ids,
+            ends: Some(ends),
+            ..
+        } = &self.table
+        else {
+            return false;
+        };
+        // Each run ascends: its first row is its least, its last its
+        // greatest.
+        let (mut start, mut least, mut greatest) = (0, u64::MAX, 0);
+        for &end in ends.iter() {
+            least = least.min(ids[start]);
+            greatest = greatest.max(ids[end as usize - 1]);
+            start = end as usize;
+        }
+        let rows = match bitmap_sorts(greatest.saturating_sub(least), ids.len()) {
+            true => WALKED_BITMAP_RUN_ROWS,
+            false => WALKED_RUN_ROWS,
+        };
+        rows * ends.len() as u64 <= ids.len() as u64
+    }
+
+    /// The run's listed rows merged into row-id order where the listing
+    /// left its codes' runs as they come ([`RunTable::Listed`]), once,
+    /// before any read that keeps rows (a window's or a stream's) and
+    /// before a count's that checks runs too short to walk
+    /// ([`runs_worth_walking`](Self::runs_worth_walking)).
+    fn merge_listed(&mut self) {
+        if let RunTable::Listed { ids, ends, .. } = &mut self.table
+            && ends.take().is_some()
+        {
+            let mut merged = std::mem::take(ids).into_mut();
+            sort_unique_ids(&mut merged);
+            debug_assert!(merged.is_sorted_by(|a, b| a < b), "a row listed twice");
+            *ids = merged.freeze();
+        }
     }
 
     /// Rows of the first block a walk of the run's matches reads
@@ -233,6 +316,7 @@ impl LocatedRun {
                 if window.is_full() {
                     return Ok(None);
                 }
+                run.merge_listed();
                 run.ask_statistics().await?;
                 // With no check or keep left every position matches, so
                 // the blocks before the window are passed over by their
@@ -277,6 +361,20 @@ const FIRST_PIECE: u64 = 1 << 6;
 
 /// Rows of a checked run a window reads per block at most.
 pub(in crate::store::query::located) const GAP_BLOCK: u64 = 1 << 16;
+
+/// Rows a listing's codes' runs hold on average at least for a count that
+/// checks rows to walk them a run at a time, unmerged
+/// ([`runs_worth_walking`](LocatedRun::runs_worth_walking)): each run costs
+/// the walk a block, about what comparing 60 of its rows in their merge
+/// costs (on file 0.2 µs a block against 3.5 ns a row), so shorter runs are
+/// merged first.
+const WALKED_RUN_ROWS: u64 = 64;
+
+/// [`WALKED_RUN_ROWS`] where the runs' rows lie close enough for their
+/// merge to set them as a bitmap's bits ([`bitmap_sorts`]), cheaper a row
+/// than comparing them: on file, 64 runs of 64 such rows took 1.09 times
+/// as long to walk as to merge and read, and 32 of 128 rows 0.84 times.
+const WALKED_BITMAP_RUN_ROWS: u64 = 128;
 
 /// Rows of the block a window reads after one of `block` rows: four times
 /// as many up to [`FIRST_GAP_BLOCK`], then twice as many up to

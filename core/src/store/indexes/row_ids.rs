@@ -198,7 +198,7 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
         .fold((RowId::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
     // The span less one, which no id range overflows.
     let reach = max - min;
-    if reach / BITMAP_BITS_PER_ID >= ids.len() as u64 {
+    if !bitmap_sorts(reach, ids.len()) {
         if ascending_runs_within(ids, merged_runs_max(ids.len())) {
             // A stable sort merges the runs long enough to find (see
             // `merged_runs_max`), a linear pass a level, in scratch of up to
@@ -233,6 +233,13 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
 /// passes, where a comparison sort's `n log n` steps cost more from a few
 /// hundred ids up.
 const BITMAP_BITS_PER_ID: u64 = 64;
+
+/// Whether [`sort_unique_ids`] sorts `len` unique ids by a bitmap where the
+/// greatest lies `reach` past the least: under [`BITMAP_BITS_PER_ID`] bits
+/// of span an id.
+pub(crate) fn bitmap_sorts(reach: u64, len: usize) -> bool {
+    reach / BITMAP_BITS_PER_ID < len as u64
+}
 
 /// The most ascending runs in which [`sort_unique_ids`] merges `len` ids
 /// spread too wide for its bitmap: two at any count, and up to four from
