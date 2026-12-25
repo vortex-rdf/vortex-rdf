@@ -305,6 +305,176 @@ fn extend_into_appends_what_read_into_reads() {
     );
 }
 
+/// A bit-packed node sliced past its first chunk appends, under a window
+/// and a frame in either order, what the unsliced values hold: its offset
+/// into its first chunk and the window's start add to each read's start,
+/// and its patches, at their unsliced positions under their own offset,
+/// land where they lie and nowhere outside the read.
+#[test]
+fn extend_into_reads_a_sliced_packed_node_under_a_window_and_a_frame() {
+    // 5,120 values; sliced at 1,061, the array keeps its last four
+    // FastLanes chunks from 37 values into the first, and its patches.
+    let source: Vec<u32> = (0..5_120u32).map(|i| i * 7 % 60_000).collect();
+    let patched = [1_070u32, 2_047, 2_048, 3_333, 5_000];
+    let exceptions = [70_000u64, 80_000, 90_000, 100_000, 110_000];
+    let mut words = Vec::new();
+    crate::bitpacked::packed_16(&source[1_024..], &mut words);
+    let packed = || {
+        let patches = PatchProbe::new(
+            Node::Primitive(Words::U32(&patched)),
+            Node::Primitive(Words::U64(&exceptions)),
+            1_061,
+        );
+        Node::BitPacked(
+            crate::bitpacked::PackedNode::new(Words::U32(&words), 16, 37, 4_059, Some(patches))
+                .expect("16-bit words"),
+        )
+    };
+    // The sliced array's value at `i`.
+    let sliced = |i: usize| {
+        let at = 1_061 + i;
+        patched
+            .iter()
+            .position(|&p| p as usize == at)
+            .map_or(u64::from(source[at]), |k| exceptions[k])
+    };
+    let window_over_frame = Node::Slice {
+        child: Box::new(Node::FoR {
+            reference: 1_000,
+            child: Box::new(packed()),
+        }),
+        start: 500,
+        len: 3_000,
+    };
+    let frame_over_window = Node::FoR {
+        reference: 1_000,
+        child: Box::new(Node::Slice {
+            child: Box::new(packed()),
+            start: 500,
+            len: 3_000,
+        }),
+    };
+    for (shape, node) in [
+        ("a window over a frame", &window_over_frame),
+        ("a frame over a window", &frame_over_window),
+    ] {
+        // The patches at 2,047 and 2,048 lie at the window's 486 and 487,
+        // astride a chunk boundary; those at 1,070 and 5,000 outside it.
+        for (start, len) in [(0, 3_000), (13, 1_000), (480, 30), (486, 2), (2_990, 10)] {
+            let want: Vec<u64> = (start..start + len)
+                .map(|k| 1_000 + sliced(500 + k))
+                .collect();
+            let mut out = vec![7u64, 8];
+            node.extend_into(start, len, &mut out);
+            assert_eq!(out[..2], [7, 8], "{shape}: start {start}, len {len}");
+            assert_eq!(out[2..], want[..], "{shape}: start {start}, len {len}");
+            let mut read = vec![0u64; len];
+            node.read_into(start, &mut read);
+            assert_eq!(read, want, "{shape}: read_into at {start}, len {len}");
+        }
+    }
+}
+
+/// A bit-packed node of width zero holds zeros but for its patches, which
+/// a read appends where they lie, alone and under a frame: no words to
+/// unpack is no reason to skip them.
+#[test]
+fn extend_into_writes_a_zero_width_packed_nodes_patches() {
+    // 2,000 zeros from 37 values into their first chunk, patched at 3,
+    // 1,024 and 1,999 (stored at 40, 1,061 and 2,036 under offset 37).
+    let patched = [40u32, 1_061, 2_036];
+    let exceptions = [5u64, 6, 7];
+    let packed = || {
+        let patches = PatchProbe::new(
+            Node::Primitive(Words::U32(&patched)),
+            Node::Primitive(Words::U64(&exceptions)),
+            37,
+        );
+        Node::BitPacked(
+            crate::bitpacked::PackedNode::new(Words::U16(&[]), 0, 37, 2_000, Some(patches))
+                .expect("no words at width zero"),
+        )
+    };
+    let value = |i: usize| match i {
+        3 => 5,
+        1_024 => 6,
+        1_999 => 7,
+        _ => 0,
+    };
+    let framed = Node::FoR {
+        reference: 10,
+        child: Box::new(packed()),
+    };
+    for (shape, node, reference) in [("alone", &packed(), 0), ("under a frame", &framed, 10)] {
+        for (start, len) in [(0, 2_000), (3, 1), (4, 1_020), (1_000, 1_000), (1_990, 10)] {
+            let want: Vec<u64> = (start..start + len).map(|i| reference + value(i)).collect();
+            let mut out = vec![7u64, 8];
+            node.extend_into(start, len, &mut out);
+            assert_eq!(out[..2], [7, 8], "{shape}: start {start}, len {len}");
+            assert_eq!(out[2..], want[..], "{shape}: start {start}, len {len}");
+        }
+    }
+}
+
+/// A dictionary and a sparse column, which read into a zeroed tail, append
+/// their own values after what the buffer held and touch nothing before:
+/// the codes resolved through the values, the fill with the patches over
+/// it, alone and under a frame or a window.
+#[test]
+fn extend_into_reads_dictionaries_and_sparse_columns_into_a_zeroed_tail() {
+    let dict = || {
+        Node::Dict(DictNode::new(
+            Node::Primitive(Words::U8(&[0, 1, 0, 2, 2, 1])),
+            Node::Primitive(Words::U32(&[10, 20, 30])),
+        ))
+    };
+    // Patched at 1 and 4 (stored at 11 and 14 under offset 10).
+    let sparse = || Node::Sparse {
+        fill: 9,
+        patches: PatchProbe::new(
+            Node::Primitive(Words::U32(&[11, 14])),
+            Node::Primitive(Words::U64(&[5, 6])),
+            10,
+        ),
+        len: 6,
+    };
+    let cases = [
+        ("a dictionary", dict(), vec![10u64, 20, 10, 30, 30, 20]),
+        (
+            "a frame over a dictionary",
+            Node::FoR {
+                reference: 100,
+                child: Box::new(dict()),
+            },
+            vec![110, 120, 110, 130, 130, 120],
+        ),
+        ("a sparse column", sparse(), vec![9, 5, 9, 9, 6, 9]),
+        (
+            "a window over a sparse column",
+            Node::Slice {
+                child: Box::new(sparse()),
+                start: 1,
+                len: 4,
+            },
+            vec![5, 9, 9, 6],
+        ),
+    ];
+    for (kind, node, values) in &cases {
+        assert!(!node.extends_unzeroed(), "{kind} reads into a zeroed tail");
+        let n = values.len();
+        for (start, len) in [(0, n), (1, n - 2), (n - 1, 1), (2, 0)] {
+            let mut out = vec![7u64, 8];
+            node.extend_into(start, len, &mut out);
+            assert_eq!(out[..2], [7, 8], "{kind}: start {start}, len {len}");
+            assert_eq!(
+                out[2..],
+                values[start..start + len],
+                "{kind}: start {start}, len {len}"
+            );
+        }
+    }
+}
+
 #[test]
 fn sequence_value_at_wide_domain() {
     let n = seq(u64::MAX - 10, 2, 6);
@@ -406,6 +576,155 @@ fn chunked_boundary_selection() {
     assert_eq!((n.lower_bound(4), n.upper_bound(4)), (6, 6));
     assert_eq!(n.value_at(4), 2);
     assert_eq!(n.value_at(5), 3);
+}
+
+/// A chunked node's bounds are its lower and upper bounds: for a value
+/// held in one chunk, one whose rows run on through a whole chunk into
+/// the next, values below, between and past the chunks' own, and a node
+/// of no chunks.
+#[test]
+fn chunked_bounds_match_the_bounds_taken_apart() {
+    // chunks [1, 2, 2], [2, 2, 2] and [2, 3, 5]: the value 2 runs on
+    // through the middle chunk.
+    let chunks = vec![
+        Chunk::new(0, Node::Primitive(Words::U32(&[1, 2, 2]))),
+        Chunk::new(3, Node::Primitive(Words::U32(&[2, 2, 2]))),
+        Chunk::new(6, Node::Primitive(Words::U32(&[2, 3, 5]))),
+    ];
+    let n = Node::Chunked { chunks, len: 9 };
+    assert_eq!(n.bounds(2), (1, 7));
+    for needle in (0..=6).chain([u64::MAX]) {
+        let apart = (n.lower_bound(needle), n.upper_bound(needle));
+        assert_eq!(n.bounds(needle), apart, "{needle}");
+    }
+    let none = Node::Chunked {
+        chunks: Vec::new(),
+        len: 0,
+    };
+    assert_eq!(none.bounds(0), (0, 0));
+    assert_eq!(none.bounds(7), (0, 0));
+}
+
+/// A chunked column's bounds are searched in the chunks holding them,
+/// found by the chunks' last values: one chunk holding both by its own
+/// bounds, and a value whose rows run on into the next chunk by its first
+/// chunk's lower bound and its last chunk's upper bound, as the column's
+/// bounds taken apart search them. A needle past every value searches no
+/// chunk.
+#[test]
+fn a_chunked_columns_bounds_search_the_chunks_holding_them() {
+    use crate::bitpacked::{packed_16, unpacked_by};
+    // Three chunks of 1,024 runs of three rows, each a dictionary over
+    // run codes, as a column read into memory from a file of several
+    // chunks holds them: chunk `c`'s run `j` holds `2 * (1,023c + j)` in
+    // rows `3,072c + 3j..3,072c + 3j + 3`, so each chunk's first value
+    // repeats the last of the chunk before it. The dictionaries hold
+    // their values out of order: run `j` takes the code `7j mod 1,024`,
+    // and code `k` names run `439k mod 1,024`'s value (439 is 7's
+    // inverse mod 1,024).
+    let value = |chunk: u32, run: u32| 2 * (1_023 * chunk + run);
+    let ends: Vec<u32> = (1..=1_024).map(|run| 3 * run).collect();
+    let codes: Vec<u64> = (0..1_024).map(|run| 7 * run % 1_024).collect();
+    let dictionaries: Vec<Vec<u32>> = (0..3)
+        .map(|chunk| {
+            (0..1_024)
+                .map(|code| value(chunk, 439 * code % 1_024))
+                .collect()
+        })
+        .collect();
+    let mut words: Vec<[Vec<u32>; 2]> = (0..3).map(|_| Default::default()).collect();
+    let chunks = words
+        .iter_mut()
+        .zip(&dictionaries)
+        .enumerate()
+        .map(|(chunk, ([ends_words, values_words], dictionary))| {
+            let codes = RunEndNode::new(
+                Node::BitPacked(packed_16(&ends, ends_words)),
+                Node::Primitive(Words::U64(&codes)),
+                0,
+                3_072,
+            );
+            let values = Node::BitPacked(packed_16(dictionary, values_words));
+            let dictionary = DictNode::new(Node::RunEnd(codes), values);
+            Chunk::new(3_072 * chunk, Node::Dict(dictionary))
+        })
+        .collect();
+    let probe = crate::SortedProbe {
+        root: Node::Chunked { chunks, len: 9_216 },
+    };
+    let Node::Chunked { chunks, .. } = &probe.root else {
+        unreachable!("a chunked column");
+    };
+    let column: Vec<u64> = (0..3)
+        .flat_map(|chunk| (0..1_024).flat_map(move |run| [u64::from(value(chunk, run)); 3]))
+        .collect();
+    // Each needle, with the chunks holding its lower and upper bounds
+    // (none past every value).
+    let cases: &[(u64, Option<(usize, usize)>)] = &[
+        (0, Some((0, 0))),
+        (1, Some((0, 0))),
+        (1_000, Some((0, 0))),
+        (2_046, Some((0, 1))),
+        (2_047, Some((1, 1))),
+        (3_001, Some((1, 1))),
+        (4_092, Some((1, 2))),
+        (5_000, Some((2, 2))),
+        (6_138, Some((2, 2))),
+        (6_139, None),
+    ];
+    let want = |needle: u64| {
+        (
+            column.partition_point(|&v| v < needle),
+            column.partition_point(|&v| v <= needle),
+        )
+    };
+    // Each chunk's last value is read once, then kept, as are its runs.
+    for &(needle, _) in cases {
+        probe.bounds(needle);
+    }
+    let reads: Vec<(u64, usize)> = cases
+        .iter()
+        .map(|&(needle, _)| {
+            let reads = unpacked_by(|| assert_eq!(probe.bounds(needle), want(needle), "{needle}"));
+            (needle, reads)
+        })
+        .collect();
+    let searched: Vec<(u64, usize)> = cases
+        .iter()
+        .map(|&(needle, held)| {
+            let reads = unpacked_by(|| match held {
+                None => {}
+                Some((low, high)) if low == high => {
+                    chunks[low].node.bounds(needle);
+                }
+                Some((low, high)) => {
+                    chunks[low].node.lower_bound(needle);
+                    chunks[high].node.upper_bound(needle);
+                }
+            });
+            (needle, reads)
+        })
+        .collect();
+    assert_eq!(reads, searched, "reads of the column and of its chunks");
+    // A search of a chunk's 1,024 runs reads at most 11 of their
+    // dictionary values, its bounds two more to find the needle's last
+    // run, and each bound one end.
+    for (&(needle, held), &(_, reads)) in cases.iter().zip(&reads) {
+        let most = match held {
+            None => 0,
+            Some((low, high)) if low == high => 11 + 2 + 2,
+            Some(_) => 2 * (11 + 1),
+        };
+        assert!(reads <= most, "needle {needle}: {reads} reads");
+        // The column's bounds taken apart search the same chunks, a bound
+        // each.
+        let apart = unpacked_by(|| {
+            assert_eq!(probe.lower_bound(needle), want(needle).0, "{needle}");
+            assert_eq!(probe.upper_bound(needle), want(needle).1, "{needle}");
+        });
+        let most = if held.is_some() { 2 * (11 + 1) } else { 0 };
+        assert!(apart <= most, "needle {needle}: {apart} reads apart");
+    }
 }
 
 #[test]

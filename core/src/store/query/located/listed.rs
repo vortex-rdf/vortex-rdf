@@ -14,15 +14,19 @@
 //! over a base in global `(s, p, o, g)` order. Cut to a quad-table run's
 //! positions, and checked by id against the run's pattern where the index
 //! leaves a bound slot unchecked, they are the run's rows the keep admits: a
-//! window, count or stream of them cuts the rows the run's test of the keep
-//! would, in the same order. Listing costs a search a code, or a slice's two,
-//! and the rows the codes list, against the test's read of the kept slot at
-//! every row of the run, or as far as a window's last row, and is taken only
-//! where it costs less ([`Question::Listing`]). That estimate takes the rows
-//! the codes list for rows of the run, so a window a reference run leaves to
-//! test lists the rest of the run once the test has cost as much as the
-//! listing ([`LocatedRun::relisted`]): a keep the run rarely holds costs a
-//! window about twice the cheaper way at most, not a read of every row.
+//! window or stream of them cuts the rows the run's test of the keep would,
+//! in the same order, and a count counts them. Where the codes' runs come out
+//! of row-id order the listing leaves them so ([`Listing::listed_rows`]), and a
+//! count takes them unmerged where nothing is left to check, or walks them a
+//! run at a time where they are long enough that a block each costs less than
+//! their merge ([`LocatedRun::counts_unmerged`]). Listing costs a search a
+//! code, or a slice's two, and the rows the codes list, against the test's read
+//! of the kept slot at every row of the run, or as far as a window's last row,
+//! and is taken only where it costs less ([`Question::Listing`]). That estimate
+//! takes the rows the codes list for rows of the run, so a window a reference
+//! run leaves to test lists the rest of the run once the test has cost as much
+//! as the listing ([`LocatedRun::relisted`]): a keep the run rarely holds costs
+//! a window about twice the cheaper way at most, not a read of every row.
 
 use std::ops::Range;
 
@@ -43,7 +47,7 @@ use crate::store::schema::{QuadColumn, TermCode};
 
 mod listing;
 
-use listing::{Listing, Searched, pin_bits};
+use listing::{ListedRows, Listing, Searched, pin_bits};
 
 /// A view's set or range keep whose listing the planner takes before a
 /// search ([`view_listing`](VortexRdfStore::view_listing)), its rows read
@@ -202,7 +206,9 @@ impl LocatedRun {
     /// its positions where they are quad-table rows; an `index:ospg` run,
     /// whose positions are not, only while no keep's search has `narrowed`
     /// it, and over a base in global `(s, p, o, g)` order, its own then. The
-    /// run is then the rows listed, merged by row id ([`listed_run`]).
+    /// run is then the rows listed ([`listed_run`]): merged by row id, or
+    /// the codes' runs as they come, for a count to take unmerged, where
+    /// [`Listing::listed_rows`] leaves them so.
     pub(super) async fn listed(
         &mut self,
         store: &VortexRdfStore,
@@ -280,10 +286,10 @@ impl LocatedRun {
                 .await?;
                 match searched {
                     Searched::Taken(runs, listed) => {
-                        let ids = Box::pin(listing.listed_ids(&runs, listed)).await?;
+                        let listed_rows = Box::pin(listing.listed_rows(&runs, listed)).await?;
                         let other = other_reference(rid, run, *table);
                         let tested = (Vec::new(), Statistics::Settled);
-                        *self = listed_run(self.codes, quads, other, 0, ids, tested);
+                        *self = listed_run(self.codes, quads, other, 0, listed_rows, tested);
                         return Ok(Some(keep));
                     }
                     // A slice passed up once found, which a later read of the
@@ -386,13 +392,14 @@ impl LocatedRun {
             } = found;
             let weigh = weigh_listing(listing.searches(), rows, reach, first);
             if let Some((runs, listed)) = listing.searched_runs(weigh).await? {
-                let ids = listing.listed_ids(&runs, listed).await?;
+                let listed_rows = listing.listed_rows(&runs, listed).await?;
                 let quads = match (quads, &self.table) {
                     (Some(quads), _) | (None, RunTable::Sorted { columns: quads, .. }) => quads,
                     _ => return Ok(None),
                 };
                 let tested = (Vec::new(), Statistics::Settled);
-                *self = listed_run(self.codes, quads, None, listing.covered(), ids, tested);
+                let covered = listing.covered();
+                *self = listed_run(self.codes, quads, None, covered, listed_rows, tested);
                 return Ok(Some(keep));
             }
             match self.sorted_listing(store, tested, reach, narrowed, keep + 1) {
@@ -479,7 +486,8 @@ impl LocatedRun {
         keeps.retain(|keep| keep.bit != relisting.keep);
         let statistics = std::mem::replace(&mut self.statistics, Statistics::Settled).listed();
         let other = other_reference(rid, from..run.end, *table);
-        *self = listed_run(self.codes, quads, other, 0, ids, (keeps, statistics));
+        let rows = ListedRows { ids, ends: None };
+        *self = listed_run(self.codes, quads, other, 0, rows, (keeps, statistics));
         Ok(true)
     }
 }
@@ -519,18 +527,19 @@ fn other_reference(
     Some((*key, OtherReference { rid, run }))
 }
 
-/// A run's rows that a keep lists, `ids` (ascending quad-table rows), as a
-/// run testing `keeps` with `statistics` ([`RunTable::Listed`]), the quad
-/// table's columns (`quads`) reading them: every slot `codes` binds that
-/// the listing did not cover (`covered`, its bits) checked by id, the one
-/// `other` names against its reference run ([`OtherReference`]), the
-/// others in the quad table.
+/// A run's rows that a keep lists, `rows` (quad-table rows, ascending or
+/// in its codes' ascending runs: [`ListedRows`]), as a run testing `keeps`
+/// with `statistics` ([`RunTable::Listed`]), the quad table's columns
+/// (`quads`) reading them: every slot `codes` binds that the listing did
+/// not cover (`covered`, its bits) checked by id, the one `other` names
+/// against its reference run ([`OtherReference`]), the others in the quad
+/// table.
 fn listed_run(
     codes: [Option<TermCode>; 4],
     quads: &Columns,
     mut other: Option<(usize, OtherReference)>,
     covered: u32,
-    ids: Vec<u64>,
+    rows: ListedRows,
     (keeps, statistics): (Vec<RunKeep>, Statistics),
 ) -> LocatedRun {
     let checks = codes
@@ -544,9 +553,10 @@ fn listed_run(
             Some(Check { slot, code, kind })
         })
         .collect();
-    let positions = 0..ids.len() as u64;
+    let positions = 0..rows.ids.len() as u64;
     let table = RunTable::Listed {
-        ids: Buffer::from(ids),
+        ids: Buffer::from(rows.ids),
+        ends: rows.ends,
         quads: quads.clone(),
     };
     let mut listed = LocatedRun::new(codes, positions, table, checks);

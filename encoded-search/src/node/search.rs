@@ -3,7 +3,7 @@
 //! needle's bounds in ascending values ([`Node::lower_bound`],
 //! [`Node::upper_bound`], [`Node::bounds`]).
 
-use super::{FL_CHUNK, Node, chunk_windows};
+use super::{Chunk, FL_CHUNK, Node, chunk_windows};
 use crate::search::{EqSink, partition, search_ascending, search_ascending_capped};
 
 impl Node<'_> {
@@ -164,9 +164,10 @@ impl Node<'_> {
     /// RunEnd node finds the needle's run once and reads both ends of it from
     /// `ends`, where the two bounds would each search the runs again, and a
     /// dictionary over run-end codes does the same with each run's value read
-    /// through the dictionary, where a bisection of its positions would
-    /// search the codes' ends at every step; one over chunked codes searches
-    /// the chunks holding the bounds, as [`Self::bounds_in`] does. A
+    /// through the dictionary; one over chunked codes searches the chunks
+    /// holding the bounds, as [`Self::bounds_in`] does. A chunked node finds
+    /// the chunks holding its bounds by their last values, and searches one
+    /// holding both by its own bounds ([`chunked_bounds`]). A
     /// frame of reference takes its child's bounds of the needle less the
     /// reference, and a bit-packed node searches once: the lower bound's
     /// probes cap the needle's rows at the first value they read above it,
@@ -193,8 +194,36 @@ impl Node<'_> {
                 None if d.chunked_codes().is_some() => self.bounds_in(0..self.len(), needle),
                 None => (self.lower_bound(needle), self.upper_bound(needle)),
             },
+            Node::Chunked { chunks, len } => chunked_bounds(chunks, *len, needle),
             _ => (self.lower_bound(needle), self.upper_bound(needle)),
         }
+    }
+}
+
+/// [`Node::bounds`] of a [`Node::Chunked`] of `len` positions, the chunks
+/// holding them found by the chunks' last values: the lower bound's is the
+/// first whose last value reaches the needle, the upper bound's the first
+/// whose last value passes it, or the last chunk. One chunk holding both is
+/// searched once, by its own bounds; a value whose rows run on into later
+/// chunks is searched as the bounds taken apart search it, its lower bound
+/// in its first chunk and its upper bound in its last. A needle past the
+/// last chunk's last value searches none.
+fn chunked_bounds(chunks: &[Chunk<'_>], len: usize, needle: u64) -> (usize, usize) {
+    let low = partition(chunks.len(), |c| chunks[c].last() < needle);
+    let Some(first) = chunks.get(low) else {
+        return (len, len);
+    };
+    let rest = chunks.len() - 1 - low;
+    let high = low + partition(rest, |k| chunks[low + k].last() <= needle);
+    if high == low {
+        let (lo, hi) = first.node.bounds(needle);
+        (first.start + lo, first.start + hi)
+    } else {
+        let last = &chunks[high];
+        (
+            first.start + first.node.lower_bound(needle),
+            last.start + last.node.upper_bound(needle),
+        )
     }
 }
 

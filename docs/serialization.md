@@ -588,7 +588,9 @@ What the budget does not hold:
   allocator, mimalloc, holding freed buffers through its purge delay. Under
   glibc's allocator the same builds took 92 to 98% and 93 to 103% of those
   budgets, and `MIMALLOC_PURGE_DELAY=0` brought the Default build to 57 to
-  62%, in about the same wall time and 7% more CPU time.
+  62%, in about the same wall time and 7% more CPU time. A CLI build whose
+  resident memory must stay within its budget is run with
+  `MIMALLOC_PURGE_DELAY=0`.
 
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
 it holds the dataset and its terms in memory, and caps the Dictionary
@@ -883,7 +885,7 @@ store's *compressed-resident* form (through
   store classes zones as the file it writes does; a copy child's string `g`
   takes its map the same way;
 - each zone map keeps its column's smallest and largest value, its zones'
-  folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L238)), the
+  folded once ([`column_bounds`](../core/src/zone_stats/zone_map.rs#L250)), the
   whole-column level a residual asks first.
 
 The other in-memory adoption, [`from_parts`](../core/src/store/construct.rs#L97)

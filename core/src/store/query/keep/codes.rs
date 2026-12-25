@@ -18,7 +18,8 @@ use crate::store::schema::{RowId, TermCode};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Keep {
     /// Any of these codes; ascending and unique, as [`Keep::set`] builds
-    /// them.
+    /// them. A set built directly out of order, or naming a code twice, is
+    /// read as the set `Keep::set` builds of its codes.
     Set(Buffer<TermCode>),
     /// Any code in the half-open range `lo..hi`. Codes rank the dictionary's
     /// spellings in byte order, so a term kind or an IRI namespace is one
@@ -53,6 +54,30 @@ impl Keep {
         match self {
             Keep::Set(codes) => codes.as_slice().binary_search(&code).is_ok(),
             Keep::Range(lo, hi) => (*lo..*hi).contains(&code),
+        }
+    }
+
+    /// Whether this keep's codes are ascending and unique, as [`Keep::set`]
+    /// builds a set's; a range's always are.
+    pub(in crate::store::query) fn is_ascending(&self) -> bool {
+        match self {
+            Keep::Set(codes) => codes.is_sorted_by(|a, b| a < b),
+            Keep::Range(..) => true,
+        }
+    }
+
+    /// This keep with its codes ascending and unique, as every read takes a
+    /// set's: itself where they are already ([`is_ascending`]), else the set
+    /// built directly out of order, or naming a code twice, sorted with its
+    /// repeats folded, as [`Keep::set`] builds it. The keep entry points
+    /// take their keeps so ([`keep`](crate::VortexRdfStore::keep) and
+    /// [`in_column_order`](super::in_column_order)).
+    ///
+    /// [`is_ascending`]: Self::is_ascending
+    pub(in crate::store::query) fn ascending(&self) -> Cow<'_, Keep> {
+        match self {
+            Keep::Set(codes) if !self.is_ascending() => Cow::Owned(Keep::from(codes.clone())),
+            _ => Cow::Borrowed(self),
         }
     }
 

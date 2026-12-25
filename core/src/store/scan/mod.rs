@@ -20,7 +20,9 @@
 //! `pieces`. The point-read paths on both sides decline above a selection
 //! width to the vectorized pipeline. The row-set algebra itself is in
 //! [`selection`](super::view::selection). The in-memory keep pass cuts a
-//! code column's selected rows into the pieces of `column_pieces`.
+//! code column's selected rows into the pieces of `column_pieces`, and
+//! `gather` reads an id list's codes a piece at a time through its
+//! `listed_codes`.
 //!
 //! [`RowSelection`]: super::view::selection::RowSelection
 

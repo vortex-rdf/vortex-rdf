@@ -438,8 +438,34 @@ pub fn people_quads() -> Vec<Quad> {
     .to_vec()
 }
 
-/// The Dictionary stores of the filter tests: Python's two, `numbers` and `people`.
-pub fn filter_stores() -> [(Built, Vec<Quad>); 2] {
+/// The quads of the store the filter tests' non-ASCII and NUL arguments match (`texts`): a literal of two-byte
+/// characters, a tagged one, one past the Basic Multilingual Plane, one holding a NUL, an IRI of non-ASCII
+/// characters and an ASCII literal, each the object of a predicate of its own, in the default graph. Java strings
+/// cross JNI as modified UTF-8, which spells a NUL and a character past the plane unlike UTF-8.
+pub fn text_quads() -> Vec<Quad> {
+    [
+        "\"café\"",
+        "\"Zoë\"@fr",
+        "\"😀 grin\"",
+        "\"a\\u0000b\"",
+        "<http://ex.org/zoë>",
+        "\"plain\"",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, o)| {
+        [
+            "<http://ex.org/s>".to_string(),
+            format!("<http://ex.org/p{i}>"),
+            o.to_string(),
+            String::new(),
+        ]
+    })
+    .collect()
+}
+
+/// The Dictionary stores of the filter tests: Python's two, `numbers` and `people`, and `texts`.
+pub fn filter_stores() -> [(Built, Vec<Quad>); 3] {
     let built = |name| Built {
         name,
         layout: LayoutStrategy::Dictionary,
@@ -448,6 +474,7 @@ pub fn filter_stores() -> [(Built, Vec<Quad>); 2] {
     [
         (built("numbers"), number_quads()),
         (built("people"), people_quads()),
+        (built("texts"), text_quads()),
     ]
 }
 
@@ -513,8 +540,8 @@ impl FilterCase {
 }
 
 /// The filter tests' cases: every kind, with and without each option it takes; Python's predicates and regular
-/// expressions; and what the bindings refuse: an unknown kind, a malformed argument or string constant, an option
-/// a kind does not take.
+/// expressions; arguments past ASCII and holding a NUL; and what the bindings refuse: an unknown kind, a malformed
+/// argument or string constant, an option a kind does not take.
 pub fn filter_cases() -> Vec<FilterCase> {
     let full = |kind, arg: &str, flags, case, as_str| FilterCase {
         kind,
@@ -580,6 +607,17 @@ pub fn filter_cases() -> Vec<FilterCase> {
         full("regex", "(?=a)", "", "", true),
         full("regex", "(?=a)", "", "lower", false),
         plain("regex", "\"a\"^^xsd:string"),
+        // Arguments Java sends as modified UTF-8, which `texts` holds terms for: two-byte characters, in an IRI's
+        // prefix and under a case and a flag (which leave every text undecided); characters past the Basic
+        // Multilingual Plane, a surrogate pair in Java; a NUL in a string constant and in a pattern.
+        plain("contains", "\"é\""),
+        full("contains", "\"ZOË\"", "", "upper", false),
+        full("regex", "É", "i", "", false),
+        full("str_prefix", "http://ex.org/zoë", "", "", true),
+        plain("strstarts", "\"😀\""),
+        plain("regex", "^😀 g"),
+        plain("contains", "\"a\u{0}b\""),
+        plain("regex", "a\u{0}b"),
         // Refused.
         plain("no_such_kind", ""),
         plain("datatype", ""),
@@ -591,6 +629,8 @@ pub fn filter_cases() -> Vec<FilterCase> {
         full("contains", "\"a\"", "i", "", false),
         full("is_iri", "", "i", "", false),
         full("num_gt", "5", "", "upper", false),
+        // Refused with the argument in its message: a malformed constant past the plane.
+        plain("contains", "\"😀"),
     ];
     // A string constant is a strict N-Triples spelling: Python's malformed ones are refused, under an option too,
     // and a well-formed one that is no string literal matches nothing.

@@ -6,6 +6,7 @@
 //! per 128 past them. Every keep equals brute force over the view's rows.
 
 use super::*;
+use crate::store::query::located::locate_enabled;
 use crate::store::{Keep, QuadColumn, TermCode};
 
 /// 256 quads: subjects `s0`..`s7`, each with 32 predicates `p00`..`p31`, an
@@ -189,8 +190,8 @@ async fn a_file_run_of_one_predicate_searches_its_objects() {
 /// A keep on `o` over a subject's run whose match bound no predicate is
 /// listed from the object's own index before the run's ends are read to
 /// tell whether `p` varies over it: no leaf of the predicate column is
-/// fetched. With no index nothing short of a pass is left, so the ends are
-/// read; `p` varies, and the pass keeps the rows.
+/// fetched. With no index, or with locating off, nothing short of a pass is
+/// left, so the ends are read; `p` varies, and the pass keeps the rows.
 #[tokio::test]
 async fn a_run_past_its_matched_prefix_is_listed_unread() {
     for index in IndexConfig::ALL {
@@ -206,7 +207,7 @@ async fn a_run_past_its_matched_prefix_is_listed_unread() {
         drop(rec);
         let file = store.debug_native_file().unwrap();
         let fetched = file.column_chunks("p").unwrap().fetched_chunks();
-        let read = usize::from(matches!(index, IndexConfig::NoIndex));
+        let read = usize::from(matches!(index, IndexConfig::NoIndex) || !locate_enabled());
         assert_eq!(fetched, read, "{tag}: predicate leaves");
         let rows = sorted_rows(&subject).await;
         let kept = brute_keep(&rows, QuadColumn::O, &keep);

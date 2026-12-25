@@ -394,7 +394,9 @@ class CodeChunks:
     `__next__` pulls one chunk with the GIL released and returns one
     zero-copy `U64Column` per name in `columns`, in that order. The end of
     the match, an error or a cancelled `CancelToken` (`Cancelled`) ends the
-    iteration; every later `__next__` raises ``StopIteration``."""
+    iteration; every later `__next__` raises ``StopIteration``. Chunks cut
+    off one read share its buffers, so a column held keeps them all:
+    ``U64Column(memoryview(col))`` copies one to keep it on its own."""
 
     def __iter__(self) -> "CodeChunks": ...
     def __next__(self) -> Tuple[U64Column, ...]: ...
@@ -596,8 +598,11 @@ class VortexRdfStore:
         `match_codes`; this call resolves the narrowed match. In memory each
         chunk is sliced or gathered when it is pulled; on file a scan reads a
         bounded window of splits ahead of the pulls. With a `cancel` token
-        this call and every pull race it (`CancelToken`). ``batch_rows=0``,
-        no column or an unknown name raises ``ValueError``."""
+        this call and every pull race it (`CancelToken`). Chunks cut off one
+        read share its buffers, so a column held keeps them all:
+        ``U64Column(memoryview(col))`` copies one to keep it on its own.
+        ``batch_rows=0``, no column or an unknown name raises
+        ``ValueError``."""
         ...
     def match_codes_many(
         self,

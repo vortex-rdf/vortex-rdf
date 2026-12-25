@@ -322,12 +322,16 @@ What the store reads from this structure:
 
 - the **zone-map tables** for pruning: a pushed-down filter is evaluated
   against every block's statistics first, and the surviving blocks' envelope
-  bounds the scan ([matching.md §7.2](matching.md#72-zone-map-pruning));
+  bounds the scan ([matching.md §7.2](matching.md#72-zone-map-pruning)). A
+  code column's zone map that vortex-rdf decodes itself, for located runs,
+  keeps and a file filter's every-row step, and whose zone has its minimum
+  above its maximum, as no writer leaves one, fails the read that needs it
+  with an `InvalidInput` error;
 - on a graph column, each block's **recorded graphs** for counts and zone
   checks, taken only as the store writes them: as many counts as graphs, the
   graphs strictly ascending, the counts summing to the block's rows. A block
   whose record is otherwise is read as recording none
-  ([`decode_states`](../core/src/zone_stats/zone_map.rs#L507));
+  ([`decode_states`](../core/src/zone_stats/zone_map.rs#L522));
 - the **chunk leaves** of the `u64` code and row-id columns as *chunk probes*
   ([`ColumnChunks`](../encoded-search/src/layout/mod.rs)): a leaf's segment is
   fetched and its array rebuilt in the wire encoding — not decompressed — and
@@ -628,7 +632,7 @@ keep:
 | the reader tree (the quad table's reader and one reader per component), the quad table's split ranges, its four code columns' exact bounds as the footer keeps them | the file's layout; the reader tree is replaced whenever the bound filter trees below are cleared |
 | per-column chunk-probe handles with the probes of the leaves they fetched, so a repeated location skips the layout walk and the leaf rebuilds | one handle per column; per fetched leaf, a probe over mapped bytes |
 | pruning envelopes per filter shape | 512 entries, cleared wholesale at the cap |
-| the zone maps of the columns located runs check and a file filter's every-row step reads (each zone's `max` and `min`; a string column's cut to 64 bytes, with the zone's null count, a column written as one constant mapped from its one segment) and, for a graph column (a reference child's `g` among them), each zone's recorded graphs with their rows (`vortexrdf.value_counts`, decoded once), read on first use | two `u64` per 8,192-row zone of each code column read, two bounds of up to 64 bytes and a null count per zone of a string column read; for a graph column, up to 16 `(code, rows)` pairs of 16 bytes per zone and a 16-byte slot per zone, about 270 bytes a zone at most |
+| the zone maps of the columns located runs check, a reference index's run checks its graph in, a keep's pass tests and a file filter's every-row step reads (each zone's `max` and `min`; a string column's cut to 64 bytes, with the zone's null count, a column written as one constant mapped from its one segment) and, for a graph column (a reference child's `g` among them), each zone's recorded graphs with their rows (`vortexrdf.value_counts`, decoded once), read on first use | two `u64` per 8,192-row zone of each code column read, two bounds of up to 64 bytes and a null count per zone of a string column read; for a graph column, up to 16 `(code, rows)` pairs of 16 bytes per zone and a 16-byte slot per zone, about 270 bytes a zone at most |
 | bound filter trees, one per filter shape, so Vortex's identity-keyed reader caches hit | 4,096 entries, cleared wholesale at the cap; a clear retires the reader tree, and the caches go with its readers once no view holds one |
 | the dictionary readers in the reader tree (vortex-layout's, one per dictionary layout a read reaches): each keeps its layout's values behind a `vortex.shared` wrapper, whose cache keeps their decoded copy once Vortex decodes the column, and, per filter expression evaluated on the column, that expression's result over the values | per dictionary layout, its values decoded, 8 bytes an entry and at most 65,535 entries a table, once Vortex has decoded the column (a probe read never does). It grows with the dictionary-encoded data the reads decode; nothing caps or reports it, and it goes with the reader tree |
 | the dictionary child's reader, the window leaf layouts, the dictionary's window bounds ([§5](#5-the-dictionary-child)) and its kind ranges | two terms per 65,536-term window and a handful of codes |

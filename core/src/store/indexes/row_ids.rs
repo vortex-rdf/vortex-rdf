@@ -187,7 +187,10 @@ pub(crate) enum SortPath {
 /// otherwise. Returns which. A located reference run's ids, which the file
 /// holds in row id order within one value, are taken as read
 /// ([`read_located_rids`](super::rid_reads::read_located_rids)), and left as
-/// they are where a listing of one value brings them here.
+/// they are where a listing of one value brings them here. Ids that repeat,
+/// as only a corrupt index lists them, come back ascending too: the bitmap
+/// sets one bit for an id however often it comes, and the slots its bits
+/// leave repeat the greatest id.
 pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
     observe!(RidsSorted(ids.len()));
     if ids.is_sorted() {
@@ -198,7 +201,7 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
         .fold((RowId::MAX, 0), |(lo, hi), &id| (lo.min(id), hi.max(id)));
     // The span less one, which no id range overflows.
     let reach = max - min;
-    if reach / BITMAP_BITS_PER_ID >= ids.len() as u64 {
+    if !bitmap_sorts(reach, ids.len()) {
         if ascending_runs_within(ids, merged_runs_max(ids.len())) {
             // A stable sort merges the runs long enough to find (see
             // `merged_runs_max`), a linear pass a level, in scratch of up to
@@ -224,7 +227,7 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
             word &= word - 1;
         }
     }
-    debug_assert_eq!(next, ids.len(), "row ids are unique");
+    ids[next..].fill(max);
     SortPath::Bitmap
 }
 
@@ -233,6 +236,13 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
 /// passes, where a comparison sort's `n log n` steps cost more from a few
 /// hundred ids up.
 const BITMAP_BITS_PER_ID: u64 = 64;
+
+/// Whether [`sort_unique_ids`] sorts `len` unique ids by a bitmap where the
+/// greatest lies `reach` past the least: under [`BITMAP_BITS_PER_ID`] bits
+/// of span an id.
+pub(crate) fn bitmap_sorts(reach: u64, len: usize) -> bool {
+    reach / BITMAP_BITS_PER_ID < len as u64
+}
 
 /// The most ascending runs in which [`sort_unique_ids`] merges `len` ids
 /// spread too wide for its bitmap: two at any count, and up to four from
@@ -312,6 +322,28 @@ mod tests {
             want.sort_unstable();
             let mut got = ids.clone();
             assert_eq!(sort_unique_ids(&mut got), path, "{ids:?}");
+            assert_eq!(got, want, "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_ids_come_back_ascending() {
+        // An id listed twice, as only a corrupt index lists one, leaves the
+        // bitmap fewer bits than ids: the slots past its ids repeat the
+        // greatest, so the ids still ascend.
+        let cases: [Vec<RowId>; 3] = [
+            vec![9, 2, 2],
+            vec![5, 3, 3, 4, 7, 6],
+            (0..64).rev().chain([10, 10]).collect(),
+        ];
+        for ids in cases {
+            let mut got = ids.clone();
+            assert_eq!(sort_unique_ids(&mut got), SortPath::Bitmap, "{ids:?}");
+            let mut want = ids.clone();
+            want.sort_unstable();
+            want.dedup();
+            let greatest = want[want.len() - 1];
+            want.resize(ids.len(), greatest);
             assert_eq!(got, want, "{ids:?}");
         }
     }

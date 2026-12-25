@@ -259,3 +259,34 @@ fn runs_window(runs: &[Range<u64>], rows: Range<u64>) -> Vec<Range<u64>> {
     }
     window
 }
+
+#[cfg(test)]
+mod tests {
+    use super::runs_window;
+
+    /// A window of runs taken one after another maps its positions to the
+    /// runs' rows: within one run, across a run's end into the next, over a
+    /// run of no rows, exactly one run, and every run. Catches a window
+    /// shifted by a run's start, cut short at a run's end, or carried past
+    /// its own end.
+    #[test]
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "a window is a list of runs, and a window inside one run holds just one"
+    )]
+    fn a_window_of_runs_takes_their_rows_one_after_another() {
+        let runs = [10..15, 20..22, 22..22, 30..40];
+        let cases = [
+            (0..1, vec![10..11]),
+            (1..4, vec![11..14]),
+            (3..6, vec![13..15, 20..21]),
+            (5..7, vec![20..22]),
+            (6..9, vec![21..22, 30..32]),
+            (16..17, vec![39..40]),
+            (0..17, vec![10..15, 20..22, 30..40]),
+        ];
+        for (rows, want) in cases {
+            assert_eq!(runs_window(&runs, rows.clone()), want, "rows {rows:?}");
+        }
+    }
+}

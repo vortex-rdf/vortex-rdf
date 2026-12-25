@@ -10,6 +10,7 @@
 
 use super::served_checks::{graph_view, served_stores};
 use super::*;
+use crate::store::query::located::locate_enabled;
 use crate::store::test_hooks::ForcedZones;
 use crate::{Keep, Probe, QuadColumn};
 
@@ -270,7 +271,8 @@ async fn subject_sets_read_no_row_of_the_run() {
 /// In memory as on file, a probe's keep its located run declines is the
 /// served view's lookup: a count of `(? link ? g1)` keeping o00000, o00001
 /// and o39984, spread over the whole run, searches the run and checks the
-/// graph at the three rows it finds.
+/// graph at the three rows it finds. With locating off no located run
+/// declines, and the lookup is the same.
 #[tokio::test]
 async fn probes_keep_served_runs_by_their_lookups() {
     let _zones = ForcedZones::set(true);
@@ -281,7 +283,7 @@ async fn probes_keep_served_runs_by_their_lookups() {
         assert_eq!(store.count_probe(&probe).await.unwrap(), 2, "{name}");
         assert_eq!(
             rec.count(&Event::LocatedKeepDeclined),
-            1,
+            usize::from(locate_enabled()),
             "{name}: declined"
         );
         assert_eq!(

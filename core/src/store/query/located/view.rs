@@ -12,7 +12,7 @@
 use vortex_buffer::Buffer;
 
 use super::locate_enabled;
-use super::plan::Tables;
+use super::plan::{Tables, sorted_table};
 use super::run::{LocatedRun, Rows, RunTable};
 use crate::error::Result;
 use crate::observe::observe;
@@ -35,9 +35,11 @@ impl VortexRdfStore {
             return None;
         }
         let positions = self.quads.selection.exact_run(self.quads.base_len())?;
-        // The quad table (`TABLES[0]`), read at the run's positions whether
-        // or not it is sorted: the run searches nothing.
-        let columns = Tables::of(self)?.sorted(0)?.clone();
+        // The quad table, read at the run's positions whether or not it is
+        // sorted: the run searches nothing.
+        let columns = Tables::of(self)?
+            .sorted(sorted_table(StoreTable::Quads)?)?
+            .clone();
         let table = RunTable::Sorted {
             columns,
             table: StoreTable::Quads,

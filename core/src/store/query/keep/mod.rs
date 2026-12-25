@@ -125,6 +125,9 @@ impl VortexRdfStore {
     /// clones, as does a window's or count's pass that keeps fewer rows than
     /// it reaches for. Until then [`view_statistics`](Self::view_statistics)
     /// bounds the rows by those before the keeps, with `pending_filter` set.
+    /// An error of a run of the waiting keeps, such as a file's I/O error,
+    /// comes back from the read that ran it, not from `keep`, and nothing of
+    /// that run is kept: the next read runs the keeps again.
     /// In memory a keep on a column no probe of the serving component reads
     /// runs when called, the keeps waiting before it with it. A set of at
     /// least 128 codes kept of a served view's whole run, with no keep
@@ -226,6 +229,7 @@ impl VortexRdfStore {
     /// [`keep_many`]: Self::keep_many
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
         self.ensure_code_view("keep")?;
+        let keep = &*keep.ascending();
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
@@ -371,7 +375,7 @@ impl VortexRdfStore {
     /// are planned again with a keep this runs before them
     /// ([`keep`](Self::keep)). The keeps only a pass answers wait together,
     /// and a window or capped count of the view tests them all in one pass
-    /// that stops at its last row.
+    /// that stops at its last row, or at its cap.
     pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
         if keeps.is_empty() {
             return Ok(self.clone());
@@ -577,20 +581,26 @@ impl VortexRdfStore {
     }
 }
 
-/// `keeps` in column order: the subject's first, then the predicate's, the
+/// `keeps` in column order, each with its codes ascending and unique
+/// ([`Keep::ascending`]): the subject's first, then the predicate's, the
 /// object's and the graph's, the keeps of one column in the order given.
 /// The order [`keep_many`](VortexRdfStore::keep_many) and a probe's reads
 /// run a list of keeps in, whatever its order, so every order of a list
 /// keeping each column once takes one path: the subject's keep first, which
 /// a served view or a by-reference run may locate in the base only while no
-/// keep waits before it. Borrowed where `keeps` are in that order already.
+/// keep waits before it. Borrowed where `keeps` are so already.
 pub(in crate::store::query) fn in_column_order(
     keeps: &[(QuadColumn, Keep)],
 ) -> Cow<'_, [(QuadColumn, Keep)]> {
-    if keeps.is_sorted_by_key(|(column, _)| column.index()) {
+    if keeps.is_sorted_by_key(|(column, _)| column.index())
+        && keeps.iter().all(|(_, keep)| keep.is_ascending())
+    {
         return Cow::Borrowed(keeps);
     }
-    let mut ordered = keeps.to_vec();
+    let mut ordered: Vec<_> = keeps
+        .iter()
+        .map(|(column, keep)| (*column, keep.ascending().into_owned()))
+        .collect();
     ordered.sort_by_key(|(column, _)| column.index());
     Cow::Owned(ordered)
 }

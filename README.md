@@ -106,6 +106,10 @@ vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows
 vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows" --count                # how many match
 # --layout: default | typed-object | dictionary    --indexes (repeatable): secondary-by-copy | secondary-by-reference
 
+# A build allocates within VORTEX_RDF_BUILD_MEMORY (1 GiB by default); the CLI's allocator,
+# mimalloc, holds freed memory a while, which MIMALLOC_PURGE_DELAY=0 returns at once:
+VORTEX_RDF_BUILD_MEMORY=512M MIMALLOC_PURGE_DELAY=0 vortex-rdf-cli serialize -i data.ttl -o data.vortex
+
 # Any command takes RUST_LOG for detailed debug logs timing the path used to resolve
 # a pattern (an index, a binary search, a mask scan):
 RUST_LOG=vortex_rdf_core=debug vortex-rdf-cli match -i data.vortex --predicate "http://xmlns.com/foaf/0.1/knows"

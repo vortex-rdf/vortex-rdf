@@ -502,3 +502,338 @@ async fn two_checks_decline_as_one_does() {
         assert_eq!(got, general_rows(store, &probe).await, "{residency}");
     }
 }
+
+/// A copy index's gap run decides its positional check on `s` by its
+/// child's subject zones, in memory as on file: over a quad table not
+/// sorted by subject, `(s1 p ? ?)` is `p`'s run in `index:posg`, sorted by
+/// object, one object a row, three zones long: the first zone all `s1`'s,
+/// taken unread; the second of subjects past `s1`, skipped unread; the
+/// third alternating `s1` and `s2`, tested. The run counts the general
+/// match's 12,288 rows testing the third zone's 8,192 rows, against its
+/// every row with zones off. Catches an in-memory copy child kept without
+/// its `s` zone map, whose check tests every row.
+#[tokio::test]
+async fn a_copy_gap_runs_subject_check_is_decided_by_its_zones() {
+    use crate::store::test_hooks::ForcedZones;
+    use crate::zone_stats::zone_map::ZONE_ROWS;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads: Vec<Quad> = (0..3 * ZONE_ROWS)
+        .map(|i| {
+            let subject = match i / ZONE_ROWS {
+                0 => 1,
+                1 => 3 + i % 7,
+                _ => 1 + i % 2,
+            };
+            make_quad(
+                &format!("http://example.org/s{subject}"),
+                "http://example.org/p",
+                &format!("o{i:05}"),
+                numbered_graph(1),
+            )
+        })
+        .collect();
+    let (_dir, path) = write_unsorted_store(&quads, 0, Some(IndexType::SecondaryByCopy)).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    let tested = |rec: &Recorder| {
+        rec.rows(|e| match e {
+            Event::CheckRead(rows) | Event::ZoneCounted(rows) | Event::ZoneRecorded(rows) => {
+                Some(*rows)
+            }
+            _ => None,
+        })
+    };
+    for (residency, store) in &stores {
+        let s1 = code_of(store, "<http://example.org/s1>").await;
+        let p = code_of(store, "<http://example.org/p>").await;
+        let probe = Probe::from(CodePattern::new(Some(s1), Some(p), None, None));
+        let want = general_rows(store, &probe).await;
+        assert_eq!(want.len(), 12_288, "{residency}: s1's rows");
+        for (zones, rows) in [(false, 3 * ZONE_ROWS as u64), (true, ZONE_ROWS as u64)] {
+            let what = format!("{residency}, zones {zones}");
+            let _zones = ForcedZones::set(zones);
+            let rec = Recorder::start();
+            let count = store.count_probe(&probe).await.unwrap();
+            assert_eq!(count, 12_288, "{what}: the count");
+            assert_eq!(rec.count(&Event::ProbeLocated), 1, "{what}: located");
+            assert_eq!(tested(&rec), rows, "{what}: rows tested");
+            drop(rec);
+            let got: BTreeSet<_> = probe_rows(store, &probe).await.into_iter().collect();
+            assert_eq!(got, want, "{what}: the rows");
+        }
+    }
+}
+
+/// `(? ? "o" g1)`'s run in `index:ospg`, a gap run sorted by subject:
+/// 20,000 subjects `<s{i:05}>` of one row each, `<p> "o"` in `g1` or `g2`
+/// by turns of 200 rows; beside them, sorted among the run's subjects,
+/// `<s04999m>` and `<s14999s>`, which hold only `"x"`, and `<s04999r>` and
+/// `<s14999r>`, ten rows of `"o"` each under `<p0>` to `<p9>`, in `g1` and
+/// `g2` by turns: 20,020 rows.
+fn subject_gap_quads() -> Vec<Quad> {
+    let quad = |subject: &str, predicate: &str, object: &str, graph: usize| {
+        make_quad(
+            &format!("http://example.org/s{subject}"),
+            &format!("http://example.org/{predicate}"),
+            object,
+            numbered_graph(graph),
+        )
+    };
+    let mut quads: Vec<Quad> = (0..20_000)
+        .map(|i| quad(&format!("{i:05}"), "p", "o", 1 + (i / 200) % 2))
+        .collect();
+    for subject in ["04999m", "14999s"] {
+        quads.push(quad(subject, "p", "x", 1));
+    }
+    for subject in ["04999r", "14999r"] {
+        quads.extend((0..10).map(|p| quad(subject, &format!("p{p}"), "o", 1 + p % 2)));
+    }
+    quads
+}
+
+/// `(? ? "o" g1)` of `store` kept to the subjects `<s{name}>`, `names`.
+async fn subject_gap_probe(store: &VortexRdfStore, names: &[String]) -> Probe {
+    let o = code_of(store, "\"o\"").await;
+    let g1 = code_of(store, "<http://example.org/g1>").await;
+    let mut kept = Vec::new();
+    for name in names {
+        kept.push(code_of(store, &format!("<http://example.org/s{name}>")).await);
+    }
+    Probe::from(CodePattern::new(None, None, Some(o), Some(g1)))
+        .keep(QuadColumn::S, Keep::set(kept))
+}
+
+/// The quads of `quads` with object `"o"`, in `g1`, whose subject is one
+/// of `<s{name}>`, `names`: the rows [`subject_gap_probe`] keeps.
+fn subject_gap_rows(quads: &[Quad], names: &[String]) -> usize {
+    let subjects: BTreeSet<String> = names
+        .iter()
+        .map(|name| format!("<http://example.org/s{name}>"))
+        .collect();
+    quads
+        .iter()
+        .filter(|quad| {
+            quad.object == plain_literal("o")
+                && quad.graph_name == numbered_graph(1)
+                && subjects.contains(&quad.subject.to_string())
+        })
+        .count()
+}
+
+/// The gap-run questions `rec`'s reads asked, in order: whether the
+/// general match looks a set up for less than the run's test of it.
+fn gap_questions(rec: &Recorder) -> Vec<crate::store::query::planner::Question> {
+    use crate::store::query::planner::Question;
+
+    rec.picked(|event| match event {
+        Event::Planned {
+            question: question @ (Question::CopyGapDecline { .. } | Question::RunDecline { .. }),
+            ..
+        } => Some(*question),
+        _ => None,
+    })
+}
+
+/// Off `index:posg`'s object runs, a gap run takes the rows the general
+/// match's searches of a set on the slot it sorts find from the set's end
+/// codes: the fewer rows either holds, a code. A set whose end codes hold
+/// no row of the run finds none, so only that match's 2,048 rows and 64 a
+/// code weigh against the run's test. Over [`subject_gap_quads`]' run, a
+/// set of 100 subjects, 98 of them one row each spread over `<s05000>` to
+/// `<s14999>`, spans 10,020 rows whatever its ends: ends that hold no row
+/// (`<s04999m>`, `<s14999s>`) decline it (8,448 rows against 10,020), as one
+/// end holding none beside one holding ten does, and ends holding ten rows
+/// each (`<s04999r>`, `<s14999r>`) keep it on the run (1,000 rows found,
+/// 11,448), which tests the 10,020 rows. Every read keeps the rows the set
+/// admits.
+#[tokio::test]
+async fn a_set_whose_end_codes_hold_no_row_finds_none() {
+    use crate::store::query::planner::Question;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads = subject_gap_quads();
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    let middle = (0..98).map(|k| format!("{:05}", 5_000 + k * 102));
+    for (first, last, found, tested) in [
+        ("04999m", "14999s", 0, None),
+        ("04999m", "14999r", 0, None),
+        ("04999r", "14999r", 1_000, Some(10_020)),
+    ] {
+        let names: Vec<String> = std::iter::once(first.to_string())
+            .chain(middle.clone())
+            .chain(std::iter::once(last.to_string()))
+            .collect();
+        let want = subject_gap_rows(&quads, &names);
+        for (residency, store) in &stores {
+            let what = format!("{residency}: ends {first} and {last}");
+            let probe = subject_gap_probe(store, &names).await;
+            assert_located_or_declined(store, &probe, tested.is_some(), &what).await;
+            let rec = Recorder::start();
+            assert_eq!(
+                store.count_probe(&probe).await.unwrap(),
+                want,
+                "{what}: count"
+            );
+            let question = Question::CopyGapDecline {
+                codes: 100,
+                found,
+                view_rows: 20_020,
+                rows: 10_020,
+            };
+            assert_eq!(gap_questions(&rec), [question], "{what}: the question");
+            assert_eq!(
+                tested_rows(&rec),
+                Vec::from_iter(tested),
+                "{what}: the rows tested"
+            );
+        }
+    }
+}
+
+/// A set of subjects on a gap run sorted by subject is searched there, as a
+/// set on the slot any gap run sorts is: the run weighs the general match's
+/// searches of it and its checks of the rows they find
+/// ([`Question::CopyGapDecline`](crate::store::query::planner::Question::CopyGapDecline)),
+/// never the location of each subject in the base against the rows the
+/// run's statistics leave it to read, as on a run sorted by another slot.
+/// Over [`subject_gap_quads`]' run, `(? ? "o" g1)` declines its first and
+/// last subjects, which span its 20,020 rows (2,182 rows of searches and
+/// checks), without asking its statistics; tests 50 of 100 consecutive
+/// subjects in `g1` on the 99 rows they span (5,398 against them); and
+/// searches all 100 as the range they fill, testing no row and asking
+/// nothing. Every read keeps the rows the set admits.
+#[tokio::test]
+async fn a_subject_sorted_gap_run_searches_its_subjects() {
+    use crate::store::query::planner::Question;
+
+    if !locate_enabled() {
+        return;
+    }
+    let quads = subject_gap_quads();
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    let question = |codes, rows| Question::CopyGapDecline {
+        codes,
+        found: codes as u64,
+        view_rows: 20_020,
+        rows,
+    };
+    let cases: [(Vec<usize>, Option<Question>, Option<u64>); 3] = [
+        (vec![0, 19_999], Some(question(2, 20_020)), None),
+        (
+            (5_200..5_300).step_by(2).collect(),
+            Some(question(50, 99)),
+            Some(99),
+        ),
+        ((5_200..5_300).collect(), None, Some(0)),
+    ];
+    for (subjects, asked, tested) in cases {
+        let names: Vec<String> = subjects.iter().map(|s| format!("{s:05}")).collect();
+        let want = subject_gap_rows(&quads, &names);
+        for (residency, store) in &stores {
+            let what = format!("{residency}: {} subjects", names.len());
+            let probe = subject_gap_probe(store, &names).await;
+            assert_located_or_declined(store, &probe, tested.is_some(), &what).await;
+            let rec = Recorder::start();
+            assert_eq!(
+                store.count_probe(&probe).await.unwrap(),
+                want,
+                "{what}: count"
+            );
+            assert_eq!(
+                gap_questions(&rec),
+                Vec::from_iter(asked),
+                "{what}: the question"
+            );
+            let rows = tested.filter(|&rows| rows > 0);
+            assert_eq!(
+                tested_rows(&rec),
+                Vec::from_iter(rows),
+                "{what}: the rows tested"
+            );
+            if tested.is_none() {
+                assert_eq!(rec.count(&Event::StatisticsAsked), 0, "{what}: statistics");
+            }
+        }
+    }
+}
+
+/// A set and a range on the one slot a gap run sorts keep the rows both
+/// admit, in either order: the run searches each, narrowed to the set's
+/// span and to the range's rows, and weighs the set alone against the rows
+/// left. Over [`gap_quads`]' 20,000 quads, each of 200 objects holding 100
+/// rows in graphs `g1` and `g2` by turns, `(? p ? g1)` kept to the objects
+/// `o00050` to `o00149` and to a set spread over all 200 weighs the set
+/// against the range's 10,000 rows: 10 objects decline it (1,000 rows
+/// found, 5,688 rows of searches and checks), 35 stay on the run (3,500,
+/// 14,788), which tests the 10,000 rows. Every read keeps the rows of the
+/// set's objects in the range.
+#[tokio::test]
+async fn a_set_and_a_range_on_a_gap_runs_slot_keep_what_both_admit() {
+    use crate::store::query::planner::Question;
+
+    if !locate_enabled() {
+        return;
+    }
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let quads = gap_quads(20_000, 200, |i| 1 + (i / 200) % 2);
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let (lo, hi) = (
+            code_of(store, "\"o00050\"").await,
+            code_of(store, "\"o00150\"").await,
+        );
+        for (count, found, tested) in [(10, 1_000, None), (35, 3_500, Some(10_000))] {
+            let objects = spread(count, 200);
+            // Each object in the range holds 50 rows in `g1`.
+            let want = 50 * objects.iter().filter(|o| (50..150).contains(*o)).count();
+            let set = gap_probe(store, objects).await;
+            let range = (QuadColumn::O, Keep::range(lo..hi));
+            let set_keep = set.keeps[0].clone();
+            let pattern = set.code_pattern().expect("a probe of codes");
+            let mut rows = None;
+            for (order, keeps) in [
+                ("set first", [set_keep.clone(), range.clone()]),
+                ("range first", [range.clone(), set_keep.clone()]),
+            ] {
+                let what = format!("{residency}: {count} objects, {order}");
+                let probe = keeps
+                    .into_iter()
+                    .fold(Probe::from(pattern), |probe, (column, keep)| {
+                        probe.keep(column, keep)
+                    });
+                assert_located_or_declined(store, &probe, tested.is_some(), &what).await;
+                let rec = Recorder::start();
+                let got = probe_rows(store, &probe).await;
+                assert_eq!(got.len(), want, "{what}: rows");
+                let question = Question::CopyGapDecline {
+                    codes: count,
+                    found,
+                    view_rows: 20_000,
+                    rows: 10_000,
+                };
+                assert_eq!(gap_questions(&rec), [question], "{what}: the question");
+                assert_eq!(
+                    tested_rows(&rec),
+                    Vec::from_iter(tested),
+                    "{what}: the rows tested"
+                );
+                match &rows {
+                    None => rows = Some(got),
+                    Some(rows) => assert_eq!(&got, rows, "{what}: the rows of either order"),
+                }
+            }
+        }
+    }
+}
