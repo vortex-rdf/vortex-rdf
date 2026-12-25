@@ -121,7 +121,7 @@ pub(crate) const ONE_MEG: u64 = 1 << 20;
 /// answers from one word. The reader still probes delta, for files written
 /// elsewhere. The pinned core edition already leaves delta out; the exclusion
 /// keeps it out under one that admits it.
-fn store_compressor() -> vortex_btrblocks::BtrBlocksCompressorBuilder {
+pub(crate) fn store_compressor() -> vortex_btrblocks::BtrBlocksCompressorBuilder {
     use vortex_btrblocks::schemes::integer::DeltaScheme;
     use vortex_btrblocks::{BtrBlocksCompressorBuilder, SchemeExt as _};
 

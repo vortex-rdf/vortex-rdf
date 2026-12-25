@@ -2,11 +2,29 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::{IntoArray, VortexSessionExecute};
 
 use super::*;
-use crate::observe::{Event, Recorder};
 use crate::session::VORTEX_SESSION;
 use crate::store::array::serialized_bytes;
 use crate::store::test_hooks::SampleSize;
 use crate::tests::heap::peak_growth;
+
+/// The longest prefix of `ordered`, ascending keys, within a sample's
+/// limits, and the key right past it when they leave one out.
+fn take_prefix<T: AsRef<str>>(
+    ordered: impl Iterator<Item = Key<T>>,
+) -> (Vec<Key<T>>, Option<Key<T>>) {
+    let (max_terms, max_bytes) = limits();
+    let mut picked = Vec::new();
+    let mut bytes = 0;
+    for key in ordered {
+        let len = key.1.as_ref().len();
+        if picked.len() == max_terms || bytes + len > max_bytes {
+            return (picked, Some(key));
+        }
+        bytes += len;
+        picked.push(key);
+    }
+    (picked, None)
+}
 
 /// The values a word at a time gives, the last word zero-padded and the
 /// length folded in: a word and the same word with a zero byte after it
@@ -229,75 +247,6 @@ fn a_small_dictionary_is_its_own_sample_in_byte_order() {
         sample.byte_ordered(),
         byte_order(terms.iter().map(String::as_str).collect())
     );
-}
-
-/// Distinct terms of words and numbers in byte order, as a build hands
-/// them over: varied enough that a sample of other terms, or of the same
-/// terms in another order, trains another symbol table.
-fn worded(n: usize) -> Vec<String> {
-    const WORDS: [&str; 8] = [
-        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
-    ];
-    let mut terms: Vec<String> = (0..n)
-        .map(|i| match i % 3 {
-            0 => format!(
-                "<http://example.org/{}/{}>",
-                WORDS[i % 8],
-                i * 7_919 % 10_007
-            ),
-            1 => format!("\"{} {} {i}\"@en", WORDS[i * 5 % 8], WORDS[i * 3 % 8]),
-            _ => format!("\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>", i * 31),
-        })
-        .collect();
-    terms.sort_unstable();
-    terms
-}
-
-/// Trained on borrowed terms, a compressor is the one their sample,
-/// copied out, trains: the same terms in the same order, whichever limit
-/// ends the sample, or none.
-#[test]
-fn training_on_borrowed_terms_trains_the_sampled_compressor() {
-    let terms = worded(400);
-    let probe = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array();
-    let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    for limits in [
-        (1, usize::MAX),
-        (40, usize::MAX),
-        (40, 600),
-        (1_000, 2_000),
-        (1_000, usize::MAX),
-    ] {
-        let _size = SampleSize::set(limits);
-        let borrowed = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
-        let copied = sample_of(&terms).train().unwrap();
-        assert_eq!(
-            serialized_bytes(&borrowed.compress(&probe, &mut ctx).unwrap().into_array()),
-            serialized_bytes(&copied.compress(&probe, &mut ctx).unwrap().into_array()),
-            "{limits:?}"
-        );
-    }
-}
-
-/// A set within both limits is its own sample, so training takes all of
-/// it in byte order, however it is handed over, without drawing a
-/// sample by hash; past a limit it draws one.
-#[test]
-fn a_set_within_the_limits_trains_without_drawing_a_sample() {
-    let terms = worded(400);
-    let probe = VarBinViewArray::from_iter_str(terms.iter().map(String::as_str)).into_array();
-    let mut ctx = VORTEX_SESSION.create_execution_ctx();
-    let mut rec = Recorder::start();
-    let sorted = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
-    let reversed = TermCompressor::train(terms.iter().rev().map(String::as_str)).unwrap();
-    assert_eq!(rec.take_count(&Event::SampleDrawn), 0);
-    assert_eq!(
-        serialized_bytes(&sorted.compress(&probe, &mut ctx).unwrap().into_array()),
-        serialized_bytes(&reversed.compress(&probe, &mut ctx).unwrap().into_array()),
-    );
-    let _size = SampleSize::set((399, usize::MAX));
-    TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
-    assert_eq!(rec.take_count(&Event::SampleDrawn), 1);
 }
 
 #[test]

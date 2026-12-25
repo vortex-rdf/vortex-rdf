@@ -23,6 +23,7 @@ pub(crate) mod file_backed;
 mod handles;
 pub(crate) mod ingest;
 pub mod predicates;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod sample;
 mod sharing;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
