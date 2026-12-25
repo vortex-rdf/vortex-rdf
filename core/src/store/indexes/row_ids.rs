@@ -187,7 +187,10 @@ pub(crate) enum SortPath {
 /// otherwise. Returns which. A located reference run's ids, which the file
 /// holds in row id order within one value, are taken as read
 /// ([`read_located_rids`](super::rid_reads::read_located_rids)), and left as
-/// they are where a listing of one value brings them here.
+/// they are where a listing of one value brings them here. Ids that repeat,
+/// as only a corrupt index lists them, come back ascending too: the bitmap
+/// sets one bit for an id however often it comes, and the slots its bits
+/// leave repeat the greatest id.
 pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
     observe!(RidsSorted(ids.len()));
     if ids.is_sorted() {
@@ -224,7 +227,7 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
             word &= word - 1;
         }
     }
-    debug_assert_eq!(next, ids.len(), "row ids are unique");
+    ids[next..].fill(max);
     SortPath::Bitmap
 }
 
@@ -312,6 +315,28 @@ mod tests {
             want.sort_unstable();
             let mut got = ids.clone();
             assert_eq!(sort_unique_ids(&mut got), path, "{ids:?}");
+            assert_eq!(got, want, "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_ids_come_back_ascending() {
+        // An id listed twice, as only a corrupt index lists one, leaves the
+        // bitmap fewer bits than ids: the slots past its ids repeat the
+        // greatest, so the ids still ascend.
+        let cases: [Vec<RowId>; 3] = [
+            vec![9, 2, 2],
+            vec![5, 3, 3, 4, 7, 6],
+            (0..64).rev().chain([10, 10]).collect(),
+        ];
+        for ids in cases {
+            let mut got = ids.clone();
+            assert_eq!(sort_unique_ids(&mut got), SortPath::Bitmap, "{ids:?}");
+            let mut want = ids.clone();
+            want.sort_unstable();
+            want.dedup();
+            let greatest = want[want.len() - 1];
+            want.resize(ids.len(), greatest);
             assert_eq!(got, want, "{ids:?}");
         }
     }
