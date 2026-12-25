@@ -367,7 +367,11 @@ The column is FSST-compressed **at the source**, in independent windows of
 each an FSST array that carries its own symbol table, trained on the
 window's terms ([serialization.md §7](serialization.md#7-columns-per-layout)).
 A reader decodes every window with the table it carries, so windows that
-share one table read the same way. The child is written
+share one table read the same way. A window's term lengths, the FSST
+array's lengths child, are bit-packed at the width of its longest term
+(one FastLanes node, no patches) rather than kept as 32-bit integers; this
+crate's reads find each term through its codes and never read them. The
+child is written
 through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L444)):
 a Struct over a Zoned layout whose data is a Chunked layout of Flat leaves,
 **one leaf per window, written verbatim** — no sampling, no re-encoding. The

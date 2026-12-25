@@ -292,7 +292,7 @@ is sorted here, its ids replaced by their ranks
 ([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), so its
 sort compares integers where a spilled run's compares terms. Under the
 Dictionary layout the ranked terms stream into the term dictionary's windows
-([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L70)), a
+([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L66)), a
 rank's code its position, each term copied into its window and freed as the
 windows fill, so the terms are never held twice; the string layouts keep the
 sorted terms to spell the ranks back from. From here on a rank is a `u64` in memory, and the freeze fixes how many
@@ -627,11 +627,12 @@ FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary
 in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
 (65,536) terms, each window a self-contained FSST array
-([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L134)):
+([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L127)):
 its symbol table is trained on its own terms, sorted neighbours that share
 more of their substrings with each other than with the column at large, and
-its terms' lengths are packed by the compressor the store's other columns
-are written with. A window depends on its terms alone, so the dictionary's
+its terms' lengths are bit-packed at the width of its longest term: one
+node, as a read that rebuilds the window from the file decodes every node of
+it. A window depends on its terms alone, so the dictionary's
 bytes do not depend on how a build splits its terms into batches, nor on its
 budget.
 

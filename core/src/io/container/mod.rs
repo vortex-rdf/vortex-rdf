@@ -82,7 +82,7 @@ pub(crate) use layout::{
 pub(crate) use sources::default_child_strategy;
 pub(crate) use sources::{
     BufferedComponentSource, NativeComponentSource, NativeComponentWrite, child_strategy,
-    dict_child_strategy, store_compressor,
+    dict_child_strategy,
 };
 #[cfg(test)]
 pub(crate) use sources::{ONE_MEG, child_strategy_with, id_fields};

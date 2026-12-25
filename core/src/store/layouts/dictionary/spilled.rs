@@ -262,7 +262,9 @@ mod tests {
 
     use super::*;
     use crate::store::array::{StrColReader, serialized_bytes};
-    use crate::store::layouts::dictionary::windows::tests::{built, sorted_terms};
+    use crate::store::layouts::dictionary::windows::tests::{
+        built, sorted_terms, terms_in_runs_of_one_length, terms_with_rare_long_ones,
+    };
     use crate::store::test_hooks::CodeBase;
 
     /// `terms` built into a resident dictionary and a spilled one, windows
@@ -300,53 +302,24 @@ mod tests {
         assert_eq!(spilled.uniform_window(), resident.uniform_window());
     }
 
-    /// Terms in twelve runs of uneven size that share a length, the lengths
-    /// uneven too, so the window's lengths pack as run ends that are no
-    /// arithmetic sequence.
-    fn terms_in_runs_of_one_length() -> Vec<String> {
-        const RUNS: [(usize, usize); 12] = [
-            (3, 4),
-            (9, 1),
-            (5, 7),
-            (12, 2),
-            (7, 9),
-            (4, 3),
-            (10, 6),
-            (6, 12),
-            (8, 5),
-            (11, 8),
-            (5, 11),
-            (9, 10),
-        ];
-        RUNS.iter()
-            .zip(b'a'..)
-            .flat_map(|(&(run, width), letter)| {
-                let letter = char::from(letter);
-                (0..run).map(move |j| format!("<http://x/{letter}{j:0>width$}>"))
-            })
-            .collect()
-    }
-
+    /// Whatever its terms' lengths, in runs, of one length or of one length
+    /// but for a few, a spilled window writes what a held one writes.
     #[tokio::test]
-    async fn a_spilled_window_whose_lengths_pack_as_run_ends_writes_what_a_held_one_writes() {
-        use vortex_fsst::{FSST, FSSTArraySlotsExt as _};
-        let terms = terms_in_runs_of_one_length();
-        let (resident, spilled) = both(&terms, terms.len());
-        let held = resident
-            .term_chunks()
-            .remove(0)
-            .try_downcast::<FSST>()
-            .unwrap();
-        assert_eq!(
-            held.uncompressed_lengths().encoding_id().to_string(),
-            "vortex.runend"
-        );
-        let (from_resident, from_spilled) =
-            (resident.to_write().unwrap(), spilled.to_write().unwrap());
-        assert_eq!(
-            chunks_of(&from_spilled).await,
-            chunks_of(&from_resident).await
-        );
+    async fn a_spilled_window_writes_what_a_held_one_writes_whatever_its_lengths() {
+        let one_length = (0..4_096).map(|i| format!("<urn:{i:08}>")).collect();
+        for terms in [
+            terms_in_runs_of_one_length(),
+            one_length,
+            terms_with_rare_long_ones(),
+        ] {
+            let (resident, spilled) = both(&terms, terms.len());
+            let (from_resident, from_spilled) =
+                (resident.to_write().unwrap(), spilled.to_write().unwrap());
+            assert_eq!(
+                chunks_of(&from_spilled).await,
+                chunks_of(&from_resident).await
+            );
+        }
     }
 
     #[test]

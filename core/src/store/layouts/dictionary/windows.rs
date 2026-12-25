@@ -9,22 +9,18 @@
 //!
 //! [`TermDictionary`]: super::TermDictionary
 
-use vortex_array::arrays::VarBinViewArray;
+use vortex::encodings::fastlanes::{BitPackedArray, BitPackedData};
+use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::memory::BufferAllocatorRef;
-use vortex_array::serde::{SerializeOptions, SerializedArray};
-use vortex_array::{ArrayContext, ArrayRef, IntoArray, VortexSessionExecute};
-use vortex_btrblocks::BtrBlocksCompressor;
-use vortex_buffer::ByteBuffer;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_fsst::{
     FSST, FSSTArray, FSSTArrayExt as _, FSSTArraySlotsExt as _, fsst_compress,
     fsst_train_compressor,
 };
-use vortex_session::registry::ReadContext;
 
 use crate::error::Result;
-use crate::io::container::store_compressor;
 use crate::session::VORTEX_SESSION;
 
 /// Where a [`WindowBuilder`] puts each window it compressed, in order.
@@ -68,8 +64,6 @@ pub(crate) struct Windows {
 /// compressor reads ([`TermColumn`]); a dictionary of one window compresses
 /// whole.
 pub(crate) struct WindowBuilder<S> {
-    /// What packs each window's term lengths: the store's compressor.
-    lengths: BtrBlocksCompressor,
     window: usize,
     sink: S,
     /// The filling window's terms.
@@ -81,7 +75,6 @@ pub(crate) struct WindowBuilder<S> {
 impl<S: WindowSink> WindowBuilder<S> {
     pub(crate) fn new(window: usize, sink: S) -> Self {
         Self {
-            lengths: store_compressor().build(),
             window,
             sink,
             terms: TermColumn::new(),
@@ -107,7 +100,7 @@ impl<S: WindowSink> WindowBuilder<S> {
     fn compress_window(&mut self) -> Result<()> {
         let terms = std::mem::replace(&mut self.terms, TermColumn::new());
         self.lens.push(terms.len());
-        let window = compress_window(terms, &self.lengths)?;
+        let window = compress_window(terms)?;
         self.sink.put(window)
     }
 
@@ -127,18 +120,18 @@ impl<S: WindowSink> WindowBuilder<S> {
 /// One window's `terms`, FSST-compressed with a symbol table trained on them
 /// alone, so a window of IRIs and a window of literals each get symbols
 /// fitted to their own terms; and beside the codes, the terms' byte lengths
-/// packed by `lengths` and [read back](read_back). The store reads a
-/// window's terms through its codes and their offsets, never its lengths, so
-/// the lengths need not stay one 32-bit integer a term. The window's column
-/// is freed before its lengths are packed.
-fn compress_window(terms: TermColumn, lengths: &BtrBlocksCompressor) -> Result<FSSTArray> {
+/// [bit-packed](bit_packed). The store reads a window's terms through its
+/// codes and their offsets, never its lengths, so the lengths need not stay
+/// one 32-bit integer a term. The window's column is freed before its
+/// lengths are packed.
+fn compress_window(terms: TermColumn) -> Result<FSSTArray> {
     let mut ctx = VORTEX_SESSION.create_execution_ctx();
     let fsst = {
         let column = terms.into_array();
         let table = fsst_train_compressor(&column, &mut ctx)?;
         fsst_compress(&column, &table, &mut ctx)?
     };
-    let packed = read_back(lengths.compress(fsst.uncompressed_lengths(), &mut ctx)?)?;
+    let packed = bit_packed(fsst.uncompressed_lengths(), &mut ctx)?.into_array();
     Ok(FSST::try_new_with_symbol_table(
         fsst.dtype().clone(),
         fsst.symbol_table(),
@@ -148,25 +141,21 @@ fn compress_window(terms: TermColumn, lengths: &BtrBlocksCompressor) -> Result<F
     )?)
 }
 
-/// `array` as a read of its serialized bytes gives it back. A read can know
-/// more than the compressor told: rebuilding a run-end array, a debug build
-/// checks that the ends are sorted and keeps the answer among their
-/// statistics. A spilled window is read back before it is written, so
-/// lengths packed but never read back would leave a held window writing
-/// fewer statistics, and other bytes, than the same window spilled.
-fn read_back(array: ArrayRef) -> Result<ArrayRef> {
-    let ctx = ArrayContext::empty();
-    let options = SerializeOptions {
-        offset: 0,
-        include_padding: true,
-    };
-    let mut bytes = Vec::new();
-    for buffer in array.serialize(&ctx, &VORTEX_SESSION, &options)? {
-        bytes.extend_from_slice(buffer.as_slice());
-    }
-    let serialized = SerializedArray::try_from(ByteBuffer::from(bytes))?;
-    let read_ctx = ReadContext::new(ctx.to_ids());
-    Ok(serialized.decode(array.dtype(), array.len(), &read_ctx, &VORTEX_SESSION)?)
+/// A window's term `lengths`, bit-packed at the width of the longest (one
+/// bit at least), so that no length is a patch: one node, which a read that
+/// rebuilds the window from the file decodes beside the codes it reads.
+/// Encodings that find the lengths' runs, a constant or a dictionary pack
+/// some windows smaller, but as a tree of nodes, each decoded by every such
+/// read.
+fn bit_packed(lengths: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<BitPackedArray> {
+    let longest = (lengths.clone().execute::<PrimitiveArray>(ctx)?)
+        .as_slice::<i32>()
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let width = (i32::BITS - longest.leading_zeros()).max(1);
+    Ok(BitPackedData::encode(lengths, width as u8, ctx)?)
 }
 
 /// Terms gathered to compress together, a dictionary window or a block of a
@@ -210,7 +199,7 @@ pub(crate) mod tests {
     use vortex_array::arrays::PrimitiveArray;
 
     use super::*;
-    use crate::store::array::serialized_bytes;
+    use crate::store::array::{StrColReader, serialized_bytes};
     use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
     use crate::store::layouts::dictionary::term_dict::lower_bound_by;
     use crate::tests::heap::peak_growth;
@@ -253,19 +242,33 @@ pub(crate) mod tests {
     /// length.
     fn assert_compressed_alone(window: &FSSTArray, terms: &[String]) {
         let alone = compressed_alone(terms);
-        assert_eq!(window.symbols(), alone.symbols(), "{terms:?}");
-        assert_eq!(window.symbol_lengths(), alone.symbol_lengths(), "{terms:?}");
+        // Reported by length: a term may be megabytes.
+        let lens: Vec<usize> = terms.iter().map(String::len).collect();
+        assert_eq!(
+            window.symbols(),
+            alone.symbols(),
+            "terms of lengths {lens:?}"
+        );
+        assert_eq!(
+            window.symbol_lengths(),
+            alone.symbol_lengths(),
+            "terms of lengths {lens:?}"
+        );
         assert_eq!(
             serialized_bytes(&window.codes().into_array()),
             serialized_bytes(&alone.codes().into_array()),
-            "{terms:?}"
+            "terms of lengths {lens:?}"
         );
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
         let lengths = (window.uncompressed_lengths().clone())
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap();
         let expected: Vec<i32> = terms.iter().map(|t| t.len() as i32).collect();
-        assert_eq!(lengths.as_slice::<i32>(), expected.as_slice(), "{terms:?}");
+        assert_eq!(
+            lengths.as_slice::<i32>(),
+            expected.as_slice(),
+            "terms of lengths {lens:?}"
+        );
     }
 
     pub(crate) fn built<S: WindowSink>(terms: &[String], window: usize, sink: S) -> (S, Windows) {
@@ -296,27 +299,121 @@ pub(crate) mod tests {
         assert_ne!(windows[0].symbols(), windows[1].symbols());
     }
 
-    /// A window's term lengths, which no read uses, are compressed with the
-    /// store's compressor rather than kept as a 32-bit integer a term, and
-    /// still hold each term's length.
+    /// A window's term lengths, which no read uses, are bit-packed at the
+    /// width of its longest term: one node and no patches, whatever their
+    /// pattern. Lengths in runs, of one length, or of one length but for a
+    /// few, would pack smaller as run ends, a constant or sparse, but every
+    /// read that rebuilds a window from the file decodes each node of it.
     #[test]
-    fn a_window_compresses_its_lengths() {
-        let terms = sorted_terms(4_096);
-        let windows = built(&terms, terms.len(), ResidentWindows::new())
-            .0
-            .into_arrays();
-        let lengths = windows[0].uncompressed_lengths();
-        assert_ne!(lengths.encoding_id().to_string(), "vortex.primitive");
-        assert!(
-            lengths.nbytes() * 2 < 4 * terms.len() as u64,
-            "the lengths take {} bytes for {} terms",
-            lengths.nbytes(),
-            terms.len()
-        );
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let decoded = lengths.clone().execute::<PrimitiveArray>(&mut ctx).unwrap();
-        let expected: Vec<i32> = terms.iter().map(|t| t.len() as i32).collect();
-        assert_eq!(decoded.as_slice::<i32>(), expected.as_slice());
+    fn a_window_bit_packs_its_lengths_at_its_longest_terms_width() {
+        use vortex::encodings::fastlanes::{BitPacked, BitPackedArrayExt as _, BitWidthsView};
+        let one_length: Vec<String> = (0..4_096).map(|i| format!("<urn:{i:08}>")).collect();
+        let cases = [
+            sorted_terms(4_096),
+            one_length,
+            terms_in_runs_of_one_length(),
+            terms_with_rare_long_ones(),
+        ];
+        for terms in cases {
+            let window = built(&terms, terms.len(), ResidentWindows::new())
+                .0
+                .into_arrays()
+                .remove(0);
+            let lengths = (window.uncompressed_lengths().clone())
+                .try_downcast::<BitPacked>()
+                .unwrap_or_else(|a| panic!("lengths packed as {}", a.encoding_id()));
+            let longest = terms.iter().map(String::len).max().unwrap();
+            let width = usize::BITS - longest.leading_zeros();
+            assert!(
+                matches!(lengths.bit_widths(), BitWidthsView::Global(w) if u32::from(w) == width),
+                "longest term {longest} bytes"
+            );
+            assert!(lengths.patches().is_none());
+            let mut ctx = VORTEX_SESSION.create_execution_ctx();
+            let decoded = (lengths.into_array())
+                .execute::<PrimitiveArray>(&mut ctx)
+                .unwrap();
+            let expected: Vec<i32> = terms.iter().map(|t| t.len() as i32).collect();
+            assert_eq!(decoded.as_slice::<i32>(), expected.as_slice());
+        }
+    }
+
+    /// Terms in twelve runs of uneven size, each run's terms of one length
+    /// and the runs' lengths uneven too: lengths a run-end encoding would
+    /// pack, as no arithmetic sequence.
+    pub(crate) fn terms_in_runs_of_one_length() -> Vec<String> {
+        const RUNS: [(usize, usize); 12] = [
+            (3, 4),
+            (9, 1),
+            (5, 7),
+            (12, 2),
+            (7, 9),
+            (4, 3),
+            (10, 6),
+            (6, 12),
+            (8, 5),
+            (11, 8),
+            (5, 11),
+            (9, 10),
+        ];
+        RUNS.iter()
+            .zip(b'a'..)
+            .flat_map(|(&(run, width), letter)| {
+                let letter = char::from(letter);
+                (0..run).map(move |j| format!("<http://x/{letter}{j:0>width$}>"))
+            })
+            .collect()
+    }
+
+    /// Terms of one length but every 997th, 40 bytes longer: lengths a sparse
+    /// encoding would pack about that one length.
+    pub(crate) fn terms_with_rare_long_ones() -> Vec<String> {
+        (0..4_096)
+            .map(|i| {
+                let tail = if i % 997 == 0 {
+                    "x".repeat(40)
+                } else {
+                    String::new()
+                };
+                format!("<http://x/{i:06}{tail}>")
+            })
+            .collect()
+    }
+
+    /// Windows of degenerate terms hold them as they compress alone, and
+    /// decode back to them: the empty term (the default graph's) alone and
+    /// beside a 1 MiB literal, one 3 MiB literal, and one-byte terms (the
+    /// last window a single term).
+    #[test]
+    fn degenerate_windows_hold_their_terms() {
+        let literal = |bytes: usize| format!("\"{}\"", "x".repeat(bytes - 2));
+        let cases: [Vec<String>; 4] = [
+            vec![String::new()],
+            vec![String::new(), literal(1 << 20)],
+            vec![literal(3 << 20)],
+            (b'a'..=b'i').map(|b| char::from(b).to_string()).collect(),
+        ];
+        for terms in &cases {
+            let windows = built(terms, 4, ResidentWindows::new()).0.into_arrays();
+            assert_eq!(windows.len(), terms.len().div_ceil(4));
+            for (array, slice) in windows.iter().zip(terms.chunks(4)) {
+                assert_compressed_alone(array, slice);
+                let decoded = (array.clone().into_array())
+                    .execute::<VarBinViewArray>(&mut VORTEX_SESSION.create_execution_ctx())
+                    .unwrap();
+                let reader = StrColReader::new(&decoded);
+                let back: Vec<&str> = (0..decoded.len()).map(|i| reader.str_at(i)).collect();
+                let lens = |terms: &[&str]| terms.iter().map(|t| t.len()).collect::<Vec<_>>();
+                let slice: Vec<&str> = slice.iter().map(String::as_str).collect();
+                // Compared whole, reported by length: a term may be 3 MiB.
+                assert!(
+                    back == slice,
+                    "{:?} decoded as {:?}",
+                    lens(&slice),
+                    lens(&back)
+                );
+            }
+        }
     }
 
     /// Streamed in, the terms are cut into windows of the window's size, the
