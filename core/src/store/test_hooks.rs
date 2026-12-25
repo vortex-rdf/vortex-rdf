@@ -18,6 +18,7 @@ use std::ops::Range;
 use oxrdf::NamedOrBlankNode;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::{Struct, StructArray};
+use vortex_buffer::Buffer;
 
 use crate::error::Result;
 use crate::store::FileBase;
@@ -26,7 +27,7 @@ use crate::store::indexes::IndexComponent;
 use crate::store::layouts::ResolvedLayout;
 use crate::store::layouts::{DictAccess, Prepared, QuadPattern};
 use crate::store::persist::native_file::FileCounter;
-use crate::store::schema::QuadColumn;
+use crate::store::schema::{QuadColumn, RowId};
 use crate::store::view::selection::{RowSelection, ViewSelection};
 use crate::store::{Slot, TermCode, VortexRdfStore};
 
@@ -86,6 +87,23 @@ impl VortexRdfStore {
         let selection = view.quads.materialized_selection().await?;
         let quads = view.quads.with_selection(ViewSelection::Exact(selection));
         Ok(view.derived(quads))
+    }
+
+    /// This view's base rows at `ids` (ascending, unique base row ids), an
+    /// exact id list with no serve plan and the view's filter left pending:
+    /// a view of the rows a lookup or a mask scan leaves, at a density the
+    /// test chooses.
+    pub(crate) fn debug_with_ids(&self, ids: impl IntoIterator<Item = RowId>) -> VortexRdfStore {
+        let ids: Buffer<RowId> = ids.into_iter().collect();
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1])
+                && ids
+                    .last()
+                    .is_none_or(|&id| id < self.quads.base_len() as RowId),
+            "ascending, unique base row ids"
+        );
+        let ids = RowSelection::from_ids(ids);
+        self.derived(self.quads.with_selection(ViewSelection::Exact(ids)))
     }
 
     /// The exact row range this view's base selection is, when it is one

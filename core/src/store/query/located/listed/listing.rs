@@ -14,6 +14,7 @@ use super::super::column::Column;
 use super::super::plan::{REFERENCES, TABLES, Tables};
 use crate::error::Result;
 use crate::observe::observe;
+use crate::store::indexes::sort_unique_ids;
 use crate::store::query::keep::Keep;
 use crate::store::schema::{GRAPH_SLOT, TermCode};
 
@@ -430,12 +431,12 @@ impl Listing {
         }
         // Each code's rows ascend, or are sorted here, and no row holds two
         // of the codes: merged, they come in row-id order, each once. Sorted
-        // in place, which takes runs already in order (a tree's) in one pass
-        // and many short runs faster than a stable sort merges them; a
-        // heap's k-way merge was slower on every shape measured, and a
-        // stable sort faster only on a few long runs, at a scratch buffer as
-        // long as the rows.
-        ids.sort_unstable();
+        // in place as a copy run's ids are: left as they are when already in
+        // order (a tree's), set as the bits of a bitmap over their span when
+        // it holds under 64 rows per id, and compared only when they spread
+        // wider. A heap's k-way merge was slower on every shape measured,
+        // and a stable sort faster only on a few long runs.
+        sort_unique_ids(&mut ids);
         debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
         Ok(ids)
     }

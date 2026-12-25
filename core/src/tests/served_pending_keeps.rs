@@ -132,12 +132,6 @@ impl Run {
     }
 }
 
-/// The subjects of `rows`, each once, ascending.
-fn subjects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
-    let subjects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[0]).collect();
-    subjects.into_iter().collect()
-}
-
 /// The keeps of `run`'s `rows` (in the index's order) that only a pass
 /// answers, each beside its name. A run of `p0` is sorted by object first: a
 /// subject range is passed on it, and on the whole run graphs, kept once or
@@ -148,7 +142,7 @@ fn subjects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
 /// serves it. 400 subjects are passed on every run: more than a lookup of a
 /// run's rows costs less than the pass for (400 × 128 > RUN + 8,192).
 fn pass_cases(run: Run, rows: &[[TermCode; 4]]) -> Vec<(&'static str, Vec<(QuadColumn, Keep)>)> {
-    let subjects = subjects_of(rows);
+    let subjects = subject_codes(rows);
     let range = (
         QuadColumn::S,
         Keep::range(subjects[subjects.len() / 8]..subjects[subjects.len() * 5 / 8]),
@@ -297,7 +291,7 @@ async fn served_lookups_run_when_called() {
             "{residency}: searched"
         );
 
-        let subjects = subjects_of(&rows);
+        let subjects = subject_codes(&rows);
         let few = vec![(
             QuadColumn::S,
             Keep::set([subjects[3], subjects[500], subjects[9_000]]),
@@ -327,7 +321,7 @@ async fn lookups_on_runs_of_one_object_run_when_called() {
         for run in [Run::P0O0, Run::P0O0InG1, Run::O0, Run::O0InG1] {
             let what = format!("{residency}, {run:?}");
             let rows = run.rows(store).await;
-            let subjects = subjects_of(&rows);
+            let subjects = subject_codes(&rows);
             let at = |eighths: usize| subjects[subjects.len() * eighths / 8];
             let range = vec![(QuadColumn::S, Keep::range(at(1)..at(5)))];
             let rec = Recorder::start();
@@ -469,7 +463,7 @@ async fn a_keep_on_a_column_no_probe_reads_runs_when_called() {
     let rows = row_list(&view).await;
     let base_rows = base_ordered_codes(&view).await;
     let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
-    let subjects = subjects_of(&rows);
+    let subjects = subject_codes(&rows);
     let range = (QuadColumn::S, Keep::range(subjects[10]..subjects[1_000]));
     for (shape, keeps) in [
         ("the graphs", vec![graphs.clone()]),
@@ -784,7 +778,7 @@ impl Cut {
     /// The pass a kept window keeps before its window: every subject of
     /// `rows` but the first and the last.
     fn first_keep(rows: &[[TermCode; 4]]) -> Vec<(QuadColumn, Keep)> {
-        let subjects = subjects_of(rows);
+        let subjects = subject_codes(rows);
         let inner = subjects[1]..subjects[subjects.len() - 1];
         vec![(QuadColumn::S, Keep::range(inner))]
     }
@@ -838,7 +832,7 @@ impl Cut {
                 objects[objects.len() - 1],
             ]),
         );
-        let subjects = subjects_of(rows);
+        let subjects = subject_codes(rows);
         let at = |eighths: usize| subjects[subjects.len() * eighths / 8];
         let range = (QuadColumn::S, Keep::range(at(1)..at(5)));
         let wider = (QuadColumn::S, Keep::range(at(0)..at(7)));

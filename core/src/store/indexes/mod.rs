@@ -46,6 +46,7 @@ pub(crate) use components::{
     indexes_from_components, known_component,
 };
 pub(crate) use lazy_ids::{CheckedRun, ComponentRun, LazyRowIds};
+pub(crate) use row_ids::sort_unique_ids;
 pub(crate) use serve::ServedSpan;
 #[cfg(feature = "file-io")]
 pub(crate) use serve::{FileServePlan, PlanRead};

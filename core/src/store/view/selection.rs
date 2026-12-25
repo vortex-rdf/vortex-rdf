@@ -104,6 +104,20 @@ impl ViewSelection {
         matches!(self, ViewSelection::Exact(RowSelection::All))
     }
 
+    /// The base rows an exact selection covers out of `base_len`, when they
+    /// are one run: every row, or a range clamped to the base (empty past
+    /// its end). `None` for an id list, and for a pending selection, whose
+    /// rows are known only once it materializes.
+    pub(crate) fn exact_run(&self, base_len: usize) -> Option<Range<u64>> {
+        match self {
+            ViewSelection::Exact(selection) => match selection.as_rows(base_len) {
+                SelectedRows::Run(run) => Some(run.start as u64..run.end as u64),
+                SelectedRows::Ids(_) => None,
+            },
+            ViewSelection::Pending { .. } | ViewSelection::Residual(_) => None,
+        }
+    }
+
     /// The exact selection, computing a pending selection's ids on first need
     /// (cached across the view's clones, see [`LazyRowIds`]); the awaiting
     /// form, which also runs a file child's read.

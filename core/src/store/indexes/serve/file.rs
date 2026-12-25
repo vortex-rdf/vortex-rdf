@@ -14,7 +14,8 @@ use vortex_mask::Mask;
 use vortex_rdf_encoded_search::RunReads;
 
 use super::{
-    PointRead, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, positions_of,
+    PointRead, RowsRead, ServeDecode, ServedKeys, ServedRows, ServedSpan, SpanRows, all_four,
+    positions_of,
 };
 use crate::error::Result;
 use crate::observe::observe;
@@ -403,46 +404,46 @@ impl FileServePlan {
         file: &NativeStoreFile,
     ) -> Result<[Buffer<TermCode>; 4]> {
         match self.read()? {
-            PlanRead::Points(rows) => self.codes_at(file, &rows).await,
+            PlanRead::Points(rows) => {
+                let codes = self.codes_at(file, &rows, &QuadColumn::ALL).await?;
+                Ok(all_four(codes))
+            }
             PlanRead::Scan(scan) => self.decode.chunk_code_columns(&read_all_rows(scan).await?),
         }
     }
 
-    /// The four code columns of the child rows `rows` (rows of the view's
-    /// run, not none), in their order: point by point straight into code
-    /// buffers ([`point_codes`](Self::point_codes)), else off the rows'
+    /// The code columns `columns` of the child rows `rows` (rows of the
+    /// view's run, not none), in their order: point by point straight into
+    /// code buffers ([`point_codes`](Self::point_codes)), else off the rows'
     /// chunk.
     pub(crate) async fn codes_at(
         &self,
         file: &NativeStoreFile,
         rows: &PointRead,
-    ) -> Result<[Buffer<TermCode>; 4]> {
-        if let Some(codes) = self.point_codes(file, rows).await? {
+        columns: &[QuadColumn],
+    ) -> Result<Vec<Buffer<TermCode>>> {
+        if let Some(codes) = self.point_codes(file, rows, columns).await? {
             return Ok(codes);
         }
-        self.decode
-            .chunk_code_columns(&self.rows_at(file, rows).await?)
+        (self.decode).chunk_codes(&self.rows_at(file, rows).await?, columns)
     }
 
-    /// The four code columns of the child rows `rows` (rows of the view's
-    /// run), in their order, read point by point through the child's chunk
-    /// probes straight into code buffers, kept rows at their positions and
-    /// runs by their lengths
+    /// The code columns `columns` of the child rows `rows` (rows of the
+    /// view's run), in their order, read point by point through the child's
+    /// chunk probes straight into code buffers, kept rows at their positions
+    /// and runs by their lengths
     /// ([`ColumnChunks::values_in`](vortex_rdf_encoded_search::ColumnChunks::values_in)),
-    /// with no chunk built: a column the plan's terms pin filled with its
-    /// code, not read. `None` declines (a column or chunk without a probe):
-    /// the caller reads the rows' chunk.
+    /// with no chunk built: only the columns the plan's terms do not pin are
+    /// read, and the pinned ones filled with their codes
+    /// ([`ServedKeys::fill_pinned`]). `None` declines (a column or chunk
+    /// without a probe): the caller reads the rows' chunk.
     async fn point_codes(
         &self,
         file: &NativeStoreFile,
         rows: &PointRead,
-    ) -> Result<Option<[Buffer<TermCode>; 4]>> {
-        // Each quad column's code where the plan's terms pin it: every row
-        // of the run holds it.
-        let pinned = QuadColumn::ALL.map(|column| self.keys.pinned(column));
-        let read: Vec<&'static str> = QuadColumn::ALL
-            .into_iter()
-            .filter(|column| pinned[column.index()].is_none())
+        columns: &[QuadColumn],
+    ) -> Result<Option<Vec<Buffer<TermCode>>>> {
+        let read: Vec<&'static str> = (self.keys.unpinned(columns).into_iter())
             .map(QuadColumn::name)
             .collect();
         // The rows as the reads take them, counted by their plan.
@@ -457,11 +458,7 @@ impl FileServePlan {
         }
         observe!(ServedCodesRead(read));
         observe!(PointCodesRead(len));
-        let mut values = values.into_iter();
-        Ok(Some(std::array::from_fn(|k| match pinned[k] {
-            Some(code) => Buffer::from(vec![code; len]),
-            None => Buffer::from(values.next().expect("every unpinned column was read")),
-        })))
+        Ok(Some(self.keys.fill_pinned(columns, values, len)))
     }
 }
 

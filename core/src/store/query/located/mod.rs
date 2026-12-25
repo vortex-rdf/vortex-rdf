@@ -24,15 +24,16 @@
 //! the pattern its pending ids are the matches of
 //! ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
 //!
-//! The run itself lives in seven modules: [`plan`] chooses the run that
-//! answers a pattern, [`keep`] applies a probe's keeps to it, [`listed`]
-//! reads a set or range keep of it from its slot's own index, [`run`] reads
-//! it, [`zoned`] by the zones its statistics class, [`column`] searches and
-//! reads its tables' columns, a file's or an in-memory base's alike, and
-//! [`statistics`] asks the base's whole-column bounds and zone maps which of
-//! its rows its checks and keeps leave. Only their file
-//! variants need the `file-io` feature: without it (wasm) an in-memory
-//! store locates runs as a native one does.
+//! The run itself lives in eight modules: [`plan`] chooses the run that answers
+//! a pattern, [`keep`] applies a probe's keeps to it, [`listed`] reads a set or
+//! range keep of it from its slot's own index, [`run`] reads it, [`zoned`] by
+//! the zones its statistics class, [`column`] searches and reads its tables'
+//! columns, a file's or an in-memory base's alike, [`statistics`] asks the
+//! base's whole-column bounds and zone maps which of its rows its checks and
+//! keeps leave, and [`view`] reads a view's rows as one, where they are one run
+//! of base rows that no filter waits on. Only their file variants need the
+//! `file-io` feature: without it (wasm) an in-memory store locates runs as a
+//! native one does.
 
 use std::ops::Range;
 
@@ -447,6 +448,7 @@ mod listed;
 mod plan;
 mod run;
 mod statistics;
+mod view;
 mod zoned;
 
 pub(crate) use plan::LocatedTables;
