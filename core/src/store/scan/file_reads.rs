@@ -454,10 +454,12 @@ fn component_points<'a>(
     if crate::store::test_hooks::forced_point_reads_decline() == Some(true) {
         return None;
     }
-    let handles = columns
-        .iter()
-        .map(|c| file.component_column_chunks(component, c))
-        .collect::<Option<Vec<_>>>()?;
+    // A loop, not a collect into `Option<Vec<_>>`, whose adapter the
+    // optimizer may leave out of line: a call more every chunk read pays.
+    let mut handles = Vec::with_capacity(columns.len());
+    for column in columns {
+        handles.push(file.component_column_chunks(component, column)?);
+    }
     Some(PointRows {
         handles,
         eqs: CodeEqs::default(),

@@ -81,9 +81,12 @@
 //!    ([`Served::keep_zones`]): it skips a zone holding none of the kept codes
 //!    and keeps a zone holding only kept codes untested; a bounded pass
 //!    classes none of a first piece of its rows, and a run whose graph check
-//!    or location is pending none at all. A subject set kept behind it waits
-//!    too (3 would read it in base order), and in memory a column no probe of
-//!    the component reads is kept when called, as an unserved view's keep is.
+//!    or location is pending none at all. A subject set kept behind a
+//!    waiting keep of the subject waits too (3 would read it in base order);
+//!    one kept behind a waiting keep of a later column is planned again with
+//!    it, as `keep_many` plans the two, and located first
+//!    (`query/keep/pending.rs`). In memory a column no probe of the component
+//!    reads is kept when called, as an unserved view's keep is.
 //!
 //! A probe's window or capped count whose last keep a search of a range of
 //! the index (2) or a location behind no column pinned past the base's
@@ -203,9 +206,11 @@ impl VortexRdfStore {
     /// A lookup that answers leaves them so too: it searches or locates
     /// against the run, checking the rows it found alone
     /// ([`Served::lookup_rows`]).
-    /// `locate` is false behind a keep that waits: run as called, that keep's
-    /// pass narrows the view first, and a narrowed view's subject set or keep
-    /// on `p` or `o` is passed, its rows in the index's order. A search of a
+    /// `locate` is false behind a keep that waits, of this keep's column or
+    /// an earlier one (one of a later column is planned again with this
+    /// keep, as `keep_many` plans them): run as called, that keep's pass
+    /// narrows the view first, and a narrowed view's subject set or keep on
+    /// `p` or `o` is passed, its rows in the index's order. A search of a
     /// range of the index, and a location behind no column pinned past the
     /// base's prefix, find the kept rows in order: they stop once they hold
     /// `reach` (`usize::MAX`: every row), the kept view then holding the

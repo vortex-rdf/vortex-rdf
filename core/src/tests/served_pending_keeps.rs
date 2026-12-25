@@ -132,6 +132,12 @@ impl Run {
     }
 }
 
+/// The objects of `rows`, each once, ascending.
+fn objects_of(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
+    let objects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[2]).collect();
+    objects.into_iter().collect()
+}
+
 /// The keeps of `run`'s `rows` (in the index's order) that only a pass
 /// answers, each beside its name. A run of `p0` is sorted by object first: a
 /// subject range is passed on it, and on the whole run graphs, kept once or
@@ -342,14 +348,13 @@ async fn lookups_on_runs_of_one_object_run_when_called() {
     }
 }
 
-/// A subject set kept behind a waiting pass, one keep at a time, waits too,
-/// though it would be located in the base were it first: run as called, the
-/// pass narrows the view first, and a narrowed view's subject set is passed,
-/// so its rows stay in the index's order. `keep_many` plans the two together
-/// and locates the set first
-/// (`planned_keeps::a_subject_set_listed_after_a_pass_is_located_first`).
+/// A subject set kept behind a waiting pass, one keep at a time, is planned
+/// with it, as `keep_many` plans the two
+/// (`planned_keeps::a_subject_set_listed_after_a_pass_is_located_first`):
+/// located in the base first, though the pass waits before it, the pass
+/// testing only the subjects' rows, which come in base order.
 #[tokio::test]
-async fn a_subject_set_kept_behind_a_waiting_pass_waits_too() {
+async fn a_subject_set_kept_behind_a_waiting_pass_is_planned_with_it() {
     let (_dir, stores) = served_keep_stores().await;
     for (residency, store) in &stores {
         let rows = Run::Whole.rows(store).await;
@@ -358,35 +363,228 @@ async fn a_subject_set_kept_behind_a_waiting_pass_waits_too() {
         // graph would be settled by the column's bounds, no pass waiting.
         let graphs = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
         let in_graphs = admitted(&rows, std::slice::from_ref(&graphs));
-        // The first object's first and last rows in those graphs and the last
-        // object's first: in the index's order not by subject.
-        let last_object = in_graphs[in_graphs.len() - 1][2];
-        let first_of_last = in_graphs.iter().position(|r| r[2] == last_object).unwrap();
-        let first_object_end = in_graphs
-            .iter()
-            .position(|r| r[2] != in_graphs[0][2])
-            .unwrap();
-        let three = Keep::set([
-            in_graphs[0][0],
-            in_graphs[first_object_end - 1][0],
-            in_graphs[first_of_last][0],
-        ]);
-        let keeps = vec![graphs, (QuadColumn::S, three)];
-        let want = admitted(&rows, &keeps);
+        let keeps = vec![graphs, (QuadColumn::S, three_subjects(&in_graphs))];
+        let want = admitted(&base_rows, &keeps);
         assert_ne!(
             want,
-            admitted(&base_rows, &keeps),
+            admitted(&rows, &keeps),
             "{residency}: the index's order is not base order"
         );
+        let view = Run::Whole.view(store).await;
+        let rec = Recorder::start();
+        let mut kept = view.clone();
+        for (column, keep) in &keeps {
+            kept = kept.keep(*column, keep).await.unwrap();
+        }
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        assert_eq!(located, 1, "{residency}: the subjects located");
+        assert_eq!(served_component(&kept), None, "{residency}: on the base");
+        assert_eq!(row_list(&kept).await, want, "{residency}");
+        let planned = view.keep_many(&keeps).await.unwrap();
+        assert_eq!(row_list(&planned).await, want, "{residency}: keep_many's");
+    }
+}
+
+/// Three subjects of `rows`, rows of a served run in the index's order
+/// (object first): the first row's, the last of its object's and the
+/// first of the last object's, which come in another order by the base
+/// (subject first).
+fn three_subjects(rows: &[[TermCode; 4]]) -> Keep {
+    let last_object = rows[rows.len() - 1][2];
+    let first_of_last = rows.iter().position(|r| r[2] == last_object).unwrap();
+    let first_object_end = rows.iter().position(|r| r[2] != rows[0][2]).unwrap();
+    Keep::set([
+        rows[0][0],
+        rows[first_object_end - 1][0],
+        rows[first_of_last][0],
+    ])
+}
+
+/// The keep of the run `rows`' first, third and fifth objects, which are
+/// not consecutive, so no range: with [`ForcedWaitingLookupMin`] at 3 a
+/// lookup of the whole run, which waits (`served_lookup_waits`). Beside it,
+/// [`three_subjects`] of the rows it admits.
+fn object_lookup_and_subjects(rows: &[[TermCode; 4]]) -> [(QuadColumn, Keep); 2] {
+    let o = objects_of(rows);
+    let objects = (QuadColumn::O, Keep::set([o[0], o[2], o[4]]));
+    let in_objects = admitted(rows, std::slice::from_ref(&objects));
+    [objects, (QuadColumn::S, three_subjects(&in_objects))]
+}
+
+/// A subject set kept behind two waiting passes, one keep at a time, is
+/// planned with both, as `keep_many` plans the three, whether or not a read
+/// ran them: three of the four graphs, then two of them, then three
+/// subjects of rows both admit, located in the base first, the passes
+/// testing their rows, which come in base order.
+#[tokio::test]
+async fn a_subject_set_kept_behind_two_waiting_passes_is_planned_with_them() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+        let three = (
+            QuadColumn::G,
+            Keep::set([rows[0][3], rows[1][3], rows[2][3]]),
+        );
+        let two = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
+        let in_graphs = admitted(&rows, &[three.clone(), two.clone()]);
+        let keeps = vec![three, two, (QuadColumn::S, three_subjects(&in_graphs))];
+        let want = admitted(&base_rows, &keeps);
+        assert_ne!(want, admitted(&rows, &keeps), "{residency}: not base order");
+        let view = Run::Whole.view(store).await;
+        let planned = view.keep_many(&keeps).await.unwrap();
+        assert_eq!(row_list(&planned).await, want, "{residency}: keep_many's");
+        for read in [false, true] {
+            let what = format!("{residency}, read {read}");
+            let rec = Recorder::start();
+            let mut kept = view.clone();
+            for (at, (column, keep)) in keeps.iter().enumerate() {
+                kept = kept.keep(*column, keep).await.unwrap();
+                if at == 1 {
+                    let waiting = rec.count(&Event::KeepPending);
+                    assert_eq!(waiting, 2, "{what}: both graph keeps wait");
+                    if read {
+                        kept.size().await.unwrap();
+                    }
+                }
+            }
+            let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+            assert_eq!(located, 1, "{what}: the subjects located");
+            assert_eq!(row_list(&kept).await, want, "{what}");
+        }
+    }
+}
+
+/// A subject set kept after a served view's object lookup that waits is
+/// planned with it, as `keep_many` plans the two: the subjects located in
+/// the base first, the objects tested at their rows, which come in base
+/// order, none of the run's other rows read.
+#[tokio::test]
+async fn a_subject_set_kept_after_a_waiting_lookup_is_planned_with_it() {
+    let _min = ForcedWaitingLookupMin::set(3);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+        let keeps = object_lookup_and_subjects(&rows);
+        let want = admitted(&base_rows, &keeps);
+        assert_ne!(
+            want,
+            admitted(&rows, &keeps),
+            "{residency}: the index's order is not base order"
+        );
+        let view = Run::Whole.view(store).await;
+        let rec = Recorder::start();
+        let objects = view.keep(keeps[0].0, &keeps[0].1).await.unwrap();
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: waits");
+        let kept = objects.keep(keeps[1].0, &keeps[1].1).await.unwrap();
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        assert_eq!(located, 1, "{residency}: the subjects located");
+        assert_eq!(served_component(&kept), None, "{residency}: on the base");
+        assert_eq!(row_list(&kept).await, want, "{residency}");
+        let planned = view.keep_many(&keeps).await.unwrap();
+        assert_eq!(row_list(&planned).await, want, "{residency}: keep_many's");
+    }
+}
+
+/// A read of a view whose lookup waits runs it, and a subject set kept
+/// after the read still plans the two together, as one kept before it
+/// does: the kept rows and their order never depend on whether the view
+/// or a clone of it was read first.
+#[tokio::test]
+async fn a_view_read_before_its_subject_set_still_plans_it() {
+    let _min = ForcedWaitingLookupMin::set(3);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+        let keeps = object_lookup_and_subjects(&rows);
+        let view = Run::Whole.view(store).await;
+        let objects = view.keep(keeps[0].0, &keeps[0].1).await.unwrap();
+        let in_objects = admitted(&rows, &keeps[..1]).len();
+        assert_eq!(objects.size().await.unwrap(), in_objects, "{residency}");
+        let rec = Recorder::start();
+        let kept = objects.keep(keeps[1].0, &keeps[1].1).await.unwrap();
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        assert_eq!(located, 1, "{residency}: the subjects located");
+        assert_eq!(served_component(&kept), None, "{residency}: on the base");
+        let want = admitted(&base_rows, &keeps);
+        assert_eq!(row_list(&kept).await, want, "{residency}");
+    }
+}
+
+/// A subject range kept after a served view's object lookup that waits
+/// reads as `keep_many` keeps the two: the same rows, in the same order.
+#[tokio::test]
+async fn a_subject_range_kept_after_a_waiting_lookup_reads_as_keep_many() {
+    let _min = ForcedWaitingLookupMin::set(3);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+        let [objects, _] = object_lookup_and_subjects(&rows);
+        let subjects = subject_codes(&rows);
+        let (low, high) = (
+            subjects[subjects.len() / 4],
+            subjects[subjects.len() * 3 / 4],
+        );
+        let keeps = vec![objects, (QuadColumn::S, Keep::range(low..high))];
+        let view = Run::Whole.view(store).await;
+        let planned = view.keep_many(&keeps).await.unwrap();
+        let want = row_list(&planned).await;
+        let order = if served_component(&planned).is_some() {
+            &rows
+        } else {
+            &base_rows
+        };
+        assert_eq!(want, admitted(order, &keeps), "{residency}: admitted");
+        let mut kept = view;
+        for (column, keep) in &keeps {
+            kept = kept.keep(*column, keep).await.unwrap();
+        }
+        assert_eq!(
+            served_component(&kept),
+            served_component(&planned),
+            "{residency}"
+        );
+        assert_eq!(row_list(&kept).await, want, "{residency}");
+    }
+}
+
+/// A keep of the column a lookup waits on runs the lookup first, as it ran
+/// when called, and narrows the rows it found: `keep_many` runs one
+/// column's keeps in the order given, so nothing is planned again, and the
+/// rows come in the index's order.
+#[tokio::test]
+async fn a_keep_of_the_waiting_lookups_column_is_not_planned_again() {
+    let _min = ForcedWaitingLookupMin::set(3);
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let o = objects_of(&rows);
+        let keeps = vec![
+            (QuadColumn::O, Keep::set([o[0], o[2], o[4]])),
+            (QuadColumn::O, Keep::set([o[2], o[4]])),
+        ];
         let view = Run::Whole.view(store).await;
         let rec = Recorder::start();
         let mut kept = view;
         for (column, keep) in &keeps {
             kept = kept.keep(*column, keep).await.unwrap();
         }
-        assert_eq!(rec.count(&Event::KeepPending), 2, "{residency}");
-        assert_eq!(served_component(&kept), Some("index:posg"), "{residency}");
-        assert_eq!(row_list(&kept).await, want, "{residency}");
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: waits");
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        assert_eq!(located, 0, "{residency}: no subject located");
+        assert_eq!(
+            served_component(&kept),
+            Some("index:posg"),
+            "{residency}: served"
+        );
+        assert_eq!(
+            row_list(&kept).await,
+            admitted(&rows, &keeps),
+            "{residency}"
+        );
     }
 }
 
@@ -533,6 +731,38 @@ async fn a_set_of_a_column_no_probe_reads_runs_when_called() {
     assert_eq!(row_list(&kept).await, expected, "in base order");
     let windowed = kept.window(0, 10).await.unwrap();
     assert_eq!(row_list(&windowed).await, expected[..10], "a window");
+}
+
+/// A set of a column no probe of the serving component reads, kept after a
+/// read ran a keep of a later column waiting on the view, is kept now on
+/// that keep's run: of [`unprobed_posg_store`]'s `index:posg`, six objects
+/// after graph 1's rows were read pass those rows alone, not the run's
+/// every row again, and read as `keep_many` keeps the two.
+#[tokio::test]
+async fn a_set_no_probe_reads_after_a_read_keeps_its_run() {
+    let store = unprobed_posg_store(QuadColumn::O).await;
+    let view = Run::Whole.view(&store).await;
+    let rows = row_list(&view).await;
+    let graphs = (QuadColumn::G, Keep::set([rows[0][3]]));
+    let objects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[2]).collect();
+    let objects = (QuadColumn::O, Keep::set(objects.into_iter().take(6)));
+    let keeps = [graphs.clone(), objects.clone()];
+    let want = row_list(&view.keep_many(&keeps).await.unwrap()).await;
+    let by_graph = view.keep(graphs.0, &graphs.1).await.unwrap();
+    let in_graph = by_graph.size().await.unwrap();
+    assert!(in_graph < rows.len(), "{in_graph} of {} rows", rows.len());
+    let rec = Recorder::start();
+    let kept = by_graph.keep(objects.0, &objects.1).await.unwrap();
+    let passed = rec.picked(|e| match e {
+        Event::KeepPassed { rows, .. } => Some(*rows),
+        _ => None,
+    });
+    assert_eq!(passed, [in_graph], "the read's rows passed alone");
+    assert_eq!(
+        row_list(&kept).await,
+        want,
+        "keep_many's rows, in its order"
+    );
 }
 
 /// A window of a served view a pass keep waits on tests the view's rows in

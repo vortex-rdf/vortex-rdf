@@ -1361,6 +1361,40 @@ fn with_pco_component_column(built: &mut BuiltArray, component: &str, column: Qu
     }
 }
 
+/// `built` with its component `component`'s child column `column` left
+/// out: the child a foreign writer's file may carry, as a Dictionary
+/// file's reference child written without its own `g`, whose run then
+/// checks a bound graph by row id.
+fn without_component_column(built: &mut BuiltArray, component: &str, column: &str) {
+    use crate::store::indexes::IndexComponent;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::struct_::StructArrayExt as _;
+
+    for built_component in &mut built.components {
+        if built_component.identity.name != component {
+            continue;
+        }
+        let rows = built_component.rows().unwrap();
+        let (names, children): (Vec<_>, Vec<_>) = rows
+            .names()
+            .iter()
+            .filter(|name| name.as_ref() != column)
+            .map(|name| {
+                let child = rows.unmasked_field_by_name(name.as_ref()).unwrap().clone();
+                (name.clone(), child)
+            })
+            .unzip();
+        let left = StructArray::try_new(
+            names.into(),
+            children,
+            rows.len(),
+            vortex_array::validity::Validity::NonNullable,
+        )
+        .unwrap();
+        *built_component = IndexComponent::built(built_component.identity, left);
+    }
+}
+
 /// [`pco_coded_build`] of the `o` column adopted by `from_built`: a
 /// store whose `o` has neither a canonical primitive nor a probe.
 async fn unprobed_object_store() -> VortexRdfStore {
