@@ -9,6 +9,7 @@ use super::statistics::Statistics;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::StoreTable;
+use crate::store::probes::filled;
 use crate::store::schema::{GRAPH_SLOT, QuadColumn, TermCode};
 use std::ops::Range;
 use vortex_buffer::Buffer;
@@ -454,19 +455,25 @@ impl LocatedRun {
         Ok(rows)
     }
 
-    /// The `(s, p, o, g)` code columns of a block's `rows`
-    /// ([`column`](Self::column)).
+    /// The `(s, p, o, g)` code columns of a block's `rows`, each what
+    /// [`column`](Self::column) reads, written out here: a probe of a few
+    /// rows reads all four, and a call for each cost it 2% more instructions.
     pub(super) async fn columns(&self, rows: &Rows) -> Result<[Buffer<TermCode>; 4]> {
         let mut out: [Buffer<TermCode>; 4] = Default::default();
         for (slot, column) in out.iter_mut().enumerate() {
-            *column = self.column(slot, rows).await?;
+            let read = &self.table.columns()[slot];
+            *column = match (self.codes[slot], rows) {
+                (Some(code), _) => repeated(code, rows),
+                (None, Rows::Run(run)) => read.read(run.clone()).await?,
+                (None, Rows::Ids(ids)) => read.take(ids).await?,
+            };
         }
         Ok(out)
     }
 
     /// The code columns `wanted` of a block's `rows`, in that order
     /// ([`column`](Self::column)): no other column is read.
-    async fn columns_of(
+    pub(super) async fn columns_of(
         &self,
         rows: &Rows,
         wanted: &[QuadColumn],
@@ -480,10 +487,10 @@ impl LocatedRun {
 
     /// Slot `slot`'s codes at a block's `rows`: a bound slot's code repeated,
     /// a free one's read from its column ([`Column::read`], [`Column::take`]).
-    pub(super) async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
+    async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
         let read = &self.table.columns()[slot];
         Ok(match (self.codes[slot], rows) {
-            (Some(code), _) => vortex_buffer::BufferMut::full(code, rows.len() as usize).freeze(),
+            (Some(code), _) => repeated(code, rows),
             (None, Rows::Run(run)) => read.read(run.clone()).await?,
             (None, Rows::Ids(ids)) => read.take(ids).await?,
         })
@@ -496,6 +503,11 @@ impl LocatedRun {
             .iter()
             .any(|check| matches!(check.kind, CheckKind::ById { .. }))
     }
+}
+
+/// A bound slot's code at each of a block's `rows`.
+fn repeated(code: TermCode, rows: &Rows) -> Buffer<TermCode> {
+    Buffer::from(filled(code, rows.len() as usize))
 }
 
 /// A listed run's rows at its positions `at`, shared with its list.

@@ -12,15 +12,17 @@
 //! gathered off the base at the run's row ids, one window of them per chunk,
 //! or, over a Dictionary base whose columns stay encoded (a store read off a
 //! file or adopted from bytes, which every take decodes again), read off the
-//! index component, a window of the run's rows per chunk; a served file
-//! view's are the index child's own chunks (its located range, its kept rows,
-//! or its filtered scan), except TypedObject's rows, taken from the base a
-//! window of ids at a time. Nothing is read until the first poll. In memory
-//! an unserved contiguous selection is sliced from the base, and an id list
-//! is cut into windows of ids, each gathered when its chunk is pulled. On
-//! file a selection `ExactRead` takes by id is taken a window of ids per
-//! pull; a pending filter it leaves to the masks is evaluated a split at a
-//! time as the stream reaches it, only the requested columns read at the
+//! index component: rows read point by point a window per chunk, and a wider
+//! run ahead, in pieces of whole chunks growing from one chunk to an
+//! in-memory chunk's rows, each decoded once and cut into its chunks; a
+//! served file view's are the index child's own chunks (its located range,
+//! its kept rows, or its filtered scan), except TypedObject's rows, taken
+//! from the base a window of ids at a time. Nothing is read until the first
+//! poll. In memory an unserved contiguous selection is sliced from the base,
+//! and an id list is cut into windows of ids, each gathered when its chunk is
+//! pulled. On file a selection `ExactRead` takes by id is taken a window of
+//! ids per pull; a pending filter it leaves to the masks is evaluated a split
+//! at a time as the stream reaches it, only the requested columns read at the
 //! rows its mask keeps; any other read goes through the base-row seam
 //! (`base_read`): all of `ExactRead`'s few point reads on the first pull, or
 //! the scan's chunks, through the row-scan driver. Codes of one run of base
@@ -29,7 +31,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, BoxStream, Stream, StreamExt};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::{ArrayRef, VortexSessionExecute as _};
 use vortex_buffer::Buffer;
@@ -100,9 +102,12 @@ impl VortexRdfStore {
     /// the rows are few (the view's, or a window's), and as row chunks, their
     /// codes read chunk by chunk, where they are many. A served view read
     /// point by point (its kept rows, the runs a keep's searches found, or a
-    /// run of at most 1,024 rows) reads, on either backend, only the columns
-    /// of `columns` its terms leave free, and fills each one they pin with
-    /// its code. On file a served view's
+    /// run of at most 1,024 rows) on either backend, or a wider run of one
+    /// read off an in-memory index component, reads only the columns of
+    /// `columns` its terms leave free, and fills each one they pin with its
+    /// code; the component's wider run is read ahead, in pieces of whole
+    /// chunks growing fourfold from the first chunk to 65,536 rows, each
+    /// decoded once and cut to the cap. On file a served view's
     /// codes are its index child's chunks, cut to the cap; any other
     /// selection taken by id is taken one chunk's ids per pull, and a pending
     /// filter the reads by id leave to the scan is read by its masks first, a
@@ -112,6 +117,8 @@ impl VortexRdfStore {
     /// scan read only `columns` at the rows they keep (a pending filter's
     /// columns are read to evaluate it), as does a read by id with no filter
     /// pending; one under a pending filter reads every primary column.
+    /// Chunks cut off one read share its buffers, so a chunk held keeps them
+    /// all: copy a chunk to keep it on its own.
     /// Errors: `batch_rows == 0` or no columns (invalid input), or a view whose
     /// rows are not code-addressable (an invalid operation: a string layout).
     pub fn code_chunks(
@@ -433,15 +440,50 @@ pub(super) fn id_windows(
     batch_ranges(ids.len(), batch_rows).map(move |window| ids.slice(window))
 }
 
+/// Each chunk of `chunks` cut into the pieces `cut` makes of it, in order,
+/// each piece cut when it is pulled; a chunk's error carried as its item. The
+/// one way a stream of chunks is re-cut: rows to a batch
+/// ([`rechunk`](crate::store::array::rechunk)), a served view's code columns
+/// to chunks of the rows asked for, on file each scanned chunk's and in
+/// memory each piece its component's run is read ahead in.
+pub(in crate::store) fn cut_each<T, U, I>(
+    chunks: impl Stream<Item = Result<T>> + Send + 'static,
+    mut cut: impl FnMut(T) -> I + Send + 'static,
+) -> BoxStream<'static, Result<U>>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    I: Iterator<Item = Result<U>> + Send + 'static,
+{
+    chunks
+        .flat_map(move |chunk| match chunk {
+            Ok(chunk) => stream::iter(cut(chunk)).left_stream(),
+            Err(e) => stream::iter([Err(e)]).right_stream(),
+        })
+        .boxed()
+}
+
 /// `codes` (code buffers of equal length) cut into chunks of at most
-/// `batch_rows` rows, each a slice of every buffer, in order.
-fn code_batches(
+/// `batch_rows` rows, each a slice of every buffer, in order, each cut when
+/// it is reached: the buffers themselves when they fit, no chunk for empty
+/// ones.
+pub(super) fn code_batches(
     codes: Vec<Buffer<TermCode>>,
     batch_rows: usize,
 ) -> impl Iterator<Item = Result<Vec<Buffer<TermCode>>>> + Send + 'static {
     let rows = codes.first().map_or(0, Buffer::len);
-    batch_ranges(rows, batch_rows)
-        .map(move |range| Ok(codes.iter().map(|c| c.slice(range.clone())).collect()))
+    let (mut whole, cut) = if rows <= batch_rows {
+        (Some(codes), Vec::new())
+    } else {
+        (None, codes)
+    };
+    batch_ranges(rows, batch_rows).map(move |range| {
+        if let Some(codes) = whole.take() {
+            return Ok(codes);
+        }
+        observe!(CodeBatchCut);
+        Ok(cut.iter().map(|c| c.slice(range.clone())).collect())
+    })
 }
 
 /// `base`, a struct of primary columns, cut to `columns` (each once, in the

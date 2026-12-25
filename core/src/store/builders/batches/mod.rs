@@ -26,7 +26,7 @@ use super::spill::TempRunsGuard;
 use crate::error::{Result, VortexRdfError};
 use crate::observe::observe;
 use crate::store::layouts::LayoutStrategy;
-use crate::store::layouts::dictionary::sample::{TermCompressor, TermSample};
+use crate::store::layouts::dictionary::sample::TermSample;
 use crate::store::layouts::dictionary::spilled::{SpillWindows, SpilledDictionary};
 use crate::store::layouts::dictionary::storage::DICT_CHUNK_ROWS;
 use crate::store::layouts::dictionary::windows::WindowBuilder;
@@ -88,27 +88,27 @@ pub(crate) enum BatchTerms {
 
 impl BatchTerms {
     /// The terms of the `closed` batches under `dir`, merged into one byte
-    /// order `fan_in` runs at a time and compressed with `compressor` where
-    /// `layout` reads them, kept as long as `keep` is; beside them, each
-    /// batch's terms' global ranks.
+    /// order `fan_in` runs at a time and written where `target` says, kept as
+    /// long as `keep` is; beside them, each batch's terms' global ranks.
     fn merge(
-        layout: LayoutStrategy,
+        target: MergeTarget,
         dir: &Path,
         closed: &[ClosedBatch],
         fan_in: usize,
-        compressor: TermCompressor,
         keep: Arc<dyn Any + Send + Sync>,
     ) -> Result<(Self, GlobalRanks)> {
-        match layout {
-            LayoutStrategy::Dictionary => {
+        match target {
+            MergeTarget::Dictionary => {
                 let spill = SpillWindows::create(&dir.join("dict_windows.bin"))?;
-                let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, spill);
+                let mut windows = WindowBuilder::new(DICT_CHUNK_ROWS, spill);
                 let ranks = merge_terms(dir, closed, fan_in, &mut windows)?;
                 let (spill, built) = windows.finish()?;
                 let dict = SpilledDictionary::from_spill(spill, built, keep)?;
                 Ok((BatchTerms::Dictionary(Arc::new(dict)), ranks))
             }
-            LayoutStrategy::Default | LayoutStrategy::TypedObject => {
+            MergeTarget::Blocks(sample) => {
+                let compressor = sample.train()?;
+                drop(sample);
                 let mut blocks = BlockStoreWriter::create(dir, compressor)?;
                 let ranks = merge_terms(dir, closed, fan_in, &mut blocks)?;
                 Ok((BatchTerms::Blocks(blocks.finish(keep)?), ranks))
@@ -117,21 +117,40 @@ impl BatchTerms {
     }
 }
 
-/// The batches a build has closed, their files under `dir`, and the FSST
-/// training sample of every term they held ([`TermSample`]).
+/// Where a build's merged terms are written, by its layout, and what its
+/// batches gather for them as they close.
+enum MergeTarget {
+    /// The Dictionary layout's dictionary windows, each compressed with a
+    /// symbol table trained on its own terms: the batches gather nothing.
+    Dictionary,
+    /// The string layouts' block store, compressed with one symbol table
+    /// trained on the sample of every term the batches held, each folded in
+    /// as it closes.
+    Blocks(TermSample),
+}
+
+/// The batches a build has closed, their files under `dir`, and what their
+/// terms are merged into ([`MergeTarget`]).
 pub(crate) struct Batches {
     dir: PathBuf,
     closed: Vec<ClosedBatch>,
-    sample: TermSample,
+    target: MergeTarget,
 }
 
 impl Batches {
-    /// No batch closed yet; their files go under `dir`.
-    pub(crate) fn new(dir: &Path) -> Self {
+    /// No batch closed yet; their files go under `dir`, and their terms
+    /// merge where `layout` reads them.
+    pub(crate) fn new(dir: &Path, layout: LayoutStrategy) -> Self {
+        let target = match layout {
+            LayoutStrategy::Dictionary => MergeTarget::Dictionary,
+            LayoutStrategy::Default | LayoutStrategy::TypedObject => {
+                MergeTarget::Blocks(TermSample::new())
+            }
+        };
         Self {
             dir: dir.to_path_buf(),
             closed: Vec::new(),
-            sample: TermSample::new(),
+            target,
         }
     }
 
@@ -144,7 +163,8 @@ impl Batches {
     /// ([`QuadSpiller::close_batch`]), its terms written in byte order, each
     /// as a little-endian `u32` length and its bytes, beside each id's rank
     /// as a little-endian `u32` in id order, its terms folded into the
-    /// sample, and `terms` cleared for the next batch.
+    /// block store's sample for a string layout, and `terms` cleared for the
+    /// next batch.
     pub(crate) fn close(
         &mut self,
         terms: &mut TermInterner,
@@ -173,7 +193,9 @@ impl Batches {
         }
         file.finish()?;
 
-        self.sample.absorb(order.iter().map(|&id| terms.term(id)));
+        if let MergeTarget::Blocks(sample) = &mut self.target {
+            sample.absorb(order.iter().map(|&id| terms.term(id)));
+        }
         observe!(BatchClosed { terms: order.len() });
         self.closed.push(ClosedBatch {
             terms: order.len(),
@@ -185,7 +207,7 @@ impl Batches {
 
     /// Freeze a build that closed a batch: the open batch, if `terms` holds
     /// any, closed too; then every batch's terms merged into one byte order
-    /// and written where `layout` reads them ([`BatchTerms::merge`]), beside
+    /// and written where the layout reads them ([`BatchTerms::merge`]), beside
     /// the runs and kept as long as `guard`; then each batch's runs
     /// rewritten as global ranks at the width the distinct terms take, and
     /// pre-merged down to `sizes.fan_in` runs.
@@ -193,7 +215,6 @@ impl Batches {
         mut self,
         mut terms: TermInterner,
         mut spiller: QuadSpiller,
-        layout: LayoutStrategy,
         sizes: BuildSizes,
         guard: &Arc<TempRunsGuard>,
     ) -> Result<FrozenBatches> {
@@ -205,14 +226,11 @@ impl Batches {
         let Batches {
             dir,
             closed,
-            sample,
+            target,
         } = self;
 
-        let compressor = sample.train()?;
-        drop(sample);
         let keep: Arc<dyn Any + Send + Sync> = guard.clone();
-        let (batch_terms, ranks) =
-            BatchTerms::merge(layout, &dir, &closed, sizes.fan_in, compressor, keep)?;
+        let (batch_terms, ranks) = BatchTerms::merge(target, &dir, &closed, sizes.fan_in, keep)?;
 
         // Every run that stores ranks from here on stores them at this width.
         let width = RankWidth::for_terms(ranks.len);
@@ -313,13 +331,22 @@ mod tests {
         assert!(MAX_BATCH_TERMS + 4 <= u32::MAX as usize);
     }
 
+    /// The terms a string-layout build's block store is trained on: the
+    /// sample its batches gathered as they closed.
+    fn sampled(batches: &Batches) -> Vec<&str> {
+        match &batches.target {
+            MergeTarget::Blocks(sample) => sample.byte_ordered(),
+            MergeTarget::Dictionary => panic!("a dictionary build gathers no sample"),
+        }
+    }
+
     /// Closing a batch flushes its last run, writes its distinct terms in
     /// byte order and each id's rank in id order, folds its terms into the
-    /// sample and empties the interner for the next batch.
+    /// block store's sample and empties the interner for the next batch.
     #[test]
     fn a_closed_batch_spills_its_terms_sorted_and_its_ranks_by_id() {
         let dir = tempfile::tempdir().unwrap();
-        let mut batches = Batches::new(dir.path());
+        let mut batches = Batches::new(dir.path(), LayoutStrategy::Default);
         assert!(batches.is_empty());
         let mut terms = TermInterner::new();
         let mut spiller = QuadSpiller::new(dir.path(), 100);
@@ -348,7 +375,7 @@ mod tests {
         assert_eq!(batches.closed[0].terms, 4);
         assert_eq!(batches.closed[0].runs, 0..1);
         assert_eq!(terms.len(), 0);
-        assert_eq!(batches.sample.byte_ordered(), ["a", "b", "c", "é"]);
+        assert_eq!(sampled(&batches), ["a", "b", "c", "é"]);
         assert_eq!(rec.count(&Event::BatchClosed { terms: 4 }), 1);
     }
 
@@ -357,7 +384,7 @@ mod tests {
     #[test]
     fn each_batch_owns_the_runs_written_since_the_last_close() {
         let dir = tempfile::tempdir().unwrap();
-        let mut batches = Batches::new(dir.path());
+        let mut batches = Batches::new(dir.path(), LayoutStrategy::Default);
         let mut terms = TermInterner::new();
         // Runs of one quad: three quads cut two runs as they are pushed and
         // a third as their batch closes.
@@ -385,7 +412,7 @@ mod tests {
         );
         assert_eq!(read_ranks(&dir.path().join("rank_of_1.bin")), [3, 1, 2, 0]);
         assert_eq!(
-            batches.sample.byte_ordered(),
+            sampled(&batches),
             ["", "<p>", "<q>", "<w>", "<x>", "<y>", "<z>"]
         );
     }

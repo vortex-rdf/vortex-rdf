@@ -12,7 +12,6 @@ use crate::io::read::scan_reader_chunks;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::StrColReader;
 
-use super::super::sample::TermCompressor;
 use super::super::term_dict::TermDictionary;
 use super::super::windows::{ResidentWindows, WindowBuilder, Windows};
 use super::{COL_DICT_TERM, DICT_CHUNK_ROWS, FsstTerms, ResidentChunks, TermChunk};
@@ -76,13 +75,12 @@ impl TermDictionary {
         Ok(Self::new(ResidentChunks::new(adopted), bracketed_iris))
     }
 
-    /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms: one
-    /// symbol table trained on the column's sample ([`TermCompressor::train`]; the whole
-    /// column, when it is within the sample's limits), each window
-    /// compressed with it into a self-contained array. The writer writes each window verbatim
-    /// as one flat leaf (no re-encoding, no parent buffers dragged along),
-    /// and those leaves are what a file-backed dictionary reads. An empty
-    /// column stays canonical: there is nothing to train a symbol table on.
+    /// `plain` FSST-compressed in windows of [`DICT_CHUNK_ROWS`] terms, each
+    /// into a self-contained array with a symbol table trained on its own
+    /// terms ([`WindowBuilder`]). The writer writes each window verbatim as
+    /// one flat leaf (no re-encoding, no parent buffers dragged along), and
+    /// those leaves are what a file-backed dictionary reads. An empty column
+    /// stays canonical: there is nothing to train a symbol table on.
     fn compress(plain: VarBinViewArray) -> Result<Self> {
         Self::compress_windowed(plain, DICT_CHUNK_ROWS)
     }
@@ -96,8 +94,7 @@ impl TermDictionary {
         let start = debug::timer();
         let len = plain.len();
         let terms = StrColReader::new(&plain);
-        let compressor = TermCompressor::train((0..len).map(|i| terms.str_at(i)))?;
-        let mut windows = WindowBuilder::new(compressor, window, ResidentWindows::new());
+        let mut windows = WindowBuilder::new(window, ResidentWindows::new());
         for i in 0..len {
             windows.push(terms.str_at(i))?;
         }
@@ -117,8 +114,7 @@ impl TermDictionary {
     /// windows fill, so the terms are never held twice.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn from_sorted_terms(sorted: Vec<Box<str>>) -> Result<Self> {
-        let compressor = TermCompressor::train(sorted.iter().map(|t| &**t))?;
-        let mut windows = WindowBuilder::new(compressor, DICT_CHUNK_ROWS, ResidentWindows::new());
+        let mut windows = WindowBuilder::new(DICT_CHUNK_ROWS, ResidentWindows::new());
         for term in sorted {
             windows.push(&term)?;
         }

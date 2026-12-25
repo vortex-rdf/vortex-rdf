@@ -262,7 +262,9 @@ mod tests {
 
     use super::*;
     use crate::store::array::{StrColReader, serialized_bytes};
-    use crate::store::layouts::dictionary::windows::tests::{built, sorted_terms};
+    use crate::store::layouts::dictionary::windows::tests::{
+        built, sorted_terms, terms_in_runs_of_one_length, terms_with_rare_long_ones,
+    };
     use crate::store::test_hooks::CodeBase;
 
     /// `terms` built into a resident dictionary and a spilled one, windows
@@ -298,6 +300,26 @@ mod tests {
         // Twice: the writer may open a source again.
         assert_eq!(chunks_of(&from_spilled).await, chunks);
         assert_eq!(spilled.uniform_window(), resident.uniform_window());
+    }
+
+    /// Whatever its terms' lengths, in runs, of one length or of one length
+    /// but for a few, a spilled window writes what a held one writes.
+    #[tokio::test]
+    async fn a_spilled_window_writes_what_a_held_one_writes_whatever_its_lengths() {
+        let one_length = (0..4_096).map(|i| format!("<urn:{i:08}>")).collect();
+        for terms in [
+            terms_in_runs_of_one_length(),
+            one_length,
+            terms_with_rare_long_ones(),
+        ] {
+            let (resident, spilled) = both(&terms, terms.len());
+            let (from_resident, from_spilled) =
+                (resident.to_write().unwrap(), spilled.to_write().unwrap());
+            assert_eq!(
+                chunks_of(&from_spilled).await,
+                chunks_of(&from_resident).await
+            );
+        }
     }
 
     #[test]

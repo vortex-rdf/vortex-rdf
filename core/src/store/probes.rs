@@ -1,6 +1,7 @@
 //! Per-base cache of resolved encoded-search probes over a struct array's
 //! children. A base is immutable for a store's lifetime, so probes are
-//! resolved once per base and shared by every derived view.
+//! resolved once per base and shared by every derived view. Beside it, the
+//! buffers probes read codes and row ids into ([`probe_buffer`]).
 
 use std::sync::{Arc, OnceLock};
 
@@ -99,6 +100,36 @@ impl StructProbes {
             })
             .collect()
     }
+}
+
+/// Values from which a [`probe_buffer`] is allocated zeroed: 128 KiB of
+/// them, from which glibc maps an allocation's pages afresh.
+const ZEROED_BUFFER_VALUES: usize = 16_384;
+
+/// `len` codes or row ids, all zero, for a probe to read into.
+///
+/// A short list's zeros are written here ([`filled`]): until glibc 2.41,
+/// `calloc` passed the thread's cache of freed blocks by, which costs a few
+/// hundred instructions a list, and a probe of a few rows makes one a
+/// column. A long list ([`ZEROED_BUFFER_VALUES`]) is allocated zeroed, so
+/// that pages the system hands out zeroed are written once, by the read.
+#[inline]
+pub(crate) fn probe_buffer(len: usize) -> Vec<u64> {
+    if len < ZEROED_BUFFER_VALUES {
+        filled(0, len)
+    } else {
+        vec![0; len]
+    }
+}
+
+/// `len` codes or row ids, each `value`. Never inlined: where the compiler
+/// sees memory allocated and then written zero, it asks the allocator for
+/// zeroed memory instead, which [`probe_buffer`] avoids.
+#[inline(never)]
+pub(crate) fn filled(value: u64, len: usize) -> Vec<u64> {
+    let mut values = Vec::with_capacity(len);
+    values.resize(len, value);
+    values
 }
 
 #[cfg(test)]

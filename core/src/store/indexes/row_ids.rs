@@ -15,6 +15,7 @@ use vortex_buffer::{Buffer, BufferMut};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
+use crate::store::probes::probe_buffer;
 use crate::store::schema::{ROW_ID_PTYPE, RowId};
 
 /// A row-id column decoded into the ascending, unique `Buffer<RowId>` every
@@ -65,11 +66,11 @@ pub(crate) fn probed_row_ids(
 ) -> Result<Buffer<RowId>> {
     let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
     observe!(RidsRead(len));
-    let mut ids = BufferMut::<RowId>::zeroed(len);
+    let mut ids = probe_buffer(len);
     let mut at = 0;
     for run in runs {
         let rows = (run.end - run.start) as usize;
-        probe.read_into(run.start as usize, &mut ids.as_mut_slice()[at..at + rows]);
+        probe.read_into(run.start as usize, &mut ids[at..at + rows]);
         at += rows;
     }
     probed_base_rows(ids)
@@ -84,8 +85,8 @@ pub(crate) fn probed_row_ids_at(
 ) -> Result<Buffer<RowId>> {
     observe!(RidsRead(positions.len()));
     let indices: Vec<usize> = positions.iter().map(|&row| row as usize).collect();
-    let mut ids = BufferMut::<RowId>::zeroed(positions.len());
-    probe.read_at(&indices, ids.as_mut_slice());
+    let mut ids = probe_buffer(positions.len());
+    probe.read_at(&indices, &mut ids);
     probed_base_rows(ids)
 }
 
@@ -93,17 +94,17 @@ pub(crate) fn probed_row_ids_at(
 /// ([`base_row`]), refused past what a `usize` holds.
 ///
 /// [`base_row`]: super::base_row
-fn probed_base_rows(ids: BufferMut<RowId>) -> Result<Buffer<RowId>> {
+fn probed_base_rows(ids: Vec<RowId>) -> Result<Buffer<RowId>> {
     #[cfg(test)]
     let ids = {
         let mut ids = ids;
-        for id in ids.as_mut_slice() {
+        for id in &mut ids {
             *id = super::base_row(*id);
         }
         ids
     };
     check_all_addressable(&ids)?;
-    Ok(ids.freeze())
+    Ok(Buffer::from(ids))
 }
 
 /// `ids`, unique row ids in any order, sorted ascending into a buffer of
