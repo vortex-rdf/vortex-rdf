@@ -206,7 +206,9 @@ impl VortexRdfStore {
     /// ([`probe_run`](Self::probe_run)), `None` for any other: the window's
     /// rows in the run's order, the run checked from its start only as far
     /// as the window's last row. A first window that the run's first 4,096
-    /// rows fill is read from them before any statistics are asked.
+    /// rows fill is read from them before any statistics are asked, but
+    /// those a gap run asks to weigh a set of subjects again
+    /// (`located/keep.rs`).
     pub(in crate::store::query) async fn located_codes(
         &self,
         probe: &Probe,

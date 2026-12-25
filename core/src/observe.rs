@@ -8,7 +8,8 @@
 //! thread reaches lands in a thread-local log, and the test reads the events
 //! since its own start, or since its last [`take`](Recorder::take). With no
 //! recorder alive nothing is kept. Recorders nest, each reading its own span
-//! of the log.
+//! of the log. The recorder and the log are in `observe/recorder.rs`, which
+//! only tests build.
 //!
 //! The log is the thread's own: a test runs its store calls on its thread's
 //! current-thread runtime, which polls every task the calls spawn there too,
@@ -18,10 +19,6 @@
 //! [`Override`](crate::store::test_hooks::Override), not events.
 
 #[cfg(test)]
-use std::cell::RefCell;
-#[cfg(test)]
-use std::collections::BTreeSet;
-#[cfg(test)]
 use std::ops::Range;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -30,6 +27,12 @@ use std::path::PathBuf;
 use crate::store::query::planner::{Pick, Question};
 #[cfg(test)]
 use crate::store::scan::read_plan::MaskedRead;
+
+#[cfg(test)]
+mod recorder;
+
+#[cfg(test)]
+pub(crate) use recorder::{Recorder, note, recording};
 
 /// One point a test watches, reached.
 #[cfg(test)]
@@ -441,171 +444,5 @@ macro_rules! observe {
 }
 pub(crate) use observe;
 
-/// Whether a [`Recorder`] lives on this thread, so an event is kept.
 #[cfg(test)]
-pub(crate) fn recording() -> bool {
-    LOG.with_borrow(|log| log.recorders > 0)
-}
-
-/// Records `event` on this thread; what [`observe!`] calls while
-/// [`recording`].
-#[cfg(test)]
-pub(crate) fn note(event: Event) {
-    LOG.with_borrow_mut(|log| log.events.push(event));
-}
-
-#[cfg(test)]
-thread_local! {
-    static LOG: RefCell<Log> = const {
-        RefCell::new(Log {
-            recorders: 0,
-            events: Vec::new(),
-        })
-    };
-}
-
-/// This thread's events, kept while a recorder lives.
-#[cfg(test)]
-struct Log {
-    recorders: usize,
-    events: Vec<Event>,
-}
-
-/// While alive, this thread's events are recorded; the recorder reads the
-/// ones since it started, or since its last [`take`](Self::take).
-#[cfg(test)]
-pub(crate) struct Recorder {
-    from: usize,
-}
-
-#[cfg(test)]
-impl Recorder {
-    /// Records this thread's events from now on. Panics on a multi-thread
-    /// runtime, whose workers record nothing here.
-    pub(crate) fn start() -> Self {
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            assert_eq!(
-                runtime.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::CurrentThread,
-                "probes record on the test's thread: run the test on a current-thread runtime"
-            );
-        }
-        LOG.with_borrow_mut(|log| {
-            log.recorders += 1;
-            Self {
-                from: log.events.len(),
-            }
-        })
-    }
-
-    /// The events since this recorder started or last took.
-    pub(crate) fn events(&self) -> Vec<Event> {
-        LOG.with_borrow(|log| log.events[self.from..].to_vec())
-    }
-
-    /// The events since this recorder started or last took, after which it
-    /// reads only later ones.
-    pub(crate) fn take(&mut self) -> Vec<Event> {
-        let events = self.events();
-        self.from += events.len();
-        events
-    }
-
-    /// How many of [`events`](Self::events) `event` is.
-    pub(crate) fn count(&self, event: &Event) -> usize {
-        self.count_where(|e| e == event)
-    }
-
-    /// How many of [`events`](Self::events) `matches`.
-    pub(crate) fn count_where(&self, matches: impl Fn(&Event) -> bool) -> usize {
-        LOG.with_borrow(|log| {
-            log.events[self.from..]
-                .iter()
-                .filter(|e| matches(e))
-                .count()
-        })
-    }
-
-    /// What `pick` reads off each of [`events`](Self::events) it picks, in
-    /// order.
-    pub(crate) fn picked<T>(&self, pick: impl Fn(&Event) -> Option<T>) -> Vec<T> {
-        LOG.with_borrow(|log| log.events[self.from..].iter().filter_map(pick).collect())
-    }
-
-    /// The questions the planner answered among [`events`](Self::events),
-    /// each kind with each pick it got, once.
-    pub(crate) fn planned(&self) -> BTreeSet<(&'static str, Pick)> {
-        let planned = self.picked(|event| match event {
-            Event::Planned { question, pick } => Some((question.kind(), *pick)),
-            _ => None,
-        });
-        planned.into_iter().collect()
-    }
-
-    /// What `pick` reads off each of [`events`](Self::events) it picks,
-    /// summed: the rows a kind of event recorded, in the pick's own type.
-    pub(crate) fn rows<T: std::iter::Sum>(&self, pick: impl Fn(&Event) -> Option<T>) -> T {
-        LOG.with_borrow(|log| log.events[self.from..].iter().filter_map(pick).sum())
-    }
-
-    /// How many of the events since the last take `event` is, after which
-    /// the recorder reads only later ones.
-    pub(crate) fn take_count(&mut self, event: &Event) -> usize {
-        self.take().iter().filter(|e| *e == event).count()
-    }
-
-    /// What `pick` reads off each event since the last take it picks, in
-    /// order, after which the recorder reads only later ones.
-    pub(crate) fn take_picked<T>(&mut self, pick: impl Fn(&Event) -> Option<T>) -> Vec<T> {
-        self.take().iter().filter_map(pick).collect()
-    }
-}
-
-#[cfg(test)]
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        LOG.with_borrow_mut(|log| {
-            log.recorders -= 1;
-            if log.recorders == 0 {
-                log.events.clear();
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `rows` sums what its pick reads off the events since the recorder
-    /// started, in the pick's own type.
-    #[test]
-    fn rows_sums_what_pick_reads() {
-        let _earlier = Recorder::start();
-        note(Event::CheckRead(100));
-        let rec = Recorder::start();
-        for event in [
-            Event::CheckRead(3),
-            Event::ZoneCounted(5),
-            Event::CheckRead(4),
-            Event::RidsDecoded(2),
-        ] {
-            note(event);
-        }
-        let checked: u64 = rec.rows(|e| match e {
-            Event::CheckRead(rows) => Some(*rows),
-            _ => None,
-        });
-        assert_eq!(checked, 7, "only the events since start");
-        let read: u64 = rec.rows(|e| match e {
-            Event::CheckRead(rows) | Event::ZoneCounted(rows) => Some(*rows),
-            _ => None,
-        });
-        assert_eq!(read, 12);
-        let decoded: usize = rec.rows(|e| match e {
-            Event::RidsDecoded(rows) => Some(*rows),
-            _ => None,
-        });
-        assert_eq!(decoded, 2);
-    }
-}
+mod tests;

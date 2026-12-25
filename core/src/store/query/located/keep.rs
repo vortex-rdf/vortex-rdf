@@ -28,8 +28,11 @@
 //! On a copy index's gap run, whose view's rows that match leaves pending, it
 //! checks the graph at the rows its lookups find, so a set on the slot the
 //! run sorts is weighed with the rows its searches find against the run's
-//! test of the rows the set spans ([`Question::CopyGapDecline`]); and a read
-//! of every row of that match takes the keeps in column order, its view
+//! test of the rows the set spans ([`Question::CopyGapDecline`]); a set of
+//! subjects, which it locates, declines as on an exact run and, unless it
+//! would over any view, again over the run's rows in the zones its statistics
+//! leave it to read ([`declined`](LocatedRun::declined)); and a
+//! read of every row of that match takes the keeps in column order, its view
 //! running them at every row under a pass before the lookup, so the keep is
 //! the first in column order. The run also declines when longer than a
 //! checked run is read row by row ([`GAP_ROWS`], [`Question::RunLength`]). A
@@ -46,14 +49,16 @@ use super::RunMove;
 use super::column::Column;
 use super::plan::{Tables, sorted_run, sorted_slot};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, Rows, RunTable};
-use super::statistics::{admit, gap_rows};
+use super::statistics::{admit, gap_rows, left_rows};
 use crate::Probe;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::StoreTable;
 use crate::store::query::keep::{Keep, KeepTest, in_column_order};
-use crate::store::query::planner::{Question, RunLookup, decide, moves_to_some_base};
+use crate::store::query::planner::{
+    Question, RunLookup, decide, locates_over_any_view, moves_to_some_base,
+};
 use crate::store::schema::{QuadColumn, TermCode};
 use crate::zone_stats::codes::ZoneCodes;
 
@@ -178,9 +183,10 @@ impl LocatedRun {
     /// another sorted table left in that table's order, whose rows are not
     /// the base's. It then declines, for the general match, a run left with
     /// a keep that match looks up for less (a copy index's run with checks,
-    /// its first: [`declines`](Self::declines)), or longer than a checked
-    /// run is read row by row ([`gap_rows`]): decided before any listing,
-    /// by the store and the probe alone, never by its window. A run that
+    /// its first, a set of subjects there weighed again once its statistics
+    /// are read: [`declined`](Self::declined)), or longer than a checked run
+    /// is read row by row ([`gap_rows`]): decided before any listing, by the
+    /// store and the probe alone, never by its window. A run that
     /// answers turns a set or range on `p` or `o` it neither binds nor sorts
     /// into the rows its codes, or a range's slice, list in `store`'s own
     /// index of that slot ([`listed`](Self::listed)), where they cost less
@@ -236,7 +242,9 @@ impl LocatedRun {
             gap_rows: gap_rows(),
         })
         .is_lookup()
-            || self.declines(store, &tested, view.end - view.start, end_rows)
+            || self
+                .declined(store, &tested, view.end - view.start, end_rows)
+                .await?
         {
             observe!(LocatedKeepDeclined);
             return Ok(RunKept::Declined);
@@ -289,7 +297,7 @@ impl LocatedRun {
     /// beside its slot, and the fewer rows either end code holds of the
     /// first set the run was narrowed to the span of ([`Search::Spanned`]),
     /// which weigh the general match's searches of it where the run weighs
-    /// that set ([`declines`](Self::declines)).
+    /// that set ([`declining`](Self::declining)).
     async fn applied<'k>(
         &mut self,
         store: &VortexRdfStore,
@@ -434,36 +442,39 @@ impl LocatedRun {
         Ok(rows)
     }
 
-    /// Whether the general match finds the rows `keep` on `slot` admits for
-    /// less than testing the run's `rows` rows costs
-    /// ([`Question::RunDecline`]): a keep it searches, a set code by code and
-    /// a range by its bounds, on the slot a sorted run sorts or on the
-    /// subject of a reference run, whose rows come in the quad table's order
-    /// (by subject where the store sorts it, as the general match then
-    /// searches them, and as the run then searches a range itself; on
-    /// another it tests the keep, so a decline costs the run's test, never
-    /// more than the general match); and a set of
+    /// The question of whether the general match finds the rows `keep` on
+    /// `slot` admits for less than testing the run's rows costs
+    /// ([`Question::RunDecline`]), asked of a keep it looks up: one it
+    /// searches, a set code by code and a range by its bounds, on the slot a
+    /// sorted run sorts or on the subject of a reference run, whose rows
+    /// come in the quad table's order (by subject where the store sorts it,
+    /// as the general match then searches them, and as the run then searches
+    /// a range itself; on another it tests the keep, so a decline costs the
+    /// run's test, never more than the general match); and a set of
     /// subjects, which it locates in the base, sorted by subject, and reads
     /// there in base order. On a copy index's run, whose view the general
     /// match serves, only while it looks them up rather than pass over the
     /// `view_rows` rows of its view, the run's positions before its keeps:
     /// on a gap run the most it may hold, as the general match weighs its
     /// lookups, which check the graph only at the rows they find where that
-    /// costs less than checking the run. On a copy index's gap run, a set on
+    /// costs less than checking the run, or, weighing a set of subjects
+    /// again, the run's rows in the zones its checks leave it to read
+    /// ([`declined`](Self::declined)). On a copy index's gap run, a set on
     /// the slot the run sorts is weighed with the rows its searches find
     /// ([`found_rows`](Self::found_rows), `end_rows` its end codes' fewer)
     /// against the run's test of the set's span, the run's rows
-    /// ([`Question::CopyGapDecline`]). Any other keep it tests at every row,
-    /// as the run does. It is asked before any set or range is listed
-    /// ([`keep`](Self::keep)), so never of a listed run.
-    fn looked_up(
+    /// ([`Question::CopyGapDecline`]). Any other keep the general match
+    /// tests at every row, as the run does: no question. It is asked before
+    /// any set or range is listed ([`keep`](Self::keep)), so never of a
+    /// listed run.
+    fn lookup_question(
         &self,
         store: &VortexRdfStore,
         slot: usize,
         keep: &Keep,
         view_rows: u64,
         end_rows: Option<u64>,
-    ) -> bool {
+    ) -> Option<Question> {
         let rows = self.len();
         let subject = slot == QuadColumn::S.index();
         let (searched, copy) = match &self.table {
@@ -472,58 +483,100 @@ impl LocatedRun {
                 *table != StoreTable::Quads,
             ),
             RunTable::Reference { .. } => (subject, false),
-            RunTable::Listed { .. } => return false,
+            RunTable::Listed { .. } => return None,
         };
         let (lookups, lookup) = match keep {
             Keep::Set(codes) if searched && self.checked_copy() => {
-                return decide(Question::CopyGapDecline {
+                return Some(Question::CopyGapDecline {
                     codes: codes.len(),
                     found: self.found_rows(store, codes.len(), end_rows),
                     view_rows,
                     rows,
-                })
-                .is_lookup();
+                });
             }
             Keep::Set(codes) if searched => (codes.len(), RunLookup::Searched),
             Keep::Range(..) if searched => (1, RunLookup::Searched),
             Keep::Set(codes) if subject => (codes.len(), RunLookup::Located),
-            _ => return false,
+            _ => return None,
         };
-        decide(Question::RunDecline {
+        Some(Question::RunDecline {
             lookups,
             lookup,
             copy,
             view_rows,
             rows,
         })
-        .is_lookup()
     }
 
-    /// Whether the run declines its keeps left to test, `tested`, in column
-    /// order, for the general match whose view holds `view_rows` rows: one
-    /// of them a keep that match looks up for less than the run's test
-    /// costs ([`looked_up`](Self::looked_up)), on a copy index's run with
-    /// checks the first. A window of that match looks its keeps up first
-    /// and passes the others over the rows they find, but a read of every
-    /// row takes them in column order, so a keep only a pass answers, first,
-    /// passes over its whole view before the lookup: as dear as the run's
-    /// test on another run, dearer on that one, whose checks the view then
-    /// runs at every row. `end_rows`: the fewer rows either end code holds of
-    /// the set the run was narrowed to the span of.
-    fn declines(
+    /// The question on which the run declines its keeps left to test,
+    /// `tested`, in column order, for the general match whose view holds
+    /// `view_rows` rows, if one does: that of a keep the match looks up for
+    /// less than the run's test costs
+    /// ([`lookup_question`](Self::lookup_question)), on a copy index's run
+    /// with checks the first. A window of that match looks its keeps up
+    /// first and passes the others over the rows they find, but a read of
+    /// every row takes them in column order, so a keep only a pass answers,
+    /// first, passes over its whole view before the lookup: as dear as the
+    /// run's test on another run, dearer on that one, whose checks the view
+    /// then runs at every row. `end_rows`: the fewer rows either end code
+    /// holds of the set the run was narrowed to the span of.
+    fn declining(
         &self,
         store: &VortexRdfStore,
         tested: &[(usize, &Keep)],
         view_rows: u64,
         end_rows: Option<u64>,
-    ) -> bool {
+    ) -> Option<Question> {
         let weighed = match self.checked_copy() {
             true => &tested[..tested.len().min(1)],
             false => tested,
         };
         weighed
             .iter()
-            .any(|&(slot, keep)| self.looked_up(store, slot, keep, view_rows, end_rows))
+            .filter_map(|&(slot, keep)| {
+                self.lookup_question(store, slot, keep, view_rows, end_rows)
+            })
+            .find(|&question| decide(question).is_lookup())
+    }
+
+    /// Whether the run declines its keeps left to test, `tested`, for the
+    /// general match whose view holds `view_rows` rows
+    /// ([`declining`](Self::declining)), weighed again where a copy index's
+    /// gap run declines a set of subjects, which that match locates in the
+    /// base, unless it locates them rather than pass over any view
+    /// ([`locates_over_any_view`]): the run asks its statistics for its
+    /// checks ([`ask_statistics`](Self::ask_statistics)) and weighs the set
+    /// against its rows in the zones they leave it to read ([`left_rows`]),
+    /// or, with no zones, its view's again; a run they leave no row tests
+    /// none, so declines nothing. Those locations cost the general match the
+    /// same wherever the checked rows lie, but the run's test reads no zone
+    /// the statistics rule out, so where those rows gather in few zones it
+    /// costs less than the run's rows price it. Asked before its keeps are
+    /// set, the statistics are asked again with the keeps the run then tests
+    /// where it holds a zone's rows ([`arm`](Self::arm)); a shorter run
+    /// tests them row by row.
+    async fn declined(
+        &mut self,
+        store: &VortexRdfStore,
+        tested: &[(usize, &Keep)],
+        view_rows: u64,
+        end_rows: Option<u64>,
+    ) -> Result<bool> {
+        match self.declining(store, tested, view_rows, end_rows) {
+            None => return Ok(false),
+            Some(Question::RunDecline {
+                lookup: RunLookup::Located,
+                lookups,
+                ..
+            }) if self.checked_copy() && !locates_over_any_view(lookups) => {}
+            Some(_) => return Ok(true),
+        }
+        self.ask_statistics().await?;
+        let positions = self.positions();
+        let view_rows = self
+            .zones()
+            .map_or(view_rows, |zones| left_rows(zones, positions));
+        Ok(self.declining(store, tested, view_rows, end_rows).is_some())
     }
 
     /// Whether the run is a copy index's gap run: a run of a copy index

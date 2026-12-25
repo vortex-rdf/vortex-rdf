@@ -18,13 +18,28 @@
 //! own: bit-packed values in [`crate::bitpacked`], running sums in
 //! [`crate::delta`], runs in [`crate::runend`] and dictionaries in
 //! [`crate::dict`].
+//!
+//! This module holds the tree, its constructors, its reads and the kinds
+//! of its nodes ([`Node::collect_kinds`]). Its child
+//! [`node::search`](search) holds a node's own searches, of the values
+//! equal to a needle and of a needle's bounds, built on those of
+//! [`crate::search`] (the searches bounded to a window of positions are in
+//! [`crate::bounded`]), and its child [`node::patch`](patch) the patched
+//! values of a bit-packed or sparse array.
 
 use crate::bitpacked::PackedNode;
 use crate::delta::DeltaNode;
 use crate::dict::DictNode;
 use crate::runend::RunEndNode;
-use crate::search::{EqSink, gallop, partition, search_ascending, search_ascending_capped};
+use crate::search::{gallop, partition};
 use crate::words::Words;
+
+mod patch;
+mod search;
+
+pub(crate) use patch::PatchProbe;
+#[cfg(test)]
+pub(crate) use patch::patch_searches_by;
 
 /// Values per FastLanes chunk: the stride of a chunked FoR's references and
 /// of a run-length array's value offsets.
@@ -54,150 +69,6 @@ impl<'a> Chunk<'a> {
         *self
             .last
             .get_or_init(|| self.node.value_at(self.node.len() - 1))
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The searches of patch indices this thread's reads made: what the
-    /// patch range check saves, for its tests.
-    static PATCH_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts a search of patch indices in tests; nothing otherwise.
-#[inline(always)]
-fn patch_searched() {
-    #[cfg(test)]
-    PATCH_SEARCHES.with(|searches| searches.set(searches.get() + 1));
-}
-
-/// The searches of patch indices this thread's reads made while `f` ran.
-#[cfg(test)]
-pub(crate) fn patch_searches_by(f: impl FnOnce()) -> usize {
-    let before = PATCH_SEARCHES.with(std::cell::Cell::get);
-    f();
-    PATCH_SEARCHES.with(std::cell::Cell::get) - before
-}
-
-/// Exception values of a bit-packed array, resolved as probe nodes: `indices`
-/// holds strictly increasing patched positions (searchable), `values` the
-/// replacement values (point access only, so its sort order never matters).
-///
-/// A read searches `indices` only for positions between the first and last
-/// patched ones, read once at resolution: no patch lies outside them, which
-/// a compare finds, as Vortex's own patch take checks before it searches.
-/// Vortex 0.99 bit-packs run ends whole, and a full leaf's last end, its row
-/// count, is one bit wider than the others: the only patch, which every run
-/// search would otherwise search for at each probe of the ends.
-pub(crate) struct PatchProbe<'a> {
-    pub(crate) indices: Box<Node<'a>>,
-    pub(crate) values: Box<Node<'a>>,
-    pub(crate) offset: usize,
-    /// The first and last patched positions as stored, `(u64::MAX, 0)` when
-    /// none is: a range no position falls in.
-    first: u64,
-    last: u64,
-}
-
-impl<'a> PatchProbe<'a> {
-    /// The probe of the replacement `values` at the strictly increasing
-    /// stored positions `indices`, logical index `i` stored at `i + offset`.
-    pub(crate) fn new(indices: Node<'a>, values: Node<'a>, offset: usize) -> Self {
-        let (first, last) = match indices.len() {
-            0 => (u64::MAX, 0),
-            len => (indices.value_at(0), indices.value_at(len - 1)),
-        };
-        Self {
-            indices: Box::new(indices),
-            values: Box::new(values),
-            offset,
-            first,
-            last,
-        }
-    }
-}
-
-impl PatchProbe<'_> {
-    /// Replacement value for logical index `i`, if that position is patched.
-    #[inline]
-    pub(crate) fn lookup(&self, i: usize) -> Option<u64> {
-        let key = (i + self.offset) as u64;
-        if key < self.first || key > self.last {
-            return None;
-        }
-        self.search(key)
-    }
-
-    /// Replacement value at stored position `key`, searched for: out of
-    /// line, so a read the range check answers stays small.
-    #[inline(never)]
-    fn search(&self, key: u64) -> Option<u64> {
-        patch_searched();
-        let at = self.indices.lower_bound(key);
-        (at < self.indices.len() && self.indices.value_at(at) == key)
-            .then(|| self.values.value_at(at))
-    }
-
-    /// Write the replacement value of every patched position among the
-    /// logical indices `start..start + out.len()` into its place in `out`:
-    /// the first patch in range found by one search, the rest walked.
-    pub(crate) fn overwrite(&self, start: usize, out: &mut [u64]) {
-        let first = (start + self.offset) as u64;
-        let end = first + out.len() as u64;
-        if end <= self.first || first > self.last {
-            return;
-        }
-        patch_searched();
-        let mut at = self.indices.lower_bound(first);
-        while at < self.indices.len() {
-            let key = self.indices.value_at(at);
-            if key >= end {
-                break;
-            }
-            out[(key - first) as usize] = self.values.value_at(at);
-            at += 1;
-        }
-    }
-
-    /// Write the replacement value of every patched position among ascending
-    /// logical `indices` (each shifted by `base_offset`) into its slot in
-    /// `out`: one search for the first patch in range, then a sorted merge
-    /// that reads each patched position in range once, the indices before
-    /// it passed over by compares alone.
-    pub(crate) fn overwrite_indices(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
-        if indices.is_empty() {
-            return;
-        }
-        let shift = base_offset + self.offset;
-        let first = (shift + indices[0]) as u64;
-        let last = (shift + *indices.last().expect("non-empty")) as u64;
-        if last < self.first || first > self.last {
-            return;
-        }
-        patch_searched();
-        let position = |j: usize| (shift + indices[j]) as u64;
-        let mut j = 0;
-        for at in self.indices.lower_bound(first)..self.indices.len() {
-            let patched = self.indices.value_at(at);
-            if patched > last {
-                break;
-            }
-            // No index passes `last`, the last one's position, so the
-            // indices before the patch end at the last index at most.
-            while position(j) < patched {
-                j += 1;
-            }
-            if position(j) == patched {
-                let value = self.values.value_at(at);
-                while j < indices.len() && position(j) == patched {
-                    out[j] = value;
-                    j += 1;
-                }
-                if j == indices.len() {
-                    break;
-                }
-            }
-        }
     }
 }
 
@@ -580,196 +451,6 @@ impl Node<'_> {
         }
     }
 
-    /// The values at `start..start + len` equal to `needle`, into `sink` as
-    /// the offsets `base + k` of the values at `start + k`, ascending: found
-    /// on the encoding where it allows (a constant at once, a sequence by
-    /// arithmetic, run ends by their runs, a frame of reference against the
-    /// shifted needle, a dictionary's codes against the needle's code,
-    /// unpatched bit-packed values a 1024-value chunk at a time, words as
-    /// they are), and read otherwise ([`Self::eq_into_read`]). Requires
-    /// `start + len <= self.len()` but no sortedness.
-    pub(crate) fn eq_into<S: EqSink>(
-        &self,
-        start: usize,
-        len: usize,
-        needle: u64,
-        base: usize,
-        sink: &mut S,
-    ) {
-        if len == 0 {
-            return;
-        }
-        match self {
-            Node::Primitive(w) => w.eq_into(start, len, needle, base, sink),
-            Node::Constant { value, .. } => {
-                if *value == needle {
-                    sink.run(base..base + len);
-                }
-            }
-            Node::Sequence {
-                base: first,
-                multiplier,
-                ..
-            } => {
-                if let Some(step) = needle.checked_sub(*first)
-                    && step % multiplier == 0
-                    && let Ok(at) = usize::try_from(step / multiplier)
-                    && (start..start + len).contains(&at)
-                {
-                    let at = base + at - start;
-                    sink.run(at..at + 1);
-                }
-            }
-            Node::RunEnd(r) => r.eq_into(start, len, needle, base, sink),
-            Node::FoR { reference, child } => {
-                if let Some(shifted) = needle.checked_sub(*reference) {
-                    child.eq_into(start, len, shifted, base, sink);
-                }
-            }
-            Node::Slice {
-                child, start: at, ..
-            } => child.eq_into(at + start, len, needle, base, sink),
-            Node::Chunked { chunks, .. } => {
-                for (node, from, take, done) in chunk_windows(chunks, start, len) {
-                    node.eq_into(from, take, needle, base + done, sink);
-                }
-            }
-            Node::Dict(d) => {
-                if !d.eq_by_code(start, len, needle, base, sink) {
-                    self.eq_into_read(start, len, needle, base, sink);
-                }
-            }
-            Node::BitPacked(p) if p.patches().is_none() => {
-                p.eq_into(start, len, needle, base, sink)
-            }
-            _ => self.eq_into_read(start, len, needle, base, sink),
-        }
-    }
-
-    /// [`Self::eq_into`] by reading the window a 1024-value block at a time.
-    /// Out of line, so the block is reserved only by the searches that read.
-    #[inline(never)]
-    fn eq_into_read<S: EqSink>(
-        &self,
-        start: usize,
-        len: usize,
-        needle: u64,
-        base: usize,
-        sink: &mut S,
-    ) {
-        let mut block = [0u64; FL_CHUNK];
-        let (mut at, end) = (start, start + len);
-        while at < end {
-            let n = (end - at).min(FL_CHUNK);
-            self.read_into(at, &mut block[..n]);
-            sink.matching(base + at - start, &block[..n], needle);
-            at += n;
-        }
-    }
-
-    /// First index whose value is `>= needle`, the length when every value is
-    /// below it; requires ascending order.
-    pub(crate) fn lower_bound(&self, needle: u64) -> usize {
-        match self {
-            Node::Primitive(w) => w.lower_bound(needle),
-            Node::Constant { value, len } => {
-                if *value < needle {
-                    *len
-                } else {
-                    0
-                }
-            }
-            Node::Sequence {
-                base,
-                multiplier,
-                len,
-            } => {
-                if needle <= *base {
-                    0
-                } else {
-                    clamp_to_len((needle - *base).div_ceil(*multiplier), *len)
-                }
-            }
-            Node::RunEnd(r) => r.lower_bound(needle),
-            Node::FoR { reference, child } => {
-                // Every stored value is `reference + encoded >= reference`.
-                if needle <= *reference {
-                    0
-                } else {
-                    child.lower_bound(needle - *reference)
-                }
-            }
-            Node::BitPacked(p) => search_ascending(p.len(), |i| p.value_at(i), needle),
-            // Sortedness is asserted for the window only, so the search reads
-            // through the window, never the child's own order.
-            Node::Slice { child, start, len } => {
-                partition(*len, |i| child.value_at(*start + i) < needle)
-            }
-            Node::Chunked { chunks, len } => {
-                // First chunk whose last value reaches the needle holds the
-                // boundary.
-                let c = partition(chunks.len(), |c| chunks[c].last() < needle);
-                if c == chunks.len() {
-                    *len
-                } else {
-                    chunks[c].start + chunks[c].node.lower_bound(needle)
-                }
-            }
-            Node::Dict(d) => d.lower_bound(needle),
-            // A bisection touches O(log blocks) blocks, each decoded once.
-            Node::Delta(d) => partition(d.len(), |i| d.value_at(i) < needle),
-            Node::ChunkedFoR { .. } | Node::Sparse { .. } | Node::Rle { .. } => {
-                partition(self.len(), |i| self.value_at(i) < needle)
-            }
-        }
-    }
-
-    /// First index whose value is `> needle`: values are integers, so it is
-    /// the lower bound of `needle + 1`, and the length when `needle` is
-    /// `u64::MAX`. Requires ascending order.
-    pub(crate) fn upper_bound(&self, needle: u64) -> usize {
-        needle
-            .checked_add(1)
-            .map_or(self.len(), |next| self.lower_bound(next))
-    }
-
-    /// `(lower_bound, upper_bound)` of `needle`; requires ascending order. A
-    /// RunEnd node finds the needle's run once and reads both ends of it from
-    /// `ends`, where the two bounds would each search the runs again, and a
-    /// dictionary over run-end codes does the same with each run's value read
-    /// through the dictionary, where a bisection of its positions would
-    /// search the codes' ends at every step; one over chunked codes searches
-    /// the chunks holding the bounds, as [`Self::bounds_in`] does. A
-    /// frame of reference takes its child's bounds of the needle less the
-    /// reference, and a bit-packed node searches once: the lower bound's
-    /// probes cap the needle's rows at the first value they read above it,
-    /// and the upper bound is searched below that cap only.
-    #[inline]
-    pub(crate) fn bounds(&self, needle: u64) -> (usize, usize) {
-        match self {
-            Node::RunEnd(r) => r.bounds(needle, |value| value),
-            // Every stored value is `reference + encoded`, so none lies below
-            // the reference.
-            Node::FoR { reference, child } => match needle.checked_sub(*reference) {
-                Some(encoded) => child.bounds(encoded),
-                None => (0, 0),
-            },
-            Node::BitPacked(p) => {
-                let (lo, past) = search_ascending_capped(p.len(), |i| p.value_at(i), needle);
-                (
-                    lo,
-                    lo + partition(past - lo, |i| p.value_at(lo + i) <= needle),
-                )
-            }
-            Node::Dict(d) => match d.runs() {
-                Some((runs, value_of)) => runs.bounds(needle, value_of),
-                None if d.chunked_codes().is_some() => self.bounds_in(0..self.len(), needle),
-                None => (self.lower_bound(needle), self.upper_bound(needle)),
-            },
-            _ => (self.lower_bound(needle), self.upper_bound(needle)),
-        }
-    }
-
     pub(crate) fn collect_kinds(&self, out: &mut Vec<crate::NodeKind>) {
         use crate::NodeKind as K;
         match self {
@@ -860,14 +541,6 @@ fn chunk_windows<'n, 'a>(
             window
         })
     })
-}
-
-/// Position `q` among `len` positions, clamped to `len`. A quotient the index
-/// type cannot hold lies past every position: on a 32-bit target a `u64`
-/// quotient above `u32::MAX` clamps rather than wrapping to its low bits.
-/// Generic over the index type so a 64-bit host can test the narrow case.
-fn clamp_to_len<I: TryFrom<u64> + Ord + Copy>(q: u64, len: I) -> I {
-    I::try_from(q).map_or(len, |n| n.min(len))
 }
 
 #[cfg(test)]

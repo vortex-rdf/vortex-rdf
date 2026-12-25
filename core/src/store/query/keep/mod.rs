@@ -40,13 +40,16 @@
 //! as the pass reaches (`query/served/keep.rs`). Any other read runs them
 //! over every row first, once for the view and its clones, as does a
 //! window's or count's pass that keeps fewer rows than it reaches for. A
-//! by-reference view's keep on `p`, `o` or `g` that no point reads answer
-//! waits too, and its reads run on its pattern's located run in place of
-//! the pass over the run's ids where that costs less: a window or capped
-//! count walks it, and a read of every row takes it where it lists a keep
-//! or tests nothing at its rows by row id. A small file run whose ids the
-//! point reads read passes over them where its run would test every keep
-//! at every row (`reference.rs`).
+//! by-reference view whose match names its pattern (a run at least 1,024 rows
+//! wide, or of unknown width: `query/matching`) settles a keep on a slot the
+//! pattern binds when it is called, by the code the match resolved there; a
+//! keep on another of `p`, `o` or `g` that no point reads answer waits too,
+//! and its reads run on the pattern's located run in place of the pass over
+//! the run's ids where that costs less: a window or capped count walks it,
+//! and a read of every row takes it where it tests nothing at its rows by row
+//! id, each keep listed. A small file run whose ids the point reads read
+//! passes over them where its run would test every keep at every row
+//! (`reference.rs`).
 
 mod codes;
 #[cfg(feature = "file-io")]
@@ -170,26 +173,31 @@ impl VortexRdfStore {
     /// component's probe; a column none reads (an encoding the probes
     /// decline) is kept as an unserved view is, in base order. A small
     /// subject set of a by-reference index's whole run (`?p??`, `??o?`),
-    /// whose ids the match leaves unread, is located in the base the same
-    /// way, none of the run's ids read, and a keep on its `p`, `o` or `g` (of
-    /// a pattern binding no subject), or a subject range over a base sorted
-    /// by subject, which a read cuts the run to by searches alone, waits with
-    /// them unread, but on file
-    /// where the run counts few enough rows to read point by point (at most
-    /// 4,096), as a small selection's keep is read: such a keep reads the
-    /// run's ids and is kept when called, where waiting it would walk the run
-    /// again for every window, or else waits, its reads passing over the ids
-    /// read where the run would test every keep at every row. A read of every
-    /// row runs the waiting keeps on the pattern's located run, as a probe's
-    /// keeps run, where the run lists a keep on the other reference slot from
+    /// whose ids the match leaves unread and whose pattern it names (a run at
+    /// least 1,024 rows wide, or of unknown width), is located in the base
+    /// the same way, none of the run's ids read. A keep on a slot the pattern
+    /// binds is settled when called by the code the match resolved there, as
+    /// a pinned code settles a served view's: the view unchanged where the
+    /// keep holds that code, the empty view where it does not, no id read
+    /// (the `code_bounds` of [`view_statistics`](Self::view_statistics)). A
+    /// keep on another of its `p`, `o` or `g` (of a pattern binding no
+    /// subject), or a subject range over a base sorted by subject, which a
+    /// read cuts the run to by searches alone, waits with the ids unread, but
+    /// on file where the run counts few enough rows to read point by point
+    /// (at most 4,096), as a small selection's keep is read: such a keep
+    /// reads the run's ids and is kept when called, where waiting it would
+    /// walk the run again for every window, or else waits, its reads passing
+    /// over the ids read where the run would test every keep at every row. A
+    /// read of every row runs the waiting keeps on the pattern's located run,
+    /// as a probe's keeps run, where the run tests nothing at its rows by row
+    /// id: each keep a set or range on the other reference slot, listed from
     /// that slot's own index (its codes and rows costing less than the run's
-    /// test) or tests nothing at its rows by row id (a keep on a slot the
-    /// pattern binds decided by its code, and no bound slot checked by row
-    /// id); otherwise it passes over the run's ids. A window
-    /// or capped count walks that run only to its last row, as a probe's
-    /// window does; where the run declines, the keeps are looked up, then
-    /// passed, as they would have been when called, and no later read of the
-    /// view or its clones asks the run again. Any other pending view's
+    /// test), or a subject range the run is cut to, and no bound slot checked
+    /// by row id; otherwise it passes over the run's ids. A window or capped
+    /// count walks that run only to its last row, as a probe's window does;
+    /// where the run declines, the keeps are looked up, then passed, as they
+    /// would have been when called, and no later read of the view or its
+    /// clones asks the run again. Any other pending view's
     /// deferred row ids (a narrower run, a larger set of subjects, a keep on
     /// another column of a pattern binding the subject) materialize first.
     ///
