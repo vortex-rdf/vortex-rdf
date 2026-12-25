@@ -5,7 +5,6 @@
 //! or, if fewer, 64 codes plus one per 24 of its first 87,382 rows and one
 //! per 128 past them. Every keep equals brute force over the view's rows.
 
-use super::narrowing::brute_keep;
 use super::*;
 use crate::store::{Keep, QuadColumn, TermCode};
 

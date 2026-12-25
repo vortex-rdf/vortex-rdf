@@ -132,20 +132,6 @@ async fn memory_keeps_compose() {
     assert_eq!(none.size().await.unwrap(), 0);
 }
 
-/// The rows of `rows` whose `column` code `keep` admits, in their order.
-fn kept_of(rows: &[[TermCode; 4]], column: QuadColumn, keep: &Keep) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .copied()
-        .filter(|row| keep.admits(row[column.index()]))
-        .collect()
-}
-
-/// The subjects of `rows`, each once, ascending.
-fn subject_codes(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
-    let subjects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[0]).collect();
-    subjects.into_iter().collect()
-}
-
 /// The code of the N-Triples spelling `term` in `store`'s dictionary.
 async fn code_of(store: &VortexRdfStore, term: &str) -> TermCode {
     let dict = store.dict_reader().unwrap();
@@ -334,7 +320,7 @@ async fn object_keeps_search_the_predicate_run() {
             (
                 "subject-kept",
                 kept_now(&p, QuadColumn::S, &subjects).await,
-                kept_of(&want, QuadColumn::S, &subjects),
+                brute_keep(&want, QuadColumn::S, &subjects),
             ),
         ];
         for (shape, view, rows) in views {
@@ -345,7 +331,7 @@ async fn object_keeps_search_the_predicate_run() {
             ] {
                 let tag = format!("{residency}, {shape}: {keep:?}");
                 let (kept, paths) = keep_recorded(&view, QuadColumn::O, &keep).await;
-                let expected = kept_of(&rows, QuadColumn::O, &keep);
+                let expected = brute_keep(&rows, QuadColumn::O, &keep);
                 let searched = KeepPaths::searched(expected.len());
                 assert_kept(&kept, paths, searched, &expected, "index:posg", &tag).await;
             }
@@ -376,7 +362,7 @@ async fn a_set_of_consecutive_objects_is_searched_as_the_range_it_fills() {
             let tag = format!("{residency}, {shape}");
             let rec = Recorder::start();
             let (kept, paths) = keep_recorded(view, QuadColumn::O, &consecutive).await;
-            let expected = kept_of(rows, QuadColumn::O, &consecutive);
+            let expected = brute_keep(rows, QuadColumn::O, &consecutive);
             let searched = KeepPaths::searched(expected.len());
             assert_kept(&kept, paths, searched, &expected, "index:posg", &tag).await;
             let priced = rec.count_where(|e| {
@@ -391,7 +377,7 @@ async fn a_set_of_consecutive_objects_is_searched_as_the_range_it_fills() {
             assert_eq!(priced, 0, "{tag}: priced as a range");
             drop(rec);
             let (kept, paths) = keep_recorded(view, QuadColumn::O, &gapped).await;
-            let expected = kept_of(rows, QuadColumn::O, &gapped);
+            let expected = brute_keep(rows, QuadColumn::O, &gapped);
             assert_passed_once(&kept, paths, &expected, "index:posg", &tag).await;
         }
     }
@@ -430,7 +416,7 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
             (
                 "object-kept",
                 p.keep(QuadColumn::O, &object_keep).await.unwrap(),
-                kept_of(&want, QuadColumn::O, &object_keep),
+                brute_keep(&want, QuadColumn::O, &object_keep),
             ),
         ];
         for (shape, view, rows) in views {
@@ -453,10 +439,10 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
                     // Every row of the predicate's subjects among the
                     // codes is located.
                     let located = KeepPaths::located(keep.set_len_in(&subjects));
-                    let expected = kept_of(&in_base, QuadColumn::S, &keep);
+                    let expected = brute_keep(&in_base, QuadColumn::S, &keep);
                     assert_located(&kept, paths, located, &expected, &tag).await;
                 } else {
-                    let expected = kept_of(&rows, QuadColumn::S, &keep);
+                    let expected = brute_keep(&rows, QuadColumn::S, &keep);
                     assert_passed_once(&kept, paths, &expected, "index:posg", &tag).await;
                 }
             }
@@ -479,7 +465,7 @@ async fn subject_keeps_of_a_predicate_view_locate_in_the_base() {
         let many = Keep::set(subject_codes(&want).into_iter().step_by(2));
         let (kept, paths) = keep_recorded(&p, QuadColumn::S, &many).await;
         let tag = format!("{residency}: a dense set, tested row by row");
-        let expected = kept_of(&want, QuadColumn::S, &many);
+        let expected = brute_keep(&want, QuadColumn::S, &many);
         let passed = KeepPaths::passed(subjects.len());
         assert_kept(&kept, paths, passed, &expected, "index:posg", &tag).await;
     }
@@ -522,7 +508,7 @@ async fn subject_keeps_of_a_graph_bound_view_locate_in_the_base() {
         }
         let keep = Keep::set(codes);
         let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
-        let expected = kept_of(&in_base, QuadColumn::S, &keep);
+        let expected = brute_keep(&in_base, QuadColumn::S, &keep);
         assert!(
             !expected.is_empty() && expected.len() < keep.set_len_in(&subject_codes(&every_graph)),
             "{residency}: some located rows are in another graph"
@@ -598,17 +584,17 @@ async fn graph_bound_locations_weigh_the_rows_they_read() {
 
         let few = Keep::set(hubs[..8].iter().copied());
         let (kept, paths) = keep_recorded(&view, QuadColumn::S, &few).await;
-        let expected = kept_of(&base_ordered_codes(&view).await, QuadColumn::S, &few);
+        let expected = brute_keep(&base_ordered_codes(&view).await, QuadColumn::S, &few);
         assert_eq!(expected.len(), 8, "{residency}: one row a hub in the view");
         let tag = format!("{residency}: 8 hubs");
         assert_located(&kept, paths, KeepPaths::located(8 * 301), &expected, &tag).await;
 
         let all = Keep::set(hubs.iter().copied());
         let (kept, paths) = keep_recorded(&view, QuadColumn::S, &all).await;
-        let expected = kept_of(&window_rows(&view).await, QuadColumn::S, &all);
+        let expected = brute_keep(&window_rows(&view).await, QuadColumn::S, &all);
         assert_ne!(
             expected,
-            kept_of(&base_ordered_codes(&view).await, QuadColumn::S, &all)
+            brute_keep(&base_ordered_codes(&view).await, QuadColumn::S, &all)
         );
         let tag = format!("{residency}: 32 hubs");
         assert_passed_once(&kept, paths, &expected, "index:posg", &tag).await;
@@ -631,7 +617,7 @@ async fn located_subject_keeps_read_in_one_order() {
         }
         let keep = Keep::set(codes);
         let (kept, paths) = keep_recorded(&p, QuadColumn::S, &keep).await;
-        let expected = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        let expected = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
         assert_ne!(expected, posg(expected.clone()), "{tag}: the orders differ");
         assert_located(&kept, paths, KeepPaths::located(8), &expected, &tag).await;
         assert_eq!(row_list(&kept).await, expected, "{tag}: code rows");
@@ -670,7 +656,7 @@ async fn located_subject_keeps_read_in_one_order() {
             .unwrap();
         assert_eq!(
             row_list(&both).await,
-            kept_of(&expected, QuadColumn::O, &objects),
+            brute_keep(&expected, QuadColumn::O, &objects),
             "{tag}: a keep of the located rows"
         );
     }
@@ -720,7 +706,7 @@ async fn subject_keeps_search_runs_sorted_by_subject() {
             ] {
                 let tag = format!("{residency}, {shape}: {keep:?}");
                 let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
-                let expected = kept_of(&rows, QuadColumn::S, &keep);
+                let expected = brute_keep(&rows, QuadColumn::S, &keep);
                 let searched = KeepPaths::searched(expected.len());
                 assert_kept(&kept, paths, searched, &expected, component, &tag).await;
             }
@@ -888,7 +874,7 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                         rows: size,
                     })
                     .is_lookup();
-                let expected = kept_of(if located { &in_base } else { &rows }, column, &keep);
+                let expected = brute_keep(if located { &in_base } else { &rows }, column, &keep);
                 assert_eq!(window_rows(&kept).await, expected, "{tag}");
                 if !expected.is_empty() {
                     let served = if located { None } else { component };
@@ -950,12 +936,12 @@ async fn an_in_memory_pass_reads_its_column_in_pieces_and_its_kept_rows_ids() {
                 None => (p, want.clone()),
                 Some((column, keep)) => (
                     kept_now(&p, column, keep).await,
-                    kept_of(&want, column, keep),
+                    brute_keep(&want, column, keep),
                 ),
             };
             let rec = Recorder::start();
             let (kept, paths) = keep_recorded(&view, QuadColumn::S, &half).await;
-            let expected = kept_of(&rows, QuadColumn::S, &half);
+            let expected = brute_keep(&rows, QuadColumn::S, &half);
             let pieces = rec.picked(|e| match e {
                 Event::ServedPassRead(rows) => Some(*rows),
                 _ => None,
