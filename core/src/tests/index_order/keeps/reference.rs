@@ -36,7 +36,7 @@ async fn subject_keeps_of_a_reference_view_locate_in_the_base() {
             assert!(view.debug_pending_without_plan(), "{tag}: ids pending");
             let keep = Keep::set(codes);
             let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
-            let expected = kept_of(&in_base, QuadColumn::S, &keep);
+            let expected = brute_keep(&in_base, QuadColumn::S, &keep);
             let located = KeepPaths::located(keep.set_len_in(&subjects));
             assert_located(&kept, paths, located, &expected, &tag).await;
             if expected.is_empty() {
@@ -54,7 +54,7 @@ async fn subject_keeps_of_a_reference_view_locate_in_the_base() {
         let (kept, paths) = keep_recorded(&view, QuadColumn::S, &many).await;
         let tag = format!("{residency}: a dense set, kept over the run's ids");
         assert_eq!(paths, KeepPaths::default(), "{tag}: not located");
-        let expected = kept_of(&in_base, QuadColumn::S, &many);
+        let expected = brute_keep(&in_base, QuadColumn::S, &many);
         assert_eq!(window_rows(&kept).await, expected, "{tag}");
     }
 }
@@ -88,7 +88,7 @@ async fn subject_keeps_of_a_graph_bound_reference_view_locate_in_the_base() {
         }
         let keep = Keep::set(codes);
         let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
-        let expected = kept_of(&in_base, QuadColumn::S, &keep);
+        let expected = brute_keep(&in_base, QuadColumn::S, &keep);
         assert_eq!(expected.len(), 3, "{tag}: row 9's quad is in another graph");
         assert!(view.debug_pending_without_plan(), "{tag}: ids pending");
         assert_located(&kept, paths, KeepPaths::located(4), &expected, tag).await;

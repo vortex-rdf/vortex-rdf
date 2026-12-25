@@ -63,7 +63,7 @@ async fn a_probe_window_stops_its_object_search_at_its_reach() {
         let (_, want) = p2_view(&store).await;
         let objects = objects_apart(&want, 6);
         let keep = Keep::set(objects.iter().copied());
-        let whole = kept_of(&want, QuadColumn::O, &keep);
+        let whole = brute_keep(&want, QuadColumn::O, &keep);
         let rows: Vec<usize> = objects
             .iter()
             .map(|&o| whole.iter().filter(|r| r[2] == o).count())
@@ -113,7 +113,7 @@ async fn a_probe_window_stops_its_located_subjects_at_its_reach() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
-        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
         assert_eq!(whole.len(), 40, "{residency}: one row a subject");
         let probe = kept_probe(want[0][1], &[(QuadColumn::S, keep)]);
         for (offset, limit) in [(0, 5), (10, 3), (0, 41)] {
@@ -157,7 +157,7 @@ async fn a_probe_whose_subject_location_gives_up_keeps_base_order() {
     let (p, want) = p2_view(&store).await;
     assert_eq!(served_component(&p), Some("index:posg"));
     let keep = Keep::set(subject_codes(&want).into_iter().step_by(71).take(40));
-    let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+    let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
     assert_eq!(whole.len(), 40, "one row a subject");
     assert_ne!(posg(whole.clone()), whole, "the index's order differs");
     let probe = kept_probe(want[0][1], &[(QuadColumn::S, keep.clone())]);
@@ -199,7 +199,7 @@ async fn a_bound_graph_probe_whose_location_gives_up_keeps_the_index_order() {
     assert_eq!(served_component(&view), Some("index:posg"));
     let want = posg(base_ordered_codes(&view).await);
     let keep = Keep::set(subject_codes(&want).into_iter().step_by(61).take(30));
-    let whole = kept_of(&want, QuadColumn::S, &keep);
+    let whole = brute_keep(&want, QuadColumn::S, &keep);
     assert_eq!(whole.len(), 30, "one row a subject");
     let [_, p, _, graph] = want[0];
     let probe = Probe::from(CodePattern::new(None, Some(p), None, Some(graph)))
@@ -230,7 +230,7 @@ async fn a_probe_window_searches_every_code_where_its_rows_may_not_be_first() {
         // The subjects of the last two objects' rows, which the first
         // objects' rows lack.
         let late = Keep::set(
-            kept_of(&want, QuadColumn::O, &Keep::set([objects[4], objects[5]]))
+            brute_keep(&want, QuadColumn::O, &Keep::set([objects[4], objects[5]]))
                 .iter()
                 .map(|r| r[0]),
         );
@@ -261,7 +261,7 @@ async fn a_probe_window_searches_every_code_where_its_rows_may_not_be_first() {
         for (case, keeps) in cases {
             let tag = format!("{residency}, {case}");
             let whole = keeps.iter().fold(want.clone(), |rows, (column, keep)| {
-                kept_of(&rows, *column, keep)
+                brute_keep(&rows, *column, keep)
             });
             assert!(whole.len() > 10, "{tag}: rows past the window");
             let rec = Recorder::start();
@@ -273,8 +273,8 @@ async fn a_probe_window_searches_every_code_where_its_rows_may_not_be_first() {
             );
             let searched = keep_paths(&rec).searched;
             let every = match case {
-                "runs apart" => vec![kept_of(&want, QuadColumn::O, &apart).len(), whole.len()],
-                _ => vec![kept_of(&want, QuadColumn::O, &six).len()],
+                "runs apart" => vec![brute_keep(&want, QuadColumn::O, &apart).len(), whole.len()],
+                _ => vec![brute_keep(&want, QuadColumn::O, &six).len()],
             };
             assert_eq!(searched, every, "{tag}: every code searched");
         }
@@ -306,7 +306,7 @@ async fn a_probe_window_locates_every_subject_a_bound_graph_narrows() {
         codes.push(code_of(&store, &format!("<http://example.org/s{row:02}>")).await);
     }
     let keep = Keep::set(codes);
-    let whole = kept_of(&in_base, QuadColumn::S, &keep);
+    let whole = brute_keep(&in_base, QuadColumn::S, &keep);
     assert_eq!(whole.len(), 3, "one subject in another graph");
     let [_, p, _, graph] = in_base[0];
     let probe = Probe::from(CodePattern::new(None, Some(p), None, Some(graph)))
@@ -331,7 +331,7 @@ async fn a_view_window_stops_its_object_search_at_its_reach() {
         let (p, want) = p2_view(&store).await;
         let objects = objects_apart(&want, 6);
         let keep = Keep::set(objects.iter().copied());
-        let whole = kept_of(&want, QuadColumn::O, &keep);
+        let whole = brute_keep(&want, QuadColumn::O, &keep);
         let rows: Vec<usize> = objects
             .iter()
             .map(|&o| whole.iter().filter(|r| r[2] == o).count())
@@ -392,7 +392,7 @@ async fn a_view_kept_to_consecutive_objects_runs_when_called() {
         let objects = objects_of(&want);
         assert_eq!(objects[6] - objects[1], 5, "{residency}: consecutive codes");
         let keep = Keep::set(objects[1..7].iter().copied());
-        let whole = kept_of(&want, QuadColumn::O, &keep);
+        let whole = brute_keep(&want, QuadColumn::O, &keep);
         let rec = Recorder::start();
         let kept = p.keep(QuadColumn::O, &keep).await.unwrap();
         assert_eq!(rec.count(&Event::LookupWaiting), 0, "{residency}: runs");
@@ -419,9 +419,9 @@ async fn a_keep_after_a_waiting_search_runs_it_first() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let six = Keep::set(objects_apart(&want, 6));
-        let searched = kept_of(&want, QuadColumn::O, &six);
+        let searched = brute_keep(&want, QuadColumn::O, &six);
         let subjects = Keep::set(subject_codes(&searched).into_iter().step_by(2));
-        let whole = kept_of(&searched, QuadColumn::S, &subjects);
+        let whole = brute_keep(&searched, QuadColumn::S, &subjects);
         assert!(whole.len() > 10, "{residency}: rows past the window");
         let rec = Recorder::start();
         let kept = p.keep(QuadColumn::O, &six).await.unwrap();
@@ -454,7 +454,7 @@ async fn a_view_set_waits_from_the_fewest_codes() {
         assert!(component.is_some(), "{residency}: served");
         let five = Keep::set(objects_apart(&want, 5));
         let six = Keep::set(objects_apart(&want, 6));
-        let rows = |keep: &Keep| kept_of(&want, QuadColumn::O, keep);
+        let rows = |keep: &Keep| brute_keep(&want, QuadColumn::O, keep);
         let rec = Recorder::start();
         p.keep(QuadColumn::O, &six).await.unwrap();
         let searched = KeepPaths::searched(rows(&six).len());
@@ -501,7 +501,7 @@ async fn a_view_window_stops_its_located_subjects_at_its_reach() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
-        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
         assert_eq!(whole.len(), 40, "{residency}: one row a subject");
         let fewer = ForcedWaitingLookupMin::set(41);
         let rec = Recorder::start();
@@ -562,9 +562,9 @@ async fn a_keep_after_a_waiting_location_runs_it_first() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let subjects = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
-        let located = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &subjects);
+        let located = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &subjects);
         let objects = Keep::set(objects_of(&located).into_iter().step_by(2));
-        let whole = kept_of(&located, QuadColumn::O, &objects);
+        let whole = brute_keep(&located, QuadColumn::O, &objects);
         assert!(whole.len() > 10, "{residency}: rows past the window");
         let rec = Recorder::start();
         let kept = p.keep(QuadColumn::S, &subjects).await.unwrap();
@@ -589,8 +589,8 @@ async fn a_waiting_location_that_declines_keeps_base_order() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
-        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
-        assert_ne!(whole, kept_of(&want, QuadColumn::S, &keep), "two orders");
+        let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        assert_ne!(whole, brute_keep(&want, QuadColumn::S, &keep), "two orders");
         let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
         let promised = kept.view_statistics();
         let _declines = ForcedLocationDeclines::set(true);
@@ -641,7 +641,7 @@ async fn a_declined_waiting_location_passes_once() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
         let keep = Keep::set(subject_codes(&want).into_iter().step_by(50).take(40));
-        let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+        let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
         assert!(whole.len() > 10, "{residency}: rows past the windows");
         let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
         let _declines = ForcedLocationDeclines::set(true);
@@ -680,7 +680,7 @@ async fn a_waiting_location_that_gives_up_passes_once() {
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let (p, want) = p2_view(&store).await;
     let keep = Keep::set(subject_codes(&want).into_iter().step_by(71).take(40));
-    let whole = kept_of(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
+    let whole = brute_keep(&base_ordered_codes(&p).await, QuadColumn::S, &keep);
     assert_eq!(whole.len(), 40, "one row a subject");
     let rec = Recorder::start();
     let kept = p.keep(QuadColumn::S, &keep).await.unwrap();
@@ -733,7 +733,7 @@ async fn a_view_over_an_unsorted_base_leaves_no_location_waiting() {
     let stats = kept.view_statistics();
     assert_eq!(stats.sort_order, Some(SortOrder::Posg), "the index's order");
     assert_eq!(stats.served_component, Some("index:posg"), "served");
-    let whole = kept_of(&want, QuadColumn::S, &keep);
+    let whole = brute_keep(&want, QuadColumn::S, &keep);
     assert_eq!(window_rows(&kept).await, whole, "in the index's order");
 }
 
@@ -789,13 +789,13 @@ async fn a_view_lookup_no_read_can_stop_runs_when_called() {
         let set = Keep::set([objects[1], objects[4]]);
         let rec = Recorder::start();
         window.keep(QuadColumn::O, &set).await.unwrap();
-        let rows = kept_of(&want[5..305], QuadColumn::O, &set).len();
+        let rows = brute_keep(&want[5..305], QuadColumn::O, &set).len();
         let searched = KeepPaths::searched(rows);
         assert_eq!(keep_paths(&rec), searched, "{residency}: a window's");
         let range = Keep::range(objects[2]..objects[5]);
         let rec = Recorder::start();
         p.keep(QuadColumn::O, &range).await.unwrap();
-        let searched = KeepPaths::searched(kept_of(&want, QuadColumn::O, &range).len());
+        let searched = KeepPaths::searched(brute_keep(&want, QuadColumn::O, &range).len());
         assert_eq!(keep_paths(&rec), searched, "{residency}: a range's");
         let rec = Recorder::start();
         p.keep(QuadColumn::P, &Keep::set([want[0][1]]))
@@ -821,7 +821,7 @@ async fn a_view_lookup_no_read_can_stop_runs_when_called() {
         let base = matched_view(&store, None, None, None, None).await;
         let located = base.keep(QuadColumn::S, &subjects).await.unwrap();
         let stats = located.view_statistics();
-        let rows = kept_of(&base_ordered_codes(&base).await, QuadColumn::S, &subjects).len();
+        let rows = brute_keep(&base_ordered_codes(&base).await, QuadColumn::S, &subjects).len();
         assert_eq!(
             stats.rows.exact,
             Some(rows),

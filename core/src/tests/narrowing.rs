@@ -13,18 +13,6 @@ fn probed_rows(rec: &Recorder) -> usize {
     })
 }
 
-/// The rows of `rows` whose code in `column` `keep` admits, in order.
-pub(super) fn brute_keep(
-    rows: &[[TermCode; 4]],
-    column: QuadColumn,
-    keep: &Keep,
-) -> Vec<[TermCode; 4]> {
-    rows.iter()
-        .copied()
-        .filter(|row| keep.admits(row[column.index()]))
-        .collect()
-}
-
 /// The keeps every column is exercised with: a namespace range, sparse and
 /// dense sets, a singleton, an all-admitting range and an empty set.
 async fn keeps_for(store: &VortexRdfStore, column: QuadColumn) -> Vec<Keep> {
