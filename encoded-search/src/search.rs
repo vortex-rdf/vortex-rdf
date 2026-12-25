@@ -21,8 +21,16 @@ const INTERPOLATION_MIN: usize = 16;
 /// bisects the rest. Every split lies inside the window, so the answer is the
 /// bisection's; the bracketing values are ones the probes read anyway, so long
 /// plateaus and small windows cost what bisection does.
+///
+/// `#[inline]`, the search ([`ascending`]) with it: each caller's codegen
+/// unit builds its own copy for the probe's closure, which the optimizer
+/// inlines as it judges. Built once in whichever unit the crate that
+/// searches groups its generic instances into, the copy can lie in another
+/// unit than its caller's, where a search of a run-end column's runs calls
+/// it out of line: about 350 instructions more a call.
+#[inline]
 pub(crate) fn search_ascending(n: usize, value: impl Fn(usize) -> u64, needle: u64) -> usize {
-    search_ascending_capped(n, value, needle).0
+    ascending(n, value, needle).0
 }
 
 /// [`search_ascending`], with the first position its probes found holding a
@@ -33,6 +41,13 @@ pub(crate) fn search_ascending_capped(
     value: impl Fn(usize) -> u64,
     needle: u64,
 ) -> (usize, usize) {
+    ascending(n, value, needle)
+}
+
+/// The search [`search_ascending_capped`] answers, built where its caller
+/// is (`#[inline]`, see [`search_ascending`]).
+#[inline]
+fn ascending(n: usize, value: impl Fn(usize) -> u64, needle: u64) -> (usize, usize) {
     // The answer is in [lo, hi]. Bisect until a probe has landed on each side
     // of the needle: below = value(lo - 1) < needle <= value(hi) = at.
     let (mut lo, mut hi, mut past) = (0usize, n, n);
