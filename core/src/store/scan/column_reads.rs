@@ -70,10 +70,11 @@ pub(crate) async fn listed_in(
 }
 
 /// The codes of `column` at `rows`, a run of any length: each leaf it spans
-/// read in place through that leaf's probe, found once, a leaf whose
-/// encoding declines its probe taken on its own. A take of a run's positions
-/// costs more at every length: Vortex's decodes each chunk it touches into
-/// scratch, then gathers from there.
+/// read in place through that leaf's probe, found once, into memory
+/// allocated zeroed (fresh pages the system already zeroed are not written
+/// over again); a leaf whose encoding declines its probe taken on its own.
+/// A take of a run's positions costs more at every length: Vortex's decodes
+/// each chunk it touches into scratch, then gathers from there.
 pub(crate) async fn read_codes(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -81,20 +82,18 @@ pub(crate) async fn read_codes(
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
     // A count's window, or a run past the end, reads nothing.
-    let mut codes = BufferMut::with_capacity((rows.end - rows.start) as usize);
+    let mut codes = BufferMut::<TermCode>::zeroed((rows.end - rows.start) as usize);
+    let at = |row: u64| (row - rows.start) as usize;
     let mut from = rows.start;
     while from < rows.end {
         let to = column.leaf_end(from).min(rows.end);
         match column.leaf_rows(from..to, source, session).await? {
-            Some(leaf) => {
-                let at = codes.len();
-                codes.push_n(0, (to - from) as usize);
-                leaf.read_into(from, &mut codes.as_mut_slice()[at..]);
-            }
+            Some(leaf) => leaf.read_into(from, &mut codes.as_mut_slice()[at(from)..at(to)]),
             None => {
                 observe!(LocatedVortexRead(to - from));
                 let ids: Vec<u64> = (from..to).collect();
-                codes.extend_from_slice(&taken_codes(column, &ids, source, session).await?);
+                let taken = taken_codes(column, &ids, source, session).await?;
+                codes.as_mut_slice()[at(from)..at(to)].copy_from_slice(&taken);
             }
         }
         from = to;
