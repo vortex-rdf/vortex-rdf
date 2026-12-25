@@ -165,22 +165,39 @@ fn the_floor_message_spells_the_budget() {
 /// A Dictionary build without indexes reserves, beside the writer's
 /// share: the quad spiller's run of 1,048,576 quads at 16 bytes and the
 /// ids its sort ranks at 2 bytes a quad, a run of as many predicate-object
-/// pairs at 16 bytes, 128 runs' read buffers twice,
-/// the training sample's 16 MiB of terms at 64 bytes a term beside
-/// them and the 65,537 keys of 24 bytes that drawing it holds twice
-/// over, one 16 MiB dictionary window, and four root chunks of 100,000
-/// rows of four 8-byte codes.
+/// pairs at 16 bytes, 128 runs' read buffers twice, one 16 MiB dictionary
+/// window and the 5 MiB that training its symbol table takes, and four
+/// root chunks of 100,000 rows of four 8-byte codes. It draws no training
+/// sample.
 #[test]
 fn a_bare_reserve_is_its_parts() {
     let parts: u64 = (1 << 20) * (16 + 2)
         + (1 << 20) * 16
         + 2 * 128 * (8 << 10)
         + (16 << 20)
-        + 65_536 * 64
-        + 2 * 65_537 * 24
-        + (16 << 20)
+        + (5 << 20)
         + 4 * 100_000 * 4 * 8;
     let bare = plan(LayoutStrategy::Dictionary, &[]);
+    assert_eq!(bare.reserve() - DEFAULT_BUILD_MEMORY / 8, parts);
+}
+
+/// A Default build without indexes reserves, beside the writer's share:
+/// the quad spiller's run of 1,048,576 quads at 16 bytes and the ids its
+/// sort ranks at 2 bytes a quad, 128 runs' read buffers twice, the block
+/// store's 8 MiB cache and the training sample its table is trained on, 16
+/// MiB of terms at 64 bytes a term beside them and the 65,537 keys of 24
+/// bytes that drawing it holds twice over, and four root chunks of 100,000
+/// rows of four 96-byte string cells.
+#[test]
+fn a_bare_string_layout_reserve_is_its_parts() {
+    let parts: u64 = (1 << 20) * (16 + 2)
+        + 2 * 128 * (8 << 10)
+        + (8 << 20)
+        + (16 << 20)
+        + 65_536 * 64
+        + 2 * 65_537 * 24
+        + 4 * 100_000 * 4 * 96;
+    let bare = plan(LayoutStrategy::Default, &[]);
     assert_eq!(bare.reserve() - DEFAULT_BUILD_MEMORY / 8, parts);
 }
 

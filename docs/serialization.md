@@ -513,8 +513,8 @@ parts are each estimated at their fullest:
 | each requested index family's two spillers | 1,048,576 entries each at eight-byte ranks: 48 MiB for the reference index, 80 MiB for the copy index |
 | the predicate counts' pair buffer (Dictionary) | 1,048,576 pairs × 16 bytes: 16 MiB |
 | the merges' read buffers | 128 runs × 8 KiB, twice: 2 MiB |
-| the FSST training sample | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
-| the terms being written | one dictionary window, 16 MiB (Dictionary), or the block store's cache, 8 MiB (string layouts) |
+| the FSST training sample (string layouts) | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
+| the terms being written | one dictionary window, 16 MiB, and 5 MiB to train its symbol table (Dictionary), or the block store's cache, 8 MiB (string layouts) |
 | the root chunks the writer holds | 4 chunks of 100,000 rows, 8 bytes a cell (Dictionary) or 96 (string layouts): 12 MiB, 146 MiB (Default), 256 MiB (TypedObject) |
 | the writer's share | an eighth of the budget |
 
@@ -533,7 +533,7 @@ its reserve, the writer's share growing with the budget:
 
 | Build | none | `SecondaryByReference` | `SecondaryByCopy` | both |
 |---|---|---|---|---|
-| `Dictionary` | 173 MiB | 228 MiB | 265 MiB | 320 MiB |
+| `Dictionary` | 153 MiB | 208 MiB | 244 MiB | 299 MiB |
 | `Default` | 299 MiB | 354 MiB | 391 MiB | 446 MiB |
 | `TypedObject` | 425 MiB | 480 MiB | 516 MiB | 571 MiB |
 
