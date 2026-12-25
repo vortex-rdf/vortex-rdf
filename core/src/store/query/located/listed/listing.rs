@@ -1,10 +1,12 @@
 //! [`Listing`]: a set's or a range's codes on `p` or `o` read from the
 //! slot's own index, the rows they hold checked in place and merged by row
-//! id: a set's codes each searched once, a range as its codes, each searched
-//! as a set's is, or as the index's one slice from its first code up to its
-//! end, found by two searches. A set of consecutive codes is listed as the
-//! range it fills ([`Keep::as_searched`]). A located run's keep and a view's
-//! alike list through it.
+//! id, or left a code's run at a time for a located run's count
+//! ([`Listing::listed_rows`]): a set's codes each searched once, a range
+//! as its codes, each searched as a set's is, or as the index's one slice
+//! from its first code up to its end, found by two searches. A set of
+//! consecutive codes is listed as the range it fills
+//! ([`Keep::as_searched`]). A located run's keep and a view's alike list
+//! through it.
 
 use std::ops::Range;
 
@@ -19,16 +21,17 @@ use crate::store::query::keep::Keep;
 use crate::store::schema::{GRAPH_SLOT, TermCode};
 
 /// A set's or a range's codes on `slot` read from the slot's own index,
-/// merged by row id ([`listed_ids`](Self::listed_ids)): a copy whose key
-/// leads with the slot, each code's run narrowed by binary search to the
-/// bound slots after it in the copy's key order, the bound slots past those
-/// checked in place on the copy's own columns; else the slot's reference
-/// index, a bound graph checked in place on its child's own `g` where it
-/// holds one. A range's slice is narrowed by no search: every bound slot
-/// its codes' runs would be narrowed to is checked in place. Every row
-/// listed lies in `span`'s quad-table rows: each run cut to them by binary
-/// search where its row ids ascend, else its rows outside them dropped as
-/// read.
+/// merged by row id ([`listed_ids`](Self::listed_ids)), or a code's run at
+/// a time for a located run's count ([`listed_rows`](Self::listed_rows)):
+/// a copy whose key leads with the slot, each code's run narrowed by
+/// binary search to the bound slots after it in the copy's key order, the
+/// bound slots past those checked in place on the copy's own columns; else
+/// the slot's reference index, a bound graph checked in place on its
+/// child's own `g` where it holds one. A range's slice is narrowed by no
+/// search: every bound slot its codes' runs would be narrowed to is
+/// checked in place. Every row listed lies in `span`'s quad-table rows:
+/// each run cut to them by binary search where its row ids ascend, else
+/// its rows outside them dropped as read.
 pub(super) struct Listing {
     /// The kept slot, named only by the searches' events, which tests alone
     /// record.
@@ -407,28 +410,65 @@ impl Listing {
     }
 
     /// The quad-table rows that `runs` of the index list, `listed` between
+    /// them, run after run, beside where each run that keeps any ends among
     /// them: those whose rows pass every check in place and, where a run's
-    /// row ids do not ascend, lie in the span, merged by row id.
-    pub(super) async fn listed_ids(&self, runs: &[Range<u64>], listed: u64) -> Result<Vec<u64>> {
+    /// row ids do not ascend, lie in the span.
+    async fn listed_runs(&self, runs: &[Range<u64>], listed: u64) -> Result<(Vec<u64>, Vec<u64>)> {
         observe!(LocatedKeepListed(listed));
         let mut ids = Vec::with_capacity(listed as usize);
+        let mut ends = Vec::with_capacity(runs.len());
         let outside = self.span.as_ref().filter(|_| !self.ascending);
         for run in runs {
             let rids = self.rid.read(run.clone()).await?;
             if self.checked.is_empty() && outside.is_none() {
                 ids.extend(rids.iter());
-                continue;
+            } else {
+                let mut kept: Vec<usize> = (0..rids.len()).collect();
+                for (column, code) in &self.checked {
+                    let values = column.read(run.clone()).await?;
+                    kept.retain(|&at| values[at] == *code);
+                }
+                if let Some(span) = outside {
+                    kept.retain(|&at| span.contains(&rids[at]));
+                }
+                ids.extend(kept.into_iter().map(|at| rids[at]));
             }
-            let mut kept: Vec<usize> = (0..rids.len()).collect();
-            for (column, code) in &self.checked {
-                let values = column.read(run.clone()).await?;
-                kept.retain(|&at| values[at] == *code);
+            if ids.len() as u64 > ends.last().copied().unwrap_or(0) {
+                ends.push(ids.len() as u64);
             }
-            if let Some(span) = outside {
-                kept.retain(|&at| span.contains(&rids[at]));
-            }
-            ids.extend(kept.into_iter().map(|at| rids[at]));
         }
+        Ok((ids, ends))
+    }
+
+    /// The quad-table rows that `runs` of the index list, `listed` between
+    /// them, as a located run reads them ([`RunTable::Listed`]): where the
+    /// codes' runs each ascend but come out of row-id order, as they come,
+    /// with where each that the checks in place leave rows of ends, which a
+    /// count, keeping no row, may take unmerged, and any other read merges
+    /// first; runs that ascend in row-id order as they come; any others
+    /// merged as [`listed_ids`](Self::listed_ids) merges them.
+    ///
+    /// [`RunTable::Listed`]: super::super::run::RunTable::Listed
+    pub(super) async fn listed_rows(&self, runs: &[Range<u64>], listed: u64) -> Result<ListedRows> {
+        let (mut ids, ends) = self.listed_runs(runs, listed).await?;
+        let ends = match self.ascending {
+            true if in_row_order(&ids, &ends) => None,
+            true => Some(ends.into_boxed_slice()),
+            false => {
+                sort_unique_ids(&mut ids);
+                None
+            }
+        };
+        let rows = ListedRows { ids, ends };
+        debug_assert!(rows.ascend(), "a listing's rows out of order");
+        Ok(rows)
+    }
+
+    /// The quad-table rows that `runs` of the index list, `listed` between
+    /// them: those whose rows pass every check in place and, where a run's
+    /// row ids do not ascend, lie in the span, merged by row id.
+    pub(super) async fn listed_ids(&self, runs: &[Range<u64>], listed: u64) -> Result<Vec<u64>> {
+        let (mut ids, _) = self.listed_runs(runs, listed).await?;
         // Each code's rows ascend, or are sorted here, and no row holds two
         // of the codes: merged, they come in row-id order, each once. Sorted
         // in place as a copy run's ids are: left as they are when already in
@@ -442,6 +482,39 @@ impl Listing {
         debug_assert!(ids.is_sorted_by(|a, b| a < b), "a row listed twice");
         Ok(ids)
     }
+}
+
+/// The quad-table rows a listing lists for a located run
+/// ([`Listing::listed_rows`]), one a position: `ids` ascending, or, where
+/// `ends` holds where each of the codes' runs ends among them, those runs
+/// as they come, each ascending.
+pub(super) struct ListedRows {
+    pub(super) ids: Vec<u64>,
+    pub(super) ends: Option<Box<[u64]>>,
+}
+
+impl ListedRows {
+    /// Whether the rows ascend as listed: each run, or all of them where no
+    /// `ends` are kept, row after row, and the runs' ends rise to the last
+    /// row.
+    fn ascend(&self) -> bool {
+        let whole = [self.ids.len() as u64];
+        let mut start = 0;
+        self.ends.as_deref().unwrap_or(&whole).iter().all(|&end| {
+            let run = self.ids.get(start..end as usize);
+            start = end as usize;
+            run.is_some_and(|run| run.is_sorted_by(|a, b| a < b))
+        }) && start == self.ids.len()
+    }
+}
+
+/// Whether `ids`, runs each ascending that end at `ends`, ascend whole:
+/// each run's last row below the next's first.
+fn in_row_order(ids: &[u64], ends: &[u64]) -> bool {
+    ends.iter()
+        .map(|&end| end as usize)
+        .filter(|&end| end > 0 && end < ids.len())
+        .all(|end| ids[end - 1] < ids[end])
 }
 
 /// The codes from `range`'s first up to its end: none past an end at or

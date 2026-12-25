@@ -7,6 +7,7 @@
 
 use super::*;
 
+mod counts;
 mod statistics;
 
 /// A set keep on the other reference slot of a reference run (`o` of
