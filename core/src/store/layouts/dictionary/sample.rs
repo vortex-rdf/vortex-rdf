@@ -1,5 +1,5 @@
-//! The FSST training sample of an out-of-core string-layout build's terms
-//! (#224): the one symbol table its block store
+//! The FSST training sample of an out-of-core string-layout build's terms:
+//! the one symbol table its block store
 //! ([`BlockStore`](crate::store::builders::batches::BlockStore)) is
 //! compressed with must not depend on how the build split its terms into
 //! batches, so it is trained on a sample any split draws identically: the
