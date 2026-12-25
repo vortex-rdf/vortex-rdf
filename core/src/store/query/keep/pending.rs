@@ -2,14 +2,17 @@
 //! answers is not run when called: the view [`keep`] returns holds it, in
 //! order with every keep after it. A keep a lookup answers
 //! (`keep_without_pass`) still runs at once, on the view without its waiting
-//! keeps, and the view it returns carries them on; a served view's subject
-//! set behind a waiting keep waits too, since one located in the base comes
-//! back in base order. So does a served view's lookup of enough codes that
-//! finds the kept rows in order, the first first, called with no keep
-//! waiting (`served_lookup_waits`): a search of its run, or a location of
-//! its subjects in the base, whose kept view reads off the base in base
-//! order; its own read may stop it; any keep after it runs it first, as it
-//! ran when called. A read runs the waiting keeps
+//! keeps, and the view it returns carries them on. A served view's lookup
+//! of enough codes that finds the kept rows in order, the first first,
+//! called with no keep waiting, waits too (`served_lookup_waits`): a search
+//! of its run, or a location of its subjects in the base, whose kept view
+//! reads off the base in base order; its own read may stop it; a keep after
+//! it runs it first, as it ran when called. But a keep that `keep_many`
+//! runs before a waiting one, of an earlier column, plans them all as
+//! `keep_many` does, over the rows beneath them, whether or not a read ran
+//! them ([`waits_past`](VortexRdfStore::waits_past)): a served view's
+//! subject set kept after keeps that wait is located in the base first, as
+//! it is when kept first. A read runs the waiting keeps
 //! first ([`resolved`]): over every row, once for the view and its clones,
 //! which share the run in their [`PendingKeeps`]; a window or capped count,
 //! only as far as it reaches ([`pending_reaching`]). Every view a read

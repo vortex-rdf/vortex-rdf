@@ -203,9 +203,11 @@ impl VortexRdfStore {
     /// A lookup that answers leaves them so too: it searches or locates
     /// against the run, checking the rows it found alone
     /// ([`Served::lookup_rows`]).
-    /// `locate` is false behind a keep that waits: run as called, that keep's
-    /// pass narrows the view first, and a narrowed view's subject set or keep
-    /// on `p` or `o` is passed, its rows in the index's order. A search of a
+    /// `locate` is false behind a keep that waits, of this keep's column or
+    /// an earlier one (one of a later column is planned again with this
+    /// keep, as `keep_many` plans them): run as called, that keep's pass
+    /// narrows the view first, and a narrowed view's subject set or keep on
+    /// `p` or `o` is passed, its rows in the index's order. A search of a
     /// range of the index, and a location behind no column pinned past the
     /// base's prefix, find the kept rows in order: they stop once they hold
     /// `reach` (`usize::MAX`: every row), the kept view then holding the

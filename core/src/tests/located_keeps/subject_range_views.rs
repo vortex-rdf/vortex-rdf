@@ -698,19 +698,19 @@ async fn the_subject_range_view_benches_read_the_range() {
 }
 
 /// The view `view_keep_object_then_subject` benches: `(? range/name ? ?)`
-/// kept to 200 names, every 100th, then to the first 100 of their
-/// subjects, one keep at a time. By copy the names wait as a lookup (at
-/// least the 128 codes one needs, at most the 220 a search of the view's
-/// 20,000 rows answers) and by reference as a keep of the run; either way
-/// the subjects are planned with them, located in the base first, so the
-/// view is one on the base holding the 100 subjects' rows.
+/// kept to 400 names, every 50th, then to the first 100 of their subjects,
+/// one keep at a time. The names wait as a pass over the view's 20,000
+/// rows (more codes than the 220 a search of them answers), by copy and by
+/// reference; either way the subjects are planned with them, located in
+/// the base first, so the view is one on the base holding the 100
+/// subjects' rows and the names are tested at those rows alone.
 #[tokio::test]
 async fn the_object_then_subject_benches_locate_the_subjects() {
     if !locate_enabled() {
         return;
     }
     let quads = bench_range_quads();
-    let named: Vec<usize> = (0..20_000).step_by(100).collect();
+    let named: Vec<usize> = (0..20_000).step_by(50).collect();
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
         let layout = LayoutStrategy::Dictionary;
         let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
@@ -729,17 +729,12 @@ async fn the_object_then_subject_benches_locate_the_subjects() {
             let name = iri("range/name");
             let view = matched_view(store, None, Some(&name), None, None).await;
             let rec = Recorder::start();
-            let kept = view
-                .keep(QuadColumn::O, &Keep::set(names))
-                .await
-                .unwrap()
+            let by_name = view.keep(QuadColumn::O, &Keep::set(names)).await.unwrap();
+            assert_eq!(rec.count(&Event::KeepPending), 1, "{what}: the names wait");
+            let kept = by_name
                 .keep(QuadColumn::S, &Keep::set(subjects))
                 .await
                 .unwrap();
-            if matches!(index, IndexType::SecondaryByCopy) {
-                let waiting = rec.count(&Event::LookupWaiting);
-                assert_eq!(waiting, 1, "{what}: the names wait");
-            }
             let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
             assert_eq!(located, 1, "{what}: the subjects located");
             assert_eq!(served_component(&kept), None, "{what}: on the base");
