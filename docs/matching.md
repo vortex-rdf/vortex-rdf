@@ -2033,7 +2033,7 @@ A set or range on `p` or `o` that a run or view neither pins nor orders (`o`
 of a subject's run in the quad table or of a predicate's in `index:ref-p`,
 `p` of an object's in `index:ospg` or `index:ref-o`, either over every row)
 can be read from that slot's own index instead of tested at every row
-([`Listing`](../core/src/store/query/located/listed/listing.rs#L31)): a copy whose
+([`Listing`](../core/src/store/query/located/listed/listing.rs#L32)): a copy whose
 key leads with the slot (`index:posg` for `p`, `index:ospg` for `o`), else
 the slot's reference index (`index:ref-p`, `index:ref-o`). Each code's run
 there holds every row with the code in that slot. A copy's run is narrowed
