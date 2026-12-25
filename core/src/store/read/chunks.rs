@@ -18,13 +18,13 @@
 //! window of ids at a time. Nothing is read until the first poll. In memory
 //! an unserved contiguous selection is sliced from the base, and an id list
 //! is cut into windows of ids, each gathered when its chunk is pulled. On
-//! file a selection `ExactRead` takes by id is taken one window of ids per
+//! file a selection `ExactRead` takes by id is taken a window of ids per
 //! pull; a pending filter it leaves to the masks is evaluated a split at a
-//! time as the stream reaches the split, only the requested columns read at
-//! the rows the split's mask keeps; any other read goes through the one
-//! base-row seam (`base_read`): the few rows `ExactRead` reads point by
-//! point, read at once, or the scan's chunks, streamed through the row-scan
-//! driver.
+//! time as the stream reaches it, only the requested columns read at the
+//! rows its mask keeps; any other read goes through the base-row seam
+//! (`base_read`): all of `ExactRead`'s few point reads on the first pull, or
+//! the scan's chunks, through the row-scan driver. Codes of one run of base
+//! rows no filter waits on are read as a located run (`located/view.rs`).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -91,11 +91,12 @@ impl VortexRdfStore {
     /// them). Nothing is read until the first poll, and a read error is the
     /// stream's last item.
     ///
-    /// In memory, over code columns the shared cache hands out as primitives,
-    /// a contiguous selection is sliced zero-copy, and any other has only
-    /// `columns` gathered, one window of ids per chunk (a served view's ids
-    /// in its index's order); columns the cache cannot hand out (chunked or
-    /// wire-encoded) are read point by point straight into code buffers where
+    /// In memory, over code columns the shared cache hands out as primitives, a
+    /// contiguous selection is sliced zero-copy, and any other has only
+    /// `columns` gathered, one window of ids per chunk (a served view's ids in
+    /// its index's order). Otherwise, on either backend, one run of base rows
+    /// no filter waits on is read as a probe's located run, a chunk per pull,
+    /// and in memory other rows point by point straight into code buffers where
     /// the rows are few (the view's, or a window's), and as row chunks, their
     /// codes read chunk by chunk, where they are many. A served view read
     /// point by point (its kept rows, the runs a keep's searches found, or a
@@ -111,9 +112,8 @@ impl VortexRdfStore {
     /// scan read only `columns` at the rows they keep (a pending filter's
     /// columns are read to evaluate it), as does a read by id with no filter
     /// pending; one under a pending filter reads every primary column.
-    /// Errors: `batch_rows == 0` or no columns (invalid input), or a view
-    /// whose rows are not code-addressable (an invalid operation: a string
-    /// layout).
+    /// Errors: `batch_rows == 0` or no columns (invalid input), or a view whose
+    /// rows are not code-addressable (an invalid operation: a string layout).
     pub fn code_chunks(
         &self,
         columns: &[QuadColumn],
@@ -196,6 +196,11 @@ impl VortexRdfStore {
                 }
                 MemoryRows::Windows(windows) => gathered_code_chunks(all, asked, columns, windows),
             });
+        }
+        // Rows that are one run of the base, neither served nor filtered:
+        // read as a located run of the quad table, through its probes.
+        if let Some(chunks) = self.view_run_chunks(columns, batch_rows) {
+            return Ok(chunks);
         }
         let names: Vec<&'static str> = columns.iter().map(|c| c.name()).collect();
         if let Some(memory) = self.quads.in_memory() {

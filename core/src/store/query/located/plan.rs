@@ -105,9 +105,11 @@ enum Base<'a> {
 
 impl<'a> Tables<'a> {
     /// The tables of `store`'s base, when a located run may answer for its
-    /// view: one over its base's every row, neither served (a served view
-    /// reads its index's own run) nor filtered on file (whose rows are fewer
-    /// than its base's). The caller checks the selection.
+    /// view: one nothing but its selection restricts, neither served (a
+    /// served view reads its index's own run) nor left to a filter on file
+    /// (a filter resolved into the selection restricts nothing more). The
+    /// caller checks the selection: every row for a probe's run, one run of
+    /// rows for a view's.
     pub(super) fn of(store: &'a VortexRdfStore) -> Option<Self> {
         let (cache, base) = match &store.quads.backend {
             Backend::InMemory(memory) if memory.serve.is_none() => {
