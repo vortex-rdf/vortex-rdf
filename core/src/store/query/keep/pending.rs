@@ -317,7 +317,8 @@ impl VortexRdfStore {
     /// at no reach, kept every row where they keep more, so their rows are
     /// the keeps' run: it is cached for the view and its
     /// clones, as a read that runs them whole caches theirs. The empty view
-    /// for no row, which reads nothing.
+    /// for no row, which reads nothing, and the view as it is, every row,
+    /// where no keep waits on it.
     pub(in crate::store) async fn pending_reaching(&self, reach: usize) -> Result<Self> {
         let unkept = self.without_pending_keeps();
         let Some(pending) = &self.pending_keeps else {

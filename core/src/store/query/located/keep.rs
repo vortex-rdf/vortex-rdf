@@ -21,8 +21,9 @@
 //! from class those rows, only in the zones they leave unsettled. Before any
 //! keep is listed, the run declines, for the general match, its keeps left
 //! to test where one of them is a keep that match looks up for less than the
-//! test costs: one on the slot the run sorts, which it searches, or a set of
-//! subjects, which it locates in the base, sorted by subject
+//! test costs: one on the slot the run sorts, or on the subject of a
+//! reference run, which it searches, or a set of subjects, which it locates
+//! in the base, sorted by subject
 //! ([`Question::RunDecline`]), on a copy index's run only while that match
 //! looks the keep up rather than pass over its view (`query/served/keep.rs`).
 //! On a copy index's gap run, whose view's rows that match leaves pending, it

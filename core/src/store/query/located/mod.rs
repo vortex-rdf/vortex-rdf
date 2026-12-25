@@ -13,7 +13,8 @@
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks)) and applies its
 //! keeps: by a bound slot's code, by a search of the slot the run sorts, by
 //! the rows a set or range lists in its slot's own index, or by a test
-//! of a short run's rows. Its terms are looked up as codes first, one
+//! of the run's rows, at most [`GAP_ROWS`](statistics::GAP_ROWS) of them.
+//! Its terms are looked up as codes first, one
 //! dictionary search each, on a store whose rows are all in its term
 //! dictionary; any other probe is answered through the general match of its
 //! codes. A located run's rows that the other bound slots are checked at,
@@ -407,14 +408,16 @@ impl VortexRdfStore {
     /// run of the longest bound prefix: by the quad table's whole-column
     /// bounds (a file's footer, an in-memory base's zone maps) for the whole
     /// table, then zone by zone where the checked columns have zone maps (in
-    /// memory, the quad table's and an index's `g`), and row by row
-    /// otherwise, up to [`GAP_ROWS`]. A bound `p` or `o` has a run in its
+    /// memory, every code column of the quad table and of an index), and row
+    /// by row otherwise, up to [`GAP_ROWS`]. A bound `p` or `o` has a run in its
     /// reference index too (`index:ref-p`, `index:ref-o`), which answers in
     /// the prefix run's place when it is strictly shorter (a hub subject's
     /// many quads give way to its rare object's few, `s ? o`), or alone when
     /// no prefix run does: its rows are read from the quad table, a bound
     /// graph checked on the child's own `g` where it holds one, zone by zone
-    /// at any length, and the other slots at the quad table's rows, up to
+    /// at any length, else at the quad table's rows, which the quad table's
+    /// zones of `g` class too, and the other slots at the quad table's rows;
+    /// a run checking any slot at the quad table's rows answers up to
     /// [`GAP_ROWS`].
     ///
     /// A code past the dictionary, or in a position no quad holds, matches

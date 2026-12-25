@@ -219,8 +219,9 @@ pub(crate) enum Event {
     /// an id list (`listed`) or as a run of rows.
     KeepPassed { rows: usize, listed: bool },
     /// A keep's pass classed its rows by its column's zones (an in-memory
-    /// view's selected rows, or a served view's index rows, the keeps a
-    /// bounded pass tests together classed together): this many in zones
+    /// view's selected rows, a served view's index rows, or a file view's
+    /// rows a split at a time, the keeps a bounded pass tests together
+    /// classed together): this many in zones
     /// holding none of its codes skipped, in zones holding only its codes
     /// taken untested, and the rest tested, up to where a bounded pass
     /// stopped. A served view's bounded pass tests its first piece whole,
@@ -354,8 +355,9 @@ pub(crate) enum Event {
     /// `??o?` view's set on `p` and any other view's set on `p` or `o`.
     LocatedKeepListed(u64),
     /// A probe's located run declined for the general match to answer: it
-    /// holds a set the general match looks up for less than testing the
-    /// run costs, or would test a keep on more rows than a checked run is
+    /// holds a keep the general match looks up for less than testing the
+    /// run costs (a set or range it searches, or a set of subjects it
+    /// locates), or would test a keep on more rows than a checked run is
     /// read row by row.
     LocatedKeepDeclined,
     /// A probe's located run left keeps to test on its rows as its blocks
@@ -391,8 +393,9 @@ pub(crate) enum Event {
     /// A located run's rows read at a checked column to check them, this
     /// many rows.
     CheckRead(u64),
-    /// A column's zone map read from its file, for a located run's checks or
-    /// a file filter's every-row zones.
+    /// A column's zone map read from its file, for a located run's checks, a
+    /// reference index run's graph check, a keep's pass or a file filter's
+    /// every-row zones.
     ZoneMapRead,
     /// A file's footer statistics converted to the exact bounds of its quad
     /// table's column, named.

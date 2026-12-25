@@ -456,7 +456,7 @@ mod tests {
         let mut builder = ZoneBuilder::new();
         builder.push(short, 0, 1);
         zones.set(2, builder.finish(short.len()).unwrap().unwrap());
-        // So does one of the same zones over another number of rows.
+        // It drops one of as many zones over another number of rows too.
         let fewer = &codes[..codes.len() - 1];
         let mut builder = ZoneBuilder::new();
         builder.push(&fewer[..ZONE_ROWS], 0, 1);

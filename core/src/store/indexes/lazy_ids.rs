@@ -204,8 +204,8 @@ impl LazyRowIds {
 
     /// The ids, computed and cached on the first call; the synchronous form,
     /// for in-memory sources (a file child's ids take I/O, and every consumer
-    /// of a file view's selection is async: see
-    /// [`materialized_async`](Self::materialized_async)). A file child's ids
+    /// of a file view's selection is async: see `materialized_async`, built
+    /// with the `file-io` feature). A file child's ids
     /// that `materialized_async` has already read come from the cache, which
     /// is how the file match folds them; unread ones never reach here.
     pub(crate) fn materialized(&self) -> Result<Buffer<RowId>> {

@@ -125,6 +125,9 @@ impl VortexRdfStore {
     /// clones, as does a window's or count's pass that keeps fewer rows than
     /// it reaches for. Until then [`view_statistics`](Self::view_statistics)
     /// bounds the rows by those before the keeps, with `pending_filter` set.
+    /// An error of a run of the waiting keeps, such as a file's I/O error,
+    /// comes back from the read that ran it, not from `keep`, and nothing of
+    /// that run is kept: the next read runs the keeps again.
     /// In memory a keep on a column no probe of the serving component reads
     /// runs when called, the keeps waiting before it with it. A set of at
     /// least 128 codes kept of a served view's whole run, with no keep
@@ -370,7 +373,7 @@ impl VortexRdfStore {
     /// are planned again with a keep this runs before them
     /// ([`keep`](Self::keep)). The keeps only a pass answers wait together,
     /// and a window or capped count of the view tests them all in one pass
-    /// that stops at its last row.
+    /// that stops at its last row, or at its cap.
     pub async fn keep_many(&self, keeps: &[(QuadColumn, Keep)]) -> Result<Self> {
         if keeps.is_empty() {
             return Ok(self.clone());
