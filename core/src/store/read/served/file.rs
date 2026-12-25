@@ -17,17 +17,19 @@ use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::read::chunks::file::cut_each;
 use crate::store::read::chunks::{CodeChunkStream, RowChunkStream, id_windows};
 use crate::store::scan::{file_reads::take_file_rows, file_scans::stream_rows};
-use crate::store::schema::{RowId, TermCode};
+use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::store::{LayoutStrategy, VortexRdfStore};
 
-/// The served file view's code chunks of the `picked` columns, `batch_rows`
-/// rows each, in its index's order
+/// The served file view's code chunks of `columns`, `batch_rows` rows each,
+/// in its index's order
 /// ([`ServedRead::code_chunks`](super::ServedRead::code_chunks)): each batch
-/// of points read straight into code buffers, or each scanned chunk's codes.
+/// of points read straight into code buffers, only the columns asked that
+/// the view's terms do not pin read ([`FileServePlan::codes_at`]), or each
+/// scanned chunk's codes.
 pub(super) fn code_chunks(
     file: &Arc<NativeStoreFile>,
     plan: &FileServePlan,
-    picked: Arc<[usize]>,
+    columns: Arc<[QuadColumn]>,
     batch_rows: usize,
 ) -> Result<CodeChunkStream> {
     let read = plan.read()?;
@@ -36,16 +38,14 @@ pub(super) fn code_chunks(
         // Kept rows, or runs: each batch's codes point by point,
         // straight into code buffers.
         PlanRead::Points(rows) => point_batches(rows, batch_rows, move |batch| {
-            let (plan, file) = (plan.clone(), Arc::clone(&file));
-            async move { plan.codes_at(&file, &batch).await }
+            let (plan, file, columns) = (plan.clone(), Arc::clone(&file), Arc::clone(&columns));
+            async move { plan.codes_at(&file, &batch, &columns).await }
         }),
         PlanRead::Scan(scan) => stream_rows(scan)?
-            .map(move |chunk| chunk.and_then(|chunk| plan.decoder().chunk_code_columns(&chunk)))
+            .map(move |chunk| chunk.and_then(|chunk| plan.decoder().chunk_codes(&chunk, &columns)))
             .boxed(),
     };
-    Ok(cut_each(codes, move |codes| {
-        code_slices(codes, Arc::clone(&picked), batch_rows)
-    }))
+    Ok(cut_each(codes, move |codes| code_slices(codes, batch_rows)))
 }
 
 /// The served file view's base rows of at least `columns`, `batch_rows` rows
@@ -149,18 +149,17 @@ async fn file_rows_in_order(
         .map_err(VortexRdfError::Vortex)
 }
 
-/// The `picked` columns of `codes` cut into slices of at most `batch_rows`
-/// rows, sharing their buffers, each cut when it is reached: a served file
-/// chunk's code chunks.
+/// The code columns `codes` (at least one, as a code chunk asks for) cut
+/// into slices of at most `batch_rows` rows, sharing their buffers, each cut
+/// when it is reached: a served file chunk's code chunks.
 fn code_slices(
-    codes: [Buffer<TermCode>; 4],
-    picked: Arc<[usize]>,
+    codes: Vec<Buffer<TermCode>>,
     batch_rows: usize,
 ) -> impl Iterator<Item = Result<Vec<Buffer<TermCode>>>> + Send + 'static {
     batch_ranges(codes[0].len(), batch_rows).map(move |rows| {
-        Ok(picked
+        Ok(codes
             .iter()
-            .map(|&k| codes[k].slice(rows.clone()))
+            .map(|column| column.slice(rows.clone()))
             .collect())
     })
 }

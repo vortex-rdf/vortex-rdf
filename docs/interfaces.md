@@ -15,7 +15,7 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L76), [`code_chunks`](../core/src/store/read/chunks.rs#L113) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L76), [`code_chunks`](../core/src/store/read/chunks.rs#L117) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
@@ -83,7 +83,12 @@ base a window of ids at a time.
 `code_columns_gathered` is the one-shot form, for a match the caller has
 counted and will consume whole: one call answers all four columns,
 zero-copy over the base's canonical code columns for a contiguous
-selection. On a file view whose pending filter no read by id
+selection. Rows that are one run of base rows no filter waits on, on file
+or over columns that stay encoded, it reads as a probe reads its located
+run, through the quad table's chunk probes, and the streams read them so a
+block at a time
+([`located/view.rs`](../core/src/store/query/located/view.rs)). On a file
+view whose pending filter no read by id
 serves, it evaluates the filter's masks split by split first and then reads
 only the rows they keep, point by point, by one take, or by projecting each
 split at its mask. The streams read such a view the same way, a split at a
@@ -95,9 +100,10 @@ JS's `match()` as terms, a chunk decoded at a time. A Python `match_codes`
 or Java `matchCodes` call given a cancel token returns its result when its
 gather completes before the cancel is observed, and raises `Cancelled`
 (Java: `CancellationException`) when the token is cancelled before the
-call or while the call waits for data; both bindings race their tokens, and
-run their batches of probes, through core's `blocking` module (the
-`blocking` feature).
+call, while the call waits for data, or, on file, while a read through the
+chunk probes yields between blocks of 65,536 rows; both bindings race their
+tokens, and run their batches of probes, through core's `blocking` module
+(the `blocking` feature).
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
@@ -118,7 +124,7 @@ any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L143), each distinct
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L147), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
 store's chunks hold codes, which `dict_reader` decodes). The bindings'
 chunked term reads are built on it (Java's `iterateQuads`, Python's
@@ -164,7 +170,9 @@ Every read is lazy, and a stream's first poll decides how it runs:
 - An in-memory view's reads — `row_chunks`, `code_chunks` — are CPU work on
   the polling task, and need no runtime.
 - A file-backed view reads its rows by id or scans the file's splits, as
-  it decides at that first poll. A read by id, a scan of one split
+  it decides at that first poll; a code read of one run of base rows that no
+  filter waits on reads it through the chunk probes instead, inline on the
+  polling task, as a probe's located run is read. A read by id, a scan of one split
   ([`MAX_INLINE_SPLITS`](../core/src/store/scan/file_scans.rs#L52)), and a
   scan first polled where no tokio runtime is current run inline on the
   polling task. Any other scan spawns its splits
