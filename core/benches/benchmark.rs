@@ -1075,12 +1075,12 @@ fn five_subjects(view: &VortexRdfStore) -> vortex_rdf_core::Keep {
 }
 
 /// [`served_view_kept_pass_window`] kept by [`five_subjects`]: the keep
-/// admits fewer rows than the window. The range moves the view's run to the
-/// base's rows of the five subjects, which the window reads, where checking
-/// them costs less than testing the range at the run's rows (`RunToBase`);
-/// before that move the window ran its pass over every row of the run, as
-/// [`served_window_kept_pass_to_the_end`] still does. The name is kept for
-/// the bench's history.
+/// admits fewer rows than the window, so the window runs its pass over every
+/// row of the run. The range asks whether the view's run moves to the
+/// base's rows of the five subjects (`RunToBase`), its subjects searched in
+/// the base when the keep is called; on this store testing the range at the
+/// run's rows costs less, and the pass answers, as for
+/// [`served_window_kept_pass_to_the_end`].
 #[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
 fn served_view_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictResidency) {
     let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());

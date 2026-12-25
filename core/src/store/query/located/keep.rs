@@ -42,6 +42,7 @@
 
 use std::ops::Range;
 
+use super::RunMove;
 use super::column::Column;
 use super::plan::{Tables, sorted_run, sorted_slot};
 use super::run::{Check, CheckKind, LocatedRun, OtherReference, Rows, RunTable};
@@ -678,39 +679,97 @@ fn shared(a: &Range<u64>, b: &Range<u64>) -> Range<u64> {
 }
 
 /// The quad table's run of the rows of the subject range `range` in
-/// `tables`' base, sorted by subject, found by two searches
-/// ([`subject_rows`]), where checking `codes`' bound slots at those rows
-/// costs less than testing the range at a run's `run_rows` rows
-/// ([`Question::RunToBase`]): checked there against every bound slot
-/// ([`sorted_run`]) and admitted as a planned run is ([`admit`]), its rows
-/// in base order. Decided by the store and the range alone, so a run whose
-/// rows are known asks it unlocated
-/// ([`run_moves_to_base`](VortexRdfStore::run_moves_to_base)). `None`
-/// where the run stays: a chunk declines a search, the move costs more, or
-/// the moved run is not admitted.
+/// `tables`' base, where a run of `run_rows` rows moves to them
+/// ([`moving_rows`]): checked there against every bound slot of `codes`
+/// and admitted as a planned run is ([`moved_run_at`]), its rows in base
+/// order. Decided by the store and the range alone, so a run whose rows are
+/// known asks it unlocated
+/// ([`run_move_now`](VortexRdfStore::run_move_now)). `None` where the run
+/// stays: a chunk declines a search, the move costs more, or the moved run
+/// is not admitted.
 pub(super) async fn moved_run(
     codes: [Option<TermCode>; 4],
     range: [TermCode; 2],
     run_rows: u64,
     tables: &Tables<'_>,
 ) -> Result<Option<LocatedRun>> {
+    let Some(rows) = moving_rows(range, run_rows, tables).await? else {
+        return Ok(None);
+    };
+    moved_run_at(codes, rows, tables).await
+}
+
+/// The quad table's run of `rows`, found for a move ([`moving_rows`]),
+/// checked against every bound slot of `codes` ([`sorted_run`]) and
+/// admitted as a planned run is ([`admit`]): `None` where it is not.
+pub(super) async fn moved_run_at(
+    codes: [Option<TermCode>; 4],
+    rows: Range<u64>,
+    tables: &Tables<'_>,
+) -> Result<Option<LocatedRun>> {
+    let Some(quads) = tables.sorted(0) else {
+        return Ok(None);
+    };
+    // The quad table's run, led by no bound slot.
+    admit(sorted_run(codes, 0, 0, quads, rows), tables).await
+}
+
+/// The quad table's rows of the subject range `range` in `tables`' base,
+/// sorted by subject, found by two searches ([`subject_rows`]), where
+/// checking a run's bound slots at those rows costs less than testing the
+/// range at the run's `run_rows` rows ([`Question::RunToBase`]). `None`
+/// where the run stays: the base has no quad table to search, a chunk
+/// declines a search, or the move costs more.
+async fn moving_rows(
+    range: [TermCode; 2],
+    run_rows: u64,
+    tables: &Tables<'_>,
+) -> Result<Option<Range<u64>>> {
     let Some(quads) = tables.sorted(0) else {
         return Ok(None);
     };
     let Some(rows) = subject_rows(&quads[QuadColumn::S.index()], range).await? else {
         return Ok(None);
     };
+    Ok(moving(rows, run_rows))
+}
+
+/// [`moving_rows`] told now, where the base's subject column searches for
+/// the range's rows read nothing (in memory, or a file's chunks they need
+/// already fetched): the run stays, or moves to the rows found
+/// ([`RunMove::To`]), searched and asked of the planner once, as
+/// [`moving_rows`] does. [`RunMove::Unsearched`] where a search needs a
+/// chunk not fetched yet.
+pub(super) fn moving_now(range: [TermCode; 2], run_rows: u64, tables: &Tables<'_>) -> RunMove {
+    let Some(quads) = tables.sorted(0) else {
+        return RunMove::Stays;
+    };
+    let subjects = &quads[QuadColumn::S.index()];
+    let mut bounds = [0; 2];
+    for (bound, code) in bounds.iter_mut().zip(range) {
+        match subjects.lower_bound_now(code) {
+            Some(Some(row)) => *bound = row,
+            // A chunk declines the search: the run stays.
+            Some(None) => return RunMove::Stays,
+            None => return RunMove::Unsearched { range, run_rows },
+        }
+    }
+    match moving(bounds[0]..bounds[1], run_rows) {
+        Some(rows) => RunMove::To(rows),
+        None => RunMove::Stays,
+    }
+}
+
+/// `rows`, the quad table's of a subject range, where a run of `run_rows`
+/// rows moves to them ([`Question::RunToBase`]); `None` where it stays.
+fn moving(rows: Range<u64>, run_rows: u64) -> Option<Range<u64>> {
     let base_rows = rows.end - rows.start;
-    if !decide(Question::RunToBase {
+    decide(Question::RunToBase {
         base_rows,
         rows: run_rows,
     })
     .is_lookup()
-    {
-        return Ok(None);
-    }
-    // The quad table's run, led by no bound slot.
-    admit(sorted_run(codes, 0, 0, quads, rows), tables).await
+    .then_some(rows)
 }
 
 /// The quad table's rows whose subjects range over `lo..hi`, one run of a

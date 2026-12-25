@@ -34,6 +34,8 @@
 //! variants need the `file-io` feature: without it (wasm) an in-memory
 //! store locates runs as a native one does.
 
+use std::ops::Range;
+
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
@@ -76,6 +78,23 @@ pub(in crate::store::query) fn every_row_tested(
             let cut = subject_sorted && *column == QuadColumn::S && matches!(keep, Keep::Range(..));
             !bound[slot] && !keep.is_empty() && !listed && !cut
         })
+}
+
+/// What a keep tells, before reading, of whether a run moves to the quad
+/// table's rows of a subject range
+/// ([`run_move_now`](VortexRdfStore::run_move_now)).
+pub(in crate::store::query) enum RunMove {
+    /// The run stays.
+    Stays,
+    /// The run moves to these rows of the quad table, where they are
+    /// admitted ([`moved_run_at`](keep::moved_run_at)).
+    To(Range<u64>),
+    /// The base's subject column is a file's, whose searches for the rows
+    /// of `range` may read: they tell.
+    Unsearched { range: [TermCode; 2], run_rows: u64 },
+    /// The located run may not be the run asked of, nor answer unread: the
+    /// caller asks it.
+    Unlocated,
 }
 
 /// What the located run of a pattern answers for a read of keeps
@@ -299,45 +318,72 @@ impl VortexRdfStore {
         Ok(PatternRows::Kept(rows))
     }
 
-    /// Whether the run of `pattern` (`?p??` or `?p?g`) in `index:posg`, the
-    /// copy that sorts the subject behind its key, of `run_rows` rows,
-    /// moves to the quad table's rows of the subject range `keep`, as its
-    /// located run's keep would move it ([`moved_run`](keep::moved_run)):
-    /// asked of the run's row count, the run itself not located, as a
-    /// served view's run, whose rows its plan located, is asked at its keep
-    /// ([`served_range_moves`](Self::served_range_moves)). Decided by the
-    /// store and the range alone, as each read's located run decides it.
-    /// False where no run is located ([`locate_enabled`]), for another keep,
-    /// a run too short to move to any rows of the quad table, or a base not
-    /// sorted by subject. `None` where the located run may not be that run,
+    /// What a keep tells unread of whether the run of `pattern` (`?p??` or
+    /// `?p?g`) in `index:posg`, the copy that sorts the subject behind its
+    /// key, of `run_rows` rows, moves to the quad table's rows of the
+    /// subject range `keep`, as its located run's keep would move it
+    /// ([`moved_run`](keep::moved_run)): asked of the run's row count, the
+    /// run itself not located, as a served view's run, whose rows its plan
+    /// located, is asked at its keep
+    /// ([`served_range_move`](Self::served_range_move)). Decided by the
+    /// store and the range alone, as each read's located run decides it,
+    /// the rest told by [`run_moves_to_base`](Self::run_moves_to_base).
+    /// [`RunMove::Stays`] where no run is located ([`locate_enabled`]), for
+    /// another keep, a run too short to move to any rows of the quad table,
+    /// a base not sorted by subject, or one whose subject column, in memory,
+    /// holds too many rows of the range ([`keep::moving_now`]).
+    /// [`RunMove::Unlocated`] where the located run may not be that run,
     /// nor answer unread, for the caller to ask it: the base reads
     /// `index:posg` through no probe, or the run checks `?p?g`'s graph row
     /// by row past [`gap_rows`](statistics::gap_rows), answering only where
     /// its zones decide the check.
-    pub(in crate::store::query) async fn run_moves_to_base(
+    pub(in crate::store::query) fn run_move_now(
         &self,
         pattern: CodePattern,
         keep: &Keep,
         run_rows: u64,
-    ) -> Result<Option<bool>> {
+    ) -> RunMove {
         let Keep::Range(lo, hi) = keep else {
-            return Ok(Some(false));
+            return RunMove::Stays;
         };
         if !locate_enabled()
             || !self.quads.subject_sorted()
             || !crate::store::query::planner::moves_to_some_base(run_rows)
         {
-            return Ok(Some(false));
+            return RunMove::Stays;
         }
         let tables = plan::Tables::base(self);
         let codes = pattern.slots();
         let probed = plan::sorted_table(StoreTable::Posg).and_then(|posg| tables.sorted(posg));
         let checked = codes[QuadColumn::G.index()].is_some() && run_rows > statistics::gap_rows();
         if probed.is_none() || checked {
-            return Ok(None);
+            return RunMove::Unlocated;
         }
-        let moved = keep::moved_run(codes, [*lo, *hi], run_rows, &tables);
-        Ok(Some(moved.await?.is_some()))
+        keep::moving_now([*lo, *hi], run_rows, &tables)
+    }
+
+    /// Whether the run of `pattern` moves to the quad table's rows of a
+    /// subject range, as [`run_move_now`](Self::run_move_now) left it
+    /// `told`: the rows found are admitted, or the file's subject column
+    /// searched for them first, as the located run's keep finds and admits
+    /// them ([`moved_run`](keep::moved_run)). `None` where the caller asks
+    /// the located run ([`RunMove::Unlocated`]).
+    pub(in crate::store::query) async fn run_moves_to_base(
+        &self,
+        pattern: CodePattern,
+        told: RunMove,
+    ) -> Result<Option<bool>> {
+        let tables = plan::Tables::base(self);
+        let codes = pattern.slots();
+        let moved = match told {
+            RunMove::Stays => return Ok(Some(false)),
+            RunMove::Unlocated => return Ok(None),
+            RunMove::To(rows) => keep::moved_run_at(codes, rows, &tables).await?,
+            RunMove::Unsearched { range, run_rows } => {
+                keep::moved_run(codes, range, run_rows, &tables).await?
+            }
+        };
+        Ok(Some(moved.is_some()))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed

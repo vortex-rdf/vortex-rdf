@@ -72,6 +72,7 @@ use std::borrow::Cow;
 use crate::error::Result;
 use crate::store::Backend;
 use crate::store::VortexRdfStore;
+use crate::store::query::located::RunMove;
 use crate::store::query::served::Served;
 use crate::store::schema::QuadColumn;
 
@@ -232,9 +233,14 @@ impl VortexRdfStore {
         // whether its run moves to the base's rows of it: if so a lookup
         // waits, each read taking those rows, else the pass, as below.
         // Boxed: the move's searches would otherwise enlarge every keep's
-        // future; weighed first, so no other keep allocates it.
-        if !self.has_pending_keeps() && self.served_range_may_move(column, keep) {
-            if Box::pin(self.served_range_moves(keep)).await? {
+        // future; told first, so neither a keep whose run stays unread nor
+        // any other keep allocates it.
+        if !self.has_pending_keeps()
+            && let Some(told) = self.served_range_move(column, keep)
+        {
+            if !matches!(told, RunMove::Stays)
+                && Box::pin(self.served_range_moves(told, keep)).await?
+            {
                 return Ok(self.with_waiting_lookup(column, keep));
             }
             return self.pass_waits(column, keep).await;

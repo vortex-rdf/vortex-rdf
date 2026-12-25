@@ -112,7 +112,7 @@ use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::indexes::{KeyRole, ServedSpan};
 use crate::store::query::keep::{Keep, KeepTest, Located, pinned_past_prefix};
-use crate::store::query::located::PatternRows;
+use crate::store::query::located::{PatternRows, RunMove};
 use crate::store::query::planner::{Question, decide, moves_to_some_base};
 use crate::store::schema::QuadColumn;
 
@@ -365,29 +365,39 @@ impl VortexRdfStore {
     }
 
     /// Whether this served view's `keep` of `column` asks whether its run
-    /// moves ([`served_range_moves`](Self::served_range_moves)): a subject
-    /// range kept of its whole run, behind the run's key. False for a view
-    /// no plan serves, another keep, a narrowed view, a run too short to
-    /// move to any rows of the base, or a base not sorted by subject.
-    /// Weighed before the move's future is boxed, so a keep that asks
-    /// nothing allocates none: a set fails it at the keep's kind.
-    pub(in crate::store::query) fn served_range_may_move(
+    /// moves to the base's rows of the range, and what the keep tells of it
+    /// unread ([`run_move_now`](Self::run_move_now)): asked of a subject
+    /// range kept of its whole run, behind the run's key, of the run's rows
+    /// its plan located, the run not located again and none of its rows
+    /// read. `None` for a view no plan serves, another keep, or a narrowed
+    /// view. Told before any future is boxed, so a keep whose run stays
+    /// unread (a base in memory) allocates none, nor one that asks nothing:
+    /// a set fails it at the keep's kind. Where a file's location declined
+    /// the keep asks the located run ([`RunMove::Unlocated`]).
+    pub(in crate::store::query) fn served_range_move(
         &self,
         column: QuadColumn,
         keep: &Keep,
-    ) -> bool {
-        matches!(keep, Keep::Range(..))
-            && Served::of(&self.quads).is_some_and(|served| {
-                served.keys().role(column) == KeyRole::Behind
-                    && served.may_look_up(column, keep, true)
-            })
+    ) -> Option<RunMove> {
+        if !matches!(keep, Keep::Range(..)) {
+            return None;
+        }
+        let served = Served::of(&self.quads)?;
+        if served.keys().role(column) != KeyRole::Behind || !served.may_look_up(column, keep, true)
+        {
+            return None;
+        }
+        let Some(rows) = served.run_rows() else {
+            return Some(RunMove::Unlocated);
+        };
+        Some(self.run_move_now(served_pattern(&served), keep, rows as u64))
     }
 
-    /// Whether this served view's subject range `keep`, one
-    /// [`served_range_may_move`](Self::served_range_may_move) admits, is a
-    /// lookup (see the module docs): its pattern's run moves to the base's
-    /// rows of the range, asked of the run's rows its plan located, the run
-    /// not located again and none of its rows read
+    /// Whether this served view's subject range `keep` is a lookup (see the
+    /// module docs), its move as the keep told it
+    /// ([`served_range_move`](Self::served_range_move)): its pattern's run
+    /// moves to the base's rows of the range, the rows found admitted or a
+    /// file's subject column searched for them first
     /// ([`run_moves_to_base`](Self::run_moves_to_base)), as each read's
     /// located run moves it ([`served_moved_rows`](Self::served_moved_rows)),
     /// so a read takes them in base order where the move answers and the
@@ -395,19 +405,22 @@ impl VortexRdfStore {
     /// each read alike. Where a file's location declined, or that located
     /// run may not be the plan's run, nor answer unread, the keep asks it
     /// as each read does.
-    pub(in crate::store::query) async fn served_range_moves(&self, keep: &Keep) -> Result<bool> {
+    pub(in crate::store::query) async fn served_range_moves(
+        &self,
+        told: RunMove,
+        keep: &Keep,
+    ) -> Result<bool> {
         let Some(served) = Served::of(&self.quads) else {
             return Ok(false);
         };
-        if let Some(rows) = served.run_rows() {
-            let [subject, predicate, object, graph] = served.keys().pins();
-            let pattern = CodePattern::new(subject, predicate, object, graph);
-            if let Some(moves) = self.run_moves_to_base(pattern, keep, rows as u64).await? {
-                return Ok(moves);
-            }
+        if let Some(moves) = self
+            .run_moves_to_base(served_pattern(&served), told)
+            .await?
+        {
+            return Ok(moves);
         }
         // Boxed: the run's location would otherwise enlarge the future of
-        // every move asked above.
+        // every move told above.
         let moved = Box::pin(self.served_moved_rows(&served, keep, 0)).await?;
         Ok(moved.is_some())
     }
@@ -460,8 +473,7 @@ impl VortexRdfStore {
         keep: &Keep,
         reach: usize,
     ) -> Result<Option<Vec<u64>>> {
-        let [subject, predicate, object, graph] = served.keys().pins();
-        let pattern = CodePattern::new(subject, predicate, object, graph);
+        let pattern = served_pattern(served);
         let every_row = self.derived(self.quads.unrestricted());
         let keeps = [(QuadColumn::S, keep)];
         Ok(
@@ -601,4 +613,11 @@ impl Served<'_> {
         };
         Ok(Some(self.rows_in(rows, &runs).await?))
     }
+}
+
+/// The pattern a served view's run answers: its pins, which describe its
+/// every match.
+fn served_pattern(served: &Served<'_>) -> CodePattern {
+    let [subject, predicate, object, graph] = served.keys().pins();
+    CodePattern::new(subject, predicate, object, graph)
 }
