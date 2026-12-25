@@ -930,6 +930,26 @@ async fn the_subject_range_view_benches_read_the_range() {
     }
 }
 
+/// The codes of the subject-range benches' names, every `every`th
+/// (`n00000`, then `n{every:05}`, ...), and of the first 100 of their
+/// subjects, as the object-then-subject benches keep them.
+async fn every_names_and_subjects(store: &VortexRdfStore, every: usize) -> (Keep, Keep) {
+    let named: Vec<usize> = (0..range_bench_store::RANGE_SUBJECTS)
+        .step_by(every)
+        .collect();
+    let mut codes = Vec::with_capacity(named.len() + 100);
+    for (prefix, i) in named
+        .iter()
+        .map(|i| ("n", i))
+        .chain(named[..100].iter().map(|i| ("s", i)))
+    {
+        let term = range_bench_store::range_iri(&format!("{prefix}{i:05}"));
+        codes.push(code_of(store, &format!("<{}>", term.as_str())).await);
+    }
+    let subjects = codes.split_off(named.len());
+    (Keep::set(codes), Keep::set(subjects))
+}
+
 /// The view `view_keep_object_then_subject` benches: `(? range/name ? ?)`
 /// kept to 400 names, every 50th, then to the first 100 of their subjects,
 /// one keep at a time. The names wait as a pass over the view's 20,000
@@ -943,37 +963,58 @@ async fn the_object_then_subject_benches_locate_the_subjects() {
         return;
     }
     let quads: Vec<Quad> = range_bench_store::quads().collect();
-    let named: Vec<usize> = (0..range_bench_store::RANGE_SUBJECTS).step_by(50).collect();
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
         let layout = LayoutStrategy::Dictionary;
         let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
         for (residency, store) in &stores {
             let what = format!("{index:?}, {residency}");
-            let mut names = Vec::new();
-            for i in &named {
-                let spelling = format!("<http://example.org/range/n{i:05}>");
-                names.push(code_of(store, &spelling).await);
-            }
-            let mut subjects = Vec::new();
-            for i in &named[..100] {
-                let spelling = format!("<http://example.org/range/s{i:05}>");
-                subjects.push(code_of(store, &spelling).await);
-            }
+            let (names, subjects) = every_names_and_subjects(store, 50).await;
             let name = iri("range/name");
             let view = matched_view(store, None, Some(&name), None, None).await;
             let rec = Recorder::start();
-            let by_name = view.keep(QuadColumn::O, &Keep::set(names)).await.unwrap();
+            let by_name = view.keep(QuadColumn::O, &names).await.unwrap();
             assert_eq!(rec.count(&Event::KeepPending), 1, "{what}: the names wait");
-            let kept = by_name
-                .keep(QuadColumn::S, &Keep::set(subjects))
-                .await
-                .unwrap();
+            let kept = by_name.keep(QuadColumn::S, &subjects).await.unwrap();
             let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
             assert_eq!(located, 1, "{what}: the subjects located");
             assert_eq!(served_component(&kept), None, "{what}: on the base");
             drop(rec);
             assert_eq!(kept.size().await.unwrap(), 100, "{what}: count");
         }
+    }
+}
+
+/// The view `view_keep_searched_object_then_subject` benches, by copy:
+/// `(? range/name ? ?)` kept to 200 names, every 100th, then to the first
+/// 100 of their subjects, one keep at a time. The names wait as a lookup of
+/// the served run (at least the 128 codes a lookup needs to wait, at most
+/// the 220 a search of the view's 20,000 rows answers); the subjects are
+/// planned with it, located in the base first, so the view is one on the
+/// base holding the 100 subjects' rows, and the lookup never runs.
+#[tokio::test]
+async fn the_searched_object_then_subject_benches_locate_the_subjects() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
+    let layout = LayoutStrategy::Dictionary;
+    let index = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, layout, index).await;
+    for (residency, store) in &stores {
+        let (names, subjects) = every_names_and_subjects(store, 100).await;
+        let name = iri("range/name");
+        let view = matched_view(store, None, Some(&name), None, None).await;
+        let rec = Recorder::start();
+        let by_name = view.keep(QuadColumn::O, &names).await.unwrap();
+        let waits = rec.count(&Event::LookupWaiting);
+        assert_eq!(waits, 1, "{residency}: the names' lookup waits");
+        let kept = by_name.keep(QuadColumn::S, &subjects).await.unwrap();
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        assert_eq!(located, 1, "{residency}: the subjects located");
+        assert_eq!(served_component(&kept), None, "{residency}: on the base");
+        assert_eq!(kept.size().await.unwrap(), 100, "{residency}: count");
+        let searched = rec.count_where(|e| matches!(e, Event::ServedKeepSearched(_)));
+        assert_eq!(searched, 0, "{residency}: the lookup never runs");
     }
 }
 
