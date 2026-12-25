@@ -101,8 +101,8 @@ override_hook! {
 
     /// While alive, this thread's FSST training samples hold at most
     /// `(terms, bytes)` in place of `SAMPLE_TERMS` and `SAMPLE_BYTES`
-    /// (`TermSample`), so a handful of terms makes a sample smaller than its
-    /// dictionary.
+    /// (`TermSample`), so a handful of terms makes a sample smaller than the
+    /// terms it is drawn from.
     SAMPLE_SIZE: (usize, usize), sample_size, SampleSize;
 
     /// While alive, every out-of-core build on this thread spills its term
