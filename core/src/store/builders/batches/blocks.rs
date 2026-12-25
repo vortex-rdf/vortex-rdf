@@ -23,8 +23,9 @@ use crate::observe::observe;
 use crate::store::builders::budget::BLOCK_CACHE_BYTES;
 use crate::store::builders::runs::Rank;
 use crate::store::builders::spill::{spill_io_error, spill_open_error};
-use crate::store::layouts::dictionary::sample::{TermColumn, TermCompressor};
+use crate::store::layouts::dictionary::sample::TermCompressor;
 use crate::store::layouts::dictionary::storage::{fsst_code_offsets, fsst_decode_into};
+use crate::store::layouts::dictionary::windows::TermColumn;
 
 /// Terms a block holds: rank `r` is term `r % BLOCK_TERMS` of block
 /// `r / BLOCK_TERMS`, and only the last block holds fewer.
@@ -312,6 +313,7 @@ mod tests {
     use super::*;
     use crate::error::VortexRdfError;
     use crate::observe::{Event, Recorder};
+    use crate::store::layouts::dictionary::sample::TermSample;
     use crate::store::layouts::dictionary::windows::tests::sorted_terms;
     use crate::tests::heap::peak_growth;
 
@@ -326,9 +328,11 @@ mod tests {
     }
 
     /// The block store of `terms`, written under `dir` with a compressor
-    /// trained on them.
+    /// trained on their sample, as a build's is.
     fn store_of(dir: &Path, terms: &[String]) -> BlockStore {
-        let compressor = TermCompressor::train(terms.iter().map(String::as_str)).unwrap();
+        let mut sample = TermSample::new();
+        sample.absorb(terms.iter().map(String::as_str));
+        let compressor = sample.train().unwrap();
         let mut writer = BlockStoreWriter::create(dir, compressor).unwrap();
         for term in terms {
             writer.push(term).unwrap();

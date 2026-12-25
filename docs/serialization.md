@@ -270,14 +270,14 @@ growth holds beside them, the spiller's sort scratch (8 bytes an id) and what
 the freeze takes (24 bytes a term). The batch closes after a quad that brings
 the estimate to the term share, or once its ids near `u32::MAX`
 ([`batch_full`](../core/src/store/builders/batches/mod.rs#L50)). Closing it
-([`Batches::close`](../core/src/store/builders/batches/mod.rs#L148)) spills its
+([`Batches::close`](../core/src/store/builders/batches/mod.rs#L168)) spills its
 buffer as a run, full or not, so every run's ids come from one batch; writes
 its terms in byte order (`terms_N.bin`) and each id's rank among them
-(`rank_of_N.bin`); folds its terms into the FSST training sample
-([§7](#7-columns-per-layout)); and clears the interner for the next batch,
-whose ids start again from 0, keeping its allocations. A term larger than the
-whole term share is not refused: the quad that brings it closes its batch,
-and the next quad opens another. A term past 4 GiB is a `Serialization`
+(`rank_of_N.bin`); under the string layouts, folds its terms into the
+sample the block store's symbol table is trained on (below); and clears the
+interner for the next batch, whose ids start again from 0, keeping its
+allocations. A term larger than the whole term share is not refused: the
+quad that brings it closes its batch, and the next quad opens another. A term past 4 GiB is a `Serialization`
 error, a spilled term's length being a `u32`. A build that closes no batch,
 as every build whose terms fit the term share, holds its terms until the
 freeze, as below.
@@ -292,7 +292,7 @@ is sorted here, its ids replaced by their ranks
 ([`SpilledQuads::ranked`](../core/src/store/builders/runs/quads.rs#L234)), so its
 sort compares integers where a spilled run's compares terms. Under the
 Dictionary layout the ranked terms stream into the term dictionary's windows
-([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L57)), a
+([`WindowBuilder`](../core/src/store/layouts/dictionary/windows.rs#L66)), a
 rank's code its position, each term copied into its window and freed as the
 windows fill, so the terms are never held twice; the string layouts keep the
 sorted terms to spell the ranks back from. From here on a rank is a `u64` in memory, and the freeze fixes how many
@@ -326,20 +326,25 @@ equal records, which the merge keeps once. A build of more batches than the
 fan-in pre-merges their term files first, as it does runs. After the freeze
 no per-term structure is held in memory: the merges read rank records, and a
 Dictionary-layout code is its rank. The dictionary's bytes are the ones a
-single batch would have built: its windows hold the same terms, and its FSST
-symbol table is trained on a sample any split of the terms draws identically
+single batch would have built: its windows hold the same terms, and each
+window's symbol table is trained on its own terms
 ([§7](#7-columns-per-layout)).
 
 **The block store.** The string layouts write terms, not codes, so a
 string-layout build spells every rank of every row back into its term as it
 writes: the quad table's columns and its index children's. One batch keeps
 its sorted terms in memory for that; a build of several writes them to a
-block store instead ([`BlockStore`](../core/src/store/builders/batches/blocks.rs#L147)):
+block store instead ([`BlockStore`](../core/src/store/builders/batches/blocks.rs#L148)):
 the terms in rank order, 64 to a block (rank *r* in block *r* / 64), each
-block an FSST array compressed with the symbol table trained on the terms'
-sample, so a term decodes without its neighbours, and an index of where each block starts. The
-files are read with seeks, not mapped (mapped pages would count in the
-build's resident memory), through one cache of 8 MiB, and a chunk's ranks are
+block an FSST array compressed with one symbol table, so a term decodes
+without its neighbours, and an index of where each block starts. The table
+is trained on a sample of the terms
+([`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L121)): the
+distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L42),
+up to 65,536 terms and 16 MiB of them, a set the batches draw identically
+however they split the terms, so the store's bytes do not depend on the
+build's budget. The files are read with seeks, not mapped (mapped pages
+would count in the build's resident memory), through one cache of 8 MiB, and a chunk's ranks are
 spelled in rank order, so each block a chunk touches is read once for it:
 the subjects' blocks in order, the predicates' and graphs' from a few cached
 blocks, the objects' at random. A build whose block store outgrows the
@@ -491,7 +496,7 @@ merge opens up to 128 runs at once and suggests raising the open-file limit
 ### 6.1 The memory budget
 
 A build reads its budget once, when it starts, from `VORTEX_RDF_BUILD_MEMORY`
-([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L33)): a whole
+([`BUILD_MEMORY_VAR`](../core/src/store/builders/budget.rs#L35)): a whole
 number of bytes, optionally followed by a binary multiple, `K`, `M`, `G` or
 `T` in any case (`1G`, `512M`, `1073741824`); unset, 1 GiB. A value that is
 not a byte count (`1.5G`, `1GiB`, an empty string, a count past `u64::MAX`)
@@ -501,10 +506,10 @@ error names. Both are reported before any input is read. The budget is per
 build: two builds running at once, two threads of one Python process or two
 CLI processes, take a budget each.
 
-The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L164))
+The build splits it ([`MemoryPlan`](../core/src/store/builders/budget.rs#L171))
 into a *reserve* for what does not grow with its distinct terms, and the
 *term share* left beside it, which bounds one batch of terms
-([`term_share`](../core/src/store/builders/budget.rs#L232)). The reserve's
+([`term_share`](../core/src/store/builders/budget.rs#L239)). The reserve's
 parts are each estimated at their fullest:
 
 | Part | Bytes |
@@ -513,13 +518,13 @@ parts are each estimated at their fullest:
 | each requested index family's two spillers | 1,048,576 entries each at eight-byte ranks: 48 MiB for the reference index, 80 MiB for the copy index |
 | the predicate counts' pair buffer (Dictionary) | 1,048,576 pairs × 16 bytes: 16 MiB |
 | the merges' read buffers | 128 runs × 8 KiB, twice: 2 MiB |
-| the FSST training sample | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
-| the terms being written | one dictionary window, 16 MiB (Dictionary), or the block store's cache, 8 MiB (string layouts) |
+| the FSST training sample (string layouts) | 16 MiB of terms and 64 bytes a term beside them, and 3 MiB of keys while it is drawn: 23 MiB |
+| the terms being written | one dictionary window, 16 MiB, and 5 MiB to train its symbol table (Dictionary), or the block store's cache, 8 MiB (string layouts) |
 | the root chunks the writer holds | 4 chunks of 100,000 rows, 8 bytes a cell (Dictionary) or 96 (string layouts): 12 MiB, 146 MiB (Default), 256 MiB (TypedObject) |
 | the writer's share | an eighth of the budget |
 
 The writer's share sets how many chunks each of the writer's column pipelines
-compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L251)):
+compresses at once ([`write_concurrency`](../core/src/store/builders/budget.rs#L258)):
 the share split across the widest table's columns, 2 MiB of each column's
 for its buffered output and 4 MiB for each chunk in compression, at least
 one chunk and at most one a core. At the default budget a four-column table
@@ -533,7 +538,7 @@ its reserve, the writer's share growing with the budget:
 
 | Build | none | `SecondaryByReference` | `SecondaryByCopy` | both |
 |---|---|---|---|---|
-| `Dictionary` | 173 MiB | 228 MiB | 265 MiB | 320 MiB |
+| `Dictionary` | 153 MiB | 208 MiB | 244 MiB | 299 MiB |
 | `Default` | 299 MiB | 354 MiB | 391 MiB | 446 MiB |
 | `TypedObject` | 425 MiB | 480 MiB | 516 MiB | 571 MiB |
 
@@ -588,7 +593,7 @@ What the budget does not hold:
 The in-memory pipeline ([§5](#5-pipeline-a--sorted-in-memory)) has no budget:
 it holds the dataset and its terms in memory, and caps the Dictionary
 layout's terms at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)).
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L40)).
 
 ---
 
@@ -618,25 +623,24 @@ is the sorted set of every distinct term of the dataset — subjects, predicates
 objects and graph names in one namespace, the default graph's `""` included. A
 term's code is its position, so code order equals string order and a bound
 term resolves to its code by binary search. The frozen column is
-FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L86)):
-one symbol table is trained on a sample of the terms
-([`TermCompressor::train`](../core/src/store/layouts/dictionary/sample.rs#L235);
-a build of several batches folds each batch's terms into one
-[`TermSample`](../core/src/store/layouts/dictionary/sample.rs#L148) as the
-batch closes), and the
-terms are compressed in independent windows of
+FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L84))
+in independent windows of
 [`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)
-(65,536) terms, each window a self-contained FSST array. The sample is the
-distinct terms of least [`stable_hash`](../core/src/store/layouts/dictionary/sample.rs#L46),
-up to 65,536 terms and 16 MiB of them: a set the build's batches draw
-identically however they split the terms, so the dictionary's bytes do not
-depend on its budget. A dictionary within both limits is its own sample,
-trained on whole as it always was, with no term hashed.
+(65,536) terms, each window a self-contained FSST array
+([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L127)):
+its symbol table is trained on its own terms, sorted neighbours that share
+more of their substrings with each other than with the column at large, and
+its terms' lengths are bit-packed at the width of its longest term, one
+bit at least: one node, as a read that rebuilds the window from the file
+decodes every node of it. A window depends on its terms alone, so the
+dictionary's
+bytes do not depend on how a build splits its terms into batches, nor on its
+budget.
 
 A file's dictionary has no limit on its terms, and neither has the
 out-of-core build ([§6](#6-pipeline-b--sorted-out-of-core)). The in-memory
 pipeline ([§5](#5-pipeline-a--sorted-in-memory)) caps them at `i32::MAX`
-([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)),
+([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L40)),
 and so does an engine that narrows codes to `Int32`, which checks the
 dictionary's length first
 ([interfaces §1](interfaces.md#1-rows-as-columns-without-arrow)).
@@ -747,7 +751,7 @@ flowchart TD
 - **Concurrency.** Vortex's pipeline compresses, and aggregates zone
   statistics for, a chunk a core at once in each column. A build's write
   compresses as many as its memory budget allows instead
-  ([`write_concurrency`](../core/src/store/builders/budget.rs#L251),
+  ([`write_concurrency`](../core/src/store/builders/budget.rs#L258),
   [§6.1](#61-the-memory-budget)), its every column but the id columns
   taking the stock pipeline at that concurrency
   ([`string_column_strategy`](../core/src/io/container/sources.rs#L395)), so
@@ -971,7 +975,7 @@ the segment target) are constants, tabulated in [file-format.md §11](file-forma
 | Per-predicate counts, the out-of-core tally and its pair runs | [`core/src/store/predicate_counts.rs`](../core/src/store/predicate_counts.rs), [`builders/predicate_tally.rs`](../core/src/store/builders/predicate_tally.rs), [`runs/pairs.rs`](../core/src/store/builders/runs/pairs.rs) |
 | The build's memory budget, its batches of terms, their merge and the runs' rewrite, the string layouts' block store | [`core/src/store/builders/budget.rs`](../core/src/store/builders/budget.rs), [`batches/mod.rs`](../core/src/store/builders/batches/mod.rs), [`batches/term_merge.rs`](../core/src/store/builders/batches/term_merge.rs), [`batches/rewrite.rs`](../core/src/store/builders/batches/rewrite.rs), [`batches/blocks.rs`](../core/src/store/builders/batches/blocks.rs) |
 | Layout columns | [`core/src/store/layouts/default.rs`](../core/src/store/layouts/default.rs), [`typed_object.rs`](../core/src/store/layouts/typed_object.rs), [`dictionary/codec/mod.rs`](../core/src/store/layouts/dictionary/codec/mod.rs) |
-| Dictionary construction, interning, FSST training sample, windows built from sorted terms, spilled windows | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/build.rs`](../core/src/store/layouts/dictionary/storage/build.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
+| Dictionary construction, interning, windows trained and built from sorted terms, spilled windows, the block store's FSST training sample | [`core/src/store/layouts/dictionary/ingest.rs`](../core/src/store/layouts/dictionary/ingest.rs), [`storage/build.rs`](../core/src/store/layouts/dictionary/storage/build.rs), [`sample.rs`](../core/src/store/layouts/dictionary/sample.rs), [`windows.rs`](../core/src/store/layouts/dictionary/windows.rs), [`spilled.rs`](../core/src/store/layouts/dictionary/spilled.rs) |
 | Index children | [`core/src/store/indexes/copy.rs`](../core/src/store/indexes/copy.rs), [`reference.rs`](../core/src/store/indexes/reference.rs), [`components.rs`](../core/src/store/indexes/components.rs) |
 | Write driver and entry points, a store file's atomic replacement at its path | [`core/src/io/write.rs`](../core/src/io/write.rs), [`write/file.rs`](../core/src/io/write/file.rs), [`pending.rs`](../core/src/io/pending.rs) |
 | Container write strategy, component sources, the root gate, wire metadata | [`core/src/io/container/write.rs`](../core/src/io/container/write.rs), [`sources.rs`](../core/src/io/container/sources.rs), [`gate.rs`](../core/src/io/container/gate.rs), [`wire.rs`](../core/src/io/container/wire.rs) |

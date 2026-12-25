@@ -6,15 +6,17 @@
 //! The reserve is the build's own buffers, each part a constant here: the
 //! quad spiller's buffer and the ids its sort ranks, both spillers of each
 //! requested index family, the predicate-object pairs a Dictionary build
-//! counts each predicate's objects by, the merges' read buffers, the FSST
-//! training sample and the keys it is drawn through, one dictionary window
-//! (the dictionary layout) or the block store's cache (the string layouts),
-//! the root chunks the writer holds, and the writer's share of the budget,
-//! an eighth of it, which sets how many chunks each of the writer's column
-//! pipelines compresses at once ([`MemoryPlan::write_concurrency`]). The zone
-//! maps the writer keeps of the quads seen so far come out of the term share
-//! too, so it shrinks a little as quads arrive. The parts are estimates of
-//! what each buffer holds at its fullest.
+//! counts each predicate's objects by, the merges' read buffers, one
+//! dictionary window and the training of its FSST symbol table (the
+//! dictionary layout) or the block store's cache, the FSST training sample
+//! its table is trained on and the keys that sample is drawn through (the
+//! string layouts), the root chunks the writer holds, and the writer's
+//! share of the budget, an eighth of it, which sets how many chunks each of
+//! the writer's column pipelines compresses at once
+//! ([`MemoryPlan::write_concurrency`]). The zone maps the writer keeps of
+//! the quads seen so far come out of the term share too, so it shrinks a
+//! little as quads arrive. The parts are estimates of what each buffer
+//! holds at its fullest.
 
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -74,6 +76,11 @@ const SAMPLED_TERM_BYTES: u64 = 64;
 /// One dictionary window being built: up to `DICT_CHUNK_ROWS` terms end to
 /// end, their offsets, and their FSST compression.
 const WINDOW_BYTES: u64 = 16 << 20;
+
+/// What training a dictionary window's FSST symbol table holds beside the
+/// window: about 4.3 MiB whatever the terms, measured on full windows of
+/// IRIs and of literals.
+const WINDOW_TRAINING_BYTES: u64 = 5 << 20;
 
 /// The block store's cache, through which a string-layout build of several
 /// batches spells its ranks back into terms: one, of fixed size.
@@ -283,19 +290,24 @@ fn buffers(layout: LayoutStrategy, indexes: &[IndexType], sizes: BuildSizes) -> 
         + family(IndexType::SecondaryByReference, size_of::<RefEntry<u64>>())
         + family(IndexType::SecondaryByCopy, size_of::<CopyEntry<u64>>());
     let merges = MERGE_BUFFER_SETS * sizes.fan_in as u64 * RUN_READ_BYTES;
-    let sample =
-        SAMPLE_BYTES as u64 + SAMPLE_TERMS as u64 * SAMPLED_TERM_BYTES + DRAWN_KEYS_BYTES as u64;
     let (terms, cell, pairs) = match layout {
-        LayoutStrategy::Dictionary => (WINDOW_BYTES, CODE_CELL_BYTES, run_rows * PAIR_BYTES),
+        LayoutStrategy::Dictionary => (
+            WINDOW_BYTES + WINDOW_TRAINING_BYTES,
+            CODE_CELL_BYTES,
+            run_rows * PAIR_BYTES,
+        ),
         LayoutStrategy::Default | LayoutStrategy::TypedObject => {
-            (BLOCK_CACHE_BYTES as u64, STRING_CELL_BYTES, 0)
+            let sample = SAMPLE_BYTES as u64
+                + SAMPLE_TERMS as u64 * SAMPLED_TERM_BYTES
+                + DRAWN_KEYS_BYTES as u64;
+            (BLOCK_CACHE_BYTES as u64 + sample, STRING_CELL_BYTES, 0)
         }
     };
     let root_chunks = (ROOT_CHUNKS_AHEAD as u64 + ROOT_CHUNKS_BESIDE)
         * sizes.chunk_rows as u64
         * layout.primary_column_names().len() as u64
         * cell;
-    spills + pairs + merges + sample + terms + root_chunks
+    spills + pairs + merges + terms + root_chunks
 }
 
 /// The columns of the widest table the writer holds at once, the quad
