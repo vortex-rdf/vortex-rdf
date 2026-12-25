@@ -417,6 +417,50 @@ fn object_lookup_and_subjects(rows: &[[TermCode; 4]]) -> [(QuadColumn, Keep); 2]
     [objects, (QuadColumn::S, three_subjects(&in_objects))]
 }
 
+/// A subject set kept behind two waiting passes, one keep at a time, is
+/// planned with both, as `keep_many` plans the three, whether or not a read
+/// ran them: three of the four graphs, then two of them, then three
+/// subjects of rows both admit, located in the base first, the passes
+/// testing their rows, which come in base order.
+#[tokio::test]
+async fn a_subject_set_kept_behind_two_waiting_passes_is_planned_with_them() {
+    let (_dir, stores) = served_keep_stores().await;
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let base_rows = base_ordered_codes(&Run::Whole.view(store).await).await;
+        let three = (
+            QuadColumn::G,
+            Keep::set([rows[0][3], rows[1][3], rows[2][3]]),
+        );
+        let two = (QuadColumn::G, Keep::set([rows[0][3], rows[1][3]]));
+        let in_graphs = admitted(&rows, &[three.clone(), two.clone()]);
+        let keeps = vec![three, two, (QuadColumn::S, three_subjects(&in_graphs))];
+        let want = admitted(&base_rows, &keeps);
+        assert_ne!(want, admitted(&rows, &keeps), "{residency}: not base order");
+        let view = Run::Whole.view(store).await;
+        let planned = view.keep_many(&keeps).await.unwrap();
+        assert_eq!(row_list(&planned).await, want, "{residency}: keep_many's");
+        for read in [false, true] {
+            let what = format!("{residency}, read {read}");
+            let rec = Recorder::start();
+            let mut kept = view.clone();
+            for (at, (column, keep)) in keeps.iter().enumerate() {
+                kept = kept.keep(*column, keep).await.unwrap();
+                if at == 1 {
+                    let waiting = rec.count(&Event::KeepPending);
+                    assert_eq!(waiting, 2, "{what}: both graph keeps wait");
+                    if read {
+                        kept.size().await.unwrap();
+                    }
+                }
+            }
+            let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+            assert_eq!(located, 1, "{what}: the subjects located");
+            assert_eq!(row_list(&kept).await, want, "{what}");
+        }
+    }
+}
+
 /// A subject set kept after a served view's object lookup that waits is
 /// planned with it, as `keep_many` plans the two: the subjects located in
 /// the base first, the objects tested at their rows, which come in base
@@ -693,6 +737,38 @@ async fn a_set_of_a_column_no_probe_reads_runs_when_called() {
     assert_eq!(row_list(&kept).await, expected, "in base order");
     let windowed = kept.window(0, 10).await.unwrap();
     assert_eq!(row_list(&windowed).await, expected[..10], "a window");
+}
+
+/// A set of a column no probe of the serving component reads, kept after a
+/// read ran a keep of a later column waiting on the view, is kept now on
+/// that keep's run: of [`unprobed_posg_store`]'s `index:posg`, six objects
+/// after graph 1's rows were read pass those rows alone, not the run's
+/// every row again, and read as `keep_many` keeps the two.
+#[tokio::test]
+async fn a_set_no_probe_reads_after_a_read_keeps_its_run() {
+    let store = unprobed_posg_store(QuadColumn::O).await;
+    let view = Run::Whole.view(&store).await;
+    let rows = row_list(&view).await;
+    let graphs = (QuadColumn::G, Keep::set([rows[0][3]]));
+    let objects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[2]).collect();
+    let objects = (QuadColumn::O, Keep::set(objects.into_iter().take(6)));
+    let keeps = [graphs.clone(), objects.clone()];
+    let want = row_list(&view.keep_many(&keeps).await.unwrap()).await;
+    let by_graph = view.keep(graphs.0, &graphs.1).await.unwrap();
+    let in_graph = by_graph.size().await.unwrap();
+    assert!(in_graph < rows.len(), "{in_graph} of {} rows", rows.len());
+    let rec = Recorder::start();
+    let kept = by_graph.keep(objects.0, &objects.1).await.unwrap();
+    let passed = rec.picked(|e| match e {
+        Event::KeepPassed { rows, .. } => Some(*rows),
+        _ => None,
+    });
+    assert_eq!(passed, [in_graph], "the read's rows passed alone");
+    assert_eq!(
+        row_list(&kept).await,
+        want,
+        "keep_many's rows, in its order"
+    );
 }
 
 /// A window of a served view a pass keep waits on tests the view's rows in

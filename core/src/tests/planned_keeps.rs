@@ -295,24 +295,62 @@ async fn a_subject_set_listed_after_a_pass_is_located_first() {
     }
 }
 
-/// Keeps called one at a time read as `keep_many` keeps them where a keep
-/// waits before one `keep_many` runs first, in every residency of every
-/// index set: the graphs (a pass on the view `index:posg` serves) then the
-/// subjects, planned together, give the same rows in the same order.
+/// Keeps called one at a time keep the rows `keep_many` keeps, in every
+/// order of every list, whether or not a read runs each keep before the
+/// next, in every residency of every index set; and in its order wherever
+/// the subjects are kept before the objects, which `index:posg` searches
+/// when called, so no keep that ran is behind a keep of an earlier column
+/// (one that waits is planned again with it). Keeps waiting before one
+/// `keep_many` runs first, the graphs (a pass on the view `index:posg`
+/// serves) before the subjects or the objects, are planned again with it,
+/// and a read's run is narrowed only where they would all wait again as
+/// passes: the rows and their order are `keep_many`'s either way.
 #[tokio::test]
-async fn keeps_called_one_at_a_time_after_a_waiting_keep_read_as_keep_many() {
+async fn keeps_called_one_at_a_time_read_as_keep_many_in_every_order() {
     let (_dirs, stores) = stores().await;
     for (name, store) in &stores {
-        let view = p0(store).await;
-        let [subjects, _, graphs] = keeps_of(&row_list(&view).await);
-        let keeps = [graphs, subjects];
-        let want = row_list(&view.keep_many(&keeps).await.unwrap()).await;
-        let mut kept = p0(store).await;
-        for (column, keep) in &keeps {
-            kept = kept.keep(*column, keep).await.unwrap();
+        let rows = row_list(&p0(store).await).await;
+        for list in lists(&rows) {
+            let want = row_list(&p0(store).await.keep_many(&list).await.unwrap()).await;
+            assert_eq!(
+                sorted(want.clone()),
+                sorted(admitted(&rows, &list)),
+                "{name}"
+            );
+            for order in orders(&list) {
+                let at = |column| order.iter().position(|(c, _)| *c == column);
+                let planned = at(QuadColumn::S)
+                    .zip(at(QuadColumn::O))
+                    .is_none_or(|(s, o)| s < o);
+                for read in [false, true] {
+                    let kept = one_at_a_time(p0(store).await, &order, read).await;
+                    let what = format!("{name}: {order:?}, read {read}");
+                    if planned {
+                        assert_eq!(kept, want, "{what}");
+                    } else {
+                        assert_eq!(sorted(kept), sorted(want.clone()), "{what}");
+                    }
+                }
+            }
         }
-        assert_eq!(row_list(&kept).await, want, "{name}");
     }
+}
+
+/// The rows of `view` kept by each keep of `keeps` in turn, one call at a
+/// time, the view read after each where `read` is set.
+async fn one_at_a_time(
+    view: VortexRdfStore,
+    keeps: &[(QuadColumn, Keep)],
+    read: bool,
+) -> Vec<[TermCode; 4]> {
+    let mut kept = view;
+    for (column, keep) in keeps {
+        kept = kept.keep(*column, keep).await.unwrap();
+        if read {
+            kept.size().await.unwrap();
+        }
+    }
+    row_list(&kept).await
 }
 
 /// A list holding a keep that settles the view empty, one holding no code

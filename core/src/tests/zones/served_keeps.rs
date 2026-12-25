@@ -280,6 +280,31 @@ async fn kept_rows_pass_by_the_zones_they_lie_in() {
     }
 }
 
+/// A keep `keep_many` runs first, kept after a read ran the keep waiting
+/// on the view, passes only the rows that read kept where planning the two
+/// together would leave both waiting as passes: of graph 1's 10,000 rows,
+/// read, subjects `s00100..s39900` take the 8,192 in zones 5 to 8 untested
+/// and test the 1,808 in zones 4 and 9, no other row of the run tested
+/// again.
+#[tokio::test]
+async fn a_keep_after_a_read_passes_only_the_rows_it_kept() {
+    let (_dir, stores) = copy_stores(Graphs::Alternating).await;
+    for (residency, store) in &stores {
+        let view = type_view(store).await;
+        let (g1, keep) = (graph(store, 1).await, subjects(store, 100, 39_900).await);
+        let keeps = [(QuadColumn::G, &g1), (QuadColumn::S, &keep)];
+        let want = admitted_rows(&view, &keeps).await;
+        let by_graph = view.keep(QuadColumn::G, &g1).await.unwrap();
+        assert_eq!(by_graph.size().await.unwrap(), 10_000, "{residency}");
+        let (rows, rec) = zones_agree(residency, || async {
+            row_list(&by_graph.keep(QuadColumn::S, &keep).await.unwrap()).await
+        })
+        .await;
+        assert_eq!(rows, want, "{residency}");
+        assert_eq!(keep_zones(&rec), [(0, 8_192, 1_808)], "{residency}");
+    }
+}
+
 /// Two keeps a window waits on pass together, each zone classed by both:
 /// of two graphs a half of the run each, graph 2 with subjects
 /// `s09152..s25536` skips zone 6, all graph 1's, and tests zone 7, where

@@ -81,9 +81,12 @@
 //!    ([`Served::keep_zones`]): it skips a zone holding none of the kept codes
 //!    and keeps a zone holding only kept codes untested; a bounded pass
 //!    classes none of a first piece of its rows, and a run whose graph check
-//!    or location is pending none at all. A subject set kept behind it waits
-//!    too (3 would read it in base order), and in memory a column no probe of
-//!    the component reads is kept when called, as an unserved view's keep is.
+//!    or location is pending none at all. A subject set kept behind a
+//!    waiting keep of the subject waits too (3 would read it in base order);
+//!    one kept behind a waiting keep of a later column is planned again with
+//!    it, as `keep_many` plans the two, and located first
+//!    (`query/keep/pending.rs`). In memory a column no probe of the component
+//!    reads is kept when called, as an unserved view's keep is.
 //!
 //! A probe's window or capped count whose last keep a search of a range of
 //! the index (2) or a location behind no column pinned past the base's

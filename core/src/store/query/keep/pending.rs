@@ -12,7 +12,13 @@
 //! `keep_many` does, over the rows beneath them, whether or not a read ran
 //! them ([`waits_past`](VortexRdfStore::waits_past)): a served view's
 //! subject set kept after keeps that wait is located in the base first, as
-//! it is when kept first. A read runs the waiting keeps
+//! it is when kept first. Where a read ran them, the keep narrows their run
+//! instead wherever planning again would only pass the rows beneath them,
+//! every one tested again for the run's fewer: where the keeps would all
+//! wait again as passes
+//! ([`waits_as_passes`](VortexRdfStore::waits_as_passes)), the same rows in
+//! the same order, and in memory for a column no probe of the serving
+//! component reads, kept now. A read runs the waiting keeps
 //! first ([`resolved`]): over every row, once for the view and its clones,
 //! which share the run in their [`PendingKeeps`]; a window or capped count,
 //! only as far as it reaches ([`pending_reaching`]). Every view a read
@@ -175,6 +181,15 @@ impl VortexRdfStore {
             Some(Waiting::Lookup(lookup)) => vec![lookup.clone()],
             None => Vec::new(),
         }
+    }
+
+    /// Whether `count` keeps wait on this view, each one only a pass
+    /// answers: what [`keep_many`](VortexRdfStore::keep_many) leaves of
+    /// `count` keeps it found no other way to keep.
+    pub(super) fn waits_as_passes(&self, count: usize) -> bool {
+        self.pending_keeps.as_deref().is_some_and(
+            |pending| matches!(&pending.waiting, Waiting::Passes(keeps) if keeps.len() == count),
+        )
     }
 
     /// Whether a lookup waits on this view.
