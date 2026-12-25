@@ -13,7 +13,7 @@ use vortex_buffer::Buffer;
 
 use super::locate_enabled;
 use super::plan::Tables;
-use super::run::{LocatedRun, RunTable};
+use super::run::{LocatedRun, Rows, RunTable};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -62,11 +62,20 @@ impl VortexRdfStore {
     /// [`code_columns_gathered`](Self::code_columns_gathered) of a view of
     /// one run ([`view_run`](Self::view_run)), `None` for any other: the
     /// run's `(s, p, o, g)` code columns, read at once.
+    ///
+    /// Read as a stream's block is ([`LocatedRun::columns_of`]), and not
+    /// through what reads a probe's window: one more caller there would have
+    /// the compiler call it out of line on every probe.
     pub(in crate::store) async fn view_run_codes(&self) -> Result<Option<[Buffer<TermCode>; 4]>> {
-        let Some(mut run) = self.view_run() else {
+        let Some(run) = self.view_run() else {
             return Ok(None);
         };
         observe!(ViewLocated);
-        run.window_rows(0, None).await.map(Some)
+        let rows = Rows::Run(run.positions());
+        let columns = run.columns_of(&rows, &QuadColumn::ALL).await?;
+        let columns = <[Buffer<TermCode>; 4]>::try_from(columns);
+        Ok(Some(columns.unwrap_or_else(|_| {
+            unreachable!("one buffer a column asked")
+        })))
     }
 }

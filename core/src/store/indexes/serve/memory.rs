@@ -28,7 +28,7 @@ use crate::store::indexes::lazy_ids::NarrowedRun;
 use crate::store::indexes::{COL_RID, CheckedRun, ComponentRun, IndexComponent, LazyRowIds};
 use crate::store::layouts::ChunkDecode;
 use crate::store::probes::StructProbes;
-use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, RowId, TermCode};
+use crate::store::schema::{QuadColumn, RowId, TermCode};
 use crate::zone_stats::quad_zones::QuadZones;
 use crate::zone_stats::zone_map::ColumnZones;
 use vortex_rdf_encoded_search::SortedProbe;
@@ -53,9 +53,10 @@ pub(crate) struct InMemoryServePlan {
     /// The index component's rows, in child schema.
     array: ArrayRef,
     /// The component's quad columns, `(s, p, o, g)` under the primary names
-    /// ([`PRIMARY_COLUMNS`]), projected once per component and shared
-    /// ([`IndexComponent::quads`]): what a slice or take of the view's rows
-    /// reads ([`chunk`](Self::chunk)), leaving the row id out.
+    /// ([`PRIMARY_COLUMNS`](crate::store::schema::PRIMARY_COLUMNS)),
+    /// projected once per component and shared ([`IndexComponent::quads`]):
+    /// what a slice or take of the view's rows reads
+    /// ([`chunk`](Self::chunk)), leaving the row id out.
     quads: ArrayRef,
     /// The rows of the component the match resolved: the run.
     run: Range<u64>,
@@ -474,27 +475,19 @@ impl InMemoryServePlan {
     }
 
     /// The view's rows `window` (positions in `rows`, the view's
-    /// [`span`](Self::span)) off the component's own columns, as a
-    /// primary-named `(s, p, o, g)` struct, read as [`RowsRead`] decides:
-    /// point by point, as a file view reads them (kept rows and a small
-    /// run), or a slice of a wider run
-    /// ([`window_chunk`](Self::window_chunk)). What a served stream reads a
-    /// chunk at a time when the base's columns are encoded, where a gather
-    /// at the view's ids, in the index's order, would decode them out of
-    /// order.
-    pub(crate) fn window_rows(&self, rows: &ServedSpan, window: Range<usize>) -> Result<ArrayRef> {
-        let read = rows.read(window);
-        match self.point_columns(&read, &QuadColumn::ALL) {
-            Some(columns) => primary_struct(all_four(columns)),
-            None => self.decode.chunk_rows(&self.window_chunk(&read)?),
-        }
-    }
-
-    /// [`window_rows`](Self::window_rows) as the code columns `columns`, in
-    /// their order, under the Dictionary layout
-    /// ([`ServeDecode::decodes_codes`]): read point by point, only those the
-    /// view's terms do not pin come off the component
-    /// ([`point_columns`](Self::point_columns)).
+    /// [`span`](Self::span): a stream's window, or its piece of whole windows
+    /// of a wider run) off the component's own columns, as the code columns
+    /// `columns`, in their order, under the Dictionary layout
+    /// ([`ServeDecode::decodes_codes`]), read as [`RowsRead`] decides: only
+    /// those the view's terms do not pin come off the component, read point
+    /// by point, as a file view reads them (kept rows and a small run:
+    /// [`point_columns`](Self::point_columns)), or decoded off a slice of a
+    /// wider run, or a take where a probe declines
+    /// ([`window_chunk`](Self::window_chunk)), and the pinned ones are
+    /// filled with their codes ([`ServedKeys::fill_pinned`]). What a
+    /// served stream reads when the base's columns are encoded, where a
+    /// gather at the view's ids, in the index's order, would decode them out
+    /// of order.
     pub(crate) fn window_code_columns(
         &self,
         rows: &ServedSpan,
@@ -502,10 +495,16 @@ impl InMemoryServePlan {
         columns: &[QuadColumn],
     ) -> Result<Vec<Buffer<TermCode>>> {
         let read = rows.read(window);
-        match self.point_columns(&read, columns) {
-            Some(codes) => Ok(codes),
-            None => (self.decode).chunk_codes(&self.window_chunk(&read)?, columns),
+        if let Some(codes) = self.point_columns(&read, columns) {
+            return Ok(codes);
         }
+        let chunk = self.window_chunk(&read)?;
+        let unpinned = self.keys.unpinned(columns);
+        let codes = self.decode.chunk_codes(&chunk, &unpinned)?;
+        observe!(ServedCodesRead(
+            unpinned.iter().map(|column| column.name()).collect()
+        ));
+        Ok(self.keys.fill_pinned(columns, codes, chunk.len()))
     }
 
     /// A window of the component's rows taken by Vortex
@@ -517,16 +516,4 @@ impl InMemoryServePlan {
         observe!(ServedComponentChunk(chunk.len()));
         Ok(chunk)
     }
-}
-
-/// Four `(s, p, o, g)` code columns as a primary-named canonical struct.
-fn primary_struct(columns: [Buffer<TermCode>; 4]) -> Result<ArrayRef> {
-    let len = columns[0].len();
-    Ok(StructArray::try_new(
-        FieldNames::from(PRIMARY_COLUMNS),
-        Vec::from(columns.map(IntoArray::into_array)),
-        len,
-        Validity::NonNullable,
-    )?
-    .into_array())
 }

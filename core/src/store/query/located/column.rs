@@ -23,6 +23,7 @@ use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
 #[cfg(feature = "file-io")]
 use crate::store::persist::native_file::NativeStoreFile;
+use crate::store::probes::probe_buffer;
 #[cfg(feature = "file-io")]
 use crate::store::scan::column_reads::{leaves_holding, listed_in, read_codes, take_codes};
 use crate::store::schema::TermCode;
@@ -184,7 +185,7 @@ impl Column {
                 }
                 let (start, end) = (rows.start as usize, rows.end as usize);
                 if point_sized(rows.end - rows.start) {
-                    let mut codes = vec![0; end - start];
+                    let mut codes = probe_buffer(end - start);
                     probe.probe().read_into(start, &mut codes);
                     return Ok(Buffer::from(codes));
                 }
@@ -213,7 +214,7 @@ impl Column {
             } => take_codes(chunks, rows, source, session).await,
             Probes::Memory(probe) => {
                 let at: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
-                let mut codes = vec![0; at.len()];
+                let mut codes = probe_buffer(at.len());
                 probe.probe().read_at(&at, &mut codes);
                 Ok(Buffer::from(codes))
             }

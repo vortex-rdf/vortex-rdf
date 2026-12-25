@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use vortex_array::VortexSessionExecute as _;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_buffer::{Buffer, BufferMut};
+use vortex_buffer::Buffer;
 use vortex_layout::segments::SegmentSource;
 use vortex_rdf_encoded_search::ColumnChunks;
 use vortex_session::VortexSession;
@@ -21,6 +21,7 @@ use vortex_session::VortexSession;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::session::VORTEX_SESSION;
+use crate::store::probes::probe_buffer;
 use crate::store::schema::TermCode;
 use crate::store::view::selection::point_sized;
 
@@ -116,11 +117,10 @@ impl Yields {
 
 /// The codes of `column` at `rows`, a run of any length: each leaf it spans
 /// read in place through that leaf's probe, found once, at most
-/// [`YIELD_ROWS`] rows between yields, into memory allocated zeroed (fresh
-/// pages the system already zeroed are not written over again); a leaf
-/// whose encoding declines its probe taken on its own. A take of a run's
-/// positions costs more at every length: Vortex's decodes each chunk it
-/// touches into scratch, then gathers from there.
+/// [`YIELD_ROWS`] rows between yields, into one buffer ([`probe_buffer`]);
+/// a leaf whose encoding declines its probe taken on its own. A take of a
+/// run's positions costs more at every length: Vortex's decodes each chunk
+/// it touches into scratch, then gathers from there.
 pub(crate) async fn read_codes(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -128,7 +128,7 @@ pub(crate) async fn read_codes(
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
     // A count's window, or a run past the end, reads nothing.
-    let mut codes = BufferMut::<TermCode>::zeroed((rows.end - rows.start) as usize);
+    let mut codes = probe_buffer((rows.end - rows.start) as usize);
     let at = |row: u64| (row - rows.start) as usize;
     let mut yields = Yields::new();
     let mut from = rows.start;
@@ -139,7 +139,7 @@ pub(crate) async fn read_codes(
                 while from < leaf_end {
                     yields.pace().await;
                     let to = leaf_end.min(from + yields.every);
-                    leaf.read_into(from, &mut codes.as_mut_slice()[at(from)..at(to)]);
+                    leaf.read_into(from, &mut codes[at(from)..at(to)]);
                     yields.decoded += to - from;
                     from = to;
                 }
@@ -149,13 +149,13 @@ pub(crate) async fn read_codes(
                 observe!(LocatedVortexRead(leaf_end - from));
                 let ids: Vec<u64> = (from..leaf_end).collect();
                 let taken = taken_codes(column, &ids, source, session).await?;
-                codes.as_mut_slice()[at(from)..at(leaf_end)].copy_from_slice(&taken);
+                codes[at(from)..at(leaf_end)].copy_from_slice(&taken);
                 yields.decoded += leaf_end - from;
                 from = leaf_end;
             }
         }
     }
-    Ok(codes.freeze())
+    Ok(Buffer::from(codes))
 }
 
 /// Rows of the codes [`read_code_pieces`] hands on at a time, at most: few
@@ -209,9 +209,10 @@ pub(crate) async fn read_code_pieces(
 
 /// The codes of `column` at `rows` (ascending): read leaf by leaf through
 /// the leaves' probes for up to [`LOCATED_POINT_READ_MAX_ROWS`] rows, each leaf
-/// found once for the rows inside it, a leaf whose encoding declines its
-/// probe taken instead; more rows are taken from their leaves at once, a
-/// take's fixed cost then being the smaller.
+/// found once for the rows inside it and read into their span of one buffer
+/// ([`probe_buffer`]), a leaf whose encoding declines its probe taken
+/// instead; more rows are taken from their leaves at once, a take's fixed
+/// cost then being the smaller.
 ///
 /// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
 pub(crate) async fn take_codes(
@@ -223,27 +224,24 @@ pub(crate) async fn take_codes(
     if !point_sized(rows.len() as u64) {
         return taken_codes(column, rows, source, session).await;
     }
-    let mut codes = BufferMut::with_capacity(rows.len());
-    let mut rest = rows;
-    while let Some(&first) = rest.first() {
-        let inside = rest.partition_point(|&row| row < column.leaf_end(first));
-        let leaf_rows = &rest[..inside];
+    let mut codes = probe_buffer(rows.len());
+    let mut from = 0;
+    while let Some(&first) = rows.get(from) {
+        let to = from + rows[from..].partition_point(|&row| row < column.leaf_end(first));
+        let leaf_rows = &rows[from..to];
         match column
-            .leaf_rows(first..leaf_rows[inside - 1] + 1, source, session)
+            .leaf_rows(first..rows[to - 1] + 1, source, session)
             .await?
         {
-            Some(leaf) => {
-                let mut values = vec![0; leaf_rows.len()];
-                leaf.values_at(leaf_rows, &mut values);
-                codes.extend_from_slice(&values);
-            }
+            Some(leaf) => leaf.values_at(leaf_rows, &mut codes[from..to]),
             None => {
-                codes.extend_from_slice(&taken_codes(column, leaf_rows, source, session).await?)
+                let taken = taken_codes(column, leaf_rows, source, session).await?;
+                codes[from..to].copy_from_slice(&taken);
             }
         }
-        rest = &rest[inside..];
+        from = to;
     }
-    Ok(codes.freeze())
+    Ok(Buffer::from(codes))
 }
 
 /// The codes of `column` at `rows` (ascending), by one take of the leaves

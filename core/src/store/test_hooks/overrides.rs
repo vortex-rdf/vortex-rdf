@@ -154,7 +154,8 @@ override_hook! {
 
     /// While alive, this thread's in-memory chunk streams (`quads`,
     /// `shared_quad_chunks`, the N-Triples/N-Quads export) hold at most
-    /// `rows` rows a chunk, in place of the production cap.
+    /// `rows` rows a chunk, and its in-memory served code and row streams
+    /// read at most `rows` rows ahead, in place of the production cap.
     CHUNK_ROWS: usize, forced_chunk_rows, ForcedChunkRows;
 
     /// While alive, this thread's reads of located rows read at most `rows`

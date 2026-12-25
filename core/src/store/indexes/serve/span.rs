@@ -11,6 +11,7 @@ use vortex_buffer::Buffer;
 use super::read::{PointRead, RowsRead};
 use crate::error::Result;
 use crate::store::indexes::LazyRowIds;
+use crate::store::scan::pieces::window_pieces;
 use crate::store::schema::RowId;
 use crate::store::view::selection::{point_sized, window_rows};
 
@@ -205,6 +206,29 @@ impl ServedSpan {
             ServedSpan::Runs(runs) => runs.read(window),
             ServedSpan::Kept(rows) => PointRead::At(rows.positions.slice(window)),
         })
+    }
+
+    /// Whether a stream reads the span ahead of its windows: a range past
+    /// the point-read cap, which a Vortex read takes ([`read`](Self::read)).
+    /// Rows read point by point are read a window at a time, as each window
+    /// reads them alone.
+    pub(crate) fn reads_ahead(&self) -> bool {
+        matches!(self, ServedSpan::Range(range) if !point_sized(range.end - range.start))
+    }
+
+    /// The pieces a stream of `window`-row windows reads the span in, in
+    /// order (positions in it), each read at once and cut into the windows it
+    /// holds: a span read ahead ([`reads_ahead`](Self::reads_ahead)) in
+    /// pieces of whole windows growing from one window to at most `ahead`
+    /// rows ([`window_pieces`]), each decoded once for all its windows, as a
+    /// file stream's scan decodes ahead; any other a window a piece.
+    pub(crate) fn pieces(
+        &self,
+        window: usize,
+        ahead: usize,
+    ) -> impl Iterator<Item = Range<usize>> + use<> {
+        let most = if self.reads_ahead() { ahead } else { window };
+        window_pieces(self.len(), window, most)
     }
 
     /// The span's rows inside `runs` (ascending runs of the index inside

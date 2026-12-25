@@ -54,6 +54,10 @@ pub(crate) enum Event {
     // ── Building ─────────────────────────────────────────────────────────
     /// A slice cut off an array by `rechunk`.
     RechunkCut,
+    /// A chunk of code columns cut off a longer run of them by
+    /// `code_batches`: a slice of every column. Columns that fit in one chunk
+    /// are handed out as they are, with no cut.
+    CodeBatchCut,
     /// An out-of-core build spilled its runs under this directory.
     Spilled(PathBuf),
     /// An out-of-core build closed a batch of this many distinct terms
@@ -134,13 +138,15 @@ pub(crate) enum Event {
     /// A served view's rows read point by point in one read: its kept rows,
     /// or a run within the point-read cap.
     ServePointRead,
-    /// A served view's codes read point by point straight into code
-    /// buffers, on file or in memory: the copy's columns read, those asked
-    /// that its terms do not pin.
+    /// A served view's codes read off its copy straight into code buffers,
+    /// point by point on file or in memory, or decoded off a slice or take of
+    /// an in-memory view's index component: the copy's columns read, those
+    /// asked that its terms do not pin.
     ServedCodesRead(Vec<&'static str>),
     /// The columns of a chunk a served read hands its decode, by the chunk's
     /// own field names: what the read took off the copy (a file plan's scan
-    /// or its rows at positions, an in-memory plan's slice or take).
+    /// or its rows at positions, an in-memory plan's slice or take), cut to
+    /// the columns a code read asks for.
     ServedColumnsRead(Vec<String>),
     /// A copy component's quad columns projected off its rows: the struct
     /// an in-memory serve plan slices or takes.
@@ -149,10 +155,11 @@ pub(crate) enum Event {
     /// (where no probe reads the child's columns), bounded to these child
     /// rows: the splits Vortex plans for it lie inside them.
     ServedPositionsScanned(Range<u64>),
-    /// A served in-memory view's chunk read off its index component by
-    /// Vortex (a slice of its run, or a take at its rows where a column has
-    /// no probe), the base's code columns being encoded (a store read off
-    /// a file), this many rows.
+    /// A served in-memory view's rows read off its index component by one
+    /// Vortex read (a slice of its run, a stream's piece of whole chunks of
+    /// it read ahead, or a take at its rows where a column has no probe),
+    /// the base's code columns being encoded (a store read off a file), this
+    /// many rows.
     ServedComponentChunk(usize),
     /// A served in-memory view's rows read point by point through its index
     /// component's probes, as a file view's are: rows at positions (kept

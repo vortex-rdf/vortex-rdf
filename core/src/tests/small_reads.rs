@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::IndexType;
 use crate::store::query::located::locate_enabled;
+use crate::{CodePattern, Probe};
 
 /// The codes of `terms` (N-Triples spellings) in `store`'s dictionary.
 async fn codes(store: &VortexRdfStore, terms: &[String]) -> Vec<TermCode> {
@@ -12,6 +13,30 @@ async fn codes(store: &VortexRdfStore, terms: &[String]) -> Vec<TermCode> {
         codes.push(dict.encode(term).await.unwrap().expect(term));
     }
     codes
+}
+
+/// Two thousand subjects of ten quads each, a predicate a quad; objects recur
+/// every 997 rows.
+fn subjects_of_ten() -> Vec<Quad> {
+    (0..20_000usize)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{:04}", i / 10),
+                &format!("http://example.org/p{}", i % 10),
+                &format!("object {}", i % 997),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect()
+}
+
+/// A runtime that polls on the calling thread, whose allocations the
+/// thread's meter then counts.
+fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 /// A keep after a keep of a few subjects, which a file sorted by subject
@@ -228,18 +253,7 @@ async fn read_codes(
 /// the order its one-shot code read has them.
 #[tokio::test]
 async fn small_reads_land_in_code_buffers() {
-    // Ten quads a subject, two thousand subjects; objects recur every 997
-    // rows.
-    let quads: Vec<Quad> = (0..20_000usize)
-        .map(|i| {
-            make_quad(
-                &format!("http://example.org/s{:04}", i / 10),
-                &format!("http://example.org/p{}", i % 10),
-                &format!("object {}", i % 997),
-                GraphName::DefaultGraph,
-            )
-        })
-        .collect();
+    let quads = subjects_of_ten();
     let (s, p, o) = (iri_subject("s0123"), iri("p3"), plain_literal("object 5"));
     let patterns = [
         ("S", (Some(&s), None, None)),
@@ -322,6 +336,83 @@ async fn small_reads_land_in_code_buffers() {
             }
         }
     }
+}
+
+/// A probe of a few rows that a located run answers reads them into plain
+/// memory, never memory the allocator zeroes ([`probe_buffer`]): each small
+/// buffer zeroed for it cost a probe a few hundred instructions, a tenth of
+/// it for the three of a subject's. On every backend, by copy and by
+/// reference, whether a run's rows are read at once or one by one.
+///
+/// [`probe_buffer`]: crate::store::probes::probe_buffer
+#[test]
+fn a_probe_of_a_few_rows_asks_for_no_zeroed_memory() {
+    use crate::tests::heap::zeroed_allocations;
+
+    if !locate_enabled() {
+        return;
+    }
+    let runtime = current_thread_runtime();
+    for config in IndexConfig::ALL {
+        let (_dir, path) = runtime.block_on(write_store_file(
+            subjects_of_ten(),
+            LayoutStrategy::Dictionary,
+            config.types(),
+        ));
+        for open in Open::FILE {
+            let store = runtime.block_on(open.open(&path)).unwrap();
+            let terms = [
+                "<http://example.org/s0123>",
+                "<http://example.org/p3>",
+                "\"object 5\"",
+            ]
+            .map(String::from);
+            let coded = runtime.block_on(codes(&store, &terms));
+            let [s, p, o] = <[TermCode; 3]>::try_from(coded).unwrap();
+            let mut patterns = vec![
+                ("S", CodePattern::new(Some(s), None, None, None), 10),
+                ("SP", CodePattern::new(Some(s), Some(p), None, None), 1),
+            ];
+            if config != IndexConfig::NoIndex {
+                patterns.push(("O", CodePattern::new(None, None, Some(o), None), 21));
+                patterns.push(("PO", CodePattern::new(None, Some(p), Some(o), None), 2));
+            }
+            for (name, pattern, rows) in patterns {
+                let tag = format!("{} {open} {name}", config.name());
+                let probe = Probe::from(pattern);
+                let read = || runtime.block_on(store.probe_codes(&probe)).unwrap();
+                // The first read resolves the probes the columns keep.
+                read();
+                let (codes, zeroed) = zeroed_allocations(read);
+                assert_eq!(codes.map(|column| column.len()), [rows; 4], "{tag}");
+                assert_eq!(zeroed, 0, "{tag}: buffers the allocator zeroed");
+            }
+        }
+    }
+}
+
+/// A long run's codes on file are read into memory allocated zeroed, a
+/// buffer a column: its pages come from the system zeroed, and are written
+/// once, by the read.
+#[test]
+fn a_long_run_on_file_is_read_into_zeroed_memory() {
+    use crate::tests::heap::zeroed_allocations;
+
+    if !locate_enabled() {
+        return;
+    }
+    let runtime = current_thread_runtime();
+    let (_dir, path) = runtime.block_on(write_store_file(
+        subjects_of_ten(),
+        LayoutStrategy::Dictionary,
+        vec![],
+    ));
+    let store = runtime.block_on(Open::Mapped.open(&path)).unwrap();
+    let read = || runtime.block_on(store.code_columns_gathered()).unwrap();
+    read();
+    let (codes, zeroed) = zeroed_allocations(read);
+    assert_eq!(codes.map(|column| column.len()), [20_000; 4]);
+    assert_eq!(zeroed, 4, "a zeroed buffer a column");
 }
 
 /// A stream over an encoded in-memory base reads each window small enough

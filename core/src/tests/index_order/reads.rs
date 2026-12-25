@@ -266,11 +266,14 @@ async fn typed_object_row_chunks_follow_index_order() {
 /// An in-memory store read off a file keeps its columns encoded, so its
 /// base cannot hand out code primitives, and a gather at a served run's ids,
 /// in the index's order, would decode them out of order. Its served code and
-/// row streams read each chunk off the index component instead, chunks
-/// exactly `batch_rows` long but the last, in the index's order: a slice of
-/// the run for a plain view and a window, and the rows read point by point
-/// at their positions for a keep, as a file view reads them. A built store,
-/// whose code columns its shared cache hands out, keeps gathering the base.
+/// row streams read their chunks off the index component instead, chunks
+/// exactly `batch_rows` long but the last, in the index's order: slices of
+/// the run for a plain view and a window, read ahead a piece of whole chunks
+/// at a time from the first chunk on, every row once
+/// ([`encoded_memory_code_streams_read_a_wide_run_ahead`]), and the rows read
+/// point by point at their positions for a keep, a chunk at a time, as a file
+/// view reads them. A built store, whose code columns its shared cache hands
+/// out, keeps gathering the base.
 #[tokio::test]
 async fn encoded_memory_streams_read_off_the_component() {
     // The chunks read off the component point by point (`pointed`), else
@@ -302,6 +305,30 @@ async fn encoded_memory_streams_read_off_the_component() {
     views.push(("keep", kept, kept_want, true));
     for (tag, view, want, pointed) in views {
         assert!(served_component(&view).is_some(), "{tag}: served");
+        // How a stream that handed out chunks of `sizes` rows read them off
+        // the component: each one point by point for a keep, else slices
+        // read ahead from the first chunk on, every row once.
+        let read_off_the_component = |rec: &Recorder, sizes: &[usize], what: &str| {
+            let read = component_rows(rec, pointed);
+            if pointed {
+                assert_eq!(read, sizes, "{tag}: each {what} chunk off the component");
+            } else {
+                assert_eq!(
+                    read[0], sizes[0],
+                    "{tag}: the first {what} chunk alone first"
+                );
+                assert_eq!(
+                    read.iter().sum::<usize>(),
+                    want.len(),
+                    "{tag}: every row off the component once"
+                );
+                assert!(
+                    read.len() < sizes.len(),
+                    "{tag}: whole {what} chunks a piece: {read:?}"
+                );
+            }
+            assert!(component_rows(rec, !pointed).is_empty(), "{tag}: one way");
+        };
         let rec = Recorder::start();
         let (rows, sizes) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
         assert_eq!(rows, want, "{tag}: code chunks in the index's order");
@@ -309,22 +336,12 @@ async fn encoded_memory_streams_read_off_the_component() {
             sizes[..sizes.len() - 1].iter().all(|&n| n == 64),
             "{tag}: code chunks of exactly 64 rows but the last: {sizes:?}"
         );
-        assert_eq!(
-            component_rows(&rec, pointed),
-            sizes,
-            "{tag}: each code chunk off the component"
-        );
-        assert!(component_rows(&rec, !pointed).is_empty(), "{tag}: one way");
+        read_off_the_component(&rec, &sizes, "code");
         let rec = Recorder::start();
         let chunks = collect_row_chunks(&view, 256).await;
         assert_eq!(struct_chunk_codes(&chunks), want, "{tag}: row chunks");
         let lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
-        assert_eq!(
-            component_rows(&rec, pointed),
-            lens,
-            "{tag}: each row chunk off the component"
-        );
-        assert!(component_rows(&rec, !pointed).is_empty(), "{tag}: one way");
+        read_off_the_component(&rec, &lens, "row");
     }
     // A built store's code columns come from its shared cache: no chunk off
     // the component.
@@ -343,6 +360,189 @@ async fn encoded_memory_streams_read_off_the_component() {
     assert!(
         component_rows(&rec, false).is_empty() && component_rows(&rec, true).is_empty(),
         "a built store gathers its base"
+    );
+}
+
+/// The rows of each chunk an in-memory served stream read off its index
+/// component by Vortex (a slice of its run, or a take), in order.
+fn component_chunks(rec: &Recorder) -> Vec<usize> {
+    rec.picked(|e| match e {
+        Event::ServedComponentChunk(rows) => Some(*rows),
+        _ => None,
+    })
+}
+
+/// The copy's columns each read of a served view's codes took off it, in
+/// order: those asked that the view's terms leave free.
+fn served_codes_read(rec: &Recorder) -> Vec<Vec<&'static str>> {
+    rec.picked(|e| match e {
+        Event::ServedCodesRead(columns) => Some(columns.clone()),
+        _ => None,
+    })
+}
+
+/// The columns each chunk a served read took off its copy handed its
+/// decode, by the chunk's field names, in order.
+fn served_columns_read(rec: &Recorder) -> Vec<Vec<String>> {
+    rec.picked(|e| match e {
+        Event::ServedColumnsRead(columns) => Some(columns.clone()),
+        _ => None,
+    })
+}
+
+/// An encoded in-memory code stream over a run wider than the point-read
+/// cap reads it ahead, as a file stream's scan does: slices of the run off
+/// the component, the first one chunk long, the next four chunks, and each
+/// later one as many whole chunks as an in-memory chunk's rows hold (1,000
+/// rows here: fifteen 64-row chunks), each decoded once and cut into the
+/// chunks it holds, exactly `batch_rows` long but the last. A stream stopped
+/// after its first chunk has read that chunk alone.
+#[tokio::test]
+async fn encoded_memory_code_streams_read_a_wide_run_ahead() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let p = matched_view(&store, None, Some(&iri("p2")), None, None).await;
+    let want = posg(base_ordered_codes(&p).await);
+    assert!(!point_sized(want.len() as u64), "a run past the cap");
+    let _chunk = crate::store::test_hooks::ForcedChunkRows::set(1_000);
+    let rec = Recorder::start();
+    let (rows, sizes) = collect_code_chunks(&p, &QuadColumn::ALL, 64).await;
+    assert_eq!(rows, want, "the view's rows in the index's order");
+    assert!(
+        sizes[..sizes.len() - 1].iter().all(|&n| n == 64),
+        "chunks of exactly 64 rows but the last: {sizes:?}"
+    );
+    let mut pieces = vec![64, 256];
+    pieces.extend(crate::store::array::batch_ranges(want.len() - 320, 960).map(|rows| rows.len()));
+    assert_eq!(
+        component_chunks(&rec),
+        pieces,
+        "read ahead in growing pieces"
+    );
+    assert_eq!(
+        rec.count(&Event::CodeBatchCut),
+        sizes.len() - 1,
+        "every chunk cut off its piece but the first, a piece of its own"
+    );
+    let rec = Recorder::start();
+    let mut stream = p.code_chunks(&QuadColumn::ALL, 64).unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    drop(stream);
+    assert_eq!(first[0].len(), 64, "the first chunk");
+    assert_eq!(component_chunks(&rec), [64], "the first chunk alone read");
+}
+
+/// An encoded in-memory code stream reading a wide run ahead decodes off
+/// each piece only the columns asked that the view's terms leave free, each
+/// once however often it is asked, and fills a pinned one with its code, as
+/// a point-sized run's point reads do
+/// ([`point_sized_served_runs_read_only_the_unpinned_codes_asked`]): each
+/// piece is cut to those columns before its decode, so a piece small enough
+/// to read point by point (the first ones of 64-row chunks) reads only them,
+/// and a stream asked only for pinned columns reads none.
+#[tokio::test]
+async fn encoded_memory_code_streams_decode_only_the_free_columns() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let p = matched_view(&store, None, Some(&iri("p2")), None, None).await;
+    let want = posg(base_ordered_codes(&p).await);
+    let _chunk = crate::store::test_hooks::ForcedChunkRows::set(1_000);
+    let each_piece = |rec: &Recorder, free: &[&'static str]| {
+        let pieces = component_chunks(rec).len();
+        assert!(pieces > 1, "a run read in pieces");
+        vec![free.to_vec(); pieces]
+    };
+    // The columns each piece's decode was handed: the free ones, by name.
+    let handed = |rec: &Recorder, free: &[&str]| {
+        vec![
+            free.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+            component_chunks(rec).len()
+        ]
+    };
+    let rec = Recorder::start();
+    let (rows, _) =
+        collect_code_chunks(&p, &[QuadColumn::O, QuadColumn::S, QuadColumn::O], 64).await;
+    let asked: Vec<_> = want.iter().map(|&[s, _, o, _]| [o, s, o]).collect();
+    assert_eq!(rows, asked, "the columns asked, in their order");
+    assert_eq!(
+        served_codes_read(&rec),
+        each_piece(&rec, &["s", "o"]),
+        "each free column once"
+    );
+    assert_eq!(
+        served_columns_read(&rec),
+        handed(&rec, &["s", "o"]),
+        "each piece cut to the free columns"
+    );
+    let rec = Recorder::start();
+    let (rows, _) = collect_code_chunks(&p, &QuadColumn::ALL, 64).await;
+    assert_eq!(rows, want, "the pinned predicate filled");
+    assert_eq!(
+        served_codes_read(&rec),
+        each_piece(&rec, &["s", "o", "g"]),
+        "all but the predicate"
+    );
+    assert_eq!(
+        served_columns_read(&rec),
+        handed(&rec, &["s", "o", "g"]),
+        "each piece cut to all but the predicate"
+    );
+    let rec = Recorder::start();
+    let (rows, _) = collect_code_chunks(&p, &[QuadColumn::P], 64).await;
+    let asked: Vec<_> = want.iter().map(|&[_, p, _, _]| [p]).collect();
+    assert_eq!(rows, asked, "the pinned predicate alone");
+    assert_eq!(
+        served_codes_read(&rec),
+        each_piece(&rec, &[]),
+        "no column decoded"
+    );
+    assert_eq!(
+        served_columns_read(&rec),
+        handed(&rec, &[]),
+        "each piece cut to no column"
+    );
+}
+
+/// An encoded in-memory row stream over a run wider than the point-read cap
+/// reads it as the code stream does
+/// ([`encoded_memory_code_streams_read_a_wide_run_ahead`]): slices of the
+/// run off the component growing from one chunk to as many whole chunks as
+/// an in-memory chunk's rows hold (1,000 rows here: three 256-row chunks),
+/// only the columns the view's terms leave free decoded off each, and each
+/// chunk the rows' primary-named `(s, p, o, g)` struct, exactly
+/// `batch_rows` long but the last.
+#[tokio::test]
+async fn encoded_memory_row_streams_read_a_wide_run_ahead() {
+    let (_dir, store) = memory_store(LayoutStrategy::Dictionary).await;
+    let p = matched_view(&store, None, Some(&iri("p2")), None, None).await;
+    let want = posg(base_ordered_codes(&p).await);
+    let _chunk = crate::store::test_hooks::ForcedChunkRows::set(1_000);
+    let rec = Recorder::start();
+    let chunks = collect_row_chunks(&p, 256).await;
+    assert_eq!(
+        struct_chunk_codes(&chunks),
+        want,
+        "the rows in the index's order"
+    );
+    let sizes: Vec<usize> = chunks.iter().map(|chunk| chunk.len()).collect();
+    assert!(
+        sizes[..sizes.len() - 1].iter().all(|&n| n == 256),
+        "chunks of exactly 256 rows but the last: {sizes:?}"
+    );
+    let mut pieces = vec![256];
+    pieces.extend(crate::store::array::batch_ranges(want.len() - 256, 768).map(|rows| rows.len()));
+    assert_eq!(
+        component_chunks(&rec),
+        pieces,
+        "read ahead in growing pieces"
+    );
+    assert_eq!(
+        rec.count(&Event::CodeBatchCut),
+        sizes.len() - 1,
+        "every chunk cut off its piece but the first, a piece of its own"
+    );
+    assert_eq!(
+        served_codes_read(&rec),
+        vec![vec!["s", "o", "g"]; pieces.len()],
+        "the pinned predicate filled"
     );
 }
 
@@ -381,6 +581,11 @@ async fn reads_point_by_point(view: &VortexRdfStore, want: &[[TermCode; 4]], tag
             taken(&rec).is_empty(),
             "{tag}, batch {batch}: no code chunk off the component"
         );
+        assert_eq!(
+            rec.count(&Event::CodeBatchCut),
+            0,
+            "{tag}, batch {batch}: each code chunk handed out as read"
+        );
         let rec = Recorder::start();
         let chunks = collect_row_chunks(view, batch).await;
         assert_eq!(
@@ -397,6 +602,11 @@ async fn reads_point_by_point(view: &VortexRdfStore, want: &[[TermCode; 4]], tag
         assert!(
             taken(&rec).is_empty(),
             "{tag}, batch {batch}: no row chunk off the component"
+        );
+        assert_eq!(
+            rec.count(&Event::CodeBatchCut),
+            0,
+            "{tag}, batch {batch}: each row chunk handed out as read"
         );
     }
     let rec = Recorder::start();
