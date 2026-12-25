@@ -8,9 +8,11 @@
 //! row classes every zone; a window's pass tests its first rows as they
 //! are and classes the zones past them, so a first page reads no zone map.
 //! The rows are the view's own, in the index's order, zones on or off, and
-//! carry their own base row ids. A keep searched into several runs of the
-//! index (two objects of `(? kind ? ?)`) is passed run by run, each run cut
-//! by the zones it lies in.
+//! carry their own base row ids. Each keep of subjects is too wide for the
+//! run to move to the quad table's rows of it, one a subject, where testing
+//! the run costs less (`RunToBase`), so the pass answers it. A keep
+//! searched into several runs of the index (two objects of `(? kind ? ?)`)
+//! is passed run by run, each run cut by the zones it lies in.
 
 use super::*;
 use crate::store::scan::pieces::FIRST_PIECE_ROWS;
@@ -150,17 +152,17 @@ async fn two_kinds(store: &VortexRdfStore) -> VortexRdfStore {
 
 /// A pass of every row of a served view skips the zones holding none of
 /// the kept subjects and tests the one holding some: subjects
-/// `s04090..s04200` lie in zone 5, so the run's other 31,808 rows are
+/// `s01000..s09000` lie in zone 5, so the run's other 31,808 rows are
 /// skipped.
 #[tokio::test]
 async fn a_whole_pass_tests_only_mixed_zones() {
     let (_dir, stores) = copy_stores(Graphs::One).await;
     for (residency, store) in &stores {
         let view = type_view(store).await;
-        let keep = subjects(store, 4_090, 4_200).await;
+        let keep = subjects(store, 1_000, 9_000).await;
         let keeps = [(QuadColumn::S, &keep)];
         let want = admitted_rows(&view, &keeps).await;
-        assert_eq!(want.len(), 110);
+        assert_eq!(want.len(), 8_000);
         let (rows, rec) = zones_agree(residency, || async {
             row_list(&kept(&view, &keeps).await).await
         })
@@ -200,7 +202,7 @@ async fn a_whole_pass_takes_the_zones_of_kept_codes_alone() {
 
 /// A window's pass tests its first rows as they are, then classes the
 /// zones past them as it reaches them: ten rows of subjects
-/// `s30000..s30100` test the run's first 8,192 rows, skip the zones up to
+/// `s26000..s33000` test the run's first 8,192 rows, skip the zones up to
 /// zone 8 and test zone 8, where the pass stops; ten of `s09152..s17344`,
 /// which fill zone 6, take its first ten rows untested.
 #[tokio::test]
@@ -209,7 +211,7 @@ async fn a_window_classes_the_zones_past_its_first_rows() {
     for (residency, store) in &stores {
         let view = type_view(store).await;
         for (lo, hi, zones, tested) in [
-            (30_000, 30_100, (17_344, 0, 8_192), 16_384),
+            (26_000, 33_000, (17_344, 0, 8_192), 16_384),
             (9_152, 17_344, (960, 10, 0), 8_192),
         ] {
             let keep = subjects(store, lo, hi).await;
@@ -236,7 +238,7 @@ async fn a_first_page_reads_no_zone_map() {
     let (_dir, stores) = copy_stores(Graphs::One).await;
     for (residency, store) in &stores {
         let view = type_view(store).await;
-        let keep = subjects(store, 0, 100).await;
+        let keep = subjects(store, 0, 7_000).await;
         let keeps = [(QuadColumn::S, &keep)];
         let rec = Recorder::start();
         let window = kept(&view, &keeps).await.window(0, 10).await.unwrap();

@@ -1096,8 +1096,12 @@ fn five_subjects(view: &VortexRdfStore) -> vortex_rdf_core::Keep {
 }
 
 /// [`served_view_kept_pass_window`] kept by [`five_subjects`]: the keep
-/// admits fewer rows than the window, so the window runs its pass over
-/// every row of the run, as a keep run whole does.
+/// admits fewer rows than the window, so the window runs its pass over every
+/// row of the run. The range asks whether the view's run moves to the
+/// base's rows of the five subjects (`RunToBase`), its subjects searched in
+/// the base when the keep is called; on this store testing the range at the
+/// run's rows costs less, and the pass answers, as for
+/// [`served_window_kept_pass_to_the_end`].
 #[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
 fn served_view_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictResidency) {
     let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());
@@ -1115,6 +1119,234 @@ fn served_view_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictRes
                 .keep_many(&keeps)
                 .await
                 .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// [`served_view_kept_pass_to_the_end`] on the view narrowed first to all
+/// its rows but the last, `window(0, rows - 1)`: a narrowed view's subject
+/// range is passed, not moved, so the window runs the pass over every row
+/// it covers, as a keep run whole does.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn served_window_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictResidency) {
+    let path = cached_file(Layout::Dictionary, Index::ByCopy, bench_size());
+    let store = rt().block_on(residency.open(&path));
+    let (_, p, ..) = terms_for(Pattern::P);
+    let p = p.unwrap();
+    let view = rt().block_on(store.match_pattern(None, Some(&p), None, None));
+    let view = view.expect("match P");
+    let rows = rt().block_on(view.size()).expect("the view's rows");
+    let keeps = [(QuadColumn::S, five_subjects(&view))];
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&p), None, None)
+                .await
+                .expect("match P")
+                .window(0, rows - 1)
+                .await
+                .expect("narrow")
+                .keep_many(&keeps)
+                .await
+                .expect("keep_many");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// Subjects of the subject-range store ([`subject_range_file`]).
+const RANGE_SUBJECTS: usize = 20_000;
+
+/// The subject-range store's IRI named `name`.
+fn range_iri(name: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("http://example.org/range/{name}"))
+}
+
+/// [`RANGE_SUBJECTS`] subjects `s{i:05}`, each typed one of four classes in
+/// turn and named `n{i:05}`, written once per index set under
+/// `target/bench_vortex_files`: the view `(? type ? ?)` is a whole run of
+/// 20,000 rows, which `index:posg` sorts by class before subject.
+fn subject_range_file(index: Index) -> PathBuf {
+    use oxrdf::{GraphName, Quad};
+    use vortex_rdf_core::RawQuad;
+    static PATHS: OnceLock<Mutex<HashMap<&'static str, PathBuf>>> = OnceLock::new();
+    let mut paths = PATHS.get_or_init(Default::default).lock().unwrap();
+    paths
+        .entry(index.short())
+        .or_insert_with(|| {
+            let quads = (0..RANGE_SUBJECTS).flat_map(|i| {
+                let subject = range_iri(&format!("s{i:05}"));
+                let class = range_iri(&format!("class{}", i % 4));
+                let name = range_iri(&format!("n{i:05}"));
+                let typed = Quad::new(
+                    subject.clone(),
+                    range_iri("type"),
+                    class,
+                    GraphName::DefaultGraph,
+                );
+                let named = Quad::new(subject, range_iri("name"), name, GraphName::DefaultGraph);
+                [RawQuad::from_quad(&typed), RawQuad::from_quad(&named)]
+            });
+            let dir = PathBuf::from("target/bench_vortex_files");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("subject_range_{}.vortex", index.short()));
+            rt().block_on(async {
+                io::quads_stream_to_vortex_file(
+                    stream::iter(quads.map(Ok)),
+                    &path,
+                    LayoutStrategy::Dictionary,
+                    index.types(),
+                )
+                .await
+                .expect("write the subject-range bench file");
+            });
+            path
+        })
+        .clone()
+}
+
+/// A subject-range bench's store: its index set and residency.
+#[derive(Copy, Clone)]
+struct RangeStore(Index, DictResidency);
+
+impl fmt::Debug for RangeStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}_{}", self.0.short(), self.1.short())
+    }
+}
+
+/// Every [`RangeStore`]: by copy and by reference, each resident and
+/// file-backed.
+const RANGE_STORES: &[RangeStore] = &[
+    RangeStore(Index::ByCopy, DictResidency::Resident),
+    RangeStore(Index::ByCopy, DictResidency::FileBacked),
+    RangeStore(Index::ByReference, DictResidency::Resident),
+    RangeStore(Index::ByReference, DictResidency::FileBacked),
+];
+
+/// The subject-range store of `at` ([`subject_range_file`]) beside its
+/// predicate `type` and the range of 200 of its subjects, 1% of them
+/// (`s10000..s10200`), whose 400 rows of the base a view's range reads. A
+/// bench cannot see the path it times: the core test
+/// `the_subject_range_view_benches_read_the_range` holds that by copy the
+/// range moves the run to those rows (`RunToBase`) and waits as a lookup,
+/// and by reference a read cuts the run to them, none of its ids read.
+fn subject_range_view(at: RangeStore) -> (VortexRdfStore, NamedNode, vortex_rdf_core::Keep) {
+    let RangeStore(index, residency) = at;
+    let store = rt().block_on(residency.open(&subject_range_file(index)));
+    let keep = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let mut codes = Vec::new();
+        for name in ["s10000", "s10200"] {
+            let spelling = format!("<{}>", range_iri(name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a subject's code"),
+            );
+        }
+        vortex_rdf_core::Keep::range(codes[0]..codes[1])
+    });
+    (store, range_iri("type"), keep)
+}
+
+/// `COUNT` of the view `(? type ? ?)` kept to [`subject_range_view`]'s
+/// 200 subjects: `match_pattern`, `keep` on the subject and `size`, run
+/// afresh each iteration, reading the range's rows of the base rather than
+/// passing over the view's 20,000.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_keep_subject_range_count(bencher: divan::Bencher, at: &RangeStore) {
+    let (store, kind, keep) = subject_range_view(*at);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&kind), None, None)
+                .await
+                .expect("match type")
+                .keep(QuadColumn::S, &keep)
+                .await
+                .expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
+/// `LIMIT 10` of the view [`view_keep_subject_range_count`] keeps:
+/// `match_pattern`, `keep` on the subject, `window(0, 10)` and the window's
+/// code columns, run afresh each iteration, the window reading the range's
+/// rows only to its tenth.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_keep_subject_range_window(bencher: divan::Bencher, at: &RangeStore) {
+    let (store, kind, keep) = subject_range_view(*at);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&kind), None, None)
+                .await
+                .expect("match type")
+                .keep(QuadColumn::S, &keep)
+                .await
+                .expect("keep");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// The subject-range store of `at` beside its predicate `name` and the
+/// keeps of [`view_keep_subject_range_and_name`]: [`subject_range_view`]'s
+/// range of 200 subjects and the name `n10100`, which one of them holds.
+fn subject_range_and_name(
+    at: RangeStore,
+) -> (
+    VortexRdfStore,
+    NamedNode,
+    Vec<(QuadColumn, vortex_rdf_core::Keep)>,
+) {
+    let (store, _, range) = subject_range_view(at);
+    let name = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let spelling = format!("<{}>", range_iri("n10100").as_str());
+        dict.encode(&spelling)
+            .await
+            .unwrap()
+            .expect("a name's code")
+    });
+    let keeps = vec![
+        (QuadColumn::S, range),
+        (QuadColumn::O, vortex_rdf_core::Keep::set([name])),
+    ];
+    (store, range_iri("name"), keeps)
+}
+
+/// `LIMIT 10` of the view `(? name ? ?)` kept in one `keep_many` to
+/// [`subject_range_view`]'s 200 subjects and to the name `n10100`, which
+/// one of them holds: `match_pattern`, `keep_many`, `window(0, 10)` and the
+/// window's code columns, run afresh each iteration. By copy the name is
+/// searched in the run, which `index:posg` sorts by it, and the range is
+/// passed over the one row that leaves, its run's move not weighed and none
+/// of the range's 400 rows of the base read: the core test
+/// `the_subject_range_and_name_bench_searches_the_name` holds that path,
+/// which a bench cannot see.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_keep_subject_range_and_name(bencher: divan::Bencher, at: &RangeStore) {
+    let (store, name, keeps) = subject_range_and_name(*at);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = store
+                .match_pattern(None, Some(&name), None, None)
+                .await
+                .expect("match name")
+                .keep_many(&keeps)
+                .await
+                .expect("keep");
             let window = kept.window(0, 10).await.expect("window");
             let columns = window.code_columns_gathered().await.expect("gather");
             black_box(columns[0].len())

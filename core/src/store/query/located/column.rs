@@ -106,6 +106,18 @@ impl Column {
         }
     }
 
+    /// [`lower_bound`](Self::lower_bound) found now, its search reading
+    /// nothing: in memory, or through a file's chunks already fetched.
+    /// `None` where the search needs a chunk not fetched yet, else its
+    /// answer.
+    pub(super) fn lower_bound_now(&self, code: TermCode) -> Option<Option<u64>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File { chunks, .. } => chunks.lower_bound_now(code),
+            Probes::Memory(probe) => Some(Some(probe.probe().lower_bound(code) as u64)),
+        }
+    }
+
     /// The rows of `within`, which the column sorts, holding `code`, as
     /// [`bounds`](Self::bounds) finds them in the whole column.
     pub(super) async fn bounds_in(

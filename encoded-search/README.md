@@ -174,7 +174,9 @@ reads runs of rows as a `RunReads` plans them, a long run whole a leaf's piece a
 a time and a stretch of short ones at their rows a leaf's share at a time. Each fetched chunk is reconstructed in its wire encoding
 (`SerializedArray::decode` rebuilds metadata over the segment buffers — it does
 not decompress), resolved into a probe once, and cached, so repeated queries
-against a hot file do no further I/O.
+against a hot file do no further I/O. `lower_bound_now` answers a lower bound
+at once, without a future, through the chunks already fetched, and declines
+(`None`) where the search would need one that is not.
 
 A column the writer dictionary-encoded at the layout level (a `vortex.dict`
 node — a values leaf beside a codes subtree, possibly one of a chunked run of

@@ -35,11 +35,14 @@
 //! `file-io` feature: without it (wasm) an in-memory store locates runs as a
 //! native one does.
 
+use std::ops::Range;
+
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
+use crate::store::indexes::StoreTable;
 use crate::store::schema::TermCode;
 use crate::{CodeChunkStream, Keep, Probe, QuadColumn};
 use keep::{EveryRow, RunKept};
@@ -60,20 +63,39 @@ pub fn locate_enabled() -> bool {
 /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)): no
 /// keep on a bound slot, which its code decides, nor a set or range on `p`
 /// or `o`, which the run may list from that slot's own index
-/// ([`LocatedRun::keep`]). A reference run searches only a subject range
-/// over a base sorted by subject, which a view's keep finds in the base at
-/// once rather than leave waiting (`query/keep/mod.rs`). Decided before the
-/// pattern's codes or its run are looked up.
+/// ([`LocatedRun::keep`]), nor, over a base sorted by subject
+/// (`subject_sorted`), a subject range, which the run is cut to, the one
+/// keep a reference run searches. Decided before the pattern's codes or
+/// its run are looked up.
 pub(in crate::store::query) fn every_row_tested(
     bound: [bool; 4],
     keeps: &[(QuadColumn, &Keep)],
+    subject_sorted: bool,
 ) -> bool {
     !keeps.is_empty()
         && keeps.iter().all(|(column, keep)| {
             let slot = column.index();
             let listed = plan::REFERENCES.iter().any(|&(_, key)| key == slot);
-            !bound[slot] && !keep.is_empty() && !listed
+            let cut = subject_sorted && *column == QuadColumn::S && matches!(keep, Keep::Range(..));
+            !bound[slot] && !keep.is_empty() && !listed && !cut
         })
+}
+
+/// What a keep tells, before reading, of whether a run moves to the quad
+/// table's rows of a subject range
+/// ([`run_move_now`](VortexRdfStore::run_move_now)).
+pub(in crate::store::query) enum RunMove {
+    /// The run stays.
+    Stays,
+    /// The run moves to these rows of the quad table, where they are
+    /// admitted ([`moved_run_at`](keep::moved_run_at)).
+    To(Range<u64>),
+    /// The base's subject column is a file's, whose searches for the rows
+    /// of `range` may read: they tell.
+    Unsearched { range: [TermCode; 2], run_rows: u64 },
+    /// The located run may not be the run asked of, nor answer unread: the
+    /// caller asks it.
+    Unlocated,
 }
 
 /// What the located run of a pattern answers for a read of keeps
@@ -239,9 +261,11 @@ impl VortexRdfStore {
     /// The base rows, ascending, of the first `reach` matches (`usize::MAX`:
     /// every one) of `pattern` that every keep of `keeps` admits, read from
     /// the pattern's located run where a reference index holds it, whose
-    /// rows are the quad table's: the keeps applied as a probe's are
-    /// ([`LocatedRun::keep`]), the run walked from its start only as far as
-    /// its `reach`th kept row ([`PatternRows::Kept`]). Otherwise the caller
+    /// rows are the quad table's, or where a copy index's run moves to the
+    /// quad table's rows of a subject range among `keeps`: the keeps applied
+    /// as a probe's are ([`LocatedRun::keep`]), the run walked from its start
+    /// only as far as its `reach`th kept row ([`PatternRows::Kept`]), a
+    /// reach of no row reading none. Otherwise the caller
     /// passes over the rows the pattern matches: for any read where no
     /// reference run answers the pattern or the run declines its keeps for
     /// the general match ([`PatternRows::Declined`]), for this one where a
@@ -256,8 +280,17 @@ impl VortexRdfStore {
         let Some(mut run) = self.located_run(pattern).await? else {
             return Ok(PatternRows::Declined);
         };
-        // A sorted table's positions are its own rows, in its own order.
-        if !matches!(run.table, RunTable::Reference { .. }) {
+        // A sorted table's positions are its own rows, in its own order: its
+        // run answers only where it may move to the quad table's rows of a
+        // subject range, whose rows are the base's, in base order; the run
+        // declines once it does not.
+        let moves = || {
+            run.may_move_to_base(self)
+                && keeps.iter().any(|(column, keep)| {
+                    *column == QuadColumn::S && matches!(keep, Keep::Range(..))
+                })
+        };
+        if !matches!(run.table, RunTable::Reference { .. }) && !moves() {
             return Ok(PatternRows::Declined);
         }
         let limit = (reach != usize::MAX).then_some(reach);
@@ -266,12 +299,15 @@ impl VortexRdfStore {
             probe = probe.keep(*column, (*keep).clone());
         }
         // A read of every row takes the run only where it lists a set or
-        // range or tests nothing at its rows by row id, neither a keep nor a
-        // bound slot, on either backend: testing every row by id costs more
-        // than the pass over the run's ids (about 1.6 times, measured in
-        // memory on a 200,000-row run). The run leaves one with a keep to
+        // range, is cut to a subject range's rows, or tests nothing at its
+        // rows by row id, neither a keep nor a bound slot, on either
+        // backend: testing every row by id costs more than the pass over the
+        // run's ids (about 1.6 times, measured in memory on a 200,000-row
+        // run), but a cut run's test reads the range's rows alone, where the
+        // pass reads every id of the run. The run leaves one with a keep to
         // test before it sets up the test; one checking a bound slot by row
-        // id is left here.
+        // id is left here (a view's pattern binding two slots of a reference
+        // run reads its ids when matched, so no view's run is cut there).
         match run.keep(self, &probe, EveryRow::Passed).await? {
             RunKept::Declined => return Ok(PatternRows::Declined),
             RunKept::Passed => return Ok(PatternRows::Passed),
@@ -283,6 +319,74 @@ impl VortexRdfStore {
         }
         let rows = run.window_ids(0, limit).await?.into_ids();
         Ok(PatternRows::Kept(rows))
+    }
+
+    /// What a keep tells unread of whether the run of `pattern` (`?p??` or
+    /// `?p?g`) in `index:posg`, the copy that sorts the subject behind its
+    /// key, of `run_rows` rows, moves to the quad table's rows of the
+    /// subject range `keep`, as its located run's keep would move it
+    /// ([`moved_run`](keep::moved_run)): asked of the run's row count, the
+    /// run itself not located, as a served view's run, whose rows its plan
+    /// located, is asked at its keep
+    /// ([`served_range_move`](Self::served_range_move)). Decided by the
+    /// store and the range alone, as each read's located run decides it,
+    /// the rest told by [`run_moves_to_base`](Self::run_moves_to_base).
+    /// [`RunMove::Stays`] where no run is located ([`locate_enabled`]), for
+    /// another keep, a run too short to move to any rows of the quad table,
+    /// a base not sorted by subject, or one whose subject column, in memory,
+    /// holds too many rows of the range ([`keep::moving_now`]).
+    /// [`RunMove::Unlocated`] where the located run may not be that run,
+    /// nor answer unread, for the caller to ask it: the base reads
+    /// `index:posg` through no probe, or the run checks `?p?g`'s graph row
+    /// by row past [`gap_rows`](statistics::gap_rows), answering only where
+    /// its zones decide the check.
+    pub(in crate::store::query) fn run_move_now(
+        &self,
+        pattern: CodePattern,
+        keep: &Keep,
+        run_rows: u64,
+    ) -> RunMove {
+        let Keep::Range(lo, hi) = keep else {
+            return RunMove::Stays;
+        };
+        if !locate_enabled()
+            || !self.quads.subject_sorted()
+            || !crate::store::query::planner::moves_to_some_base(run_rows)
+        {
+            return RunMove::Stays;
+        }
+        let tables = plan::Tables::base(self);
+        let codes = pattern.slots();
+        let probed = plan::sorted_table(StoreTable::Posg).and_then(|posg| tables.sorted(posg));
+        let checked = codes[QuadColumn::G.index()].is_some() && run_rows > statistics::gap_rows();
+        if probed.is_none() || checked {
+            return RunMove::Unlocated;
+        }
+        keep::moving_now([*lo, *hi], run_rows, &tables)
+    }
+
+    /// Whether the run of `pattern` moves to the quad table's rows of a
+    /// subject range, as [`run_move_now`](Self::run_move_now) left it
+    /// `told`: the rows found are admitted, or the file's subject column
+    /// searched for them first, as the located run's keep finds and admits
+    /// them ([`moved_run`](keep::moved_run)). `None` where the caller asks
+    /// the located run ([`RunMove::Unlocated`]).
+    pub(in crate::store::query) async fn run_moves_to_base(
+        &self,
+        pattern: CodePattern,
+        told: RunMove,
+    ) -> Result<Option<bool>> {
+        let tables = plan::Tables::base(self);
+        let codes = pattern.slots();
+        let moved = match told {
+            RunMove::Stays => return Ok(Some(false)),
+            RunMove::Unlocated => return Ok(None),
+            RunMove::To(rows) => keep::moved_run_at(codes, rows, &tables).await?,
+            RunMove::Unsearched { range, run_rows } => {
+                keep::moved_run(codes, range, run_rows, &tables).await?
+            }
+        };
+        Ok(Some(moved.is_some()))
     }
 
     /// The quads matching `pattern`, a run located by binary search, windowed
@@ -430,7 +534,7 @@ mod tests {
         ];
         for (column, keep, tested) in &cases {
             let keeps = [(*column, keep)];
-            assert_eq!(every_row_tested(bound, &keeps), *tested, "{column:?}");
+            assert_eq!(every_row_tested(bound, &keeps, true), *tested, "{column:?}");
             let every = store.located_pattern_rows(pattern, &keeps, usize::MAX);
             let every = every.await.unwrap();
             if *tested {
@@ -444,9 +548,25 @@ mod tests {
         // A keep the run tests beside one it lists: not every keep tested.
         let (tested, listed) = ((QuadColumn::G, &cases[2].1), (QuadColumn::O, &cases[3].1));
         assert!(
-            !every_row_tested(bound, &[tested, listed]),
+            !every_row_tested(bound, &[tested, listed], true),
             "a tested range, a listed set"
         );
-        assert!(!every_row_tested(bound, &[]), "no keep");
+        assert!(!every_row_tested(bound, &[], true), "no keep");
+        // A subject range over a base sorted by subject is cut, not tested,
+        // whatever else is kept; over one that is not, it is tested.
+        let range = Keep::range(s7..s7 + 1);
+        let cut = (QuadColumn::S, &range);
+        assert!(
+            !every_row_tested(bound, &[cut], true),
+            "a cut subject range"
+        );
+        assert!(
+            !every_row_tested(bound, &[cut, tested], true),
+            "a cut subject range, a tested one"
+        );
+        assert!(
+            every_row_tested(bound, &[cut], false),
+            "a subject range over a base not sorted by subject"
+        );
     }
 }

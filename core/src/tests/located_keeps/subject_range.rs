@@ -19,7 +19,7 @@ use crate::store::query::planner::Pick;
 /// by object on `index:posg`, so a subject range is no one span of its run
 /// there, but is one run of the quad table, where each subject's rows sit
 /// together, and by reference one span of `big`'s row ids.
-fn range_quads() -> Vec<Quad> {
+pub(super) fn range_quads() -> Vec<Quad> {
     let mut quads = Vec::with_capacity(12_201);
     for i in 0..2_000 {
         let subject = format!("http://example.org/s{i:04}");
@@ -58,14 +58,14 @@ fn range_quads() -> Vec<Quad> {
 }
 
 /// The three residencies of [`range_quads`] under `index`.
-async fn range_stores(
+pub(super) async fn range_stores(
     index: IndexType,
 ) -> (tempfile::TempDir, [(&'static str, VortexRdfStore); 3]) {
     residencies(&range_quads(), LayoutStrategy::Dictionary, vec![index]).await
 }
 
 /// The range of subjects `s{from}` to `s{to - 1}`.
-async fn subjects(store: &VortexRdfStore, from: usize, to: usize) -> Keep {
+pub(super) async fn subjects(store: &VortexRdfStore, from: usize, to: usize) -> Keep {
     let spelling = |i: usize| format!("<http://example.org/s{i:04}>");
     let from = code_of(store, &spelling(from)).await;
     Keep::range(from..code_of(store, &spelling(to)).await)
@@ -73,7 +73,7 @@ async fn subjects(store: &VortexRdfStore, from: usize, to: usize) -> Keep {
 
 /// `big`'s run, as `(? big ? ?)`, and its rows in `g1`, `(? big ? g1)`,
 /// beside their names: by copy, `index:posg` runs, which sort by object.
-async fn big_patterns(store: &VortexRdfStore) -> [(&'static str, CodePattern); 2] {
+pub(super) async fn big_patterns(store: &VortexRdfStore) -> [(&'static str, CodePattern); 2] {
     let big = code_of(store, "<http://example.org/big>").await;
     let g1 = code_of(store, "<http://example.org/g1>").await;
     [
@@ -85,7 +85,7 @@ async fn big_patterns(store: &VortexRdfStore) -> [(&'static str, CodePattern); 2
 /// [`big_patterns`], `"v1"`'s run and `big`'s rows of `"v1"`, beside their
 /// names: by copy, the last two are runs the subject orders, which search
 /// a range; by reference, all four are reference runs.
-async fn patterns(store: &VortexRdfStore) -> Vec<(&'static str, CodePattern)> {
+pub(super) async fn patterns(store: &VortexRdfStore) -> Vec<(&'static str, CodePattern)> {
     let big = code_of(store, "<http://example.org/big>").await;
     let v1 = code_of(store, "\"v1\"").await;
     let mut patterns = big_patterns(store).await.to_vec();
@@ -95,7 +95,7 @@ async fn patterns(store: &VortexRdfStore) -> Vec<(&'static str, CodePattern)> {
 }
 
 /// How many keeps `rec` saw a run set up to test, or read a column to test.
-fn tested(rec: &Recorder) -> usize {
+pub(super) fn tested(rec: &Recorder) -> usize {
     rec.count_where(|e| matches!(e, Event::LocatedKeepTested(_) | Event::LocatedKeepRead(_)))
 }
 
@@ -321,7 +321,11 @@ async fn a_subject_range_over_an_unsorted_quad_table_is_not_searched() {
 /// every subject, which the store's bounds settle before any run, then
 /// one from before every subject into them, the last alone, the gap alone
 /// and 12 more of 1 to 400 codes from pseudo-random starts.
-fn range_cases(first: TermCode, gap: TermCode, last: TermCode) -> Vec<(TermCode, TermCode)> {
+pub(super) fn range_cases(
+    first: TermCode,
+    gap: TermCode,
+    last: TermCode,
+) -> Vec<(TermCode, TermCode)> {
     let mut cases = vec![
         (first + 10, first + 10),
         (0, first),

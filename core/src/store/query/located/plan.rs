@@ -29,6 +29,12 @@ pub(super) const TABLES: [(StoreTable, [usize; 4]); 3] = [
     (StoreTable::Ospg, [2, 0, 1, 3]),
 ];
 
+/// The [`TABLES`] index of sorted table `table`; `None` for a table not
+/// sorted by its key.
+pub(super) fn sorted_table(table: StoreTable) -> Option<usize> {
+    TABLES.iter().position(|(sorted, _)| *sorted == table)
+}
+
 /// The slot a run of `codes` in sorted table `table` ascends in: the key
 /// after the bound slots leading the table's order (`o` of `s p ? ?` in the
 /// quad table, `s` of `? p o ?` in `index:posg`), `None` where every slot
