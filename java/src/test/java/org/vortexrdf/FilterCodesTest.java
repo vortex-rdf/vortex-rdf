@@ -35,13 +35,16 @@ import org.vortexrdf.TermPredicate.CaseMap;
 class FilterCodesTest {
 	private static final String XSD = "http://www.w3.org/2001/XMLSchema#";
 
-	/** The members the conjunctions combine, Python's: numeric bounds, a tag, a datatype, a kind, string kinds. */
+	/**
+	 * The members the conjunctions combine, Python's (numeric bounds, a tag, a datatype, a kind, string kinds) and a
+	 * regular expression whose flag decides what it matches, so that a member after the first must bring its own.
+	 */
 	private static final List<TermPredicate> MEMBERS = List.of(TermPredicate.of("num_gt", "5"),
 			TermPredicate.of("num_lt", "10"), TermPredicate.of("num_ne", "7"),
 			TermPredicate.of("num_le", "\"12\"^^<" + XSD + "integer>"), TermPredicate.of("num_ge", "1e1"),
 			TermPredicate.of("lang", "en"), TermPredicate.of("datatype", XSD + "integer"), TermPredicate.of("is_iri", ""),
 			TermPredicate.of("str_prefix", "http://ex.org/o").asStr(true),
-			TermPredicate.of("contains", "\"b\"").caseMap(CaseMap.LOWER));
+			TermPredicate.of("contains", "\"b\"").caseMap(CaseMap.LOWER), TermPredicate.of("regex", "^ABC").flags("i"));
 
 	/** A line of filters.tsv: a store's answer for a predicate, its codes or its refusal's message. */
 	private record Answer(String store, TermPredicate predicate, long[] passed, long[] undecided, String error) {
@@ -86,7 +89,7 @@ class FilterCodesTest {
 	@ValueSource(booleans = { false, true })
 	void everyCaseAnswersAsTheDictionaryDoes(boolean inMemory) {
 		Map<String, Integer> replayed = new TreeMap<>();
-		for (String name : List.of("numbers", "people")) {
+		for (String name : List.of("numbers", "people", "texts")) {
 			try (VortexRdfStore store = VortexRdfStoreTest.open(name, inMemory)) {
 				TermDictionary dict = store.dictionary().get();
 				long[] every = every(dict);
@@ -114,7 +117,7 @@ class FilterCodesTest {
 				}
 			}
 		}
-		assertEquals(Set.of("numbers", "people"), replayed.keySet());
+		assertEquals(Set.of("numbers", "people", "texts"), replayed.keySet());
 		assertTrue(replayed.values().stream().allMatch(n -> n > 100), replayed.toString());
 	}
 
@@ -213,6 +216,31 @@ class FilterCodesTest {
 		}
 	}
 
+	/**
+	 * A predicate's argument crosses whole: two-byte characters, characters past the Basic Multilingual Plane and a
+	 * NUL, the last two of which JNI's modified UTF-8 spells unlike UTF-8. (Under a case map or flag {@code i}, a
+	 * non-ASCII argument leaves every text undecided, as the replayed answers show.)
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void anArgumentPastAsciiCrossesWhole(boolean inMemory) {
+		try (VortexRdfStore store = VortexRdfStoreTest.open("texts", inMemory)) {
+			TermDictionary dict = store.dictionary().get();
+			long[] every = every(dict);
+			for (Map.Entry<TermPredicate, String> match : List.of(
+					Map.entry(TermPredicate.of("contains", "\"é\""), "\"café\""),
+					Map.entry(TermPredicate.of("str_prefix", "http://ex.org/zoë").asStr(true), "<http://ex.org/zoë>"),
+					Map.entry(TermPredicate.of("strstarts", "\"\uD83D\uDE00\""), "\"\uD83D\uDE00 grin\""),
+					Map.entry(TermPredicate.of("regex", "^\uD83D\uDE00 g"), "\"\uD83D\uDE00 grin\""),
+					Map.entry(TermPredicate.of("contains", "\"a\u0000b\""), "\"a\\u0000b\""),
+					Map.entry(TermPredicate.of("regex", "a\u0000b"), "\"a\\u0000b\""))) {
+				TermPredicate predicate = match.getKey();
+				assertArrayEquals(new String[] { match.getValue() },
+						dict.decodeMany(dict.filterCodes(predicate, every).passed()), predicate.toString());
+			}
+		}
+	}
+
 	/** A regular expression reads its flags: {@code i} matches regardless of case. */
 	@Test
 	void aRegexReadsItsFlags() {
@@ -227,7 +255,8 @@ class FilterCodesTest {
 
 	/**
 	 * Both calls check their candidates alike, with the same message: sorted, unique, inside the dictionary, none
-	 * negative. A conjunction needs a member; nothing may be null; no candidates are two empty arrays.
+	 * negative, a code past 32 bits refused whole rather than read as its low bits. A conjunction needs a member;
+	 * nothing may be null; no candidates are two empty arrays.
 	 */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -238,13 +267,26 @@ class FilterCodesTest {
 		long[] every = every(dict);
 		TermPredicate gt = TermPredicate.of("num_gt", "5");
 		TermPredicate lt = TermPredicate.of("num_lt", "10");
-		for (long[] codes : List.of(new long[] { 3, 1 }, new long[] { 1, 1 }, new long[] { n },
-				new long[] { n - 1, 0 }, new long[] { -1 }, new long[] { 0, n }, new long[] { n + 7 })) {
+		String outside = " is outside the dictionary (" + n + " terms)";
+		// The low 32 bits of 2^32 and 2^32 + 1 are codes 0 and 1, both inside it.
+		for (Map.Entry<long[], String> refusal : List.of(
+				Map.entry(new long[] { 3, 1 }, "codes must be sorted and unique: 1 follows 3"),
+				Map.entry(new long[] { 1, 1 }, "codes must be sorted and unique: 1 follows 1"),
+				Map.entry(new long[] { n }, "code " + n + outside),
+				Map.entry(new long[] { n - 1, 0 }, "codes must be sorted and unique: 0 follows " + (n - 1)),
+				Map.entry(new long[] { -1 }, "codes must not be negative: -1"),
+				Map.entry(new long[] { 0, n }, "code " + n + outside),
+				Map.entry(new long[] { n + 7 }, "code " + (n + 7) + outside),
+				Map.entry(new long[] { 1L << 32 }, "code 4294967296" + outside),
+				Map.entry(new long[] { 0, (1L << 32) + 1 }, "code 4294967297" + outside),
+				Map.entry(new long[] { Long.MAX_VALUE }, "code " + Long.MAX_VALUE + outside))) {
+			long[] codes = refusal.getKey();
 			String tag = Arrays.toString(codes);
 			IllegalArgumentException one = assertThrows(IllegalArgumentException.class,
 					() -> dict.filterCodes(gt, codes), tag);
 			IllegalArgumentException all = assertThrows(IllegalArgumentException.class,
 					() -> dict.filterCodesAll(List.of(gt, lt), codes), tag);
+			assertEquals("Invalid input: " + refusal.getValue(), one.getMessage(), tag);
 			assertEquals(one.getMessage(), all.getMessage(), tag);
 		}
 		IllegalArgumentException negative = assertThrows(IllegalArgumentException.class,
@@ -255,8 +297,11 @@ class FilterCodesTest {
 						.getMessage());
 		// Half a surrogate pair, which would cross as another text: refused, as Python's binding refuses it.
 		for (TermPredicate half : List.of(TermPredicate.of("contains", "\"\uD83D\""), TermPredicate.of("regex", "\uDE00"))) {
-			assertThrows(IllegalArgumentException.class, () -> dict.filterCodes(half, every), half.kind());
-			assertThrows(IllegalArgumentException.class, () -> dict.filterCodesAll(List.of(gt, half), every), half.kind());
+			String refusal = "the argument of " + half.kind() + " has an unpaired surrogate";
+			assertEquals(refusal, assertThrows(IllegalArgumentException.class, () -> dict.filterCodes(half, every),
+					half.kind()).getMessage());
+			assertEquals(refusal, assertThrows(IllegalArgumentException.class,
+					() -> dict.filterCodesAll(List.of(gt, half), every), half.kind()).getMessage());
 		}
 		assertThrows(NullPointerException.class, () -> dict.filterCodes(null, every));
 		assertThrows(NullPointerException.class, () -> dict.filterCodes(gt, null));

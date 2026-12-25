@@ -861,8 +861,9 @@ async fn a_dense_small_file_runs_keep_waits_on_its_read_ids() {
 /// quads of 10 predicates (`p1`'s 2,500 rows, one in ten), kept to `o1`
 /// and `o2` as a set or as the range from `o1` up to `o3` (their 7,143
 /// rows listed would cost more than testing the run's), read capped, page
-/// by page and whole. Catches such a read passed over the ids where its
-/// walk costs less.
+/// by page and whole; with locating off nothing walks, and the pages are
+/// the same. Catches such a read passed over the ids where its walk costs
+/// less.
 #[tokio::test]
 async fn a_dense_small_file_runs_listable_keep_walks_its_windows() {
     let quads = graph_modular_quads(25_000, 5, 10, 7, &[GraphName::DefaultGraph]);
@@ -893,7 +894,7 @@ async fn a_dense_small_file_runs_listable_keep_walks_its_windows() {
         assert_eq!(pages, want, "{name}: every page");
         assert_eq!(
             walks(&rec),
-            13,
+            13 * usize::from(locate_enabled()),
             "{name}: the capped count and each window walked"
         );
         let rec = Recorder::start();

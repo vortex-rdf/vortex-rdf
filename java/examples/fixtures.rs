@@ -2,8 +2,9 @@
 //! and index set (`dictionary.vortex`, `copy.vortex`, `reference.vortex`, `default.vortex`, `typed.vortex`), and
 //! `oracle.tsv`, their quads as four tab-separated N-Triples spellings per line (the default graph is an empty
 //! field), in the stores' row order; `long.vortex`, 10,000 quads of one predicate in the default graph, longer
-//! than a default batch; and the filter tests' stores (`numbers.vortex`, `people.vortex`) with `filters.tsv`, what
-//! their dictionaries answer for every filter case over every code ([`common::FilterCase::line`]).
+//! than a default batch; and the filter tests' stores (`numbers.vortex`, `people.vortex`, `texts.vortex`) with
+//! `filters.tsv`, what their dictionaries answer for every filter case over every code
+//! ([`common::FilterCase::line`]).
 
 #[path = "../tests/common/mod.rs"]
 mod common;
