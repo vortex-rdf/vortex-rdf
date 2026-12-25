@@ -501,6 +501,36 @@ impl VortexRdfStore {
         )
     }
 
+    /// The number of rows the subject range `keep` leaves of this served
+    /// view, which covers its pattern's every match, where each read of the
+    /// range takes its pattern's located run moved to the quad table's rows
+    /// of it ([`served_moved_rows`](Self::served_moved_rows)): that run, or
+    /// a reference run cut to those rows, counted as a probe's count counts
+    /// it ([`located_pattern_count`](Self::located_pattern_count)), none of
+    /// its rows gathered into a view. `None` where a read would not take it:
+    /// a view no plan serves, a range no lookup answers
+    /// ([`Served::may_look_up`]), or a run that stays or declines, for the
+    /// caller's count of the read.
+    pub(in crate::store::query) async fn served_moved_count(
+        &self,
+        keep: &Keep,
+    ) -> Result<Option<usize>> {
+        let Some(served) = Served::of(&self.quads) else {
+            return Ok(None);
+        };
+        // As a read takes the move (`served_keep_without_pass`).
+        if served.keys().role(QuadColumn::S) != KeyRole::Behind
+            || !served.may_look_up(QuadColumn::S, keep, true)
+        {
+            return Ok(None);
+        }
+        let pattern = served_pattern(&served);
+        let every_row = self.derived(self.quads.unrestricted());
+        let keeps = [(QuadColumn::S, keep)];
+        let counted = every_row.located_pattern_count(pattern, &keeps).await?;
+        Ok(counted.map(|rows| rows as usize))
+    }
+
     /// The first `reach` rows the keeps of `passes` leave of this served
     /// view, by one pass over its rows in the index's order that stops once
     /// `reach` are kept ([`Served::admitted_reaching`]): the view narrowed

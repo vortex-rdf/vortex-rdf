@@ -66,6 +66,13 @@ pub(in crate::store) struct PendingKeeps {
     /// its length is every later count of the view and its clones, and their
     /// reads start from it.
     cut: OnceLock<CutRun>,
+    /// The count of the rows a served view's waiting subject range leaves,
+    /// where a count of every row counted the run each read of the range
+    /// takes (moved to the quad table's rows of it, or a reference run cut
+    /// to them), none of those rows gathered into a view
+    /// (`served_moved_count`): every later count of the view and its clones
+    /// until a read runs the range.
+    moved: OnceLock<usize>,
 }
 
 impl PendingKeeps {
@@ -148,6 +155,7 @@ impl VortexRdfStore {
                 whole: OnceCell::new(),
                 run_declined: AtomicBool::new(false),
                 cut: OnceLock::new(),
+                moved: OnceLock::new(),
             })),
             predicate_counts: self.predicate_counts.map(HeldPredicate::narrowed),
             ..self.clone()
@@ -450,6 +458,16 @@ impl VortexRdfStore {
         if let Some(rows) = self.pending_count().await? {
             return Ok(Some(rows.min(limit)));
         }
+        // A cap of every row counts a waiting moved range's run, as `size`
+        // does; a smaller one takes that count once a count found it, and
+        // otherwise reads only as far as it reaches, below.
+        let moved = match limit {
+            usize::MAX => self.pending_moved_count().await?,
+            _ => self.moved_counted(),
+        };
+        if let Some(rows) = moved {
+            return Ok(Some(rows.min(limit)));
+        }
         if limit == usize::MAX || self.resolved_if_run().is_some() {
             let run = self.resolved().await?;
             return Box::pin(run.size_capped(limit)).await.map(Some);
@@ -503,6 +521,50 @@ impl VortexRdfStore {
             unkept.pattern_counted(pending, codes).await
         })
         .await
+    }
+
+    /// The count of every row this served view's waiting subject range
+    /// leaves, where its run moves to the quad table's rows of the range
+    /// (`served_range_moves`) and no read has run it yet (a read's run
+    /// counts its own rows): the count a count found, else the run each
+    /// read of the range takes, counted as a probe's count counts it
+    /// ([`served_moved_count`](Self::served_moved_count)), none of its rows
+    /// gathered into a view, and the count kept for the view and its clones.
+    /// `None` for any other view, and where no read would take that run, for
+    /// the caller's count of the read.
+    pub(in crate::store) async fn pending_moved_count(&self) -> Result<Option<usize>> {
+        let (Some(keep), Some(pending)) = (self.waiting_moved_range(), &self.pending_keeps) else {
+            return Ok(None);
+        };
+        if self.resolved_if_run().is_some() {
+            return Ok(None);
+        }
+        if let Some(&rows) = pending.moved.get() {
+            return Ok(Some(rows));
+        }
+        // Boxed: only a served view's moved range counts its run, and every
+        // count of a view whose keeps wait awaits this future.
+        Box::pin(async move {
+            let unkept = self.without_pending_keeps();
+            let Some(rows) = unkept.served_moved_count(keep).await? else {
+                return Ok(None);
+            };
+            observe!(ServedRangeCounted(rows));
+            Ok(Some(*pending.moved.get_or_init(|| rows)))
+        })
+        .await
+    }
+
+    /// The count of every row this served view's waiting subject range
+    /// leaves, if a count found it
+    /// ([`pending_moved_count`](Self::pending_moved_count)) and no read has
+    /// run the range since.
+    fn moved_counted(&self) -> Option<usize> {
+        let pending = self.pending_keeps.as_deref()?;
+        if self.resolved_if_run().is_some() {
+            return None;
+        }
+        pending.moved.get().copied()
     }
 
     /// This view's waiting keeps run over its every row, in order: the view

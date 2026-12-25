@@ -45,6 +45,9 @@ impl VortexRdfStore {
             if let Some(rows) = self.pending_count().await? {
                 return Ok(rows);
             }
+            if let Some(rows) = self.pending_moved_count().await? {
+                return Ok(rows);
+            }
             return Box::pin(self.resolved().await?.size()).await;
         }
         if let Some(rows) = self.counted_rows().or_else(|| self.quads.evaluated_len()) {
