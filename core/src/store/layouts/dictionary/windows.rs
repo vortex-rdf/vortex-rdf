@@ -296,10 +296,11 @@ pub(crate) mod tests {
     }
 
     /// A window's term lengths, which no read uses, are bit-packed at the
-    /// width of its longest term: one node and no patches, whatever their
-    /// pattern. Lengths in runs, of one length, or of one length but for a
-    /// few, would pack smaller as run ends, a constant or sparse, but every
-    /// read that rebuilds a window from the file decodes each node of it.
+    /// width of its longest term, one bit at least (the empty term alone):
+    /// one node and no patches, whatever their pattern. Lengths in runs, of
+    /// one length, or of one length but for a few, would pack smaller as run
+    /// ends, a constant or sparse, but every read that rebuilds a window from
+    /// the file decodes each node of it.
     #[test]
     fn a_window_bit_packs_its_lengths_at_its_longest_terms_width() {
         use vortex::encodings::fastlanes::{BitPacked, BitPackedArrayExt as _, BitWidthsView};
@@ -309,6 +310,7 @@ pub(crate) mod tests {
             one_length,
             terms_in_runs_of_one_length(),
             terms_with_rare_long_ones(),
+            vec![String::new()],
         ];
         for terms in cases {
             let window = built(&terms, terms.len(), ResidentWindows::new())
@@ -319,7 +321,7 @@ pub(crate) mod tests {
                 .try_downcast::<BitPacked>()
                 .unwrap_or_else(|a| panic!("lengths packed as {}", a.encoding_id()));
             let longest = terms.iter().map(String::len).max().unwrap();
-            let width = usize::BITS - longest.leading_zeros();
+            let width = (usize::BITS - longest.leading_zeros()).max(1);
             assert!(
                 matches!(lengths.bit_widths(), BitWidthsView::Global(w) if u32::from(w) == width),
                 "longest term {longest} bytes"
