@@ -161,6 +161,9 @@ impl PointRows {
     /// for them all: listing a stretch of short runs' rows costs about what
     /// one column's read at them does.
     pub(super) fn read_columns(&self, probes: &[&SortedProbe<'_>]) -> Vec<Vec<u64>> {
+        if probes.is_empty() {
+            return Vec::new();
+        }
         let planned = match self {
             PointRows::Runs(runs) => Some(RunReads::new(runs.iter().cloned())),
             PointRows::Range(_) | PointRows::At(_) => None,

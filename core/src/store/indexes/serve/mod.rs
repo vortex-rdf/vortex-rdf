@@ -267,8 +267,10 @@ impl ServedKeys {
         read: Vec<Vec<u64>>,
         len: usize,
     ) -> Vec<Buffer<TermCode>> {
+        let unpinned = self.unpinned(columns);
+        debug_assert_eq!(read.len(), unpinned.len(), "one read a free column");
         let mut read_columns: [Option<Buffer<TermCode>>; 4] = Default::default();
-        for (column, values) in self.unpinned(columns).into_iter().zip(read) {
+        for (column, values) in unpinned.into_iter().zip(read) {
             read_columns[column.index()] = Some(Buffer::from(values));
         }
         columns
