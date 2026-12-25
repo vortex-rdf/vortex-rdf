@@ -305,6 +305,176 @@ fn extend_into_appends_what_read_into_reads() {
     );
 }
 
+/// A bit-packed node sliced past its first chunk appends, under a window
+/// and a frame in either order, what the unsliced values hold: its offset
+/// into its first chunk and the window's start add to each read's start,
+/// and its patches, at their unsliced positions under their own offset,
+/// land where they lie and nowhere outside the read.
+#[test]
+fn extend_into_reads_a_sliced_packed_node_under_a_window_and_a_frame() {
+    // 5,120 values; sliced at 1,061, the array keeps its last four
+    // FastLanes chunks from 37 values into the first, and its patches.
+    let source: Vec<u32> = (0..5_120u32).map(|i| i * 7 % 60_000).collect();
+    let patched = [1_070u32, 2_047, 2_048, 3_333, 5_000];
+    let exceptions = [70_000u64, 80_000, 90_000, 100_000, 110_000];
+    let mut words = Vec::new();
+    crate::bitpacked::packed_16(&source[1_024..], &mut words);
+    let packed = || {
+        let patches = PatchProbe::new(
+            Node::Primitive(Words::U32(&patched)),
+            Node::Primitive(Words::U64(&exceptions)),
+            1_061,
+        );
+        Node::BitPacked(
+            crate::bitpacked::PackedNode::new(Words::U32(&words), 16, 37, 4_059, Some(patches))
+                .expect("16-bit words"),
+        )
+    };
+    // The sliced array's value at `i`.
+    let sliced = |i: usize| {
+        let at = 1_061 + i;
+        patched
+            .iter()
+            .position(|&p| p as usize == at)
+            .map_or(u64::from(source[at]), |k| exceptions[k])
+    };
+    let window_over_frame = Node::Slice {
+        child: Box::new(Node::FoR {
+            reference: 1_000,
+            child: Box::new(packed()),
+        }),
+        start: 500,
+        len: 3_000,
+    };
+    let frame_over_window = Node::FoR {
+        reference: 1_000,
+        child: Box::new(Node::Slice {
+            child: Box::new(packed()),
+            start: 500,
+            len: 3_000,
+        }),
+    };
+    for (shape, node) in [
+        ("a window over a frame", &window_over_frame),
+        ("a frame over a window", &frame_over_window),
+    ] {
+        // The patches at 2,047 and 2,048 lie at the window's 486 and 487,
+        // astride a chunk boundary; those at 1,070 and 5,000 outside it.
+        for (start, len) in [(0, 3_000), (13, 1_000), (480, 30), (486, 2), (2_990, 10)] {
+            let want: Vec<u64> = (start..start + len)
+                .map(|k| 1_000 + sliced(500 + k))
+                .collect();
+            let mut out = vec![7u64, 8];
+            node.extend_into(start, len, &mut out);
+            assert_eq!(out[..2], [7, 8], "{shape}: start {start}, len {len}");
+            assert_eq!(out[2..], want[..], "{shape}: start {start}, len {len}");
+            let mut read = vec![0u64; len];
+            node.read_into(start, &mut read);
+            assert_eq!(read, want, "{shape}: read_into at {start}, len {len}");
+        }
+    }
+}
+
+/// A bit-packed node of width zero holds zeros but for its patches, which
+/// a read appends where they lie, alone and under a frame: no words to
+/// unpack is no reason to skip them.
+#[test]
+fn extend_into_writes_a_zero_width_packed_nodes_patches() {
+    // 2,000 zeros from 37 values into their first chunk, patched at 3,
+    // 1,024 and 1,999 (stored at 40, 1,061 and 2,036 under offset 37).
+    let patched = [40u32, 1_061, 2_036];
+    let exceptions = [5u64, 6, 7];
+    let packed = || {
+        let patches = PatchProbe::new(
+            Node::Primitive(Words::U32(&patched)),
+            Node::Primitive(Words::U64(&exceptions)),
+            37,
+        );
+        Node::BitPacked(
+            crate::bitpacked::PackedNode::new(Words::U16(&[]), 0, 37, 2_000, Some(patches))
+                .expect("no words at width zero"),
+        )
+    };
+    let value = |i: usize| match i {
+        3 => 5,
+        1_024 => 6,
+        1_999 => 7,
+        _ => 0,
+    };
+    let framed = Node::FoR {
+        reference: 10,
+        child: Box::new(packed()),
+    };
+    for (shape, node, reference) in [("alone", &packed(), 0), ("under a frame", &framed, 10)] {
+        for (start, len) in [(0, 2_000), (3, 1), (4, 1_020), (1_000, 1_000), (1_990, 10)] {
+            let want: Vec<u64> = (start..start + len).map(|i| reference + value(i)).collect();
+            let mut out = vec![7u64, 8];
+            node.extend_into(start, len, &mut out);
+            assert_eq!(out[..2], [7, 8], "{shape}: start {start}, len {len}");
+            assert_eq!(out[2..], want[..], "{shape}: start {start}, len {len}");
+        }
+    }
+}
+
+/// A dictionary and a sparse column, which read into a zeroed tail, append
+/// their own values after what the buffer held and touch nothing before:
+/// the codes resolved through the values, the fill with the patches over
+/// it, alone and under a frame or a window.
+#[test]
+fn extend_into_reads_dictionaries_and_sparse_columns_into_a_zeroed_tail() {
+    let dict = || {
+        Node::Dict(DictNode::new(
+            Node::Primitive(Words::U8(&[0, 1, 0, 2, 2, 1])),
+            Node::Primitive(Words::U32(&[10, 20, 30])),
+        ))
+    };
+    // Patched at 1 and 4 (stored at 11 and 14 under offset 10).
+    let sparse = || Node::Sparse {
+        fill: 9,
+        patches: PatchProbe::new(
+            Node::Primitive(Words::U32(&[11, 14])),
+            Node::Primitive(Words::U64(&[5, 6])),
+            10,
+        ),
+        len: 6,
+    };
+    let cases = [
+        ("a dictionary", dict(), vec![10u64, 20, 10, 30, 30, 20]),
+        (
+            "a frame over a dictionary",
+            Node::FoR {
+                reference: 100,
+                child: Box::new(dict()),
+            },
+            vec![110, 120, 110, 130, 130, 120],
+        ),
+        ("a sparse column", sparse(), vec![9, 5, 9, 9, 6, 9]),
+        (
+            "a window over a sparse column",
+            Node::Slice {
+                child: Box::new(sparse()),
+                start: 1,
+                len: 4,
+            },
+            vec![5, 9, 9, 6],
+        ),
+    ];
+    for (kind, node, values) in &cases {
+        assert!(!node.extends_unzeroed(), "{kind} reads into a zeroed tail");
+        let n = values.len();
+        for (start, len) in [(0, n), (1, n - 2), (n - 1, 1), (2, 0)] {
+            let mut out = vec![7u64, 8];
+            node.extend_into(start, len, &mut out);
+            assert_eq!(out[..2], [7, 8], "{kind}: start {start}, len {len}");
+            assert_eq!(
+                out[2..],
+                values[start..start + len],
+                "{kind}: start {start}, len {len}"
+            );
+        }
+    }
+}
+
 #[test]
 fn sequence_value_at_wide_domain() {
     let n = seq(u64::MAX - 10, 2, 6);
