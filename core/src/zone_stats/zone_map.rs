@@ -192,7 +192,9 @@ pub(crate) type RecordedZones = Vec<Option<Box<[(u64, u32)]>>>;
 impl ColumnZones {
     /// The zone map of a column whose zone `z` holds codes `mins[z]..=maxes[z]`,
     /// `zone_len` rows each but the last, `row_count` rows in all. It records
-    /// no zone's values.
+    /// no zone's values. An `InvalidInput` error where the bounds are not one
+    /// pair a zone of those rows, or where a zone's minimum lies above its
+    /// maximum, as no writer leaves one.
     pub(crate) fn from_bounds(
         mins: vortex_buffer::Buffer<u64>,
         maxes: vortex_buffer::Buffer<u64>,
@@ -204,6 +206,16 @@ impl ColumnZones {
             return Err(crate::error::VortexRdfError::InvalidInput(format!(
                 "{zones} minimums and {} maximums for {row_count} rows in zones of {zone_len}",
                 maxes.len()
+            )));
+        }
+        if let Some(zone) = mins
+            .iter()
+            .zip(maxes.iter())
+            .position(|(min, max)| min > max)
+        {
+            return Err(crate::error::VortexRdfError::InvalidInput(format!(
+                "zone {zone} holds codes {}..={}, its minimum above its maximum",
+                mins[zone], maxes[zone]
             )));
         }
         let bounds = mins.iter().min().zip(maxes.iter().max());
@@ -410,7 +422,8 @@ impl ColumnZones {
 /// How rows of exact bounds `min..=max` stand against `x = code`:
 /// `Some(false)` where none can hold `code` (it lies outside the bounds),
 /// `Some(true)` where every one does (`min = max = code`), `None` where the
-/// bounds settle neither. The store's one rule for `x = c` on exact bounds,
+/// bounds settle neither, as crossed bounds (`min` above `max`, which no
+/// rows' bounds are) settle nothing. The store's one rule for `x = c` on exact bounds,
 /// a file's footer and zones and an in-memory column's statistics alike: it
 /// refutes where Vortex's own falsifier of `x = c` does, and proves where
 /// its satisfier does on a column without nulls. Read off the bounds
@@ -418,7 +431,9 @@ impl ColumnZones {
 /// every call, where building and evaluating Vortex's proofs cost tens of
 /// µs a column, more than many reads' whole compare.
 pub(crate) fn eq_on_bounds(min: u64, max: u64, code: u64) -> Option<bool> {
-    if code < min || code > max {
+    if min > max {
+        None
+    } else if code < min || code > max {
         Some(false)
     } else if min == code && max == code {
         Some(true)

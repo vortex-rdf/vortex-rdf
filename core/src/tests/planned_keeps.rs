@@ -227,6 +227,38 @@ async fn two_keeps_of_one_column_keep_the_same_rows_in_either_order() {
     }
 }
 
+/// A set built as `Keep::Set` straight from codes out of order, one of them
+/// repeated, keeps the rows its codes admit, as the set `Keep::set` builds
+/// of them does, through `keep`, `keep_many` and a probe's reads, in every
+/// residency of every index set: the reads take its codes sorted. Its first
+/// code is past the view's in the column, so it admits only the rows of the
+/// column's first code.
+#[tokio::test]
+async fn a_set_built_out_of_order_keeps_the_rows_its_codes_admit() {
+    let (_dirs, stores) = stores().await;
+    for (name, store) in &stores {
+        let rows = row_list(&p0(store).await).await;
+        for column in [QuadColumn::S, QuadColumn::O, QuadColumn::G] {
+            let codes = codes_of(&rows, column);
+            let (first, past) = (codes[0], codes[codes.len() - 1] + 1);
+            let backwards = vec![past, first, first];
+            let what = format!("{name}: {column:?} {backwards:?}");
+            let set = Keep::Set(vortex_buffer::Buffer::from(backwards));
+            let want = sorted(admitted(&rows, &[(column, Keep::set([first, past]))]));
+            assert!(
+                !want.is_empty() && want.len() < rows.len(),
+                "{what}: the set narrows"
+            );
+            let kept = p0(store).await.keep(column, &set).await.unwrap();
+            assert_eq!(sorted(row_list(&kept).await), want, "{what}: keep");
+            let read = reads(store, &[(column, set)]).await;
+            assert_eq!(sorted(read.kept.0), want, "{what}: keep_many");
+            assert_eq!(read.counted.0, want.len(), "{what}: count");
+            assert_eq!(sorted(read.probed.0), want, "{what}: probe");
+        }
+    }
+}
+
 /// A list kept of a view whose own keep waits runs after that keep, and a
 /// window of the view it leaves is cut from its whole read, in every
 /// residency of every index set; some of those views' keeps of the graphs

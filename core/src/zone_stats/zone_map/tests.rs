@@ -357,3 +357,31 @@ fn malformed_records_read_as_unrecorded() {
         "codes out of order"
     );
 }
+
+/// Crossed bounds, a minimum above the maximum, which no column's rows
+/// hold, settle no code: not even one outside them is ruled out.
+#[test]
+fn crossed_bounds_settle_no_code() {
+    for code in [1, 3, 5, 9, 12] {
+        assert_eq!(eq_on_bounds(9, 3, code), None, "{code} on 9..=3");
+    }
+}
+
+/// A zone whose minimum lies above its maximum, as no writer leaves one,
+/// refuses its zone map, as zones that do not cover the rows do.
+#[test]
+fn a_zone_whose_bounds_cross_refuses_the_map() {
+    let zones = ColumnZones::from_bounds(
+        vortex_buffer::buffer![0u64, 9],
+        vortex_buffer::buffer![5u64, 3],
+        8_192,
+        16_384,
+    );
+    let Err(err) = zones else {
+        panic!("a zone holding codes 9..=3 is accepted");
+    };
+    assert!(
+        matches!(err, crate::error::VortexRdfError::InvalidInput(_)),
+        "{err}"
+    );
+}
