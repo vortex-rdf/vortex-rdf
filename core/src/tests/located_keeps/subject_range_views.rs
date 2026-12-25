@@ -96,10 +96,10 @@ async fn a_by_reference_views_subject_range_is_cut_from_its_run() {
 }
 
 /// By reference, `big`'s view kept to 1,000 subjects, whose 4,000 rows of
-/// `big` the run is cut to: a window of 10 rows, and a count capped at 10,
-/// each walk the cut run only to its tenth row, reading no id, and the
-/// window's rows are brute force's first, in base order, in every
-/// residency.
+/// `big` the run is cut to: a window of 10 rows walks the cut run only to
+/// its tenth row, and a count capped at 10 is the cut's length capped,
+/// neither reading an id, and the window's rows are brute force's first,
+/// in base order, in every residency.
 #[tokio::test]
 async fn a_by_reference_views_subject_range_window_walks_to_its_last_row() {
     if !locate_enabled() {
@@ -129,8 +129,13 @@ async fn a_by_reference_views_subject_range_window_walks_to_its_last_row() {
         );
         assert_eq!(
             rec.count(&Event::PendingKeepsLocated(10)),
-            2,
-            "{what}: the capped count walked to its tenth row"
+            1,
+            "{what}: the capped count walked no row"
+        );
+        assert_eq!(
+            rec.count(&Event::PendingKeepsCounted(4_000)),
+            1,
+            "{what}: the capped count counted the cut"
         );
         assert_eq!(ids_read(&rec), 0, "{what}: no id read");
     }
@@ -174,6 +179,107 @@ async fn a_by_reference_views_waiting_keeps_look_no_term_up_again() {
             0,
             "{what}: no term looked up again"
         );
+    }
+}
+
+/// By reference, `big`'s view kept to 50 subjects and to 1,000: its count,
+/// capped or not, is the length of the run the range cuts, which leaves
+/// nothing there to test, no id of the run read and no view of its rows
+/// built, and is cached for the view's clones; the rows, read after, are
+/// brute force's, in every residency.
+#[tokio::test]
+async fn a_by_reference_views_subject_range_is_counted_unread() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let [(name, pattern), _] = big_patterns(store).await;
+        for (from, to) in [(100, 150), (0, 1_000)] {
+            let what = format!("{residency}: {name} kept to s{from}..s{to}");
+            let range = subjects(store, from, to).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let view = pattern_view(store, name).await;
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{what}: capped");
+            let every = kept.size_capped(usize::MAX).await.unwrap();
+            assert_eq!(every, want.len(), "{what}: capped at every row");
+            let clone = kept.clone();
+            assert_eq!(clone.size().await.unwrap(), want.len(), "{what}: a clone");
+            assert_eq!(
+                rec.count(&Event::PendingKeepsCounted(want.len())),
+                1,
+                "{what}: counted once, for the view and its clones"
+            );
+            assert!(!read_through_the_run(&rec), "{what}: no view of the rows");
+            let rids = rec.count_where(|e| matches!(e, Event::RidsRead(_)));
+            assert_eq!(rids, 0, "{what}: no row id of the run read");
+            assert_eq!(ids_read(&rec), 0, "{what}: no id sorted");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+        }
+    }
+}
+
+/// By reference, a cut run left with a keep to test, `big`'s rows in `g1`
+/// checked by graph, or a set of two objects tested at the slice: its
+/// count is that of the view a read of its keeps leaves, as before, and
+/// brute force's, in every residency.
+#[tokio::test]
+async fn a_by_reference_views_cut_run_left_to_test_resolves_to_count() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let v1 = code_of(store, "\"v1\"").await;
+        let v3 = code_of(store, "\"v3\"").await;
+        let range = (QuadColumn::S, subjects(store, 100, 400).await);
+        let objects = (QuadColumn::O, Keep::set([v1, v3]));
+        for (name, keeps) in [
+            ("?p?g", vec![range.clone()]),
+            ("?p??", vec![range.clone(), objects]),
+        ] {
+            let what = format!("{residency}: {name} kept to {keeps:?}");
+            let view = pattern_view(store, name).await;
+            let pattern = named_pattern(store, name).await;
+            let want = brute(store, pattern, &keeps).await;
+            let kept = keep_each(&view, &keeps).await;
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            let counted = rec.count_where(|e| matches!(e, Event::PendingKeepsCounted(_)));
+            assert_eq!(counted, 0, "{what}: not counted by the run");
+        }
+    }
+}
+
+/// By reference, `big`'s view kept to 50 subjects and read: a count after
+/// the read, capped or not, is that of the rows the read left, cached for
+/// the view and its clones, the run neither read nor counted again, in
+/// every residency.
+#[tokio::test]
+async fn a_read_by_reference_views_count_is_its_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let [(name, pattern), _] = big_patterns(store).await;
+        let what = format!("{residency}: {name}");
+        let range = subjects(store, 100, 150).await;
+        let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        want.sort_unstable();
+        let view = pattern_view(store, name).await;
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+        assert_eq!(kept.size_capped(10).await.unwrap(), 10, "{what}: capped");
+        assert!(!read_through_the_run(&rec), "{what}: the run read once");
+        let counted = rec.count_where(|e| matches!(e, Event::PendingKeepsCounted(_)));
+        assert_eq!(counted, 0, "{what}: not counted again");
     }
 }
 
@@ -912,8 +1018,8 @@ async fn the_pass_to_the_end_benches_pass_every_row() {
 /// see: `(? type ? ?)` kept to 200 of its 20,000 subjects moves its run, by
 /// copy, to their 400 rows of the quad table (`RunToBase`) and waits as a
 /// lookup each read answers from them, and by reference waits for each
-/// read to cut the run to them, none of its ids read. Counted, and read to
-/// its tenth row, in every residency.
+/// read to cut the run to them, none of its ids read, the count the cut's
+/// length. Counted, and read to its tenth row, in every residency.
 #[tokio::test]
 async fn the_subject_range_view_benches_read_the_range() {
     if !locate_enabled() {
@@ -954,7 +1060,7 @@ async fn the_subject_range_view_benches_read_the_range() {
                 }
                 _ => {
                     assert_eq!(
-                        rec.count(&Event::PendingKeepsLocated(200)),
+                        rec.count(&Event::PendingKeepsCounted(200)),
                         1,
                         "{what}: the count cut the run"
                     );

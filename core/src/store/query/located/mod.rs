@@ -324,6 +324,35 @@ impl VortexRdfStore {
         Ok(PatternRows::Kept(rows))
     }
 
+    /// The count of the matches of `pattern` in the base rows of every
+    /// subject range of `cuts`, over a base sorted by subject, where the
+    /// pattern's located run is a run of its reference index that checks
+    /// nothing at its rows, cut by the ranges to the positions listing
+    /// their rows as a read cuts it
+    /// ([`located_pattern_rows`](Self::located_pattern_rows)): the cut's
+    /// length, no row id of it read. `None` for the caller's read of the
+    /// rows: no run answers, or it is another run, checks a bound slot at
+    /// its rows or declines the cut.
+    pub(in crate::store::query) async fn located_pattern_count(
+        &self,
+        pattern: CodePattern,
+        cuts: &[(QuadColumn, &Keep)],
+    ) -> Result<Option<u64>> {
+        let Some(mut run) = self.located_run(pattern).await? else {
+            return Ok(None);
+        };
+        // Exact before any keep: the run checks nothing at its rows.
+        if !matches!(run.table, RunTable::Reference { .. }) || !run.exact() {
+            return Ok(None);
+        }
+        let mut probe = Probe::from(pattern);
+        for (column, keep) in cuts {
+            probe = probe.keep(*column, (*keep).clone());
+        }
+        let kept = run.keep(self, &probe, EveryRow::Passed).await?;
+        Ok((kept == RunKept::Kept && run.exact()).then(|| run.len()))
+    }
+
     /// What a keep tells unread of whether the run of `pattern` (`?p??` or
     /// `?p?g`) in `index:posg`, the copy that sorts the subject behind its
     /// key, of `run_rows` rows, moves to the quad table's rows of the

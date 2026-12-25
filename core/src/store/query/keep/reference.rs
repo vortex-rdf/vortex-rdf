@@ -148,12 +148,10 @@ impl VortexRdfStore {
         {
             return Ok(None);
         }
-        let Some(pins) = self.named_pins(named) else {
+        let Some(codes) = self.named_codes(named) else {
             pending.decline_run();
             return Ok(None);
         };
-        let [subject, predicate, object, graph] = pins;
-        let codes = CodePattern::new(subject, predicate, object, graph);
         let every_row = self.derived(self.quads.unrestricted());
         let keeps = pending.passes();
         match every_row.located_pattern_rows(codes, &keeps, reach).await? {
@@ -167,5 +165,38 @@ impl VortexRdfStore {
                 Ok(None)
             }
         }
+    }
+
+    /// The count of the rows the keeps of `pending`, every one a subject
+    /// range over a base sorted by subject
+    /// ([`pending_count`](Self::pending_count)), leave of this by-reference
+    /// view, where they cut its pattern's located run
+    /// ([`located_pattern_count`](Self::located_pattern_count)): the cut's
+    /// length, no row id of it read and no view of its rows built, recorded
+    /// on `pending` for the view and its clones. `None` for the caller's
+    /// read of the rows: another view ([`run_pattern`](Self::run_pattern)),
+    /// or a run that checks a bound slot at its rows or declines the cut.
+    pub(super) async fn pattern_counted(&self, pending: &PendingKeeps) -> Result<Option<usize>> {
+        let Some(named) = self.run_named() else {
+            return Ok(None);
+        };
+        let Some(codes) = self.named_codes(named) else {
+            return Ok(None);
+        };
+        let every_row = self.derived(self.quads.unrestricted());
+        let cuts = pending.passes();
+        let Some(rows) = every_row.located_pattern_count(codes, &cuts).await? else {
+            return Ok(None);
+        };
+        let rows = rows as usize;
+        observe!(PendingKeepsCounted(rows));
+        Ok(Some(pending.count(rows)))
+    }
+
+    /// The codes `named`'s pattern pins ([`named_pins`](Self::named_pins)),
+    /// as the code pattern its located run is found by.
+    fn named_codes(&self, named: &NamedRun) -> Option<CodePattern> {
+        let [subject, predicate, object, graph] = self.named_pins(named)?;
+        Some(CodePattern::new(subject, predicate, object, graph))
     }
 }

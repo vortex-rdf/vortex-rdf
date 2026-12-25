@@ -36,6 +36,9 @@ impl VortexRdfStore {
     /// [`FileServePlan::count`]: crate::store::indexes::FileServePlan::count
     pub async fn size(&self) -> Result<usize> {
         if self.has_pending_keeps() {
+            if let Some(rows) = self.pending_count().await? {
+                return Ok(rows);
+            }
             return Box::pin(self.resolved().await?.size()).await;
         }
         if let Some(rows) = self.counted_rows().or_else(|| self.quads.evaluated_len()) {

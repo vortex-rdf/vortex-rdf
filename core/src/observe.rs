@@ -89,9 +89,8 @@ pub(crate) enum Event {
     CachedWindowsRead(usize),
     /// A pattern term resolved to its code by the match prelude.
     TermResolved,
-    /// A pattern's terms looked up for their codes
-    /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern)),
-    /// in either dictionary residency.
+    /// A pattern's terms looked up for their codes (`prepare_pattern`), in
+    /// either dictionary residency.
     PatternPrepared,
 
     // ── Matching ─────────────────────────────────────────────────────────
@@ -295,6 +294,10 @@ pub(crate) enum Event {
     /// view's pattern, as a probe's keeps run: this many base rows kept, at
     /// most the read's reach.
     PendingKeepsLocated(usize),
+    /// Keeps waiting on a by-reference view counted by the located run of
+    /// the view's pattern, which they leave with nothing to test: this many
+    /// rows, the run's length, no row id of it read.
+    PendingKeepsCounted(usize),
 
     // ── Reading ──────────────────────────────────────────────────────────
     /// A chunk stream built.
