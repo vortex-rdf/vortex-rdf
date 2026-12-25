@@ -80,6 +80,34 @@ impl ColumnChunks {
         ))
     }
 
+    /// [`Self::lower_bound`] found now, through chunks already fetched, so
+    /// nothing is read: `None` where the search needs a chunk not fetched
+    /// yet, else its answer, `Some(None)` where a needed chunk's encoding
+    /// declines the probe.
+    pub fn lower_bound_now(&self, needle: u64) -> Option<Option<u64>> {
+        let (mut lo, mut hi) = (0, self.chunks.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(last) = self.chunk_last_now(mid)? else {
+                return Some(None);
+            };
+            if last < needle {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == self.chunks.len() {
+            return Some(Some(self.row_count));
+        }
+        let Some(probe) = self.chunks[lo].cell.get()?.probe() else {
+            return Some(None);
+        };
+        Some(Some(
+            self.chunks[lo].row_offset + probe.probe().lower_bound(needle) as u64,
+        ))
+    }
+
     /// Index of the first chunk of `leaves` whose last value is `>= needle`
     /// (`leaves.end` when none is), by bisection over the chunks' cached last
     /// values. `Ok(None)` when a needed chunk's encoding declines the probe.
@@ -122,6 +150,21 @@ impl ColumnChunks {
         let probe = probe.probe();
         let last = probe.value_at(probe.len() - 1);
         Ok(Some(*self.chunks[idx].last.get_or_init(|| last)))
+    }
+
+    /// [`chunk_last`](Self::chunk_last) found now: `None` where chunk `idx`
+    /// is not fetched yet, `Some(None)` where its encoding declines the
+    /// probe.
+    fn chunk_last_now(&self, idx: usize) -> Option<Option<u64>> {
+        if let Some(&last) = self.chunks[idx].last.get() {
+            return Some(Some(last));
+        }
+        let Some(probe) = self.chunks[idx].cell.get()?.probe() else {
+            return Some(None);
+        };
+        let probe = probe.probe();
+        let last = probe.value_at(probe.len() - 1);
+        Some(Some(*self.chunks[idx].last.get_or_init(|| last)))
     }
 
     /// [`Self::bounds`] restricted to `range`, in absolute rows, under the

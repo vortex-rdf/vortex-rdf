@@ -362,6 +362,54 @@ async fn column_chunks_match_canonical() {
 /// ones across a boundary, a long run the boundary cuts into short pieces,
 /// empty runs (one at the column's end), which read nothing, and runs out
 /// of order.
+/// A lower bound found now reads nothing: it answers only through chunks
+/// already fetched, and then as the search that fetches them does.
+#[tokio::test(flavor = "multi_thread")]
+async fn column_chunks_lower_bound_now_reads_only_fetched_chunks() {
+    let session = writer_session();
+    let data: Vec<u32> = (0..600_000).map(|i| (i / 11) as u32).collect();
+    let chunks: Vec<ArrayRef> = data
+        .chunks(200_000)
+        .map(|c| struct_chunk(&[("s", c)]))
+        .collect();
+    let file = write_file(&session, chunks, None).await;
+    let root = file.footer().layout().clone();
+    let column =
+        ColumnChunks::from_struct_layout(&root, "s").expect("the written shape must resolve");
+    assert!(column.chunk_count() >= 2, "the column spans several leaves");
+    let source = file.segment_source();
+
+    let max = u64::from(*data.last().unwrap());
+    let needle = u64::from(data[250_000]);
+    assert_eq!(column.lower_bound_now(needle), None, "no chunk is fetched");
+    assert_eq!(column.fetched_chunks(), 0, "nor does it fetch one");
+    let found = column.lower_bound(needle, &source, &session).await.unwrap();
+    assert_eq!(
+        column.lower_bound_now(needle),
+        Some(found),
+        "its chunks fetched"
+    );
+
+    // Every chunk fetched, every needle answers now as the search does.
+    for row in (0..data.len()).step_by(4_999) {
+        column
+            .value_at(row as u64, &source, &session)
+            .await
+            .unwrap();
+    }
+    let mut needles: Vec<u64> = vec![0, 1, max, max + 1, u64::MAX];
+    needles.extend((0..max).step_by(997).flat_map(|v| [v, v + 1]));
+    for needle in needles {
+        let found = column.lower_bound(needle, &source, &session).await.unwrap();
+        assert_eq!(found, Some(canonical_bounds(&data, needle).start));
+        assert_eq!(
+            column.lower_bound_now(needle),
+            Some(found),
+            "needle {needle}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn column_chunks_read_runs_whole() {
     let session = writer_session();
@@ -620,6 +668,11 @@ async fn column_chunks_decline_unsupported_leaf() {
     );
     // A leaf whose encoding declined was fetched all the same.
     assert_eq!((column.chunk_count(), column.fetched_chunks()), (1, 1));
+    assert_eq!(
+        column.lower_bound_now(7),
+        Some(None),
+        "declined, read or not"
+    );
     assert_eq!(
         column
             .values_in(&planned(&[0..10, 20..30]), &source, &session)

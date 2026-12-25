@@ -166,6 +166,18 @@ impl FileServePlan {
             .or_else(|| self.run.clone().map(ServedSpan::Range))
     }
 
+    /// The rows of the match's run its resolution located, known without
+    /// reading, whatever a narrowing or a located graph check left the view:
+    /// the located run's, else its keys' run's ([`RunBound`]), which a
+    /// residual term filters. `None` where the location declined.
+    pub(crate) fn run_rows(&self) -> Option<usize> {
+        let run = self
+            .run
+            .as_ref()
+            .or(self.bound.as_ref().map(|bound| &bound.rows))?;
+        Some((run.end - run.start) as usize)
+    }
+
     /// The most rows the view may hold, known without reading: its
     /// [`span`](Self::span)'s, an unlocated run's once a narrowing located
     /// it, else its bound's ([`run_bound`](Self::run_bound)).

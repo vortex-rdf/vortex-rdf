@@ -145,6 +145,12 @@ impl InMemoryServePlan {
         }
     }
 
+    /// The rows of the run the match resolved, whatever its span: a graph
+    /// check found, or a narrowing, leaves it as it is.
+    pub(crate) fn run_rows(&self) -> usize {
+        (self.run.end - self.run.start) as usize
+    }
+
     /// The most rows the view may hold, known without reading: its span's,
     /// or, while the run's graph check is pending, the run's width.
     pub(crate) fn rows_at_most(&self) -> usize {

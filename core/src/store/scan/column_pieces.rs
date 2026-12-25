@@ -144,6 +144,12 @@ impl<'a> Piece<'_, 'a> {
 /// chunks ([`code_chunks`]), the chunk cut into pieces from its start. A
 /// chunk wholly before the next selected row is passed over unread, and a
 /// chunk's walk starts at the piece holding that row. `rows` are ascending.
+///
+/// Always inlined, with its caller's `on_piece`: the walk and the tests a
+/// keep pass runs at each piece compile as one loop. Left out of line, as
+/// the optimizer may leave a generic walk in another codegen unit's
+/// company, an in-memory keep pass costs about 4% more.
+#[inline(always)]
 pub(crate) fn for_each_piece<'a>(
     column: &ArrayRef,
     rows: SelectedRows<'a>,

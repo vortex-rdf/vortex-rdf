@@ -154,6 +154,20 @@ impl VortexRdfStore {
             .is_some_and(|pending| matches!(pending.waiting, Waiting::Lookup(_)))
     }
 
+    /// The subject range waiting on this view for its run's move to the
+    /// base's rows of it
+    /// ([`served_range_moves`](VortexRdfStore::served_range_moves)), if one
+    /// waits.
+    pub(super) fn waiting_moved_range(&self) -> Option<&Keep> {
+        match self.pending_keeps.as_deref() {
+            Some(PendingKeeps {
+                waiting: Waiting::Lookup((QuadColumn::S, keep @ Keep::Range(..))),
+                ..
+            }) => Some(keep),
+            _ => None,
+        }
+    }
+
     /// Whether the lookup waiting on this view locates subjects in the base
     /// ([`served_lookup_locates`](VortexRdfStore::served_lookup_locates)):
     /// the view a read runs it to is a view on the base, read in base order

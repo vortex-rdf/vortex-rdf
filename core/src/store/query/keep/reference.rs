@@ -6,17 +6,19 @@
 //! holds, the run a probe of the same pattern reads (`query/located`). A keep
 //! on a slot the pattern binds is settled when called by the code its match
 //! resolved there ([`keep`]), the ids still unread. A keep on another of `p`,
-//! `o` or `g` waits, the ids still unread, but on a file run few enough rows
-//! to read point by point ([`read_by_points`]), and a read runs the waiting
-//! keeps on that run as a probe's keeps do: a keep on the other reference
-//! slot listed from that slot's own index where its codes and rows cost less
+//! `o` or `g`, or a subject range over a base sorted by subject, waits, the
+//! ids still unread, but on a file run few enough rows to read point by
+//! point ([`read_by_points`]), and a read runs the waiting keeps on that run
+//! as a probe's keeps do: a subject range cutting the run to the positions
+//! listing its rows, by searches alone, a keep on the other reference slot
+//! listed from that slot's own index where its codes and rows cost less
 //! than the run's test, and any other tested at the run's rows as its blocks
 //! are read, a window or capped count walking them only to its last row. A
-//! read of every row that would test a keep at every row of the run passes
-//! over the run's ids instead, on either backend, the pass costing less
-//! (measured in memory; `pending.rs`). The kept rows are a view on the base,
-//! in base order ([`located_view`]), as a subject set located in the base
-//! leaves (`subjects.rs`).
+//! read of every row that would test a keep at every row of a run no range
+//! cut passes over the run's ids instead, on either backend, the pass
+//! costing less (measured in memory; `pending.rs`). The kept rows are a view
+//! on the base, in base order ([`located_view`]), as a subject set located in
+//! the base leaves (`subjects.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`located_view`]: VortexRdfStore::located_view
@@ -130,7 +132,7 @@ impl VortexRdfStore {
         for term in pattern.as_pattern().bound_roles() {
             bound[term.role().index()] = true;
         }
-        if every_row_tested(bound, &pending.passes())
+        if every_row_tested(bound, &pending.passes(), self.quads.subject_sorted())
             && (reach == usize::MAX || self.passes_read_ids()?)
         {
             return Ok(None);

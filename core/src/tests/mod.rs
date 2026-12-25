@@ -1319,6 +1319,48 @@ fn with_pco_column(array: vortex_array::ArrayRef, column: &str) -> vortex_array:
     .into_array()
 }
 
+/// `built` with its component `component`'s `column` pcodec-compressed
+/// (`vortex.pco`), as [`with_pco_column`] recodes a base column: an
+/// encoding no probe reads, so neither a search nor a pass over that column
+/// of the component has a probe to read it through.
+fn with_pco_component_column(built: &mut BuiltArray, component: &str, column: QuadColumn) {
+    use crate::store::indexes::IndexComponent;
+    use vortex::encodings::pco::Pco;
+    use vortex_array::arrays::struct_::StructArrayExt as _;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::{IntoArray as _, VortexSessionExecute as _};
+
+    let mut ctx = crate::session::VORTEX_SESSION.create_execution_ctx();
+    for built_component in &mut built.components {
+        if built_component.identity.name != component {
+            continue;
+        }
+        let rows = built_component.rows().unwrap();
+        let names = rows.names().clone();
+        let children: Vec<vortex_array::ArrayRef> = names
+            .iter()
+            .map(|name| {
+                let child = rows.unmasked_field_by_name(name.as_ref()).unwrap().clone();
+                if name.as_ref() != column.name() {
+                    return child;
+                }
+                let codes = child.execute::<PrimitiveArray>(&mut ctx).unwrap();
+                Pco::from_primitive(codes.as_view(), 3, 0, &mut ctx)
+                    .unwrap()
+                    .into_array()
+            })
+            .collect();
+        let recoded = StructArray::try_new(
+            names,
+            children,
+            rows.len(),
+            vortex_array::validity::Validity::NonNullable,
+        )
+        .unwrap();
+        *built_component = IndexComponent::built(built_component.identity, recoded);
+    }
+}
+
 /// [`pco_coded_build`] of the `o` column adopted by `from_built`: a
 /// store whose `o` has neither a canonical primitive nor a probe.
 async fn unprobed_object_store() -> VortexRdfStore {

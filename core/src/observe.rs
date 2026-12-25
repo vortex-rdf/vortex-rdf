@@ -263,6 +263,10 @@ pub(crate) enum Event {
     /// tested this many of the view's rows, in the index's order, and kept
     /// this many, at most the read's reach.
     ServedKeepReached { tested: usize, kept: usize },
+    /// A served view's subject range, its run moved to the quad table's
+    /// rows of the range, kept this many of those rows, at most the read's
+    /// reach: none of the view's rows tested.
+    ServedRangeMoved(usize),
     /// An unserved view's keep left waiting on the view for its first read:
     /// one only a pass over its rows answers, or one on `p`, `o` or `g` of
     /// a by-reference view, its run's ids unread.

@@ -104,8 +104,10 @@ impl<'a> PackedNode<'a> {
 impl PackedNode<'_> {
     /// Patch-aware logical value at `i`. The sorted invariant of the parent
     /// column holds only for patched values, so bounds search must go through
-    /// this accessor, never the raw packed words.
-    #[inline]
+    /// this accessor, never the raw packed words. Always inlined: every
+    /// probe of a search reads through it, and a copy left out of line costs
+    /// a search a call per probe.
+    #[inline(always)]
     pub(crate) fn value_at(&self, i: usize) -> u64 {
         if let Some(p) = &self.patches
             && let Some(v) = p.lookup(i)
