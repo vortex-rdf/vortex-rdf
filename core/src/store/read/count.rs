@@ -13,7 +13,13 @@ use crate::store::{QuadsSource, VortexRdfStore};
 
 impl VortexRdfStore {
     /// The number of quads this view holds: the rows the selection and a
-    /// pending file filter cover. A view holding every quad with a predicate
+    /// pending file filter cover. Keeps waiting on the view
+    /// ([`keep`](Self::keep)) are run first, once for the view and its
+    /// clones, and their run counted, but subject ranges over a base sorted
+    /// by subject that cut a by-reference view's pattern's run to rows it
+    /// checks nothing at count as the cut's length, no row id read, and the
+    /// cut is kept with the waiting keeps the view and its clones share for
+    /// later counts and reads. A view holding every quad with a predicate
     /// (a match binding only it over every row, its graph free or every base
     /// quad's) that matched with a compare or filter left to run is counted
     /// by the store's counts of it, read or not, as are its statistics'
@@ -64,7 +70,9 @@ impl VortexRdfStore {
     }
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist.
-    /// Keeps waiting on the view ([`keep`](Self::keep)) are tested first, in
+    /// Waiting subject ranges cutting a by-reference view's run count by the
+    /// cut's length, no row id read, as in [`size`](Self::size). Any other
+    /// keeps waiting on the view ([`keep`](Self::keep)) are tested first, in
     /// one pass over its rows in base order that stops once `limit` are kept
     /// (a cap of every row, `usize::MAX`, runs them over every row instead,
     /// once for the view and its clones, and counts their run, as does any

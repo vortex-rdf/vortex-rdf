@@ -428,9 +428,12 @@ impl VortexRdfStore {
     }
 
     /// [`size_capped`](Self::size_capped) of this view when keeps wait on it,
-    /// `None` when none does. A cap of every row (`usize::MAX`), or one on a
-    /// view whose keeps a read has run, is the capped count of their run, run
-    /// over every row and cached for the view and its clones. Any other is
+    /// `None` when none does. Where a by-reference view's waiting subject
+    /// ranges cut its pattern's run, the cut's length, capped, no row id read
+    /// ([`pending_count`](Self::pending_count)). Otherwise a cap of every row
+    /// (`usize::MAX`), or one on a view whose keeps a read has run, is the
+    /// capped count of their run, run over every row and cached for the view
+    /// and its clones. Any other is
     /// the capped count of the kept view's first `limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops once it has kept
@@ -459,10 +462,12 @@ impl VortexRdfStore {
     /// ([`pattern_counted`](Self::pattern_counted)): a by-reference view
     /// whose waiting keeps are subject ranges over a base sorted by
     /// subject, which cut that run, and which no read has run yet (a read's
-    /// run counts its own rows). `None` for any other view, for the
-    /// caller's count of the view the keeps' read leaves: a keep listed or
-    /// tested at the run's rows reads them, which that read would read
-    /// again, so the count leaves it to the read, whose run is cached.
+    /// run counts its own rows). The cut is kept for the view and its
+    /// clones: a later count is its length, and a later read starts from it.
+    /// `None` for any other view, for the caller's count of the view the
+    /// keeps' read leaves: a keep listed or tested at the run's rows reads
+    /// them, which that read would read again, so the count leaves it to the
+    /// read, whose run is cached.
     pub(in crate::store) async fn pending_count(&self) -> Result<Option<usize>> {
         let Some(pending) = &self.pending_keeps else {
             return Ok(None);
