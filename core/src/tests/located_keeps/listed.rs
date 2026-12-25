@@ -7,6 +7,7 @@
 
 use super::*;
 
+mod counts;
 mod statistics;
 
 /// A set keep on the other reference slot of a reference run (`o` of
@@ -1140,10 +1141,9 @@ async fn a_repeated_code_lists_its_rows_once() {
 }
 
 /// The listing question counts a set's codes as its searches take them: a
-/// set built as `Keep::Set` with a code twice asks it with both codes, as
-/// the rule counted them, though it searches the code once, and a set of
-/// three consecutive codes asks it with two, the ends of the range they
-/// fill.
+/// set built as `Keep::Set` with a code twice is read as the set of that
+/// code, which asks it with the one code it searches, and a set of three
+/// consecutive codes asks it with two, the ends of the range they fill.
 #[tokio::test]
 async fn the_listing_question_counts_a_sets_codes_as_its_searches_take_them() {
     use crate::store::query::planner::Question;
@@ -1163,7 +1163,7 @@ async fn the_listing_question_counts_a_sets_codes_as_its_searches_take_them() {
         assert_eq!(third, parent + 2, "{residency}: consecutive codes");
         let twice = Keep::Set(vortex_buffer::Buffer::from(vec![parent, parent]));
         // Five children a parent.
-        for (keep, children) in [(twice, 5), (Keep::set(parent..=third), 15)] {
+        for (keep, children, asked) in [(twice, 5, 1), (Keep::set(parent..=third), 15, 2)] {
             let probe = Probe::from(CodePattern::new(None, Some(sub), None, None))
                 .keep(QuadColumn::O, keep.clone());
             let rec = Recorder::start();
@@ -1177,7 +1177,7 @@ async fn the_listing_question_counts_a_sets_codes_as_its_searches_take_them() {
                 _ => None,
             });
             assert!(!codes.is_empty(), "{tag}: the listing was asked");
-            assert!(codes.iter().all(|&n| n == 2), "{tag}: {codes:?}");
+            assert!(codes.iter().all(|&n| n == asked), "{tag}: {codes:?}");
         }
     }
 }
