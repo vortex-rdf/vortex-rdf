@@ -165,15 +165,66 @@ async fn a_by_reference_views_cut_run_tests_its_other_keeps_at_the_slice() {
             let mut want = brute(store, pattern, &keeps).await;
             want.sort_unstable();
             let rec = Recorder::start();
-            let kept = keep_each(&view, &keeps).await;
-            assert_eq!(
-                rec.count(&Event::KeepPending),
-                keeps.len(),
-                "{what}: every keep waits"
-            );
+            let mut kept = view.clone();
+            for (column, keep) in &keeps {
+                // Each keep waits when called: a subject range kept after the
+                // objects plans the two together, both waiting again.
+                let waited = rec.count(&Event::KeepPending);
+                kept = kept.keep(*column, keep).await.unwrap();
+                let waiting = rec.count(&Event::KeepPending);
+                assert!(waiting > waited, "{what}: {column:?} waits");
+            }
+            assert_eq!(ids_read(&rec), 0, "{what}: no keep read an id");
             assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
             assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
             assert!(read_through_the_run(&rec), "{what}: read through the run");
+            assert_eq!(ids_read(&rec), 0, "{what}: no id read");
+        }
+    }
+}
+
+/// By reference, a range of 300 subjects beside a set of `g1` on `big`'s
+/// view, called in either order: a read of every row cuts the run to the
+/// range's 1,200 positions and tests the graph there alone, reading its
+/// column at no more of the run's rows, none of the run's ids read. The
+/// rows, in base order, are brute force's, in every residency.
+#[tokio::test]
+async fn a_by_reference_views_cut_run_tests_a_graph_set_at_the_slice() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let range = (QuadColumn::S, subjects(store, 100, 400).await);
+        let graphs = (QuadColumn::G, Keep::set([g1]));
+        for keeps in [
+            vec![range.clone(), graphs.clone()],
+            vec![graphs, range.clone()],
+        ] {
+            let what = format!("{residency}: ?p?? kept to {keeps:?}");
+            let view = pattern_view(store, "?p??").await;
+            let pattern = named_pattern(store, "?p??").await;
+            let mut want = brute(store, pattern, &keeps).await;
+            want.sort_unstable();
+            let rec = Recorder::start();
+            let kept = keep_each(&view, &keeps).await;
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            assert!(read_through_the_run(&rec), "{what}: read through the run");
+            let tested_at: Vec<u64> = rec
+                .events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::LocatedKeepTested(positions) => Some(positions),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tested_at, [1_200], "{what}: the graph tested at the slice");
+            let read = rec.rows(|e| match e {
+                Event::LocatedKeepRead(rows) => Some(*rows as usize),
+                _ => None,
+            });
+            assert!(read <= 1_200, "{what}: the graph read at {read} rows");
             assert_eq!(ids_read(&rec), 0, "{what}: no id read");
         }
     }
@@ -259,6 +310,18 @@ fn picks(rec: &Recorder, question: &str) -> Vec<Pick> {
         .collect()
 }
 
+/// Each pick of `question` `rec` saw, in order, as many times as it was
+/// asked ([`picks`] names each pick once).
+fn asked(rec: &Recorder, question: &str) -> Vec<Pick> {
+    rec.picked(|e| match e {
+        Event::Planned {
+            question: asked,
+            pick,
+        } if asked.kind() == question => Some(*pick),
+        _ => None,
+    })
+}
+
 /// The served moves `rec` saw read rows: each `ServedRangeMoved`.
 fn moves_read(rec: &Recorder) -> Vec<usize> {
     rec.events()
@@ -318,6 +381,62 @@ async fn a_served_views_subject_range_moves_to_the_base() {
             assert!(!moves_read(&rec).is_empty(), "{what}: the moved rows read");
             assert_eq!(served_passes(&rec), 0, "{what}: no pass");
             assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects, whose run moves to
+/// the quad table's rows of the range: each read that runs the waiting
+/// lookup asks the move again (`RunToBase`) and moves. Each window of the
+/// kept view asks once, as each runs it only to its last row; the reads of
+/// every row ask once, as they share the view's run, which a later window
+/// cuts, asking nothing.
+#[tokio::test]
+async fn a_moved_views_reads_each_ask_the_move_again() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let rec = Recorder::start();
+            for offset in [0, 5, 40] {
+                let window = kept.window(offset, 10).await.unwrap();
+                let rows = &want[offset..(offset + 10).min(want.len())];
+                assert_eq!(row_list(&window).await, rows, "{what}: window at {offset}");
+            }
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup; 3],
+                "{what}: each window asks"
+            );
+            assert_eq!(served_passes(&rec), 0, "{what}: no pass");
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup],
+                "{what}: the reads of every row ask once"
+            );
+            let rec = Recorder::start();
+            let window = kept.window(5, 10).await.unwrap();
+            assert_eq!(
+                row_list(&window).await,
+                want[5..15],
+                "{what}: window of the run"
+            );
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [],
+                "{what}: the run's window asks nothing"
+            );
         }
     }
 }
@@ -442,14 +561,14 @@ async fn a_short_served_runs_subject_range_asks_no_move() {
     }
 }
 
-/// By copy, a served view narrowed by a window of 7,000 rows, and one with
-/// a keep of the graph `g1` waiting, kept to 50 subjects: the rows each
-/// covers are a part of the run the quad table does not know, so no move
-/// is asked and the served pass tests them, as before. The rows are those
-/// of the narrowed view the range admits, or brute force's, in every
-/// residency.
+/// By copy, a served view narrowed by a window of 7,000 rows kept to 50
+/// subjects: the rows it covers are a part of the run the quad table does
+/// not know, so no move is asked and the served pass tests them, as before.
+/// One with a keep of the graph `g1` waiting plans the range with it, as
+/// `keep_many` plans the two: the move asked as `keep_many` asks it, and
+/// the same rows in the same order, brute force's. In every residency.
 #[tokio::test]
-async fn a_narrowed_or_waiting_served_views_subject_range_is_passed() {
+async fn a_narrowed_served_views_subject_range_is_passed() {
     if !locate_enabled() {
         return;
     }
@@ -462,29 +581,37 @@ async fn a_narrowed_or_waiting_served_views_subject_range_is_passed() {
             Keep::set([code_of(store, "<http://example.org/g1>").await]),
         );
         let view = pattern_view(store, name).await;
+        let what = format!("{residency}: {name}, a window of 7,000 rows");
         let narrowed = view.window(0, 7_000).await.unwrap();
-        let mut want_narrowed = admitted(&row_list(&narrowed).await, std::slice::from_ref(&range));
-        want_narrowed.sort_unstable();
-        let mut want_waiting = brute(store, pattern, &[g1.clone(), range.clone()]).await;
-        want_waiting.sort_unstable();
-        for (what, before, want) in [
-            ("a window of 7,000 rows", narrowed, want_narrowed),
-            (
-                "g1 waiting",
-                view.keep(g1.0, &g1.1).await.unwrap(),
-                want_waiting,
-            ),
-        ] {
-            let what = format!("{residency}: {name}, {what}");
-            let rec = Recorder::start();
-            let kept = before.keep(range.0, &range.1).await.unwrap();
-            let mut rows = row_list(&kept).await;
-            rows.sort_unstable();
-            assert_eq!(rows, want, "{what}: rows");
-            assert!(picks(&rec, "RunToBase").is_empty(), "{what}: no move");
-            assert_eq!(rec.count(&Event::LookupWaiting), 0, "{what}: no lookup");
-            assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
-        }
+        let mut want = admitted(&row_list(&narrowed).await, std::slice::from_ref(&range));
+        want.sort_unstable();
+        let rec = Recorder::start();
+        let kept = narrowed.keep(range.0, &range.1).await.unwrap();
+        let mut rows = row_list(&kept).await;
+        rows.sort_unstable();
+        assert_eq!(rows, want, "{what}: rows");
+        assert!(picks(&rec, "RunToBase").is_empty(), "{what}: no move");
+        assert_eq!(rec.count(&Event::LookupWaiting), 0, "{what}: no lookup");
+        assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
+        drop(rec);
+        let what = format!("{residency}: {name}, g1 waiting");
+        let keeps = [g1.clone(), range.clone()];
+        let rec = Recorder::start();
+        let planned = view.keep_many(&keeps).await.unwrap();
+        let moved = picks(&rec, "RunToBase");
+        drop(rec);
+        let rec = Recorder::start();
+        let kept = view.keep(g1.0, &g1.1).await.unwrap();
+        let kept = kept.keep(range.0, &range.1).await.unwrap();
+        assert_eq!(picks(&rec, "RunToBase"), moved, "{what}: keep_many's move");
+        drop(rec);
+        let rows = row_list(&kept).await;
+        assert_eq!(rows, row_list(&planned).await, "{what}: keep_many's rows");
+        let mut rows = rows;
+        rows.sort_unstable();
+        let mut want = brute(store, pattern, &keeps).await;
+        want.sort_unstable();
+        assert_eq!(rows, want, "{what}: brute force's rows");
     }
 }
 
@@ -593,31 +720,149 @@ async fn a_served_subject_range_over_an_unsorted_quad_table_is_passed() {
     }
 }
 
-/// The subject-range benches' store (`subject_range_file` in
-/// `benches/benchmark.rs`): 20,000 subjects, each typed one of four
-/// classes in turn and named, 40,000 quads.
-fn bench_range_quads() -> Vec<Quad> {
-    (0..20_000)
-        .flat_map(|i| {
-            let subject = iri_subject(&format!("range/s{i:05}"));
-            let class = iri(&format!("range/class{}", i % 4));
-            let name = iri(&format!("range/n{i:05}"));
-            [
-                Quad::new(
-                    subject.clone(),
-                    iri("range/type"),
-                    Term::NamedNode(class),
-                    GraphName::DefaultGraph,
-                ),
-                Quad::new(
-                    subject,
-                    iri("range/name"),
-                    Term::NamedNode(name),
-                    GraphName::DefaultGraph,
-                ),
-            ]
-        })
-        .collect()
+/// By reference, over a quad table not in subject order, a view's subject
+/// range does not cut the run, which a search of the base's subjects cannot
+/// narrow: nothing is searched, the run's ids are passed, and the rows, the
+/// count and a window's rows are brute force's, on file and read into
+/// memory.
+#[tokio::test]
+async fn a_by_reference_views_subject_range_over_an_unsorted_quad_table_is_passed() {
+    if !locate_enabled() {
+        return;
+    }
+    let index = IndexType::SecondaryByReference;
+    let (_dir, path) = write_unsorted_store(&range_quads(), 7, Some(index)).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    for (residency, store) in &stores {
+        for name in ["?p??", "?p?g"] {
+            let what = format!("{residency}: {name}");
+            let pattern = named_pattern(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let view = pattern_view(store, name).await;
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            let all = row_list(&kept).await;
+            let mut rows = all.clone();
+            rows.sort_unstable();
+            assert_eq!(rows, want, "{what}: rows");
+            let window = kept.window(5, 20).await.unwrap();
+            assert_eq!(row_list(&window).await, all[5..25], "{what}: window");
+            assert_eq!(
+                rec.count(&Event::LocatedKeepSearched),
+                0,
+                "{what}: nothing searched"
+            );
+            assert!(!read_through_the_run(&rec), "{what}: no cut run read");
+            assert!(ids_read(&rec) > 0, "{what}: the run's ids passed");
+        }
+    }
+}
+
+/// The subject-range benches' store, as `subject_range_file` in
+/// `benches/benchmark.rs` writes it: 20,000 subjects, each typed one of
+/// four classes in turn and named, 40,000 quads.
+#[path = "../../../benches/support/subject_range.rs"]
+#[allow(dead_code)]
+mod range_bench_store;
+
+/// The dataset every bench of `benches/benchmark.rs` reads.
+#[path = "../../../benches/support/dataset.rs"]
+#[allow(dead_code)]
+mod bench_dataset;
+
+/// The pass-to-the-end benches (`served_view_kept_pass_to_the_end` and
+/// `served_window_kept_pass_to_the_end` in `benches/benchmark.rs`) time
+/// the path their docs give, which they cannot see. On the benches' by-copy
+/// Dictionary store of 32,768 rows, written as `cached_file` writes it, the
+/// predicate-bound view kept to five of its subjects (picked as
+/// `five_subjects` picks them) asks whether its run moves to the base's
+/// rows of them (`RunToBase`) and stays, so a window of 10 rows passes over
+/// every row of the run; narrowed first to all its rows but the last, the
+/// view asks no move and the pass tests every row it covers. In both of the
+/// benches' residencies.
+#[tokio::test]
+async fn the_pass_to_the_end_benches_pass_every_row() {
+    if !locate_enabled() {
+        return;
+    }
+    // `bench_size()`'s default, the size the CodSpeed suite reads.
+    let size = 32_768;
+    let moduli = bench_dataset::moduli(size, bench_dataset::WANT_GRAPHS);
+    let quads = (0..size)
+        .map(|i| bench_dataset::dataset_quad(i, moduli))
+        .collect();
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let built = streamed_store(quads, LayoutStrategy::Dictionary, indexes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bench.vortex");
+    std::fs::write(&path, built.to_bytes().await.unwrap()).unwrap();
+    let stores = [
+        (
+            "resident",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        (
+            "file_backed",
+            VortexRdfStore::from_file(&path).await.unwrap(),
+        ),
+    ];
+    let (_, p, ..) = bench_dataset::terms_for(bench_dataset::Pattern::P);
+    let p = p.expect("a bound predicate");
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, Some(&p), None, None).await;
+        let rows = view.size().await.unwrap();
+        let columns = view.code_columns_gathered().await.unwrap();
+        let mut subjects: Vec<TermCode> = columns[0].iter().copied().collect();
+        subjects.sort_unstable();
+        subjects.dedup();
+        let at = subjects.len() / 2;
+        let keeps = [(QuadColumn::S, Keep::range(subjects[at]..subjects[at + 5]))];
+        let rec = Recorder::start();
+        let kept = matched_view(store, None, Some(&p), None, None)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let window = kept.window(0, 10).await.unwrap();
+        let read = window.code_columns_gathered().await.unwrap()[0].len();
+        let what = format!("{residency}: kept whole");
+        assert!(0 < read && read < 10, "{what}: fewer rows than the window");
+        assert_eq!(asked(&rec, "RunToBase"), [Pick::Pass], "{what}: stays");
+        assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
+        let to_the_end = Event::ServedKeepReached {
+            tested: rows,
+            kept: read,
+        };
+        assert_eq!(rec.count(&to_the_end), 1, "{what}: every row tested");
+        let rec = Recorder::start();
+        let narrowed = matched_view(store, None, Some(&p), None, None)
+            .await
+            .window(0, rows - 1)
+            .await
+            .unwrap()
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let window = narrowed.window(0, 10).await.unwrap();
+        let read = window.code_columns_gathered().await.unwrap()[0].len();
+        let what = format!("{residency}: narrowed");
+        assert!(0 < read && read < 10, "{what}: fewer rows than the window");
+        assert_eq!(asked(&rec, "RunToBase"), [], "{what}: no move asked");
+        let to_the_end = Event::ServedKeepReached {
+            tested: rows - 1,
+            kept: read,
+        };
+        assert_eq!(rec.count(&to_the_end), 1, "{what}: every row tested");
+    }
 }
 
 /// The subject-range benches' reads (`view_keep_subject_range_count` and
@@ -633,7 +878,7 @@ async fn the_subject_range_view_benches_read_the_range() {
     if !locate_enabled() {
         return;
     }
-    let quads = bench_range_quads();
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
         let layout = LayoutStrategy::Dictionary;
         let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
@@ -681,6 +926,53 @@ async fn the_subject_range_view_benches_read_the_range() {
                 }
             }
             assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+        }
+    }
+}
+
+/// The view `view_keep_object_then_subject` benches: `(? range/name ? ?)`
+/// kept to 400 names, every 50th, then to the first 100 of their subjects,
+/// one keep at a time. The names wait as a pass over the view's 20,000
+/// rows (more codes than the 220 a search of them answers), by copy and by
+/// reference; either way the subjects are planned with them, located in
+/// the base first, so the view is one on the base holding the 100
+/// subjects' rows and the names are tested at those rows alone.
+#[tokio::test]
+async fn the_object_then_subject_benches_locate_the_subjects() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
+    let named: Vec<usize> = (0..range_bench_store::RANGE_SUBJECTS).step_by(50).collect();
+    for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
+        let layout = LayoutStrategy::Dictionary;
+        let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
+        for (residency, store) in &stores {
+            let what = format!("{index:?}, {residency}");
+            let mut names = Vec::new();
+            for i in &named {
+                let spelling = format!("<http://example.org/range/n{i:05}>");
+                names.push(code_of(store, &spelling).await);
+            }
+            let mut subjects = Vec::new();
+            for i in &named[..100] {
+                let spelling = format!("<http://example.org/range/s{i:05}>");
+                subjects.push(code_of(store, &spelling).await);
+            }
+            let name = iri("range/name");
+            let view = matched_view(store, None, Some(&name), None, None).await;
+            let rec = Recorder::start();
+            let by_name = view.keep(QuadColumn::O, &Keep::set(names)).await.unwrap();
+            assert_eq!(rec.count(&Event::KeepPending), 1, "{what}: the names wait");
+            let kept = by_name
+                .keep(QuadColumn::S, &Keep::set(subjects))
+                .await
+                .unwrap();
+            let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+            assert_eq!(located, 1, "{what}: the subjects located");
+            assert_eq!(served_component(&kept), None, "{what}: on the base");
+            drop(rec);
+            assert_eq!(kept.size().await.unwrap(), 100, "{what}: count");
         }
     }
 }
@@ -751,7 +1043,7 @@ async fn the_subject_range_and_name_bench_searches_the_name() {
     if !locate_enabled() {
         return;
     }
-    let quads = bench_range_quads();
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
     let layout = LayoutStrategy::Dictionary;
     let (_dir, stores) = residencies(&quads, layout, vec![IndexType::SecondaryByCopy]).await;
     for (residency, store) in &stores {
@@ -826,6 +1118,49 @@ async fn a_served_views_subject_range_moves_before_a_graph_keep() {
             [200],
             "{residency}: the range's rows moved"
         );
+    }
+}
+
+/// By copy, in memory, `big`'s served views over a store that also holds
+/// `index:ref-p` written without its own `g`, as a foreign writer's file
+/// may, and an `index:posg` whose `p` no probe reads: the located run of
+/// `?p?g` is `index:ref-p`'s, checking the graph by row id. A range of 50
+/// subjects cuts it to the range's rows, and every read takes them from
+/// the cut run, the read of every row too, which reads the range's rows
+/// alone where a pass would test every row of the view: a window read
+/// first holds the rows the whole read then gives there, in base order,
+/// and the rows are brute force's.
+#[tokio::test]
+async fn a_served_range_over_a_run_checking_by_id_moves_every_read() {
+    use crate::store::indexes::ALL_INDEX_TYPES;
+
+    if !locate_enabled() {
+        return;
+    }
+    let mut built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(range_quads()),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+    )
+    .await
+    .unwrap();
+    with_pco_component_column(&mut built, "index:posg", QuadColumn::P);
+    without_component_column(&mut built, "index:ref-p", "g");
+    let store = VortexRdfStore::from_built(built).unwrap();
+    for (name, pattern) in big_patterns(&store).await {
+        let view = pattern_view(&store, name).await;
+        assert!(served_component(&view).is_some(), "{name}: served");
+        let range = subjects(&store, 100, 150).await;
+        let mut want = brute(&store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        want.sort_unstable();
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        let window = row_list(&kept.window(5, 20).await.unwrap()).await;
+        let rec = Recorder::start();
+        let whole = row_list(&kept).await;
+        assert_eq!(moves_read(&rec), [want.len()], "{name}: the cut read");
+        assert_eq!(served_passes(&rec), 0, "{name}: no pass");
+        assert_eq!(window, whole[5..25], "{name}: the window's rows");
+        assert_eq!(whole, want, "{name}: rows, in base order");
     }
 }
 

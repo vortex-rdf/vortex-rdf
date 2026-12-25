@@ -270,7 +270,8 @@ impl VortexRdfStore {
     /// reference run answers the pattern or the run declines its keeps for
     /// the general match ([`PatternRows::Declined`]), for this one where a
     /// read of every row would test a keep, or a bound slot by row id, at
-    /// every row of a run no set or range listed ([`PatternRows::Passed`]).
+    /// every row of a run no set or range listed nor subject range cut
+    /// ([`PatternRows::Passed`]).
     pub(in crate::store::query) async fn located_pattern_rows(
         &self,
         pattern: CodePattern,
@@ -304,16 +305,18 @@ impl VortexRdfStore {
         // backend: testing every row by id costs more than the pass over the
         // run's ids (about 1.6 times, measured in memory on a 200,000-row
         // run), but a cut run's test reads the range's rows alone, where the
-        // pass reads every id of the run. The run leaves one with a keep to
-        // test before it sets up the test; one checking a bound slot by row
-        // id is left here (a view's pattern binding two slots of a reference
-        // run reads its ids when matched, so no view's run is cut there).
+        // pass reads every id of the run, or a served view's pass tests
+        // every row of the view. The run leaves one with a keep to test
+        // before it sets up the test; one uncut, checking a bound slot by row
+        // id, is left here.
         match run.keep(self, &probe, EveryRow::Passed).await? {
             RunKept::Declined => return Ok(PatternRows::Declined),
             RunKept::Passed => return Ok(PatternRows::Passed),
             RunKept::Kept => {}
         }
-        if limit.is_none() && matches!(run.table, RunTable::Reference { .. }) && run.checks_by_id()
+        if limit.is_none()
+            && matches!(run.table, RunTable::Reference { span: None, .. })
+            && run.checks_by_id()
         {
             return Ok(PatternRows::Passed);
         }

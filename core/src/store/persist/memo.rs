@@ -32,6 +32,13 @@ pub(super) struct ChunkMemo<T>(pub(super) Mutex<FxHashMap<T, FxHashMap<String, C
 
 impl<T: Hash + Eq> ChunkMemo<T> {
     /// `table`'s `column` handle, from `build` on a miss.
+    ///
+    /// `#[inline]`: built in its caller's codegen unit, where the lookup of
+    /// the table's columns has one caller and is inlined. Built in a unit
+    /// with the other table's memo, the lookup may be left out of line for
+    /// both, a call more for every column of every chunk a served read
+    /// reads point by point.
+    #[inline]
     pub(super) fn get_or_build<Q>(
         &self,
         table: &Q,
