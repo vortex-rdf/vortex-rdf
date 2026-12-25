@@ -22,7 +22,11 @@
 //! component reads, kept now. A read runs the waiting keeps
 //! first ([`resolved`]): over every row, once for the view and its clones,
 //! which share the run in their [`PendingKeeps`]; a window or capped count,
-//! only as far as it reaches ([`pending_reaching`]). Every view a read
+//! only as far as it reaches ([`pending_reaching`]). A count of every row of
+//! a served view whose subject range waits for its run's move counts the
+//! run its reads take instead, none of its rows gathered into a view, and
+//! keeps the count in their [`PendingKeeps`] for later counts
+//! ([`pending_moved_count`]). Every view a read
 //! derives starts from that run, so no path below the public reads meets a
 //! waiting keep. A by-reference view's keeps run on the located run of its
 //! pattern, none of its ids read, where that costs less than the pass over
@@ -35,6 +39,7 @@
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
 //! [`pending_reaching`]: VortexRdfStore::pending_reaching
+//! [`pending_moved_count`]: VortexRdfStore::pending_moved_count
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -50,7 +55,8 @@ use crate::store::query::located::CutRun;
 use crate::store::schema::QuadColumn;
 
 /// The keeps waiting on a view, and the view they leave once a read runs
-/// them over its every row: one for the view and its clones.
+/// them over its every row, or a count of a moved subject range's run: one
+/// for the view and its clones.
 pub(in crate::store) struct PendingKeeps {
     /// What waits.
     waiting: Waiting,
@@ -439,10 +445,14 @@ impl VortexRdfStore {
     /// [`size_capped`](Self::size_capped) of this view when keeps wait on it,
     /// `None` when none does. Where a by-reference view's waiting subject
     /// ranges cut its pattern's run, the cut's length, capped, no row id read
-    /// ([`pending_count`](Self::pending_count)). Otherwise a cap of every row
-    /// (`usize::MAX`), or one on a view whose keeps a read has run, is the
-    /// capped count of their run, run over every row and cached for the view
-    /// and its clones. Any other is
+    /// ([`pending_count`](Self::pending_count)). Where a served view's
+    /// subject range waits for its run's move, a cap of every row is the
+    /// count of the run its reads take, none of its rows gathered, and any
+    /// cap is that count, capped, once a count has found it
+    /// ([`pending_moved_count`](Self::pending_moved_count)). Otherwise a cap
+    /// of every row (`usize::MAX`), or one on a view whose keeps a read has
+    /// run, is the capped count of their run, run over every row and cached
+    /// for the view and its clones. Any other is
     /// the capped count of the kept view's first `limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops once it has kept

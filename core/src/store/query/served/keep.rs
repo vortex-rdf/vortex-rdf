@@ -51,7 +51,11 @@
 //!    reading `index:posg`), and again by each read, whose located run
 //!    decides alike. Where it moves, the range waits as a lookup each read
 //!    takes from those rows, a window or capped count only to its last row,
-//!    the kept view a view on the base, in base order; where it does not, or
+//!    the kept view a view on the base, in base order, and a count of every
+//!    row counts the run each read takes, as a probe's count counts it, none
+//!    of its rows gathered, the count kept for the view's later counts
+//!    ([`served_moved_count`](VortexRdfStore::served_moved_count)); where it
+//!    does not, or
 //!    the run is too short to move to any rows of the base, the pass answers
 //!    it (5), in the index's order, for every read alike. A keep of the
 //!    column the run is sorted by (2), kept with the range or after it while
