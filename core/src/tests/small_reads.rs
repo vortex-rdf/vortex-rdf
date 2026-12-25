@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::store::IndexType;
+use crate::store::query::located::locate_enabled;
 
 /// The codes of `terms` (N-Triples spellings) in `store`'s dictionary.
 async fn codes(store: &VortexRdfStore, terms: &[String]) -> Vec<TermCode> {
@@ -306,7 +307,7 @@ async fn small_reads_land_in_code_buffers() {
                         .map(|row| columns.iter().map(|c| row[c.index()]).collect())
                         .collect();
                     assert_eq!(got, asked, "{tag} {api}");
-                    if *pattern == "S" {
+                    if *pattern == "S" && locate_enabled() {
                         assert_eq!(rec.count(&Event::ViewLocated), 1, "{tag} {api}: located");
                         assert_eq!(rec.count(&Event::ExactRead), 0, "{tag} {api}: no file read");
                         assert_eq!(point_codes(&rec), 0, "{tag} {api}: no point read");

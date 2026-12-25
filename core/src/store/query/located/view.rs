@@ -2,13 +2,12 @@
 //! rows are one run of base rows, neither served nor filtered (a subject's
 //! match over a base sorted by subject, a window of a view of one run, the
 //! whole store), reads them as a probe reads its located run, through the
-//! quad table's chunk probes a block at a time, only the columns asked
-//! (`column.rs`): on file inline on the polling task, where the base read
-//! scans the rows' splits, each spawned onto the runtime, and reads back the
-//! codes of the row structs it builds; in memory over columns that stay
-//! encoded, where it decodes a struct of every column per chunk of rows.
-//! Every position of the run is the view's, so the run checks nothing and
-//! its blocks are cut from its positions unread.
+//! quad table's chunk probes, only the columns asked (`column.rs`): a stream
+//! a block of rows a pull, the one-shot read the whole run at once. On file
+//! the reads run on the polling task, yielding to the runtime between blocks
+//! of a long run's rows (`scan/column_reads.rs`); in memory they read
+//! columns that stay encoded. Every position of the run is the view's, so
+//! the run checks nothing and its blocks are cut from its positions unread.
 
 use vortex_buffer::Buffer;
 

@@ -94,8 +94,9 @@ async fn one_run_views(store: &VortexRdfStore) -> Vec<(&'static str, VortexRdfSt
 /// probes, not by the base read: on file (written whole, and in leaves of
 /// 700 rows), read into memory and adopted, with no index, a copy or a
 /// reference index, by the one-shot code read and by streams of any
-/// columns. Each read records one `ViewLocated` and returns, in base order,
-/// the rows a built store's view returns off its primitive columns.
+/// columns, one asked twice. Each read records one `ViewLocated` (none with
+/// locating off) and returns, in base order, the rows a built store's view
+/// returns off its primitive columns.
 #[tokio::test]
 async fn views_of_one_run_read_it_as_a_located_run() {
     let quads = hub_quads();
@@ -116,14 +117,16 @@ async fn views_of_one_run_read_it_as_a_located_run() {
         let want = one_run_views(&built).await;
         for (tag, store) in &stores {
             for ((name, view), (_, built_view)) in one_run_views(store).await.iter().zip(&want) {
-                for (columns, batch_rows) in READS {
+                let repeated = (&[QuadColumn::S, QuadColumn::P, QuadColumn::S][..], Some(5));
+                for (columns, batch_rows) in READS.into_iter().chain([repeated]) {
                     let tag = format!("{tag} {name} {columns:?} in {batch_rows:?}");
                     let expected = code_rows_read(built_view, columns, batch_rows).await;
                     assert!(!expected.is_empty(), "{tag}");
                     let rec = Recorder::start();
                     let got = code_rows_read(view, columns, batch_rows).await;
                     assert_eq!(got, expected, "{tag}");
-                    assert_eq!(rec.count(&Event::ViewLocated), 1, "{tag}");
+                    let located = usize::from(locate_enabled());
+                    assert_eq!(rec.count(&Event::ViewLocated), located, "{tag}");
                 }
             }
         }
@@ -131,10 +134,11 @@ async fn views_of_one_run_read_it_as_a_located_run() {
 }
 
 /// A view the located run does not read keeps its read, and its rows: a
-/// view a copy serves, the rows a reference index lists, a filter pending on
-/// file and a compare left pending in memory (no index), and every view of
-/// a built store, whose primitive columns are sliced and gathered zero-copy.
-/// No read records `ViewLocated`.
+/// view a copy serves, the rows a reference index lists, a subject's run
+/// under an object's filter (no index: pending on file, and in memory the
+/// ids its compare keeps, the run being too short to leave the compare
+/// pending), and every view of a built store, whose primitive columns are
+/// sliced and gathered zero-copy. No read records `ViewLocated`.
 #[tokio::test]
 async fn other_views_keep_their_reads() {
     let quads = hub_quads();
@@ -177,8 +181,8 @@ async fn other_views_keep_their_reads() {
 }
 
 /// A window past the last row of a view of one run is a run of no rows:
-/// every code read of it returns none, with no error, on file, read into
-/// memory and adopted.
+/// every code read of it returns none, with no error, as a located run (with
+/// locating on), on file, read into memory and adopted.
 #[tokio::test]
 async fn a_run_of_no_rows_reads_none() {
     let (_dir, path) = write_store_file(hub_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -195,11 +199,12 @@ async fn a_run_of_no_rows_reads_none() {
         ];
         for (name, view) in &views {
             for (columns, batch_rows) in READS {
+                let tag = format!("{open} {name} {columns:?} in {batch_rows:?}");
+                let rec = Recorder::start();
                 let rows = code_rows_read(view, columns, batch_rows).await;
-                assert!(
-                    rows.is_empty(),
-                    "{open} {name} {columns:?} in {batch_rows:?}"
-                );
+                assert!(rows.is_empty(), "{tag}");
+                let located = usize::from(locate_enabled());
+                assert_eq!(rec.count(&Event::ViewLocated), located, "{tag}");
             }
         }
     }

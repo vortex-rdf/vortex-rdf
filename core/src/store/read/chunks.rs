@@ -18,13 +18,13 @@
 //! window of ids at a time. Nothing is read until the first poll. In memory
 //! an unserved contiguous selection is sliced from the base, and an id list
 //! is cut into windows of ids, each gathered when its chunk is pulled. On
-//! file a selection `ExactRead` takes by id is taken a window of ids a pull;
-//! a pending filter it leaves to the masks is evaluated a split at a time as
-//! the stream reaches it, only the requested columns read at the rows its
-//! mask keeps; any other read goes through the base-row seam (`base_read`):
-//! `ExactRead`'s few point reads, at once, or the scan's chunks, through the
-//! row-scan driver. Codes of one run of base rows no filter waits on are
-//! read on file and off encoded columns as a located run (`located/view.rs`).
+//! file a selection `ExactRead` takes by id is taken a window of ids per
+//! pull; a pending filter it leaves to the masks is evaluated a split at a
+//! time as the stream reaches it, only the requested columns read at the
+//! rows its mask keeps; any other read goes through the base-row seam
+//! (`base_read`): all of `ExactRead`'s few point reads on the first pull, or
+//! the scan's chunks, through the row-scan driver. Codes of one run of base
+//! rows no filter waits on are read as a located run (`located/view.rs`).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -94,9 +94,9 @@ impl VortexRdfStore {
     /// In memory, over code columns the shared cache hands out as primitives, a
     /// contiguous selection is sliced zero-copy, and any other has only
     /// `columns` gathered, one window of ids per chunk (a served view's ids in
-    /// its index's order). Off other columns (chunked or wire-encoded) one run
-    /// of base rows no filter waits on is read as a probe's located run, as on
-    /// file, and other rows point by point straight into code buffers where
+    /// its index's order). Otherwise, on either backend, one run of base rows
+    /// no filter waits on is read as a probe's located run, a chunk per pull,
+    /// and in memory other rows point by point straight into code buffers where
     /// the rows are few (the view's, or a window's), and as row chunks, their
     /// codes read chunk by chunk, where they are many. On file a served
     /// view's codes are its index child's chunks, cut to the cap; any other

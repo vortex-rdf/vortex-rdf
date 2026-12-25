@@ -3,6 +3,7 @@
 
 use super::masks_first::{MANY_SPLITS, many_splits_file};
 use super::*;
+use crate::store::query::located::locate_enabled;
 use crate::store::read::chunks::RowChunkStream;
 use crate::store::test_hooks::{FailingCut, ForcedLimit};
 use crate::store::{QuadColumn, TermCode};
@@ -594,17 +595,25 @@ async fn test_chunks_choose_a_file_read_once() {
     }
     let rec = Recorder::start();
     let codes = file.code_chunks(&QuadColumn::ALL, 256).unwrap();
-    let (chunks, _, total) = drain_counted(codes, chosen).await;
+    let (chunks, first, total) = drain_counted(codes, chosen).await;
     assert!(
         !chunks.is_empty(),
         "unrestricted view: code_chunks read rows"
     );
-    assert_eq!(total, 0, "unrestricted view: code_chunks choose no read");
-    assert_eq!(
-        rec.count(&Event::ViewLocated),
-        1,
-        "unrestricted view: located"
-    );
+    if locate_enabled() {
+        assert_eq!(total, 0, "unrestricted view: code_chunks choose no read");
+        assert_eq!(
+            rec.count(&Event::ViewLocated),
+            1,
+            "unrestricted view: located"
+        );
+    } else {
+        assert_eq!(
+            (first, total),
+            (1, 1),
+            "unrestricted view, locating off: code_chunks chooses its read once"
+        );
+    }
     let rows = file.row_chunks(256).unwrap();
     let (_, first, total) = drain_counted(rows, chosen).await;
     assert_eq!(

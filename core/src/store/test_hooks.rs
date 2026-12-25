@@ -18,6 +18,7 @@ use std::ops::Range;
 use oxrdf::NamedOrBlankNode;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::{Struct, StructArray};
+use vortex_buffer::Buffer;
 
 use crate::error::Result;
 use crate::store::FileBase;
@@ -93,7 +94,15 @@ impl VortexRdfStore {
     /// a view of the rows a lookup or a mask scan leaves, at a density the
     /// test chooses.
     pub(crate) fn debug_with_ids(&self, ids: impl IntoIterator<Item = RowId>) -> VortexRdfStore {
-        let ids = RowSelection::Ids(ids.into_iter().collect());
+        let ids: Buffer<RowId> = ids.into_iter().collect();
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1])
+                && ids
+                    .last()
+                    .is_none_or(|&id| id < self.quads.base_len() as RowId),
+            "ascending, unique base row ids"
+        );
+        let ids = RowSelection::from_ids(ids);
         self.derived(self.quads.with_selection(ViewSelection::Exact(ids)))
     }
 
