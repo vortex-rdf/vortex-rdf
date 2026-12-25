@@ -113,6 +113,45 @@ pub(in crate::store::query) enum PatternRows {
     Declined,
 }
 
+/// A by-reference run cut to the rows of the subject ranges kept of it, with
+/// nothing left to check or test at its rows
+/// ([`located_pattern_cut`](VortexRdfStore::located_pattern_cut)): its
+/// length is the count of those rows, and a read of them starts from it, the
+/// pattern's run neither located nor cut again ([`rows`](Self::rows)).
+pub(in crate::store::query) struct CutRun {
+    codes: [Option<TermCode>; 4],
+    positions: Range<u64>,
+    table: RunTable,
+}
+
+impl CutRun {
+    /// The cut `run` left, its keeps all applied.
+    fn of(run: LocatedRun) -> Self {
+        Self {
+            codes: run.codes,
+            positions: run.positions(),
+            table: run.table,
+        }
+    }
+
+    /// The number of rows the cut holds, none of them read.
+    pub(in crate::store::query) fn len(&self) -> usize {
+        (self.positions.end - self.positions.start) as usize
+    }
+
+    /// The base rows, ascending, of the cut's first `reach` rows
+    /// (`usize::MAX`: every one), walked as a read of the located run walks
+    /// it once its keeps are applied
+    /// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)): the
+    /// ids it returns, and no other, read.
+    pub(in crate::store::query) async fn rows(&self, reach: usize) -> Result<Vec<u64>> {
+        let limit = (reach != usize::MAX).then_some(reach);
+        let table = self.table.clone();
+        let mut run = LocatedRun::new(self.codes, self.positions.clone(), table, Vec::new());
+        Ok(run.window_ids(0, limit).await?.into_ids())
+    }
+}
+
 /// A quad pattern of term codes, as [`locate_codes`](VortexRdfStore::locate_codes)
 /// takes it and a [`Probe`] of codes is made from; `None` is free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,20 +363,19 @@ impl VortexRdfStore {
         Ok(PatternRows::Kept(rows))
     }
 
-    /// The count of the matches of `pattern` in the base rows of every
-    /// subject range of `cuts`, over a base sorted by subject, where the
-    /// pattern's located run is a run of its reference index that checks
-    /// nothing at its rows, cut by the ranges to the positions listing
-    /// their rows as a read cuts it
-    /// ([`located_pattern_rows`](Self::located_pattern_rows)): the cut's
-    /// length, no row id of it read. `None` for the caller's read of the
-    /// rows: no run answers, or it is another run, checks a bound slot at
-    /// its rows or declines the cut.
-    pub(in crate::store::query) async fn located_pattern_count(
+    /// The matches of `pattern` in the base rows of every subject range of
+    /// `cuts`, over a base sorted by subject, where the pattern's located
+    /// run is a run of its reference index that checks nothing at its rows:
+    /// the run cut by the ranges to the positions listing their rows, as a
+    /// read cuts it ([`located_pattern_rows`](Self::located_pattern_rows)),
+    /// no row id of it read. `None` for the caller's read of the rows: no
+    /// run answers, or it is another run, checks a bound slot at its rows or
+    /// declines the cut.
+    pub(in crate::store::query) async fn located_pattern_cut(
         &self,
         pattern: CodePattern,
         cuts: &[(QuadColumn, &Keep)],
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<CutRun>> {
         let Some(mut run) = self.located_run(pattern).await? else {
             return Ok(None);
         };
@@ -350,7 +388,7 @@ impl VortexRdfStore {
             probe = probe.keep(*column, (*keep).clone());
         }
         let kept = run.keep(self, &probe, EveryRow::Passed).await?;
-        Ok((kept == RunKept::Kept && run.exact()).then(|| run.len()))
+        Ok((kept == RunKept::Kept && run.exact()).then(|| CutRun::of(run)))
     }
 
     /// What a keep tells unread of whether the run of `pattern` (`?p??` or

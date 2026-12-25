@@ -223,6 +223,48 @@ async fn a_by_reference_views_subject_range_is_counted_unread() {
     }
 }
 
+/// By reference, `big`'s view kept to 50 subjects and counted: a clone's
+/// window, then a read of every row, start from the cut the count found,
+/// the pattern's run neither located nor cut again, each reading the ids it
+/// returns; their rows are brute force's, in every residency.
+#[tokio::test]
+async fn a_by_reference_views_reads_after_its_count_cut_no_run_again() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let [(name, pattern), _] = big_patterns(store).await;
+        let what = format!("{residency}: {name} kept to s100..s150");
+        let range = subjects(store, 100, 150).await;
+        let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        want.sort_unstable();
+        let view = pattern_view(store, name).await;
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        let clone = kept.clone();
+        let located = |rec: &Recorder| {
+            let found = rec.count_where(|e| matches!(e, Event::ReferenceSearched { .. }));
+            (found, rec.count(&Event::LocatedKeepSearched))
+        };
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+        assert_eq!(located(&rec), (1, 1), "{what}: the count locates and cuts");
+        let rec = Recorder::start();
+        let window = clone.window(5, 20).await.unwrap();
+        assert_eq!(
+            row_list(&window).await,
+            want[5..25],
+            "{what}: a clone's window"
+        );
+        assert_eq!(row_list(&kept).await, want, "{what}: every row");
+        assert_eq!(located(&rec), (0, 0), "{what}: no read locates or cuts");
+        let walked = rec.count(&Event::PendingKeepsLocated(25));
+        assert_eq!(walked, 1, "{what}: the window walks the cut");
+        let taken = rec.count(&Event::PendingKeepsLocated(want.len()));
+        assert_eq!(taken, 1, "{what}: the read takes it");
+    }
+}
+
 /// By reference, a cut run left with a keep to test, `big`'s rows in `g1`
 /// checked by graph, or a set of two objects tested at the slice: its
 /// count is that of the view a read of its keeps leaves, as before, and

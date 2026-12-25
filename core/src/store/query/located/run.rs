@@ -59,6 +59,7 @@ pub(super) struct LocatedRun {
 }
 
 /// The table a [`LocatedRun`]'s positions are in.
+#[derive(Clone)]
 pub(super) enum RunTable {
     /// A sorted table: the positions are its rows, which its `(s, p, o, g)`
     /// columns read, ascending in the key after the run's bound prefix

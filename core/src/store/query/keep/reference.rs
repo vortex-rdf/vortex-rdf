@@ -124,9 +124,12 @@ impl VortexRdfStore {
     /// first `reach` rows (`usize::MAX`: every row), none of its ids read:
     /// the rows its pattern's located run keeps, read as a probe's keeps are
     /// ([`located_pattern_rows`](Self::located_pattern_rows)), as a view on
-    /// the base in base order ([`located_view`](Self::located_view)). `None`
-    /// for any other view ([`run_pattern`](Self::run_pattern)), for a read
-    /// of every row, or of a small file run whose ids are read
+    /// the base in base order ([`located_view`](Self::located_view)); where
+    /// a count recorded the run cut on `pending`
+    /// ([`pattern_counted`](Self::pattern_counted)), read from that cut, the
+    /// run neither located nor cut again. `None` for any other view
+    /// ([`run_pattern`](Self::run_pattern)), for a read of every row, or of
+    /// a small file run whose ids are read
     /// ([`passes_read_ids`](Self::passes_read_ids)), whose keeps the run
     /// would each test at every row ([`every_row_tested`]), or where the run
     /// declines, for the caller's pass. A decline that holds for any read
@@ -140,6 +143,13 @@ impl VortexRdfStore {
         let Some(named) = self.run_named() else {
             return Ok(None);
         };
+        // A count's cut: the read starts from it, the run neither located nor
+        // cut again.
+        if let Some(cut) = pending.cut() {
+            let rows = cut.rows(reach).await?;
+            observe!(PendingKeepsLocated(rows.len()));
+            return Ok(Some(self.located_view(rows)));
+        }
         if pending.run_declined() {
             return Ok(None);
         }
@@ -178,11 +188,13 @@ impl VortexRdfStore {
     /// range over a base sorted by subject
     /// ([`pending_count`](Self::pending_count)), leave of this by-reference
     /// view, where they cut its pattern's located run
-    /// ([`located_pattern_count`](Self::located_pattern_count)): the cut's
-    /// length, no row id of it read and no view of its rows built, recorded
-    /// on `pending` for the view and its clones. `None` for the caller's
-    /// read of the rows: another view ([`run_pattern`](Self::run_pattern)),
-    /// or a run that checks a bound slot at its rows or declines the cut.
+    /// ([`located_pattern_cut`](Self::located_pattern_cut)): the cut's
+    /// length, no row id of it read and no view of its rows built, the cut
+    /// recorded on `pending` for the view and its clones, whose later reads
+    /// start from it ([`pattern_kept`](Self::pattern_kept)). `None` for the
+    /// caller's read of the rows: another view
+    /// ([`run_pattern`](Self::run_pattern)), or a run that checks a bound
+    /// slot at its rows or declines the cut.
     pub(super) async fn pattern_counted(&self, pending: &PendingKeeps) -> Result<Option<usize>> {
         let Some(named) = self.run_named() else {
             return Ok(None);
@@ -192,12 +204,11 @@ impl VortexRdfStore {
         };
         let every_row = self.derived(self.quads.unrestricted());
         let cuts = pending.passes();
-        let Some(rows) = every_row.located_pattern_count(codes, &cuts).await? else {
+        let Some(cut) = every_row.located_pattern_cut(codes, &cuts).await? else {
             return Ok(None);
         };
-        let rows = rows as usize;
-        observe!(PendingKeepsCounted(rows));
-        Ok(Some(pending.count(rows)))
+        observe!(PendingKeepsCounted(cut.len()));
+        Ok(Some(pending.count(cut)))
     }
 
     /// The codes `named`'s pattern pins ([`named_pins`](Self::named_pins)),

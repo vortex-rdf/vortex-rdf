@@ -46,6 +46,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::predicate_counts::HeldPredicate;
+use crate::store::query::located::CutRun;
 use crate::store::schema::QuadColumn;
 
 /// The keeps waiting on a view, and the view they leave once a read runs
@@ -60,10 +61,11 @@ pub(in crate::store) struct PendingKeeps {
     /// the keeps for any read (`reference.rs`), which no later read of the
     /// view or its clones then asks.
     run_declined: AtomicBool,
-    /// The count of the rows the keeps leave, where the located run of a
-    /// by-reference view's pattern counted them unread (`reference.rs`),
-    /// which no later count of the view or its clones then asks again.
-    counted: OnceLock<usize>,
+    /// The run of a by-reference view's pattern cut to the rows the keeps
+    /// leave, where a count found it, none of its ids read (`reference.rs`):
+    /// its length is every later count of the view and its clones, and their
+    /// reads start from it.
+    cut: OnceLock<CutRun>,
 }
 
 impl PendingKeeps {
@@ -91,16 +93,22 @@ impl PendingKeeps {
         self.run_declined.store(true, Ordering::Relaxed);
     }
 
-    /// The count of the rows the keeps leave, if the pattern's located run
-    /// counted them.
+    /// The count of the rows the keeps leave, if a count found the
+    /// pattern's run cut to them.
     pub(super) fn counted(&self) -> Option<usize> {
-        self.counted.get().copied()
+        self.cut.get().map(CutRun::len)
     }
 
-    /// Records `rows`, the count the pattern's located run gave, and
-    /// returns the count recorded.
-    pub(super) fn count(&self, rows: usize) -> usize {
-        *self.counted.get_or_init(|| rows)
+    /// The pattern's run cut to the rows the keeps leave, if a count found
+    /// it.
+    pub(super) fn cut(&self) -> Option<&CutRun> {
+        self.cut.get()
+    }
+
+    /// Records `cut`, the run a count found, and returns the count of the
+    /// cut recorded.
+    pub(super) fn count(&self, cut: CutRun) -> usize {
+        self.cut.get_or_init(|| cut).len()
     }
 }
 
@@ -139,7 +147,7 @@ impl VortexRdfStore {
                 waiting,
                 whole: OnceCell::new(),
                 run_declined: AtomicBool::new(false),
-                counted: OnceLock::new(),
+                cut: OnceLock::new(),
             })),
             predicate_counts: self.predicate_counts.map(HeldPredicate::narrowed),
             ..self.clone()
