@@ -13,6 +13,18 @@ use std::ops::Range;
 /// one block, whatever the order of its codes ([`resolve_compressed_values`]).
 const DICT_BLOCK: usize = 256;
 
+/// The fewest rows ascending codes average for each value their range
+/// spans for a dictionary read to read one value a run of equal codes and
+/// fill the run with it ([`resolve_runs`]), as a read of a sorted index
+/// column across a set's or a range's runs meets them: fewer, and the codes
+/// are resolved as before. Measured with reads of 1,024, 8,192 and 65,536
+/// rows over values bit-packed in 7 bits, in runs of 8 to 1,024 rows over
+/// every value or every fourth: the fill cost less than decoding the
+/// codes' range or walking them from runs of about 48 rows on, at every
+/// read size, and about half as much over runs of 1,024 rows; over runs of
+/// 16 rows it cost up to twice as much.
+const DICT_RUN_ROWS: usize = 64;
+
 /// The fewest codes the ascending pieces of a dictionary read's codes
 /// average for the read to be walked a piece at a time
 /// ([`resolve_compressed_values`]): below it, codes are taken to be in no
@@ -222,6 +234,9 @@ fn resolve_values(values: &Node<'_>, out: &mut [u64]) {
 /// [`resolve_values`] over compressed values, decoding only the values the
 /// codes `out` holds need:
 ///
+/// - codes that ascend in runs averaging at least [`DICT_RUN_ROWS`] rows
+///   for each value their range spans read each run's value once
+///   ([`resolve_runs`]);
 /// - codes in any order over at most [`DICT_BLOCK`] values have that range
 ///   decoded once onto the stack;
 /// - codes that ascend, as a sorted index column's do, are walked a
@@ -242,7 +257,9 @@ fn resolve_compressed_values(values: &Node<'_>, out: &mut [u64]) {
     };
     let rows = out.len();
     let range = codes.high - codes.low + 1;
-    if range <= DICT_BLOCK {
+    if matches!(codes.order, Order::Ascending) && range.saturating_mul(DICT_RUN_ROWS) <= rows {
+        resolve_runs(values, out);
+    } else if range <= DICT_BLOCK {
         resolve_block(values, out, codes.low, range);
     } else if matches!(codes.order, Order::Ascending) {
         resolve_ascending(values, out, &mut Walk::new());
@@ -265,6 +282,31 @@ fn resolve_compressed_values(values: &Node<'_>, out: &mut [u64]) {
             }
         }
     }
+}
+
+/// [`resolve_values`] over ascending codes `out`: each run of equal codes
+/// filled with its code's value, read once.
+fn resolve_runs(values: &Node<'_>, out: &mut [u64]) {
+    let mut at = 0;
+    while at < out.len() {
+        let code = out[at];
+        let end = at + run_len(&out[at..], code);
+        out[at..end].fill(values.value_at(code as usize));
+        at = end;
+    }
+}
+
+/// How many rows the run of `code` that ascending `codes` start with
+/// holds, found by galloping: strides doubled until one lands past the
+/// run, then the last one bisected. The search takes as many steps as the
+/// run is long in bits, however long the read.
+fn run_len(codes: &[u64], code: u64) -> usize {
+    let mut past = 1;
+    while past < codes.len() && codes[past] == code {
+        past *= 2;
+    }
+    let within = past / 2;
+    within + codes[within..past.min(codes.len())].partition_point(|&c| c == code)
 }
 
 /// How a dictionary read's codes run ([`resolve_compressed_values`]): their

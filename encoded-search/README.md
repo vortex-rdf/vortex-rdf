@@ -129,8 +129,11 @@ sorted, and never reads a row outside it. `value_at`, and `read_into` and
 in one pass: a run-end node's first run found once, a bit-packed node's
 1024-value chunks unpacked whole where the run takes more than a measured
 crossover of them and its patches searched once, a delta node's decoded blocks
-copied, a dictionary's compressed values decoded once over the range of codes
-the read spans, where that range is at most twice the rows read), and
+copied, a dictionary's codes through its compressed values, decoding only
+the values they need: one value a run of equal codes where ascending codes
+average at least 64 rows a value, a range of codes narrow against the rows
+read decoded once, other ascending codes a chunk of values at a time, and the
+rest grouped by the chunk of values they fall in), and
 `read_runs` (ranges planned by their lengths as a `RunReads`, once for every
 column read at them: each of at least `WHOLE_RUN_MIN_ROWS` rows read whole, and
 each stretch of shorter ones between them at their rows, listed once, in one

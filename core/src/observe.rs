@@ -134,9 +134,9 @@ pub(crate) enum Event {
     /// A served view's rows read point by point in one read: its kept rows,
     /// or a run within the point-read cap.
     ServePointRead,
-    /// A served file view's codes read point by point straight into code
-    /// buffers: the index child's columns read (those its terms do not
-    /// pin).
+    /// A served view's codes read point by point straight into code
+    /// buffers, on file or in memory: the copy's columns read, those asked
+    /// that its terms do not pin.
     ServedCodesRead(Vec<&'static str>),
     /// The columns of a chunk a served read hands its decode, by the chunk's
     /// own field names: what the read took off the copy (a file plan's scan
@@ -317,6 +317,10 @@ pub(crate) enum Event {
     /// A probe's count, window or chunks answered from the located run of
     /// its pattern (`probe_run`), not through the general match.
     ProbeLocated,
+    /// A view's code read answered from its rows read as a located run of
+    /// the quad table (`located/view.rs`), not through the base read: rows
+    /// that are one run of base rows, neither served nor filtered.
+    ViewLocated,
     /// A probe's keep on a slot its pattern binds, decided on its located
     /// run by the bound code alone: the run as it is, or no row.
     LocatedKeepPinned,

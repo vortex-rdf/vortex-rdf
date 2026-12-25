@@ -208,24 +208,31 @@ impl VortexRdfStore {
         ])
     }
 
-    /// The rows this view selects as four [`TermCode`] columns (`s`, `p`,
-    /// `o`, `g`): the `code_columns` fast path when it answers, a served
+    /// The rows this view selects as four [`TermCode`] columns (`s`, `p`, `o`,
+    /// `g`): the `code_columns` fast path when it answers, rows that are one
+    /// run of base rows no filter waits on read as a probe reads its located
+    /// run, through the quad table's chunk probes (`located/view.rs`), a served
     /// file view's codes off the answering index's run while its ids are
-    /// deferred, else the view's base rows read as every row reader reads
-    /// them (`base_read`), one code column taken per role, so a code view of
-    /// any shape answers. A file view's pending filter of code equalities
-    /// that a read by id cannot serve is evaluated to its split masks first,
-    /// and the rows they keep are read point by point, by one take, or by
-    /// projecting each split at its mask, whichever their density makes
-    /// cheapest. An [`InvalidOperation`](crate::VortexRdfError::InvalidOperation)
-    /// where codes are not the store's vocabulary: a non-Dictionary layout.
-    /// The bindings' code-column reads go through here.
+    /// deferred, else the view's base rows read as every row reader reads them
+    /// (`base_read`), one code column taken per role, so a code view of any
+    /// shape answers. A file view's pending filter of code equalities that a
+    /// read by id cannot serve is evaluated to its split masks first, and the
+    /// rows they keep are read point by point, by one take, or by projecting
+    /// each split at its mask, whichever their density makes cheapest. An
+    /// [`InvalidOperation`](crate::VortexRdfError::InvalidOperation) where
+    /// codes are not the store's vocabulary: a non-Dictionary layout. The
+    /// bindings' code-column reads go through here.
     pub async fn code_columns_gathered(&self) -> Result<[Buffer<TermCode>; 4]> {
         self.ensure_code_view("code_columns_gathered")?;
         if self.has_pending_keeps() {
             return Box::pin(self.resolved().await?.code_columns_gathered()).await;
         }
         if let Some(columns) = self.code_columns()? {
+            return Ok(columns);
+        }
+        // Rows that are one run of the base, neither served nor filtered:
+        // read as a located run of the quad table, through its probes.
+        if let Some(columns) = self.view_run_codes().await? {
             return Ok(columns);
         }
         // A few rows of an encoded in-memory base, read point by point

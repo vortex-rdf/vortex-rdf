@@ -59,6 +59,7 @@ mod spill_runs;
 mod spread;
 mod streaming;
 mod unique_quads;
+mod view_runs;
 mod wide_codes;
 mod wide_row_ids;
 mod zones;

@@ -118,6 +118,106 @@ fn ascending_pieces_read_only_the_values_they_span() {
     }
 }
 
+/// A read whose codes ascend in runs averaging at least [`DICT_RUN_ROWS`]
+/// rows for each value their range spans, as a sorted index column's do
+/// across a set's or a range's runs, reads one value a run and fills the
+/// run with it: for a range of rows, rows at positions and a window that
+/// cuts runs alike. A row fewer, and the read decodes the codes' range.
+#[test]
+fn ascending_runs_read_one_value_a_run() {
+    let words = packed_values(1);
+    let values = || {
+        Node::BitPacked(
+            PackedNode::new(Words::U32(&words), 7, 0, FL_CHUNK, None).expect("a packed node"),
+        )
+    };
+    let runs = |runs: &[(u16, usize)]| -> Vec<u16> {
+        runs.iter()
+            .flat_map(|&(code, rows)| std::iter::repeat_n(code, rows))
+            .collect()
+    };
+    let resolved =
+        |codes: &[u16]| -> Vec<u64> { codes.iter().map(|&code| u64::from(code % 100)).collect() };
+    // Three runs over 200 values (codes 0 to 199), `DICT_RUN_ROWS` rows a
+    // value.
+    let (short, long) = (50 * DICT_RUN_ROWS, 75 * DICT_RUN_ROWS);
+    let codes = runs(&[(0, short), (100, long), (199, long)]);
+    assert_eq!(codes.len(), 200 * DICT_RUN_ROWS);
+    let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(&codes)), values()));
+    let mut out = vec![0; codes.len()];
+    let unpacked = unpacked_by(|| dict.read_into(0, &mut out));
+    assert_eq!(out, resolved(&codes), "read_into");
+    assert_eq!(unpacked, 3, "read_into: one value a run");
+    let positions: Vec<usize> = (0..codes.len()).collect();
+    let mut out = vec![0; codes.len()];
+    let unpacked = unpacked_by(|| dict.read_indices_into(&positions, 0, &mut out));
+    assert_eq!(out, resolved(&codes), "read_indices_into");
+    assert_eq!(unpacked, 3, "read_indices_into: one value a run");
+    // A window of 900 rows that cuts the first and the last of four runs
+    // over 8 values (codes 5 to 12).
+    const { assert!(900 >= 8 * DICT_RUN_ROWS) };
+    let codes = runs(&[(5, 300), (6, 300), (9, 300), (12, 300)]);
+    let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(&codes)), values()));
+    let mut out = vec![0; 900];
+    let unpacked = unpacked_by(|| dict.read_into(150, &mut out));
+    assert_eq!(out, resolved(&codes[150..1_050]), "a window");
+    assert_eq!(unpacked, 4, "a window: one value a run");
+    // A row fewer: the range's 200 values decoded.
+    let codes = runs(&[(0, short), (100, long - 1), (199, long)]);
+    let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(&codes)), values()));
+    let mut out = vec![0; codes.len()];
+    let unpacked = unpacked_by(|| dict.read_into(0, &mut out));
+    assert_eq!(out, resolved(&codes), "a row fewer");
+    assert!(unpacked >= 200, "a row fewer: {unpacked} values unpacked");
+}
+
+/// A run's length is found by galloping from its start: one row, a run
+/// that ends just before, at and just after a stride, and one that holds
+/// every row.
+#[test]
+fn run_len_finds_where_a_run_ends() {
+    for (len, rows) in [
+        (1, 1),
+        (1, 9),
+        (2, 9),
+        (3, 9),
+        (4, 9),
+        (5, 9),
+        (8, 9),
+        (9, 9),
+        (1_000, 1_500),
+    ] {
+        let codes: Vec<u64> = (0..rows).map(|row| if row < len { 7 } else { 8 }).collect();
+        assert_eq!(run_len(&codes, 7), len, "a run of {len} in {rows} rows");
+    }
+}
+
+/// Values under a frame of reference read their runs as plain values do:
+/// one value unpacked a run, and the reference added to every row once.
+#[test]
+fn ascending_runs_over_a_frame_of_reference() {
+    let words = packed_values(1);
+    let values = Node::FoR {
+        reference: 1_000,
+        child: Box::new(Node::BitPacked(
+            PackedNode::new(Words::U32(&words), 7, 0, FL_CHUNK, None).expect("a packed node"),
+        )),
+    };
+    let (short, long) = (50 * DICT_RUN_ROWS, 75 * DICT_RUN_ROWS);
+    let codes: Vec<u16> = [(0, short), (100, long), (199, long)]
+        .into_iter()
+        .flat_map(|(code, rows)| std::iter::repeat_n(code, rows))
+        .collect();
+    let dict = Node::Dict(DictNode::new(Node::Primitive(Words::U16(&codes)), values));
+    let mut out = vec![0; codes.len()];
+    let unpacked = unpacked_by(|| dict.read_into(0, &mut out));
+    let want: Vec<u64> = (codes.iter())
+        .map(|&code| 1_000 + u64::from(code % 100))
+        .collect();
+    assert_eq!(out, want, "each row its value plus the reference");
+    assert_eq!(unpacked, 3, "one value a run");
+}
+
 #[test]
 fn dict_bounds_through_permuted_values() {
     // codes [1, 1, 3, 3, 0, 2, 2] over values [5, 1, 7, 2]

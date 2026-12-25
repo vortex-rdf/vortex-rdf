@@ -128,6 +128,56 @@ async fn set_keeps_on_reference_runs_list_their_codes() {
     }
 }
 
+/// A set keep's listing merges its codes' runs into row id order by the
+/// store's row id sort (`sort_unique_ids`, whose bitmap takes rows spread
+/// densely over the base): the first read sorts the rows it lists once, and
+/// the keep's rows, windows, chunks and count are the probe's.
+#[tokio::test]
+async fn a_listings_rows_are_merged_by_the_row_id_sort() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let quads = keep_quads();
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    for (residency, store) in &stores {
+        let all = row_list(store).await;
+        let (preds, objects) = (slot_codes(&all, 1), slot_codes(&all, 2));
+        // `index:ref-p`'s run of `p1`, kept to three objects with gaps
+        // between them: their runs list rows spread over the whole base.
+        let probe = Probe::from(CodePattern::new(None, Some(preds[1]), None, None));
+        let unkept = probe_rows(store, &probe).await;
+        let three = Keep::set([objects[0], objects[3], objects[6]]);
+        let kept = probe.keep(QuadColumn::O, three);
+        let want = admitted(&unkept, &kept.keeps);
+        let what = residency.to_string();
+        assert!(
+            !want.is_empty() && want.len() < unkept.len(),
+            "{what}: the keep narrows the run"
+        );
+        let first = assert_kept_reads(store, &kept, &want, &what).await;
+        let listed: Vec<u64> = first
+            .iter()
+            .filter_map(|event| match event {
+                Event::LocatedKeepListed(listed) => Some(*listed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(listed.len(), 1, "{what}: listed");
+        let sorted: Vec<u64> = first
+            .iter()
+            .filter_map(|event| match event {
+                Event::RidsSorted(ids) => Some(*ids as u64),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sorted, listed, "{what}: the listed rows, sorted once");
+    }
+}
+
 /// A range keep on the other reference slot of a reference run is read
 /// from that slot's index as a set is, wherever it answers (its costs
 /// forced to nothing): as the index's one slice from the range's first code
