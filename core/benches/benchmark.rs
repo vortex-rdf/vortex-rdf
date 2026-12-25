@@ -1567,6 +1567,41 @@ fn probe_keep_range_other_order_count(bencher: divan::Bencher, residency: &DictR
     });
 }
 
+/// `COUNT` of `? <link> ? ?` kept to the set of the 100 consecutive objects
+/// `o1000` to `o1099`, through `count_probe`, by copy: the predicate's
+/// 64,000-row run in `index:posg`, sorted by object, which searches the set
+/// as the range it fills (two searches, no row read) rather than testing it
+/// on each of the 1,600 rows between its ends. A bench cannot see the path
+/// it times: the core test `the_consecutive_set_bench_reads_no_row` holds
+/// that this probe reads no row.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_keep_consecutive_count(bencher: divan::Bencher, residency: &DictResidency) {
+    use vortex_rdf_core::{CodePattern, Keep};
+    let store = rt().block_on(residency.open(&hub_file(Index::ByCopy)));
+    let probe = rt().block_on(async {
+        let dict = store.dict_reader().expect("dictionary handle");
+        let mut codes = Vec::new();
+        for name in ["link", "o1000", "o1100"] {
+            let spelling = format!("<{}>", hub_iri(name).as_str());
+            codes.push(
+                dict.encode(&spelling)
+                    .await
+                    .unwrap()
+                    .expect("a hub term's code"),
+            );
+        }
+        assert_eq!(codes[2] - codes[1], 100, "100 consecutive objects' codes");
+        let probe = Probe::from(CodePattern::new(None, Some(codes[0]), None, None))
+            .keep(QuadColumn::O, Keep::set(codes[1]..codes[2]));
+        let kept = store.count_probe(&probe).await.expect("the kept rows");
+        assert_eq!(kept, 1_600, "each hub's link to each of the objects");
+        probe
+    });
+    bencher.bench(|| {
+        rt().block_on(async { black_box(store.count_probe(&probe).await.expect("count_probe")) })
+    });
+}
+
 /// `COUNT` of the view `<hub03> ? ? ?` kept to [`other_order_keep`]'s eight
 /// objects, by copy: `match_pattern`, `keep` on the object and `size`, run
 /// afresh each iteration, the keep listing the 16 rows from `index:ospg`

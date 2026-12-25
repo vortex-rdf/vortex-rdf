@@ -4,16 +4,16 @@
 //! allows, as a served view's keep does (`query/served/keep.rs`). A slot the
 //! pattern binds holds one code over the run, which the keep admits or not;
 //! the slot the run sorts, the key after its bound prefix, is searched for
-//! the keep's span, which a range, or a set of one code, fills; over a base
-//! sorted by subject, which holds a subject range's rows as one run, a
-//! reference run is cut to the positions listing those rows, and a copy
-//! index's run that would test the range moves to them where reading them
-//! costs less ([`moved_to_base`](LocatedRun::moved_to_base)); a set or range
-//! on `p` or `o` that the run neither binds nor sorts is read from its codes'
-//! own runs in that slot's own index (a range's as one slice of it where its
-//! codes would cost more) where those cost less than the test, which a window
-//! ends at its last row ([`listed`](LocatedRun::listed)), or, on a reference
-//! run, by a window from where its test has cost more
+//! the keep's span, which a range, a set of one code or a set of consecutive
+//! codes fills; over a base sorted by subject, which holds a subject range's
+//! rows as one run, a reference run is cut to the positions listing those
+//! rows, and a copy index's run that would test the range moves to them where
+//! reading them costs less ([`moved_to_base`](LocatedRun::moved_to_base));
+//! a set or range on `p` or `o` that the run neither binds nor sorts is read
+//! from its codes' own runs in that slot's own index (a range's as one slice
+//! of it where its codes would cost more) where those cost less than the
+//! test, which a window ends at its last row ([`listed`](LocatedRun::listed)),
+//! or, on a reference run, by a window from where its test has cost more
 //! ([`relisted`](LocatedRun::relisted)); any other keep is tested on the
 //! run's rows as its blocks are read, after the run's checks by row id
 //! ([`kept`](LocatedRun::kept)), where the zone maps of the table it is read
@@ -157,12 +157,12 @@ impl LocatedRun {
     /// order ([`in_column_order`]) and applied ([`applied`](Self::applied)):
     /// a keep on a bound slot leaves the run as it is or no row, by the
     /// bound code alone; one the run searches narrows it to the keep's span
-    /// by binary search ([`searched`](Self::searched)), which applies a
-    /// range, or a set of one code, whole on the slot it sorts, and a
-    /// subject range on a reference run over a base sorted by subject. A
-    /// copy index's run that would test a subject range moves to the quad
-    /// table's rows of it instead, where reading them costs less, and its
-    /// keeps apply again there ([`moved_to_base`](Self::moved_to_base)).
+    /// by binary search ([`searched`](Self::searched)), which applies a range,
+    /// a set of one code or a set of consecutive codes whole on the slot it
+    /// sorts, and a subject range on a reference run over a base sorted by
+    /// subject. A copy index's run that would test a subject range moves to
+    /// the quad table's rows of it instead, where reading them costs less, and
+    /// its keeps apply again there ([`moved_to_base`](Self::moved_to_base)).
     /// It then declines, for the general match, a run left with a keep that
     /// match looks up for less (a copy index's run with checks, its first,
     /// a set of subjects there weighed again once its statistics are read:

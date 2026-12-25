@@ -1047,10 +1047,10 @@ async fn a_set_with_repeats_projects_its_listing_as_without_them() {
     }
 }
 
-/// The other-order benches' store (`hub_file` in `benches/benchmark.rs`):
-/// 16 hubs, each linking and tagging the same 4,000 objects, 128,000 quads,
-/// a hub's 8,000 rows in the base sorted by predicate, then object.
-fn bench_hub_quads() -> Vec<Quad> {
+/// The hub benches' store (`hub_file` in `benches/benchmark.rs`): 16 hubs,
+/// each linking and tagging the same 4,000 objects, 128,000 quads, a hub's
+/// 8,000 rows in the base sorted by predicate, then object.
+pub(super) fn bench_hub_quads() -> Vec<Quad> {
     let mut quads = Vec::with_capacity(128_000);
     for h in 0..16 {
         for predicate in ["hubs/link", "hubs/tag"] {

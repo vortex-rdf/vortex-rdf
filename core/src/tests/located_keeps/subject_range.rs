@@ -446,6 +446,47 @@ async fn a_cut_reference_runs_set_lists_only_the_ranges_rows() {
     }
 }
 
+/// By reference, a set of consecutive codes on the run's other reference
+/// slot lists, within the subject range the run is cut to, each code's run
+/// cut to the range's quad-table rows by two searches, as any set's: `big`'s
+/// run cut to the 6,000 rows of 1,500 subjects and kept to `"v0"`, `"v1"`
+/// and `"v2"` lists 4,650 rows, `rare`'s 150 of `"v1"` among them, where
+/// the slice of the codes' runs reads 6,200 and drops those outside the
+/// range. Forced to weigh a code searched and a row listed at a row of the
+/// test each, the cut runs pay (3 + 4,650 rows below 6,000), the slice does
+/// not (2 + 6,200). The rows and their count are brute force's, in every
+/// residency.
+#[tokio::test]
+async fn a_cut_reference_runs_consecutive_set_lists_each_codes_cut_run() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+    if !locate_enabled() {
+        return;
+    }
+    let _rates = ForcedListingTestRows::set((1, 1));
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let mut objects = Vec::new();
+        for k in 0..4 {
+            objects.push(code_of(store, &format!("\"v{k}\"")).await);
+        }
+        assert_eq!(objects[3] - objects[0], 3, "{residency}: consecutive");
+        let [(_, big), _] = big_patterns(store).await;
+        let keeps = [
+            (QuadColumn::S, subjects(store, 0, 1_500).await),
+            (QuadColumn::O, Keep::set(objects[..3].iter().copied())),
+        ];
+        let want = brute(store, big, &keeps).await;
+        assert_eq!(want.len(), 4_500, "{residency}: three rows a subject");
+        let probe = kept(big, &keeps);
+        let rec = Recorder::start();
+        let count = store.count_probe(&probe).await.unwrap();
+        assert_eq!(count, want.len(), "{residency}: count");
+        let listed = rec.count(&Event::LocatedKeepListed(4_650));
+        assert_eq!(listed, 1, "{residency}: each code's cut run listed");
+        assert_eq!(probe_rows(store, &probe).await, want, "{residency}: rows");
+    }
+}
+
 /// Under either index family, in every residency, every pattern of
 /// [`patterns`] kept to a subject range beside another keep answers brute
 /// force's rows and count, and each of its windows is its rows from the

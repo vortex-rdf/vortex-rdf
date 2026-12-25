@@ -2,8 +2,9 @@
 //! slot's own index, the rows they hold checked in place and merged by row
 //! id: a set's codes each searched once, a range as its codes, each searched
 //! as a set's is, or as the index's one slice from its first code up to its
-//! end, found by two searches. A located run's keep and a view's alike list
-//! through it.
+//! end, found by two searches. A set of consecutive codes is listed as the
+//! range it fills ([`Keep::as_searched`]). A located run's keep and a view's
+//! alike list through it.
 
 use std::ops::Range;
 
@@ -80,9 +81,10 @@ enum Listed {
 }
 
 impl Listed {
-    /// A set's codes, or a range's.
+    /// A set's codes, or a range's, a set of consecutive codes listed as the
+    /// range it fills ([`Keep::as_searched`]).
     fn of(keep: &Keep) -> Self {
-        match keep {
+        match &*keep.as_searched() {
             Keep::Set(codes) => Self::Set(codes.clone()),
             Keep::Range(lo, hi) => Self::Codes(*lo..*hi),
         }
@@ -155,15 +157,19 @@ impl Listing {
     /// reference index alone, checking no pin, within `span`'s quad-table
     /// rows: a reference run's keep, on its other reference slot, which the
     /// run checks by id, within the rows a subject range cut the run to. A
-    /// range of more than two codes is listed as its slice. `None` for a
-    /// slot with no reference index, or a base without one.
+    /// range of more than two codes is listed as its slice, and so is a set
+    /// of as many consecutive codes on an uncut run; within a span, each of
+    /// such a set's codes' runs is cut to it by binary search, as any set's
+    /// ([`reference_searches`](Self::reference_searches)). `None` for a slot
+    /// with no reference index, or a base without one.
     pub(super) fn by_reference(
         tables: &Tables<'_>,
         slot: usize,
         keep: &Keep,
         span: Option<Range<u64>>,
     ) -> Option<Self> {
-        Some(Self::reference(tables, slot, keep, span)?.sliced(|_| false))
+        let set = matches!(keep, Keep::Set(_));
+        Some(Self::reference(tables, slot, keep, span)?.sliced(|_| set))
     }
 
     /// The listing of `keep` on `slot` from the slot's reference index,
@@ -231,11 +237,24 @@ impl Listing {
     /// The fewest codes a listing of `keep` searches its index for, which
     /// a caller weighs before building it: a set's codes, and a range's up
     /// to two, its slice's, where a listing narrowing each code's run may
-    /// search them all.
+    /// search them all; a set of consecutive codes counts as the range it
+    /// fills ([`Listed::of`]).
     pub(super) fn least_searches(keep: &Keep) -> usize {
-        match keep {
+        match &*keep.as_searched() {
             Keep::Set(codes) => codes.len(),
             Keep::Range(lo, hi) => range_codes(&(*lo..*hi)).min(2),
+        }
+    }
+
+    /// The codes a reference run's listing of `keep` searches its index for
+    /// ([`by_reference`](Self::by_reference)), `cut` for a run a subject
+    /// range cut: there a set's codes, consecutive or not, elsewhere the
+    /// fewest any listing of it searches
+    /// ([`least_searches`](Self::least_searches)).
+    pub(super) fn reference_searches(keep: &Keep, cut: bool) -> usize {
+        match keep {
+            Keep::Set(codes) if cut => codes.len(),
+            _ => Self::least_searches(keep),
         }
     }
 
