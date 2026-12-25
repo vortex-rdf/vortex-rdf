@@ -105,8 +105,8 @@ impl VortexRdfStore {
     /// keep's plans them all as `keep_many` does, over the rows beneath
     /// them, whether or not a read ran them: a subject set kept after the
     /// view's waiting keeps is located in the base, in base order, as when
-    /// kept first (by reference and with no index, a subject set is located
-    /// or searched beneath waiting keeps, and nothing is planned again).
+    /// kept first (on any other view, a subject set is located or searched
+    /// beneath waiting keeps, and nothing is planned again).
     /// Where a read ran them, the keep narrows their run instead wherever
     /// planning again would only pass the rows beneath them: where every
     /// keep would wait again as a pass, the same rows in the same order, and
@@ -231,9 +231,10 @@ impl VortexRdfStore {
         // On a served view, a keep `keep_many` runs before one waiting plans
         // them all as `keep_many` does, over the rows beneath them, whether
         // or not a read ran them: there a subject set is located only as the
-        // view's first keep. By reference and with no index, it is located
-        // or searched beneath waiting keeps, so planning again would build
-        // the view this keep builds. Where a read ran them, this keep narrows
+        // view's first keep. On any other view (by reference, with no index
+        // or of a pattern no copy serves), it is located or searched beneath
+        // waiting keeps, so planning again would build the view this keep
+        // builds. Where a read ran them, this keep narrows
         // their run instead wherever planning again would only pass the rows
         // beneath them, every one tested again for the run's fewer: a keep
         // of a column no probe of the view in memory reads, kept now, or

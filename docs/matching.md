@@ -1155,7 +1155,7 @@ longer list for each of the shorter's instead of merging the two.
 
 | | `InMemoryServePlan` | `FileServePlan` |
 |---|---|---|
-| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L488) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file/scan.rs#L98)); unlocated: the pushed-down projected+filtered scan of the index child, or of the keys' located run filtered on the residual terms alone |
+| Acquisition | slice the component's `[start, end)` run, or point-read it through cached probes when ≤ 1,024 rows | a located run: [`component_point_rows`](../core/src/store/scan/file_reads.rs#L490) point reads when ≤ 1,024 rows, else a projected scan of exactly its row range, split by row count across the workers ([`FileServePlan::read`](../core/src/store/indexes/serve/file/scan.rs#L98)); unlocated: the pushed-down projected+filtered scan of the index child, or of the keys' located run filtered on the residual terms alone |
 | Constraints | implicit in the run's bounds (lead ± second key) | explicit `p`/`o`/`g` term equalities, bound lazily on first read |
 | Dropped at match time when | anything else narrowed the view (including a bound graph a residual scan compares; one checked inside the run keeps it, over the run's rows of the graph) | an earlier filter/selection exists, or a subject range applies |
 | Kept by | a window, keep, partition or chained match of the served view, narrowed, but a set of subjects located in the base, which drops it ([§6.4](#64-keeping-or-dropping-the-serve-plan)) | the same, its residual filter resolved |
@@ -1695,9 +1695,10 @@ called, in the same order: base order, or a served view's index's order.
 But on a served view a keep of a column `keep_many` runs before a waiting
 keep's plans them all as `keep_many` does, over the rows beneath them,
 whether or not a read ran them: its subject set kept after keeps waiting on
-it is located in the base, in base order, as when kept first (by reference
-and with no index, a subject set is located or searched beneath waiting
-keeps, so nothing is planned again). Keeps called one at
+it is located in the base, in base order, as when kept first (on any other
+view, by reference, with no index or of a pattern no copy serves, a subject
+set is located or searched beneath waiting keeps, so nothing is planned
+again). Keeps called one at
 a time so read alike in any order but behind a keep that ran when called,
 which is not planned again: a few objects searched in the run, then
 subjects, pass the subjects over the rows the search left, in the index's
@@ -1714,7 +1715,7 @@ waiting before it. `keep_many` runs its
 keeps in column order, the subject's first, then the predicate's, the
 object's and the graph's (one column's in the order given), whatever order
 it is given them in
-([`in_column_order`](../core/src/store/query/keep/mod.rs#L580)): a subject
+([`in_column_order`](../core/src/store/query/keep/mod.rs#L581)): a subject
 set it is given is kept before any keep that waits, located in the base as
 it is when kept first, and every order of a list keeping each column once
 reads alike (two keeps of one column keep the same rows in either order). A
