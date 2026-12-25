@@ -89,6 +89,10 @@ pub(crate) enum Event {
     CachedWindowsRead(usize),
     /// A pattern term resolved to its code by the match prelude.
     TermResolved,
+    /// A pattern's terms looked up for their codes
+    /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern)),
+    /// in either dictionary residency.
+    PatternPrepared,
 
     // ── Matching ─────────────────────────────────────────────────────────
     /// An in-memory index component's `rid` column decoded, this many rows.

@@ -136,6 +136,47 @@ async fn a_by_reference_views_subject_range_window_walks_to_its_last_row() {
     }
 }
 
+/// By reference, `big`'s view kept to 50 subjects, and apart to a set of
+/// two located in the base: the range's count, rows and a window, and the
+/// set's location, pin the codes the view's match resolved, no term of
+/// its pattern looked up in the dictionary again, and keep brute force's
+/// rows, in every residency.
+#[tokio::test]
+async fn a_by_reference_views_waiting_keeps_look_no_term_up_again() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let [(name, pattern), _] = big_patterns(store).await;
+        let what = format!("{residency}: {name}");
+        let view = pattern_view(store, name).await;
+        let range = subjects(store, 100, 150).await;
+        let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        want.sort_unstable();
+        let s7 = code_of(store, "<http://example.org/s0007>").await;
+        let s9 = code_of(store, "<http://example.org/s0009>").await;
+        let set = Keep::set([s7, s9]);
+        let mut want_set = brute(store, pattern, &[(QuadColumn::S, set.clone())]).await;
+        want_set.sort_unstable();
+        let rec = Recorder::start();
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+        assert_eq!(row_list(&kept).await, want, "{what}: rows");
+        let window = kept.window(5, 20).await.unwrap();
+        assert_eq!(row_list(&window).await, want[5..25], "{what}: window");
+        let located = view.keep(QuadColumn::S, &set).await.unwrap();
+        assert_eq!(row_list(&located).await, want_set, "{what}: the set's rows");
+        let located = rec.count_where(|e| matches!(e, Event::SubjectsLocated(_)));
+        assert_eq!(located, 1, "{what}: the set located in the base");
+        assert_eq!(
+            rec.count(&Event::PatternPrepared),
+            0,
+            "{what}: no term looked up again"
+        );
+    }
+}
+
 /// By reference, a range of 300 subjects beside a set of two objects on
 /// `big`'s view, called in either order: a read of every row cuts the run
 /// to the range's 1,200 rows and tests the set at those rows alone, where a

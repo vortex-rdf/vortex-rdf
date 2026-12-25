@@ -34,7 +34,7 @@ use crate::store::layouts::OwnedQuadPattern;
 use crate::store::query::located::{PatternRows, every_row_tested, locate_enabled};
 #[cfg(feature = "file-io")]
 use crate::store::query::planner::{Question, decide};
-use crate::store::view::selection::ViewSelection;
+use crate::store::view::selection::{NamedRun, ViewSelection};
 
 impl VortexRdfStore {
     /// The pattern this view's pending ids are the matches of, where its
@@ -51,6 +51,13 @@ impl VortexRdfStore {
     /// keeps pass ([`located_pattern_rows`](Self::located_pattern_rows)).
     /// `None` for any other view. Decided without a read.
     pub(in crate::store::query) fn run_pattern(&self) -> Option<&OwnedQuadPattern> {
+        self.run_named().map(|named| &named.pattern)
+    }
+
+    /// The named run of [`run_pattern`](Self::run_pattern): its pattern
+    /// beside the codes its match resolved for the roles it binds, which
+    /// the reads of the view's keeps pin. `None` where `run_pattern` is.
+    fn run_named(&self) -> Option<&NamedRun> {
         if !locate_enabled() || !self.is_code_view() || self.quads.served_component().is_some() {
             return None;
         }
@@ -61,8 +68,12 @@ impl VortexRdfStore {
         else {
             return None;
         };
-        let pattern = &named.pattern;
-        pattern.as_pattern().subject.is_none().then_some(pattern)
+        named
+            .pattern
+            .as_pattern()
+            .subject
+            .is_none()
+            .then_some(named)
     }
 
     /// Whether this file view's rows, counted without a read (a
@@ -119,7 +130,7 @@ impl VortexRdfStore {
         pending: &PendingKeeps,
         reach: usize,
     ) -> Result<Option<Self>> {
-        let Some(pattern) = self.run_pattern() else {
+        let Some(named) = self.run_named() else {
             return Ok(None);
         };
         if pending.run_declined() {
@@ -129,7 +140,7 @@ impl VortexRdfStore {
         // row, or any read of a small file run whose ids are read, passes
         // over the ids, its codes and run never looked up.
         let mut bound = [false; 4];
-        for term in pattern.as_pattern().bound_roles() {
+        for term in named.pattern.as_pattern().bound_roles() {
             bound[term.role().index()] = true;
         }
         if every_row_tested(bound, &pending.passes(), self.quads.subject_sorted())
@@ -137,7 +148,7 @@ impl VortexRdfStore {
         {
             return Ok(None);
         }
-        let Some(pins) = self.pattern_pins(pattern.as_pattern()).await? else {
+        let Some(pins) = self.named_pins(named) else {
             pending.decline_run();
             return Ok(None);
         };
