@@ -9,6 +9,7 @@ use super::statistics::Statistics;
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::StoreTable;
+use crate::store::probes::filled;
 use crate::store::schema::{GRAPH_SLOT, QuadColumn, TermCode};
 use std::ops::Range;
 use vortex_buffer::Buffer;
@@ -483,7 +484,7 @@ impl LocatedRun {
     pub(super) async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
         let read = &self.table.columns()[slot];
         Ok(match (self.codes[slot], rows) {
-            (Some(code), _) => vortex_buffer::BufferMut::full(code, rows.len() as usize).freeze(),
+            (Some(code), _) => Buffer::from(filled(code, rows.len() as usize)),
             (None, Rows::Run(run)) => read.read(run.clone()).await?,
             (None, Rows::Ids(ids)) => read.take(ids).await?,
         })

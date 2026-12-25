@@ -856,7 +856,7 @@ store's *compressed-resident* form (through
   match fast paths probe the compressed source while the code-column payload
   path decodes the canonical primitive once into the wrapper's cache;
 - the encoded-search probes over every column are resolved up front
-  ([`StructProbes::warm`](../core/src/store/probes.rs#L35)), so no query pays the
+  ([`StructProbes::warm`](../core/src/store/probes.rs#L36)), so no query pays the
   encoding-tree walk;
 - the smallest and largest code of each 8,192-row zone of every code column
   is taken in the pass that picks the column's encoding, which reads every
