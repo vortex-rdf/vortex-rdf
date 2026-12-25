@@ -183,6 +183,53 @@ async fn a_by_reference_views_cut_run_tests_its_other_keeps_at_the_slice() {
     }
 }
 
+/// By reference, a range of 300 subjects beside a set of `g1` on `big`'s
+/// view, called in either order: a read of every row cuts the run to the
+/// range's 1,200 positions and tests the graph there alone, reading its
+/// column at no more of the run's rows, none of the run's ids read. The
+/// rows, in base order, are brute force's, in every residency.
+#[tokio::test]
+async fn a_by_reference_views_cut_run_tests_a_graph_set_at_the_slice() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let g1 = code_of(store, "<http://example.org/g1>").await;
+        let range = (QuadColumn::S, subjects(store, 100, 400).await);
+        let graphs = (QuadColumn::G, Keep::set([g1]));
+        for keeps in [
+            vec![range.clone(), graphs.clone()],
+            vec![graphs, range.clone()],
+        ] {
+            let what = format!("{residency}: ?p?? kept to {keeps:?}");
+            let view = pattern_view(store, "?p??").await;
+            let pattern = named_pattern(store, "?p??").await;
+            let mut want = brute(store, pattern, &keeps).await;
+            want.sort_unstable();
+            let rec = Recorder::start();
+            let kept = keep_each(&view, &keeps).await;
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            assert!(read_through_the_run(&rec), "{what}: read through the run");
+            let tested_at: Vec<u64> = rec
+                .events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::LocatedKeepTested(positions) => Some(positions),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tested_at, [1_200], "{what}: the graph tested at the slice");
+            let read = rec.rows(|e| match e {
+                Event::LocatedKeepRead(rows) => Some(*rows as usize),
+                _ => None,
+            });
+            assert!(read <= 1_200, "{what}: the graph read at {read} rows");
+            assert_eq!(ids_read(&rec), 0, "{what}: no id read");
+        }
+    }
+}
+
 /// By reference, in every residency, each view of [`patterns`] kept to each
 /// of [`range_cases`], and to two ranges beside a set or range on another
 /// column, or a set or second range of subjects, called in either order,
@@ -263,6 +310,18 @@ fn picks(rec: &Recorder, question: &str) -> Vec<Pick> {
         .collect()
 }
 
+/// Each pick of `question` `rec` saw, in order, as many times as it was
+/// asked ([`picks`] names each pick once).
+fn asked(rec: &Recorder, question: &str) -> Vec<Pick> {
+    rec.picked(|e| match e {
+        Event::Planned {
+            question: asked,
+            pick,
+        } if asked.kind() == question => Some(*pick),
+        _ => None,
+    })
+}
+
 /// The served moves `rec` saw read rows: each `ServedRangeMoved`.
 fn moves_read(rec: &Recorder) -> Vec<usize> {
     rec.events()
@@ -322,6 +381,62 @@ async fn a_served_views_subject_range_moves_to_the_base() {
             assert!(!moves_read(&rec).is_empty(), "{what}: the moved rows read");
             assert_eq!(served_passes(&rec), 0, "{what}: no pass");
             assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects, whose run moves to
+/// the quad table's rows of the range: each read that runs the waiting
+/// lookup asks the move again (`RunToBase`) and moves. Each window of the
+/// kept view asks once, as each runs it only to its last row; the reads of
+/// every row ask once, as they share the view's run, which a later window
+/// cuts, asking nothing.
+#[tokio::test]
+async fn a_moved_views_reads_each_ask_the_move_again() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let rec = Recorder::start();
+            for offset in [0, 5, 40] {
+                let window = kept.window(offset, 10).await.unwrap();
+                let rows = &want[offset..(offset + 10).min(want.len())];
+                assert_eq!(row_list(&window).await, rows, "{what}: window at {offset}");
+            }
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup; 3],
+                "{what}: each window asks"
+            );
+            assert_eq!(served_passes(&rec), 0, "{what}: no pass");
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup],
+                "{what}: the reads of every row ask once"
+            );
+            let rec = Recorder::start();
+            let window = kept.window(5, 10).await.unwrap();
+            assert_eq!(
+                row_list(&window).await,
+                want[5..15],
+                "{what}: window of the run"
+            );
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [],
+                "{what}: the run's window asks nothing"
+            );
         }
     }
 }
