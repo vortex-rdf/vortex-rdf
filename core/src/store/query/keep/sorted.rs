@@ -67,16 +67,18 @@ impl SortedColumn<'_> {
     }
 
     /// The rows of `window`, which the column sorts, whose code `keep`
-    /// admits, as ascending disjoint runs: a range's from the lower bound of
-    /// its first code to that of its end, a set's one search per code, each
-    /// after the run of the code before it (none for a code `window` lacks),
-    /// until the runs hold `reach` rows (`usize::MAX`: every code's), so
-    /// they are the first rows it admits, runs that abut joined, so a
-    /// selection they narrow stays a range where it can. A window that is
-    /// the whole column, sorted throughout, is searched by its encoding
-    /// ([`bounds`](Self::bounds)), whatever its length; a narrower one by a
-    /// bounded search, which reads the column at each of its steps
-    /// ([`bounds_in`](Self::bounds_in)). `None` declines as either does.
+    /// admits, as ascending disjoint runs: a range's, and a set of
+    /// consecutive codes' ([`Keep::as_searched`]), from the lower bound of
+    /// its first code to that of its end; any other set's one search per
+    /// code, each after the run of the code before it (none for a code
+    /// `window` lacks), until the runs hold `reach` rows (`usize::MAX`:
+    /// every code's), so they are the first rows it admits, runs that abut
+    /// joined, so a selection they narrow stays a range where it can. A
+    /// window that is the whole column, sorted throughout, is searched by
+    /// its encoding ([`bounds`](Self::bounds)), whatever its length; a
+    /// narrower one by a bounded search, which reads the column at each of
+    /// its steps ([`bounds_in`](Self::bounds_in)). `None` declines as either
+    /// does.
     pub(in crate::store::query) async fn runs(
         &self,
         window: Range<u64>,
@@ -86,7 +88,7 @@ impl SortedColumn<'_> {
         let whole = window == (0..self.len());
         observe!(when whole, WholeColumnSearched);
         let mut runs = Vec::new();
-        match keep {
+        match &*keep.as_searched() {
             Keep::Range(lo, hi) => {
                 let Some(from) = self.search(whole, window.clone(), *lo).await? else {
                     return Ok(None);

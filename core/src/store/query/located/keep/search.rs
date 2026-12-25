@@ -21,9 +21,10 @@ use crate::store::schema::{QuadColumn, TermCode};
 /// ([`searched`](LocatedRun::searched)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Search {
-    /// The run narrowed to exactly the rows the keep admits: a range's, or
-    /// a set of one code's, on the slot it sorts; a subject range's, on a
-    /// reference run cut to them.
+    /// The run narrowed to exactly the rows the keep admits: a range's, a
+    /// set of one code's, or a set of consecutive codes' (the range it
+    /// fills, [`Keep::as_searched`]), on the slot it sorts; a subject
+    /// range's, on a reference run cut to them.
     Applied,
     /// The run narrowed to a set's span, the set left to test on it; its end
     /// codes hold `end_rows` rows at the fewer.
@@ -37,12 +38,12 @@ impl LocatedRun {
     /// How searching the run applies `keep` on `slot` ([`Search`]): on the
     /// slot a sorted run sorts, the run is narrowed to the keep's span, from
     /// the first row holding its first code to the last holding its last
-    /// ([`span`](Self::span)), which holds exactly the rows a range, or a
-    /// set of one code, admits, and a wider set is left to test on it; a
-    /// reference run over a base sorted by subject is cut to a subject
-    /// range's rows ([`cut`](Self::cut)), which applies it whole. Any other
-    /// keep, or one whose search a chunk declines, is left to test on the
-    /// run as it is.
+    /// ([`span`](Self::span)), which holds exactly the rows a range, a set
+    /// of one code, or a set of consecutive codes ([`Keep::as_searched`])
+    /// admits, and any other set is left to test on it; a reference run over
+    /// a base sorted by subject is cut to a subject range's rows
+    /// ([`cut`](Self::cut)), which applies it whole. Any other keep, or one
+    /// whose search a chunk declines, is left to test on the run as it is.
     pub(super) async fn searched(
         &mut self,
         store: &VortexRdfStore,
@@ -60,7 +61,7 @@ impl LocatedRun {
         };
         observe!(LocatedKeepSearched);
         self.narrow(span);
-        Ok(match keep {
+        Ok(match &*keep.as_searched() {
             Keep::Set(codes) if codes.len() != 1 => Search::Spanned { end_rows },
             Keep::Set(..) | Keep::Range(..) => Search::Applied,
         })

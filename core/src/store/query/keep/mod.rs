@@ -107,9 +107,10 @@ impl VortexRdfStore {
     /// On a served view a subject set kept behind a waiting keep waits too,
     /// rather than being located in the base, and in memory a keep on a
     /// column no probe of the serving component reads runs when called, the
-    /// keeps waiting before it with it. A set of at least 128 codes kept of
-    /// a served view's whole run, with no keep waiting before it, that the
-    /// binary search below answers behind no column pinned past a free one,
+    /// keeps waiting before it with it. A set of at least 128 codes kept
+    /// of a served view's whole run, with no keep waiting before it, that
+    /// the binary search below answers (but for consecutive codes, searched
+    /// as the range they fill) behind no column pinned past a free one,
     /// or the location in the base behind no column pinned past the base's
     /// prefix, waits too: a window or capped count stops its lookups once
     /// they have found the rows it reaches, the kept rows' first, any other
@@ -134,27 +135,28 @@ impl VortexRdfStore {
     /// the subject column of a store sorted by it is located: the rows it
     /// admits are runs of that column, found in the mapped leaf metadata and
     /// intersected with the view's rows, so nothing is read and a pending
-    /// filter stays pending (a set of more codes than the view's rows pay
-    /// for streams instead). In memory and on file alike, a keep on `p`
-    /// or `o` that neither a search nor a location answers is listed from
-    /// that slot's own index (`query/keep/listed.rs`) where its codes and the
-    /// rows they list between them cost less than the pass: each run it lists
-    /// cut to the view's first to last row, the runs merged by row id and
-    /// intersected with the view's rows, a pending compare or filter left
+    /// filter stays pending (a set of more codes than the view's rows pay for,
+    /// not consecutive, streams instead). In memory and on file alike, a keep
+    /// on `p` or `o` that neither a search nor a location answers is listed
+    /// from that slot's own index (`query/keep/listed.rs`) where its codes and
+    /// the rows they list between them cost less than the pass: each run it
+    /// lists cut to the view's first to last row, the runs merged by row id
+    /// and intersected with the view's rows, a pending compare or filter left
     /// pending over them. Any other keep on file is one pass over the splits
     /// the view's rows touch: each evaluates the view's pending filter, reads
-    /// the column at the rows it left and tests them (a range by Vortex's
-    /// `between` kernel, a set against the decoded codes), never as a scan
-    /// expression. A view a by-copy index serves is kept in its index's order
-    /// and stays served, the kept rows read off the index: a keep on a column
+    /// the column at the rows it left and tests them (a range, or a set
+    /// of consecutive codes, by Vortex's `between` kernel, any other set
+    /// against the decoded codes), never as a scan expression. A view
+    /// a by-copy index serves is kept in its index's order and stays
+    /// served, the kept rows read off the index: a keep on a column
     /// the view's terms pin is answered by its code; one on the column the
     /// view's run is sorted by (the object of `?p??`, the subject of `?po?`
-    /// and `??o?`) by binary search of the run, a range or a set small
-    /// against the view; any other keep tests the view's rows in the index's
-    /// order (on file an unlocated run's rows are found by row index first,
-    /// a window's or capped count's pass finding them only as far as it
-    /// reaches). A small subject set of a whole `?p??` or `?p?g` view, whose
-    /// run sorts the subject behind the object, is located in the
+    /// and `??o?`) by binary search of the run, a range, a set of consecutive
+    /// codes or a set small against the view; any other keep tests the view's
+    /// rows in the index's order (on file an unlocated run's rows are found
+    /// by row index first, a window's or capped count's pass finding them only
+    /// as far as it reaches). A small subject set of a whole `?p??` or `?p?g`
+    /// view, whose run sorts the subject behind the object, is located in the
     /// subject-sorted base instead, and kept as a view on the base, read in
     /// base order: finding its rows in the index would cost a search a row.
     /// A window, partition, keep or chained match of such a view tests its

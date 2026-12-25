@@ -148,9 +148,9 @@ pub(super) fn copy_gap_declines(codes: usize, found: u64, view_rows: u64, rows: 
 /// at [`BASE_ROW_TEST_ROWS`] rows of a located run's test each and
 /// [`MOVED_RUN_FIXED_ROWS`] more, costs less than the run's test of its
 /// `rows` rows. A keep the run searched that the moved rows test instead
-/// (a range, or a set of one code, on the slot the run sorts) is not
-/// counted: its test adds about a row of the run's test to each row moved,
-/// so a move costs at most about 7/6 of staying.
+/// (a range, a set of one code or a set of consecutive codes, on the slot the
+/// run sorts) is not counted: its test adds about a row of the run's test to
+/// each row moved, so a move costs at most about 7/6 of staying.
 pub(super) fn moves_to_base(base_rows: u64, rows: u64) -> bool {
     base_rows
         .saturating_mul(BASE_ROW_TEST_ROWS)
