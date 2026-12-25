@@ -305,7 +305,7 @@ impl VortexRdfStore {
                 .located_subjects(&pins, codes.as_slice(), rows.len(), reach)
                 .await?;
             match located {
-                Located::Rows(rows) => return Ok(Some((self.located_view(rows), false))),
+                Located::Rows(found) => return Ok(Some((self.located_view(found), false))),
                 // How many subjects it located depends on the reach; the
                 // pass's rows, read off the base, keep base order for all.
                 Located::GaveUp => {

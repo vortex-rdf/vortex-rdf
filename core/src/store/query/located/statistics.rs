@@ -139,8 +139,10 @@ impl StatisticsSource {
 /// (unless weighing a set of subjects asked them, `located/keep/decline.rs`),
 /// or at once when the run is longer than [`gap_rows`] and its zones may
 /// decide every check (each one positional), as whether it answers depends on
-/// what they decide. A shorter run reads its few rows faster than they answer
-/// (a join's one-row probe: 1 against 45 µs). A run answers with no check,
+/// what they decide. A shorter run answers whatever they decide, and only
+/// one of at least [`STATISTICS_ROWS`] asks them at all ([`arm`]), as a
+/// shorter one reads its few rows faster than they answer (a join's one-row
+/// probe: 1 against 45 µs). A run answers with no check,
 /// its checks decided by zones, or within [`gap_rows`]; a longer one, still
 /// checked row by row (a check by row id among its checks), declines
 /// (`None`), as without zones.
@@ -406,7 +408,10 @@ pub(super) fn gap_rows() -> u64 {
 /// slots past it that the statistics do not decide, or a reference run with
 /// other slots bound) up to which it answers; a longer one declines, for the
 /// caller's other paths, as a window of it checks every row to count them.
-/// A run the zone maps decide is not capped.
+/// A run whose checks all read its own table's columns is not capped where
+/// their zone maps class its rows; one checking a slot at the quad table's
+/// rows by row id is, even where the quad table's zones class its graph
+/// there.
 pub(super) const GAP_ROWS: u64 = 1 << 23;
 
 /// The fewest rows of a gap run for it to ask its base's statistics before

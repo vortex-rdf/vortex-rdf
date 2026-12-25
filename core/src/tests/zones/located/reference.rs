@@ -1,5 +1,6 @@
 //! By-reference runs (`index:ref-p`, `index:ref-o`) checked against a bound
-//! graph on the child's own `g` column, zone by zone.
+//! graph zone by zone: on the child's own `g` column, or by row id at the
+//! quad table's rows where the child is written without `g`.
 use super::*;
 
 /// A by-reference run checked against the graph alone is decided zone by

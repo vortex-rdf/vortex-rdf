@@ -151,9 +151,13 @@ and the nearest row the lower search found past the needle: a few rows when
 the needle's rows are few. A bit-packed node's `bounds`, and a frame of
 reference's over one (the needle less the reference), search the same way. A
 dictionary whose codes are runs is searched by its runs' values, each read
-through the dictionary; one whose codes are chunked, as a column read into
-memory from a file of several chunks holds them, first picks the chunks
-holding the bounds by their last values, as a chunked node does.
+through the dictionary, for one bound or both; one whose codes are chunked, as
+a column read into memory from a file of several chunks holds them, first
+picks the chunks holding the bounds by their last values, as a chunked node
+does. A chunked node's `bounds` searches one chunk holding both bounds by that
+chunk's own `bounds`; a value whose rows run on into later chunks takes its
+lower bound from its first chunk and its upper bound from its last, and a
+needle past every value searches no chunk.
 
 ## The `layout` feature
 
@@ -182,8 +186,8 @@ A column the writer dictionary-encoded at the layout level (a `vortex.dict`
 node — a values leaf beside a codes subtree, possibly one of a chunked run of
 such dictionaries) is probed through its codes leaves: each is composed with
 the dictionary's values, fetched once and shared, into a dictionary array the
-probe resolves like any other. Because the probe's dictionary node bisects the
-decoded values, the order the writer assigned codes in never matters.
+probe resolves like any other. Because the probe's dictionary node searches the
+values its codes name, the order the writer assigned codes in never matters.
 
 The walk and the fetch beneath `ColumnChunks` serve columns of any dtype:
 `flat_leaves` lists the flat leaves holding a column's rows (a `FlatLeaf` is

@@ -50,7 +50,9 @@ use crate::zone_stats::zone_set::ZoneSet;
 /// it found where that costs less than checking the run, else the run whole
 /// ([`Served::rows_in`]).
 pub(in crate::store::query) enum LookupRows {
+    /// The rows the view covers, found.
     Found(ServedSpan),
+    /// The run whose graph check or location is pending, none of it read.
     Pending(Range<u64>),
 }
 

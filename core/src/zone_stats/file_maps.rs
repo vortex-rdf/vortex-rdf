@@ -2,9 +2,11 @@
 //! ([`StoreTable`]) and `(s, p, o, g)` code slot, and one per other column
 //! of the quad table (a string layout's terms, the typed object's kind),
 //! each read on first use and kept with the file. Located runs check their
-//! rows against the code maps, and a filter of equalities takes the quad
-//! table's zones where every row holds every value from them
-//! ([`ZoneMaps::quad_check`]).
+//! rows against the code maps, as a reference index's run checks its graph
+//! against its child's; a keep's pass tests only the rows of the zones its
+//! column's map leaves undecided (the quad table's, or a served view's
+//! index child's); and a filter of equalities takes the quad table's zones
+//! where every row holds every value from them ([`ZoneMaps::quad_check`]).
 
 use std::sync::Arc;
 
