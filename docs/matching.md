@@ -1376,10 +1376,14 @@ reads them as a probe reads its located run
 quad table's chunk probes, a block at a time, only the columns asked, each
 block cut from the run's positions unread, since no position needs a check.
 On file it reads on the polling task, with no split scan spawned and no row
-struct built to read the codes back out of; in memory it reads a base whose
-columns stay encoded (read off a file or adopted from bytes), the shared
-cache's primitives still sliced zero-copy. The quad reads and `row_chunks`,
-which decode terms or hand out rows, read such a view as the table has it.
+struct built to read the codes back out of, and yields to the runtime every
+65,536 rows a column's read decodes, as every located read of a long run
+does, so a cancel raced with it lands mid-read
+([`column_reads.rs`](../core/src/store/scan/column_reads.rs)); in memory it
+reads a base whose columns stay encoded (read off a file or adopted from
+bytes), the shared cache's primitives still sliced zero-copy. The quad reads
+and `row_chunks`, which decode terms or hand out rows, read such a view as
+the table has it.
 
 `LazyRowIds` caches into a shared `OnceLock`, so the first consumer that needs
 the ids pays for them once and every clone of the view reads them back for free.

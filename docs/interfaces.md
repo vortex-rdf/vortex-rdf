@@ -98,9 +98,10 @@ JS's `match()` as terms, a chunk decoded at a time. A Python `match_codes`
 or Java `matchCodes` call given a cancel token returns its result when its
 gather completes before the cancel is observed, and raises `Cancelled`
 (Java: `CancellationException`) when the token is cancelled before the
-call or while the call waits for data; both bindings race their tokens, and
-run their batches of probes, through core's `blocking` module (the
-`blocking` feature).
+call, while the call waits for data, or, on file, while a read through the
+chunk probes yields between blocks of 65,536 rows; both bindings race their
+tokens, and run their batches of probes, through core's `blocking` module
+(the `blocking` feature).
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and

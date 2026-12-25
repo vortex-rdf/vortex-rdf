@@ -4,7 +4,9 @@
 //! positions ([`take_codes`]), the leaves those span ([`leaves_holding`]),
 //! and which of a set of ids a sorted run of the column lists
 //! ([`listed_in`]). They know nothing of patterns: a located run reads its
-//! tables' columns through them.
+//! tables' columns through them. A mapped file's segments never keep a read
+//! waiting, so the reads of a long run yield to the runtime every
+//! [`YIELD_ROWS`] rows they decode.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -69,12 +71,56 @@ pub(crate) async fn listed_in(
     Ok(Some(kept))
 }
 
+/// Rows of one column a located read decodes between its yields to the
+/// runtime, at most, or the rows one leaf's take decodes when more: a read
+/// of a mapped file's segments never waits, so without them a long run's
+/// read would hold its worker throughout and a cancel raced with it (the
+/// bindings' `blocking::pull`) could land only once it ended. A yield costs
+/// well under a microsecond; decoding this many rows, tens of microseconds.
+const YIELD_ROWS: u64 = 65_536;
+
+/// The rows a located read decodes before it yields: [`YIELD_ROWS`], or what
+/// a test forced on this thread.
+fn yield_rows() -> u64 {
+    #[cfg(test)]
+    if let Some(rows) = crate::store::test_hooks::forced_yield_rows() {
+        return rows;
+    }
+    YIELD_ROWS
+}
+
+/// The rows a located read decoded since it last yielded to the runtime.
+struct Yields {
+    every: u64,
+    decoded: u64,
+}
+
+impl Yields {
+    fn new() -> Self {
+        Self {
+            every: yield_rows(),
+            decoded: 0,
+        }
+    }
+
+    /// Before more rows are decoded: one yield to the runtime once the
+    /// rows decoded since the last reach [`YIELD_ROWS`], none at the end of
+    /// a read, which returns to its caller instead.
+    async fn pace(&mut self) {
+        if self.decoded >= self.every {
+            self.decoded = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 /// The codes of `column` at `rows`, a run of any length: each leaf it spans
-/// read in place through that leaf's probe, found once, into memory
-/// allocated zeroed (fresh pages the system already zeroed are not written
-/// over again); a leaf whose encoding declines its probe taken on its own.
-/// A take of a run's positions costs more at every length: Vortex's decodes
-/// each chunk it touches into scratch, then gathers from there.
+/// read in place through that leaf's probe, found once, at most
+/// [`YIELD_ROWS`] rows between yields, into memory allocated zeroed (fresh
+/// pages the system already zeroed are not written over again); a leaf
+/// whose encoding declines its probe taken on its own. A take of a run's
+/// positions costs more at every length: Vortex's decodes each chunk it
+/// touches into scratch, then gathers from there.
 pub(crate) async fn read_codes(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -84,19 +130,30 @@ pub(crate) async fn read_codes(
     // A count's window, or a run past the end, reads nothing.
     let mut codes = BufferMut::<TermCode>::zeroed((rows.end - rows.start) as usize);
     let at = |row: u64| (row - rows.start) as usize;
+    let mut yields = Yields::new();
     let mut from = rows.start;
     while from < rows.end {
-        let to = column.leaf_end(from).min(rows.end);
-        match column.leaf_rows(from..to, source, session).await? {
-            Some(leaf) => leaf.read_into(from, &mut codes.as_mut_slice()[at(from)..at(to)]),
+        let leaf_end = column.leaf_end(from).min(rows.end);
+        match column.leaf_rows(from..leaf_end, source, session).await? {
+            Some(leaf) => {
+                while from < leaf_end {
+                    yields.pace().await;
+                    let to = leaf_end.min(from + yields.every);
+                    leaf.read_into(from, &mut codes.as_mut_slice()[at(from)..at(to)]);
+                    yields.decoded += to - from;
+                    from = to;
+                }
+            }
             None => {
-                observe!(LocatedVortexRead(to - from));
-                let ids: Vec<u64> = (from..to).collect();
+                yields.pace().await;
+                observe!(LocatedVortexRead(leaf_end - from));
+                let ids: Vec<u64> = (from..leaf_end).collect();
                 let taken = taken_codes(column, &ids, source, session).await?;
-                codes.as_mut_slice()[at(from)..at(to)].copy_from_slice(&taken);
+                codes.as_mut_slice()[at(from)..at(leaf_end)].copy_from_slice(&taken);
+                yields.decoded += leaf_end - from;
+                from = leaf_end;
             }
         }
-        from = to;
     }
     Ok(codes.freeze())
 }
@@ -107,11 +164,11 @@ const CODE_PIECE_ROWS: u64 = 8192;
 
 /// The codes of `column` at `rows`, a run of any length, handed to `piece`
 /// in order, each piece beside its first row: read as [`read_codes`] reads
-/// them, but at most [`CODE_PIECE_ROWS`] at a time into one small buffer
-/// the pieces share, and a leaf whose encoding declines its probe handed on
-/// whole, as it is taken. For a reader that keeps a part of a long run's
-/// codes, or none: the whole run's buffer would be allocated and filled
-/// only to be dropped.
+/// them, yields included, but at most [`CODE_PIECE_ROWS`] at a time into one
+/// small buffer the pieces share, and a leaf whose encoding declines its
+/// probe handed on whole, as it is taken. For a reader that keeps a part of
+/// a long run's codes, or none: the whole run's buffer would be allocated
+/// and filled only to be dropped.
 pub(crate) async fn read_code_pieces(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -120,24 +177,29 @@ pub(crate) async fn read_code_pieces(
     mut piece: impl FnMut(u64, &[TermCode]),
 ) -> Result<()> {
     let mut codes = Vec::new();
+    let mut yields = Yields::new();
     let mut from = rows.start;
     while from < rows.end {
         let leaf_end = column.leaf_end(from).min(rows.end);
         match column.leaf_rows(from..leaf_end, source, session).await? {
             Some(leaf) => {
                 while from < leaf_end {
-                    let to = leaf_end.min(from + CODE_PIECE_ROWS);
+                    yields.pace().await;
+                    let to = leaf_end.min(from + CODE_PIECE_ROWS.min(yields.every));
                     codes.clear();
                     codes.resize((to - from) as usize, 0);
                     leaf.read_into(from, &mut codes);
                     piece(from, &codes);
+                    yields.decoded += to - from;
                     from = to;
                 }
             }
             None => {
+                yields.pace().await;
                 observe!(LocatedVortexRead(leaf_end - from));
                 let ids: Vec<u64> = (from..leaf_end).collect();
                 piece(from, &taken_codes(column, &ids, source, session).await?);
+                yields.decoded += leaf_end - from;
                 from = leaf_end;
             }
         }

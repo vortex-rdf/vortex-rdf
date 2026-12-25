@@ -2,6 +2,8 @@
 //! quad table: a subject's match, a window of such a view, the whole store.
 
 use super::*;
+use crate::store::query::located::locate_enabled;
+use crate::store::test_hooks::ForcedYieldRows;
 
 /// A hub subject of 1,500 quads (ten predicates, an object each), then 300
 /// subjects of five quads each: over a base sorted by subject, a run past
@@ -201,4 +203,94 @@ async fn a_run_of_no_rows_reads_none() {
             }
         }
     }
+}
+
+/// `read` polled to completion with a waker that does nothing, and how many
+/// of its polls returned `Pending`. A located read of a mapped file never
+/// waits for data, so each is a yield to the runtime: where a cancel raced
+/// with the read lands, and where its worker runs other tasks.
+fn polled<T>(read: impl Future<Output = T>) -> (T, usize) {
+    let mut read = std::pin::pin!(read);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut pending = 0;
+    loop {
+        match read.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => return (out, pending),
+            std::task::Poll::Pending => pending += 1,
+        }
+    }
+}
+
+/// A located read of a long run on file yields to the runtime between the
+/// blocks of rows it decodes (forced here to 100 rows), so a cancel raced
+/// with it lands mid-read and its worker is not held throughout: the
+/// one-shot read of a view of one run, and the probe of the same rows, each
+/// yield at least once a block past a column's first. A run within one
+/// block reads on its first poll. The rows are those read without yields.
+#[tokio::test]
+async fn a_long_located_read_on_file_yields_between_blocks() {
+    use crate::{CodePattern, Probe};
+
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, path) = write_store_file(hub_quads(), LayoutStrategy::Dictionary, vec![]).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let matched = async |s| {
+        let s = iri_subject(s);
+        store
+            .match_pattern(Some(&s), None, None, None)
+            .await
+            .unwrap()
+    };
+    let (hub, spoke) = (matched("hub").await, matched("s007").await);
+    let want = hub.code_columns_gathered().await.unwrap();
+    let probe = Probe::from(CodePattern::new(Some(want[0][0]), None, None, None));
+    let want_probe = store.probe_codes(&probe).await.unwrap();
+    let want_spoke = spoke.code_columns_gathered().await.unwrap();
+
+    let _every = ForcedYieldRows::set(100);
+    // 1,500 rows: fourteen yields a column read, at least.
+    let (got, pending) = polled(hub.code_columns_gathered());
+    assert_eq!(got.unwrap(), want, "the hub's view");
+    assert!(pending >= 14, "the hub's view yielded {pending} times");
+    let (got, pending) = polled(store.probe_codes(&probe));
+    assert_eq!(got.unwrap(), want_probe, "the hub's probe");
+    assert!(pending >= 14, "the hub's probe yielded {pending} times");
+    let (got, pending) = polled(spoke.code_columns_gathered());
+    assert_eq!(got.unwrap(), want_spoke, "a spoke's view");
+    assert_eq!(pending, 0, "a spoke's view of five rows yielded");
+}
+
+/// Both located reads of a file's column yield to the runtime between the
+/// blocks of rows they decode (forced here to 100 rows): the one-shot read
+/// a view's or probe's run takes, and the piecewise read an index's row ids
+/// and graphs take, over the quad table's first 1,500 `s` codes. Each reads
+/// what it reads without yields.
+#[tokio::test]
+async fn located_column_reads_on_file_yield_between_blocks() {
+    use crate::store::scan::column_reads::{read_code_pieces, read_codes};
+
+    let (_dir, path) = write_store_file(hub_quads(), LayoutStrategy::Dictionary, vec![]).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let file = store.debug_native_file().unwrap();
+    let column = file.column_chunks("s").unwrap();
+    let (source, session) = (file.segment_source(), file.session());
+    let want = read_codes(&column, 0..1_500, &source, session)
+        .await
+        .unwrap();
+
+    let _every = ForcedYieldRows::set(100);
+    let (got, pending) = polled(read_codes(&column, 0..1_500, &source, session));
+    assert_eq!(got.unwrap(), want, "the one-shot read");
+    assert!(pending >= 14, "the one-shot read yielded {pending} times");
+    let mut pieces = Vec::new();
+    let read = read_code_pieces(&column, 0..1_500, &source, session, |first, piece| {
+        assert_eq!(first, pieces.len() as u64, "pieces in order");
+        pieces.extend_from_slice(piece);
+    });
+    let (read, pending) = polled(read);
+    read.unwrap();
+    assert_eq!(pieces, want.as_slice(), "the piecewise read");
+    assert!(pending >= 14, "the piecewise read yielded {pending} times");
 }
