@@ -36,8 +36,8 @@
 //! [`resolved`]: VortexRdfStore::resolved
 //! [`pending_reaching`]: VortexRdfStore::pending_reaching
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::OnceCell;
 
@@ -46,6 +46,7 @@ use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
 use crate::store::predicate_counts::HeldPredicate;
+use crate::store::query::located::CutRun;
 use crate::store::schema::QuadColumn;
 
 /// The keeps waiting on a view, and the view they leave once a read runs
@@ -60,6 +61,11 @@ pub(in crate::store) struct PendingKeeps {
     /// the keeps for any read (`reference.rs`), which no later read of the
     /// view or its clones then asks.
     run_declined: AtomicBool,
+    /// The run of a by-reference view's pattern cut to the rows the keeps
+    /// leave, where a count found it, none of its ids read (`reference.rs`):
+    /// its length is every later count of the view and its clones, and their
+    /// reads start from it.
+    cut: OnceLock<CutRun>,
 }
 
 impl PendingKeeps {
@@ -85,6 +91,24 @@ impl PendingKeeps {
     /// read.
     pub(super) fn decline_run(&self) {
         self.run_declined.store(true, Ordering::Relaxed);
+    }
+
+    /// The count of the rows the keeps leave, if a count found the
+    /// pattern's run cut to them.
+    pub(super) fn counted(&self) -> Option<usize> {
+        self.cut.get().map(CutRun::len)
+    }
+
+    /// The pattern's run cut to the rows the keeps leave, if a count found
+    /// it.
+    pub(super) fn cut(&self) -> Option<&CutRun> {
+        self.cut.get()
+    }
+
+    /// Records `cut`, the run a count found, and returns the count of the
+    /// cut recorded.
+    pub(super) fn count(&self, cut: CutRun) -> usize {
+        self.cut.get_or_init(|| cut).len()
     }
 }
 
@@ -123,6 +147,7 @@ impl VortexRdfStore {
                 waiting,
                 whole: OnceCell::new(),
                 run_declined: AtomicBool::new(false),
+                cut: OnceLock::new(),
             })),
             predicate_counts: self.predicate_counts.map(HeldPredicate::narrowed),
             ..self.clone()
@@ -404,9 +429,12 @@ impl VortexRdfStore {
     }
 
     /// [`size_capped`](Self::size_capped) of this view when keeps wait on it,
-    /// `None` when none does. A cap of every row (`usize::MAX`), or one on a
-    /// view whose keeps a read has run, is the capped count of their run, run
-    /// over every row and cached for the view and its clones. Any other is
+    /// `None` when none does. Where a by-reference view's waiting subject
+    /// ranges cut its pattern's run, the cut's length, capped, no row id read
+    /// ([`pending_count`](Self::pending_count)). Otherwise a cap of every row
+    /// (`usize::MAX`), or one on a view whose keeps a read has run, is the
+    /// capped count of their run, run over every row and cached for the view
+    /// and its clones. Any other is
     /// the capped count of the kept view's first `limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops once it has kept
@@ -419,12 +447,62 @@ impl VortexRdfStore {
         if !self.has_pending_keeps() {
             return Ok(None);
         }
+        if let Some(rows) = self.pending_count().await? {
+            return Ok(Some(rows.min(limit)));
+        }
         if limit == usize::MAX || self.resolved_if_run().is_some() {
             let run = self.resolved().await?;
             return Box::pin(run.size_capped(limit)).await.map(Some);
         }
         let reached = self.pending_reaching(limit).await?;
         Box::pin(reached.size_capped(limit)).await.map(Some)
+    }
+
+    /// The count of the rows this view's waiting keeps leave, where its
+    /// pattern's located run counts them unread
+    /// ([`pattern_counted`](Self::pattern_counted)): a by-reference view of
+    /// one predicate or object ([`counted_codes`](Self::counted_codes)),
+    /// whose waiting keeps are subject ranges over a base sorted by
+    /// subject, which cut that run, and which no read has run yet (a read's
+    /// run counts its own rows). The cut is kept for the view and its
+    /// clones: a later count is its length, and a later read starts from it.
+    /// `None` for any other view, for the caller's count of the view the
+    /// keeps' read leaves: a keep listed or tested at the run's rows reads
+    /// them, which that read would read again, so the count leaves it to the
+    /// read, whose run is cached.
+    pub(in crate::store) async fn pending_count(&self) -> Result<Option<usize>> {
+        let Some(pending) = &self.pending_keeps else {
+            return Ok(None);
+        };
+        let Waiting::Passes(keeps) = &pending.waiting else {
+            return Ok(None);
+        };
+        let cuts = keeps
+            .iter()
+            .all(|(column, keep)| *column == QuadColumn::S && matches!(keep, Keep::Range(..)));
+        if !cuts
+            || pending.run_declined()
+            || self.resolved_if_run().is_some()
+            || !self.quads.subject_sorted()
+        {
+            return Ok(None);
+        }
+        if let Some(rows) = pending.counted() {
+            return Ok(Some(rows));
+        }
+        // A run of a second pinned slot, or of a pinned graph, checks it at
+        // its rows: no cut of it counts, and the run is left unlocated.
+        let Some(codes) = self.counted_codes() else {
+            return Ok(None);
+        };
+        // Boxed, with the view the run is counted from: only a by-reference
+        // view counts its run, and every count of a view whose keeps wait
+        // awaits this future.
+        Box::pin(async move {
+            let unkept = self.without_pending_keeps();
+            unkept.pattern_counted(pending, codes).await
+        })
+        .await
     }
 
     /// This view's waiting keeps run over its every row, in order: the view
