@@ -859,30 +859,51 @@ fn probe_count(bencher: divan::Bencher, residency: &DictResidency) {
     });
 }
 
-/// The store of `residency` beside subject 0's probe of codes (`s ? ? ?`,
-/// the subject's ten rows) kept to the objects of two of its rows, cut to
-/// `limit` rows: a join's per-binding probe under a `VALUES` block or a
-/// `FILTER` on the object, as a query engine holding codes sends it.
-fn subject_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
-    use vortex_rdf_core::{CodePattern, Keep};
+/// The store of `residency` beside subject 0's probe of codes (`s ? ? ?`),
+/// the subject's ten rows: a join's per-binding probe, as a query engine
+/// holding codes sends it.
+fn subject_probe(residency: DictResidency) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::CodePattern;
     let store = open_dict_store(residency, bench_size());
-    let probe = rt().block_on(async {
+    let subject = rt().block_on(async {
         let dict = store.dict_reader().expect("dictionary handle");
-        let subject = dict
-            .encode(&format!("<{}>", dataset::subject_iri(0)))
+        dict.encode(&format!("<{}>", dataset::subject_iri(0)))
             .await
             .unwrap()
-            .expect("subject 0's code");
-        let probe = Probe::from(CodePattern::new(Some(subject), None, None, None));
-        let rows = store.probe_codes(&probe).await.expect("subject 0's rows");
-        let objects = &rows[2];
-        assert!(objects.len() > 2, "subject 0 has rows to keep and to leave");
-        probe.keep(
-            QuadColumn::O,
-            Keep::set([objects[0], objects[objects.len() / 2]]),
-        )
+            .expect("subject 0's code")
     });
-    (store, probe.window(0, limit))
+    let pattern = CodePattern::new(Some(subject), None, None, None);
+    (store, Probe::from(pattern))
+}
+
+/// The rows of a per-binding probe ([`subject_probe`]): its code columns
+/// through `probe_codes`, the read a join makes once a binding. Ten rows
+/// cost little more to read than their run costs to locate, so a fixed cost
+/// a small read picks up shows here, where a longer read would hide it.
+#[divan::bench(args = DICT_CONFIGS, sample_count = QUERY_SAMPLES)]
+fn probe_subject_rows(bencher: divan::Bencher, residency: &DictResidency) {
+    let (store, probe) = subject_probe(*residency);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let columns = store.probe_codes(&probe).await.expect("probe_codes");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// [`subject_probe`]'s store and probe, kept to the objects of two of its
+/// rows and cut to `limit` rows: the same probe under a `VALUES` block or a
+/// `FILTER` on the object.
+fn subject_keep_probe(residency: DictResidency, limit: Option<usize>) -> (VortexRdfStore, Probe) {
+    use vortex_rdf_core::Keep;
+    let (store, probe) = subject_probe(residency);
+    let rows = rt()
+        .block_on(store.probe_codes(&probe))
+        .expect("subject 0's rows");
+    let objects = &rows[2];
+    assert!(objects.len() > 2, "subject 0 has rows to keep and to leave");
+    let keep = Keep::set([objects[0], objects[objects.len() / 2]]);
+    (store, probe.keep(QuadColumn::O, keep).window(0, limit))
 }
 
 /// `COUNT` of a per-binding probe with a keep ([`subject_keep_probe`]),

@@ -101,9 +101,10 @@ override_hook! {
 
     /// While alive, this thread's FSST training samples hold at most
     /// `(terms, bytes)` in place of `SAMPLE_TERMS` and `SAMPLE_BYTES`
-    /// (`TermSample`), so a handful of terms makes a sample smaller than its
-    /// dictionary.
-    SAMPLE_SIZE: (usize, usize), sample_size, SampleSize;
+    /// (`TermSample`), so a handful of terms makes a sample smaller than the
+    /// terms it is drawn from. Not built for wasm32-unknown-unknown, which
+    /// has no out-of-core build.
+    SAMPLE_SIZE: (usize, usize), sample_size, SampleSize, cfg(not(all(target_arch = "wasm32", target_os = "unknown")));
 
     /// While alive, every out-of-core build on this thread spills its term
     /// ranks at `width` instead of the width its term count picks
@@ -153,7 +154,8 @@ override_hook! {
 
     /// While alive, this thread's in-memory chunk streams (`quads`,
     /// `shared_quad_chunks`, the N-Triples/N-Quads export) hold at most
-    /// `rows` rows a chunk, in place of the production cap.
+    /// `rows` rows a chunk, and its in-memory served code and row streams
+    /// read at most `rows` rows ahead, in place of the production cap.
     CHUNK_ROWS: usize, forced_chunk_rows, ForcedChunkRows;
 
     /// While alive, this thread's reads of located rows read at most `rows`

@@ -31,9 +31,10 @@
 
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::struct_::StructArray;
-#[cfg(test)]
 use vortex_array::arrays::struct_::StructArrayExt as _;
+use vortex_array::dtype::FieldNames;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_buffer::Buffer;
 
@@ -43,6 +44,7 @@ use crate::session::VORTEX_SESSION;
 use crate::store::SortOrder;
 use crate::store::array::unsigned_value;
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
+use crate::store::scan::gather::point_rows_at;
 use crate::store::schema::{PRIMARY_COLUMNS, QuadColumn, TermCode};
 
 #[cfg(feature = "file-io")]
@@ -137,65 +139,81 @@ impl ServeDecode {
         T::decode_codes_async(&self.decode_layout, codes).await
     }
 
-    /// A chunk's rows as the code columns `columns`, in their order, each
-    /// taken off the chunk's four ([`chunk_code_columns`](Self::chunk_code_columns)).
+    /// A chunk's rows as the code columns `columns`, in their order: the
+    /// code-payload counterpart of [`decode_columns`](Self::decode_columns)
+    /// for a Dictionary decode layout, whose columns hold codes. Only the
+    /// columns asked are read ([`read_rows`]), so a small chunk's point read
+    /// reads them alone, and each is decoded once, however often it is asked.
     pub(crate) fn chunk_codes(
         &self,
         chunk: &ArrayRef,
         columns: &[QuadColumn],
     ) -> Result<Vec<Buffer<TermCode>>> {
-        let codes = self.chunk_code_columns(chunk)?;
-        Ok(columns
+        let mut ctx = VORTEX_SESSION.create_execution_ctx();
+        let asked: FieldNames = (QuadColumn::ALL.iter())
+            .filter(|column| columns.contains(column))
+            .map(|column| column.name())
+            .collect();
+        let rows = chunk.clone().execute::<StructArray>(&mut ctx)?;
+        let rows = read_rows(rows, &asked)?.execute::<StructArray>(&mut ctx)?;
+        let mut decoded: [Option<Buffer<TermCode>>; 4] = Default::default();
+        columns
             .iter()
-            .map(|column| codes[column.index()].clone())
-            .collect())
+            .map(|&column| {
+                if let Some(codes) = &decoded[column.index()] {
+                    return Ok(codes.clone());
+                }
+                let codes = crate::store::array::field_as::<PrimitiveArray>(
+                    &rows,
+                    column.name(),
+                    &mut ctx,
+                )?
+                .into_buffer::<TermCode>();
+                decoded[column.index()] = Some(codes.clone());
+                Ok(codes)
+            })
+            .collect()
     }
 
-    /// A chunk's rows as four code columns, `(s, p, o, g)`: the code-payload
-    /// counterpart of [`decode_columns`](Self::decode_columns) for a
-    /// Dictionary decode layout, whose columns hold codes.
+    /// A chunk's rows as four code columns, `(s, p, o, g)`
+    /// ([`chunk_codes`](Self::chunk_codes)).
     pub(crate) fn chunk_code_columns(&self, chunk: &ArrayRef) -> Result<[Buffer<TermCode>; 4]> {
-        let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let rows = self.chunk_rows(chunk)?.execute::<StructArray>(&mut ctx)?;
-        let [s, p, o, g] = PRIMARY_COLUMNS;
-        let mut column = |name: &str| -> Result<Buffer<TermCode>> {
-            Ok(
-                crate::store::array::field_as::<PrimitiveArray>(&rows, name, &mut ctx)?
-                    .into_buffer::<TermCode>(),
-            )
-        };
-        Ok([column(s)?, column(p)?, column(o)?, column(g)?])
+        Ok(all_four(self.chunk_codes(chunk, &QuadColumn::ALL)?))
     }
 
     /// A chunk's rows as the struct a serve read decodes. Every plan reads
     /// the four quad columns under the primary names ([`PRIMARY_COLUMNS`]),
     /// which each decode takes by name, so the chunk's struct is decoded as
-    /// read.
+    /// read, every column of it ([`read_rows`]).
     pub(crate) fn chunk_rows(&self, chunk: &ArrayRef) -> Result<ArrayRef> {
         let mut ctx = VORTEX_SESSION.create_execution_ctx();
-        let struct_arr = chunk.clone().execute::<StructArray>(&mut ctx)?;
-        observe!(ServedColumnsRead(
-            struct_arr
-                .names()
-                .iter()
-                .map(|name| name.to_string())
-                .collect()
-        ));
-        let len = struct_arr.len();
-        let rows = struct_arr.into_array();
-        // A small run is point-read (`gather_by_point_reads` gates on
-        // `SCATTERED_POINT_READ_MAX_ROWS`); a wider one decodes as sliced.
-        Ok(
-            match crate::store::scan::gather::gather_by_point_reads(
-                &rows,
-                &crate::store::view::selection::RowSelection::Range(0..len as u64),
-                None,
-            )? {
-                Some(canonical) => canonical,
-                None => rows,
-            },
-        )
+        let rows = chunk.clone().execute::<StructArray>(&mut ctx)?;
+        let names = rows.names().clone();
+        read_rows(rows, &names)
     }
+}
+
+/// A chunk's struct `rows` as a decode reads its `names` columns: a small
+/// chunk read point by point into a canonical struct of those columns alone
+/// ([`point_rows_at`], within
+/// [`SCATTERED_POINT_READ_MAX_ROWS`](crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS)
+/// rows, as [`gather_by_point_reads`] reads), a wider one as it is, each
+/// column decoded where a decode takes it.
+///
+/// [`gather_by_point_reads`]: crate::store::scan::gather::gather_by_point_reads
+fn read_rows(rows: StructArray, names: &FieldNames) -> Result<ArrayRef> {
+    observe!(ServedColumnsRead(
+        names.iter().map(|name| name.to_string()).collect()
+    ));
+    let len = rows.len();
+    let rows = rows.into_array();
+    if len as u64 <= crate::store::view::selection::SCATTERED_POINT_READ_MAX_ROWS {
+        let positions: Vec<usize> = (0..len).collect();
+        if let Some(read) = point_rows_at(&rows, names, &positions, None)? {
+            return Ok(read);
+        }
+    }
+    Ok(rows)
 }
 
 /// The code columns a read of [`QuadColumn::ALL`] takes, in its order, as
@@ -204,6 +222,19 @@ pub(crate) fn all_four(columns: Vec<Buffer<TermCode>>) -> [Buffer<TermCode>; 4] 
     columns
         .try_into()
         .unwrap_or_else(|columns: Vec<_>| unreachable!("{} columns read for four", columns.len()))
+}
+
+/// Four `(s, p, o, g)` code columns as a primary-named canonical struct: a
+/// served view's row chunk read off its index component.
+pub(crate) fn primary_struct(columns: [Buffer<TermCode>; 4]) -> Result<ArrayRef> {
+    let len = columns[0].len();
+    Ok(StructArray::try_new(
+        FieldNames::from(PRIMARY_COLUMNS),
+        Vec::from(columns.map(IntoArray::into_array)),
+        len,
+        Validity::NonNullable,
+    )?
+    .into_array())
 }
 
 /// A served view's sort keys: its copy's key order ([`ServeDecode::keys`])
@@ -258,20 +289,21 @@ impl ServedKeys {
 
     /// The code columns `columns` of `len` rows of the view, in their
     /// order: each the view's terms pin filled with its code, every row of
-    /// the view holding it, and each other one the values `read` holds for
+    /// the view holding it, and each other one the codes `read` holds for
     /// it, read off the copy (the [`unpinned`](Self::unpinned) columns'
-    /// values, in that order).
+    /// values read point by point, or codes decoded off a chunk, in that
+    /// order).
     pub(crate) fn fill_pinned(
         &self,
         columns: &[QuadColumn],
-        read: Vec<Vec<u64>>,
+        read: Vec<impl Into<Buffer<TermCode>>>,
         len: usize,
     ) -> Vec<Buffer<TermCode>> {
         let unpinned = self.unpinned(columns);
         debug_assert_eq!(read.len(), unpinned.len(), "one read a free column");
         let mut read_columns: [Option<Buffer<TermCode>>; 4] = Default::default();
-        for (column, values) in unpinned.into_iter().zip(read) {
-            read_columns[column.index()] = Some(Buffer::from(values));
+        for (column, codes) in unpinned.into_iter().zip(read) {
+            read_columns[column.index()] = Some(codes.into());
         }
         columns
             .iter()

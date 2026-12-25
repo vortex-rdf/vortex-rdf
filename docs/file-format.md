@@ -360,14 +360,18 @@ the dtype alone decides the layout ([§4](#4-the-quad-table)).
 | schema | one column, [`_dict_term`](../core/src/store/layouts/dictionary/storage/mod.rs#L35): non-nullable `Utf8` |
 | contents | every distinct term of the dataset — subjects, predicates, objects, graph names and the default graph's `""` in one namespace — sorted, each once |
 | codes | implicit: the term at row *i* has code *i* |
-| size limit | none in the format, nor in the out-of-core build; the in-memory build caps it at `i32::MAX` terms ([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L41)), and an engine that narrows codes to `Int32` checks the dictionary's length first ([interfaces.md §1](interfaces.md#1-rows-as-columns-without-arrow)) |
+| size limit | none in the format, nor in the out-of-core build; the in-memory build caps it at `i32::MAX` terms ([`from_sorted_column`](../core/src/store/layouts/dictionary/storage/build.rs#L40)), and an engine that narrows codes to `Int32` checks the dictionary's length first ([interfaces.md §1](interfaces.md#1-rows-as-columns-without-arrow)) |
 
 The column is FSST-compressed **at the source**, in independent windows of
-65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42))
-that share one symbol table, trained on a sample of the terms: the
-distinct terms of least stable hash, up to 65,536 terms and 16 MiB, which
-is the whole column when it is within both
-([serialization.md §7](serialization.md#7-columns-per-layout)). The child is written
+65,536 terms ([`DICT_CHUNK_ROWS`](../core/src/store/layouts/dictionary/storage/mod.rs#L42)),
+each an FSST array that carries its own symbol table, trained on the
+window's terms ([serialization.md §7](serialization.md#7-columns-per-layout)).
+A reader decodes every window with the table it carries, so windows that
+share one table read the same way. A window's term lengths, the FSST
+array's lengths child, are bit-packed at the width of its longest term,
+one bit at least (one FastLanes node, no patches), rather than kept as
+32-bit integers; this crate's reads find each term through its codes and
+never read them. The child is written
 through its own strategy ([`dict_child_strategy`](../core/src/io/container/sources.rs#L444)):
 a Struct over a Zoned layout whose data is a Chunked layout of Flat leaves,
 **one leaf per window, written verbatim** — no sampling, no re-encoding. The

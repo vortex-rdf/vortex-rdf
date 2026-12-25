@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use futures::stream::{self, BoxStream, Stream, StreamExt};
+use futures::stream::{self, StreamExt};
 use vortex_array::ArrayRef;
 
-use super::{CodeChunkStream, RowChunkStream, code_batches, extract_codes, id_windows};
+use super::{CodeChunkStream, RowChunkStream, code_batches, cut_each, extract_codes, id_windows};
 use crate::error::{Result, VortexRdfError};
 use crate::store::array::rechunk;
 use crate::store::read::file_plan::{FileReadScope, StreamedPlan};
@@ -127,25 +127,4 @@ async fn exact_row_chunks(
             }
         })
         .boxed())
-}
-
-/// Each chunk of `chunks` cut into the pieces `cut` makes of it, in order,
-/// each piece cut when it is pulled; a chunk's error carried as its item. The
-/// one way a stream of chunks is re-cut: rows to a batch ([`rechunk`]), a
-/// served file view's code columns to the ones asked for.
-pub(in crate::store) fn cut_each<T, U, I>(
-    chunks: impl Stream<Item = Result<T>> + Send + 'static,
-    mut cut: impl FnMut(T) -> I + Send + 'static,
-) -> BoxStream<'static, Result<U>>
-where
-    T: Send + 'static,
-    U: Send + 'static,
-    I: Iterator<Item = Result<U>> + Send + 'static,
-{
-    chunks
-        .flat_map(move |chunk| match chunk {
-            Ok(chunk) => stream::iter(cut(chunk)).left_stream(),
-            Err(e) => stream::iter([Err(e)]).right_stream(),
-        })
-        .boxed()
 }

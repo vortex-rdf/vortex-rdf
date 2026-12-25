@@ -346,7 +346,7 @@ pub(crate) async fn build_chunk_stream(
 
     let mut terms = TermInterner::new();
     let mut spiller = QuadSpiller::new(guard.path(), sizes.run_rows);
-    let mut batches = Batches::new(guard.path());
+    let mut batches = Batches::new(guard.path(), layout);
     let mut ingested = 0u64;
     while let Some(res) = quads_in.next().await {
         let ids = terms.intern_quad(res?);
@@ -366,8 +366,7 @@ pub(crate) async fn build_chunk_stream(
     let (encoding, runs, width) = if batches.is_empty() {
         freeze_one_batch(terms, spiller, layout, sizes)?
     } else {
-        let FrozenBatches { terms, runs, width } =
-            batches.freeze(terms, spiller, layout, sizes, &guard)?;
+        let FrozenBatches { terms, runs, width } = batches.freeze(terms, spiller, sizes, &guard)?;
         (Encoding::of_batches(layout, terms), runs, width)
     };
     log::debug!(

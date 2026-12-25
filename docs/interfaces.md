@@ -15,7 +15,7 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L76), [`code_chunks`](../core/src/store/read/chunks.rs#L117) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L124) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
@@ -74,8 +74,10 @@ chunks come in its index's order, and its row ids are never sorted: in
 memory they are gathered off the base at the run's row ids, one window of
 ids per chunk, or, over a Dictionary base whose columns stay encoded (a
 store read off a file or adopted from bytes, which every take decodes
-again), read off the index component, a window of the run's rows per
-chunk; on file they are the index child's own chunks (its located
+again), read off the index component: rows read point by point a window
+per chunk, and a run past the point-read cap ahead, in pieces of whole
+chunks growing from the first chunk to 65,536 rows, each decoded once and
+cut into its chunks; on file they are the index child's own chunks (its located
 range, its kept rows' positions, the runs a keep's searches found, or its
 filtered scan), except a TypedObject store's `row_chunks`, taken from the
 base a window of ids at a time.
@@ -124,7 +126,7 @@ any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L147), each distinct
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L154), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
 store's chunks hold codes, which `dict_reader` decodes). The bindings'
 chunked term reads are built on it (Java's `iterateQuads`, Python's
