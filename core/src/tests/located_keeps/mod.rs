@@ -113,9 +113,10 @@ async fn pinned_keeps_keep_the_run_or_nothing() {
 }
 
 /// A keep on the slot the run sorts (the key after its bound prefix)
-/// narrows the run by binary search: a range, or a set of one code, is
-/// applied whole, so a count reads no row; the rows are the unkept probe's
-/// rows it admits, in their order, window for window.
+/// narrows the run by binary search: a range, a set of one code, or a set
+/// of consecutive codes (the range it fills), is applied whole, so a count
+/// reads no row; the rows are the unkept probe's rows it admits, in their
+/// order, window for window.
 #[tokio::test]
 async fn sorted_keeps_narrow_the_run_by_search() {
     if !locate_enabled() {
@@ -130,12 +131,22 @@ async fn sorted_keeps_narrow_the_run_by_search() {
             let all = row_list(store).await;
             let [s, p, o, _] = all[all.len() / 2];
             let first_p = all.iter().map(|row| row[1]).min().unwrap();
+            // Two consecutive predicate codes, and two consecutive subjects'.
+            let (preds, subjects) = (slot_codes(&all, 1), slot_codes(&all, 0));
+            let mid = subjects.len() / 2;
+            assert_eq!(preds[2], preds[1] + 1, "{residency}: predicates");
+            assert_eq!(
+                subjects[mid + 1],
+                subjects[mid] + 1,
+                "{residency}: subjects"
+            );
             let subject = CodePattern::new(Some(s), None, None, None);
             let mut cases = vec![
                 // The quad table's run of `s`, sorted by `p`.
                 (subject, QuadColumn::P, Keep::range(p..p + 1)),
                 (subject, QuadColumn::P, Keep::range(first_p + 1..past)),
                 (subject, QuadColumn::P, Keep::set([p])),
+                (subject, QuadColumn::P, Keep::set([preds[2], preds[1]])),
                 // Its run of `(s, p)`, sorted by `o`.
                 (
                     CodePattern::new(Some(s), Some(p), None, None),
@@ -155,6 +166,11 @@ async fn sorted_keeps_narrow_the_run_by_search() {
                     CodePattern::new(None, None, Some(o), None),
                     QuadColumn::S,
                     Keep::set([s]),
+                ));
+                cases.push((
+                    CodePattern::new(None, None, Some(o), None),
+                    QuadColumn::S,
+                    Keep::set([subjects[mid], subjects[mid + 1]]),
                 ));
             }
             for (pattern, column, keep) in cases {
@@ -198,6 +214,46 @@ async fn sorted_keeps_narrow_the_run_by_search() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// The consecutive-set bench's read (`probe_keep_consecutive_count` in
+/// `benches/benchmark.rs`) reads no row, the path the bench means to time,
+/// which it cannot see: over the hub benches' store by copy, `? <link> ? ?`
+/// kept to the set of 100 consecutive objects counts its 1,600 rows from
+/// the predicate's run in `index:posg` by the two searches of the range the
+/// set fills, where as many objects with gaps between them are tested on
+/// the rows between their ends.
+#[tokio::test]
+async fn the_consecutive_set_bench_reads_no_row() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = other_order::bench_hub_quads();
+    let copy = vec![IndexType::SecondaryByCopy];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, copy).await;
+    for (residency, store) in &stores {
+        let link = code_of(store, "<http://example.org/hubs/link>").await;
+        let lo = code_of(store, "<http://example.org/hubs/o1000>").await;
+        let hi = code_of(store, "<http://example.org/hubs/o1100>").await;
+        assert_eq!(hi - lo, 100, "{residency}: 100 objects' codes");
+        let probe = Probe::from(CodePattern::new(None, Some(link), None, None));
+        for (shape, keep, reads) in [
+            ("consecutive", Keep::set(lo..hi), false),
+            ("gapped", Keep::set((lo..lo + 200).step_by(2)), true),
+        ] {
+            let what = format!("{residency}, {shape}");
+            let kept = probe.clone().keep(QuadColumn::O, keep);
+            let rec = Recorder::start();
+            assert_eq!(
+                store.count_probe(&kept).await.unwrap(),
+                1_600,
+                "{what}: count"
+            );
+            assert_eq!(rec.count(&Event::ProbeLocated), 1, "{what}: the run");
+            let read = rec.count_where(|event| matches!(event, Event::LocatedBlock(_)));
+            assert_eq!(read > 0, reads, "{what}: rows read");
         }
     }
 }

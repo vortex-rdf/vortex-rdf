@@ -248,6 +248,18 @@ enum Sel {
     Ids,
 }
 
+/// How a set keep on the sorted subject column reads the file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetRead {
+    /// Looked up code by code, by the column's own search of its chunks.
+    ByCode,
+    /// Located as the range its consecutive codes fill: two searches, none
+    /// a code.
+    AsRange,
+    /// Streamed: too many codes for its selection to look up.
+    Streamed,
+}
+
 /// A view over the store with the shape of its selection.
 struct View {
     tag: &'static str,
@@ -388,36 +400,44 @@ impl RunStore {
         keeps
     }
 
-    /// Set keeps with whether the located kernel serves each, and whether
-    /// the rows it admits form one contiguous run.
-    fn set_keeps(&self) -> Vec<(&'static str, Keep, bool, bool)> {
+    /// Set keeps with how each reads the file, and whether the rows it
+    /// admits form one contiguous run.
+    fn set_keeps(&self) -> Vec<(&'static str, Keep, SetRead, bool)> {
+        use SetRead::{AsRange, ByCode, Streamed};
         let Range { start: lo, end: hi } = self.subjects.clone();
         let mid = lo + (hi - lo) / 2;
         let cut = self.rows[self.boundaries[0]][0];
         vec![
-            ("one", Keep::set([mid]), true, true),
+            ("one", Keep::set([mid]), ByCode, true),
             // Codes outside the subject block name no row.
             (
                 "few",
                 Keep::set([0, lo + 3, mid, mid + 9, hi - 1, hi + 5]),
-                true,
+                ByCode,
                 false,
             ),
-            // Consecutive subjects' runs are one run.
-            ("adjacent", Keep::set([mid, mid + 1, mid + 2]), true, true),
+            ("the cut run", Keep::set([cut]), ByCode, true),
+            // Consecutive subjects' runs are one run, located as the range
+            // they fill.
             (
-                "the cut run",
-                Keep::set([cut - 1, cut, cut + 1]),
+                "adjacent",
+                Keep::set([mid, mid + 1, mid + 2]),
+                AsRange,
                 true,
+            ),
+            (
+                "the cut run among its neighbours",
+                Keep::set([cut - 1, cut, cut + 1]),
+                AsRange,
                 true,
             ),
             // 1,200 codes: more than one per sixteen rows of any view.
-            ("many", Keep::set((lo..hi).step_by(2)), false, false),
-            // Consecutive, but still past it.
+            ("many", Keep::set((lo..hi).step_by(2)), Streamed, false),
+            // As many, but consecutive.
             (
                 "adjacent many",
                 Keep::set(mid - 500..mid + 500),
-                false,
+                AsRange,
                 true,
             ),
         ]
@@ -550,9 +570,10 @@ async fn test_s_range_keeps_are_located() {
 
 /// A set keep on the sorted subject column is looked up code by code, by
 /// the column's own search of its chunks, while the set is small relative
-/// to its selection, and streamed past that: both agree with brute force in
-/// file order, and the admitted rows stay one range whenever they form one
-/// run. A set of codes outside the subject block is settled by the
+/// to its selection, and streamed past that; a set of consecutive codes is
+/// located as the range they fill, however many: all agree with brute force
+/// in file order, and the admitted rows stay one range whenever they form
+/// one run. A set of codes outside the subject block is settled by the
 /// column's bounds: neither looked up nor streamed.
 #[tokio::test]
 async fn test_s_set_keeps_are_located_up_to_a_bound() {
@@ -573,7 +594,8 @@ async fn test_s_set_keeps_are_located_up_to_a_bound() {
             (0, 0),
             "{tag}: absent: settled"
         );
-        for (name, keep, located, contiguous) in fx.set_keeps() {
+        for (name, keep, read, contiguous) in fx.set_keeps() {
+            let located = read != SetRead::Streamed;
             let before = fx.store.debug_column_streams().unwrap();
             let rec = Recorder::start();
             let narrowed = view.keep(QuadColumn::S, &keep).await.unwrap();
@@ -586,7 +608,7 @@ async fn test_s_set_keeps_are_located_up_to_a_bound() {
             );
             assert_eq!(
                 rec.count(&Event::WholeColumnSearched),
-                usize::from(located),
+                usize::from(read == SetRead::ByCode),
                 "{tag}: {name}: looked up by the column's own search"
             );
             let want = brute_keep(&base, QuadColumn::S, &keep);
@@ -624,16 +646,19 @@ async fn test_s_set_keeps_are_located_up_to_a_bound() {
 }
 
 /// A set of more than one code per sixteen rows of its selection is
-/// cheaper to stream than to look up: of 160 rows, ten codes are looked
-/// up and eleven streamed.
+/// cheaper to stream than to look up: of 160 rows, ten codes apart are
+/// looked up and eleven streamed. Eleven consecutive codes are located as
+/// the range they fill, streaming nothing.
 #[tokio::test]
 async fn test_s_set_keep_dense_in_its_selection_streams() {
     let (_dir, path) = write_store_file(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let rows = row_list(&store).await;
     let window = store.window(100, 160).await.unwrap();
-    // Subjects are unique, so each code names one of the window's rows.
-    let own: Vec<TermCode> = rows[100..111].iter().map(|row| row[0]).collect();
+    // Subjects are unique, so each code names one of the window's rows:
+    // every other row's, no two codes consecutive.
+    let apart: Vec<[TermCode; 4]> = rows[100..122].iter().step_by(2).copied().collect();
+    let own: Vec<TermCode> = apart.iter().map(|row| row[0]).collect();
     let streams = store.debug_column_streams().unwrap();
 
     let ten = window
@@ -642,7 +667,7 @@ async fn test_s_set_keep_dense_in_its_selection_streams() {
         .unwrap();
     ten.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams);
-    assert_eq!(row_list(&ten).await, rows[100..110]);
+    assert_eq!(row_list(&ten).await, apart[..10]);
 
     let eleven = window
         .keep(QuadColumn::S, &Keep::set(own.iter().copied()))
@@ -651,7 +676,16 @@ async fn test_s_set_keep_dense_in_its_selection_streams() {
     // The keep waits for the view's first read, which runs it.
     eleven.size().await.unwrap();
     assert_eq!(store.debug_column_streams().unwrap(), streams + 1);
-    assert_eq!(row_list(&eleven).await, rows[100..111]);
+    assert_eq!(row_list(&eleven).await, apart);
+
+    let consecutive = rows[100..111].iter().map(|row| row[0]);
+    let adjacent = window
+        .keep(QuadColumn::S, &Keep::set(consecutive))
+        .await
+        .unwrap();
+    adjacent.size().await.unwrap();
+    assert_eq!(store.debug_column_streams().unwrap(), streams + 1);
+    assert_eq!(row_list(&adjacent).await, rows[100..111]);
 }
 
 /// Located keeps bind no expression and read no column: however many

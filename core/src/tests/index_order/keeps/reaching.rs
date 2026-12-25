@@ -11,7 +11,9 @@
 //! same way, any other read runs it whole, and a keep after it runs it
 //! first, as when it was called. The fixtures are too small for the planner
 //! to look up as many codes as wait in production, so these tests force the
-//! fewest that wait down ([`ForcedWaitingLookupMin`]).
+//! fewest that wait down ([`ForcedWaitingLookupMin`]). The objects a set
+//! searches code by code are every other one ([`objects_apart`]), as a set
+//! of consecutive codes is searched as the range it fills.
 
 use super::*;
 use crate::store::test_hooks::{ForcedLocationDeclines, ForcedWaitingLookupMin};
@@ -38,6 +40,18 @@ fn found(rows: &[usize], reach: usize) -> usize {
     held
 }
 
+/// `count` of the objects of `rows`, every other one from the first: no
+/// two of them consecutive codes, so a set of them is searched code by code.
+fn objects_apart(rows: &[[TermCode; 4]], count: usize) -> Vec<TermCode> {
+    let objects: Vec<TermCode> = objects_of(rows)
+        .into_iter()
+        .step_by(2)
+        .take(count)
+        .collect();
+    assert_eq!(objects.len(), count, "objects enough");
+    objects
+}
+
 /// A probe of `?p2??` kept to six objects, which `index:posg` sorts the
 /// run by: a window searches its codes in order only until their runs hold
 /// the rows it reaches, as does a capped count, and holds the slice of the
@@ -47,10 +61,10 @@ fn found(rows: &[usize], reach: usize) -> usize {
 async fn a_probe_window_stops_its_object_search_at_its_reach() {
     for (residency, _dir, store) in served_stores().await {
         let (_, want) = p2_view(&store).await;
-        let objects = objects_of(&want);
-        let keep = Keep::set(objects[1..7].iter().copied());
+        let objects = objects_apart(&want, 6);
+        let keep = Keep::set(objects.iter().copied());
         let whole = kept_of(&want, QuadColumn::O, &keep);
-        let rows: Vec<usize> = objects[1..7]
+        let rows: Vec<usize> = objects
             .iter()
             .map(|&o| whole.iter().filter(|r| r[2] == o).count())
             .collect();
@@ -211,12 +225,12 @@ async fn a_bound_graph_probe_whose_location_gives_up_keeps_the_index_order() {
 async fn a_probe_window_searches_every_code_where_its_rows_may_not_be_first() {
     for (residency, _dir, store) in served_stores().await {
         let (_, want) = p2_view(&store).await;
-        let objects = objects_of(&want);
-        let six = Keep::set(objects[1..7].iter().copied());
+        let objects = objects_apart(&want, 6);
+        let six = Keep::set(objects.iter().copied());
         // The subjects of the last two objects' rows, which the first
         // objects' rows lack.
         let late = Keep::set(
-            kept_of(&want, QuadColumn::O, &Keep::set([objects[5], objects[6]]))
+            kept_of(&want, QuadColumn::O, &Keep::set([objects[4], objects[5]]))
                 .iter()
                 .map(|r| r[0]),
         );
@@ -224,12 +238,12 @@ async fn a_probe_window_searches_every_code_where_its_rows_may_not_be_first() {
         // codes to search (102 cost more than a pass over the view's 2,857
         // rows), so a pass answers it.
         let padded = Keep::set(
-            [objects[5], objects[6]]
+            [objects[4], objects[5]]
                 .into_iter()
                 .chain(subject_codes(&want).into_iter().take(100)),
         );
-        let apart = Keep::set([objects[1], objects[4]]);
-        let between = Keep::set([objects[2], objects[4]]);
+        let apart = Keep::set([objects[0], objects[2]]);
+        let between = Keep::set([objects[1], objects[2]]);
         let cases = [
             (
                 "a pass behind",
@@ -315,10 +329,10 @@ async fn a_view_window_stops_its_object_search_at_its_reach() {
     let _min = ForcedWaitingLookupMin::set(6);
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
-        let objects = objects_of(&want);
-        let keep = Keep::set(objects[1..7].iter().copied());
+        let objects = objects_apart(&want, 6);
+        let keep = Keep::set(objects.iter().copied());
         let whole = kept_of(&want, QuadColumn::O, &keep);
-        let rows: Vec<usize> = objects[1..7]
+        let rows: Vec<usize> = objects
             .iter()
             .map(|&o| whole.iter().filter(|r| r[2] == o).count())
             .collect();
@@ -365,6 +379,35 @@ async fn a_view_window_stops_its_object_search_at_its_reach() {
     }
 }
 
+/// A view of `?p2??` kept to six consecutive objects, six codes waiting,
+/// runs when called: the set is searched as the range it fills, by two
+/// binary searches no window shortens, so the view holds its rows with
+/// nothing pending. Six objects apart, as many codes, wait. In memory
+/// and on file.
+#[tokio::test]
+async fn a_view_kept_to_consecutive_objects_runs_when_called() {
+    let _min = ForcedWaitingLookupMin::set(6);
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        let objects = objects_of(&want);
+        assert_eq!(objects[6] - objects[1], 5, "{residency}: consecutive codes");
+        let keep = Keep::set(objects[1..7].iter().copied());
+        let whole = kept_of(&want, QuadColumn::O, &keep);
+        let rec = Recorder::start();
+        let kept = p.keep(QuadColumn::O, &keep).await.unwrap();
+        assert_eq!(rec.count(&Event::LookupWaiting), 0, "{residency}: runs");
+        let searched = KeepPaths::searched(whole.len());
+        assert_eq!(keep_paths(&rec), searched, "{residency}: searched");
+        let stats = kept.view_statistics();
+        assert!(!stats.pending_filter, "{residency}: nothing pending");
+        assert_eq!(window_rows(&kept).await, whole, "{residency}: every row");
+        let rec = Recorder::start();
+        let apart = Keep::set(objects_apart(&want, 6));
+        p.keep(QuadColumn::O, &apart).await.unwrap();
+        assert_eq!(rec.count(&Event::LookupWaiting), 1, "{residency}: apart");
+    }
+}
+
 /// A keep of a view whose search waits runs that search first, as it ran
 /// when called: kept to six objects of `?p2??`, six codes waiting, then to
 /// half their rows' subjects, the objects are searched, every code, when the subjects are
@@ -375,8 +418,7 @@ async fn a_keep_after_a_waiting_search_runs_it_first() {
     let _min = ForcedWaitingLookupMin::set(6);
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
-        let objects = objects_of(&want);
-        let six = Keep::set(objects[1..7].iter().copied());
+        let six = Keep::set(objects_apart(&want, 6));
         let searched = kept_of(&want, QuadColumn::O, &six);
         let subjects = Keep::set(subject_codes(&searched).into_iter().step_by(2));
         let whole = kept_of(&searched, QuadColumn::S, &subjects);
@@ -408,11 +450,10 @@ async fn a_keep_after_a_waiting_search_runs_it_first() {
 async fn a_view_set_waits_from_the_fewest_codes() {
     for (residency, _dir, store) in served_stores().await {
         let (p, want) = p2_view(&store).await;
-        let objects = objects_of(&want);
         let component = p.view_statistics().served_component;
         assert!(component.is_some(), "{residency}: served");
-        let five = Keep::set(objects[1..6].iter().copied());
-        let six = Keep::set(objects[1..7].iter().copied());
+        let five = Keep::set(objects_apart(&want, 5));
+        let six = Keep::set(objects_apart(&want, 6));
         let rows = |keep: &Keep| kept_of(&want, QuadColumn::O, keep);
         let rec = Recorder::start();
         p.keep(QuadColumn::O, &six).await.unwrap();

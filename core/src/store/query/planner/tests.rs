@@ -795,7 +795,7 @@ mod today {
         lookups.saturating_mul(cost) <= rows.saturating_add(PASS_FIXED_ROWS)
     }
 
-    // ── A located run (`query/located/keep.rs`) ─────────────────────────────
+    // ── A located run (`query/located/keep.rs`, `keep/decline.rs`) ──────────
 
     /// The general match's search of a keep, in rows of a located run's test.
     pub(crate) const SEARCHED_TEST_ROWS: u64 = 64;

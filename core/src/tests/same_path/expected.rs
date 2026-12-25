@@ -101,8 +101,8 @@ no-index | ?p?g o-set of 3; copy probes: tested, the run's test of their span co
 no-index | ?p?g o-set of the first and last features; copy probes: declined, their span the run | file | all: FilePoints pass
 no-index | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | memory | all: nothing
 no-index | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | file | all: FilePoints pass
-no-index | ?p?g s-set of 6, 3 of them in g1 | memory | all: MemorySearch lookup
-no-index | ?p?g s-set of 6, 3 of them in g1 | file | all: FileLocate lookup
+no-index | ?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range | memory | all: MemorySearch lookup
+no-index | ?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range | file | all: nothing
 no-index | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | memory | all: MemorySearch lookup
 no-index | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | file | all: FileLocate lookup
 no-index | s??? o-set of 3 offers; indexed probes and file views: listed | memory | probes: Listing lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
@@ -167,8 +167,8 @@ copy | ?p?g o-range of 399 features; copy views: checked whole, the rows found c
 copy | ?p?g o-set of 3; copy probes: tested, the run's test of their span costing less | file | probes: CopyGapDecline pass, RunLength pass; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
 copy | ?p?g o-set of the first and last features; copy probes: declined, their span the run | file | probes: CopyGapDecline lookup, FoundRowsCheck lookup, RunLength pass, ServedSearch lookup; probe match, views: FoundRowsCheck lookup, ServedSearch lookup | known difference: paths
 copy | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | file | probes: nothing; probe match, views: FoundRowsCheck pass | known difference: paths
-copy | ?p?g s-set of 6, 3 of them in g1 | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
-copy | ?p?g s-set of 6, 3 of them in g1 | file | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
+copy | ?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
+copy | ?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range | file | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
 copy | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | memory | probes: LocatedRowsRead pass, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead pass, ServedLocate lookup | known difference: paths
 copy | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | file | probes: LocatedRowsRead pass, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead pass, ServedLocate lookup | known difference: paths
 copy | s??? o-set of 3 offers; indexed probes and file views: listed | memory | probes: Listing lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths
@@ -233,8 +233,8 @@ reference | ?p?g o-set of 3; copy probes: tested, the run's test of their span c
 reference | ?p?g o-set of the first and last features; copy probes: declined, their span the run | file | probes: Listing lookup, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, RunLength pass | known difference: paths
 reference | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | memory | all: Listing lookup, Listing pass, RunLength pass
 reference | ?p?g o-range of 399 features; copy views: checked whole, the rows found costing more | file | probes: Listing lookup, Listing pass, RunLength pass; probe match, views: FilePoints lookup, Listing lookup, Listing pass, RunLength pass | known difference: paths
-reference | ?p?g s-set of 6, 3 of them in g1 | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
-reference | ?p?g s-set of 6, 3 of them in g1 | file | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
+reference | ?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range | memory | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
+reference | ?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range | file | probes: LocatedRowsRead lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead lookup, ServedLocate lookup | known difference: paths
 reference | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | memory | probes: LocatedRowsRead pass, MemorySearch lookup, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: LocatedRowsRead pass, MemorySearch lookup, ServedLocate lookup | known difference: paths
 reference | ?p?g s-set of the catalog; indexed views: tested, reading its rows costs more | file | probes: FileLocate lookup, LocatedRowsRead pass, RunDecline lookup, RunLength pass, ServedLocate lookup; probe match, views: FileLocate lookup, LocatedRowsRead pass, ServedLocate lookup | known difference: paths
 reference | s??? o-set of 3 offers; indexed probes and file views: listed | memory | probes: Listing lookup, RunLength pass; probe match, views: MemorySearch lookup | known difference: paths

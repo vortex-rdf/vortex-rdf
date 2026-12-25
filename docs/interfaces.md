@@ -245,7 +245,8 @@ probes, else tested in one pass over the view's rows that waits for its
 first read, so a `window` or capped count after it stops the pass where it
 does, as it stops a served view's search, or location of subjects in the
 base, of a set of at least 128 codes kept of its whole run, which waits the
-same way), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
+same way, but for a search of consecutive codes, taken as the range they
+fill), `window`/`size_capped`/`exists` (`LIMIT`, `OFFSET`, `ASK` without
 reading past the answer), `count_many` (a batch of probes counted;
 `run_probe`/`count_probe` for one), and the dictionary handle's
 `encode_many`, `prefix_range`, `filter_codes` and `kind_ranges`.
@@ -305,8 +306,9 @@ term dictionary; a term the dictionary lacks matches nothing. A probe's
 keeps apply to its run: a keep on a slot the pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
-`index:posg`) narrows the run by binary search, a range or a set of one
-code wholly; a range on `s` of another run, over a quad table sorted by
+`index:posg`) narrows the run by binary search, a range, a set of one
+code or a set of consecutive codes (the range it fills) wholly; a range on
+`s` of another run, over a quad table sorted by
 subject, which holds the range's rows as one run of its own, is found there
 by two binary searches: a reference run, whose row ids ascend, is cut by two
 more to the positions listing those rows, and a copy index's run moves to
@@ -345,8 +347,10 @@ up for less than the run's test costs: a keep on the slot the run is
 sorted by, or on the subject of a reference run that does not cut it out
 (above), whose rows come in the quad table's order, which it searches (a
 set code by code, a range by its bounds), past 64 rows of the run a
-search (`SEARCHED_TEST_ROWS`); and a set of subjects, which it locates in
-the subject-sorted quad table, past 64 rows a subject
+search (`SEARCHED_TEST_ROWS`), a set of consecutive codes on the slot the
+run is sorted by not weighed where the run's search applies it whole, as
+the range it fills; and a set of subjects, which it locates in the
+subject-sorted quad table, past 64 rows a subject
 (`LOCATED_TEST_ROWS`); on a copy index's run, only where it looks the
 keep up rather than pass over the view
 (`cheaper_than_pass`), a pass costing more than the run's test (a
@@ -359,7 +363,8 @@ read of every row takes the probe's keeps in column order, each when
 called, and a keep only a pass answers, first, would check the slot at
 every row of its view before any lookup (a window looks the keeps up
 first, and passes the others over the rows they find). A set on the slot
-it is sorted by, subjects included, declines where that match's searches,
+it is sorted by, subjects included, but for one of consecutive codes the
+run's search applies whole, declines where that match's searches,
 over a run whose rows it leaves pending, and its checks of the rows they
 find cost less than the run's test of the rows the set spans: 2,048 rows
 of that test, 64 a code and 3 a row found (`copy_gap_declines`), and only

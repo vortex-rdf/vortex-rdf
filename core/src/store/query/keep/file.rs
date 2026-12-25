@@ -37,9 +37,10 @@ impl VortexRdfStore {
     /// those decline, is one pass over the splits the view's rows touch
     /// ([`passed_file`](Self::passed_file)): deferred row ids materialize,
     /// then each split evaluates the pending filter, reads the column at the
-    /// rows it left and tests them (a range by Vortex's `between` kernel over
-    /// the chunk, a set against the decoded codes), and the survivors are the
-    /// narrowed selection, the filter consumed. A keep never becomes a filter
+    /// rows it left and tests them (a range, or a set of consecutive
+    /// codes, by Vortex's `between` kernel over the chunk, any other set
+    /// against the decoded codes), and the survivors are the narrowed
+    /// selection, the filter consumed. A keep never becomes a filter
     /// expression: its code list is per query, and every distinct expression
     /// would pin new entries in vortex's identity-keyed reader caches; the
     /// test runs on the values read.
@@ -253,7 +254,8 @@ impl VortexRdfStore {
     }
 
     /// A keep on the subject column by located runs: in a file sorted by `s`
-    /// the rows with `lo <= s < hi` are one run, and each of a set's codes one
+    /// the rows with `lo <= s < hi` are one run, as are a set of consecutive
+    /// codes' ([`Keep::as_searched`]), and each of any other set's codes one
     /// run, found by binary search over the mapped column's leaf metadata, so
     /// no column is read, no expression bound, and a pending filter stays
     /// pending beside the narrowed selection. The runs intersect `selection`,
@@ -268,7 +270,8 @@ impl VortexRdfStore {
         keep: &Keep,
         row_count: usize,
     ) -> Result<Option<RowSelection>> {
-        Ok(match keep {
+        let keep = keep.as_searched();
+        Ok(match &*keep {
             Keep::Range(lo, hi) => subject_runs::locate_subject_code_range(file, *lo..*hi)
                 .await?
                 .map(|run| selection.clone().intersect_range(run)),
@@ -283,7 +286,7 @@ impl VortexRdfStore {
                     return Ok(None);
                 };
                 SortedColumn::File { chunks, file }
-                    .runs(0..row_count as u64, keep, usize::MAX)
+                    .runs(0..row_count as u64, &keep, usize::MAX)
                     .await?
                     .map(|runs| selection.clone().intersect_runs(&runs))
             }
@@ -297,7 +300,8 @@ impl VortexRdfStore {
     /// [`read_sorted_run`](Self::read_sorted_run)), as in memory
     /// ([`SortedColumn::runs`]): when its searches cost less than reading
     /// the run's rows point by point or passing them
-    /// ([`Question::FileSearch`]), each a bounded search through the
+    /// ([`Question::FileSearch`]; a set of consecutive codes is searched,
+    /// and priced, as the range it fills), each a bounded search through the
     /// column's chunk probes, which fetch only the leaves the searches
     /// touch. The runs are intersected with the selection; no other column
     /// is read, and a pending filter stays pending beside them.
@@ -312,8 +316,9 @@ impl VortexRdfStore {
         column: QuadColumn,
         keep: &Keep,
     ) -> Result<Option<RowSelection>> {
+        let keep = keep.as_searched();
         let search = Question::FileSearch {
-            codes: match keep {
+            codes: match &*keep {
                 Keep::Set(codes) => Some(codes.len()),
                 Keep::Range(..) => None,
             },
@@ -326,7 +331,7 @@ impl VortexRdfStore {
             return Ok(None);
         };
         let runs = SortedColumn::File { chunks, file }
-            .runs(window, keep, usize::MAX)
+            .runs(window, &keep, usize::MAX)
             .await?;
         Ok(runs.map(|runs| selection.clone().intersect_runs(&runs)))
     }

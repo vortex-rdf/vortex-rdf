@@ -126,12 +126,13 @@ fn relisted_quads() -> Vec<Quad> {
 /// A run listed before its statistics are asked keeps them to ask: over
 /// `p`'s 10,000 rows by reference, its children holding no graph, so `g1`
 /// is checked at the quad table's rows, a window of one row kept to the 40
-/// `w` objects (their searches costing 400 rows of the test, the rows they
-/// list nothing) reads blocks of 64, 256 and 1,024 rows, then lists the
-/// rest of the run, before it has read the 4,096 that would ask the
-/// statistics. The run it lists, the codes' 10,010 rows cut to the 8,666
-/// past those tested, asks them once it has read its first 4,096 rows, all
-/// `q` rows, then reaches the last ten `p` rows.
+/// `w` objects, consecutive codes listed as the range they fill (its two
+/// searches costing 400 rows of the test, the rows it lists nothing), reads
+/// blocks of 64, 256 and 1,024 rows, then lists the rest of the run, before
+/// it has read the 4,096 that would ask the statistics. The run it lists,
+/// the codes' 10,010 rows cut to the 8,666 past those tested, asks them
+/// once it has read its first 4,096 rows, all `q` rows, then reaches the
+/// last ten `p` rows.
 #[tokio::test]
 async fn a_run_listed_before_its_statistics_keeps_them_to_ask() {
     use crate::store::test_hooks::{ForcedListingTestRows, ForcedReferenceGraphs, ForcedZones};
@@ -139,7 +140,7 @@ async fn a_run_listed_before_its_statistics_keeps_them_to_ask() {
     if !locate_enabled() {
         return;
     }
-    let _costs = ForcedListingTestRows::set((10, 0));
+    let _costs = ForcedListingTestRows::set((200, 0));
     let _zones = ForcedZones::set(true);
     let indexes = vec![IndexType::SecondaryByReference];
     let (_dir, stores) = {

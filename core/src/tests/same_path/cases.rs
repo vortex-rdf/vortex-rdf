@@ -341,6 +341,9 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   (`?p?g`'s, sorted by `o`) moves to them when, at 6 rows of its test
 ///   each and 512 more, they cost less than its test, as the 200 products'
 ///   1,200 rows do against its 8,000 and the 250 products' 1,500 do not;
+/// - a set of consecutive codes is searched as the range it fills where
+///   its slot orders the rows it keeps: the no-index file's subject-sorted
+///   base locates 6 adjacent products as their range, asking nothing;
 /// - a view whose run's rows are pending checks the rows a lookup finds
 ///   there alone when, at a row of the run's check each in memory and three
 ///   on file and 48 more a run, they cost fewer rows than the run: of
@@ -565,7 +568,7 @@ pub(super) const CASES: [Case; 33] = [
         3_990,
     ),
     case(
-        "?p?g s-set of 6, 3 of them in g1",
+        "?p?g s-set of 6 adjacent products, 3 of them in g1; no-index on file: located as a range",
         FeaturesInG1,
         S,
         Products(spread(100, 6, 1)),

@@ -138,7 +138,8 @@ async fn assert_kept(
 /// Inside a subject run of 32 rows on file, a range keep on `p` and sets of
 /// up to two codes (one per 16 rows of the run) are searched inside the
 /// run; a set of three takes the next way the file keeps a view (point
-/// reads, a listing or the pass).
+/// reads, a listing or the pass), unless its codes are consecutive: it is
+/// searched as the range they fill.
 #[tokio::test]
 async fn sorted_run_keeps_engage_on_file() {
     for index in IndexConfig::ALL {
@@ -149,12 +150,14 @@ async fn sorted_run_keeps_engage_on_file() {
         let rows = sorted_rows(&run).await;
         let p = predicate_codes(&store).await;
         let every_other = |n| p.iter().copied().step_by(2).take(n);
+        assert!(p.windows(2).all(|pair| pair[1] == pair[0] + 1), "{tag}");
         for (keep, searched) in [
             (Keep::range(p[2]..p[5]), true),
             (Keep::set([p[4]]), true),
             (Keep::set([p[31]]), true),
             (Keep::set(every_other(2)), true),
             (Keep::set(every_other(3)), false),
+            (Keep::set(p[4..12].iter().copied()), true),
         ] {
             assert_kept(&run, &rows, QuadColumn::P, &keep, searched, tag).await;
         }
@@ -274,7 +277,8 @@ async fn a_pending_filter_stays_on_a_searched_run() {
 
 /// Inside a run of one subject's one predicate's one object, a keep on `g`,
 /// the last column of the sort, is searched, the default graph's code among
-/// those it finds; a set of three codes in 32 rows takes the next way.
+/// those it finds; a set of three codes in 32 rows takes the next way,
+/// unless they are consecutive: it is searched as the range they fill.
 #[tokio::test]
 async fn a_file_run_of_one_object_searches_its_graphs() {
     for index in IndexConfig::ALL {
@@ -292,7 +296,8 @@ async fn a_file_run_of_one_object_searches_its_graphs() {
             (Keep::range(g[3]..g[9]), true),
             (Keep::set([g[0]]), true),
             (Keep::set([g[7], g[31]]), true),
-            (Keep::set([g[1], g[2], g[3]]), false),
+            (Keep::set([g[1], g[3], g[5]]), false),
+            (Keep::set([g[1], g[2], g[3]]), true),
         ] {
             assert_kept(&run, &rows, QuadColumn::G, &keep, searched, tag).await;
         }
