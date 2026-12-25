@@ -594,20 +594,22 @@ async fn point_sized_served_reads_bind_nothing() {
     }
 }
 
-/// A point-sized served file run (`??o?`, `?po?`) reads its codes point by
-/// point straight into code buffers, for the one-shot gather and the chunk
-/// stream alike: the columns its terms pin are filled with their codes, not
-/// read, and neither is the row id. The codes are the view's rows in its
-/// order (base order, for these shapes).
+/// A point-sized served run (`??o?`, `?po?`) reads its codes point by point
+/// straight into code buffers, in memory as on file, for the one-shot
+/// gather and the chunk stream alike: it reads off the copy only the
+/// columns asked that its terms do not pin, fills the pinned ones with
+/// their codes, and reads no row id. A chunk stream asked for some columns
+/// reads only those, a batch at a time, and hands them out in the order
+/// asked. The codes are the view's rows in its order (base order, for these
+/// shapes).
 #[tokio::test]
-async fn point_sized_served_runs_read_only_their_unpinned_codes() {
+async fn point_sized_served_runs_read_only_the_unpinned_codes_asked() {
     let (_dir, path) = write_store_file(
         modular_quads(2_000, 7, 11),
         LayoutStrategy::Dictionary,
         vec![IndexType::SecondaryByCopy],
     )
     .await;
-    let store = VortexRdfStore::from_file(&path).await.unwrap();
     let (p2, o3) = (iri("p2"), plain_literal("object 3"));
     let codes_read = |rec: &Recorder| {
         rec.picked(|e| match e {
@@ -615,43 +617,102 @@ async fn point_sized_served_runs_read_only_their_unpinned_codes() {
             _ => None,
         })
     };
-    for (tag, view, read) in [
+    for (backend, store) in [
+        ("file", VortexRdfStore::from_file(&path).await.unwrap()),
         (
-            "??o?",
-            matched_view(&store, None, None, Some(&o3), None).await,
-            vec!["s", "p", "g"],
-        ),
-        (
-            "?po?",
-            matched_view(&store, None, Some(&p2), Some(&o3), None).await,
-            vec!["s", "g"],
+            "memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
         ),
     ] {
-        assert!(served_component(&view).is_some(), "{tag}: served");
-        let want = base_ordered_codes(&view).await;
-        assert!(
-            !want.is_empty() && point_sized(want.len() as u64),
-            "{tag}: a point-sized run"
-        );
-        let rec = Recorder::start();
-        assert_eq!(row_list(&view).await, want, "{tag}: gathered");
-        assert_eq!(
-            codes_read(&rec),
-            vec![read.clone()],
-            "{tag}: gathered reads"
-        );
-        // One read a batch of the run's rows.
-        let run = view.debug_serve_row_range().expect("a located run");
-        let batches = ((run.end - run.start) as usize).div_ceil(64);
-        let rec = Recorder::start();
-        let (rows, _) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
-        assert_eq!(rows, want, "{tag}: chunks");
-        assert_eq!(
-            codes_read(&rec),
-            vec![read.clone(); batches],
-            "{tag}: chunk reads, one a batch"
-        );
+        for (tag, view, unpinned) in [
+            (
+                "??o?",
+                matched_view(&store, None, None, Some(&o3), None).await,
+                vec!["s", "p", "g"],
+            ),
+            (
+                "?po?",
+                matched_view(&store, None, Some(&p2), Some(&o3), None).await,
+                vec!["s", "g"],
+            ),
+        ] {
+            let tag = format!("{backend} {tag}");
+            assert!(served_component(&view).is_some(), "{tag}: served");
+            let want = base_ordered_codes(&view).await;
+            assert!(
+                !want.is_empty() && point_sized(want.len() as u64),
+                "{tag}: a point-sized run"
+            );
+            let rec = Recorder::start();
+            assert_eq!(row_list(&view).await, want, "{tag}: gathered");
+            assert_eq!(
+                codes_read(&rec),
+                vec![unpinned.clone()],
+                "{tag}: gathered reads"
+            );
+            // One read a batch of the run's rows, which are the view's.
+            let batches = want.len().div_ceil(64);
+            let rec = Recorder::start();
+            let (rows, _) = collect_code_chunks(&view, &QuadColumn::ALL, 64).await;
+            assert_eq!(rows, want, "{tag}: chunks");
+            assert_eq!(
+                codes_read(&rec),
+                vec![unpinned.clone(); batches],
+                "{tag}: chunk reads, one a batch"
+            );
+            // Asked for the object and the subject, a stream reads the
+            // subject alone and fills the pinned object.
+            let rec = Recorder::start();
+            let (rows, _) = collect_code_chunks(&view, &[QuadColumn::O, QuadColumn::S], 64).await;
+            let asked: Vec<[TermCode; 2]> = want.iter().map(|row| [row[2], row[0]]).collect();
+            assert_eq!(rows, asked, "{tag}: chunks of the columns asked");
+            assert_eq!(
+                codes_read(&rec),
+                vec![vec!["s"]; batches],
+                "{tag}: chunk reads of the columns asked"
+            );
+        }
     }
+}
+
+/// An in-memory served run checked against a bound graph pins the graph:
+/// every row the check keeps holds it, so a point read of the run's codes
+/// fills the graph's column with its code, as it fills the predicate's, and
+/// reads only the free columns asked. `?p2?g1` over three graphs, in
+/// `index:posg`'s order.
+#[tokio::test]
+async fn a_checked_point_sized_run_fills_its_graph() {
+    let _zones = crate::store::test_hooks::ForcedZones::set(true);
+    let graphs: Vec<GraphName> = (0..3).map(numbered_graph).collect();
+    let (_dir, path) = write_store_file(
+        graph_modular_quads(2_000, 4, 7, 11, &graphs),
+        LayoutStrategy::Dictionary,
+        vec![IndexType::SecondaryByCopy],
+    )
+    .await;
+    let store = VortexRdfStore::from_file_in_memory(&path).await.unwrap();
+    let (p2, g1) = (iri("p2"), numbered_graph(1));
+    let view = matched_view(&store, None, Some(&p2), None, Some(&g1)).await;
+    assert_eq!(served_component(&view), Some("index:posg"), "served");
+    let want = posg(base_ordered_codes(&view).await);
+    assert!(
+        !want.is_empty() && point_sized(want.len() as u64),
+        "a point-sized run"
+    );
+    let rec = Recorder::start();
+    let columns = [QuadColumn::G, QuadColumn::S, QuadColumn::P];
+    let (rows, _) = collect_code_chunks(&view, &columns, 64).await;
+    let asked: Vec<[TermCode; 3]> = want.iter().map(|row| [row[3], row[0], row[1]]).collect();
+    assert_eq!(rows, asked, "chunks of the columns asked");
+    let reads = rec.picked(|e| match e {
+        Event::ServedCodesRead(columns) => Some(columns.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        reads,
+        vec![vec!["s"]; want.len().div_ceil(64)],
+        "the subject alone read"
+    );
 }
 
 /// An in-memory copy component projects its quad columns once, on the first

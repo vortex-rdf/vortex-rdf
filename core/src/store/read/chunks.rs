@@ -97,8 +97,11 @@ impl VortexRdfStore {
     /// in its index's order); columns the cache cannot hand out (chunked or
     /// wire-encoded) are read point by point straight into code buffers where
     /// the rows are few (the view's, or a window's), and as row chunks, their
-    /// codes read chunk by chunk, where they are many. On file a served
-    /// view's codes are its index child's chunks, cut to the cap; any other
+    /// codes read chunk by chunk, where they are many. A served view read
+    /// point by point (its kept rows, or a run of at most 1,024 rows) reads,
+    /// on either backend, only the columns of `columns` its terms leave free,
+    /// and fills each one they pin with its code. On file a served view's
+    /// codes are its index child's chunks, cut to the cap; any other
     /// selection taken by id is taken one chunk's ids per pull, and a pending
     /// filter the reads by id leave to the scan is read by its masks first, a
     /// split at a time as the stream reaches it; rows read point by point (a

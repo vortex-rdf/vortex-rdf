@@ -160,23 +160,22 @@ impl PointRows {
     /// read as [`read`](Self::read) reads one column, with runs planned once
     /// for them all: listing a stretch of short runs' rows costs about what
     /// one column's read at them does.
-    pub(super) fn read_columns<const N: usize>(
-        &self,
-        probes: [&SortedProbe<'_>; N],
-    ) -> [Vec<u64>; N] {
+    pub(super) fn read_columns(&self, probes: &[&SortedProbe<'_>]) -> Vec<Vec<u64>> {
         let planned = match self {
             PointRows::Runs(runs) => Some(RunReads::new(runs.iter().cloned())),
             PointRows::Range(_) | PointRows::At(_) => None,
         };
         let len = planned.as_ref().map_or_else(|| self.len(), RunReads::len);
-        probes.map(|probe| {
-            let mut out = vec![0; len];
-            match &planned {
-                Some(planned) => probe.read_runs(planned, &mut out),
-                None => self.read(probe, &mut out),
-            }
-            out
-        })
+        (probes.iter())
+            .map(|probe| {
+                let mut out = vec![0; len];
+                match &planned {
+                    Some(planned) => probe.read_runs(planned, &mut out),
+                    None => self.read(probe, &mut out),
+                }
+                out
+            })
+            .collect()
     }
 
     /// Notes the runs a read of these rows takes whole, by their lengths

@@ -137,6 +137,20 @@ impl ServeDecode {
         T::decode_codes_async(&self.decode_layout, codes).await
     }
 
+    /// A chunk's rows as the code columns `columns`, in their order, each
+    /// taken off the chunk's four ([`chunk_code_columns`](Self::chunk_code_columns)).
+    pub(crate) fn chunk_codes(
+        &self,
+        chunk: &ArrayRef,
+        columns: &[QuadColumn],
+    ) -> Result<Vec<Buffer<TermCode>>> {
+        let codes = self.chunk_code_columns(chunk)?;
+        Ok(columns
+            .iter()
+            .map(|column| codes[column.index()].clone())
+            .collect())
+    }
+
     /// A chunk's rows as four code columns, `(s, p, o, g)`: the code-payload
     /// counterpart of [`decode_columns`](Self::decode_columns) for a
     /// Dictionary decode layout, whose columns hold codes.
@@ -184,6 +198,14 @@ impl ServeDecode {
     }
 }
 
+/// The code columns a read of [`QuadColumn::ALL`] takes, in its order, as
+/// the four `(s, p, o, g)` columns.
+pub(crate) fn all_four(columns: Vec<Buffer<TermCode>>) -> [Buffer<TermCode>; 4] {
+    columns
+        .try_into()
+        .unwrap_or_else(|columns: Vec<_>| unreachable!("{} columns read for four", columns.len()))
+}
+
 /// A served view's sort keys: its copy's key order ([`ServeDecode::keys`])
 /// beside the code each column holds over every row of the view where the
 /// view's terms pin it. The view's run is the run of its pinned leading keys,
@@ -221,6 +243,43 @@ impl ServedKeys {
     /// Each column's pinned code, by its `(s, p, o, g)` position.
     pub(crate) fn pins(&self) -> [Option<TermCode>; 4] {
         self.pinned
+    }
+
+    /// The columns of `columns` a read of the view's rows takes off the
+    /// copy: those the view's terms do not pin, each once, in `(s, p, o,
+    /// g)` order. The read fills the pinned ones with their codes
+    /// ([`fill_pinned`](Self::fill_pinned)).
+    pub(crate) fn unpinned(&self, columns: &[QuadColumn]) -> Vec<QuadColumn> {
+        QuadColumn::ALL
+            .into_iter()
+            .filter(|column| self.pinned(*column).is_none() && columns.contains(column))
+            .collect()
+    }
+
+    /// The code columns `columns` of `len` rows of the view, in their
+    /// order: each the view's terms pin filled with its code, every row of
+    /// the view holding it, and each other one the values `read` holds for
+    /// it, read off the copy (the [`unpinned`](Self::unpinned) columns'
+    /// values, in that order).
+    pub(crate) fn fill_pinned(
+        &self,
+        columns: &[QuadColumn],
+        read: Vec<Vec<u64>>,
+        len: usize,
+    ) -> Vec<Buffer<TermCode>> {
+        let mut read_columns: [Option<Buffer<TermCode>>; 4] = Default::default();
+        for (column, values) in self.unpinned(columns).into_iter().zip(read) {
+            read_columns[column.index()] = Some(Buffer::from(values));
+        }
+        columns
+            .iter()
+            .map(|&column| match self.pinned(column) {
+                Some(code) => Buffer::from(vec![code; len]),
+                None => read_columns[column.index()]
+                    .clone()
+                    .expect("every unpinned column asked was read"),
+            })
+            .collect()
     }
 
     /// The sort keys after the leading ones the view's terms pin, in key
