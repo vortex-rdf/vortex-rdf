@@ -442,7 +442,8 @@ async fn assert_listing(
 /// their codes and rows cost less than the run's rows, and are tested past
 /// that; `<Node>`'s run (a row per node) stops the listing at its search,
 /// whatever the code beside it; a label's run (one row, of `label`) lists a
-/// row the run's pattern leaves out.
+/// row the run's pattern leaves out. The parents are every other node, as
+/// a set of consecutive codes is weighed as the range they fill.
 #[tokio::test]
 async fn listing_weighs_its_codes_and_rows_against_the_test() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -456,7 +457,7 @@ async fn listing_weighs_its_codes_and_rows_against_the_test() {
     for (residency, store) in &stores {
         let sub = code_of(store, "<http://example.org/sub>").await;
         let mut parents = Vec::new();
-        for i in 1..=4 {
+        for i in [1, 3, 5, 7] {
             parents.push(code_of(store, &format!("<http://example.org/n{i:04}>")).await);
         }
         let node = code_of(store, "<http://example.org/Node>").await;
@@ -533,11 +534,11 @@ async fn a_ranges_slice_weighs_two_searches_and_its_rows() {
 }
 
 /// `<p>`'s run of 1,000 quads: 50 of object `<a>`, one each of `<b00>` to
-/// `<b31>`, and 918 of `<z>`, every subject its own.
+/// `<b63>`, and 886 of `<z>`, every subject its own.
 fn projection_quads() -> Vec<Quad> {
     let objects = std::iter::repeat_n("a".to_owned(), 50)
-        .chain((0..32).map(|j| format!("b{j:02}")))
-        .chain(std::iter::repeat_n("z".to_owned(), 918));
+        .chain((0..64).map(|j| format!("b{j:02}")))
+        .chain(std::iter::repeat_n("z".to_owned(), 886));
     objects
         .enumerate()
         .map(|(i, object)| {
@@ -558,7 +559,8 @@ fn projection_quads() -> Vec<Quad> {
 /// test against `<p>`'s 1,000 ([`projection_quads`]), list. From it, a set
 /// too long to list ends at that search: 32 one-row codes at 40 rows a row,
 /// 1,280, end at the sixteenth, not the twenty-fifth, where the rows listed
-/// alone would.
+/// alone would. The one-row codes are every other `<b..>`, as a set of
+/// consecutive codes is listed as the range they fill.
 #[tokio::test]
 async fn listing_projects_its_rows_from_the_sixteenth_search() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -573,7 +575,7 @@ async fn listing_projects_its_rows_from_the_sixteenth_search() {
         let p = code_of(store, "<http://example.org/p>").await;
         let a = code_of(store, "<http://example.org/a>").await;
         let mut ones = Vec::new();
-        for j in 0..32 {
+        for j in (0..64).step_by(2) {
             ones.push(code_of(store, &format!("<http://example.org/b{j:02}>")).await);
         }
         assert!(a < ones[0], "{residency}: `<a>` is searched first");
@@ -1137,11 +1139,13 @@ async fn a_repeated_code_lists_its_rows_once() {
     }
 }
 
-/// A set built as `Keep::Set` with a code twice asks the listing question
-/// with both codes, as the rule counted them, though it searches the code
-/// once.
+/// The listing question counts a set's codes as its searches take them: a
+/// set built as `Keep::Set` with a code twice asks it with both codes, as
+/// the rule counted them, though it searches the code once, and a set of
+/// three consecutive codes asks it with two, the ends of the range they
+/// fill.
 #[tokio::test]
-async fn a_repeated_code_counts_in_the_listing_question() {
+async fn the_listing_question_counts_a_sets_codes_as_its_searches_take_them() {
     use crate::store::query::planner::Question;
     use crate::store::test_hooks::ForcedListingTestRows;
 
@@ -1155,25 +1159,26 @@ async fn a_repeated_code_counts_in_the_listing_question() {
     for (residency, store) in &stores {
         let sub = code_of(store, "<http://example.org/sub>").await;
         let parent = code_of(store, "<http://example.org/n0002>").await;
-        let twice = Probe::from(CodePattern::new(None, Some(sub), None, None)).keep(
-            QuadColumn::O,
-            Keep::Set(vortex_buffer::Buffer::from(vec![parent, parent])),
-        );
-        let rec = Recorder::start();
-        assert_eq!(
-            store.count_probe(&twice).await.unwrap(),
-            5,
-            "{residency}: count"
-        );
-        let codes = rec.picked(|event| match event {
-            Event::Planned {
-                question: Question::Listing { codes, .. },
-                ..
-            } => Some(*codes),
-            _ => None,
-        });
-        assert!(!codes.is_empty(), "{residency}: the listing was asked");
-        assert!(codes.iter().all(|&n| n == 2), "{residency}: {codes:?}");
+        let third = code_of(store, "<http://example.org/n0004>").await;
+        assert_eq!(third, parent + 2, "{residency}: consecutive codes");
+        let twice = Keep::Set(vortex_buffer::Buffer::from(vec![parent, parent]));
+        // Five children a parent.
+        for (keep, children) in [(twice, 5), (Keep::set(parent..=third), 15)] {
+            let probe = Probe::from(CodePattern::new(None, Some(sub), None, None))
+                .keep(QuadColumn::O, keep.clone());
+            let rec = Recorder::start();
+            let tag = format!("{residency}: {keep:?}");
+            assert_eq!(store.count_probe(&probe).await.unwrap(), children, "{tag}");
+            let codes = rec.picked(|event| match event {
+                Event::Planned {
+                    question: Question::Listing { codes, .. },
+                    ..
+                } => Some(*codes),
+                _ => None,
+            });
+            assert!(!codes.is_empty(), "{tag}: the listing was asked");
+            assert!(codes.iter().all(|&n| n == 2), "{tag}: {codes:?}");
+        }
     }
 }
 

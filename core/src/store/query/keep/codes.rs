@@ -1,8 +1,11 @@
 //! What a keep admits ([`Keep`]): a set of term codes or a half-open range
 //! of them. A row loop tests codes against the keep compiled for it
 //! ([`KeepTest`]): a range compare, a bitmap over a set's span, or a binary
-//! search of a set too sparse for one, each kind with its own loop.
+//! search of a set too sparse for one, each kind with its own loop. A set of
+//! consecutive codes is searched, priced and tested as the range it fills
+//! ([`Keep::as_searched`]).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use vortex_buffer::Buffer;
@@ -53,9 +56,32 @@ impl Keep {
         }
     }
 
-    /// The keep compiled for a row loop over at most `rows` rows.
+    /// The keep as its searches, prices and tests take it: a set of two or
+    /// more consecutive codes as the range it fills, searched at its two ends
+    /// and tested by a compare; any other keep as it is. A set of one code
+    /// stays a set, one search where a range takes two; a set built as
+    /// `Keep::Set` directly that is out of order or repeats a code stays one
+    /// too, and so does a set ending at the last code, whose range would end
+    /// past it.
+    pub(in crate::store::query) fn as_searched(&self) -> Cow<'_, Keep> {
+        if let Keep::Set(set) = self
+            && let codes @ [first, .., last] = set.as_slice()
+            && codes
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+            && let Some(end) = last.checked_add(1)
+        {
+            return Cow::Owned(Keep::Range(*first, end));
+        }
+        Cow::Borrowed(self)
+    }
+
+    /// The keep compiled for a row loop over at most `rows` rows: a range,
+    /// or a set of consecutive codes ([`as_searched`](Self::as_searched)),
+    /// as a compare; any other set as a bitmap over its span or a binary
+    /// search ([`bitmap_span_cap`]).
     pub(in crate::store::query) fn test(&self, rows: usize) -> KeepTest {
-        match self {
+        match &*self.as_searched() {
             Keep::Range(lo, hi) => KeepTest::Range(*lo, *hi),
             Keep::Set(set) => {
                 let codes = set.as_slice();
@@ -86,9 +112,10 @@ impl Keep {
     }
 
     /// The keep as a test of chunks of term codes ([`ChunkTest`]) holding at
-    /// most `rows` rows between them: a range by Vortex's `between` kernel
-    /// over the chunk as it is encoded, a set over the decoded codes, each
-    /// tested as [`test`](Self::test) does.
+    /// most `rows` rows between them: a range, or a set of consecutive codes
+    /// ([`as_searched`](Self::as_searched)), by Vortex's `between` kernel
+    /// over the chunk as it is encoded, any other set over the decoded codes,
+    /// each tested as [`test`](Self::test) does.
     #[cfg(feature = "file-io")]
     pub(super) fn chunk_test(&self, rows: usize) -> ChunkTest {
         use std::sync::Arc;
@@ -100,7 +127,7 @@ impl Keep {
         use vortex_functions::expr::between;
         use vortex_mask::Mask;
 
-        match self {
+        match &*self.as_searched() {
             Keep::Range(lo, hi) => {
                 let expr = if hi <= lo {
                     lit(false)

@@ -248,10 +248,10 @@ impl LocatedRun {
             if !listable(slot) {
                 continue;
             }
-            // A reference run lists a range past two codes as its slice, even
-            // within a span its codes' runs would be cut to, and this is the
-            // listing's search count.
-            let codes = Listing::least_searches(kept);
+            // The searches the run's listing makes: a range past two codes
+            // listed as its slice, as is a set of as many consecutive codes
+            // on a run no subject range cut.
+            let codes = Listing::reference_searches(kept, span.is_some());
             let weigh = |reach, first| weigh_listing(codes, rows, reach, first);
             let now = weigh(reach, first)(0, 0);
             let mut later =

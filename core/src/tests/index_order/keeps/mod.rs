@@ -356,6 +356,47 @@ async fn object_keeps_search_the_predicate_run() {
     }
 }
 
+/// An object keep of a predicate's served view (`?p2??`, sorted by object
+/// inside its run) that is a set of consecutive codes is searched as the
+/// range it fills, at its two ends, however many codes it holds: unpriced
+/// by its codes, it keeps the rows brute force keeps, in the index's order,
+/// and stays served. As many codes with gaps between them cost more to
+/// search than testing the view's rows, which a pass does. Over the view
+/// and a window of it, in memory and on file.
+#[tokio::test]
+async fn a_set_of_consecutive_objects_is_searched_as_the_range_it_fills() {
+    for (residency, _dir, store) in served_stores().await {
+        let (p, want) = p2_view(&store).await;
+        // A thousand codes from the second object's, most no row's object.
+        let from = objects_of(&want)[1];
+        let consecutive = Keep::set(from..from + 1_000);
+        let gapped = Keep::set((from..from + 2_000).step_by(2));
+        let window = p.window(5, 300).await.unwrap();
+        for (shape, view, rows) in [("view", &p, &want[..]), ("window", &window, &want[5..305])] {
+            let tag = format!("{residency}, {shape}");
+            let rec = Recorder::start();
+            let (kept, paths) = keep_recorded(view, QuadColumn::O, &consecutive).await;
+            let expected = kept_of(rows, QuadColumn::O, &consecutive);
+            let searched = KeepPaths::searched(expected.len());
+            assert_kept(&kept, paths, searched, &expected, "index:posg", &tag).await;
+            let priced = rec.count_where(|e| {
+                matches!(
+                    e,
+                    Event::Planned {
+                        question: Question::ServedSearch { .. },
+                        ..
+                    }
+                )
+            });
+            assert_eq!(priced, 0, "{tag}: priced as a range");
+            drop(rec);
+            let (kept, paths) = keep_recorded(view, QuadColumn::O, &gapped).await;
+            let expected = kept_of(rows, QuadColumn::O, &gapped);
+            assert_passed_once(&kept, paths, &expected, "index:posg", &tag).await;
+        }
+    }
+}
+
 /// A small subject keep of a predicate's whole served view (`?p2??`, whose
 /// run is sorted by object before subject) is located in the subject-sorted
 /// base: each subject's run found by binary search, narrowed to the view's

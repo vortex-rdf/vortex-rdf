@@ -88,7 +88,7 @@ impl LocatedRun {
     /// file cost more than a first block (70 against 15 µs): a window the
     /// run's first rows fill reads them row by row and asks nothing (a gap
     /// run weighing a set of subjects again asked them for its checks
-    /// before: `located/keep.rs`), and
+    /// before: `located/keep/decline.rs`), and
     /// one they leave short asks them once its walk has read
     /// [`FIRST_GAP_BLOCK`] rows ([`window_of_matches`](Self::window_of_matches)).
     /// A window taking no row reads none and asks nothing.
