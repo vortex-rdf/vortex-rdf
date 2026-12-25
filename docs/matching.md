@@ -1146,10 +1146,13 @@ are checked, not sorted
 ([`sorted_row_ids`](../core/src/store/indexes/row_ids.rs)); a copy run's scatter
 over a window of the base, and while that window holds under 64 rows per
 rid they are set as bits of a bitmap over it and read back in order, two
-linear passes where a comparison sort costs `n log n`; only rids spread
-wider than that are compared. Intersecting the ids with a selection far
-smaller than they are (a match chained on a view of a few ids) searches the
-longer list for each of the shorter's instead of merging the two.
+linear passes where a comparison sort costs `n log n`; rids spread wider
+that come in two ascending runs, or in up to four from 2,048 rids (a
+listing's codes laid end to end), are merged as they come, a linear pass a
+level, and only the rest are compared. Intersecting the ids with a
+selection far smaller than they are (a match chained on a view of a few
+ids) searches the longer list for each of the shorter's instead of merging
+the two.
 
 ### 8.4 Serve plans, side by side
 
@@ -2076,8 +2079,9 @@ table's rows of a subject range that cut it, and an uncut one's not at all,
 as the run checks the rows listed by row id), and the runs merge by row id
 into the kept rows, in base order, sorted as a copy run's rids are
 ([§8.3](#83-secondarybyreference--sorted-val-rid-pairs)): as the bits of a
-bitmap over their span where it holds under 64 rows per rid, compared only
-where they spread wider.
+bitmap over their span where it holds under 64 rows per rid, merged as they
+come where they spread wider in two ascending runs, or in up to four from
+2,048 rids (as two to four codes' ascending rows do), compared otherwise.
 
 A range lists one of two ways, as does a set of two or more consecutive
 codes, listed, and priced, as the range it fills (`Keep::as_searched`),
