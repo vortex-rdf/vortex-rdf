@@ -1121,6 +1121,49 @@ async fn a_served_views_subject_range_moves_before_a_graph_keep() {
     }
 }
 
+/// By copy, in memory, `big`'s served views over a store that also holds
+/// `index:ref-p` written without its own `g`, as a foreign writer's file
+/// may, and an `index:posg` whose `p` no probe reads: the located run of
+/// `?p?g` is `index:ref-p`'s, checking the graph by row id. A range of 50
+/// subjects cuts it to the range's rows, and every read takes them from
+/// the cut run, the read of every row too, which reads the range's rows
+/// alone where a pass would test every row of the view: a window read
+/// first holds the rows the whole read then gives there, in base order,
+/// and the rows are brute force's.
+#[tokio::test]
+async fn a_served_range_over_a_run_checking_by_id_moves_every_read() {
+    use crate::store::indexes::ALL_INDEX_TYPES;
+
+    if !locate_enabled() {
+        return;
+    }
+    let mut built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(range_quads()),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+    )
+    .await
+    .unwrap();
+    with_pco_component_column(&mut built, "index:posg", QuadColumn::P);
+    without_component_column(&mut built, "index:ref-p", "g");
+    let store = VortexRdfStore::from_built(built).unwrap();
+    for (name, pattern) in big_patterns(&store).await {
+        let view = pattern_view(&store, name).await;
+        assert!(served_component(&view).is_some(), "{name}: served");
+        let range = subjects(&store, 100, 150).await;
+        let mut want = brute(&store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        want.sort_unstable();
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        let window = row_list(&kept.window(5, 20).await.unwrap()).await;
+        let rec = Recorder::start();
+        let whole = row_list(&kept).await;
+        assert_eq!(moves_read(&rec), [want.len()], "{name}: the cut read");
+        assert_eq!(served_passes(&rec), 0, "{name}: no pass");
+        assert_eq!(window, whole[5..25], "{name}: the window's rows");
+        assert_eq!(whole, want, "{name}: rows, in base order");
+    }
+}
+
 /// By copy, in memory, `big`'s served views over an `index:posg` whose `p`
 /// no probe reads (pcodec): the match finds `big`'s run by a search of its
 /// own, but no located run reads `index:posg` through its probes, so a
