@@ -328,12 +328,14 @@ impl InMemoryServePlan {
     /// The code columns `columns` of the component's rows `read` takes, in
     /// their order, read point by point at their global positions through
     /// the component's cached probes, with no slice or take ([`PointRead`]):
-    /// kept rows at their positions a chunk of the column at a time, a range
-    /// in one pass, and runs planned by their lengths once for every column
-    /// read ([`RunReads`]: a long run in one pass, a stretch of short ones at
-    /// their rows in one batched read). Only the columns the view's terms do
-    /// not pin are read; the pinned ones are filled with their codes
-    /// ([`ServedKeys::fill_pinned`]), as a file plan fills them.
+    /// kept rows at their positions in one batched read, a range in one pass,
+    /// and runs planned by their lengths once for every column read
+    /// ([`RunReads`]: a long run in one pass, a stretch of short ones at
+    /// their rows in one batched read). Only the columns of `columns` the
+    /// view's terms do not pin are read, each once
+    /// ([`ServedKeys::unpinned`]); the pinned ones are filled with their
+    /// codes ([`ServedKeys::fill_pinned`]), as a file plan's code reads fill
+    /// them.
     /// Each column read as the `u64`s its probe reads, which are the child's
     /// codes (a code column is `u64`, and a probe reads every width as one).
     /// The point read behind the decoded and the code-payload serve and the

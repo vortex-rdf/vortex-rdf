@@ -1166,11 +1166,15 @@ the layout the copies store (`Dictionary` codes, else `Default` strings — even
 TypedObject store's copies decode as `Default`). A serve read takes those four
 columns only: a file plan's scan and its rows at positions project them, and an
 in-memory plan slices or takes a struct of them. A point read of a `Dictionary`
-copy (its kept rows, or a run within the point-read cap) reads, on either
-backend, only the columns the view's terms leave free, straight into code
-buffers, and fills each pinned one with its code; `code_chunks` reads only the
-free columns among those it asks for, where a slice, a take or a scan reads all
-four and keeps the asked ones. The copy's `rid` column is read
+copy (its kept rows, the runs a keep's searches found, or a run within the
+point-read cap) reads only the columns the view's terms leave free, straight
+into code buffers, and fills each pinned one with its code: every such read in
+memory, and on file the code reads and the decoded reads (`quads()` and its
+chunks); `code_chunks` reads only the free columns among those it asks for,
+where a slice, a take or a scan reads all four and keeps the asked ones. A file
+plan's `row_chunks()` still reads all four at the rows
+([`rows_at`](../core/src/store/indexes/serve/file.rs#L256)). The copy's `rid`
+column is read
 where a view needs its base row ids, at its rows alone: a keep that tests its
 rows, a partition or chained match, a read that gathers the base at the ids.
 In memory, rows that take a quarter of the run or more decode the run's ids
