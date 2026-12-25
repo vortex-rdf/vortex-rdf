@@ -48,7 +48,8 @@ impl Keep {
     }
 
     /// How rows of exact bounds `min..=max` stand on this keep, as
-    /// [`ZoneCodes::on_bounds`] answers on its codes, with no pass over a
+    /// [`ZoneCodes::on_bounds`] answers on its codes (crossed bounds settling
+    /// nothing), with no pass over a
     /// set's codes: a binary search finds those within the bounds, and they
     /// fill the bounds only where they are as many as the codes the bounds
     /// span, a code a set built by hand names twice counted once.
@@ -56,6 +57,9 @@ impl Keep {
         let Keep::Set(codes) = self else {
             return self.zone_codes().on_bounds(min, max);
         };
+        if min > max {
+            return None;
+        }
         let codes = &codes[codes.partition_point(|&code| code < min)..];
         let inside = &codes[..codes.partition_point(|&code| code <= max)];
         if inside.is_empty() {
@@ -443,6 +447,15 @@ mod tests {
         assert_eq!(Keep::set([0, top]).on_bounds(0, top), None);
         assert_eq!(Keep::Range(0, top).on_bounds(0, top), None);
         assert_eq!(Keep::Range(1, top).on_bounds(0, 0), Some(false));
+    }
+
+    /// Crossed bounds, a minimum above the maximum, which no valid zone or
+    /// footer holds, settle no keep.
+    #[test]
+    fn crossed_bounds_settle_no_keep() {
+        assert_eq!(Keep::set([3, 5, 9]).on_bounds(9, 3), None);
+        assert_eq!(Keep::set([4]).on_bounds(9, 3), None);
+        assert_eq!(Keep::range(0..100).on_bounds(50, 10), None);
     }
 
     /// Two disjoint selections merge in base order, whatever their shapes;

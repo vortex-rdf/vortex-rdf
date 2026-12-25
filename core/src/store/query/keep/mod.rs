@@ -229,6 +229,7 @@ impl VortexRdfStore {
     /// [`keep_many`]: Self::keep_many
     pub async fn keep(&self, column: QuadColumn, keep: &Keep) -> Result<Self> {
         self.ensure_code_view("keep")?;
+        let keep = &*keep.ascending();
         if keep.is_empty() {
             return Ok(self.empty_view());
         }
@@ -578,20 +579,26 @@ impl VortexRdfStore {
     }
 }
 
-/// `keeps` in column order: the subject's first, then the predicate's, the
+/// `keeps` in column order, each with its codes ascending and unique
+/// ([`Keep::ascending`]): the subject's first, then the predicate's, the
 /// object's and the graph's, the keeps of one column in the order given.
 /// The order [`keep_many`](VortexRdfStore::keep_many) and a probe's reads
 /// run a list of keeps in, whatever its order, so every order of a list
 /// keeping each column once takes one path: the subject's keep first, which
 /// a served view or a by-reference run may locate in the base only while no
-/// keep waits before it. Borrowed where `keeps` are in that order already.
+/// keep waits before it. Borrowed where `keeps` are so already.
 pub(in crate::store::query) fn in_column_order(
     keeps: &[(QuadColumn, Keep)],
 ) -> Cow<'_, [(QuadColumn, Keep)]> {
-    if keeps.is_sorted_by_key(|(column, _)| column.index()) {
+    if keeps.is_sorted_by_key(|(column, _)| column.index())
+        && keeps.iter().all(|(_, keep)| keep.is_ascending())
+    {
         return Cow::Borrowed(keeps);
     }
-    let mut ordered = keeps.to_vec();
+    let mut ordered: Vec<_> = keeps
+        .iter()
+        .map(|(column, keep)| (*column, keep.ascending().into_owned()))
+        .collect();
     ordered.sort_by_key(|(column, _)| column.index());
     Cow::Owned(ordered)
 }

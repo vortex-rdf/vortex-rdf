@@ -38,12 +38,16 @@ impl ZoneCodes {
 
     /// How rows of exact bounds `min..=max` stand: `Some(false)` where
     /// none can hold an admitted code, `Some(true)` where every one holds
-    /// one, `None` where the bounds settle neither. One code is
+    /// one, `None` where the bounds settle neither, as crossed bounds (`min`
+    /// above `max`, which no rows' bounds are) settle nothing. One code is
     /// [`eq_on_bounds`]; a range holds no row past either end of the bounds
     /// and every row where it spans them; a set holds no row where none of
     /// its codes lies within the bounds and every row where they are every
     /// code from `min` to `max`.
     pub(crate) fn on_bounds(&self, min: u64, max: u64) -> Option<bool> {
+        if min > max {
+            return None;
+        }
         match self {
             ZoneCodes::One(code) => eq_on_bounds(min, max, *code),
             ZoneCodes::Range(range) => {
@@ -151,6 +155,18 @@ mod tests {
         assert_eq!(set(&[0, top]).on_bounds(0, top), None);
         assert_eq!(set(&[0, top]).on_bounds(1, top - 1), Some(false));
         assert_eq!(set(&[top]).on_bounds(top, top), Some(true));
+    }
+
+    /// Crossed bounds, a minimum above the maximum, which no valid zone or
+    /// footer holds, settle nothing: no rule reads them as a zone's codes.
+    #[test]
+    fn crossed_bounds_settle_nothing() {
+        let set = |codes: &[u64]| ZoneCodes::Set(codes.iter().copied().collect());
+        assert_eq!(ZoneCodes::One(5).on_bounds(9, 3), None);
+        assert_eq!(ZoneCodes::One(9).on_bounds(9, 3), None);
+        assert_eq!(ZoneCodes::Range(0..100).on_bounds(50, 10), None);
+        assert_eq!(set(&[3, 5, 9]).on_bounds(9, 3), None);
+        assert_eq!(set(&[4]).on_bounds(9, 3), None);
     }
 
     /// A zone's recorded values settle what its bounds leave open: none
