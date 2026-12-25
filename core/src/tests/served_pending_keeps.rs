@@ -513,6 +513,34 @@ async fn a_view_read_before_its_subject_set_still_plans_it() {
     }
 }
 
+/// A keep planned again with a served view's waiting lookup returns a new
+/// view and leaves the one it was called on as it was. Unread, that view's
+/// lookup still waits, and its own read runs it over the run, none of its
+/// rows narrowed to the subjects. Read, the run the read cached stays, and
+/// a later read takes it with no keep run again.
+#[tokio::test]
+async fn a_view_planned_again_keeps_its_waiting_keeps_and_its_run() {
+    let _min = ForcedWaitingLookupMin::set(3);
+    let (_dir, stores) = served_keep_stores().await;
+    let keeps_run = |rec: &Recorder| rec.count_where(|e| matches!(e, Event::PendingKeepsRun(_)));
+    for (residency, store) in &stores {
+        let rows = Run::Whole.rows(store).await;
+        let keeps = object_lookup_and_subjects(&rows);
+        let want = admitted(&rows, &keeps[..1]);
+        let objects = Run::Whole.view(store).await;
+        let objects = objects.keep(keeps[0].0, &keeps[0].1).await.unwrap();
+        for read in [false, true] {
+            let what = format!("{residency}, read {read}");
+            let planned = objects.keep(keeps[1].0, &keeps[1].1).await.unwrap();
+            assert_eq!(served_component(&planned), None, "{what}: planned");
+            let rec = Recorder::start();
+            assert_eq!(row_list(&objects).await, want, "{what}: its rows");
+            let ran = usize::from(!read);
+            assert_eq!(keeps_run(&rec), ran, "{what}: its keeps run");
+        }
+    }
+}
+
 /// A subject range kept after a served view's object lookup that waits
 /// reads as `keep_many` keeps the two: the same rows, in the same order.
 #[tokio::test]
