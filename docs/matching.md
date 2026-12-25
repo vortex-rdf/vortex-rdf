@@ -1703,7 +1703,10 @@ whether or not a read ran them: its subject set kept after keeps waiting on
 it is located in the base, in base order, as when kept first (on any other
 view, by reference, with no index or of a pattern no copy serves, a subject
 set is located or searched beneath waiting keeps, so nothing is planned
-again). Keeps called one at
+again). Each such keep plans every keep waiting before it again, none of
+their rows read, so a chain alternating a column with an earlier one (`g`,
+then `o`, then `g`, ...) plans in time growing with the square of its
+length, where `keep_many` plans the same keeps once. Keeps called one at
 a time so read alike in any order but behind a keep that ran when called,
 which is not planned again: a few objects searched in the run, then
 subjects, pass the subjects over the rows the search left, in the index's
@@ -1720,7 +1723,7 @@ waiting before it. `keep_many` runs its
 keeps in column order, the subject's first, then the predicate's, the
 object's and the graph's (one column's in the order given), whatever order
 it is given them in
-([`in_column_order`](../core/src/store/query/keep/mod.rs#L581)): a subject
+([`in_column_order`](../core/src/store/query/keep/mod.rs#L585)): a subject
 set it is given is kept before any keep that waits, located in the base as
 it is when kept first, and every order of a list keeping each column once
 reads alike (two keeps of one column keep the same rows in either order). A

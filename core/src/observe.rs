@@ -267,13 +267,19 @@ pub(crate) enum Event {
     /// rows of the range, kept this many of those rows, at most the read's
     /// reach: none of the view's rows tested.
     ServedRangeMoved(usize),
-    /// An unserved view's keep left waiting on the view for its first read:
-    /// one only a pass over its rows answers, or one on `p`, `o` or `g` of
-    /// a by-reference view, its run's ids unread.
+    /// A keep left waiting on a view for its first read: one only a pass
+    /// over its rows answers, or one on `p`, `o` or `g` of a by-reference
+    /// view, its run's ids unread. Recorded by each plan that leaves the
+    /// keep waiting, so once more for each keep waiting on a served view
+    /// when a keep of an earlier column plans them again with it
+    /// ([`keep`](crate::VortexRdfStore::keep)).
     KeepPending,
     /// A served view's lookup that finds the kept rows in order (a search
-    /// of its run, or a location of its subjects in the base), left waiting
-    /// on the view for its read, which may stop it at its reach.
+    /// of its run, a location of its subjects in the base, or a subject
+    /// range whose run moves to the base's rows of it), left waiting on the
+    /// view for its read, which may stop it at its reach. Recorded by each
+    /// plan that leaves it waiting, as [`KeepPending`](Self::KeepPending)
+    /// is.
     LookupWaiting,
     /// A read ran this many keeps waiting on a view over its every row, the
     /// view's run, cached for the view and its clones: on a by-reference

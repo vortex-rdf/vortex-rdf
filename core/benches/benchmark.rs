@@ -1356,14 +1356,16 @@ async fn range_codes(
 }
 
 /// The subject-range store of `at` ([`subject_range_file`]) beside its
-/// predicate `name`, 400 of its names, every 50th (`n00000`, `n00050`,
-/// ...), and the first 100 of their subjects. A bench cannot see the path
-/// it times: the core test
-/// `the_object_then_subject_benches_locate_the_subjects` holds that the
-/// names wait as a pass over the view's 20,000 rows and that the subjects
-/// kept after them are planned with them, located in the base first.
+/// predicate `name`, every `every`th of its names (`n00000`, then
+/// `n{every:05}`, ...), and the first 100 of their subjects. A bench cannot
+/// see the path it times: the core tests
+/// `the_object_then_subject_benches_locate_the_subjects` and
+/// `the_searched_object_then_subject_benches_locate_the_subjects` hold
+/// what each cell's names do, and that the subjects kept after them are
+/// planned with them, located in the base first.
 fn object_then_subject_view(
     at: RangeStore,
+    every: usize,
 ) -> (
     VortexRdfStore,
     NamedNode,
@@ -1372,7 +1374,7 @@ fn object_then_subject_view(
 ) {
     let RangeStore(index, residency) = at;
     let store = rt().block_on(residency.open(&subject_range_file(index)));
-    let named: Vec<usize> = (0..RANGE_SUBJECTS).step_by(50).collect();
+    let named: Vec<usize> = (0..RANGE_SUBJECTS).step_by(every).collect();
     let (names, subjects) = rt().block_on(async {
         let names = range_codes(&store, "n", &named).await;
         let subjects = range_codes(&store, "s", &named[..100]).await;
@@ -1386,15 +1388,19 @@ fn object_then_subject_view(
     )
 }
 
-/// `COUNT` of the view `(? name ? ?)` kept to [`object_then_subject_view`]'s
-/// 400 names, then to 100 of their subjects, one keep at a time:
+/// `COUNT` of the view `(? name ? ?)` of [`object_then_subject_view`]'s
+/// store kept to its names, then to its subjects, one keep at a time:
 /// `match_pattern`, `keep` on the object, `keep` on the subject and `size`,
-/// run afresh each iteration. The subjects, planned with the names that
-/// wait, are located in the base and the names tested at their 100 rows,
-/// where passing the view's 20,000 rows tested both.
-#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
-fn view_keep_object_then_subject(bencher: divan::Bencher, at: &RangeStore) {
-    let (store, name, names, subjects) = object_then_subject_view(*at);
+/// run afresh each iteration.
+fn bench_object_then_subject(
+    bencher: divan::Bencher,
+    (store, name, names, subjects): (
+        VortexRdfStore,
+        NamedNode,
+        vortex_rdf_core::Keep,
+        vortex_rdf_core::Keep,
+    ),
+) {
     bencher.bench(|| {
         rt().block_on(async {
             let kept = store
@@ -1410,6 +1416,33 @@ fn view_keep_object_then_subject(bencher: divan::Bencher, at: &RangeStore) {
             black_box(kept.size().await.expect("size"))
         })
     });
+}
+
+/// [`bench_object_then_subject`] of 400 names, every 50th, then 100 of
+/// their subjects. The names wait as a pass over the view's 20,000 rows;
+/// the subjects, planned with them, are located in the base and the names
+/// tested at their 100 rows, where passing the view's 20,000 rows tested
+/// both.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_keep_object_then_subject(bencher: divan::Bencher, at: &RangeStore) {
+    bench_object_then_subject(bencher, object_then_subject_view(*at, 50));
+}
+
+/// The subject-range stores whose views a copy index serves.
+const SERVED_RANGE_STORES: &[RangeStore] = &[
+    RangeStore(Index::ByCopy, DictResidency::Resident),
+    RangeStore(Index::ByCopy, DictResidency::FileBacked),
+];
+
+/// [`bench_object_then_subject`] of 200 names, every 100th, then 100 of
+/// their subjects, by copy: at least the 128 codes a served view's lookup
+/// needs to wait, and at most the 220 a search of the view's 20,000 rows
+/// answers, so the names wait as a lookup of the served run. The subjects,
+/// planned with it, are located in the base and the names tested at their
+/// 100 rows, the lookup never run.
+#[divan::bench(args = SERVED_RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_keep_searched_object_then_subject(bencher: divan::Bencher, at: &RangeStore) {
+    bench_object_then_subject(bencher, object_then_subject_view(*at, 100));
 }
 
 /// Nodes of the by-reference tree ([`tree_file`]).
