@@ -1723,7 +1723,7 @@ waiting before it. `keep_many` runs its
 keeps in column order, the subject's first, then the predicate's, the
 object's and the graph's (one column's in the order given), whatever order
 it is given them in
-([`in_column_order`](../core/src/store/query/keep/mod.rs#L585)): a subject
+([`in_column_order`](../core/src/store/query/keep/mod.rs#L587)): a subject
 set it is given is kept before any keep that waits, located in the base as
 it is when kept first, and every order of a list keeping each column once
 reads alike (two keeps of one column keep the same rows in either order). A
