@@ -7,12 +7,13 @@
 //! called with no keep waiting, waits too (`served_lookup_waits`): a search
 //! of its run, or a location of its subjects in the base, whose kept view
 //! reads off the base in base order; its own read may stop it; a keep after
-//! it runs it first, as it ran when called. But a keep that `keep_many`
-//! runs before a waiting one, of an earlier column, plans them all as
-//! `keep_many` does, over the rows beneath them, whether or not a read ran
-//! them ([`waits_past`](VortexRdfStore::waits_past)): a served view's
-//! subject set kept after keeps that wait is located in the base first, as
-//! it is when kept first. Where a read ran them, the keep narrows their run
+//! it runs it first, as it ran when called. But on a served view a keep
+//! that `keep_many` runs before a waiting one, of an earlier column, plans
+//! them all as `keep_many` does, over the rows beneath them, whether or not
+//! a read ran them ([`waits_past`](VortexRdfStore::waits_past)): its subject
+//! set kept after keeps that wait is located in the base first, as it is
+//! when kept first (elsewhere a subject set is located or searched beneath
+//! waiting keeps). Where a read ran them, the keep narrows their run
 //! instead wherever planning again would only pass the rows beneath them,
 //! every one tested again for the run's fewer: where the keeps would all
 //! wait again as passes

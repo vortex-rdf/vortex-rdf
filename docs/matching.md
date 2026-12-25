@@ -1692,10 +1692,12 @@ keep the rows above answer without a pass (a binary search, a location,
 point reads, a served view's pinned code or search) narrows the rows
 beneath it at once, so the kept rows are those the keeps leave run when
 called, in the same order: base order, or a served view's index's order.
-But a keep of a column `keep_many` runs before a waiting keep's plans them
-all as `keep_many` does, over the rows beneath them, whether or not a read
-ran them: a served view's subject set kept after keeps waiting on it is
-located in the base, in base order, as when kept first. Keeps called one at
+But on a served view a keep of a column `keep_many` runs before a waiting
+keep's plans them all as `keep_many` does, over the rows beneath them,
+whether or not a read ran them: its subject set kept after keeps waiting on
+it is located in the base, in base order, as when kept first (by reference
+and with no index, a subject set is located or searched beneath waiting
+keeps, so nothing is planned again). Keeps called one at
 a time so read alike in any order but behind a keep that ran when called,
 which is not planned again: a few objects searched in the run, then
 subjects, pass the subjects over the rows the search left, in the index's
@@ -1712,7 +1714,7 @@ waiting before it. `keep_many` runs its
 keeps in column order, the subject's first, then the predicate's, the
 object's and the graph's (one column's in the order given), whatever order
 it is given them in
-([`in_column_order`](../core/src/store/query/keep/mod.rs#L568)): a subject
+([`in_column_order`](../core/src/store/query/keep/mod.rs#L580)): a subject
 set it is given is kept before any keep that waits, located in the base as
 it is when kept first, and every order of a list keeping each column once
 reads alike (two keeps of one column keep the same rows in either order). A

@@ -353,6 +353,42 @@ async fn one_at_a_time(
     row_list(&kept).await
 }
 
+/// Only a served view plans a keep again with the keeps waiting on it:
+/// there a subject set is located only as the view's first keep, so one
+/// kept after waiting graphs is located in the base, the graphs planned
+/// again over its rows, a view on the base. By reference and with no index,
+/// a subject set is located or searched beneath waiting keeps, so planning
+/// the graphs again would build the view the subject keep builds: they wait
+/// as they did, and no keep waits again.
+#[tokio::test]
+async fn only_a_served_view_plans_a_keep_again_with_the_waiting_ones() {
+    let (_dirs, stores) = stores().await;
+    let (mut served, mut unserved) = (0, 0);
+    for (name, store) in &stores {
+        let view = p0(store).await;
+        let rows = row_list(&view).await;
+        let [subjects, _, graphs] = keeps_of(&rows);
+        let rec = Recorder::start();
+        let waiting = view.keep(graphs.0, &graphs.1).await.unwrap();
+        let waited = rec.count_where(|e| matches!(e, Event::KeepPending));
+        let kept = waiting.keep(subjects.0, &subjects.1).await.unwrap();
+        if waited == 1 && served_component(&view).is_some() {
+            assert_eq!(served_component(&kept), None, "{name}: on the base");
+            served += 1;
+        } else if waited == 1 {
+            let again = rec.count_where(|e| matches!(e, Event::KeepPending));
+            assert_eq!(again, 1, "{name}: no keep waits again");
+            unserved += 1;
+        }
+        let want = sorted(admitted(&rows, &[graphs, subjects]));
+        assert_eq!(sorted(row_list(&kept).await), want, "{name}");
+    }
+    assert!(
+        served > 0 && unserved > 0,
+        "graphs wait on either kind of view"
+    );
+}
+
 /// A list holding a keep that settles the view empty, one holding no code
 /// or one past every code of its column, reads as that keep alone does in
 /// every residency of every index set: no keep before it is looked up or
