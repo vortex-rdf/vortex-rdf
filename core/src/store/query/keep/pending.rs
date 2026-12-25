@@ -459,7 +459,8 @@ impl VortexRdfStore {
 
     /// The count of the rows this view's waiting keeps leave, where its
     /// pattern's located run counts them unread
-    /// ([`pattern_counted`](Self::pattern_counted)): a by-reference view
+    /// ([`pattern_counted`](Self::pattern_counted)): a by-reference view of
+    /// one predicate or object ([`counted_codes`](Self::counted_codes)),
     /// whose waiting keeps are subject ranges over a base sorted by
     /// subject, which cut that run, and which no read has run yet (a read's
     /// run counts its own rows). The cut is kept for the view and its
@@ -481,7 +482,6 @@ impl VortexRdfStore {
         if !cuts
             || pending.run_declined()
             || self.resolved_if_run().is_some()
-            || self.run_pattern().is_none()
             || !self.quads.subject_sorted()
         {
             return Ok(None);
@@ -489,12 +489,17 @@ impl VortexRdfStore {
         if let Some(rows) = pending.counted() {
             return Ok(Some(rows));
         }
+        // A run of a second pinned slot, or of a pinned graph, checks it at
+        // its rows: no cut of it counts, and the run is left unlocated.
+        let Some(codes) = self.counted_codes() else {
+            return Ok(None);
+        };
         // Boxed, with the view the run is counted from: only a by-reference
         // view counts its run, and every count of a view whose keeps wait
         // awaits this future.
         Box::pin(async move {
             let unkept = self.without_pending_keeps();
-            unkept.pattern_counted(pending).await
+            unkept.pattern_counted(pending, codes).await
         })
         .await
     }

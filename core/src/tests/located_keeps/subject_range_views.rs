@@ -265,10 +265,61 @@ async fn a_by_reference_views_reads_after_its_count_cut_no_run_again() {
     }
 }
 
+/// By reference, `big`'s view kept to 1,000 subjects and counted, its cut
+/// kept with its waiting keeps, then kept again: to 50 of those subjects,
+/// to the object `"v1"`, or to two subjects. The view each keep after the
+/// count leaves holds waiting keeps of its own, no cut counted, so its
+/// count, rows and window are those of both keeps, brute force's, never
+/// the first cut's; the narrower range's count is its own cut's length.
+/// In every residency.
+#[tokio::test]
+async fn a_keep_after_a_by_reference_views_count_counts_its_own_keeps() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let name = "?p??";
+        let view = pattern_view(store, name).await;
+        let pattern = named_pattern(store, name).await;
+        let wide = (QuadColumn::S, subjects(store, 0, 1_000).await);
+        let first = brute(store, pattern, std::slice::from_ref(&wide)).await;
+        let s7 = code_of(store, "<http://example.org/s0007>").await;
+        let s9 = code_of(store, "<http://example.org/s0009>").await;
+        let v1 = code_of(store, "\"v1\"").await;
+        let then = [
+            (QuadColumn::S, subjects(store, 100, 150).await),
+            (QuadColumn::O, Keep::set([v1])),
+            (QuadColumn::S, Keep::set([s7, s9])),
+        ];
+        for second in then {
+            let what = format!("{residency}: {name} counted, then kept to {second:?}");
+            let kept = view.keep(wide.0, &wide.1).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), first.len(), "{what}: first");
+            let keeps = [wide.clone(), second.clone()];
+            let mut want = brute(store, pattern, &keeps).await;
+            want.sort_unstable();
+            let again = kept.keep(second.0, &second.1).await.unwrap();
+            let rec = Recorder::start();
+            assert_eq!(again.size().await.unwrap(), want.len(), "{what}: count");
+            if matches!(second.1, Keep::Range(..)) {
+                let cut = rec.count(&Event::PendingKeepsCounted(want.len()));
+                assert_eq!(cut, 1, "{what}: counted by its own cut");
+            }
+            let window = again.window(5, 20).await.unwrap();
+            let end = want.len().min(25);
+            assert_eq!(row_list(&window).await, want[5..end], "{what}: window");
+            assert_eq!(row_list(&again).await, want, "{what}: rows");
+        }
+    }
+}
+
 /// By reference, a cut run left with a keep to test, `big`'s rows in `g1`
 /// checked by graph, or a set of two objects tested at the slice: its
 /// count is that of the view a read of its keeps leaves, as before, and
-/// brute force's, in every residency.
+/// brute force's, in every residency. On file `g1`'s 4,000 rows of `big`
+/// are few enough to read point by point, so their range is kept when
+/// called, no keep left waiting.
 #[tokio::test]
 async fn a_by_reference_views_cut_run_left_to_test_resolves_to_count() {
     if !locate_enabled() {
@@ -288,12 +339,56 @@ async fn a_by_reference_views_cut_run_left_to_test_resolves_to_count() {
             let view = pattern_view(store, name).await;
             let pattern = named_pattern(store, name).await;
             let want = brute(store, pattern, &keeps).await;
+            let rec = Recorder::start();
             let kept = keep_each(&view, &keeps).await;
+            let waits = name == "?p??" || *residency != "on file";
+            let waited = rec.count(&Event::KeepPending) > 0;
+            assert_eq!(waited, waits, "{what}: waits");
             let rec = Recorder::start();
             assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
             let counted = rec.count_where(|e| matches!(e, Event::PendingKeepsCounted(_)));
             assert_eq!(counted, 0, "{what}: not counted by the run");
+            let read = read_through_the_run(&rec);
+            assert_eq!(read, waits, "{what}: read through the run");
         }
+    }
+}
+
+/// By reference, `big`'s rows in `g1` kept to 300 subjects: the run checks
+/// the graph at its rows, so no cut of it counts. In memory the range
+/// waits, and a count, capped or not, locates the run once, for the read
+/// of the keeps, not first for a cut it cannot take; on file the run's
+/// 4,000 rows are few enough to read point by point, so the range is kept
+/// when called and a count locates nothing. The counts are brute force's.
+#[tokio::test]
+async fn a_by_reference_views_checked_run_is_located_once_for_its_count() {
+    if !locate_enabled() {
+        return;
+    }
+    let located =
+        |rec: &Recorder| rec.count_where(|e| matches!(e, Event::ReferenceSearched { .. }));
+    let (_dir, stores) = range_stores(IndexType::SecondaryByReference).await;
+    for (residency, store) in &stores {
+        let what = format!("{residency}: ?p?g");
+        let waits = usize::from(*residency != "on file");
+        let range = (QuadColumn::S, subjects(store, 100, 400).await);
+        let view = pattern_view(store, "?p?g").await;
+        let pattern = named_pattern(store, "?p?g").await;
+        let want = brute(store, pattern, std::slice::from_ref(&range)).await;
+        let rec = Recorder::start();
+        let kept = view.keep(range.0, &range.1).await.unwrap();
+        assert_eq!(rec.count(&Event::KeepPending), waits, "{what}: waits");
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+        assert_eq!(located(&rec), waits, "{what}: the run located once");
+        assert_eq!(read_through_the_run(&rec), waits == 1, "{what}: read");
+        let kept = view.keep(range.0, &range.1).await.unwrap();
+        let rec = Recorder::start();
+        for _ in 0..2 {
+            let capped = kept.size_capped(10).await.unwrap();
+            assert_eq!(capped, want.len().min(10), "{what}: capped");
+        }
+        assert_eq!(located(&rec), 2 * waits, "{what}: once a capped count");
     }
 }
 

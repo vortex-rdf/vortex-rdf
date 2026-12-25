@@ -195,21 +195,19 @@ impl VortexRdfStore {
     /// The count of the rows the keeps of `pending`, every one a subject
     /// range over a base sorted by subject
     /// ([`pending_count`](Self::pending_count)), leave of this by-reference
-    /// view, where they cut its pattern's located run
-    /// ([`located_pattern_cut`](Self::located_pattern_cut)): the cut's
+    /// view, where they cut the located run of `codes`, its pattern's
+    /// ([`counted_codes`](Self::counted_codes)), as
+    /// [`located_pattern_cut`](Self::located_pattern_cut) cuts it: the cut's
     /// length, no row id of it read and no view of its rows built, the cut
     /// recorded on `pending` for the view and its clones, whose later reads
     /// start from it ([`pattern_kept`](Self::pattern_kept)). `None` for the
-    /// caller's read of the rows: another view
-    /// ([`run_pattern`](Self::run_pattern)), or a run that checks a bound
-    /// slot at its rows or declines the cut.
-    pub(super) async fn pattern_counted(&self, pending: &PendingKeeps) -> Result<Option<usize>> {
-        let Some(named) = self.run_named() else {
-            return Ok(None);
-        };
-        let Some(codes) = self.named_codes(named) else {
-            return Ok(None);
-        };
+    /// caller's read of the rows: a run not of its reference index, or one
+    /// that checks a slot at its rows or declines the cut.
+    pub(super) async fn pattern_counted(
+        &self,
+        pending: &PendingKeeps,
+        codes: CodePattern,
+    ) -> Result<Option<usize>> {
         let every_row = self.derived(self.quads.unrestricted());
         let cuts = pending.passes();
         let Some(cut) = every_row.located_pattern_cut(codes, &cuts).await? else {
@@ -217,6 +215,21 @@ impl VortexRdfStore {
         };
         observe!(PendingKeepsCounted(cut.len()));
         Ok(Some(pending.count(cut)))
+    }
+
+    /// The codes of this view's named run where a cut of the run may count
+    /// its rows ([`pattern_counted`](Self::pattern_counted)): its pattern
+    /// pins one predicate or object alone, whose reference index's run
+    /// checks nothing at its rows. `None` for any other view, before its run
+    /// is located: a run of a second pinned slot, or of a pinned graph,
+    /// checks it at its rows, and no cut of it counts.
+    pub(super) fn counted_codes(&self) -> Option<CodePattern> {
+        let pins = self.named_pins(self.run_named()?)?;
+        let [None, predicate, object, None] = pins else {
+            return None;
+        };
+        (predicate.is_some() != object.is_some())
+            .then(|| CodePattern::new(None, predicate, object, None))
     }
 
     /// The codes `named`'s pattern pins ([`named_pins`](Self::named_pins)),
