@@ -84,11 +84,13 @@ async fn a_gap_run_declines_a_set_its_lookups_and_checks_cost_less_than() {
 
 /// The general match checks the rows a gap run's lookups find, so a set
 /// whose codes fill most of its span stays on the run, tested over that
-/// span: over 20,000 quads, each of 200 objects holding 100 rows, two
-/// adjacent objects (2,048 + 128 + 600 rows of the run's test, against the
-/// 200 rows they span) and the first 100 (2,048 + 6,400 + 30,000, against
-/// 10,000) keep the run, in two graphs as in one, and two objects 20,000
-/// rows apart (2,776) decline it.
+/// span: over 20,000 quads, each of 200 objects holding 100 rows, the first
+/// and third objects (2,048 + 128 + 600 rows of the run's test, against the
+/// 300 rows they span) and the first 100 but one (2,048 + 6,336 + 29,700,
+/// against 10,000) keep the run, in two graphs as in one, and two objects
+/// 20,000 rows apart (2,776) decline it. A set of consecutive codes, two
+/// adjacent objects or the first 100, the run searches as the range it
+/// fills, testing no row.
 #[tokio::test]
 async fn a_gap_run_tests_a_span_its_set_fills() {
     if !locate_enabled() {
@@ -99,19 +101,21 @@ async fn a_gap_run_tests_a_span_its_set_fills() {
         let quads = gap_quads(20_000, 200, |i| 1 + (i / 200) % graphs);
         let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes.clone()).await;
         for (residency, store) in &stores {
-            for (objects, span) in [
-                (vec![0, 1], 200),
-                ((0..100).collect(), 10_000),
-                (vec![0, 199], 20_000),
+            // The rows the run tests, none where it declines.
+            for (objects, tested) in [
+                (vec![0, 2], Some(vec![300])),
+                ((0..100).filter(|&i| i != 50).collect(), Some(vec![10_000])),
+                (vec![0, 1], Some(vec![])),
+                ((0..100).collect(), Some(vec![])),
+                (vec![0, 199], None),
             ] {
                 let what = format!("{residency}: {graphs} graphs, {objects:?}");
                 let probe = gap_probe(store, objects).await;
-                let located = span < 20_000;
-                assert_located_or_declined(store, &probe, located, &what).await;
-                if located {
+                assert_located_or_declined(store, &probe, tested.is_some(), &what).await;
+                if let Some(tested) = tested {
                     let rec = Recorder::start();
                     store.count_probe(&probe).await.unwrap();
-                    assert_eq!(tested_rows(&rec), [span], "{what}: the rows spanned");
+                    assert_eq!(tested_rows(&rec), tested, "{what}: the rows tested");
                 }
             }
         }

@@ -10,13 +10,15 @@
 //! 2. The column the view's run is sorted by (the first sort key after the
 //!    pinned ones: the object of `?p??`, the subject of `?po?` and `??o?`)
 //!    is searched: each kept code's rows are a run of the view's run, found
-//!    by binary search ([`Served::searched`]). A run a residual term (a
-//!    graph pinned past a free key) filters and no read has narrowed yet
-//!    (its graph check pending in memory, unlocated on file) is searched
-//!    whole, and the term is checked at the rows the searches find alone
-//!    ([`Served::lookup_rows`]), or over the run once where that costs less
-//!    ([`Served::rows_in`]): under a bound graph the keep costs what it
-//!    costs on the union, plus checking the graph of the rows it found.
+//!    by binary search ([`Served::searched`]), a range's and a set of
+//!    consecutive codes' (the range it fills, [`Keep::as_searched`]) one run
+//!    found by two. A run a residual term (a graph pinned past a free key)
+//!    filters and no read has narrowed yet (its graph check pending in
+//!    memory, unlocated on file) is searched whole, and the term is checked
+//!    at the rows the searches find alone ([`Served::lookup_rows`]), or over
+//!    the run once where that costs less ([`Served::rows_in`]): under a
+//!    bound graph the keep costs what it costs on the union, plus checking
+//!    the graph of the rows it found.
 //! 3. A subject, which `index:posg` sorts behind the object (`?p??`, and
 //!    `?p?g`, whose graph is pinned past the object), is located in the base,
 //!    which is sorted by subject, for a set kept of the view's whole run
@@ -69,12 +71,12 @@
 //! prefix (3) answers, no keep a pass answers before it, stops it once it
 //! has found the rows the read reaches: they are the kept rows' first. A
 //! run whose rows are pending (2) is searched for every code whatever the
-//! read reaches, its runs holding other rows than the view's. A
-//! view's set of at least 128 codes (`WAITING_LOOKUP_MIN_CODES`) kept of
-//! its whole run with no keep waiting before it, searched (2) in a column a
-//! pass reads behind no column pinned past a free one, or located (3)
-//! behind no column pinned past the base's prefix, waits for the view's
-//! read the same way
+//! read reaches, its runs holding other rows than the view's. A view's set
+//! of at least 128 codes (`WAITING_LOOKUP_MIN_CODES`) kept of its whole run
+//! with no keep waiting before it, searched (2) in a column a pass reads
+//! behind no column pinned past a free one (but for consecutive codes,
+//! searched as the range they fill), or located (3) behind no column pinned
+//! past the base's prefix, waits for the view's read the same way
 //! ([`served_lookup_waits`](VortexRdfStore::served_lookup_waits),
 //! `query/keep/pending.rs`): its window or capped count stops the lookup
 //! there, any other read looks up every code, and a later keep runs it
@@ -83,6 +85,7 @@
 //!
 //! The keep planner (`query/planner`) weighs each lookup against the pass.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::{LookupRows, Served};
@@ -286,14 +289,15 @@ impl VortexRdfStore {
     /// of at least [`WAITING_LOOKUP_MIN_CODES`] codes kept of the view's
     /// whole run where a lookup may answer it ([`Served::may_look_up`]),
     /// searched in the column the run is sorted by, which a pass reads
-    /// ([`Served::passes`]), behind no key pinned past a free one, or
-    /// located in a base it can search (sorted by subject, its columns with
-    /// probes) behind no column pinned past the base's prefix
-    /// ([`pinned_past_prefix`]). A search's rows stay served, in the
-    /// index's order, and a location's are read off the base, in base order
-    /// ([`served_lookup_locates`](Self::served_lookup_locates)), whether it
-    /// answers or the pass does, so only the view's count waits on its read.
-    /// False for a view no plan serves.
+    /// ([`Served::passes`]), behind no key pinned past a free one (but for
+    /// one of consecutive codes, searched as the range it fills,
+    /// [`Keep::as_searched`]), or located in a base it can search (sorted by
+    /// subject, its columns with probes) behind no column pinned past the
+    /// base's prefix ([`pinned_past_prefix`]). A search's rows stay served,
+    /// in the index's order, and a location's are read off the base, in base
+    /// order ([`served_lookup_locates`](Self::served_lookup_locates)),
+    /// whether it answers or the pass does, so only the view's count waits
+    /// on its read. False for a view no plan serves.
     pub(in crate::store::query) fn served_lookup_waits(
         &self,
         column: QuadColumn,
@@ -305,6 +309,11 @@ impl VortexRdfStore {
         let Some(served) = Served::of(&self.quads) else {
             return false;
         };
+        // A set of consecutive codes in the column the run is sorted by is
+        // searched as the range it fills: two searches, which no read stops.
+        if !matches!(&*served.looked_up(column, keep), Keep::Set(_)) {
+            return false;
+        }
         let keys = served.keys();
         let pins = keys.pins();
         let role = keys.role(column);
@@ -368,18 +377,30 @@ impl VortexRdfStore {
 }
 
 impl Served<'_> {
+    /// The keep as a lookup of `column` takes it: on the column the run is
+    /// sorted by, a set of consecutive codes as the range it fills, searched
+    /// at its two ends ([`Keep::as_searched`]); elsewhere the keep itself, a
+    /// subject set behind that column located subject by subject.
+    fn looked_up<'k>(&self, column: QuadColumn, keep: &'k Keep) -> Cow<'k, Keep> {
+        match self.keys().role(column) {
+            KeyRole::Sorted => keep.as_searched(),
+            KeyRole::Pinned(_) | KeyRole::Behind => Cow::Borrowed(keep),
+        }
+    }
+
     /// Whether a lookup may answer the keep of `column` to `keep`, weighed
     /// against the most rows the view may hold before its rows are found: a
     /// lookup too costly over them is too costly over the rows it holds. The
     /// pinned code answers a column the view's terms pin; a search, the
-    /// column the run is sorted by, a range or a set whose searches cost
-    /// less than the pass ([`Question::ServedSearch`]); and, with `locate`
-    /// (no keep a pass answers waits before it), a location in the base, a
-    /// subject set behind it kept of the view's whole run
+    /// column the run is sorted by, a range (a set of consecutive codes
+    /// among them, [`looked_up`](Self::looked_up)) or a set whose searches
+    /// cost less than the pass ([`Question::ServedSearch`]); and, with
+    /// `locate` (no keep a pass answers waits before it), a location in the
+    /// base, a subject set behind it kept of the view's whole run
     /// ([`Question::ServedLocate`]).
     fn may_look_up(&self, column: QuadColumn, keep: &Keep, locate: bool) -> bool {
         let at_most = self.rows_at_most();
-        match (self.keys().role(column), keep) {
+        match (self.keys().role(column), &*self.looked_up(column, keep)) {
             (KeyRole::Pinned(_), _) | (KeyRole::Sorted, Keep::Range(..)) => true,
             (KeyRole::Sorted, Keep::Set(codes)) => decide(Question::ServedSearch {
                 codes: codes.len(),
@@ -413,10 +434,11 @@ impl Served<'_> {
     /// costs less than checking the run. Over a
     /// range of the index the runs are the view's rows, so a set's searches
     /// stop once they hold `reach`; runs, kept rows or a pending run may
-    /// hold only part of theirs, so every code is searched. `None` declines
-    /// to the pass: a set whose searches would not cost less than testing
-    /// the view's rows ([`Question::ServedSearch`]), or a column without
-    /// probes.
+    /// hold only part of theirs, so every code is searched. A set of
+    /// consecutive codes is searched, and priced, as the range it fills
+    /// ([`Keep::as_searched`]). `None` declines to the pass: a set whose
+    /// searches would not cost less than testing the view's rows
+    /// ([`Question::ServedSearch`]), or a column without probes.
     async fn searched(
         &self,
         column: QuadColumn,
@@ -424,7 +446,8 @@ impl Served<'_> {
         rows: &LookupRows,
         reach: usize,
     ) -> Result<Option<ServedSpan>> {
-        if let Keep::Set(codes) = keep
+        let keep = keep.as_searched();
+        if let Keep::Set(codes) = &*keep
             && !decide(Question::ServedSearch {
                 codes: codes.len(),
                 rows: rows.len(),
@@ -441,7 +464,7 @@ impl Served<'_> {
             LookupRows::Found(ServedSpan::Range(_)) => reach,
             _ => usize::MAX,
         };
-        let Some(runs) = index.runs(rows.extent(), keep, reach).await? else {
+        let Some(runs) = index.runs(rows.extent(), &keep, reach).await? else {
             return Ok(None);
         };
         Ok(Some(self.rows_in(rows, &runs).await?))

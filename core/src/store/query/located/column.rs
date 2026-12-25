@@ -129,9 +129,9 @@ impl Column {
     /// The rows of `within`, which the column sorts, holding `first`, and
     /// those holding `last` from the first's start, as
     /// [`bounds_in`](Self::bounds_in) finds each: a keep's span
-    /// (`located/keep.rs`). Searched here rather than through `bounds_in`,
-    /// which locates every probe's run: a second caller would have that
-    /// search called out of line on every probe.
+    /// (`located/keep/search.rs`). Searched here rather than through
+    /// `bounds_in`, which locates every probe's run: a second caller would
+    /// have that search called out of line on every probe.
     pub(super) async fn bounds_of(
         &self,
         within: Range<u64>,

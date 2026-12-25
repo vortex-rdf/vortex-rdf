@@ -340,9 +340,10 @@ impl VortexRdfStore {
     /// column of the `(s, p, o, g)` order is constant over the run, every row
     /// of the base counting as one run), or the whole base for a keep on `s`
     /// over an id list, as the file backend locates a subject keep. The runs
-    /// are intersected with the selection. `None` declines to what
-    /// `declined` says: any other selection, or a set whose searches cost
-    /// more than that ([`Question::MemorySearch`]).
+    /// are intersected with the selection. A set of consecutive codes is
+    /// searched, and priced, as the range it fills ([`Keep::as_searched`]).
+    /// `None` declines to what `declined` says: any other selection, or a
+    /// set whose searches cost more than that ([`Question::MemorySearch`]).
     async fn keep_sorted_run(
         struct_arr: &vortex_array::arrays::StructArray,
         base: &ArrayRef,
@@ -357,8 +358,9 @@ impl VortexRdfStore {
         else {
             return Ok(None);
         };
+        let keep = keep.as_searched();
         let search = Question::MemorySearch {
-            codes: match keep {
+            codes: match &*keep {
                 Keep::Set(codes) => Some(codes.len()),
                 Keep::Range(..) => None,
             },
@@ -375,7 +377,7 @@ impl VortexRdfStore {
         };
         let window = window.start as u64..window.end as u64;
         let runs = SortedColumn::Memory(probe.probe())
-            .runs(window, keep, usize::MAX)
+            .runs(window, &keep, usize::MAX)
             .await?;
         Ok(runs.map(|runs| selection.clone().intersect_runs(&runs)))
     }

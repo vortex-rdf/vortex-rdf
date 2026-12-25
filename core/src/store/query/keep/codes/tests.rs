@@ -99,3 +99,34 @@ fn keep_test_matches_admits() {
     assert!(matches!(spread.test(3_907), KeepTest::Bitmap { .. }));
     assert!(matches!(dense.test(1), KeepTest::Bitmap { .. }));
 }
+
+#[test]
+fn a_set_of_consecutive_codes_is_searched_as_the_range_it_fills() {
+    // Two or more consecutive codes, in any order given: the range they
+    // fill, tested by a compare.
+    for (codes, lo, hi) in [(vec![7u64, 8], 7, 9), (vec![9, 7, 8], 7, 10)] {
+        let keep = Keep::set(codes);
+        assert_eq!(*keep.as_searched(), Keep::Range(lo, hi), "{keep:?}");
+        assert!(
+            matches!(keep.test(usize::MAX), KeepTest::Range(l, h) if (l, h) == (lo, hi)),
+            "{keep:?}"
+        );
+    }
+    // One code, a gap, none, and codes whose range would end past the
+    // last code: the set as it is.
+    let top = Keep::set([TermCode::MAX - 1, TermCode::MAX]);
+    for keep in [Keep::set([7]), Keep::set([7, 9]), Keep::set([]), top] {
+        assert!(
+            matches!(keep.as_searched(), Cow::Borrowed(same) if *same == keep),
+            "{keep:?}"
+        );
+    }
+    // A set built as `Keep::Set` by hand, out of order or with a repeat,
+    // is never read as a range.
+    for codes in [vec![7u64, 9, 8], vec![7, 8, 8, 9], vec![9, 8, 7]] {
+        let keep = Keep::Set(Buffer::from(codes));
+        assert_eq!(*keep.as_searched(), keep, "{keep:?}");
+    }
+    let range = Keep::range(3..6);
+    assert_eq!(*range.as_searched(), range);
+}

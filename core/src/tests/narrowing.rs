@@ -372,7 +372,8 @@ async fn test_keep_on_a_column_no_probe_reads_decodes_the_selection() {
 /// encoding searches whole: ranges and sets of up to 47 codes (⌊log2 3000⌋ +
 /// 1 = 12 probe reads a code, 564 at most, fewer than the pass's 3,000 / 16
 /// = 187 and its fixed 384) equal brute force over the store's rows in base
-/// order; a set of 48 codes or more takes the pass.
+/// order; a set of 48 codes or more takes the pass, unless they are
+/// consecutive: such a set is searched as the range it fills.
 #[tokio::test]
 async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -393,7 +394,7 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
         (Keep::set([lo, lo + 41, mid, hi - 1]), true),
         (Keep::set((lo..hi).step_by(50).take(47)), true),
         (Keep::set((lo..hi).step_by(50).take(48)), false),
-        (Keep::set(lo + 1..hi), false),
+        (Keep::set(lo + 1..hi), true),
     ] {
         let rec = Recorder::start();
         let narrowed = store.keep(QuadColumn::S, &keep).await.unwrap();
@@ -417,13 +418,62 @@ async fn test_subject_keep_over_every_row_searches_the_sorted_column() {
     }
 }
 
+/// Two subjects whose rows abut, an object IRI spelled between theirs, are
+/// no consecutive codes: a set of them is searched code by code, and their
+/// runs, which abut, join, so the kept rows stay one range of the base. In
+/// memory and on file.
+#[tokio::test]
+async fn test_subject_set_whose_runs_abut_keeps_a_range() {
+    let mut quads: Vec<Quad> = (0..64)
+        .map(|i| {
+            make_quad(
+                &format!("http://example.org/s{:02}", i / 4),
+                "http://example.org/p",
+                &format!("o{}", i % 4),
+                GraphName::DefaultGraph,
+            )
+        })
+        .collect();
+    let between = Quad::new(
+        iri_subject("s00"),
+        iri("p"),
+        iri("s05x"),
+        GraphName::DefaultGraph,
+    );
+    quads.push(between);
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![]).await;
+    for (tag, store) in stores {
+        let rows = row_list(&store).await;
+        assert!(rows.is_sorted_by_key(|row| row[0]), "{tag}: s-sorted");
+        let dict = store.dict_reader().unwrap();
+        let mut codes = Vec::new();
+        for name in ["s05", "s05x", "s06"] {
+            let term = format!("<http://example.org/{name}>");
+            codes.push(dict.encode(&term).await.unwrap().unwrap());
+        }
+        let [s05, object, s06]: [TermCode; 3] = codes.try_into().unwrap();
+        assert!(s05 < object && object < s06, "{tag}: a code between");
+        let keep = Keep::set([s05, s06]);
+        let rec = Recorder::start();
+        let kept = store.keep(QuadColumn::S, &keep).await.unwrap();
+        kept.size().await.unwrap();
+        assert_eq!(rec.count(&Event::WholeColumnSearched), 1, "{tag}");
+        let want = brute_keep(&rows, QuadColumn::S, &keep);
+        assert_eq!(row_list(&kept).await, want, "{tag}: rows");
+        let start = rows.partition_point(|row| row[0] < s05) as u64;
+        let run = start..start + want.len() as u64;
+        assert_eq!(kept.debug_selection_range(), Some(run), "{tag}: a range");
+    }
+}
+
 /// Over an id list (the 600 rows of a predicate-bound view of a store sorted
 /// by subject), a keep on `s` is still a binary search: the rows it admits
 /// are runs of the whole sorted column, found by its encoding's own search
 /// and intersected with the ids, so no selected row is read. Ranges and sets
 /// of up to four codes (8 probe reads a code, fewer than the pass's 600 / 16
 /// = 37) equal brute force over the view's rows; a set of five codes (40
-/// reads) or more takes the pass.
+/// reads) or more takes the pass, unless they are consecutive codes, which
+/// are searched as the range they fill.
 #[tokio::test]
 async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
     let store = streamed_store(fixture_quads(), LayoutStrategy::Dictionary, vec![]).await;
@@ -447,7 +497,7 @@ async fn test_subject_keep_over_an_id_list_searches_the_sorted_column() {
         (Keep::set([lo + 1, mid]), true),
         (Keep::set([lo + 1, lo + 41, mid, hi - 1]), true),
         (Keep::set([lo + 1, lo + 41, mid, mid + 9, hi - 1]), false),
-        (Keep::set(lo + 1..hi), false),
+        (Keep::set(lo + 1..hi), true),
     ] {
         let rec = Recorder::start();
         let narrowed = by_p.keep(QuadColumn::S, &keep).await.unwrap();

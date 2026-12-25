@@ -223,7 +223,7 @@ impl LocatedRun {
     }
 
     /// The run narrowed to `positions`, within its own: the rows a keep's
-    /// search leaves it (`located/keep.rs`).
+    /// search leaves it (`located/keep/search.rs`).
     pub(super) fn narrow(&mut self, positions: Range<u64>) {
         debug_assert!(
             self.positions.start <= positions.start
