@@ -720,6 +720,53 @@ async fn a_served_subject_range_over_an_unsorted_quad_table_is_passed() {
     }
 }
 
+/// By reference, over a quad table not in subject order, a view's subject
+/// range does not cut the run, which a search of the base's subjects cannot
+/// narrow: nothing is searched, the run's ids are passed, and the rows, the
+/// count and a window's rows are brute force's, on file and read into
+/// memory.
+#[tokio::test]
+async fn a_by_reference_views_subject_range_over_an_unsorted_quad_table_is_passed() {
+    if !locate_enabled() {
+        return;
+    }
+    let index = IndexType::SecondaryByReference;
+    let (_dir, path) = write_unsorted_store(&range_quads(), 7, Some(index)).await;
+    let stores = [
+        ("on file", VortexRdfStore::from_file(&path).await.unwrap()),
+        (
+            "read into memory",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+    ];
+    for (residency, store) in &stores {
+        for name in ["?p??", "?p?g"] {
+            let what = format!("{residency}: {name}");
+            let pattern = named_pattern(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let view = pattern_view(store, name).await;
+            let rec = Recorder::start();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            let all = row_list(&kept).await;
+            let mut rows = all.clone();
+            rows.sort_unstable();
+            assert_eq!(rows, want, "{what}: rows");
+            let window = kept.window(5, 20).await.unwrap();
+            assert_eq!(row_list(&window).await, all[5..25], "{what}: window");
+            assert_eq!(
+                rec.count(&Event::LocatedKeepSearched),
+                0,
+                "{what}: nothing searched"
+            );
+            assert!(!read_through_the_run(&rec), "{what}: no cut run read");
+            assert!(ids_read(&rec) > 0, "{what}: the run's ids passed");
+        }
+    }
+}
+
 /// The subject-range benches' store (`subject_range_file` in
 /// `benches/benchmark.rs`): 20,000 subjects, each typed one of four
 /// classes in turn and named, 40,000 quads.
