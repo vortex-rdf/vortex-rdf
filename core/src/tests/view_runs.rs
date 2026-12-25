@@ -4,6 +4,7 @@
 use super::*;
 use crate::store::query::located::locate_enabled;
 use crate::store::test_hooks::ForcedYieldRows;
+use std::collections::HashMap;
 
 /// A hub subject of 1,500 quads (ten predicates, an object each), then 300
 /// subjects of five quads each: over a base sorted by subject, a run past
@@ -210,6 +211,201 @@ async fn a_run_of_no_rows_reads_none() {
     }
 }
 
+/// Each quad of the built store `built` beside its `(s, p, o, g)` codes, as
+/// its own read gives them: a built store's views read off its primitive
+/// columns, never as a located run.
+async fn codes_by_quad(built: &VortexRdfStore) -> HashMap<Quad, Vec<TermCode>> {
+    let quads = built.quads_vec().await.unwrap();
+    let rows = code_rows_read(built, &QuadColumn::ALL, None).await;
+    assert_eq!(quads.len(), rows.len(), "a code row a quad");
+    quads.into_iter().zip(rows).collect()
+}
+
+/// The quad table need not be sorted for a view of one run of its rows to
+/// read them as a located run: over a file of the hub's quads written out
+/// of subject order (rotated by 1,234 rows, the hub's rows split around the
+/// spokes'), the store, a window and a window across the rotation's seam
+/// read the rows written at their positions, in that order, on file, read
+/// into memory and adopted, by the one-shot read and by streams. Each read
+/// records one `ViewLocated` (none with locating off). Catches a view's run
+/// declined for an unsorted table, or reading it in any order but its own.
+#[tokio::test]
+async fn views_of_one_run_over_an_unsorted_table_read_it_as_written() {
+    let quads = hub_quads();
+    let rotate = 1_234;
+    let built = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let codes = codes_by_quad(&built).await;
+    let mut written = quads.clone();
+    written.rotate_left(rotate);
+    let (_dir, path) = write_unsorted_store_file(&quads, rotate).await;
+    for open in Open::FILE {
+        let store = open.open(&path).await.unwrap();
+        let views = [
+            ("store", store.clone(), 0..3_000),
+            ("a window", store.window(100, 700).await.unwrap(), 100..800),
+            // Written row 1,766 holds the first quad of the input.
+            (
+                "a window across the seam",
+                store.window(1_700, 200).await.unwrap(),
+                1_700..1_900,
+            ),
+        ];
+        for (name, view, rows) in &views {
+            for (columns, batch_rows) in READS {
+                let tag = format!("{open} {name} {columns:?} in {batch_rows:?}");
+                let expected: Vec<Vec<TermCode>> = written[rows.clone()]
+                    .iter()
+                    .map(|quad| columns.iter().map(|c| codes[quad][c.index()]).collect())
+                    .collect();
+                let rec = Recorder::start();
+                let got = code_rows_read(view, columns, batch_rows).await;
+                assert_eq!(got, expected, "{tag}");
+                let located = usize::from(locate_enabled());
+                assert_eq!(rec.count(&Event::ViewLocated), located, "{tag}");
+            }
+        }
+    }
+}
+
+/// A leaf whose encoding declines its probe is taken on its own inside a
+/// view's run, at the run's rows in it, the leaves around it read through
+/// their probes: over a mapped file of 700-row leaves whose `s` column's
+/// last leaf (rows 2,800 to 3,000) is pcodec-compressed, the store and its
+/// windows read the built store's rows, each read recording one
+/// `ViewLocated` and, where it asks `s`, Vortex's read of the run's rows in
+/// that leaf (`LocatedVortexRead`, none with locating off). Catches a
+/// declined leaf read at the wrong rows, read whole for a few, or failing
+/// the view's read.
+#[tokio::test]
+async fn a_leaf_that_declines_its_probe_is_taken_inside_a_views_run() {
+    let quads = hub_quads();
+    let built = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let unprobed = Some(Unprobed::LastChunk("s"));
+    let (_dir, path) = write_chunked_store(&quads, 700, None, false, unprobed).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    // Each view beside its rows in the last leaf.
+    let views = async |store: &VortexRdfStore| {
+        let window = async |offset, limit| store.window(offset, limit).await.unwrap();
+        vec![
+            ("a window before the last leaf", window(700, 1_000).await, 0),
+            ("a window into the last leaf", window(2_700, 200).await, 100),
+            (
+                "a window inside the last leaf",
+                window(2_850, 100).await,
+                100,
+            ),
+            ("store", store.clone(), 200),
+        ]
+    };
+    let want = views(&built).await;
+    let no_s = (&[QuadColumn::P, QuadColumn::O][..], Some(64));
+    for ((name, view, in_leaf), (_, built_view, _)) in views(&store).await.iter().zip(&want) {
+        for (columns, batch_rows) in READS.into_iter().chain([no_s]) {
+            let tag = format!("{name} {columns:?} in {batch_rows:?}");
+            let expected = code_rows_read(built_view, columns, batch_rows).await;
+            let rec = Recorder::start();
+            assert_eq!(
+                code_rows_read(view, columns, batch_rows).await,
+                expected,
+                "{tag}"
+            );
+            let located = locate_enabled();
+            assert_eq!(
+                rec.count(&Event::ViewLocated),
+                usize::from(located),
+                "{tag}"
+            );
+            let taken: u64 = rec
+                .events()
+                .iter()
+                .map(|e| match e {
+                    Event::LocatedVortexRead(rows) => *rows,
+                    _ => 0,
+                })
+                .sum();
+            let asks_s = columns.contains(&QuadColumn::S);
+            let want_taken = if located && asks_s { *in_leaf } else { 0 };
+            assert_eq!(taken, want_taken, "{tag}: rows taken");
+        }
+    }
+}
+
+/// A leaf of a view's run that fails to decode is the read's error, never a
+/// panic or rows: over a mapped file of 700-row leaves whose `s` column's
+/// third leaf (rows 1,400 to 2,100) is damaged, a stream of the store's run
+/// yields the chunks before that leaf, then the error, then ends, and its
+/// one-shot read fails, each recording one `ViewLocated`; a stream that asks
+/// no `s`, and a window that ends before the leaf, read the built store's
+/// rows. Catches a damaged leaf read as rows, or a stream that goes on past
+/// its error.
+#[tokio::test]
+async fn a_leaf_that_fails_to_decode_ends_a_views_run_with_its_error() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = hub_quads();
+    let built = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let (_leaves_dir, leaves) = write_chunked_store_file(&quads, 700).await;
+    let bytes = std::fs::read(&leaves).unwrap();
+    let (_dir, path) = temp_store_file(&super::roundtrip::with_damaged_leaf(&bytes, None, "s", 2));
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+
+    let rec = Recorder::start();
+    let mut stream = store.code_chunks(&QuadColumn::ALL, 100).unwrap();
+    let mut chunks = 0;
+    let ended = loop {
+        match stream.next().await {
+            Some(Ok(_)) => chunks += 1,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(ended, Some(Err(_))),
+        "the leaf's error, after {chunks} chunks"
+    );
+    assert_eq!(chunks, 14, "the stream's chunks before the leaf");
+    assert!(
+        stream.next().await.is_none(),
+        "the stream ends at its error"
+    );
+    assert_eq!(rec.count(&Event::ViewLocated), 1, "the stream");
+    let rec = Recorder::start();
+    assert!(
+        store.code_columns_gathered().await.is_err(),
+        "the one-shot read"
+    );
+    assert_eq!(rec.count(&Event::ViewLocated), 1, "the one-shot read");
+
+    let reads = [
+        (
+            "no s",
+            store.clone(),
+            &[QuadColumn::P, QuadColumn::O][..],
+            Some(100),
+        ),
+        (
+            "before the leaf",
+            store.window(0, 1_400).await.unwrap(),
+            &QuadColumn::ALL,
+            None,
+        ),
+    ];
+    for (name, view, columns, batch_rows) in reads {
+        let built_view = match name {
+            "no s" => built.clone(),
+            _ => built.window(0, 1_400).await.unwrap(),
+        };
+        let expected = code_rows_read(&built_view, columns, batch_rows).await;
+        let rec = Recorder::start();
+        assert_eq!(
+            code_rows_read(&view, columns, batch_rows).await,
+            expected,
+            "{name}"
+        );
+        assert_eq!(rec.count(&Event::ViewLocated), 1, "{name}");
+    }
+}
+
 /// `read` polled to completion with a waker that does nothing, and how many
 /// of its polls returned `Pending`. A located read of a mapped file never
 /// waits for data, so each is a yield to the runtime: where a cancel raced
@@ -298,4 +494,53 @@ async fn located_column_reads_on_file_yield_between_blocks() {
     read.unwrap();
     assert_eq!(pieces, want.as_slice(), "the piecewise read");
     assert!(pending >= 14, "the piecewise read yielded {pending} times");
+}
+
+/// The piecewise read hands a leaf whose encoding declines its probe on
+/// whole, as Vortex takes it, beside its first row, after the pieces read
+/// through the leaves' probes before it: over a file of 700-row leaves
+/// whose `s` column's last leaf (rows 2,800 to 3,000) is pcodec-compressed,
+/// rows 2,500 to 2,950 come as the probed leaf's 300 rows, then the
+/// declined leaf's 150, the codes the built store holds there, the second
+/// piece recorded as Vortex's read of its rows. Catches a declined leaf's
+/// piece handed on at the wrong first row, past the rows asked, or out of
+/// order.
+#[tokio::test]
+async fn the_piecewise_read_hands_on_a_declined_leaf_whole() {
+    use crate::store::scan::column_reads::read_code_pieces;
+
+    let quads = hub_quads();
+    let built = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let subjects: Vec<TermCode> = code_rows_read(&built, &QuadColumn::ALL, None)
+        .await
+        .iter()
+        .map(|row| row[0])
+        .collect();
+    let unprobed = Some(Unprobed::LastChunk("s"));
+    let (_dir, path) = write_chunked_store(&quads, 700, None, false, unprobed).await;
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+    let file = store.debug_native_file().unwrap();
+    let column = file.column_chunks("s").unwrap();
+    let (source, session) = (file.segment_source(), file.session());
+
+    let rec = Recorder::start();
+    let mut pieces = Vec::new();
+    read_code_pieces(&column, 2_500..2_950, &source, session, |first, piece| {
+        pieces.push((first, piece.to_vec()));
+    })
+    .await
+    .unwrap();
+    let firsts: Vec<(u64, usize)> = pieces.iter().map(|(f, p)| (*f, p.len())).collect();
+    assert_eq!(
+        firsts,
+        [(2_500, 300), (2_800, 150)],
+        "each piece's first row and rows"
+    );
+    let codes: Vec<TermCode> = pieces.into_iter().flat_map(|(_, piece)| piece).collect();
+    assert_eq!(codes, subjects[2_500..2_950], "the codes");
+    assert_eq!(
+        rec.count(&Event::LocatedVortexRead(150)),
+        1,
+        "the declined leaf taken"
+    );
 }

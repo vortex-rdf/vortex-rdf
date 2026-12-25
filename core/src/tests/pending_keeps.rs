@@ -402,6 +402,47 @@ async fn a_kept_views_keeps_run_whole_once_for_it_and_its_clones() {
     }
 }
 
+/// A run of a view's waiting keeps that fails is not cached: the next read
+/// of the view, or of a clone, runs the keeps again. Over a file whose third
+/// `o` leaf of 700 rows fails to decode, a keep on the objects waits, and
+/// the size, a clone's rows and the size again each run the keeps once and
+/// fail. Catches a failed run cached as the view's rows, or as its error.
+#[tokio::test]
+async fn a_failed_run_of_waiting_keeps_runs_again_on_the_next_read() {
+    let quads = graph_modular_quads(3_000, 6, 3, 50, &[GraphName::DefaultGraph]);
+    let built = built_store(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
+    let (column, keep) = dense_keep(&row_list(&built).await);
+    let (_dir, path) = write_chunked_store_file(&quads, 700).await;
+    let bytes = std::fs::read(&path).unwrap();
+    let (_dir, path) = temp_store_file(&super::roundtrip::with_damaged_leaf(&bytes, None, "o", 2));
+    let store = VortexRdfStore::from_file(&path).await.unwrap();
+
+    let mut rec = Recorder::start();
+    let kept = store.keep(column, &keep).await.unwrap();
+    assert_eq!(rec.take_count(&Event::KeepPending), 1, "the keep waits");
+    assert!(kept.size().await.is_err(), "the size");
+    assert_eq!(
+        rec.take_count(&Event::PendingKeepsRun(1)),
+        1,
+        "the size's run"
+    );
+    assert!(
+        kept.clone().code_columns_gathered().await.is_err(),
+        "a clone's rows"
+    );
+    assert_eq!(
+        rec.take_count(&Event::PendingKeepsRun(1)),
+        1,
+        "the clone's run"
+    );
+    assert!(kept.size().await.is_err(), "the size again");
+    assert_eq!(
+        rec.take_count(&Event::PendingKeepsRun(1)),
+        1,
+        "the run again"
+    );
+}
+
 /// A keep a lookup answers applies at once beside one that waits: of `p0`'s
 /// rows kept to the dense objects, then to a run of 19,900 subjects, only
 /// the objects wait, and the view's bound is the subjects' run.

@@ -283,8 +283,8 @@ fn in_memory_lookups_answer_in_place_as_the_file_does() {
 
 /// `Store::filter_codes` answers every filter case over every code as core's dictionary answers it on the file,
 /// from the file and from memory: the same passed and undecided codes, or the same refusal. Python's `filter_codes`
-/// tests read the same stores, so the Java tests, which replay these answers (`filters.tsv`), hold the binding to
-/// Python's.
+/// tests read two of these stores (`numbers` and `people`), so the Java tests, which replay these answers
+/// (`filters.tsv`), hold the binding to Python's.
 #[test]
 fn filter_codes_answer_as_the_dictionary_does() {
     let dir = tempfile::tempdir().unwrap();
