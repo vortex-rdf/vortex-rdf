@@ -61,7 +61,9 @@ pub(super) struct LocatedRun {
 pub(super) enum RunTable {
     /// A sorted table: the positions are its rows, which its `(s, p, o, g)`
     /// columns read, ascending in the key after the run's bound prefix
-    /// ([`sorted_slot`](super::plan::sorted_slot)).
+    /// ([`sorted_slot`](super::plan::sorted_slot)); a view's run, which binds
+    /// nothing and searches nothing, reads the quad table's rows, sorted or
+    /// not (`located/view.rs`).
     Sorted { columns: Columns, table: StoreTable },
     /// A reference child: `rid` lists, ascending, the quad-table row at each
     /// position, which the quad table's `(s, p, o, g)` columns (`quads`,

@@ -101,7 +101,8 @@ where
 /// A cancel token for one query's long calls: passed as `cancel=` to the
 /// calls that take it, it stops them from any thread. A call or pull still
 /// in progress when the token is cancelled stops at its next await (on
-/// file, the next split boundary) and raises [`Cancelled`]; one that
+/// file, the next split boundary or block of 65,536 rows) and raises
+/// [`Cancelled`]; one that
 /// completes without awaiting again (an in-memory gather) returns its
 /// result, and the next call or pull given the token raises [`Cancelled`].
 /// Cancelling is final.
