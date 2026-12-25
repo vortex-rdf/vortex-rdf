@@ -10,7 +10,7 @@
 //! [`TermDictionary`]: super::TermDictionary
 
 use vortex::encodings::fastlanes::{BitPackedArray, BitPackedData};
-use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::{VarBinViewArray, primitive::integer_bounds};
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::memory::BufferAllocatorRef;
@@ -146,15 +146,11 @@ fn compress_window(terms: TermColumn) -> Result<FSSTArray> {
 /// rebuilds the window from the file decodes beside the codes it reads.
 /// Encodings that find the lengths' runs, a constant or a dictionary pack
 /// some windows smaller, but as a tree of nodes, each decoded by every such
-/// read.
+/// read. The longest comes from the lengths' bounds, which stay cached on
+/// them, so the packer's check that none is negative reads no length again.
 fn bit_packed(lengths: &ArrayRef, ctx: &mut ExecutionCtx) -> Result<BitPackedArray> {
-    let longest = (lengths.clone().execute::<PrimitiveArray>(ctx)?)
-        .as_slice::<i32>()
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let width = (i32::BITS - longest.leading_zeros()).max(1);
+    let longest = integer_bounds(lengths, ctx)?.map_or(0, |bounds| bounds.max);
+    let width = (i128::BITS - longest.leading_zeros()).max(1);
     Ok(BitPackedData::encode(lengths, width as u8, ctx)?)
 }
 
