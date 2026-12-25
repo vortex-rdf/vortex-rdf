@@ -106,7 +106,11 @@ impl VortexRdfStore {
     /// them, whether or not a read ran them: a subject set kept after the
     /// view's waiting keeps is located in the base, in base order, as when
     /// kept first (on any other view, a subject set is located or searched
-    /// beneath waiting keeps, and nothing is planned again).
+    /// beneath waiting keeps, and nothing is planned again). Each such keep
+    /// plans every keep waiting before it again, none of their rows read: a
+    /// chain alternating a column with an earlier one plans in time growing
+    /// with the square of its length, where [`keep_many`] plans the same
+    /// keeps once.
     /// Where a read ran them, the keep narrows their run instead wherever
     /// planning again would only pass the rows beneath them: where every
     /// keep would wait again as a pass, the same rows in the same order, and
