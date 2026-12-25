@@ -291,7 +291,7 @@ Each stage in the code, and where the details are below:
 |---|---|---|
 | Prelude | [`memory.rs:53-79`](../core/src/store/query/matching/memory.rs#L53-L79 "MemoryBase") | [§6](#6-the-in-memory-path) |
 | 1 · prefix probe | [`prefix_probe`](../core/src/store/query/matching/memory.rs#L210), [`search_sorted_bounds`](../core/src/store/array.rs#L233) | [§6.1](#61-prefix-probe) |
-| 2 · secondary-index routing | [`memory.rs:82-162`](../core/src/store/query/matching/memory.rs#L82-L162 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L523), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) | [§6.2](#62-secondary-index-routing) |
+| 2 · secondary-index routing | [`memory.rs:82-162`](../core/src/store/query/matching/memory.rs#L82-L162 "Secondary-index routing"), [`resolve_indexes_in_memory`](../core/src/store/indexes/mod.rs#L524), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) | [§6.2](#62-secondary-index-routing) |
 | 3 · residual column filtering | [`memory.rs:164-179`](../core/src/store/query/matching/memory.rs#L164-L179 "residual column filtering"), [`residual_narrow`](../core/src/store/query/matching/memory.rs#L291), [`typed_residual_ids`](../core/src/store/scan/typed_eq.rs#L230), [`mask_for`](../core/src/store/scan/residual/compare.rs#L139) | [§6.3](#63-residual-column-filtering) |
 | 4 · finalize | [`memory.rs:181-188`](../core/src/store/query/matching/memory.rs#L181-L188 "Keep the serving plan") | [§6.4](#64-keeping-or-dropping-the-serve-plan) |
 
@@ -809,7 +809,7 @@ Each stage in the code, and where the details are below:
 |---|---|---|
 | Prelude | [`file.rs:39-41`](../core/src/store/query/matching/file.rs#L39-L41 "existing_filter") | [§7](#7-the-file-path) |
 | 1 · subject chunk probe and prefix | [`file.rs:42-49`](../core/src/store/query/matching/file.rs#L42-L49 "A bound subject on a sorted file"), [`locate_subject`](../core/src/store/query/matching/file.rs#L224), [`locate_subject_run`](../core/src/store/scan/subject_runs.rs#L23), [`narrow_subject_run`](../core/src/store/scan/subject_runs.rs#L46) | [§7.1](#71-subject-chunk-probe) |
-| 2 · secondary-index routing | [`file.rs:50-63`](../core/src/store/query/matching/file.rs#L50-L63 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L549) | [§8](#8-the-index-resolvers) |
+| 2 · secondary-index routing | [`file.rs:50-63`](../core/src/store/query/matching/file.rs#L50-L63 "With the subject already resolved"), [`resolve_indexes_file`](../core/src/store/indexes/mod.rs#L550) | [§8](#8-the-index-resolvers) |
 | 3 · pushed-down filter | [`file.rs:20-89`](../core/src/store/query/matching/file.rs#L20-L89 "match resolution"), [`build_file_filter`](../core/src/store/scan/file_exprs.rs#L29) | [§7.3](#73-what-ends-up-on-the-view) |
 | 4 · selection and serve plan | [`file.rs:68-69`](../core/src/store/query/matching/file.rs#L68-L69 "keep_serve"), [`fold_row_ids`](../core/src/store/query/matching/mod.rs#L278) and [`file.rs:153-167`](../core/src/store/query/matching/file.rs#L153-L167 "match resolved_selection"), [`prune_by_filter`](../core/src/store/query/matching/file.rs#L255), [`row_range_from_pruning`](../core/src/store/scan/file_filter.rs#L454) | [§7.2](#72-zone-map-pruning), [§7.3](#73-what-ends-up-on-the-view) |
 | 5 · filter at sparse ids | [`file.rs:169-184`](../core/src/store/query/matching/file.rs#L169-L184 "Exact ids sparse in their splits"), [`point_filter_ids`](../core/src/store/scan/file_reads.rs#L238) | [§7.3](#73-what-ends-up-on-the-view) |
@@ -2033,7 +2033,7 @@ A set or range on `p` or `o` that a run or view neither pins nor orders (`o`
 of a subject's run in the quad table or of a predicate's in `index:ref-p`,
 `p` of an object's in `index:ospg` or `index:ref-o`, either over every row)
 can be read from that slot's own index instead of tested at every row
-([`Listing`](../core/src/store/query/located/listed/listing.rs#L31)): a copy whose
+([`Listing`](../core/src/store/query/located/listed/listing.rs#L32)): a copy whose
 key leads with the slot (`index:posg` for `p`, `index:ospg` for `o`), else
 the slot's reference index (`index:ref-p`, `index:ref-o`). Each code's run
 there holds every row with the code in that slot. A copy's run is narrowed
@@ -2043,8 +2043,11 @@ run's graph, where the pattern pins one, is checked on its child's own `g`.
 Each run is cut to the rows from the run's or view's first to its last, by
 binary search where its row ids ascend (a reference run's to the quad
 table's rows of a subject range that cut it, and an uncut one's not at all,
-as the run checks the rows listed by row id), and the runs merge by row id:
-the kept rows, in base order.
+as the run checks the rows listed by row id), and the runs merge by row id
+into the kept rows, in base order, sorted as a copy run's rids are
+([§8.3](#83-secondarybyreference--sorted-val-rid-pairs)): as the bits of a
+bitmap over their span where it holds under 64 rows per rid, compared only
+where they spread wider.
 
 A range lists one of two ways, as does a set of two or more consecutive
 codes, listed, and priced, as the range it fills (`Keep::as_searched`),

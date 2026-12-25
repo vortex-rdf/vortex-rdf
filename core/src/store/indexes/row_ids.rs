@@ -166,7 +166,7 @@ fn check_all_addressable(ids: &[RowId]) -> Result<()> {
 
 /// How [`sort_unique_ids`] sorted its ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SortPath {
+pub(crate) enum SortPath {
     /// Already ascending, left as they are.
     Ascending,
     /// Compared.
@@ -178,11 +178,13 @@ pub(super) enum SortPath {
 /// Sort unique row ids ascending, in place: left as they are when already
 /// ascending, set as bits of a bitmap over their span and read back in order
 /// when the span is under [`BITMAP_BITS_PER_ID`] bits per id (a copy run,
-/// whose ids scatter over a window of the base), compared otherwise. Returns
-/// which. A located reference run's ids, which the file holds in row id
-/// order within one value, are taken as read and never come here
-/// ([`read_located_rids`](super::rid_reads::read_located_rids)).
-pub(super) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
+/// whose ids scatter over a window of the base, or a listing's runs of its
+/// codes laid end to end), compared otherwise. Returns which. A located
+/// reference run's ids, which the file holds in row id order within one
+/// value, are taken as read
+/// ([`read_located_rids`](super::rid_reads::read_located_rids)), and left as
+/// they are where a listing of one value brings them here.
+pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
     observe!(RidsSorted(ids.len()));
     if ids.is_sorted() {
         return SortPath::Ascending;
