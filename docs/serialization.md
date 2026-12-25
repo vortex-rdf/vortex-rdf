@@ -630,9 +630,10 @@ in independent windows of
 ([`compress_window`](../core/src/store/layouts/dictionary/windows.rs#L127)):
 its symbol table is trained on its own terms, sorted neighbours that share
 more of their substrings with each other than with the column at large, and
-its terms' lengths are bit-packed at the width of its longest term: one
-node, as a read that rebuilds the window from the file decodes every node of
-it. A window depends on its terms alone, so the dictionary's
+its terms' lengths are bit-packed at the width of its longest term, one
+bit at least: one node, as a read that rebuilds the window from the file
+decodes every node of it. A window depends on its terms alone, so the
+dictionary's
 bytes do not depend on how a build splits its terms into batches, nor on its
 budget.
 
