@@ -139,11 +139,16 @@ fn drop_graph_column(chunk: &vortex_array::ArrayRef) -> vortex_array::ArrayRef {
     .into_array()
 }
 
-/// `bytes`, a store file, with the first leaf of `column` damaged in `table`:
+/// `bytes`, a store file, with leaf `leaf` of `column` damaged in `table`:
 /// the quad table (`None`), or the component of that name. The trailing
 /// flatbuffer length of the leaf's segment is set past the segment, so the
 /// file still opens and a read of that leaf fails to decode it.
-fn with_damaged_leaf(bytes: &[u8], table: Option<&str>, column: &str) -> Vec<u8> {
+pub(super) fn with_damaged_leaf(
+    bytes: &[u8],
+    table: Option<&str>,
+    column: &str,
+    leaf: usize,
+) -> Vec<u8> {
     use crate::io::container;
     use vortex_file::OpenOptionsSessionExt as _;
     use vortex_layout::LayoutChildType;
@@ -175,7 +180,7 @@ fn with_damaged_leaf(bytes: &[u8], table: Option<&str>, column: &str) -> Vec<u8>
         .unwrap();
     let leaves =
         vortex_rdf_encoded_search::flat_leaves(&table.slot(field).unwrap().unwrap()).unwrap();
-    let segment = &file.footer().segment_map()[*leaves[0].layout.segment_id() as usize];
+    let segment = &file.footer().segment_map()[*leaves[leaf].layout.segment_id() as usize];
     let end = usize::try_from(segment.offset).unwrap() + segment.length as usize;
     let mut damaged = bytes.to_vec();
     damaged[end - 4..end].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -294,7 +299,7 @@ async fn test_decode_chunk_reports_bad_row_at_its_position() {
         let (_dir, path) = write_store_file(modular_quads(12, 3, 4), layout, vec![]).await;
         std::fs::write(
             &path,
-            with_damaged_leaf(&std::fs::read(&path).unwrap(), None, "p"),
+            with_damaged_leaf(&std::fs::read(&path).unwrap(), None, "p", 0),
         )
         .unwrap();
         let store = VortexRdfStore::from_file(&path).await.unwrap();
@@ -327,7 +332,7 @@ async fn test_decode_chunk_reports_bad_row_at_its_position() {
         use crate::store::layouts::dictionary::storage::COL_DICT_TERM;
 
         let damaged = |path: &std::path::Path, table: &str, column: &str| {
-            let bytes = with_damaged_leaf(&std::fs::read(path).unwrap(), Some(table), column);
+            let bytes = with_damaged_leaf(&std::fs::read(path).unwrap(), Some(table), column, 0);
             std::fs::write(path, bytes).unwrap();
         };
         let (_dir, path) =
