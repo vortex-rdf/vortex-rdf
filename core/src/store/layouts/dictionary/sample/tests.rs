@@ -240,7 +240,7 @@ fn absorbing_a_batch_holds_no_second_sample() {
 }
 
 #[test]
-fn a_small_dictionary_is_its_own_sample_in_byte_order() {
+fn terms_within_both_limits_are_their_own_sample_in_byte_order() {
     let terms = iris(1_000);
     let sample = sample_of(&terms);
     assert_eq!(
