@@ -172,6 +172,8 @@ pub(crate) enum SortPath {
     Ascending,
     /// Compared.
     Compared,
+    /// Merged as the few ascending runs they come in.
+    Merged,
     /// Set as bits of a bitmap over their span and read back in order.
     Bitmap,
 }
@@ -180,9 +182,10 @@ pub(crate) enum SortPath {
 /// ascending, set as bits of a bitmap over their span and read back in order
 /// when the span is under [`BITMAP_BITS_PER_ID`] bits per id (a copy run,
 /// whose ids scatter over a window of the base, or a listing's runs of its
-/// codes laid end to end), compared otherwise. Returns which. A located
-/// reference run's ids, which the file holds in row id order within one
-/// value, are taken as read
+/// codes laid end to end), merged when they spread wider in as few ascending
+/// runs as [`merged_runs_max`] allows (a listing of a few codes), compared
+/// otherwise. Returns which. A located reference run's ids, which the file
+/// holds in row id order within one value, are taken as read
 /// ([`read_located_rids`](super::rid_reads::read_located_rids)), and left as
 /// they are where a listing of one value brings them here.
 pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
@@ -196,6 +199,13 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
     // The span less one, which no id range overflows.
     let reach = max - min;
     if reach / BITMAP_BITS_PER_ID >= ids.len() as u64 {
+        if ascending_runs_within(ids, merged_runs_max(ids.len())) {
+            // A stable sort merges the runs long enough to find (see
+            // `merged_runs_max`), a linear pass a level, in scratch of up to
+            // a word per id; an unstable one compares as if there were none.
+            ids.sort();
+            return SortPath::Merged;
+        }
         ids.sort_unstable();
         return SortPath::Compared;
     }
@@ -224,6 +234,29 @@ pub(crate) fn sort_unique_ids(ids: &mut [RowId]) -> SortPath {
 /// hundred ids up.
 const BITMAP_BITS_PER_ID: u64 = 64;
 
+/// The most ascending runs in which [`sort_unique_ids`] merges `len` ids
+/// spread too wide for its bitmap: two at any count, and up to four from
+/// 2,048 ids. Rust's stable sort takes a run as it comes once it holds 64
+/// ids (about the square root of `len` past 4,096) and sorts shorter
+/// stretches as if unordered. Timed on ids 100 rows apart (Rust 1.97, one
+/// core), two runs took 0.38 to 0.82 times the comparison sort's time from
+/// 128 to 4,096 ids. Three or four runs of equal length took 0.57 to 0.85
+/// times from 2,048 ids up, but up to 1.65 times below. More runs pay only
+/// on more ids: five from about 5,500, sixteen from about 90,000.
+fn merged_runs_max(len: usize) -> usize {
+    if len >= 2_048 { 4 } else { 2 }
+}
+
+/// Whether `ids` come in at most `max` ascending runs: under `max` descents,
+/// counted only until there are `max`.
+fn ascending_runs_within(ids: &[RowId], max: usize) -> bool {
+    ids.windows(2)
+        .filter(|pair| pair[0] > pair[1])
+        .take(max)
+        .count()
+        < max
+}
+
 /// Refuses ascending base rows `ids` whose last one a `usize` cannot hold
 /// (on a 32-bit target, wasm, a row id past `u32::MAX`, which no base there
 /// holds), so every later use of an id as a position is exact, never
@@ -241,12 +274,22 @@ mod tests {
     use vortex_array::IntoArray;
 
     /// Every way the row ids may come: ascending (left as they are), dense
-    /// (by a bitmap, also past `u32::MAX`), sparse (compared), and one or two
-    /// ids, each sorted ascending.
+    /// (by a bitmap, also past `u32::MAX`), sparse in two ascending runs
+    /// (merged, also out to `RowId::MAX`), sparse in three or four (merged
+    /// from 2,048 ids, compared below), sparse in more (compared), and one
+    /// or two ids, each sorted ascending.
     #[test]
     fn sort_unique_ids_takes_the_path_their_spread_allows() {
         let wide: RowId = 1 << 40;
-        let cases: [(Vec<RowId>, SortPath); 7] = [
+        // `ids` ids 100 rows apart, dealt into `runs` ascending runs laid end
+        // to end: a listing's codes.
+        let interleaved = |runs: RowId, ids: RowId| -> Vec<RowId> {
+            (0..runs)
+                .flat_map(|run| (0..ids).filter(move |at| at % runs == run))
+                .map(|at| at * 100)
+                .collect()
+        };
+        let cases: [(Vec<RowId>, SortPath); 13] = [
             ((0..100).collect(), SortPath::Ascending),
             (vec![7], SortPath::Ascending),
             (vec![9, 2], SortPath::Bitmap),
@@ -255,6 +298,12 @@ mod tests {
                 (0..500).rev().map(|i| wide + i * 7).collect(),
                 SortPath::Bitmap,
             ),
+            (interleaved(2, 100), SortPath::Merged),
+            (vec![1, RowId::MAX - 1, 5, RowId::MAX], SortPath::Merged),
+            (interleaved(4, 2_048), SortPath::Merged),
+            (interleaved(3, 2_047), SortPath::Compared),
+            (interleaved(4, 200), SortPath::Compared),
+            (interleaved(5, 2_560), SortPath::Compared),
             ((0..100).rev().map(|i| i * 65).collect(), SortPath::Compared),
             (vec![wide, 1, RowId::MAX - 1, 5], SortPath::Compared),
         ];
