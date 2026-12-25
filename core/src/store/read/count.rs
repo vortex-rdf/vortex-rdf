@@ -23,7 +23,9 @@ impl VortexRdfStore {
     /// to the quad table's rows of it counts the run its reads take as a
     /// probe's count counts it, its zones deciding what they can, none of
     /// its rows gathered into a view, and the count is kept with the waiting
-    /// keeps for later counts; a read still moves the run to read its rows.
+    /// keeps for later counts; a read still moves the run to read its rows,
+    /// and a window past the first row then reads them all, once, for the
+    /// view's later windows to cut.
     /// A view holding every quad with a predicate
     /// (a match binding only it over every row, its graph free or every base
     /// quad's) that matched with a compare or filter left to run is counted

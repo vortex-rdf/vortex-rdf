@@ -971,6 +971,46 @@ async fn a_moved_views_reads_after_its_count_read_the_moved_rows() {
     }
 }
 
+/// By copy, `big`'s served views kept to 50 subjects and counted: a first
+/// page reads the moved run only to its last row, and the pages after it,
+/// past the first row, read the run whole once, as the count read it before
+/// it counted the run, each later page a cut of it, the move asked once;
+/// every page is brute force's, in base order, in every residency.
+#[tokio::test]
+async fn a_moved_views_pages_after_its_count_read_its_run_once() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            let rec = Recorder::start();
+            let first = kept.window(0, 10).await.unwrap();
+            assert_eq!(row_list(&first).await, want[..10], "{what}: first page");
+            assert_eq!(moves_read(&rec), [10], "{what}: to its last row");
+            let rec = Recorder::start();
+            for page in 1..4 {
+                let rows = kept.window(page * 10, 10).await.unwrap();
+                let at = page * 10..page * 10 + 10;
+                assert_eq!(row_list(&rows).await, want[at], "{what}: page {page}");
+            }
+            assert_eq!(moves_read(&rec), [want.len()], "{what}: read whole once");
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup],
+                "{what}: the move asked once"
+            );
+        }
+    }
+}
+
 /// By copy, `big`'s served views kept to 50 subjects and read whole: the
 /// read ran the range, so a count is the read's run's, nothing moved or
 /// counted again, in every residency.

@@ -26,15 +26,15 @@
 //! a served view whose subject range waits for its run's move counts the
 //! run its reads take instead, none of its rows gathered into a view, and
 //! keeps the count in their [`PendingKeeps`] for later counts
-//! ([`pending_moved_count`]). Every view a read
-//! derives starts from that run, so no path below the public reads meets a
-//! waiting keep. A by-reference view's keeps run on the located run of its
-//! pattern, none of its ids read, where that costs less than the pass over
-//! them: a window or capped count walks it only as far as it reaches, and a
-//! read of every row takes it where it lists a keep or tests nothing at its
-//! rows by row id. A small file run whose ids the point reads read passes
-//! over them where its run would test every keep at every row
-//! (`reference.rs`).
+//! ([`pending_moved_count`]); a window past the first row then runs the
+//! range over every row, as a read does. Every view a read derives starts
+//! from that run, so no path below the public reads meets a waiting keep. A
+//! by-reference view's keeps run on the located run of its pattern, none of
+//! its ids read, where that costs less than the pass over them: a window or
+//! capped count walks it only as far as it reaches, and a read of every row
+//! takes it where it lists a keep or tests nothing at its rows by row id. A
+//! small file run whose ids the point reads read passes over them where its
+//! run would test every keep at every row (`reference.rs`).
 //!
 //! [`keep`]: VortexRdfStore::keep
 //! [`resolved`]: VortexRdfStore::resolved
@@ -417,8 +417,11 @@ impl VortexRdfStore {
     /// [`window`](Self::window) of this view when keeps wait on it, `None`
     /// when none does. A window of no row reads nothing. One that reaches
     /// every row (its `offset + limit` saturating), or of a view whose keeps
-    /// a read has run, is the window of their run, run over every row and
-    /// cached for the view and its clones. Any other is the window of the
+    /// a read has run, or one past the first row of a view whose moved
+    /// subject range a count counted
+    /// ([`pending_moved_count`](Self::pending_moved_count)), is the window of
+    /// their run, run over every row and cached for the view and its clones.
+    /// Any other is the window of the
     /// kept view's first `offset + limit` rows
     /// ([`pending_reaching`](Self::pending_reaching)): the keeps' pass, or a
     /// by-reference view's walk of its pattern's run, stops at its last row.
@@ -434,7 +437,14 @@ impl VortexRdfStore {
             return Ok(Some(self.empty_view()));
         }
         let reach = offset.saturating_add(limit);
-        if reach == usize::MAX || self.resolved_if_run().is_some() {
+        // A window past the first row of a view whose moved subject range a
+        // count counted runs the range whole, as that count ran it before it
+        // counted the run: the pages after a count then cut one run, where
+        // each would walk the moved rows to its last row again.
+        if reach == usize::MAX
+            || self.resolved_if_run().is_some()
+            || (offset > 0 && self.moved_counted().is_some())
+        {
             let run = self.resolved().await?;
             return Box::pin(run.window(offset, limit)).await.map(Some);
         }
