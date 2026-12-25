@@ -464,6 +464,7 @@ impl ResolvedLayout {
     /// nothing to resolve, so their preparation never suspends and is never
     /// empty.
     pub(crate) async fn prepare_pattern(&self, pattern: QuadPattern<'_>) -> Result<Prepared> {
+        observe!(PatternPrepared);
         let mut codes = PatternCodes::new(self.strategy());
         if let ResolvedLayout::Dictionary(access) = self {
             codes.take_codes(pattern);

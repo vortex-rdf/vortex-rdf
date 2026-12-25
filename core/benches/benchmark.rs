@@ -1280,6 +1280,63 @@ fn view_keep_subject_range_window(bencher: divan::Bencher, at: &RangeStore) {
     });
 }
 
+/// The view `(? type ? ?)`, matched once, of [`subject_range_view`]'s store
+/// beside its range, for a bench that keeps it again each iteration.
+fn subject_range_matched(at: RangeStore) -> (VortexRdfStore, vortex_rdf_core::Keep) {
+    let (store, kind, keep) = subject_range_view(at);
+    let view = rt()
+        .block_on(store.match_pattern(None, Some(&kind), None, None))
+        .expect("match type");
+    (view, keep)
+}
+
+/// [`view_keep_subject_range_count`] on one view, matched once: each
+/// iteration keeps it to the 200 subjects again and counts them, as a
+/// caller holding a view and sweeping ranges over it does. By reference the
+/// count is the length of the run the range cuts, no id of it read.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_rekeep_subject_range_count(bencher: divan::Bencher, at: &RangeStore) {
+    let (view, keep) = subject_range_matched(*at);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = view.keep(QuadColumn::S, &keep).await.expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
+/// [`view_keep_subject_range_window`] on one view, matched once: each
+/// iteration keeps it to the 200 subjects again and reads its first 10
+/// rows' code columns, by reference walking the cut run to its tenth row.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_rekeep_subject_range_window(bencher: divan::Bencher, at: &RangeStore) {
+    let (view, keep) = subject_range_matched(*at);
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = view.keep(QuadColumn::S, &keep).await.expect("keep");
+            let window = kept.window(0, 10).await.expect("window");
+            let columns = window.code_columns_gathered().await.expect("gather");
+            black_box(columns[0].len())
+        })
+    });
+}
+
+/// [`view_rekeep_subject_range_count`] on a view read whole once, before
+/// the iterations: by reference each keep is a binary search of the ids
+/// that read sorted, nothing left to wait.
+#[divan::bench(args = RANGE_STORES, sample_count = QUERY_SAMPLES)]
+fn view_rekeep_subject_range_count_read(bencher: divan::Bencher, at: &RangeStore) {
+    let (view, keep) = subject_range_matched(*at);
+    let read = rt().block_on(view.code_columns_gathered()).expect("read");
+    black_box(read[0].len());
+    bencher.bench(|| {
+        rt().block_on(async {
+            let kept = view.keep(QuadColumn::S, &keep).await.expect("keep");
+            black_box(kept.size().await.expect("size"))
+        })
+    });
+}
+
 /// The subject-range store of `at` beside its predicate `name` and the
 /// keeps of [`view_keep_subject_range_and_name`]: [`subject_range_view`]'s
 /// range of 200 subjects and the name `n10100`, which one of them holds.

@@ -26,10 +26,9 @@ use super::Keep;
 use super::SortedColumn;
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::layouts::{Prepared, QuadPattern, TermRef};
 use crate::store::query::planner::{Question, decide};
 use crate::store::schema::{QuadColumn, TermCode};
-use crate::store::view::selection::{RowSelection, ViewSelection};
+use crate::store::view::selection::{NamedRun, RowSelection, ViewSelection};
 use crate::store::{Backend, VortexRdfStore};
 use crate::zone_stats::zone_map::eq_on_bounds;
 
@@ -106,11 +105,10 @@ impl VortexRdfStore {
         if !decide(locate).is_lookup() {
             return Ok(None);
         }
-        let pattern = named.pattern.as_pattern();
-        if pattern.subject.is_some() {
+        if named.pattern.as_pattern().subject.is_some() {
             return Ok(None);
         }
-        let Some(pins) = self.pattern_pins(pattern).await? else {
+        let Some(pins) = self.named_pins(named) else {
             return Ok(None);
         };
         let located = self
@@ -126,32 +124,24 @@ impl VortexRdfStore {
         })
     }
 
-    /// The codes `pattern`'s bound terms pin, by position: resolved again, a
-    /// dictionary search per term, though the match that named the pattern
-    /// resolved them once. A graph every base quad is in, which that match
-    /// dropped, pins nothing. `None` where a term has no code, or where the
-    /// layout proves the pattern unmatchable, for the caller's pass, which
-    /// finds no row: neither arises for a view whose match left its ids
-    /// pending, as that match resolved every term.
-    pub(super) async fn pattern_pins(&self, pattern: QuadPattern<'_>) -> Result<Option<Pins>> {
-        let Prepared::Codes(prepared) = self.layout.prepare_pattern(pattern).await? else {
-            return Ok(None);
-        };
+    /// The codes the pattern of `named` pins, by position: those its match
+    /// resolved ([`NamedRun`]), no term looked up again. A graph every base
+    /// quad is in, which that match dropped, pins nothing. `None` where a
+    /// bound term has no code (the string layouts), for the caller's pass.
+    pub(super) fn named_pins(&self, named: &NamedRun) -> Option<Pins> {
         let mut pins: Pins = [None; 4];
-        for term in pattern.bound_roles() {
-            let Some(code) = prepared.probe_code(term)? else {
-                return Ok(None);
-            };
-            pins[term.role().index()] = Some(code);
+        for term in named.pattern.as_pattern().bound_roles() {
+            let index = term.role().index();
+            pins[index] = Some(named.codes[index]?);
         }
-        if let Some(graph) = pattern.graph
+        let graph = QuadColumn::G.index();
+        if let Some(code) = pins[graph]
             && let Some((min, max)) = self.quads.backend.column_bounds(QuadColumn::G)
-            && let Some(code) = prepared.probe_code(TermRef::Graph(graph))?
             && eq_on_bounds(min, max, code) == Some(true)
         {
-            pins[QuadColumn::G.index()] = None;
+            pins[graph] = None;
         }
-        Ok(Some(pins))
+        Some(pins)
     }
 
     /// The view on the base a located keep leaves: the base rows `rows`
