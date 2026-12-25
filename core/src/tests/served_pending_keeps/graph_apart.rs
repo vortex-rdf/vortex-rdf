@@ -58,7 +58,7 @@ async fn keeps_of_a_served_run_without_a_row_of_its_graph_read_nothing() {
     for (residency, store) in &stores {
         let rows = Run::Whole.rows(store).await;
         assert_eq!(rows.len(), RUN, "{residency}: p0's run");
-        let subjects = subjects_of(&rows);
+        let subjects = subject_codes(&rows);
         let mut objects: Vec<TermCode> = rows.iter().map(|row| row[2]).collect();
         objects.sort_unstable();
         objects.dedup();

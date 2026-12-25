@@ -1353,6 +1353,24 @@ fn admitted(
         .collect()
 }
 
+/// `rows`, those whose code in `column` `keep` admits, in order.
+fn brute_keep(
+    rows: &[[TermCode; 4]],
+    column: crate::QuadColumn,
+    keep: &crate::Keep,
+) -> Vec<[TermCode; 4]> {
+    rows.iter()
+        .copied()
+        .filter(|row| keep.admits(row[column.index()]))
+        .collect()
+}
+
+/// The subjects of `rows`, each once, ascending.
+fn subject_codes(rows: &[[TermCode; 4]]) -> Vec<TermCode> {
+    let subjects: std::collections::BTreeSet<TermCode> = rows.iter().map(|r| r[0]).collect();
+    subjects.into_iter().collect()
+}
+
 /// A probe's code rows, as `probe_codes` reads them, in its order.
 async fn probe_rows(store: &VortexRdfStore, probe: &crate::Probe) -> Vec<[TermCode; 4]> {
     code_rows(&store.probe_codes(probe).await.unwrap())
