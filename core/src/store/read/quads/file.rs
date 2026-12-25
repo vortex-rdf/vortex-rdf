@@ -15,14 +15,15 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::{available_parallelism, inline_splits, spawned_splits};
 use crate::observe::observe;
-use crate::store::indexes::{PlanRead, serve::ServeDecode};
+use crate::store::indexes::PlanRead;
+use crate::store::indexes::serve::{ServeDecode, all_four};
 use crate::store::layouts::{ChunkDecode, ResolvedLayout};
 use crate::store::read::file_plan::{CollectedPlan, FileReadScope, StreamedPlan};
 use crate::store::read::rows::{BaseRead, quad_codes};
 use crate::store::scan::file_reads::{self, KeptRows, MaskedRows};
 use crate::store::scan::file_scans::{ScanDriver, split_window};
 use crate::store::scan::read_plan::ExactRead;
-use crate::store::schema::TermCode;
+use crate::store::schema::{QuadColumn, TermCode};
 use crate::store::{FileBase, VortexRdfStore};
 
 use super::QuadRead;
@@ -68,8 +69,8 @@ impl VortexRdfStore {
                     // buffers, read as the bindings' code read reads them; a
                     // string copy's from its rows.
                     let chunk = if decoder.decodes_codes() {
-                        match plan.codes_at(file, &rows).await {
-                            Ok(codes) => decoder.decode_codes_async::<T>(&codes).await,
+                        match plan.codes_at(file, &rows, &QuadColumn::ALL).await {
+                            Ok(codes) => decoder.decode_codes_async::<T>(&all_four(codes)).await,
                             Err(e) => vec![Err(e)],
                         }
                     } else {

@@ -332,3 +332,71 @@ async fn a_pass_over_searched_runs_reads_them_whole() {
         assert_eq!(row_list(&passed).await, expected, "{residency}: the rows");
     }
 }
+
+/// The code chunks of a searched view, and of the rows a pass kept of it,
+/// read off the copy, a batch at a time, only the columns asked that the
+/// view's terms leave free, as a point-sized run's do: the subject alone
+/// for the subject, no column for the predicate `?p2??` pins (each row its
+/// code), and the subject once for the subject asked twice.
+#[tokio::test]
+async fn kept_runs_and_rows_read_only_the_unpinned_codes_asked() {
+    let codes_read = |rec: &Recorder| {
+        rec.picked(|e| match e {
+            Event::ServedCodesRead(columns) => Some(columns.clone()),
+            _ => None,
+        })
+    };
+    for (residency, _dir, store) in point_read_stores().await {
+        let (runs, run_rows, _) = searched_view(&store).await;
+        let subjects: std::collections::BTreeSet<TermCode> =
+            run_rows.iter().map(|r| r[0]).collect();
+        let half = Keep::set(subjects.into_iter().step_by(2));
+        let passed_rows: Vec<_> = (run_rows.iter().copied())
+            .filter(|r| half.admits(r[0]))
+            .collect();
+        // The first read runs the pass, and the view keeps what it kept.
+        let rec = Recorder::start();
+        let passed = runs.keep(QuadColumn::S, &half).await.unwrap();
+        assert_eq!(row_list(&passed).await, passed_rows, "{residency}: kept");
+        assert_eq!(
+            rec.count_where(|e| matches!(e, Event::ServedKeepPass(_))),
+            1,
+            "{residency}: a pass keeps rows"
+        );
+        for (shape, view, want) in [
+            ("searched runs", runs, run_rows),
+            ("kept rows", passed, passed_rows),
+        ] {
+            let tag = format!("{residency}, {shape}");
+            let batches = want.len().div_ceil(100);
+            assert!(batches > 1, "{tag}: several batches");
+            let rec = Recorder::start();
+            let (rows, _) = collect_code_chunks(&view, &[QuadColumn::S], 100).await;
+            let s: Vec<[TermCode; 1]> = want.iter().map(|r| [r[0]]).collect();
+            assert_eq!(rows, s, "{tag}: the subjects");
+            assert_eq!(
+                codes_read(&rec),
+                vec![vec!["s"]; batches],
+                "{tag}: the subject read alone"
+            );
+            let rec = Recorder::start();
+            let (rows, _) = collect_code_chunks(&view, &[QuadColumn::P], 100).await;
+            let p: Vec<[TermCode; 1]> = want.iter().map(|r| [r[1]]).collect();
+            assert_eq!(rows, p, "{tag}: the pinned predicate");
+            assert_eq!(
+                codes_read(&rec),
+                vec![Vec::<&str>::new(); batches],
+                "{tag}: no column read for the pinned predicate"
+            );
+            let rec = Recorder::start();
+            let (rows, _) = collect_code_chunks(&view, &[QuadColumn::S, QuadColumn::S], 100).await;
+            let ss: Vec<[TermCode; 2]> = want.iter().map(|r| [r[0], r[0]]).collect();
+            assert_eq!(rows, ss, "{tag}: the subject twice");
+            assert_eq!(
+                codes_read(&rec),
+                vec![vec!["s"]; batches],
+                "{tag}: the subject read once"
+            );
+        }
+    }
+}

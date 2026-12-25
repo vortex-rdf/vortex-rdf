@@ -130,29 +130,26 @@ impl ServedRead<'_> {
         batch_rows: usize,
     ) -> Result<CodeChunkStream> {
         observe!(ServedRunChunks);
-        let picked: Arc<[usize]> = columns.iter().map(|c| c.index()).collect();
+        let columns: Arc<[QuadColumn]> = Arc::from(columns);
         Ok(match self {
             ServedRead::Memory(MemoryRead::Gather { ids, .. }) => {
                 // A base whose code columns decode once hands them out.
-                let (all, asked) = store.base_code_sources(columns).ok_or_else(|| {
+                let (all, asked) = store.base_code_sources(&columns).ok_or_else(|| {
                     VortexRdfError::Vortex(vortex_error::vortex_err!(
                         "the base's code columns failed to decode"
                     ))
                 })?;
-                gathered_code_chunks(all, asked, columns, id_windows(ids, batch_rows))
+                gathered_code_chunks(all, asked, &columns, id_windows(ids, batch_rows))
             }
             ServedRead::Memory(MemoryRead::Component { plan }) => {
                 let rows = plan.span()?.clone();
                 let plan = plan.clone();
                 stream::iter(batch_ranges(rows.len(), batch_rows))
-                    .map(move |window| {
-                        plan.window_code_columns(&rows, window)
-                            .map(|codes| picked.iter().map(|&k| codes[k].clone()).collect())
-                    })
+                    .map(move |window| plan.window_code_columns(&rows, window, &columns))
                     .boxed()
             }
             #[cfg(feature = "file-io")]
-            ServedRead::File { file, plan } => file::code_chunks(file, plan, picked, batch_rows)?,
+            ServedRead::File { file, plan } => file::code_chunks(file, plan, columns, batch_rows)?,
         })
     }
 

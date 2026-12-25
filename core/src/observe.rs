@@ -137,9 +137,9 @@ pub(crate) enum Event {
     /// A served view's rows read point by point in one read: its kept rows,
     /// or a run within the point-read cap.
     ServePointRead,
-    /// A served file view's codes read point by point straight into code
-    /// buffers: the index child's columns read (those its terms do not
-    /// pin).
+    /// A served view's codes read point by point straight into code
+    /// buffers, on file or in memory: the copy's columns read, those asked
+    /// that its terms do not pin.
     ServedCodesRead(Vec<&'static str>),
     /// The columns of a chunk a served read hands its decode, by the chunk's
     /// own field names: what the read took off the copy (a file plan's scan
