@@ -24,6 +24,10 @@ use vortex_rdf_core::{
 pub mod dataset;
 pub use dataset::{PATTERNS, Pattern, terms_for};
 
+// The subject-range benches' store lives on its own too, so the core tests
+// that guard its cells can include it by `#[path]`.
+pub mod subject_range;
+
 mod runtime;
 pub use runtime::rt;
 

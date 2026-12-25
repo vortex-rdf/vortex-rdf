@@ -72,6 +72,7 @@ use vortex_rdf_core::{LayoutStrategy, Probe, QuadColumn, VortexRdfError, VortexR
 #[allow(dead_code)]
 #[macro_use]
 mod support;
+use support::subject_range::{RANGE_SUBJECTS, range_iri};
 use support::*;
 
 mod located;
@@ -1159,39 +1160,18 @@ fn served_window_kept_pass_to_the_end(bencher: divan::Bencher, residency: &DictR
     });
 }
 
-/// Subjects of the subject-range store ([`subject_range_file`]).
-const RANGE_SUBJECTS: usize = 20_000;
-
-/// The subject-range store's IRI named `name`.
-fn range_iri(name: &str) -> NamedNode {
-    NamedNode::new_unchecked(format!("http://example.org/range/{name}"))
-}
-
-/// [`RANGE_SUBJECTS`] subjects `s{i:05}`, each typed one of four classes in
-/// turn and named `n{i:05}`, written once per index set under
-/// `target/bench_vortex_files`: the view `(? type ? ?)` is a whole run of
-/// 20,000 rows, which `index:posg` sorts by class before subject.
+/// The subject-range store ([`subject_range::quads`]), written once per
+/// index set under `target/bench_vortex_files`: the view `(? type ? ?)` is a
+/// whole run of 20,000 rows, which `index:posg` sorts by class before
+/// subject.
 fn subject_range_file(index: Index) -> PathBuf {
-    use oxrdf::{GraphName, Quad};
     use vortex_rdf_core::RawQuad;
     static PATHS: OnceLock<Mutex<HashMap<&'static str, PathBuf>>> = OnceLock::new();
     let mut paths = PATHS.get_or_init(Default::default).lock().unwrap();
     paths
         .entry(index.short())
         .or_insert_with(|| {
-            let quads = (0..RANGE_SUBJECTS).flat_map(|i| {
-                let subject = range_iri(&format!("s{i:05}"));
-                let class = range_iri(&format!("class{}", i % 4));
-                let name = range_iri(&format!("n{i:05}"));
-                let typed = Quad::new(
-                    subject.clone(),
-                    range_iri("type"),
-                    class,
-                    GraphName::DefaultGraph,
-                );
-                let named = Quad::new(subject, range_iri("name"), name, GraphName::DefaultGraph);
-                [RawQuad::from_quad(&typed), RawQuad::from_quad(&named)]
-            });
+            let quads = subject_range::quads().map(|quad| RawQuad::from_quad(&quad));
             let dir = PathBuf::from("target/bench_vortex_files");
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(format!("subject_range_{}.vortex", index.short()));

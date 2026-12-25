@@ -767,31 +767,102 @@ async fn a_by_reference_views_subject_range_over_an_unsorted_quad_table_is_passe
     }
 }
 
-/// The subject-range benches' store (`subject_range_file` in
-/// `benches/benchmark.rs`): 20,000 subjects, each typed one of four
-/// classes in turn and named, 40,000 quads.
-fn bench_range_quads() -> Vec<Quad> {
-    (0..20_000)
-        .flat_map(|i| {
-            let subject = iri_subject(&format!("range/s{i:05}"));
-            let class = iri(&format!("range/class{}", i % 4));
-            let name = iri(&format!("range/n{i:05}"));
-            [
-                Quad::new(
-                    subject.clone(),
-                    iri("range/type"),
-                    Term::NamedNode(class),
-                    GraphName::DefaultGraph,
-                ),
-                Quad::new(
-                    subject,
-                    iri("range/name"),
-                    Term::NamedNode(name),
-                    GraphName::DefaultGraph,
-                ),
-            ]
-        })
-        .collect()
+/// The subject-range benches' store, as `subject_range_file` in
+/// `benches/benchmark.rs` writes it: 20,000 subjects, each typed one of
+/// four classes in turn and named, 40,000 quads.
+#[path = "../../../benches/support/subject_range.rs"]
+#[allow(dead_code)]
+mod range_bench_store;
+
+/// The dataset every bench of `benches/benchmark.rs` reads.
+#[path = "../../../benches/support/dataset.rs"]
+#[allow(dead_code)]
+mod bench_dataset;
+
+/// The pass-to-the-end benches (`served_view_kept_pass_to_the_end` and
+/// `served_window_kept_pass_to_the_end` in `benches/benchmark.rs`) time
+/// the path their docs give, which they cannot see. On the benches' by-copy
+/// Dictionary store of 32,768 rows, written as `cached_file` writes it, the
+/// predicate-bound view kept to five of its subjects (picked as
+/// `five_subjects` picks them) asks whether its run moves to the base's
+/// rows of them (`RunToBase`) and stays, so a window of 10 rows passes over
+/// every row of the run; narrowed first to all its rows but the last, the
+/// view asks no move and the pass tests every row it covers. In both of the
+/// benches' residencies.
+#[tokio::test]
+async fn the_pass_to_the_end_benches_pass_every_row() {
+    if !locate_enabled() {
+        return;
+    }
+    // `bench_size()`'s default, the size the CodSpeed suite reads.
+    let size = 32_768;
+    let moduli = bench_dataset::moduli(size, bench_dataset::WANT_GRAPHS);
+    let quads = (0..size)
+        .map(|i| bench_dataset::dataset_quad(i, moduli))
+        .collect();
+    let indexes = vec![IndexType::SecondaryByCopy];
+    let built = streamed_store(quads, LayoutStrategy::Dictionary, indexes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bench.vortex");
+    std::fs::write(&path, built.to_bytes().await.unwrap()).unwrap();
+    let stores = [
+        (
+            "resident",
+            VortexRdfStore::from_file_in_memory(&path).await.unwrap(),
+        ),
+        (
+            "file_backed",
+            VortexRdfStore::from_file(&path).await.unwrap(),
+        ),
+    ];
+    let (_, p, ..) = bench_dataset::terms_for(bench_dataset::Pattern::P);
+    let p = p.expect("a bound predicate");
+    for (residency, store) in &stores {
+        let view = matched_view(store, None, Some(&p), None, None).await;
+        let rows = view.size().await.unwrap();
+        let columns = view.code_columns_gathered().await.unwrap();
+        let mut subjects: Vec<TermCode> = columns[0].iter().copied().collect();
+        subjects.sort_unstable();
+        subjects.dedup();
+        let at = subjects.len() / 2;
+        let keeps = [(QuadColumn::S, Keep::range(subjects[at]..subjects[at + 5]))];
+        let rec = Recorder::start();
+        let kept = matched_view(store, None, Some(&p), None, None)
+            .await
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let window = kept.window(0, 10).await.unwrap();
+        let read = window.code_columns_gathered().await.unwrap()[0].len();
+        let what = format!("{residency}: kept whole");
+        assert!(0 < read && read < 10, "{what}: fewer rows than the window");
+        assert_eq!(asked(&rec, "RunToBase"), [Pick::Pass], "{what}: stays");
+        assert!(moves_read(&rec).is_empty(), "{what}: no moved rows");
+        let to_the_end = Event::ServedKeepReached {
+            tested: rows,
+            kept: read,
+        };
+        assert_eq!(rec.count(&to_the_end), 1, "{what}: every row tested");
+        let rec = Recorder::start();
+        let narrowed = matched_view(store, None, Some(&p), None, None)
+            .await
+            .window(0, rows - 1)
+            .await
+            .unwrap()
+            .keep_many(&keeps)
+            .await
+            .unwrap();
+        let window = narrowed.window(0, 10).await.unwrap();
+        let read = window.code_columns_gathered().await.unwrap()[0].len();
+        let what = format!("{residency}: narrowed");
+        assert!(0 < read && read < 10, "{what}: fewer rows than the window");
+        assert_eq!(asked(&rec, "RunToBase"), [], "{what}: no move asked");
+        let to_the_end = Event::ServedKeepReached {
+            tested: rows - 1,
+            kept: read,
+        };
+        assert_eq!(rec.count(&to_the_end), 1, "{what}: every row tested");
+    }
 }
 
 /// The subject-range benches' reads (`view_keep_subject_range_count` and
@@ -807,7 +878,7 @@ async fn the_subject_range_view_benches_read_the_range() {
     if !locate_enabled() {
         return;
     }
-    let quads = bench_range_quads();
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
         let layout = LayoutStrategy::Dictionary;
         let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
@@ -871,8 +942,8 @@ async fn the_object_then_subject_benches_locate_the_subjects() {
     if !locate_enabled() {
         return;
     }
-    let quads = bench_range_quads();
-    let named: Vec<usize> = (0..20_000).step_by(50).collect();
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
+    let named: Vec<usize> = (0..range_bench_store::RANGE_SUBJECTS).step_by(50).collect();
     for index in [IndexType::SecondaryByCopy, IndexType::SecondaryByReference] {
         let layout = LayoutStrategy::Dictionary;
         let (_dir, stores) = residencies(&quads, layout, vec![index]).await;
@@ -972,7 +1043,7 @@ async fn the_subject_range_and_name_bench_searches_the_name() {
     if !locate_enabled() {
         return;
     }
-    let quads = bench_range_quads();
+    let quads: Vec<Quad> = range_bench_store::quads().collect();
     let layout = LayoutStrategy::Dictionary;
     let (_dir, stores) = residencies(&quads, layout, vec![IndexType::SecondaryByCopy]).await;
     for (residency, store) in &stores {
