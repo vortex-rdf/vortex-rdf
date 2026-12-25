@@ -160,9 +160,15 @@ impl<'a> DictNode<'a> {
         }))
     }
 
-    /// First index whose value is `>= needle`, probing the composed values;
-    /// requires ascending order.
+    /// First index whose value is `>= needle`; requires ascending order.
+    /// Codes stored as runs are searched by their runs, each run's value
+    /// read through the dictionary ([`RunEndNode::lower_bound_by`]): a
+    /// bisection of the composed values, as codes of any other shape take,
+    /// would find each probed position's run in the codes' run ends again.
     pub(crate) fn lower_bound(&self, needle: u64) -> usize {
+        if let Some((runs, value_of)) = self.runs() {
+            return runs.lower_bound_by(needle, value_of);
+        }
         let (codes, values) = (&*self.codes, &*self.values);
         partition(codes.len(), |i| {
             values.value_at(codes.value_at(i) as usize) < needle
