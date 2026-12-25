@@ -1099,13 +1099,17 @@ async fn the_pass_to_the_end_benches_pass_every_row() {
 }
 
 /// The subject-range benches' reads (`view_keep_subject_range_count` and
-/// `view_keep_subject_range_window` in `benches/benchmark.rs`) read only
-/// the range's rows, the path the benches mean to time, which they cannot
-/// see: `(? type ? ?)` kept to 200 of its 20,000 subjects moves its run, by
-/// copy, to their 400 rows of the quad table (`RunToBase`) and waits as a
-/// lookup each read answers from them, and by reference waits for each
-/// read to cut the run to them, none of its ids read, the count the cut's
-/// length. Counted, and read to its tenth row, in every residency.
+/// `view_keep_subject_range_window` in `benches/benchmark.rs`, and their
+/// `view_rekeep_subject_range_*` twins, which keep one view again and
+/// again) read only the range's rows, the path the benches mean to time,
+/// which they cannot see: `(? type ? ?)` kept to 200 of its 20,000 subjects
+/// moves its run, by copy, to their 400 rows of the quad table
+/// (`RunToBase`) and waits as a lookup each read answers from them, and by
+/// reference waits for each read to cut the run to them, none of its ids
+/// read and no term looked up again, the count the cut's length; a view
+/// read whole keeps the range, by reference, by a binary search of the ids
+/// read, nothing waiting. Counted, and read to its tenth row, in every
+/// residency.
 #[tokio::test]
 async fn the_subject_range_view_benches_read_the_range() {
     if !locate_enabled() {
@@ -1159,6 +1163,51 @@ async fn the_subject_range_view_benches_read_the_range() {
                 }
             }
             assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+            drop(rec);
+            let rec = Recorder::start();
+            for _ in 0..2 {
+                let again = view.keep(QuadColumn::S, &range).await.unwrap();
+                assert_eq!(again.size().await.unwrap(), 200, "{what}: kept again");
+                let again = view.keep(QuadColumn::S, &range).await.unwrap();
+                let window = again.window(0, 10).await.unwrap();
+                assert_eq!(row_list(&window).await.len(), 10, "{what}: its window");
+            }
+            match index {
+                IndexType::SecondaryByCopy => {
+                    let moved = moves_read(&rec);
+                    assert_eq!(moved, [200, 10, 200, 10], "{what}: each keep moved");
+                }
+                _ => {
+                    let counted = rec.count(&Event::PendingKeepsCounted(200));
+                    assert_eq!(counted, 2, "{what}: each count cut the run");
+                    let walked = rec.count(&Event::PendingKeepsLocated(10));
+                    assert_eq!(walked, 2, "{what}: each window walked the cut");
+                    assert_eq!(ids_read(&rec), 0, "{what}: no id read again");
+                }
+            }
+            assert_eq!(
+                rec.count(&Event::PatternPrepared),
+                0,
+                "{what}: no term looked up"
+            );
+            drop(rec);
+            let read = matched_view(store, None, Some(&kind), None, None).await;
+            assert_eq!(row_list(&read).await.len(), 20_000, "{what}: read whole");
+            let rec = Recorder::start();
+            let again = read.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(again.size().await.unwrap(), 200, "{what}: a read view kept");
+            match index {
+                IndexType::SecondaryByCopy => {
+                    assert_eq!(moves_read(&rec), [200], "{what}: moved as before");
+                }
+                _ => {
+                    assert_eq!(rec.count(&Event::KeepPending), 0, "{what}: kept now");
+                    let searched = rec.count(&Event::SortedRunKeep);
+                    let want = usize::from(*residency != "on file");
+                    assert_eq!(searched, want, "{what}: the ids read searched");
+                    assert!(!read_through_the_run(&rec), "{what}: no run walked");
+                }
+            }
         }
     }
 }
