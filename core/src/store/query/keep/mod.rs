@@ -212,6 +212,17 @@ impl VortexRdfStore {
         if let Some(all) = self.settled_by_bounds(column, keep) {
             return Ok(if all { self.clone() } else { self.empty_view() });
         }
+        // A keep `keep_many` runs before one waiting plans them all as
+        // `keep_many` does, over the rows beneath them, whether or not a
+        // read ran them, so neither the rows nor their order depend on it.
+        // Boxed, the view and the keeps with it: `keep_many` keeps through
+        // this function.
+        if self.waits_past(column) {
+            let mut keeps = self.waiting_keeps();
+            keeps.push((column, keep.clone()));
+            let unkept = self.without_pending_keeps();
+            return Box::pin(async move { unkept.keep_many(&keeps).await }).await;
+        }
         // Waiting keeps a read has run over every row: keep their run.
         if let Some(run) = self.resolved_if_run() {
             return Box::pin(run.keep(column, keep)).await;

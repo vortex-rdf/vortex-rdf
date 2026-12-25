@@ -147,6 +147,33 @@ impl VortexRdfStore {
         self.with_waiting(Waiting::Lookup((column, keep.clone())))
     }
 
+    /// Whether a keep waiting on this view, the lookup's or a pass's, is of
+    /// a column `keep_many` runs after `column`
+    /// ([`in_column_order`](super::in_column_order)).
+    pub(super) fn waits_past(&self, column: QuadColumn) -> bool {
+        let after = |waiting: &QuadColumn| waiting.index() > column.index();
+        self.pending_keeps
+            .as_deref()
+            .is_some_and(|pending| match &pending.waiting {
+                Waiting::Passes(keeps) => keeps.iter().any(|(waiting, _)| after(waiting)),
+                Waiting::Lookup((waiting, _)) => after(waiting),
+            })
+    }
+
+    /// Every keep waiting on this view, the lookup or the passes, in the
+    /// order they were called; none where no keep waits.
+    pub(super) fn waiting_keeps(&self) -> Vec<(QuadColumn, Keep)> {
+        match self
+            .pending_keeps
+            .as_deref()
+            .map(|pending| &pending.waiting)
+        {
+            Some(Waiting::Passes(keeps)) => keeps.clone(),
+            Some(Waiting::Lookup(lookup)) => vec![lookup.clone()],
+            None => Vec::new(),
+        }
+    }
+
     /// Whether a lookup waits on this view.
     pub(super) fn has_waiting_lookup(&self) -> bool {
         self.pending_keeps

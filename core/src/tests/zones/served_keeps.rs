@@ -249,11 +249,12 @@ async fn a_first_page_reads_no_zone_map() {
     }
 }
 
-/// A keep after another passes the rows the first kept, grouped by the
-/// zones they lie in: graph 1's rows of four graphs in turn, every zone
-/// holding all four, are tested whole; of those, subjects `s00960..s17344`
-/// are taken from zones 5 and 6, which hold them alone, and the rest
-/// skipped.
+/// A keep of the rows another kept passes them grouped by the zones they
+/// lie in: graph 1's rows of four graphs in turn, every zone holding all
+/// four, are tested whole by a count, then kept by a window of them all
+/// (no keep waiting on it, which the subject keep would plan again,
+/// first); of those, subjects `s00960..s17344` are taken from zones 5 and
+/// 6, which hold them alone, and the rest skipped.
 #[tokio::test]
 async fn kept_rows_pass_by_the_zones_they_lie_in() {
     let (_dir, stores) = copy_stores(Graphs::Alternating).await;
@@ -264,7 +265,10 @@ async fn kept_rows_pass_by_the_zones_they_lie_in() {
         let want = admitted_rows(&view, &keeps).await;
         assert_eq!(want.len(), 4_096);
         let (rows, rec) = zones_agree(residency, || async {
-            row_list(&kept(&view, &keeps).await).await
+            let by_graph = view.keep(QuadColumn::G, &g1).await.unwrap();
+            let rows = by_graph.size().await.unwrap();
+            let by_graph = by_graph.window(0, rows).await.unwrap();
+            row_list(&by_graph.keep(QuadColumn::S, &keep).await.unwrap()).await
         })
         .await;
         assert_eq!(rows, want, "{residency}");
@@ -346,7 +350,8 @@ async fn a_window_over_searched_runs_cuts_them_past_its_first_rows() {
 
 /// A window's pass over the rows a keep kept takes a zone holding only its
 /// codes with the base row ids its rows carry: graph 2's rows of the run,
-/// kept by a count, are its rows 20,000..40,000; ten of subjects
+/// kept by a window of them all (no keep waiting on it, which a subject
+/// keep would plan again), are its rows 20,000..40,000; ten of subjects
 /// `s33728..=s39999` test the first 8,192 of them, skip the 5,536 left in
 /// zone 8 and take ten from zone 9, which holds those subjects alone.
 #[tokio::test]
@@ -357,6 +362,7 @@ async fn a_window_over_kept_rows_takes_a_zone_with_their_row_ids() {
         let g2 = graph(store, 2).await;
         let by_graph = view.keep(QuadColumn::G, &g2).await.unwrap();
         assert_eq!(by_graph.size().await.unwrap(), 20_000, "{residency}");
+        let by_graph = by_graph.window(0, 20_000).await.unwrap();
         let last = subject_code(store, 39_999).await;
         let tail = Keep::range(subject_code(store, 33_728).await..last + 1);
         let want = admitted_rows(&view, &[(QuadColumn::G, &g2), (QuadColumn::S, &tail)]).await;

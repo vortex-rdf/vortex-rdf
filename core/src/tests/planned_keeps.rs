@@ -295,6 +295,26 @@ async fn a_subject_set_listed_after_a_pass_is_located_first() {
     }
 }
 
+/// Keeps called one at a time read as `keep_many` keeps them where a keep
+/// waits before one `keep_many` runs first, in every residency of every
+/// index set: the graphs (a pass on the view `index:posg` serves) then the
+/// subjects, planned together, give the same rows in the same order.
+#[tokio::test]
+async fn keeps_called_one_at_a_time_after_a_waiting_keep_read_as_keep_many() {
+    let (_dirs, stores) = stores().await;
+    for (name, store) in &stores {
+        let view = p0(store).await;
+        let [subjects, _, graphs] = keeps_of(&row_list(&view).await);
+        let keeps = [graphs, subjects];
+        let want = row_list(&view.keep_many(&keeps).await.unwrap()).await;
+        let mut kept = p0(store).await;
+        for (column, keep) in &keeps {
+            kept = kept.keep(*column, keep).await.unwrap();
+        }
+        assert_eq!(row_list(&kept).await, want, "{name}");
+    }
+}
+
 /// A list holding a keep that settles the view empty, one holding no code
 /// or one past every code of its column, reads as that keep alone does in
 /// every residency of every index set: no keep before it is looked up or

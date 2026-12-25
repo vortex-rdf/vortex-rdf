@@ -461,7 +461,8 @@ async fn a_served_views_keep_is_resolved_when_called() {
 /// A small subject set beside an object keep on a by-reference index's
 /// whole run (`?p2??`, whose ids the match leaves unread) is located in the
 /// base when called, in either order: kept after the objects, which wait
-/// over the run's every row, its view on the base carries them; kept first,
+/// over the run's every row, it is planned with them as `keep_many` plans
+/// the two, located first, the objects waiting over its rows; kept first,
 /// it leaves the run's ids unread. `keep_many` keeps it first in either
 /// order, so its run's ids stay unread. The view reads the rows the keeps
 /// admit, in base order. In memory and on file.
@@ -498,11 +499,12 @@ async fn a_subject_set_beside_a_waiting_keep_is_located_in_the_base() {
             assert!(view.debug_pending_without_plan(), "{tag}: ids pending");
             let rec = Recorder::start();
             let mut kept = view.clone();
-            for (column, keep) in &keeps {
+            for (at, (column, keep)) in keeps.iter().enumerate() {
                 kept = kept.keep(*column, keep).await.unwrap();
-            }
-            if order == "objects first" {
-                assert_eq!(rec.count(&Event::KeepPending), 1, "{tag}: the objects wait");
+                if at == 0 && order == "objects first" {
+                    let waiting = rec.count(&Event::KeepPending);
+                    assert_eq!(waiting, 1, "{tag}: the objects wait");
+                }
             }
             assert_eq!(
                 rec.count_where(|event| matches!(event, Event::SubjectsLocated(_))),
