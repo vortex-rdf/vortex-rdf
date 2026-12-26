@@ -15,7 +15,7 @@ tests pin each interface
 
 | What the engine needs | What it calls |
 |---|---|
-| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L124) |
+| Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
 | Term ↔ code, term predicates, kind ranges, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L246) (from [`dict_reader`](../core/src/store/mod.rs#L181)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
@@ -111,22 +111,31 @@ A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
 [`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L277):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L282):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
-applied to the run, [§4](#4-narrowing-natively)) reads a
-block of `batch_rows` of the run's rows at a time, the rows each block
-keeps checked as it is read, so the run is read once up to the window's
-last row and the stream holds only its place in it; any other probe
-streams its view's `code_chunks`. Every binding's code chunks are built on
+applied to the run, [§4](#4-narrowing-natively)) walks the run as
+`probe_codes` walks it for the same window, a block at a time, the rows
+each block keeps checked as it is read, so the run is read once up to the
+window's last row whatever `batch_rows` is; the stream holds its place in
+the walk and the rows kept but not yet handed out, reads the next block
+only once those run short of a chunk, and hands them out in chunks of
+`batch_rows` rows but the last, but where a pull has read as many rows of
+the run, and 4,096 at least, without filling one: it then hands out the
+rows it holds, so a run whose matches are sparse streams its first rows
+without being read to its end. A chunk's columns are read at its rows as
+it is handed out, on file through the leaves' probes however many they
+are, each leaf's in one read, where a whole read of more than 1,024 takes
+them by Vortex, decoding each chunk they touch; any other probe streams
+its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L334) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L339) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
 view's `row_chunks` decoded by
-[`decode_row_chunk`](../core/src/store/read/chunks.rs#L154), each distinct
+[`decode_row_chunk`](../core/src/store/read/chunks.rs#L155), each distinct
 term of the chunk once, as `shared_quads_vec` decodes it (a Dictionary
 store's chunks hold codes, which `dict_reader` decodes). The bindings'
 chunked term reads are built on it (Java's `iterateQuads`, Python's

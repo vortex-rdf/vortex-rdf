@@ -8,6 +8,7 @@
 //! reads a block and `locate_codes` declines every pattern, so each test
 //! returns at once.
 
+use super::located_windows::streams_as_read;
 use super::zones::{code_of, streamed, term_rows};
 use super::*;
 use crate::store::query::located::locate_enabled;
@@ -671,7 +672,9 @@ async fn check_code_patterns(fixture: &FixtureStore) {
 /// index (a long reference run, checked), read in pages and counted, more
 /// than once and interleaved with another such pattern, as the term path
 /// answers it; and streamed, each row of the run read once, in the pages'
-/// order.
+/// order, walking the run as the whole read does: unwindowed, in a window
+/// past its first zones, which the whole read skips by their counts, and in
+/// one past its last match.
 #[tokio::test]
 async fn test_locate_codes_long_graph_bound_run() {
     if !locate_enabled() {
@@ -767,7 +770,9 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
             }
             drop(rec);
             // Streamed in chunks that do not divide the run, which is read
-            // once, its rows in the pages' order.
+            // once, its rows in the pages' order, as the whole read walks it;
+            // and windows past its first zones, which the whole read skips
+            // by their counts, and past its last match.
             for batch in [4096, 999] {
                 let rec = Recorder::start();
                 let stream = streamed(&store, pattern, batch).await;
@@ -777,11 +782,14 @@ async fn check_long_graph_bound_run(index: IndexConfig) {
                     40_000,
                     "batch {batch}: the run, once"
                 );
-                assert!(
-                    blocks.iter().all(|&rows| rows <= batch as u64),
-                    "batch {batch}"
-                );
+                drop(rec);
                 assert_eq!(stream, paged, "batch {batch}");
+                let probe = Probe::from(pattern);
+                streams_as_read(&store, &probe, batch, "the run").await;
+                let past = probe.clone().window(10_003, Some(64));
+                streams_as_read(&store, &past, batch, "a window past its first zones").await;
+                let after = probe.window(20_003, Some(64));
+                streams_as_read(&store, &after, batch, "a window past its last match").await;
             }
         }
     }
