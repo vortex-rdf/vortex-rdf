@@ -50,6 +50,30 @@ snippets are byte-identical copies of the Quick start blocks in
 `python/README.md`, `js/README.md` and `java/README.md`, so change those first
 and copy.
 
+## Measuring the keep planner
+
+The keep planner ([`core/src/store/query/planner`](core/src/store/query/planner/mod.rs))
+picks between looking a keep's rows up and passing over rows to test them, by
+rules priced at measured rates. The calibration test times both sides of every
+question the same-path cases ask: each read once under the planner's own picks
+and once under each other pick of every question it asked, one kind of
+question at a time, under each index set, read into memory and off its file,
+in a store of 2,000 products and one of 250,000. Run it in release:
+
+```sh
+cargo test --release -p vortex-rdf-core --lib calibration -- --ignored --nocapture
+```
+
+`VORTEX_CALIBRATION_PRODUCTS` replaces the two sizes with its own, separated by
+commas (`VORTEX_CALIBRATION_PRODUCTS=2000` runs in seconds once built). For
+each size the report gives the time the planner's picks lost against the
+fastest side of each read, in all and by backend; the reads at least 10% slower
+than a forced side, worst first (regret: the planner's time over the fastest
+side's); and each question's record by backend. Every side's time goes to
+`vortex-calibration.csv` in the temp directory. The test fails if a forced side
+reads other rows or its pick does not take, or if no read asks one of the
+planner's questions; a regret never fails it.
+
 ## Changelog
 
 [`CHANGELOG.md`](CHANGELOG.md) follows [Keep a Changelog](https://keepachangelog.com/)
