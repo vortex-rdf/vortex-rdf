@@ -366,6 +366,13 @@ pub(crate) enum Event {
     /// by-reference view's waiting keep on the pattern's run, a served
     /// `??o?` view's set on `p` and any other view's set on `p` or `o`.
     LocatedKeepListed(u64),
+    /// A listing's rows read off its codes' runs into one list of row ids,
+    /// this many ids in it: as the listing lists them where it checks rows
+    /// in place or merges them, else before the first read that needs the
+    /// list, a count's too where the runs are too short on average to walk
+    /// in place. A count that reads no row builds none, nor one that walks
+    /// runs long enough in place.
+    LocatedListRead(u64),
     /// A probe's located run declined for the general match to answer: it
     /// holds a keep the general match looks up for less than testing the
     /// run costs (a set or range it searches, or a set of subjects it

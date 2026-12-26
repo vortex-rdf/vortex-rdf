@@ -16,7 +16,8 @@
 //! leaves a bound slot unchecked, they are the run's rows the keep admits: a
 //! window or stream of them cuts the rows the run's test of the keep would,
 //! in the same order, and a count counts them. Where the codes' runs come out
-//! of row-id order the listing leaves them so ([`Listing::listed_rows`]), and a
+//! of row-id order the listing leaves them so ([`Listing::listed_rows`]),
+//! unread in the index where it checks none of their rows in place, and a
 //! count takes them unmerged where nothing is left to check, or walks them a
 //! run at a time where they are long enough that a block each costs less than
 //! their merge ([`LocatedRun::counts_unmerged`]). Listing costs a search a
@@ -47,7 +48,8 @@ use crate::store::schema::{QuadColumn, TermCode};
 
 mod listing;
 
-use listing::{ListedRows, Listing, Searched, pin_bits};
+pub(super) use listing::ListedRows;
+use listing::{Listing, Searched, pin_bits};
 
 /// A view's set or range keep whose listing the planner takes before a
 /// search ([`view_listing`](VortexRdfStore::view_listing)), its rows read
@@ -286,7 +288,7 @@ impl LocatedRun {
                 .await?;
                 match searched {
                     Searched::Taken(runs, listed) => {
-                        let listed_rows = Box::pin(listing.listed_rows(&runs, listed)).await?;
+                        let listed_rows = Box::pin(listing.listed_rows(runs, listed)).await?;
                         let other = other_reference(rid, run, *table);
                         let tested = (Vec::new(), Statistics::Settled);
                         *self = listed_run(self.codes, quads, other, 0, listed_rows, tested);
@@ -392,7 +394,7 @@ impl LocatedRun {
             } = found;
             let weigh = weigh_listing(listing.searches(), rows, reach, first);
             if let Some((runs, listed)) = listing.searched_runs(weigh).await? {
-                let listed_rows = listing.listed_rows(&runs, listed).await?;
+                let listed_rows = listing.listed_rows(runs, listed).await?;
                 let quads = match (quads, &self.table) {
                     (Some(quads), _) | (None, RunTable::Sorted { columns: quads, .. }) => quads,
                     _ => return Ok(None),
@@ -486,7 +488,10 @@ impl LocatedRun {
         keeps.retain(|keep| keep.bit != relisting.keep);
         let statistics = std::mem::replace(&mut self.statistics, Statistics::Settled).listed();
         let other = other_reference(rid, from..run.end, *table);
-        let rows = ListedRows { ids, ends: None };
+        let rows = ListedRows::Read {
+            ids: Buffer::from(ids),
+            ends: None,
+        };
         *self = listed_run(self.codes, quads, other, 0, rows, (keeps, statistics));
         Ok(true)
     }
@@ -553,10 +558,9 @@ fn listed_run(
             Some(Check { slot, code, kind })
         })
         .collect();
-    let positions = 0..rows.ids.len() as u64;
+    let positions = 0..rows.len();
     let table = RunTable::Listed {
-        ids: Buffer::from(rows.ids),
-        ends: rows.ends,
+        rows,
         quads: quads.clone(),
     };
     let mut listed = LocatedRun::new(codes, positions, table, checks);
