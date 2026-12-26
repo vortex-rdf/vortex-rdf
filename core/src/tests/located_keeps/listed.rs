@@ -6,6 +6,7 @@
 //! window never chooses between the run and the general match.
 
 use super::*;
+use crate::store::test_hooks::ForcedKeepsBound;
 
 mod counts;
 mod statistics;
@@ -191,6 +192,8 @@ async fn a_listings_rows_are_merged_by_the_row_id_sort() {
 /// leaves no row, listing nothing.
 #[tokio::test]
 async fn range_keeps_on_reference_runs_list_their_slice() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedListingTestRows;
 
     if !locate_enabled() {
@@ -447,6 +450,8 @@ async fn assert_listing(
 /// a set of consecutive codes is weighed as the range they fill.
 #[tokio::test]
 async fn listing_weighs_its_codes_and_rows_against_the_test() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedListingTestRows;
 
     if !locate_enabled() {
@@ -497,6 +502,8 @@ async fn listing_weighs_its_codes_and_rows_against_the_test() {
 /// weighed as that code alone.
 #[tokio::test]
 async fn a_ranges_slice_weighs_two_searches_and_its_rows() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedListingTestRows;
 
     if !locate_enabled() {
@@ -625,6 +632,8 @@ fn share_quads() -> Vec<Quad> {
 /// tested, each after its search.
 #[tokio::test]
 async fn a_code_lists_under_half_its_run() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -1026,6 +1035,8 @@ async fn the_listed_range_benches_list() {
 /// and list nothing, and answer no row.
 #[tokio::test]
 async fn a_window_taking_no_row_lists_nothing() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedListingTestRows;
 
     if !locate_enabled() {
@@ -1100,6 +1111,8 @@ async fn the_window_never_chooses_the_path() {
 /// once's, and each read lists the code's five rows.
 #[tokio::test]
 async fn a_repeated_code_lists_its_rows_once() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedListingTestRows;
 
     if !locate_enabled() {
@@ -1146,6 +1159,8 @@ async fn a_repeated_code_lists_its_rows_once() {
 /// consecutive codes asks it with two, the ends of the range they fill.
 #[tokio::test]
 async fn the_listing_question_counts_a_sets_codes_as_its_searches_take_them() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::query::planner::Question;
     use crate::store::test_hooks::ForcedListingTestRows;
 

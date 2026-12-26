@@ -25,7 +25,9 @@ pub struct Probe {
     /// Keeps applied to the match, planned together as
     /// [`keep_many`](crate::VortexRdfStore::keep_many) plans them: settled
     /// first by the bounds, then applied in column order, whatever order they
-    /// are listed in here.
+    /// are listed in here. A keep of one code on a free subject, predicate or
+    /// object may bind that position to its code instead, reading the same
+    /// rows in the same order as the probe so bound.
     pub keeps: Vec<(QuadColumn, Keep)>,
     /// Rows to skip before the window (see
     /// [`window`](crate::VortexRdfStore::window)); `0` skips none.

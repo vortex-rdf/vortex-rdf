@@ -219,6 +219,12 @@ override_hook! {
     /// only when it holds at most `rows` rows, in place of `GAP_ROWS`.
     GAP_ROWS: u64, forced_gap_rows, ForcedGapRows;
 
+    /// While alive, this thread's probes bind a free slot to the code a keep
+    /// on its column admits alone where they would (`true`) or leave every
+    /// keep a keep (`false`), so a test reaches a keep's own path with a keep
+    /// of one code.
+    KEEPS_BOUND: bool, forced_keeps_bound, ForcedKeepsBound;
+
     /// While alive, this thread's located runs weigh each lookup of the
     /// general match as `rows` rows of their test, in place of
     /// `SEARCHED_TEST_ROWS` and `LOCATED_TEST_ROWS`.

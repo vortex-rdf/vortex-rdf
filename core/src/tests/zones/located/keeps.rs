@@ -7,6 +7,7 @@
 //! answer alike, as the general match does.
 
 use super::*;
+use crate::store::test_hooks::ForcedKeepsBound;
 use crate::{CodePattern, Keep};
 
 /// Rows `rec` saw read at a keep's column to test it.
@@ -89,6 +90,8 @@ async fn a_graph_keep_reads_only_the_zones_it_leaves_mixed() {
 /// zones 4 and 7, as on the run itself; with zones off, every listed row.
 #[tokio::test]
 async fn a_keep_beside_a_listed_set_reads_only_its_mixed_zones() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
 
     if !locate_enabled() {
@@ -130,6 +133,8 @@ async fn a_keep_beside_a_listed_set_reads_only_its_mixed_zones() {
 /// would; with zones off, at every listed row.
 #[tokio::test]
 async fn a_listed_runs_graph_check_reads_only_its_mixed_zones() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::{ForcedListingTestRows, ForcedZones};
 
     if !locate_enabled() {
@@ -237,6 +242,8 @@ async fn a_keep_reads_only_the_rows_the_keeps_before_it_left() {
 /// cuts a subject range out by search, testing none of its rows.
 #[tokio::test]
 async fn keeps_past_a_class_bits_are_each_tested() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -287,6 +294,8 @@ async fn keeps_past_a_class_bits_are_each_tested() {
 /// graph 1's.
 #[tokio::test]
 async fn keeps_past_a_class_bits_beside_a_graph_check_by_id() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -365,6 +374,8 @@ async fn a_subject_keep_on_a_copy_run_reads_only_its_mixed_zones() {
 /// `link`'s rows, are tested.
 #[tokio::test]
 async fn a_predicate_keep_on_a_copy_run_reads_only_its_mixed_zones() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedListingTestRows;
 
     if !locate_enabled() {

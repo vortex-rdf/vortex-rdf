@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::store::query::planner::Pick;
+use crate::store::test_hooks::ForcedKeepsBound;
 
 /// Subjects `s0000` to `s1999`, each with four rows of `big` (objects
 /// `"v0"` to `"v3"`, the even ones in the default graph and the odd in
@@ -234,6 +235,8 @@ async fn a_wide_subject_range_stays_on_the_copy_run() {
 /// force's, in every residency.
 #[tokio::test]
 async fn a_short_copy_runs_subject_range_stays_on_it() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -402,6 +405,8 @@ async fn subject_ranges_answer_as_brute_force() {
 /// the last, are brute force's, in every residency.
 #[tokio::test]
 async fn a_cut_reference_runs_set_lists_only_the_ranges_rows() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -584,6 +589,8 @@ async fn subject_ranges_beside_other_keeps_answer_as_brute_force() {
 /// residency.
 #[tokio::test]
 async fn a_subject_range_of_no_subject_within_their_bounds_keeps_no_row() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
