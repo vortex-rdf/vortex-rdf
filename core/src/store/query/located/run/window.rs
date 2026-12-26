@@ -190,7 +190,8 @@ impl LocatedRun {
     /// them, or where they are long enough to walk a run at a time, no block
     /// past a run's end ([`walk_end`](Self::walk_end)): in place where the
     /// listing left them in the index holding [`WALKED_IN_PLACE_RUN_ROWS`]
-    /// rows or more on average, else off one list of their rows, which walks
+    /// rows or more on average, a range's slice split into them first in
+    /// memory, else off one list of their rows, which walks
     /// as one block where they come in row-id order. A count over runs too
     /// short to walk, and any walk keeping rows, merges them first.
     pub(in crate::store::query::located) async fn walk_block(
@@ -360,19 +361,29 @@ impl LocatedRun {
     /// ([`RunTable::Listed`]) are long enough for a count that checks rows
     /// to walk them a run at a time, a block each, rather than merge them:
     /// left in the index, [`WALKED_IN_PLACE_RUN_ROWS`] rows or more on
-    /// average, walked there whatever their order; read,
+    /// average, walked there whatever their order, a range's slice in
+    /// memory split into its codes' runs first where its codes hold that
+    /// many ([`ListedRows::split`]); read,
     /// [`WALKED_BITMAP_RUN_ROWS`] rows or more, or [`WALKED_RUN_ROWS`] where
     /// their rows lie too far apart for their merge to set them as a
     /// bitmap's bits ([`bitmap_sorts`]), which costs less a row than
     /// comparing them. Shorter runs left in the index are read into one
     /// list first ([`ListedRows::read`]), which tells whether they come in
-    /// row-id order, so walk as one, and how far apart their rows lie. False
-    /// where it left none so.
+    /// row-id order, so walk as one, and how far apart their rows lie. A
+    /// slice on file, or whose codes hold fewer rows, is merged as any
+    /// other read merges it. On file, its runs, each spread over the base,
+    /// would each read the leaves of the columns their rows are checked
+    /// on, which the merged rows read once: that pays over a few runs but
+    /// not over many, 10 objects' runs of 4,000 rows each, every other one
+    /// under another predicate than the probe's in zones holding both,
+    /// counted in 0.46 ms split against 0.75 ms merged, and 100 objects'
+    /// in 4.7 ms against 3.6 ms. False where it left none so.
     async fn runs_worth_walking(&mut self) -> Result<bool> {
         let RunTable::Listed { rows, .. } = &mut self.table else {
             return Ok(false);
         };
         let len = rows.len();
+        rows.split(WALKED_IN_PLACE_RUN_ROWS);
         if let ListedRows::InPlace { ends, .. } = rows {
             if WALKED_IN_PLACE_RUN_ROWS * ends.len() as u64 <= len {
                 return Ok(true);
@@ -522,7 +533,9 @@ const WALKED_BITMAP_RUN_ROWS: u64 = 128;
 /// times as long to walk a run at a time in memory as to read and walk as
 /// one, with glibc's allocator tuned as the Python bindings tune it; of
 /// 512 rows, 0.96 times; of 1,024, 0.83 times. On default glibc, and on
-/// file from 256 rows, the walk in place was faster.
+/// file from 256 rows, the walk in place was faster. A range's slice left
+/// in the index ([`ListedRows::Slice`]) is split into its codes' runs, to
+/// walk them so, in memory where its codes hold as many rows on average.
 const WALKED_IN_PLACE_RUN_ROWS: u64 = 512;
 
 // Runs walked in place are long enough to walk however close their rows

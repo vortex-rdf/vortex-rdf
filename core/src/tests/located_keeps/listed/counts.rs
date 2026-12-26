@@ -6,7 +6,12 @@
 //! they come in order. Runs the listing checks nothing in place are read
 //! in place, building no list of their row ids, where counted unread or
 //! where they hold 512 rows or more on average, walked a run at a time
-//! whatever their order; shorter ones are read into one list first.
+//! whatever their order; shorter ones are read into one list first. A
+//! range's one slice of a reference index, its codes' runs one after
+//! another, is split into those runs, a search a run, and walked in place
+//! so by a count in memory where the range's codes hold 512 rows or more
+//! on average; on file, or shorter, it is read into one list and merged
+//! first.
 
 use super::*;
 
@@ -92,13 +97,28 @@ async fn counted_listing(
     want: usize,
     what: &str,
 ) -> [Vec<u64>; 4] {
+    listing_counts(&count_events(store, probe, want, what).await)
+}
+
+/// The events of `store`'s count of `probe`, checked against `want`.
+async fn count_events(
+    store: &VortexRdfStore,
+    probe: &Probe,
+    want: usize,
+    what: &str,
+) -> Vec<Event> {
     let mut rec = Recorder::start();
     assert_eq!(
         store.count_probe(probe).await.unwrap(),
         want,
         "{what}: count"
     );
-    let events = rec.take();
+    rec.take()
+}
+
+/// Of a count's `events`, the rows its keep listed, the blocks it read, the
+/// row ids it sorted and the lists of row ids it read.
+fn listing_counts(events: &[Event]) -> [Vec<u64>; 4] {
     let of = |pick: fn(&Event) -> Option<u64>| events.iter().filter_map(pick).collect();
     [
         of(|event| match event {
@@ -109,8 +129,8 @@ async fn counted_listing(
             Event::LocatedBlock(rows) => Some(*rows),
             _ => None,
         }),
-        sorted_rows(&events),
-        lists_read(&events),
+        sorted_rows(events),
+        lists_read(events),
     ]
 }
 
@@ -412,5 +432,87 @@ async fn a_count_walks_long_runs_in_place_whatever_their_order() {
         assert_eq!(blocks, vec![512; 3], "{what}: a block a run");
         assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
         assert_eq!(lists, Vec::<u64>::new(), "{what}: no list read");
+    }
+}
+
+/// A range of more than two codes, or a set of as many consecutive codes,
+/// on the other reference slot of a run no subject range cut is listed as
+/// the one slice of the index its bounds' two searches find: its codes'
+/// runs one after another, each ascending, out of row-id order between
+/// them. A count in memory that checks rows splits the slice into those
+/// runs, a search a code, where they hold 512 rows or more on average,
+/// and walks them in place, a block a run, none of their row ids read into
+/// one list or sorted. On file, where the runs, each spread over the base,
+/// would each read the leaves of the columns checked, and in memory where
+/// they are shorter, the count reads the slice into one list and merges it
+/// first, as a read of the rows reads and merges it, once. The index is
+/// searched for the slice's two bounds, then once a run where it is split.
+/// Over `o0` to
+/// `o4` of `index:ref-p`'s run of `p1`, `p` checked by id: three objects'
+/// runs of `2 * rows` rows, and `o1`'s and `o3`'s of one row each, which
+/// `p1` holds none of; `p1` also holds `o9`, past the range, so the keep
+/// is no whole run's and is tested.
+#[tokio::test]
+async fn a_count_walks_a_reference_slices_runs_in_memory() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    let at = |name: &str| format!("http://example.org/{name}");
+    for rows in [100, 512] {
+        let mut quads = interleaved_quads(rows);
+        quads.push(make_quad(
+            &at("s999"),
+            &at("p1"),
+            "o9",
+            GraphName::DefaultGraph,
+        ));
+        let indexes = vec![IndexType::SecondaryByReference];
+        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+        for (residency, store) in &stores {
+            let mut objects = Vec::new();
+            for object in ["o0", "o1", "o2", "o3", "o4"] {
+                objects.push(code_of(store, &format!("\"{object}\"")).await);
+            }
+            assert!(
+                objects.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "{residency}: the objects' codes consecutive"
+            );
+            let p1 = code_of(store, "<http://example.org/p1>").await;
+            let probe = Probe::from(CodePattern::new(None, Some(p1), None, None));
+            let keeps = [
+                ("range", Keep::range(objects[0]..objects[4] + 1)),
+                ("consecutive set", Keep::set(objects.clone())),
+            ];
+            for (shape, keep) in keeps {
+                let what = format!("{shape}, runs of {} rows, {residency}", 2 * rows);
+                let kept = probe.clone().keep(QuadColumn::O, keep);
+                let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
+                let events = count_events(store, &kept, want.len(), &what).await;
+                let [listed, blocks, sorted, lists] = listing_counts(&events);
+                let searched = events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ReferenceSearched { slot: 2 }))
+                    .count();
+                let run = 2 * rows as u64;
+                assert_eq!(listed, vec![3 * run + 2], "{what}: listed");
+                if rows == 512 && residency != &"on file" {
+                    assert_eq!(searched, 2 + 5, "{what}: the bounds, then a search a run");
+                    assert_eq!(blocks, vec![run, 1, run, 1, run], "{what}: a block a run");
+                    assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+                    assert_eq!(lists, Vec::<u64>::new(), "{what}: no list read");
+                } else {
+                    assert_eq!(searched, 2, "{what}: the slice's bounds alone");
+                    assert_eq!(blocks, listed, "{what}: the count's one block");
+                    assert_eq!(sorted, listed, "{what}: merged once");
+                    assert_eq!(lists, listed, "{what}: read into one list");
+                }
+                let first = assert_kept_reads(store, &kept, &want, &what).await;
+                assert_eq!(lists_read(&first), listed, "{what}: the rows read once");
+                assert_eq!(sorted_rows(&first), listed, "{what}: the rows merged once");
+            }
+        }
     }
 }
