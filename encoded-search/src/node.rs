@@ -205,8 +205,9 @@ impl Node<'_> {
             Node::Dict(d) => d.value_at(i),
             Node::Delta(d) => d.value_at(i),
             Node::Sparse { fill, patches, .. } => patches.lookup(i).unwrap_or(*fill),
-            // Offsets and indices point inside `values` (a construction
-            // invariant, as for a dictionary's codes).
+            // A writer leaves offsets and indices inside `values`, but a load
+            // does not check it: one past them reads a wrong value or panics,
+            // never past their buffers, as a dictionary's codes do.
             Node::Rle {
                 values,
                 indices,
