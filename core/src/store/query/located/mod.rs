@@ -153,6 +153,30 @@ impl CutRun {
     }
 }
 
+/// The probe of `pattern` with every keep of `keeps`, in order, and the
+/// window of its first `limit` matches (`None`: every one), as a view's read
+/// of a pattern's located run applies them
+/// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
+fn pattern_probe(
+    pattern: CodePattern,
+    keeps: &[(QuadColumn, &Keep)],
+    limit: Option<usize>,
+) -> Probe {
+    let mut probe = Probe::from(pattern).window(0, limit);
+    for (column, keep) in keeps {
+        probe = probe.keep(*column, (*keep).clone());
+    }
+    probe
+}
+
+/// Whether a read of every row of `run`, its keeps applied, is the caller's
+/// pass over its ids: a reference run no subject range cut that checks a
+/// bound slot by row id
+/// ([`located_pattern_rows`](VortexRdfStore::located_pattern_rows)).
+fn passes_whole(run: &LocatedRun) -> bool {
+    matches!(run.table, RunTable::Reference { span: None, .. }) && run.checks_by_id()
+}
+
 /// A quad pattern of term codes, as [`locate_codes`](VortexRdfStore::locate_codes)
 /// takes it and a [`Probe`] of codes is made from; `None` is free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -321,24 +345,11 @@ impl VortexRdfStore {
         let Some(mut run) = self.located_run(pattern).await? else {
             return Ok(PatternRows::Declined);
         };
-        // A sorted table's positions are its own rows, in its own order: its
-        // run answers only where it may move to the quad table's rows of a
-        // subject range, whose rows are the base's, in base order; the run
-        // declines once it does not.
-        let moves = || {
-            run.may_move_to_base(self)
-                && keeps.iter().any(|(column, keep)| {
-                    *column == QuadColumn::S && matches!(keep, Keep::Range(..))
-                })
-        };
-        if !matches!(run.table, RunTable::Reference { .. }) && !moves() {
+        if !self.reads_base_rows(&run, keeps) {
             return Ok(PatternRows::Declined);
         }
         let limit = (reach != usize::MAX).then_some(reach);
-        let mut probe = Probe::from(pattern).window(0, limit);
-        for (column, keep) in keeps {
-            probe = probe.keep(*column, (*keep).clone());
-        }
+        let probe = pattern_probe(pattern, keeps, limit);
         // A read of every row takes the run only where it lists a set or
         // range, is cut to a subject range's rows, or tests nothing at its
         // rows by row id, neither a keep nor a bound slot, on either
@@ -354,14 +365,53 @@ impl VortexRdfStore {
             RunKept::Passed => return Ok(PatternRows::Passed),
             RunKept::Kept => {}
         }
-        if limit.is_none()
-            && matches!(run.table, RunTable::Reference { span: None, .. })
-            && run.checks_by_id()
-        {
+        if limit.is_none() && passes_whole(&run) {
             return Ok(PatternRows::Passed);
         }
         let rows = run.window_ids(0, limit).await?.into_ids();
         Ok(PatternRows::Kept(rows))
+    }
+
+    /// The number of matches of `pattern` that every keep of `keeps`
+    /// admits, counted on the run a read of every one of them takes
+    /// ([`located_pattern_rows`](Self::located_pattern_rows)) as a probe's
+    /// count counts its run ([`LocatedRun::count`]): zone by zone where the
+    /// zones decide its checks and keeps, a block at a time where they do
+    /// not, none of its rows' ids kept. `None` where that read is the
+    /// caller's pass, or no run answers.
+    pub(in crate::store::query) async fn located_pattern_count(
+        &self,
+        pattern: CodePattern,
+        keeps: &[(QuadColumn, &Keep)],
+    ) -> Result<Option<u64>> {
+        let Some(mut run) = self.located_run(pattern).await? else {
+            return Ok(None);
+        };
+        if !self.reads_base_rows(&run, keeps) {
+            return Ok(None);
+        }
+        let probe = pattern_probe(pattern, keeps, None);
+        let kept = run.keep(self, &probe, EveryRow::Passed).await?;
+        if kept != RunKept::Kept || passes_whole(&run) {
+            return Ok(None);
+        }
+        Ok(Some(run.count(0, None).await?))
+    }
+
+    /// Whether `run`, the located run of a pattern before `keeps`, may answer
+    /// a view's read of the base rows they leave
+    /// ([`located_pattern_rows`](Self::located_pattern_rows)): a reference
+    /// run, whose rows are the quad table's, or a sorted table's run that
+    /// may move to the quad table's rows of a subject range among `keeps`. A
+    /// sorted table's positions are its own rows, in its own order: its run
+    /// answers only where it moves to rows of the base, in base order, and
+    /// declines once it does not.
+    fn reads_base_rows(&self, run: &LocatedRun, keeps: &[(QuadColumn, &Keep)]) -> bool {
+        matches!(run.table, RunTable::Reference { .. })
+            || run.may_move_to_base(self)
+                && keeps.iter().any(|(column, keep)| {
+                    *column == QuadColumn::S && matches!(keep, Keep::Range(..))
+                })
     }
 
     /// The matches of `pattern` in the base rows of every subject range of

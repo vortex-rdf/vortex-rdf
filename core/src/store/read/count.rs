@@ -19,7 +19,14 @@ impl VortexRdfStore {
     /// by subject that cut a by-reference view's pattern's run to rows it
     /// checks nothing at count as the cut's length, no row id read, and the
     /// cut is kept with the waiting keeps the view and its clones share for
-    /// later counts and reads. A view holding every quad with a predicate
+    /// later counts and reads. A served view's subject range whose run moves
+    /// to the quad table's rows of it counts the run its reads take as a
+    /// probe's count counts it, its zones deciding what they can, none of
+    /// its rows gathered into a view, and the count is kept with the waiting
+    /// keeps for later counts; a read still moves the run to read its rows,
+    /// and a window past the first row then reads them all, once, for the
+    /// view's later windows to cut.
+    /// A view holding every quad with a predicate
     /// (a match binding only it over every row, its graph free or every base
     /// quad's) that matched with a compare or filter left to run is counted
     /// by the store's counts of it, read or not, as are its statistics'
@@ -43,6 +50,9 @@ impl VortexRdfStore {
     pub async fn size(&self) -> Result<usize> {
         if self.has_pending_keeps() {
             if let Some(rows) = self.pending_count().await? {
+                return Ok(rows);
+            }
+            if let Some(rows) = self.pending_moved_count().await? {
                 return Ok(rows);
             }
             return Box::pin(self.resolved().await?.size()).await;
@@ -71,8 +81,12 @@ impl VortexRdfStore {
 
     /// `min(size, limit)`, stopping once `limit` rows are known to exist.
     /// Waiting subject ranges cutting a by-reference view's run count by the
-    /// cut's length, no row id read, as in [`size`](Self::size). Any other
-    /// keeps waiting on the view ([`keep`](Self::keep)) are tested first, in
+    /// cut's length, no row id read, as in [`size`](Self::size). A served
+    /// view's subject range whose run moves to the quad table's rows of it
+    /// counts that run, as in [`size`](Self::size), at a cap of every row,
+    /// and at any cap once a count has counted it; a smaller cap before then
+    /// reads the moved run only as far as it reaches. Any other keeps
+    /// waiting on the view ([`keep`](Self::keep)) are tested first, in
     /// one pass over its rows in base order that stops once `limit` are kept
     /// (a cap of every row, `usize::MAX`, runs them over every row instead,
     /// once for the view and its clones, and counts their run, as does any
