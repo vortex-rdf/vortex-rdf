@@ -212,8 +212,8 @@ pub(crate) fn resolve_node<'a>(arr: &'a ArrayRef) -> Option<Node<'a>> {
     if let Some(view) = arr.as_opt::<Dict>() {
         let slots = view.slots();
         // Codes resolve recursively (their own gate declines signed or
-        // nullable codes); the construction invariant pins every code below
-        // the values length.
+        // nullable codes). A writer leaves every code below the values'
+        // length, but a load does not check it (`DictNode::value_at`).
         let codes = resolve_node(slot(slots, DictSlots::CODES)?)?;
         let values = resolve_node(slot(slots, DictSlots::VALUES)?)?;
         if codes.len() != arr.len() {

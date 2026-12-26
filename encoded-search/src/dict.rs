@@ -83,8 +83,9 @@ impl<'a> DictNode<'a> {
 
     /// Exact value at `i`; requires `i < self.len()` but no sortedness.
     pub(crate) fn value_at(&self, i: usize) -> u64 {
-        // A code is below the values' length (a construction invariant), so
-        // it fits a `usize`.
+        // A writer leaves every code below the values' length, so it fits a
+        // `usize`. A load checks no code against the values: one past them
+        // reads a wrong value or panics, never past their buffers.
         self.values.value_at(self.codes.value_at(i) as usize)
     }
 
@@ -141,8 +142,7 @@ impl<'a> DictNode<'a> {
         let Node::RunEnd(runs) = &*self.codes else {
             return None;
         };
-        // A code is below the values' length (a construction invariant), so
-        // it fits a `usize`.
+        // A code fits a `usize`, as in `value_at`.
         Some((runs, |code: u64| self.values.value_at(code as usize)))
     }
 
@@ -336,11 +336,11 @@ enum Order {
 }
 
 impl Codes {
-    /// How `codes` run; `None` when there are none. A code is below the
-    /// values' length (a construction invariant), so it fits a `usize`. The
-    /// sortedness check stops at the first descent and the pieces' pass at
-    /// the descent too many, ahead of the pass over every code, whose 64-bit
-    /// minimum and maximum do not vectorize.
+    /// How `codes` run; `None` when there are none. A code fits a `usize`,
+    /// as in [`DictNode::value_at`]. The sortedness check stops at the first
+    /// descent and the pieces' pass at the descent too many, ahead of the
+    /// pass over every code, whose 64-bit minimum and maximum do not
+    /// vectorize.
     fn of(codes: &[u64]) -> Option<Self> {
         let (&first, &last) = (codes.first()?, codes.last()?);
         let (first, last) = (first as usize, last as usize);

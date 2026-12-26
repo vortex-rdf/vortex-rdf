@@ -355,3 +355,21 @@ fn a_dictionary_over_a_window_of_run_codes_searches_the_windows_runs() {
         assert!(reads <= 2, "needle {needle}: {reads} reads of the ends");
     }
 }
+
+/// A code past the dictionary's values, as only a corrupt or crafted file
+/// holds (Vortex checks no code against the values when it loads one),
+/// panics at the bounds check of the values' bit-packed words rather than
+/// reading past them.
+#[test]
+#[should_panic(expected = "bit-packed read past its words")]
+fn a_code_past_the_values_panics_rather_than_read_past_their_words() {
+    let words = packed_values(1);
+    let values = PackedNode::new(Words::U32(&words), 7, 0, 100, None).unwrap();
+    // Code 2,048 lies in chunk 2, where the values' words hold chunk 0 only.
+    let codes = [0u16, 2 * FL_CHUNK as u16];
+    let dict = Node::Dict(DictNode::new(
+        Node::Primitive(Words::U16(&codes)),
+        Node::BitPacked(values),
+    ));
+    let _ = dict.value_at(1);
+}

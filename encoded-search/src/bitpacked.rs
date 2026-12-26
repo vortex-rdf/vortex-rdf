@@ -2,8 +2,9 @@
 //! exception values (patches) written over them. A point read unpacks one
 //! value; a bulk read, count or find takes each part of a 1024-value chunk it
 //! touches one value at a time, at its positions, or as the whole chunk, by
-//! one read rule ([`unpack_tier`]). Every unchecked unpack relies on what
-//! [`PackedNode::new`] checks.
+//! one read rule ([`unpack_tier`]). Every unchecked unpack takes its chunk's
+//! words from one bounds check ([`PackedNode::chunk_words`]), at a width
+//! [`PackedNode::new`] checked.
 
 use crate::node::{FL_CHUNK, PatchProbe};
 use crate::search::EqSink;
@@ -52,8 +53,9 @@ pub(crate) fn packed_16<'a>(values: &[u32], words: &'a mut Vec<u32>) -> PackedNo
 }
 
 /// Bit-packed words plus the packing parameters needed for point extraction.
-/// Every field is fixed at [`PackedNode::new`], which checks what the
-/// unchecked unpacks below rely on.
+/// Every field is fixed at [`PackedNode::new`], which checks the width the
+/// unchecked unpacks below rely on; each takes its chunk's words from
+/// [`PackedNode::chunk_words`], which checks their bounds.
 pub(crate) struct PackedNode<'a> {
     packed: Words<'a>,
     bit_width: usize,
@@ -415,14 +417,10 @@ impl PackedNode<'_> {
         T: vortex_array::dtype::NativePType + fastlanes::BitPacking,
     {
         unpacked(FL_CHUNK);
-        // A chunk of 1024 values packs into `bit_width` bits apiece.
-        let words = 128 * self.bit_width / std::mem::size_of::<T>();
-        // SAFETY: the slice is exactly one chunk's words (its bounds are
-        // checked), `chunk` holds 1024 values, and `bit_width` fits `T`, as
-        // `new` checked.
-        unsafe {
-            T::unchecked_unpack(self.bit_width, &packed[c * words..(c + 1) * words], chunk);
-        }
+        let words = self.chunk_words(packed, c);
+        // SAFETY: `words` is exactly one chunk's words, `chunk` holds 1024
+        // values, and `bit_width` fits `T`, as `new` checked.
+        unsafe { T::unchecked_unpack(self.bit_width, words, chunk) }
     }
 
     /// The values at arbitrary intra-chunk `positions` (each `< 1024`, at most
@@ -441,18 +439,11 @@ impl PackedNode<'_> {
         assert!(n <= PART_MAX, "a part of at most PART_MAX values");
         unpacked(n);
         let mut values = [const { MaybeUninit::<T>::uninit() }; PART_MAX];
-        let words = 128 * self.bit_width / std::mem::size_of::<T>();
+        let words = self.chunk_words(packed, c);
         // SAFETY: as in `unpack_chunk`, the input is exactly one chunk's
-        // words and `bit_width` fits `T`; every position is below 1024, and
-        // the output holds one slot per position.
-        unsafe {
-            T::unchecked_unpack_indices(
-                self.bit_width,
-                &packed[c * words..(c + 1) * words],
-                positions,
-                &mut values[..n],
-            );
-        }
+        // words, the one length fastlanes needs here; a position of 1024 or
+        // more, or an output of another length, panics there.
+        unsafe { T::unchecked_unpack_indices(self.bit_width, words, positions, &mut values[..n]) }
         // SAFETY: the unpack wrote each of the first `n` slots, and a
         // `MaybeUninit<T>` is laid out as a `T`.
         f(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<T>(), n) });
@@ -475,17 +466,46 @@ impl PackedNode<'_> {
         T: vortex_array::dtype::NativePType + fastlanes::BitPacking,
     {
         unpacked(1);
-        // SAFETY: `new` checked that the buffer holds every chunk up to
-        // `(offset + len).div_ceil(1024)`, and callers keep `i < len`, so
-        // `index = i + offset` lies in a chunk the buffer holds.
-        unsafe {
-            vortex_fastlanes::bitpack_decompress::unpack_single_primitive::<T>(
-                packed,
-                self.bit_width,
-                index,
-            )
+        let words = self.chunk_words(packed, index / FL_CHUNK);
+        // SAFETY: as in `unpack_chunk`, the input is exactly one chunk's
+        // words and `bit_width` fits `T`; the position is below 1024.
+        unsafe { T::unchecked_unpack_single(self.bit_width, words, index % FL_CHUNK) }
+    }
+
+    /// The words of FastLanes chunk `c` of `packed`, as many as fastlanes'
+    /// unchecked unpacks take: a chunk of 1024 values packs into
+    /// `bit_width` bits apiece. Every unpack takes its words here, so none
+    /// reads past `packed` whatever position it is given: [`Self::new`]
+    /// checked that the words hold every chunk the node's values reach, but
+    /// a position a file gives, such as a dictionary code, can lie past
+    /// them. Panics where chunk `c` lies past the words.
+    #[inline(always)]
+    fn chunk_words<'w, T>(&self, packed: &'w [T], c: usize) -> &'w [T] {
+        let words = 128 * self.bit_width / std::mem::size_of::<T>();
+        // The chunk's start cannot overflow (`c` is a position over 1024, and
+        // a chunk packs into at most 1024 words). Its end overflows only at
+        // the last chunk a position names, at full width, where it wraps
+        // below the start, which `get` refuses as well.
+        let start = c * words;
+        match packed.get(start..start.wrapping_add(words)) {
+            Some(chunk) => chunk,
+            None => read_past_the_words(start, packed.len(), words),
         }
     }
+}
+
+/// The panic of a read of the FastLanes chunk at word `start` of `len`
+/// bit-packed words, `words` of them a chunk (never zero here: a zero-width
+/// chunk is empty, always in the words). Cold and out of line, so a read
+/// pays only the bounds check's two compares.
+#[cold]
+#[inline(never)]
+fn read_past_the_words(start: usize, len: usize, words: usize) -> ! {
+    panic!(
+        "bit-packed read past its words: chunk {}, where they hold {}",
+        start / words,
+        len / words
+    )
 }
 
 /// The FastLanes chunks that physical positions `first..last` touch: each
