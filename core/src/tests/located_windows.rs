@@ -2,23 +2,27 @@
 //! located run answers, windowed and streamed by
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks) over a subset of
 //! the columns, yields the run's whole answer cut to the window, each row
-//! projected to the subset, in the whole answer's own chunks cut likewise;
+//! projected to the subset, in chunks of `batch_rows` rows but the last (or
+//! short, where a pull has read as many rows of a sparse run, and 4,096 at
+//! least), and walks the run as
+//! [`probe_codes`](VortexRdfStore::probe_codes) of the
+//! window does, reading the same blocks;
 //! [`count_probe`](VortexRdfStore::count_probe) counts the window's rows and
-//! [`probe_codes`](VortexRdfStore::probe_codes) reads them. The stores hold
+//! `probe_codes` reads them. The stores hold
 //! a sorted quad table under the copy index or the reference index, built
 //! in memory, read into memory, and on file, mapped (the reference index's
 //! in seven-row leaves too), so the runs are exact prefixes, read as a
 //! range of rows, and runs whose rows are checked or listed by row id. A
-//! stream of a run with no check left reads no block before the one
-//! holding the window's first row.
+//! stream of a run with no check left reads only the window's rows.
 
 use super::*;
 use crate::CodePattern;
 use crate::store::query::located::locate_enabled;
 
 /// The `batch_rows` each window is streamed at: a row a chunk, a few rows,
-/// and more than any run holds, so the whole run is one block.
-const BATCHES: [usize; 3] = [1, 5, 65_536];
+/// the same-path suite's chunk, and more than any run holds, so the whole
+/// window is one chunk.
+const BATCHES: [usize; 4] = [1, 5, 25, 65_536];
 
 /// The positions [`window_patterns`] binds to a quad's codes, as masks over
 /// `(s, p, o, g)` (bit `i` binds slot `i`): each position alone but the
@@ -160,27 +164,54 @@ async fn chunk_rows(
         .collect()
 }
 
-/// `chunks`, a whole answer's in order, cut to its rows `window`, each row
-/// projected to `columns`: a chunk keeps its rows inside the window, and a
-/// chunk keeping none is dropped.
-fn cut_chunks(
-    chunks: &[Vec<Vec<TermCode>>],
-    window: std::ops::Range<usize>,
-    columns: &[QuadColumn],
-) -> Vec<Vec<Vec<TermCode>>> {
-    let mut at = 0;
-    let mut cut = Vec::new();
-    for chunk in chunks {
-        let rows = at..at + chunk.len();
-        at = rows.end;
-        let from = window.start.clamp(rows.start, rows.end) - rows.start;
-        let to = window.end.clamp(rows.start, rows.end) - rows.start;
-        if from < to {
-            let kept = chunk[from..to].iter().map(|row| projected(row, columns));
-            cut.push(kept.collect());
-        }
-    }
-    cut
+/// Whether every chunk of `chunks` but the last holds `batch` rows.
+fn filled(chunks: &[Vec<Vec<TermCode>>], batch: usize) -> bool {
+    chunks
+        .split_last()
+        .is_none_or(|(_, before)| before.iter().all(|chunk| chunk.len() == batch))
+}
+
+/// The events of a located run's walk among `events`, in order: the blocks
+/// it reads, the zones it counts, the statistics it asks and the rows it
+/// lists.
+pub(super) fn walk_events(events: &[Event]) -> Vec<Event> {
+    let walk = |event: &&Event| {
+        matches!(
+            event,
+            Event::LocatedBlock(_)
+                | Event::ZoneRecorded(_)
+                | Event::ZoneCounted(_)
+                | Event::StatisticsAsked
+                | Event::LocatedKeepListed(_)
+        )
+    };
+    events.iter().filter(walk).cloned().collect()
+}
+
+/// That [`probe_code_chunks`](VortexRdfStore::probe_code_chunks) of `probe`
+/// at `batch` rows a chunk, `what` naming it, streams the rows
+/// [`probe_codes`](VortexRdfStore::probe_codes) reads, in chunks of `batch`
+/// rows but the last, and walks the probe's located run as `probe_codes`
+/// does ([`walk_events`]).
+pub(super) async fn streams_as_read(
+    store: &VortexRdfStore,
+    probe: &Probe,
+    batch: usize,
+    what: &str,
+) {
+    let mut rec = Recorder::start();
+    let whole = store.probe_codes(probe).await.unwrap();
+    let read = walk_events(&rec.take());
+    let chunks = chunk_rows(store, probe, &QuadColumn::ALL, batch).await;
+    let streamed = walk_events(&rec.take());
+    drop(rec);
+    let rows: Vec<Vec<TermCode>> = code_rows::<4>(&whole)
+        .iter()
+        .map(|row| row.to_vec())
+        .collect();
+    assert_eq!(chunks.concat(), rows, "{what} at {batch}: the rows");
+    assert!(filled(&chunks, batch), "{what} at {batch}: filled chunks");
+    assert_eq!(streamed, read, "{what} at {batch}: the walk");
 }
 
 /// Each of [`window_patterns`] on `store` is located, and each of its
@@ -188,8 +219,9 @@ fn cut_chunks(
 /// which `probe_codes` of the unwindowed probe reads alike) cut to the
 /// window: `count_probe` counts its rows, `probe_codes` reads them, and
 /// `probe_code_chunks` at each of [`BATCHES`] streams them, projected to a
-/// subset of the columns, in the chunks of the unwindowed stream at that
-/// batch cut to the window. Each stream reads one subset: the fifteen
+/// subset of the columns, in chunks of the batch's rows but the last,
+/// walking the run as `probe_codes` walked it ([`walk_events`]). Each
+/// stream reads one subset: the fifteen
 /// non-empty subsets of [`QuadColumn::ALL`], each in that order, taken in
 /// turn, so a pattern streams every subset at every batch, its windows
 /// outnumbering them (every subset at every window would read fifteen
@@ -222,6 +254,7 @@ async fn check_windows(tag: &str, store: &VortexRdfStore) {
             "{tag}: probe_codes unwindowed"
         );
         let windows = windows(rows.len(), k as u64);
+        let mut walks = Vec::with_capacity(windows.len());
         for &(offset, limit) in &windows {
             let what = format!("{tag}: window {offset}, {limit:?}");
             let cut = &rows[window_range(rows.len(), offset, limit)];
@@ -231,7 +264,10 @@ async fn check_windows(tag: &str, store: &VortexRdfStore) {
                 cut.len(),
                 "{what}: count_probe"
             );
+            let mut rec = Recorder::start();
             let read = store.probe_codes(&window).await.unwrap();
+            walks.push(walk_events(&rec.take()));
+            drop(rec);
             let read: Vec<Vec<TermCode>> = code_rows::<4>(&read)
                 .iter()
                 .map(|row| row.to_vec())
@@ -245,23 +281,23 @@ async fn check_windows(tag: &str, store: &VortexRdfStore) {
                 rows,
                 "{tag}: streamed unwindowed at batch {batch}"
             );
-            for &(offset, limit) in &windows {
+            for (&(offset, limit), walk) in windows.iter().zip(&walks) {
                 let columns = &subsets[turn % subsets.len()];
                 turn += 1;
                 let what = format!("{tag}: window {offset}, {limit:?} of {columns:?} at {batch}");
                 let window = probe.clone().window(offset, limit);
+                let mut rec = Recorder::start();
                 let got = chunk_rows(store, &window, columns, batch).await;
+                let streamed = walk_events(&rec.take());
+                drop(rec);
                 let range = window_range(rows.len(), offset, limit);
-                let want: Vec<Vec<TermCode>> = rows[range.clone()]
+                let want: Vec<Vec<TermCode>> = rows[range]
                     .iter()
                     .map(|row| projected(row, columns))
                     .collect();
                 assert_eq!(got.concat(), want, "{what}: the window's rows");
-                assert_eq!(
-                    got,
-                    cut_chunks(&unwindowed, range, columns),
-                    "{what}: the unwindowed stream's chunks, cut"
-                );
+                assert!(filled(&got, batch), "{what}: filled chunks");
+                assert_eq!(&streamed, walk, "{what}: the walk of probe_codes");
             }
         }
     }
@@ -307,15 +343,15 @@ async fn reference_windows_cut_the_whole_answer() {
     check_windows("reference, seven-row leaves on file", &store).await;
 }
 
-/// A stream of a run with no check left reads its blocks from the one
-/// holding the window's first row: a predicate's run of 84 rows (a range of
-/// `posg`'s rows under the copy index, `ref-p`'s rows listed by row id under
-/// the reference index), streamed 5 rows a block, reads rows 40 to 54 for
-/// the window of its rows 42 to 51, and no row for a window past its end.
-/// Checked at a graph, the run is read from its first row: all of it for a
-/// window past its last match.
+/// A stream of a run with no check left reads only its window's rows: a
+/// predicate's run of 84 rows (a range of `posg`'s rows under the copy
+/// index, `ref-p`'s rows listed by row id under the reference index),
+/// streamed 5 rows a chunk, reads rows 42 to 51 for the window of those
+/// rows, in one block, and no row for a window past its end. Checked at a
+/// graph, the run is read from its first row: all of it, in one block, for
+/// a window past its last match.
 #[tokio::test]
-async fn an_unchecked_run_streams_a_window_from_its_first_block() {
+async fn an_unchecked_run_streams_only_its_window() {
     if !locate_enabled() {
         return;
     }
@@ -327,12 +363,10 @@ async fn an_unchecked_run_streams_a_window_from_its_first_block() {
             let row = row_list(store).await[0];
             let predicate = CodePattern::new(None, Some(row[1]), None, None);
             let in_graph = CodePattern::new(None, Some(row[1]), None, Some(row[3]));
-            let mut whole_run = vec![5; 16];
-            whole_run.push(4);
             for (pattern, offset, limit, read) in [
-                (predicate, 42, Some(10), vec![5, 5, 5]),
+                (predicate, 42, Some(10), vec![10]),
                 (predicate, 84, None, Vec::new()),
-                (in_graph, 28, None, whole_run),
+                (in_graph, 28, None, vec![84]),
             ] {
                 let what = format!("{tag} {pattern:?}: window {offset}, {limit:?}");
                 let whole = store.probe_codes(&Probe::from(pattern)).await.unwrap();
@@ -418,8 +452,9 @@ async fn checked_by_id_codes(store: &VortexRdfStore, k: usize) -> (TermCode, Ter
 /// as many each next block up to 4,096, then twice as many: a window its
 /// first rows fill reads few of them, one the run never fills reads it all
 /// in a few more blocks. A read of every match (a count with no limit)
-/// reads 4,096 rows first, as does a window reaching that far. Built in
-/// memory, read into memory and on file.
+/// reads 4,096 rows first, as does a window reaching that far. A stream of
+/// the window, at 25 rows a chunk and at 8,192, reads the same blocks.
+/// Built in memory, read into memory and on file.
 #[tokio::test]
 async fn a_limited_window_of_a_run_checked_by_id_starts_small() {
     if !locate_enabled() {
@@ -467,7 +502,104 @@ async fn a_limited_window_of_a_run_checked_by_id_starts_small() {
                 checked <= blocks.iter().sum::<u64>(),
                 "{what}: {checked} rows checked, past the blocks read"
             );
+            for batch in [25, 8_192] {
+                let rec = Recorder::start();
+                let streamed = chunk_rows(store, &window, &QuadColumn::ALL, batch).await;
+                let read = rec.picked(|event| match event {
+                    Event::LocatedBlock(block) => Some(*block),
+                    _ => None,
+                });
+                drop(rec);
+                assert_eq!(streamed.concat().len(), want, "{what}: streamed at {batch}");
+                assert_eq!(read, blocks, "{what}: the blocks streamed at {batch}");
+            }
         }
+    }
+}
+
+/// A stream pulled once and dropped reads only the blocks its first chunk
+/// needed: unwindowed at 25 rows a chunk, run 0 of [`checked_by_id_quads`]
+/// (a match on every second row) reads its first 4,096-row block and hands
+/// out 25 of its matches; run 3 (six matches 997 rows apart) reads the same
+/// block and hands out the four matches it holds, short of a chunk, rather
+/// than read the rest of the run for 25 it never holds. Built in memory,
+/// read into memory and on file.
+#[tokio::test]
+async fn a_stream_pulled_once_reads_only_its_first_chunk_s_blocks() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = checked_by_id_quads();
+    let reference = IndexConfig::Reference.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    for (residency, store) in &stores {
+        for (k, rows) in [(0, 25), (3, 4)] {
+            let (p, o) = checked_by_id_codes(store, k).await;
+            let pattern = CodePattern::new(None, Some(p), Some(o), None);
+            let what = format!("{residency}: run {k}");
+            let rec = Recorder::start();
+            let mut stream = store
+                .probe_code_chunks(&Probe::from(pattern), &QuadColumn::ALL, 25)
+                .await
+                .unwrap();
+            let first = stream.try_next().await.unwrap().expect("a first chunk");
+            drop(stream);
+            let read = rec.picked(|event| match event {
+                Event::LocatedBlock(block) => Some(*block),
+                _ => None,
+            });
+            drop(rec);
+            assert_eq!(first[0].len(), rows, "{what}: the first chunk's rows");
+            assert_eq!(read, vec![4_096], "{what}: the blocks read");
+        }
+    }
+}
+
+/// A stream's chunk of more rows than a point read takes is read through
+/// the leaves' probes still, where a read of the same rows at once takes
+/// them by Vortex: run 0 of
+/// [`checked_by_id_quads`] (3,000 matches, on every second row) streamed at
+/// 8,192 rows a chunk is one chunk of all 3,000, and on file none of its
+/// free columns (`s` and `g`, 3,000 rows a read) is taken, where
+/// `probe_codes` of the run takes both; the checks' reads, a block's rows
+/// each, are of other sizes. In memory neither read takes. Built in memory,
+/// read into memory and on file.
+#[tokio::test]
+async fn a_chunk_past_the_point_cap_is_read_through_the_probes() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = checked_by_id_quads();
+    let reference = IndexConfig::Reference.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    let taken = |rec: &Recorder| {
+        rec.picked(|event| match event {
+            Event::LocatedIdsTaken(3_000) => Some(3_000),
+            _ => None,
+        })
+        .len()
+    };
+    for (residency, store) in &stores {
+        let (p, o) = checked_by_id_codes(store, 0).await;
+        let probe = Probe::from(CodePattern::new(None, Some(p), Some(o), None));
+        let rec = Recorder::start();
+        let chunks = chunk_rows(store, &probe, &QuadColumn::ALL, 8_192).await;
+        let streamed = taken(&rec);
+        drop(rec);
+        let rec = Recorder::start();
+        let whole = store.probe_codes(&probe).await.unwrap();
+        let read = taken(&rec);
+        drop(rec);
+        let rows: Vec<Vec<TermCode>> = code_rows::<4>(&whole)
+            .iter()
+            .map(|row| row.to_vec())
+            .collect();
+        assert_eq!(rows.len(), 3_000, "{residency}: the run's matches");
+        assert_eq!(chunks.len(), 1, "{residency}: one chunk");
+        assert_eq!(chunks.concat(), rows, "{residency}: the chunk's rows");
+        let want = if *residency == "on file" { 2 } else { 0 };
+        assert_eq!(read, want, "{residency}: the whole read's takes");
+        assert_eq!(streamed, 0, "{residency}: the chunk's takes");
     }
 }
 

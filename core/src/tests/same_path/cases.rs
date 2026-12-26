@@ -328,12 +328,14 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 /// - a window that passes up a listing a read of every row would take
 ///   searches it again once its test has read more rows than the searches
 ///   cost, unless it found a range's slice, which it keeps, and lists it
-///   once it has read more than the whole listing costs: with the codes at
-///   1 row each and the rows they list at 3, a window's chunks of 25 rows
-///   search the 76 features it passed up after 16 searches again at 100
-///   rows, but fill before the 4,636 rows their 1,520 rows' listing costs;
-///   the slice of a range of 100 features they do not search again, and
-///   fill before the 4,128 rows its 2,000 rows' listing costs;
+///   once it has read more than the whole listing costs: with the rows
+///   they list at 50 each, a window passes up the listing of 5 features,
+///   their 100 rows costing 5,320 rows against the 5,120 its test reads,
+///   which a count takes; past its first block of 4,096 rows, which holds
+///   52 of the 64 rows it takes, it searches them again, at 320 rows, and
+///   tests on once 4 searches list rows costing 4,320, more than the
+///   rest's 3,904; the slice of a range of 100 features it does not search
+///   again, and fills before the 4,128 rows its 2,000 rows' listing costs;
 /// - in memory, a set searched in the subject-sorted base pays when its
 ///   searches, 14 probe reads a code, cost fewer than a pending compare's
 ///   read of its 16,200 rows (1,012 reads): 72 subjects do, 73 do not;
@@ -442,13 +444,13 @@ pub(super) const CASES: [Case; 34] = [
     )
     .listing_rows((0, 0)),
     case(
-        "?p?? o-set of 76, a search 1 row, a row listed 3; reference: searched again by chunks",
+        "?p?? o-set of 5, a row listed 50; reference: searched again past a window's first block",
         Shape::Features,
         O,
-        Features(spread(0, 76, 5)),
-        1_520,
+        Features(spread(0, 5, 5)),
+        100,
     )
-    .listing_rows((1, 3)),
+    .listing_rows((64, 50)),
     case(
         "?p?? o-range of 196 features; reference: listed as its slice",
         Shape::Features,

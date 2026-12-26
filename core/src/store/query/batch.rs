@@ -267,9 +267,14 @@ impl VortexRdfStore {
 
     /// [`probe_codes`](Self::probe_codes)' rows, in its order, as a stream of
     /// chunks of at most `batch_rows` rows, each the code columns `columns`
-    /// in that order: a located run read `batch_rows` of its rows at a time,
-    /// each at most once and none past the window's last; any other probe's
-    /// view's [`code_chunks`](Self::code_chunks), and no chunk for a term the
+    /// in that order: a located run walked as `probe_codes` walks it,
+    /// whatever `batch_rows` is, each row read at most once and none past
+    /// the window's last, its rows handed out in chunks of `batch_rows` rows
+    /// but the last, and but one handed out short where its pull has read
+    /// as many rows of the run, and 4,096 at least, without filling it, so a
+    /// run whose matches are sparse streams its first rows without being
+    /// read to its end; any other probe's view's
+    /// [`code_chunks`](Self::code_chunks), and no chunk for a term the
     /// dictionary lacks. The probe is matched now and its rows read as the
     /// stream is pulled; a read error is the stream's last item. Errors:
     /// `batch_rows == 0` or no columns (invalid input, checked first), and as
