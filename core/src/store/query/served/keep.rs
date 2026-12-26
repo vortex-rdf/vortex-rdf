@@ -51,7 +51,11 @@
 //!    reading `index:posg`), and again by each read, whose located run
 //!    decides alike. Where it moves, the range waits as a lookup each read
 //!    takes from those rows, a window or capped count only to its last row,
-//!    the kept view a view on the base, in base order; where it does not, or
+//!    the kept view a view on the base, in base order, and a count of every
+//!    row counts the run each read takes, as a probe's count counts it, none
+//!    of its rows gathered, the count kept for the view's later counts
+//!    ([`served_moved_count`](VortexRdfStore::served_moved_count)); where it
+//!    does not, or
 //!    the run is too short to move to any rows of the base, the pass answers
 //!    it (5), in the index's order, for every read alike. A keep of the
 //!    column the run is sorted by (2), kept with the range or after it while
@@ -499,6 +503,36 @@ impl VortexRdfStore {
                 PatternRows::Passed | PatternRows::Declined => None,
             },
         )
+    }
+
+    /// The number of rows the subject range `keep` leaves of this served
+    /// view, which covers its pattern's every match, where each read of the
+    /// range takes its pattern's located run moved to the quad table's rows
+    /// of it ([`served_moved_rows`](Self::served_moved_rows)): that run, or
+    /// a reference run cut to those rows, counted as a probe's count counts
+    /// it ([`located_pattern_count`](Self::located_pattern_count)), none of
+    /// its rows gathered into a view. `None` where a read would not take it:
+    /// a view no plan serves, a range no lookup answers
+    /// ([`Served::may_look_up`]), or a run that stays or declines, for the
+    /// caller's count of the read.
+    pub(in crate::store::query) async fn served_moved_count(
+        &self,
+        keep: &Keep,
+    ) -> Result<Option<usize>> {
+        let Some(served) = Served::of(&self.quads) else {
+            return Ok(None);
+        };
+        // As a read takes the move (`served_keep_without_pass`).
+        if served.keys().role(QuadColumn::S) != KeyRole::Behind
+            || !served.may_look_up(QuadColumn::S, keep, true)
+        {
+            return Ok(None);
+        }
+        let pattern = served_pattern(&served);
+        let every_row = self.derived(self.quads.unrestricted());
+        let keeps = [(QuadColumn::S, keep)];
+        let counted = every_row.located_pattern_count(pattern, &keeps).await?;
+        Ok(counted.map(|rows| rows as usize))
     }
 
     /// The first `reach` rows the keeps of `passes` leave of this served

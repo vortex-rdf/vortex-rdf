@@ -716,9 +716,10 @@ async fn a_served_views_subject_range_moves_to_the_base() {
 /// By copy, `big`'s served views kept to 50 subjects, whose run moves to
 /// the quad table's rows of the range: each read that runs the waiting
 /// lookup asks the move again (`RunToBase`) and moves. Each window of the
-/// kept view asks once, as each runs it only to its last row; the reads of
-/// every row ask once, as they share the view's run, which a later window
-/// cuts, asking nothing.
+/// kept view asks once, as each runs it only to its last row; the count
+/// asks once, counting the moved run, which it keeps no row of; the reads
+/// of every row ask once, as they share the view's run, which a later
+/// window cuts, asking nothing.
 #[tokio::test]
 async fn a_moved_views_reads_each_ask_the_move_again() {
     if !locate_enabled() {
@@ -747,7 +748,14 @@ async fn a_moved_views_reads_each_ask_the_move_again() {
             assert_eq!(served_passes(&rec), 0, "{what}: no pass");
             let rec = Recorder::start();
             assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup],
+                "{what}: the count asks once"
+            );
+            let rec = Recorder::start();
             assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            assert_eq!(row_list(&kept).await, want, "{what}: the rows again");
             assert_eq!(
                 asked(&rec, "RunToBase"),
                 [Pick::Lookup],
@@ -771,8 +779,9 @@ async fn a_moved_views_reads_each_ask_the_move_again() {
 
 /// By copy, `big`'s served view kept to 200 subjects, whose 1,220 rows of
 /// the quad table its run moves to: a window of 10 rows, and a count capped
-/// at 10, each read the moved run only to its tenth row, and the window's
-/// rows are brute force's first, in base order, in every residency.
+/// at 10, each read the moved run only to its tenth row, and `exists` only
+/// to its first, none counting every row; the window's rows are brute
+/// force's first, in base order, in every residency.
 #[tokio::test]
 async fn a_served_views_moved_range_window_walks_to_its_last_row() {
     if !locate_enabled() {
@@ -800,7 +809,294 @@ async fn a_served_views_moved_range_window_walks_to_its_last_row() {
             [10, 10],
             "{what}: each read to its tenth row"
         );
+        assert!(
+            kept.clone().exists().await.unwrap(),
+            "{what}: the range holds a row"
+        );
+        assert_eq!(
+            moves_read(&rec)[2..],
+            [1],
+            "{what}: exists to its first row"
+        );
+        assert!(
+            moves_counted(&rec).is_empty(),
+            "{what}: no count of every row"
+        );
         assert_eq!(served_passes(&rec), 0, "{what}: no pass");
+    }
+}
+
+/// The served moves `rec` saw counted: each `ServedRangeCounted`.
+fn moves_counted(rec: &Recorder) -> Vec<usize> {
+    rec.events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ServedRangeCounted(rows) => Some(rows),
+            _ => None,
+        })
+        .collect()
+}
+
+/// By copy, `big`'s served views kept to 50 subjects, whose run moves to
+/// the quad table's 305 rows of the range: the view's count counts the
+/// moved run as a probe's count counts it, asking the move once, and reads
+/// none of its rows, no row of the view passed or tested. It is brute
+/// force's, in every residency.
+#[tokio::test]
+async fn a_moved_views_count_counts_its_run_unread() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(
+                moves_counted(&rec),
+                [want.len()],
+                "{what}: the moved run counted"
+            );
+            assert!(moves_read(&rec).is_empty(), "{what}: no moved row read");
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup],
+                "{what}: the move asked once"
+            );
+            assert_eq!(served_passes(&rec), 0, "{what}: no pass");
+            assert_eq!(tested(&rec), 0, "{what}: nothing tested");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects, counted: the count is
+/// kept with the waiting range, so the view's later counts and its clone's,
+/// capped or of every row, are it, the move not asked again and no row
+/// read, in every residency.
+#[tokio::test]
+async fn a_moved_views_count_is_kept_for_its_clones() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert_eq!(moves_counted(&rec), [want.len()], "{what}: counted");
+            let rec = Recorder::start();
+            let clone = kept.clone();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: again");
+            assert_eq!(clone.size().await.unwrap(), want.len(), "{what}: clone");
+            assert_eq!(clone.size_capped(10).await.unwrap(), 10, "{what}: capped");
+            assert_eq!(
+                kept.size_capped(usize::MAX).await.unwrap(),
+                want.len(),
+                "{what}: capped at every row"
+            );
+            assert!(moves_counted(&rec).is_empty(), "{what}: counted once");
+            assert!(moves_read(&rec).is_empty(), "{what}: no moved row read");
+            assert_eq!(asked(&rec, "RunToBase"), [], "{what}: no move asked");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects: a count capped at
+/// every row counts the moved run as the view's count does, no row read,
+/// in every residency.
+#[tokio::test]
+async fn a_moved_views_count_of_every_row_counts_its_run() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let rec = Recorder::start();
+            assert_eq!(
+                kept.size_capped(usize::MAX).await.unwrap(),
+                want.len(),
+                "{what}: capped at every row"
+            );
+            assert_eq!(
+                moves_counted(&rec),
+                [want.len()],
+                "{what}: the moved run counted"
+            );
+            assert!(moves_read(&rec).is_empty(), "{what}: no moved row read");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects, counted first: a read
+/// of every row and a window still read the moved rows, brute force's, in
+/// base order, in every residency.
+#[tokio::test]
+async fn a_moved_views_reads_after_its_count_read_the_moved_rows() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            let rec = Recorder::start();
+            assert_eq!(row_list(&kept).await, want, "{what}: rows, in base order");
+            let window = kept.window(5, 20).await.unwrap();
+            assert_eq!(row_list(&window).await, want[5..25], "{what}: window");
+            assert!(!moves_read(&rec).is_empty(), "{what}: the moved rows read");
+            assert_eq!(served_passes(&rec), 0, "{what}: no pass");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects and counted: a first
+/// page reads the moved run only to its last row, and the pages after it,
+/// past the first row, read the run whole once, as the count read it before
+/// it counted the run, each later page a cut of it, the move asked once;
+/// every page is brute force's, in base order, in every residency.
+#[tokio::test]
+async fn a_moved_views_pages_after_its_count_read_its_run_once() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let mut want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            want.sort_unstable();
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            let rec = Recorder::start();
+            let first = kept.window(0, 10).await.unwrap();
+            assert_eq!(row_list(&first).await, want[..10], "{what}: first page");
+            assert_eq!(moves_read(&rec), [10], "{what}: to its last row");
+            let rec = Recorder::start();
+            for page in 1..4 {
+                let rows = kept.window(page * 10, 10).await.unwrap();
+                let at = page * 10..page * 10 + 10;
+                assert_eq!(row_list(&rows).await, want[at], "{what}: page {page}");
+            }
+            assert_eq!(moves_read(&rec), [want.len()], "{what}: read whole once");
+            assert_eq!(
+                asked(&rec, "RunToBase"),
+                [Pick::Lookup],
+                "{what}: the move asked once"
+            );
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects and read whole: the
+/// read ran the range, so a count is the read's run's, nothing moved or
+/// counted again, in every residency.
+#[tokio::test]
+async fn a_moved_views_count_after_its_read_is_the_reads() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            assert_eq!(row_list(&kept).await.len(), want.len(), "{what}: read");
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert!(moves_counted(&rec).is_empty(), "{what}: nothing counted");
+            assert!(moves_read(&rec).is_empty(), "{what}: nothing moved");
+            assert_eq!(asked(&rec, "RunToBase"), [], "{what}: no move asked");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects and counted, then kept
+/// to 10 of them: the later view counts its own rows, brute force's for
+/// both ranges, not the first view's count, in every residency.
+#[tokio::test]
+async fn a_moved_views_later_keep_counts_its_own_rows() {
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let keeps = [
+                (QuadColumn::S, subjects(store, 100, 150).await),
+                (QuadColumn::S, subjects(store, 120, 130).await),
+            ];
+            let wide = brute(store, pattern, &keeps[..1]).await;
+            let narrow = brute(store, pattern, &keeps).await;
+            assert!(narrow.len() < wide.len(), "{what}: a narrower range");
+            let kept = view.keep(QuadColumn::S, &keeps[0].1).await.unwrap();
+            assert_eq!(kept.size().await.unwrap(), wide.len(), "{what}: count");
+            let again = kept.keep(QuadColumn::S, &keeps[1].1).await.unwrap();
+            assert_eq!(
+                again.size().await.unwrap(),
+                narrow.len(),
+                "{what}: kept again"
+            );
+            assert_eq!(kept.size().await.unwrap(), wide.len(), "{what}: the first");
+        }
+    }
+}
+
+/// By copy, `big`'s served views kept to 50 subjects, whose run moves when
+/// kept, counted once the moved run may no longer be admitted (no zone
+/// maps, a gap of one row): the count declines to the read's, which passes
+/// over the view's rows, brute force's, nothing counted on the run, in
+/// every residency.
+#[tokio::test]
+async fn a_moved_views_count_falls_back_to_its_read() {
+    use crate::store::test_hooks::{ForcedGapRows, ForcedZones};
+
+    if !locate_enabled() {
+        return;
+    }
+    let (_dir, stores) = range_stores(IndexType::SecondaryByCopy).await;
+    for (residency, store) in &stores {
+        for (name, pattern) in big_patterns(store).await {
+            let what = format!("{residency}: {name}");
+            let view = pattern_view(store, name).await;
+            let range = subjects(store, 100, 150).await;
+            let want = brute(store, pattern, &[(QuadColumn::S, range.clone())]).await;
+            let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+            let _zones = ForcedZones::set(false);
+            let _gap = ForcedGapRows::set(1);
+            let rec = Recorder::start();
+            assert_eq!(kept.size().await.unwrap(), want.len(), "{what}: count");
+            assert!(moves_counted(&rec).is_empty(), "{what}: nothing counted");
+            assert_eq!(served_passes(&rec), 1, "{what}: the read's pass");
+        }
     }
 }
 
@@ -1199,9 +1495,11 @@ async fn the_pass_to_the_end_benches_pass_every_row() {
 /// again) read only the range's rows, the path the benches mean to time,
 /// which they cannot see: `(? type ? ?)` kept to 200 of its 20,000 subjects
 /// moves its run, by copy, to their 400 rows of the quad table
-/// (`RunToBase`) and waits as a lookup each read answers from them, and by
-/// reference waits for each read to cut the run to them, none of its ids
-/// read and no term looked up again, the count the cut's length; a view
+/// (`RunToBase`) and waits as a lookup each read answers from them, the
+/// count counting the moved run, none of its rows gathered into a view,
+/// and by reference waits for each read to cut the run to them, none of
+/// its ids read and no term looked up again, the count the cut's length; a
+/// view
 /// read whole keeps the range, by reference, by a binary search of the ids
 /// read, nothing waiting. Counted, and read to its tenth row, in every
 /// residency.
@@ -1240,7 +1538,12 @@ async fn the_subject_range_view_benches_read_the_range() {
             assert_eq!(row_list(&window).await.len(), 10, "{what}: window");
             match index {
                 IndexType::SecondaryByCopy => {
-                    assert_eq!(moves_read(&rec), [200, 10], "{what}: the moved rows read");
+                    assert_eq!(moves_counted(&rec), [200], "{what}: the moved run counted");
+                    assert_eq!(
+                        moves_read(&rec),
+                        [10],
+                        "{what}: the window's moved rows read"
+                    );
                     assert_eq!(served_passes(&rec), 0, "{what}: no pass");
                 }
                 _ => {
@@ -1269,8 +1572,10 @@ async fn the_subject_range_view_benches_read_the_range() {
             }
             match index {
                 IndexType::SecondaryByCopy => {
+                    let counted = moves_counted(&rec);
+                    assert_eq!(counted, [200, 200], "{what}: each count counted the move");
                     let moved = moves_read(&rec);
-                    assert_eq!(moved, [200, 10, 200, 10], "{what}: each keep moved");
+                    assert_eq!(moved, [10, 10], "{what}: each window read the move");
                 }
                 _ => {
                     let counted = rec.count(&Event::PendingKeepsCounted(200));
@@ -1293,7 +1598,7 @@ async fn the_subject_range_view_benches_read_the_range() {
             assert_eq!(again.size().await.unwrap(), 200, "{what}: a read view kept");
             match index {
                 IndexType::SecondaryByCopy => {
-                    assert_eq!(moves_read(&rec), [200], "{what}: moved as before");
+                    assert_eq!(moves_counted(&rec), [200], "{what}: counted as before");
                 }
                 _ => {
                     assert_eq!(rec.count(&Event::KeepPending), 0, "{what}: kept now");
@@ -1539,6 +1844,48 @@ async fn a_served_views_subject_range_moves_before_a_graph_keep() {
     }
 }
 
+/// A store in memory of [`range_quads`] that also holds `index:ref-p`
+/// written without its own `g`, as a foreign writer's file may, and an
+/// `index:posg` whose `p` no probe reads: the located run of `big`'s
+/// patterns is `index:ref-p`'s, `?p?g`'s checking the graph by row id.
+async fn ref_p_without_g_store() -> VortexRdfStore {
+    use crate::store::indexes::ALL_INDEX_TYPES;
+
+    let mut built = build_array::<SortedInMemoryBuilder>(
+        quad_stream(range_quads()),
+        LayoutStrategy::Dictionary,
+        ALL_INDEX_TYPES.to_vec(),
+    )
+    .await
+    .unwrap();
+    with_pco_component_column(&mut built, "index:posg", QuadColumn::P);
+    without_component_column(&mut built, "index:ref-p", "g");
+    VortexRdfStore::from_built(built).unwrap()
+}
+
+/// By copy, in memory, `big`'s served views over [`ref_p_without_g_store`],
+/// kept to 50 subjects: the count counts the `index:ref-p` run the range
+/// cuts, as the reads take it, building no view of its rows, and is brute
+/// force's.
+#[tokio::test]
+async fn a_served_range_over_a_run_checking_by_id_counts_its_cut() {
+    if !locate_enabled() {
+        return;
+    }
+    let store = ref_p_without_g_store().await;
+    for (name, pattern) in big_patterns(&store).await {
+        let view = pattern_view(&store, name).await;
+        let range = subjects(&store, 100, 150).await;
+        let want = brute(&store, pattern, &[(QuadColumn::S, range.clone())]).await;
+        let kept = view.keep(QuadColumn::S, &range).await.unwrap();
+        let rec = Recorder::start();
+        assert_eq!(kept.size().await.unwrap(), want.len(), "{name}: count");
+        assert_eq!(moves_counted(&rec), [want.len()], "{name}: the cut counted");
+        assert!(moves_read(&rec).is_empty(), "{name}: no view of its rows");
+        assert_eq!(served_passes(&rec), 0, "{name}: no pass");
+    }
+}
+
 /// By copy, in memory, `big`'s served views over a store that also holds
 /// `index:ref-p` written without its own `g`, as a foreign writer's file
 /// may, and an `index:posg` whose `p` no probe reads: the located run of
@@ -1550,21 +1897,10 @@ async fn a_served_views_subject_range_moves_before_a_graph_keep() {
 /// and the rows are brute force's.
 #[tokio::test]
 async fn a_served_range_over_a_run_checking_by_id_moves_every_read() {
-    use crate::store::indexes::ALL_INDEX_TYPES;
-
     if !locate_enabled() {
         return;
     }
-    let mut built = build_array::<SortedInMemoryBuilder>(
-        quad_stream(range_quads()),
-        LayoutStrategy::Dictionary,
-        ALL_INDEX_TYPES.to_vec(),
-    )
-    .await
-    .unwrap();
-    with_pco_component_column(&mut built, "index:posg", QuadColumn::P);
-    without_component_column(&mut built, "index:ref-p", "g");
-    let store = VortexRdfStore::from_built(built).unwrap();
+    let store = ref_p_without_g_store().await;
     for (name, pattern) in big_patterns(&store).await {
         let view = pattern_view(&store, name).await;
         assert!(served_component(&view).is_some(), "{name}: served");

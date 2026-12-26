@@ -271,6 +271,11 @@ pub(crate) enum Event {
     /// rows of the range, kept this many of those rows, at most the read's
     /// reach: none of the view's rows tested.
     ServedRangeMoved(usize),
+    /// A served view's subject range waiting for that move, counted by a
+    /// count of every row on the run its reads take (moved to the quad
+    /// table's rows of the range, or a reference run cut to them): this
+    /// many rows, none gathered into a view.
+    ServedRangeCounted(usize),
     /// A keep left waiting on a view for its first read: one only a pass
     /// over its rows answers, or one on `p`, `o` or `g` of a by-reference
     /// view, its run's ids unread. Recorded by each plan that leaves the
