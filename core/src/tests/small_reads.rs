@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::IndexType;
 use crate::store::query::located::locate_enabled;
+use crate::tests::heap::current_thread_runtime;
 use crate::{CodePattern, Probe};
 
 /// The codes of `terms` (N-Triples spellings) in `store`'s dictionary.
@@ -28,15 +29,6 @@ fn subjects_of_ten() -> Vec<Quad> {
             )
         })
         .collect()
-}
-
-/// A runtime that polls on the calling thread, whose allocations the
-/// thread's meter then counts.
-fn current_thread_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// A keep after a keep of a few subjects, which a file sorted by subject
@@ -391,12 +383,15 @@ fn a_probe_of_a_few_rows_asks_for_no_zeroed_memory() {
     }
 }
 
-/// A long run's codes on file are read into memory allocated zeroed, a
-/// buffer a column: its pages come from the system zeroed, and are written
-/// once, by the read.
+/// A long run's codes on file are appended to their columns as the leaves'
+/// probes read them ([`LeafRows::extend_into`]), into memory never
+/// allocated zeroed: a buffer zeroed from memory the allocator used before
+/// is written twice.
+///
+/// [`LeafRows::extend_into`]: vortex_rdf_encoded_search::LeafRows::extend_into
 #[test]
-fn a_long_run_on_file_is_read_into_zeroed_memory() {
-    use crate::tests::heap::zeroed_allocations;
+fn a_long_run_on_file_is_read_into_memory_never_zeroed() {
+    use crate::tests::heap::{peak_growth, zeroed_allocations};
 
     if !locate_enabled() {
         return;
@@ -412,7 +407,10 @@ fn a_long_run_on_file_is_read_into_zeroed_memory() {
     read();
     let (codes, zeroed) = zeroed_allocations(read);
     assert_eq!(codes.map(|column| column.len()), [20_000; 4]);
-    assert_eq!(zeroed, 4, "a zeroed buffer a column");
+    assert_eq!(zeroed, 0, "buffers the allocator zeroed");
+    // The meter sees the read's buffers: its four columns' codes at least.
+    let (_, grown) = peak_growth(read);
+    assert!(grown >= 4 * 20_000 * 8, "{grown} bytes held");
 }
 
 /// A stream over an encoded in-memory base reads each window small enough

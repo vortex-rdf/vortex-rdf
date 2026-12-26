@@ -112,6 +112,14 @@ impl<'a> RunEndNode<'a> {
         }
     }
 
+    /// The values at `start..start + len`, appended to `out` a run at a
+    /// time: the runs [`Self::read_into`] fills, in their order.
+    pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        for (run, value) in self.runs_in(start, len) {
+            out.resize(out.len() + run.len(), value);
+        }
+    }
+
     /// The values at ascending `indices`, each shifted by `base_offset`, into
     /// `out`, as [`Node::read_indices_into`] reads them. The first and last
     /// indices' runs are found once; the runs between are walked through

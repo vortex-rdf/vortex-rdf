@@ -55,9 +55,9 @@ pub(crate) fn run_order_row_ids(row_id_column: ArrayRef) -> Result<Buffer<RowId>
 
 /// The rows `runs` (ascending, disjoint) of a row-id column read through
 /// its probe into the base rows their ids name ([`base_row`]), in the
-/// column's order: those rows alone, a run a read, where a decode takes the
-/// column whole ([`run_order_row_ids`]). Ids past what a `usize` holds are
-/// refused.
+/// column's order: those rows alone, a run a read appended as the probe
+/// reads it, where a decode takes the column whole ([`run_order_row_ids`]).
+/// Ids past what a `usize` holds are refused.
 ///
 /// [`base_row`]: super::base_row
 pub(crate) fn probed_row_ids(
@@ -66,12 +66,10 @@ pub(crate) fn probed_row_ids(
 ) -> Result<Buffer<RowId>> {
     let len = runs.iter().map(|run| (run.end - run.start) as usize).sum();
     observe!(RidsRead(len));
-    let mut ids = probe_buffer(len);
-    let mut at = 0;
+    let mut ids = Vec::with_capacity(len);
     for run in runs {
         let rows = (run.end - run.start) as usize;
-        probe.read_into(run.start as usize, &mut ids[at..at + rows]);
-        at += rows;
+        probe.extend_into(run.start as usize, rows, &mut ids);
     }
     probed_base_rows(ids)
 }
