@@ -48,9 +48,10 @@ impl VortexRdfStore {
     }
 
     /// [`code_chunks`](Self::code_chunks) of a view of one run
-    /// ([`view_run`](Self::view_run)), `None` for any other: the run read
-    /// `batch_rows` of its rows at a time, only `columns`, as the stream is
-    /// pulled.
+    /// ([`view_run`](Self::view_run)), `None` for any other: the run read a
+    /// block at a time as the stream is pulled, only `columns`, handed out
+    /// in chunks of exactly `batch_rows` rows but the last
+    /// ([`LocatedRun::chunks`]).
     pub(in crate::store) fn view_run_chunks(
         &self,
         columns: &[QuadColumn],

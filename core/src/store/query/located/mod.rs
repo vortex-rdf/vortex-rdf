@@ -292,13 +292,14 @@ impl VortexRdfStore {
 
     /// [`probe_code_chunks`](Self::probe_code_chunks) of a probe a located
     /// run answers ([`probe_run`](Self::probe_run)), `None` for any other:
-    /// the run read `batch_rows` of its rows at a time, each block checked as
-    /// it is read and yielding the window's rows it keeps (a block keeping
-    /// none yields no chunk): a checked run from its start, a run with no
-    /// check from the block holding the window's first row, each row read at
-    /// most once and none past the window's last. The run is located now and
-    /// read as the stream is pulled; the stream holds its position in the run
-    /// and handles to the file's columns, nothing on the store.
+    /// the run walked as [`window_rows`](LocatedRun::window_rows) walks it
+    /// for the probe's window, whatever `batch_rows` is, each row read at
+    /// most once and none past the window's last, and the rows the walk
+    /// keeps handed out in chunks of exactly `batch_rows` rows but the last
+    /// ([`LocatedRun::chunks`]). The run is located now and read as the
+    /// stream is pulled; the stream holds its walk of the run, the rows kept
+    /// and not yet handed out, and handles to the file's columns, nothing on
+    /// the store.
     pub(in crate::store::query) async fn located_chunks(
         &self,
         probe: &Probe,
