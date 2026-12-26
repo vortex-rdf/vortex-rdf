@@ -1759,7 +1759,12 @@ later read, window and count reads it. Until a read runs them,
 `pending_filter` set
 ([interfaces §3](interfaces.md#3-what-a-view-promises-before-it-is-read)).
 
-A probe's keeps ([§15.3](#153-batches)) are kept as these are, but a window
+A probe's keeps ([§15.3](#153-batches)) are kept as these are, but for one
+of a single code on a free `s`, `p` or `o`, which binds its slot instead
+where the probe so bound reads the same rows in the same order (in the reads
+that answer a probe from a run, of a view that selects every row:
+[interfaces.md §4](./interfaces.md#4-narrowing-natively),
+[`keep_bindings`](../core/src/store/query/batch.rs#L460)), and a window
 or a capped count takes only the first `offset + limit` rows of the kept
 match, as it does of a view whose keeps wait. On a by-reference run whose
 match names its pattern, `run_probe`'s keeps on `p`, `o` and `g` wait as a

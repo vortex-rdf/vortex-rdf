@@ -130,3 +130,28 @@ fn a_set_of_consecutive_codes_is_searched_as_the_range_it_fills() {
     let range = Keep::range(3..6);
     assert_eq!(*range.as_searched(), range);
 }
+
+#[test]
+fn one_code_is_the_code_a_keep_admits_alone() {
+    assert_eq!(Keep::set([7]).one_code(), Some(7));
+    assert_eq!(
+        Keep::Set(Buffer::from(vec![7u64, 7, 7])).one_code(),
+        Some(7)
+    );
+    assert_eq!(Keep::range(7..8).one_code(), Some(7));
+    assert_eq!(
+        Keep::range(TermCode::MAX - 1..TermCode::MAX).one_code(),
+        Some(TermCode::MAX - 1)
+    );
+    for keep in [
+        Keep::set([7, 8]),
+        Keep::Set(Buffer::from(vec![8u64, 7])),
+        Keep::set([]),
+        Keep::range(7..9),
+        Keep::range(7..7),
+        Keep::Range(9, 7),
+        Keep::Range(TermCode::MAX, TermCode::MAX),
+    ] {
+        assert_eq!(keep.one_code(), None, "{keep:?}");
+    }
+}
