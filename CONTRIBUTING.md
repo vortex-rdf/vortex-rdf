@@ -58,18 +58,26 @@ rules priced at measured rates. The calibration test times both sides of every
 question the same-path cases ask: each read once under the planner's own picks
 and once under each other pick of every question it asked, one kind of
 question at a time, under each index set, read into memory and off its file,
-in a store of 2,000 products and one of 250,000. Run it in release:
+in a store of 2,000 products and one of 250,000. Run it in release, under the
+allocator settings the [README](README.md) gives for glibc:
 
 ```sh
-cargo test --release -p vortex-rdf-core --lib calibration -- --ignored --nocapture
+GLIBC_TUNABLES=glibc.malloc.trim_threshold=67108864:glibc.malloc.top_pad=16777216:glibc.malloc.mmap_threshold=33554432 \
+  cargo test --release -p vortex-rdf-core --lib calibration -- --ignored --nocapture
 ```
+
+On glibc's defaults, large reads fault their buffers in again and can run
+twice as slow, so times taken under two settings do not compare. The report
+states the setting it ran under.
 
 `VORTEX_CALIBRATION_PRODUCTS` replaces the two sizes with its own, separated by
 commas (`VORTEX_CALIBRATION_PRODUCTS=2000` runs in seconds once built). For
-each size the report gives the time the planner's picks lost against the
-fastest side of each read, in all and by backend; the reads at least 10% slower
+each size the report gives the share of the planner's time that the fastest
+side of each read would have saved, in all and by backend; the reads at least 10% slower
 than a forced side, worst first (regret: the planner's time over the fastest
-side's); and each question's record by backend. Every side's time goes to
+side's); and each question's record by backend. Reads are named by their
+same-path case; the gaps, costs and outcomes a name states hold in that test,
+whose hooks force them, not here. Every side's time goes to
 `vortex-calibration.csv` in the temp directory. The test fails if a forced side
 reads other rows or its pick does not take, or if no read asks one of the
 planner's questions; a regret never fails it.

@@ -43,7 +43,10 @@ other pick of every question it asked, one kind of question at a time; a \
 side's time is its fastest round, after a warm-up read. Regret is \
 natural's time over the fastest side's. Where the sides do the same work, \
 the fastest of them still falls a little below natural's by chance, so \
-the share lost runs slightly high. The build is a test build: the \
+the share lost runs slightly high. Case names are the same-path test's \
+own: the gaps, costs and outcomes they state hold in that test, whose \
+hooks force them, and are not forced here, where every question is priced \
+by the planner's rules. The build is a test build: the \
 `observe!` events and test seams are compiled in, each a thread-local read \
 when nothing records, alike on every side, so the ratios hold while the \
 times run a little above a production build's. Caches are warm, the OS \
@@ -80,6 +83,18 @@ impl Measured {
     /// How much slower the planner's own picks read than the fastest side.
     fn regret(&self) -> f64 {
         regret(self.sides[0].best, self.fastest().best)
+    }
+
+    /// How much slower the planner's own picks read than the fastest side
+    /// that forced `kind`, if that side read faster.
+    fn regret_against(&self, kind: &str) -> f64 {
+        let natural = self.sides[0].best;
+        let forced = self
+            .sides
+            .iter()
+            .filter(|side| side.forced.is_some_and(|(k, _)| k == kind));
+        let fastest = forced.map(|side| side.best).min().unwrap_or(natural);
+        regret(natural, fastest.min(natural))
     }
 }
 
@@ -223,9 +238,10 @@ fn shown(time: Duration) -> String {
     }
 }
 
-/// The share of `fastest` that `natural` took on top of it, in per cent.
+/// The share of `natural`'s time the fastest side would have saved, in
+/// per cent.
 fn lost(natural: Duration, fastest: Duration) -> String {
-    format!("{:.1}%", (regret(natural, fastest) - 1.0) * 100.0)
+    format!("{:.1}%", (1.0 - 1.0 / regret(natural, fastest)) * 100.0)
 }
 
 /// The natural and fastest sides' times summed over `rows`.
@@ -248,7 +264,8 @@ fn totals<'a>(rows: impl IntoIterator<Item = &'a Row>) -> (usize, Duration, Dura
 /// [`LISTED_REGRET`] slower than a forced side, worst first, and each
 /// question's reads by backend; then every failure.
 fn report(rows: &[Row]) -> String {
-    let mut out = format!("# Keep planner calibration\n\n{LIMITS}\n");
+    let allocator = allocator();
+    let mut out = format!("# Keep planner calibration\n\nAllocator: {allocator}\n\n{LIMITS}\n");
     let mut sizes: Vec<usize> = rows.iter().map(|row| row.products).collect();
     sizes.sort();
     sizes.dedup();
@@ -261,8 +278,8 @@ fn report(rows: &[Row]) -> String {
             out,
             "\n## {products} products\n\n{n} reads timed ({untimed} asked no \
              question and were not timed). The planner's picks took {} in all, \
-             the fastest sides {}: {} lost.\n\n\
-             | backend | reads | natural | fastest | lost |\n|---|---|---|---|---|\n",
+             the fastest sides {}: {} of the planner's time lost.\n\n\
+             | backend | reads | natural | fastest | share lost |\n|---|---|---|---|---|\n",
             shown(natural),
             shown(fastest),
             lost(natural, fastest),
@@ -330,21 +347,15 @@ fn report(rows: &[Row]) -> String {
                 if asking.is_empty() {
                     continue;
                 }
-                let won: Vec<f64> = asking
+                let regrets: Vec<f64> = asking
                     .iter()
-                    .filter(|row| {
-                        row.measured
-                            .fastest()
-                            .forced
-                            .is_some_and(|(k, _)| k == kind)
-                    })
-                    .map(|row| row.measured.regret())
+                    .map(|row| row.measured.regret_against(kind))
                     .collect();
-                let faster = won
+                let faster = regrets
                     .iter()
                     .filter(|&&regret| regret >= LISTED_REGRET)
                     .count();
-                let worst = won.iter().copied().fold(1.0_f64, f64::max);
+                let worst = regrets.iter().copied().fold(1.0_f64, f64::max);
                 let _ = writeln!(
                     out,
                     "| {kind} | {backend} | {} | {faster} | {worst:.2} |",
@@ -445,6 +456,33 @@ fn planner_picks_against_both_sides() {
     );
     let unasked = unasked(&rows);
     assert!(unasked.is_empty(), "no read asked {unasked:?}");
+}
+
+/// The settings in `vars` that change how this process allocates
+/// (`GLIBC_TUNABLES`, `LD_PRELOAD` and glibc's `MALLOC_*`), sorted, or
+/// glibc's defaults where none is set.
+fn allocator_from(vars: impl IntoIterator<Item = (String, String)>) -> String {
+    let allocates =
+        |name: &str| matches!(name, "GLIBC_TUNABLES" | "LD_PRELOAD") || name.starts_with("MALLOC_");
+    let mut set: Vec<String> = vars
+        .into_iter()
+        .filter(|(name, _)| allocates(name))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if set.is_empty() {
+        return "glibc's defaults (no GLIBC_TUNABLES, LD_PRELOAD or MALLOC_* set)".to_owned();
+    }
+    set.sort();
+    set.join(", ")
+}
+
+/// The allocator settings this process runs under ([`allocator_from`]).
+fn allocator() -> String {
+    let lossy = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
+        let lossy = |text: std::ffi::OsString| text.to_string_lossy().into_owned();
+        (lossy(name), lossy(value))
+    };
+    allocator_from(std::env::vars_os().map(lossy))
 }
 
 /// `natural` over `fastest`, each counted as at least a nanosecond.
@@ -746,4 +784,84 @@ fn a_read_a_tenth_slower_is_listed() {
             .any(|line| line.contains("close") && line.contains("1.05")),
         "{text}"
     );
+}
+
+/// A read whose sides forced on two kinds both beat natural by a tenth
+/// counts for each kind in the by-question table, with that kind's own
+/// regret, not only for the kind of its fastest side.
+#[test]
+fn a_question_is_charged_for_each_read_it_beats() {
+    let side = |forced: Option<Forced>, asked: &[Forced], micros| Side {
+        forced,
+        asked: asked.iter().copied().collect(),
+        best: Duration::from_micros(micros),
+    };
+    let natural = [("RunLength", Pick::Pass), ("ServedSearch", Pick::Lookup)];
+    let row = Row {
+        products: PRODUCTS,
+        config: "copy",
+        residency: "memory",
+        case: "two culprits",
+        entry: Entry::KeepSize,
+        measured: Measured {
+            sides: vec![
+                side(None, &natural, 150),
+                side(
+                    Some(("ServedSearch", Pick::Pass)),
+                    &[("RunLength", Pick::Pass), ("ServedSearch", Pick::Pass)],
+                    100,
+                ),
+                side(
+                    Some(("RunLength", Pick::Lookup)),
+                    &[("RunLength", Pick::Lookup), ("ServedSearch", Pick::Lookup)],
+                    120,
+                ),
+            ],
+            failures: Vec::new(),
+        },
+    };
+    let text = report(&[row]);
+    assert!(
+        text.contains("| ServedSearch | copy, memory | 1 | 1 | 1.50 |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| RunLength | copy, memory | 1 | 1 | 1.25 |"),
+        "{text}"
+    );
+}
+
+/// The share lost is of the planner's own time: natural 125 µs against a
+/// fastest side of 100 µs lost a fifth, not a quarter.
+#[test]
+fn the_share_lost_is_of_the_planners_time() {
+    let micros = Duration::from_micros;
+    assert_eq!(lost(micros(125), micros(100)), "20.0%");
+    assert_eq!(lost(micros(100), micros(100)), "0.0%");
+    assert_eq!(lost(Duration::ZERO, Duration::ZERO), "0.0%");
+}
+
+/// The report names the allocator settings its times hold for, and says
+/// that the cases' names state no forced cost.
+#[test]
+fn the_report_names_its_allocator_and_what_its_case_names_mean() {
+    let vars = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        let owned = |&(name, value): &(&str, &str)| (name.to_owned(), value.to_owned());
+        pairs.iter().map(owned).collect()
+    };
+    assert_eq!(
+        allocator_from(vars(&[("HOME", "/root")])),
+        "glibc's defaults (no GLIBC_TUNABLES, LD_PRELOAD or MALLOC_* set)"
+    );
+    assert_eq!(
+        allocator_from(vars(&[
+            ("MALLOC_ARENA_MAX", "2"),
+            ("PATH", "/bin"),
+            ("GLIBC_TUNABLES", "glibc.malloc.top_pad=16777216"),
+        ])),
+        "GLIBC_TUNABLES=glibc.malloc.top_pad=16777216, MALLOC_ARENA_MAX=2"
+    );
+    let text = report(&[]);
+    assert!(text.contains("\nAllocator: "), "{text}");
+    assert!(text.contains("are not forced here"), "{text}");
 }
