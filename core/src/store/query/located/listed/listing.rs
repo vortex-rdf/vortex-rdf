@@ -416,24 +416,23 @@ impl Listing {
     /// them: those whose rows pass every check in place and, where a run's
     /// row ids do not ascend, lie in the span.
     async fn listed_runs(&self, runs: &[Range<u64>], listed: u64) -> Result<(Vec<u64>, Vec<u64>)> {
+        let outside = self.span.as_ref().filter(|_| !self.ascending);
+        if self.checked.is_empty() && outside.is_none() {
+            return Ok((read_ids(&self.rid, runs, listed).await?, run_ends(runs)));
+        }
         let mut ids = Vec::with_capacity(listed as usize);
         let mut ends = Vec::with_capacity(runs.len());
-        let outside = self.span.as_ref().filter(|_| !self.ascending);
         for run in runs {
             let rids = self.rid.read(run.clone()).await?;
-            if self.checked.is_empty() && outside.is_none() {
-                ids.extend(rids.iter());
-            } else {
-                let mut kept: Vec<usize> = (0..rids.len()).collect();
-                for (column, code) in &self.checked {
-                    let values = column.read(run.clone()).await?;
-                    kept.retain(|&at| values[at] == *code);
-                }
-                if let Some(span) = outside {
-                    kept.retain(|&at| span.contains(&rids[at]));
-                }
-                ids.extend(kept.into_iter().map(|at| rids[at]));
+            let mut kept: Vec<usize> = (0..rids.len()).collect();
+            for (column, code) in &self.checked {
+                let values = column.read(run.clone()).await?;
+                kept.retain(|&at| values[at] == *code);
             }
+            if let Some(span) = outside {
+                kept.retain(|&at| span.contains(&rids[at]));
+            }
+            ids.extend(kept.into_iter().map(|at| rids[at]));
             if ids.len() as u64 > ends.last().copied().unwrap_or(0) {
                 ends.push(ids.len() as u64);
             }
@@ -447,13 +446,13 @@ impl Listing {
     /// code's run lists its row ids ascending and none of its rows is
     /// checked in place, every row of each run is a row listed, and the
     /// runs are left unread in the index ([`ListedRows::InPlace`]), for a
-    /// count to read them in place and any other read to list them first;
-    /// otherwise read now: where the codes' runs each ascend but come out of
-    /// row-id order, as they come, with where each that the checks in place
-    /// leave rows of ends, which a count, keeping no row, may take unmerged,
-    /// and any other read merges first; runs that ascend in row-id order as
-    /// they come; any others merged as [`listed_ids`](Self::listed_ids)
-    /// merges them.
+    /// count to read them in place where they are long enough on average,
+    /// and any other read to list them first; otherwise read now: where the
+    /// codes' runs each ascend but come out of row-id order, as they come,
+    /// with where each that the checks in place leave rows of ends, which a
+    /// count, keeping no row, may take unmerged, and any other read merges
+    /// first; runs that ascend in row-id order as they come; any others
+    /// merged as [`listed_ids`](Self::listed_ids) merges them.
     ///
     /// [`RunTable::Listed`]: super::super::run::RunTable::Listed
     pub(super) async fn listed_rows(
@@ -463,32 +462,23 @@ impl Listing {
     ) -> Result<ListedRows> {
         observe!(LocatedKeepListed(listed));
         if self.ascending && self.checked.is_empty() {
-            // Each run holds a row, as each run read does that keeps one.
-            debug_assert!(runs.iter().all(|run| !run.is_empty()), "an empty run");
-            let mut end = 0;
-            let ends = runs.iter().map(|run| {
-                end += run.end - run.start;
-                end
-            });
             let rows = ListedRows::InPlace {
                 rid: self.rid.clone(),
-                ends: ends.collect(),
+                ends: run_ends(&runs).into_boxed_slice(),
                 runs: runs.into_boxed_slice(),
             };
             debug_assert_eq!(rows.len(), listed, "the rows the runs list");
             return Ok(rows);
         }
         let (mut ids, ends) = self.listed_runs(&runs, listed).await?;
-        let ends = match self.ascending {
-            true if in_row_order(&ids, &ends) => None,
-            true => Some(ends.into_boxed_slice()),
+        let rows = match self.ascending {
+            true => ListedRows::of_runs(ids, ends.into_boxed_slice()),
             false => {
                 sort_unique_ids(&mut ids);
-                None
+                let ids = Buffer::from(ids);
+                ListedRows::Read { ids, ends: None }
             }
         };
-        let ids = Buffer::from(ids);
-        let rows = ListedRows::Read { ids, ends };
         debug_assert!(rows.ascend(), "a listing's rows out of order");
         Ok(rows)
     }
@@ -527,10 +517,12 @@ pub(in crate::store::query::located) enum ListedRows {
     },
     /// The codes' runs in the index, unread: `runs` of `rid`, each listing
     /// its rows' ids ascending, every one of them a row listed, the runs as
-    /// they come; `ends`, where each ends among the rows listed. A count
-    /// reads them in place, a run at a time, building no list
+    /// they come, in row-id order or not; `ends`, where each ends among the
+    /// rows listed. A count that checks their rows reads them there, a run
+    /// at a time, where they are long enough on average, building no list
     /// ([`at`](Self::at)); any other read lists them first
-    /// ([`read`](Self::read)).
+    /// ([`read`](Self::read)), which tells whether they come in row-id
+    /// order.
     InPlace {
         rid: Column,
         runs: Box<[Range<u64>]>,
@@ -548,7 +540,9 @@ impl ListedRows {
     }
 
     /// Where each of the codes' runs ends among the rows listed, where they
-    /// come as the index lists them; `None` for rows that ascend as one.
+    /// come as the index lists them, each ascending: always for runs left
+    /// in the index, whatever their order; `None` for rows read that ascend
+    /// as one.
     pub(in crate::store::query::located) fn ends(&self) -> Option<&[u64]> {
         match self {
             ListedRows::Read { ends, .. } => ends.as_deref(),
@@ -572,7 +566,8 @@ impl ListedRows {
             }
             ListedRows::InPlace { rid, runs, ends } => {
                 let run = ends.partition_point(|&end| end <= at.start);
-                debug_assert!(at.end <= ends[run], "listed rows read across two runs");
+                // Past its run's end, the index lists rows not listed.
+                assert!(at.end <= ends[run], "listed rows read across two runs");
                 let start = run.checked_sub(1).map_or(0, |before| ends[before]);
                 let from = runs[run].start + (at.start - start);
                 rid.read(from..from + (at.end - at.start)).await
@@ -588,16 +583,19 @@ impl ListedRows {
         let ListedRows::InPlace { rid, runs, ends } = self else {
             return Ok(());
         };
-        let mut ids = Vec::with_capacity(ends.last().copied().unwrap_or(0) as usize);
-        for run in runs.iter() {
-            ids.extend(rid.read(run.clone()).await?.iter());
-        }
-        observe!(LocatedListRead(ids.len() as u64));
-        let ends = (!in_row_order(&ids, ends)).then(|| std::mem::take(ends));
-        let ids = Buffer::from(ids);
-        *self = ListedRows::Read { ids, ends };
+        let ids = read_ids(rid, runs, ends.last().copied().unwrap_or(0)).await?;
+        *self = ListedRows::of_runs(ids, std::mem::take(ends));
         debug_assert!(self.ascend(), "a listing's rows out of order");
         Ok(())
+    }
+
+    /// The codes' runs read into one list, `ids`, one after another, each
+    /// ascending and ending at `ends` among them: one ascending run where
+    /// they come in row-id order ([`in_row_order`]), as they come otherwise.
+    fn of_runs(ids: Vec<u64>, ends: Box<[u64]>) -> Self {
+        let ends = (!in_row_order(&ids, &ends)).then_some(ends);
+        let ids = Buffer::from(ids);
+        ListedRows::Read { ids, ends }
     }
 
     /// The rows, read where left in the index ([`read`](Self::read)),
@@ -633,6 +631,32 @@ impl ListedRows {
             run.is_some_and(|run| run.is_sorted_by(|a, b| a < b))
         }) && start == ids.len()
     }
+}
+
+/// The row ids `runs` of `rid` list, `listed` between them, read into one
+/// list run after run.
+async fn read_ids(rid: &Column, runs: &[Range<u64>], listed: u64) -> Result<Vec<u64>> {
+    let mut ids = Vec::with_capacity(listed as usize);
+    for run in runs {
+        ids.extend(rid.read(run.clone()).await?.iter());
+    }
+    observe!(LocatedListRead(ids.len() as u64));
+    Ok(ids)
+}
+
+/// Where each of `runs` ends among the rows they list, one after another:
+/// each holds a row, as each run a listing reads does
+/// ([`searched_codes`](Listing::searched_codes),
+/// [`found_slice`](Listing::found_slice)).
+fn run_ends(runs: &[Range<u64>]) -> Vec<u64> {
+    debug_assert!(runs.iter().all(|run| !run.is_empty()), "an empty run");
+    let mut end = 0;
+    runs.iter()
+        .map(|run| {
+            end += run.end - run.start;
+            end
+        })
+        .collect()
 }
 
 /// Whether `ids`, runs each ascending that end at `ends`, ascend whole:

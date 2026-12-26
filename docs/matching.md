@@ -2167,7 +2167,7 @@ row-id order: where each code's run ascends (a reference index's, or a
 copy's that ascends in base order) but the runs come out of row-id order,
 the listing leaves them as they come, with where each that the checks in
 place leave rows of ends
-([`listed_rows`](../core/src/store/query/located/listed/listing.rs#L459)).
+([`listed_rows`](../core/src/store/query/located/listed/listing.rs#L458)).
 Where it checks none of their rows in place, it leaves them unread in the
 index, every row of each run a row listed, and reads them into one list
 only for a read that needs it. A count with nothing left to check counts
@@ -2175,16 +2175,21 @@ them unread and unsorted, however short. One that checks rows walks them
 as they come, no block past a run's end, where they hold 64 rows or more on
 average, or 128 where their rows lie under 64 rows of span apart, close
 enough for the merge to set them as a bitmap's bits
-([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L249)),
+([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L247)),
 and merges shorter ones first: a block costs about what comparing 60 rows
 in the merge does (on file 0.2 µs against 3.5 ns a row), and a bitmap
-costs less a row. Runs left in the index that hold 128 rows or more on
-average are walked in place, each block's row ids read from the index as a
-probe of that one code reads them, and no list is built; shorter ones are
-read into one list first, which tells how close their rows lie. A window
-or stream of the run, a count with a limit too, lists and merges them
-first, and runs that ascend in row-id order as they come are taken as one
-ascending run, unsorted, whatever their length.
+costs less a row. Runs left in the index that hold 512 rows or more on
+average are walked in place, a run at a time whatever their order, each
+block's row ids read from the index as a probe of that one code reads
+them, and no list is built; shorter ones are read into one list first,
+which tells whether they come in row-id order and how close their rows
+lie. In memory, with glibc tuned as the Python bindings tune it, runs in
+row-id order of 256 rows took 1.15 times as long to walk a run at a time
+as to read and walk as one, and of 512 rows 0.96 times
+([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L411)).
+A window or stream of the run, a count with a limit too, lists and merges
+them first, and runs read that ascend in row-id order as they come are
+taken as one ascending run, unsorted, whatever their length.
 
 ## 16. Source map
 

@@ -3,8 +3,10 @@
 //! time where each is long enough for how close its rows lie and they come
 //! out of row-id order, merged first where they are short, on average over
 //! the runs its checks in place leave rows of, and walked as one where
-//! they come in order. Runs the listing checks nothing in place, counted
-//! unread or walked, are read in place: no list of their row ids is built.
+//! they come in order. Runs the listing checks nothing in place are read
+//! in place, building no list of their row ids, where counted unread or
+//! where they hold 512 rows or more on average, walked a run at a time
+//! whatever their order; shorter ones are read into one list first.
 
 use super::*;
 
@@ -115,13 +117,14 @@ async fn counted_listing(
 /// A count keeps no row, so where a listing's codes' runs each ascend and
 /// come out of row-id order, it counts them unmerged, none of their row
 /// ids sorted: a run that checks a slot by id walks them a run at a time,
-/// a block each, where they are long enough (here 200 rows each), and one
-/// that checks none counts them unread. Either way it reads them in place,
-/// building no list of their row ids. A read of the rows lists and merges
-/// them first, once: its rows, windows and chunks are the unkept probe's
-/// rows the keep admits, in their order. Over `o` of `index:ref-p`'s run of
-/// `p1`, `p` checked by id, and of `s000`'s run, listed from `index:ref-o`
-/// and from `index:ospg`.
+/// a block each, where they are long enough (here 200 and 512 rows each),
+/// and one that checks none counts them unread, reading none. Runs of 512
+/// rows or more on average are walked in place, building no list of their
+/// row ids; shorter ones are read into one first. A read of the rows lists
+/// and merges them first, once: its rows, windows and chunks are the
+/// unkept probe's rows the keep admits, in their order. Over `o` of
+/// `index:ref-p`'s run of `p1`, `p` checked by id, and of `s000`'s run,
+/// listed from `index:ref-o` and from `index:ospg`.
 #[tokio::test]
 async fn a_count_walks_a_listings_runs_unmerged() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -130,33 +133,39 @@ async fn a_count_walks_a_listings_runs_unmerged() {
         return;
     }
     let _costs = ForcedListingTestRows::set((0, 0));
-    let quads = interleaved_quads(100);
-    for index in [IndexType::SecondaryByReference, IndexType::SecondaryByCopy] {
-        let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![index]).await;
-        for (residency, store) in &stores {
-            let objects = object_set(store, ["o0", "o2", "o4"]).await;
-            let s000 = code_of(store, "<http://example.org/s000>").await;
-            let p1 = code_of(store, "<http://example.org/p1>").await;
-            // `s000`'s run, its rows all listed; `p1`'s, each code's 200
-            // rows listed and walked, half of them `p1`'s.
-            let mut cases = vec![(CodePattern::new(Some(s000), None, None, None), vec![])];
-            if index == IndexType::SecondaryByReference {
-                cases.push((CodePattern::new(None, Some(p1), None, None), vec![200; 3]));
-            }
-            for (pattern, walked) in cases {
-                let what = format!("{index:?}, {residency}, {pattern:?}");
-                let probe = Probe::from(pattern);
-                let kept = probe.clone().keep(QuadColumn::O, objects.clone());
-                let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
-                let [listed, blocks, sorted, lists] =
-                    counted_listing(store, &kept, want.len(), &what).await;
-                assert_eq!(listed.len(), 1, "{what}: listed once");
-                assert_eq!(blocks, walked, "{what}: the count's blocks");
-                assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
-                assert_eq!(lists, Vec::<u64>::new(), "{what}: no list read");
-                let first = assert_kept_reads(store, &kept, &want, &what).await;
-                assert_eq!(lists_read(&first), listed, "{what}: the rows read once");
-                assert_eq!(sorted_rows(&first), listed, "{what}: the rows merged once");
+    for rows in [100, 256] {
+        let quads = interleaved_quads(rows);
+        for index in [IndexType::SecondaryByReference, IndexType::SecondaryByCopy] {
+            let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, vec![index]).await;
+            for (residency, store) in &stores {
+                let objects = object_set(store, ["o0", "o2", "o4"]).await;
+                let s000 = code_of(store, "<http://example.org/s000>").await;
+                let p1 = code_of(store, "<http://example.org/p1>").await;
+                // `s000`'s run, its rows all listed, none read; `p1`'s, each
+                // code's `2 * rows` rows listed and walked, half of them
+                // `p1`'s, read in place where they are 512 or more.
+                let s000_run = CodePattern::new(Some(s000), None, None, None);
+                let mut cases = vec![(s000_run, vec![], false)];
+                if index == IndexType::SecondaryByReference {
+                    let p1_run = CodePattern::new(None, Some(p1), None, None);
+                    cases.push((p1_run, vec![2 * rows as u64; 3], 2 * rows < 512));
+                }
+                for (pattern, walked, read) in cases {
+                    let what = format!("{index:?}, {residency}, {rows} rows, {pattern:?}");
+                    let probe = Probe::from(pattern);
+                    let kept = probe.clone().keep(QuadColumn::O, objects.clone());
+                    let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
+                    let [listed, blocks, sorted, lists] =
+                        counted_listing(store, &kept, want.len(), &what).await;
+                    assert_eq!(listed.len(), 1, "{what}: listed once");
+                    assert_eq!(blocks, walked, "{what}: the count's blocks");
+                    assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+                    let want_lists = if read { listed.clone() } else { vec![] };
+                    assert_eq!(lists, want_lists, "{what}: the lists read");
+                    let first = assert_kept_reads(store, &kept, &want, &what).await;
+                    assert_eq!(lists_read(&first), listed, "{what}: the rows read once");
+                    assert_eq!(sorted_rows(&first), listed, "{what}: the rows merged once");
+                }
             }
         }
     }
@@ -209,9 +218,9 @@ async fn a_count_reading_no_row_merges_none() {
 /// objects' runs of close rows, 126 rows each, are merged and read as one
 /// block, and of 128 rows each read as a block of its own, none of them
 /// sorted; of rows spread wider, so are runs of 62 and of 64 rows. Runs
-/// 128 rows long or more on average walk however close their rows lie, so
-/// they are walked in place, no list of their row ids read; shorter ones
-/// are read into one first, to merge, or to tell how close their rows lie.
+/// under 512 rows on average, as all of these, are read into one list
+/// first, to merge, or to tell how close their rows lie and whether they
+/// come in row-id order.
 #[tokio::test]
 async fn a_count_merges_runs_too_short_to_walk() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -246,9 +255,7 @@ async fn a_count_merges_runs_too_short_to_walk() {
                 assert_eq!(blocks, vec![2 * rows as u64; 3], "{what}: a block a run");
                 assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
             }
-            let in_place = 2 * rows >= 128;
-            let want_lists = if in_place { vec![] } else { listed.clone() };
-            assert_eq!(lists, want_lists, "{what}: the lists read");
+            assert_eq!(lists, listed, "{what}: read into one list");
         }
     }
 }
@@ -329,10 +336,47 @@ async fn a_count_weighs_only_the_runs_its_checks_leave() {
     }
 }
 
-/// A listing whose codes' runs come in row-id order (each object held by
-/// the subjects after the one before's) is one ascending run: a count of
-/// runs too short on average to walk in place reads them into one list,
-/// and walks it as one block, none of it sorted.
+/// Three kept objects, `o0`, `o2` and `o4`, held under `p1` by `rows`
+/// subjects each, every object by the subjects after the one before's, so
+/// their runs come in row-id order; `o1` and `o3`, which `s9999` holds,
+/// sort between them, so the three are no range.
+fn ordered_quads(rows: usize) -> Vec<Quad> {
+    let quad = |s: &str, p: &str, o: &str| {
+        let at = |name: &str| format!("http://example.org/{name}");
+        make_quad(&at(s), &at(p), o, GraphName::DefaultGraph)
+    };
+    let mut quads: Vec<Quad> = (0..3 * rows)
+        .map(|i| quad(&format!("s{i:04}"), "p1", &format!("o{}", i / rows * 2)))
+        .collect();
+    quads.extend(["o1", "o3"].map(|object| quad("s9999", "p9", object)));
+    quads
+}
+
+/// The listing, blocks, sorted rows and lists of a count of `ordered_quads`
+/// kept to its three objects, by reference, in each residency.
+async fn counted_in_order(rows: usize) -> Vec<(String, [Vec<u64>; 4])> {
+    let quads = ordered_quads(rows);
+    let indexes = vec![IndexType::SecondaryByReference];
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
+    let mut counted = Vec::new();
+    for (residency, store) in &stores {
+        let objects = object_set(store, ["o0", "o2", "o4"]).await;
+        let p1 = code_of(store, "<http://example.org/p1>").await;
+        let probe = Probe::from(CodePattern::new(None, Some(p1), None, None));
+        let kept = probe.clone().keep(QuadColumn::O, objects);
+        let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
+        let what = format!("runs of {rows} rows, {residency}");
+        let found = counted_listing(store, &kept, want.len(), &what).await;
+        counted.push((what, found));
+    }
+    counted
+}
+
+/// A listing whose codes' runs come in row-id order is one ascending run:
+/// a count of runs averaging fewer than 512 rows reads them into one list,
+/// which tells, and walks it as one block, none of it sorted, runs of 100
+/// rows as runs of 511, which out of row-id order would be walked a run at
+/// a time.
 #[tokio::test]
 async fn a_count_walks_runs_in_row_order_as_one() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -341,28 +385,32 @@ async fn a_count_walks_runs_in_row_order_as_one() {
         return;
     }
     let _costs = ForcedListingTestRows::set((0, 0));
-    let quad = |s: &str, p: &str, o: &str| {
-        let at = |name: &str| format!("http://example.org/{name}");
-        make_quad(&at(s), &at(p), o, GraphName::DefaultGraph)
-    };
-    let mut quads: Vec<Quad> = (0..300)
-        .map(|i| quad(&format!("s{i:03}"), "p1", &format!("o{}", i / 100 * 2)))
-        .collect();
-    quads.extend(["o1", "o3"].map(|object| quad("s999", "p9", object)));
-    let indexes = vec![IndexType::SecondaryByReference];
-    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, indexes).await;
-    for (residency, store) in &stores {
-        let objects = object_set(store, ["o0", "o2", "o4"]).await;
-        let p1 = code_of(store, "<http://example.org/p1>").await;
-        let probe = Probe::from(CodePattern::new(None, Some(p1), None, None));
-        let kept = probe.clone().keep(QuadColumn::O, objects);
-        let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
-        let what = residency.to_string();
-        let [listed, blocks, sorted, lists] =
-            counted_listing(store, &kept, want.len(), &what).await;
-        assert_eq!(listed, vec![300], "{what}: listed");
-        assert_eq!(blocks, listed, "{what}: the count's one block");
+    for rows in [100, 511] {
+        for (what, [listed, blocks, sorted, lists]) in counted_in_order(rows).await {
+            assert_eq!(listed, vec![3 * rows as u64], "{what}: listed");
+            assert_eq!(blocks, listed, "{what}: the count's one block");
+            assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+            assert_eq!(lists, listed, "{what}: read as one list");
+        }
+    }
+}
+
+/// Runs of 512 rows or more on average are walked in place, a run at a
+/// time, in row-id order or not: a block a run read in place costs a count
+/// less than reading their list to tell their order and walking it as one.
+/// Over three objects' runs of 512 rows in row-id order.
+#[tokio::test]
+async fn a_count_walks_long_runs_in_place_whatever_their_order() {
+    use crate::store::test_hooks::ForcedListingTestRows;
+
+    if !locate_enabled() {
+        return;
+    }
+    let _costs = ForcedListingTestRows::set((0, 0));
+    for (what, [listed, blocks, sorted, lists]) in counted_in_order(512).await {
+        assert_eq!(listed, vec![1_536], "{what}: listed");
+        assert_eq!(blocks, vec![512; 3], "{what}: a block a run");
         assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
-        assert_eq!(lists, listed, "{what}: read as one list");
+        assert_eq!(lists, Vec::<u64>::new(), "{what}: no list read");
     }
 }
