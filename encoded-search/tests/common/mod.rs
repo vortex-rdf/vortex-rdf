@@ -226,7 +226,12 @@ pub fn data_node(root: &LayoutRef, field: &str) -> LayoutRef {
 
 /// A probe's bulk reads against `data`: the whole array, windows of widths
 /// that end inside, at and past a 1024-value block, from a spread of starts,
-/// and index lists of runs and gaps, of a stride of two, and of repeats.
+/// and index lists of runs and gaps, of a stride of two, and of repeats. Each
+/// read into a buffer is appended too ([`SortedProbe::extend_into`],
+/// [`SortedProbe::extend_runs`]), after a value the buffer held.
+///
+/// [`SortedProbe::extend_into`]: vortex_rdf_encoded_search::SortedProbe::extend_into
+/// [`SortedProbe::extend_runs`]: vortex_rdf_encoded_search::SortedProbe::extend_runs
 pub fn assert_bulk_reads<T: Copy + Into<u64>>(
     probe: &vortex_rdf_encoded_search::SortedProbe,
     data: &[T],
@@ -239,6 +244,9 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
         (0..data.len()).map(at).collect::<Vec<_>>(),
         "read_into the whole array"
     );
+    assert_appended(&whole, "extend_into the whole array", |out| {
+        probe.extend_into(0, data.len(), out);
+    });
     // Widths on both sides of each bit-packed read's limits: six values read
     // one by one, the chunk-unpack crossover (16, 32, 96 and 128 values for
     // 1-, 2-, 4- and 8-byte words) and a whole chunk, from starts strided
@@ -270,6 +278,9 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
             probe.read_into(start, &mut out);
             let want: Vec<u64> = (start..start + width).map(at).collect();
             assert_eq!(out, want, "read_into({start}..+{width})");
+            assert_appended(&want, &format!("extend_into({start}..+{width})"), |out| {
+                probe.extend_into(start, width, out);
+            });
             for &needle in &needles {
                 assert_eq_search(probe, &at, start, width, needle);
             }
@@ -323,8 +334,21 @@ pub fn assert_bulk_reads<T: Copy + Into<u64>>(
         let mut out = vec![0; want.len()];
         let planned = vortex_rdf_encoded_search::RunReads::new(runs.iter().cloned());
         probe.read_runs(&planned, &mut out);
-        assert_eq!(out, want, "read_runs {:?}..", &runs[..runs.len().min(4)]);
+        let shown = &runs[..runs.len().min(4)];
+        assert_eq!(out, want, "read_runs {shown:?}..");
+        assert_appended(&want, &format!("extend_runs {shown:?}.."), |out| {
+            probe.extend_runs(&planned, out);
+        });
     }
+}
+
+/// What `append` adds to a buffer that held one value: `want`, after that
+/// value, untouched.
+fn assert_appended(want: &[u64], read: &str, append: impl FnOnce(&mut Vec<u64>)) {
+    let mut out = vec![u64::MAX - 1];
+    append(&mut out);
+    assert_eq!(out[0], u64::MAX - 1, "{read}: the value held before");
+    assert_eq!(out[1..], want[..], "{read}");
 }
 
 /// `bounds_in` over the ascending `window` read from `start` against its own

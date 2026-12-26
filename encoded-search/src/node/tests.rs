@@ -131,15 +131,12 @@ fn a_patch_merge_reads_each_patched_position_once() {
     );
 }
 
-/// A range appended to a buffer ([`Node::extend_into`]) holds what a read
-/// into a zeroed buffer holds, after what the buffer held: for plain words
-/// of each width, a constant, a frame of reference, a window, bit-packed
-/// values with patches, one by one and across chunks, and the kinds read
-/// into a zeroed tail (a run-end column, chunks).
 /// The kinds `extend_into` appends as it reads, none zeroed first: plain
-/// words, constants, sequences and bit-packed values, and frames of
-/// reference and windows over one of those. Any other kind reads into a
-/// zeroed tail, as does a frame or window over one.
+/// words, constants, sequences, bit-packed values and run ends, frames of
+/// reference and windows over one of those, and dictionaries whose codes
+/// append so. A sparse column reads into a zeroed tail, as does a window or
+/// a dictionary over one. Chunks answer no without asking each chunk, even
+/// where every chunk appends.
 #[test]
 fn extends_unzeroed_names_the_kinds_that_append_as_they_read() {
     let words = [1u32, 2, 3, 4];
@@ -149,6 +146,16 @@ fn extends_unzeroed_names_the_kinds_that_append_as_they_read() {
             Node::Primitive(Words::U8(&[0, 1, 0, 2])),
             plain(),
         ))
+    };
+    // Codes 0, 2, 0, 0: the fill, patched at row 1.
+    let sparse = || Node::Sparse {
+        fill: 0,
+        patches: PatchProbe::new(
+            Node::Primitive(Words::U32(&[1])),
+            Node::Primitive(Words::U32(&[2])),
+            0,
+        ),
+        len: 4,
     };
     let values: Vec<u32> = (0..1_024).collect();
     let mut packed_words = Vec::new();
@@ -162,6 +169,10 @@ fn extends_unzeroed_names_the_kinds_that_append_as_they_read() {
         ("a constant", Node::Constant { value: 9, len: 4 }),
         ("a sequence", seq(4, 4, 10)),
         ("bit-packed values", packed),
+        (
+            "run ends",
+            Node::RunEnd(RunEndNode::new(plain(), plain(), 0, 4)),
+        ),
         (
             "a frame over plain words",
             Node::FoR {
@@ -180,11 +191,6 @@ fn extends_unzeroed_names_the_kinds_that_append_as_they_read() {
                 len: 2,
             },
         ),
-    ];
-    for (kind, node) in &unzeroed {
-        assert!(node.extends_unzeroed(), "{kind} append as they read");
-    }
-    let zeroed = [
         ("a dictionary", dict()),
         (
             "a frame over a dictionary",
@@ -201,35 +207,47 @@ fn extends_unzeroed_names_the_kinds_that_append_as_they_read() {
                 len: 2,
             },
         ),
+    ];
+    for (kind, node) in &unzeroed {
+        assert!(node.extends_unzeroed(), "{kind} append as they read");
+    }
+    let zeroed = [
+        ("a sparse column", sparse()),
         (
-            "run ends",
-            Node::RunEnd(RunEndNode::new(plain(), plain(), 0, 4)),
-        ),
-        (
-            "a sparse column",
-            Node::Sparse {
-                fill: 9,
-                patches: PatchProbe::new(
-                    Node::Primitive(Words::U32(&[1])),
-                    Node::Primitive(Words::U32(&[5])),
-                    0,
-                ),
-                len: 4,
+            "a window over a sparse column",
+            Node::Slice {
+                child: Box::new(sparse()),
+                start: 1,
+                len: 2,
             },
         ),
         (
-            "chunks",
-            Node::Chunked {
-                chunks: vec![Chunk::new(0, plain())],
-                len: 4,
-            },
+            "a dictionary over sparse codes",
+            Node::Dict(DictNode::new(sparse(), plain())),
         ),
     ];
     for (kind, node) in &zeroed {
         assert!(!node.extends_unzeroed(), "{kind} read into a zeroed tail");
     }
+    let chunks = Node::Chunked {
+        chunks: vec![Chunk::new(0, plain()), Chunk::new(4, dict())],
+        len: 8,
+    };
+    assert!(
+        !chunks.extends_unzeroed(),
+        "chunks of plain words and a dictionary answer no"
+    );
 }
 
+/// A range appended to a buffer ([`Node::extend_into`]) holds what a read
+/// into a zeroed buffer holds, after what the buffer held: for plain words
+/// of each width, a constant, a frame of reference, a window, bit-packed
+/// values with patches, one by one and across chunks, run ends from inside
+/// a run, a dictionary over run-end codes over bit-packed values, as an
+/// object column holds them, a dictionary over chunked codes, as a column
+/// read into memory from a file's chunks holds them, and chunks of several
+/// kinds, within one and across their boundaries; and nothing, for a range
+/// of no rows.
 #[test]
 fn extend_into_appends_what_read_into_reads() {
     let check = |node: &Node<'_>, start: usize, len: usize| {
@@ -282,16 +300,87 @@ fn extend_into_appends_what_read_into_reads() {
         check(&packed, start, len);
     }
 
-    check(
-        &Node::RunEnd(RunEndNode::new(
-            Node::Primitive(Words::U32(&[3, 7, 10])),
-            Node::Primitive(Words::U32(&[10, 20, 30])),
-            1,
-            9,
+    // Runs of rows 0..2, 2..6 and 6..9 under offset 1.
+    let run_ends = Node::RunEnd(RunEndNode::new(
+        Node::Primitive(Words::U32(&[3, 7, 10])),
+        Node::Primitive(Words::U32(&[10, 20, 30])),
+        1,
+        9,
+    ));
+    for (start, len) in [(2, 6), (0, 9), (3, 1), (5, 4), (4, 0)] {
+        check(&run_ends, start, len);
+    }
+
+    // Codes 7, 107, 207 and 307 over rows 0..2, 2..5, 5..9 and 9..12, into
+    // 1,024 bit-packed values.
+    let dict_values: Vec<u32> = (0..1_024).map(|i| i * 5).collect();
+    let mut dict_words = Vec::new();
+    crate::bitpacked::packed_16(&dict_values, &mut dict_words);
+    let run_coded = Node::Dict(DictNode::new(
+        Node::RunEnd(RunEndNode::new(
+            Node::Primitive(Words::U32(&[2, 5, 9, 12])),
+            seq(7, 100, 4),
+            0,
+            12,
         )),
-        2,
-        6,
-    );
+        Node::BitPacked(
+            crate::bitpacked::PackedNode::new(Words::U32(&dict_words), 16, 0, 1_024, None)
+                .expect("16-bit words"),
+        ),
+    ));
+    for (start, len) in [(0, 12), (3, 1), (4, 6), (11, 1), (6, 0)] {
+        check(&run_coded, start, len);
+    }
+
+    // A frame over plain words, a dictionary, bit-packed values and a
+    // constant, at rows 0, 4, 7 and 1,031.
+    let mut chunk_words = Vec::new();
+    crate::bitpacked::packed_16(&dict_values, &mut chunk_words);
+    let mixed = Node::Chunked {
+        chunks: vec![
+            Chunk::new(
+                0,
+                Node::FoR {
+                    reference: 100,
+                    child: Box::new(Node::Primitive(Words::U32(&[1, 2, 3, 4]))),
+                },
+            ),
+            Chunk::new(
+                4,
+                Node::Dict(DictNode::new(
+                    Node::Primitive(Words::U8(&[1, 0, 1])),
+                    Node::Primitive(Words::U32(&[50, 60])),
+                )),
+            ),
+            Chunk::new(
+                7,
+                Node::BitPacked(
+                    crate::bitpacked::PackedNode::new(Words::U32(&chunk_words), 16, 0, 1_024, None)
+                        .expect("16-bit words"),
+                ),
+            ),
+            Chunk::new(1_031, Node::Constant { value: 9, len: 3 }),
+        ],
+        len: 1_034,
+    };
+    for (start, len) in [(0, 1_034), (2, 4), (4, 3), (5, 1_000), (1_030, 4), (3, 0)] {
+        check(&mixed, start, len);
+    }
+
+    // Codes 2, 0, 1 and 1, 2 in two chunks, into 50, 60 and 70.
+    let chunk_coded = Node::Dict(DictNode::new(
+        Node::Chunked {
+            chunks: vec![
+                Chunk::new(0, Node::Primitive(Words::U8(&[2, 0, 1]))),
+                Chunk::new(3, Node::Primitive(Words::U8(&[1, 2]))),
+            ],
+            len: 5,
+        },
+        Node::Primitive(Words::U32(&[50, 60, 70])),
+    ));
+    for (start, len) in [(0, 5), (1, 3), (3, 2), (2, 0)] {
+        check(&chunk_coded, start, len);
+    }
     check(
         &Node::Chunked {
             chunks: vec![
@@ -416,12 +505,12 @@ fn extend_into_writes_a_zero_width_packed_nodes_patches() {
     }
 }
 
-/// A dictionary and a sparse column, which read into a zeroed tail, append
-/// their own values after what the buffer held and touch nothing before:
-/// the codes resolved through the values, the fill with the patches over
-/// it, alone and under a frame or a window.
+/// A dictionary and a sparse column append their own values after what the
+/// buffer held and touch nothing before: the codes resolved through the
+/// values, the fill with the patches over it, alone and under a frame or a
+/// window.
 #[test]
-fn extend_into_reads_dictionaries_and_sparse_columns_into_a_zeroed_tail() {
+fn extend_into_appends_dictionaries_and_sparse_columns_after_what_the_buffer_held() {
     let dict = || {
         Node::Dict(DictNode::new(
             Node::Primitive(Words::U8(&[0, 1, 0, 2, 2, 1])),
@@ -460,7 +549,6 @@ fn extend_into_reads_dictionaries_and_sparse_columns_into_a_zeroed_tail() {
         ),
     ];
     for (kind, node, values) in &cases {
-        assert!(!node.extends_unzeroed(), "{kind} reads into a zeroed tail");
         let n = values.len();
         for (start, len) in [(0, n), (1, n - 2), (n - 1, 1), (2, 0)] {
             let mut out = vec![7u64, 8];

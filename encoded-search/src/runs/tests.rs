@@ -94,5 +94,39 @@ fn runs_of_the_fewest_rows_read_whole_and_short_ones_listed() {
         probe.read_runs(&plan, &mut out);
         let want: Vec<u64> = rows.iter().map(|&row| values[row]).collect();
         assert_eq!(out, want, "{case}: the values read");
+        let mut appended = vec![7];
+        probe.extend_runs(&plan, &mut appended);
+        assert_eq!(appended[0], 7, "{case}: the value held before");
+        assert_eq!(appended[1..], want[..], "{case}: the values appended");
     }
+}
+
+/// A probe of `len` plain values, `3 * row + 1` at each row.
+fn plain_values(len: u64) -> Vec<u64> {
+    (0..len).map(|row| row * 3 + 1).collect()
+}
+
+/// An append of a range past the probe's last row panics, as a read into
+/// a buffer of that many values does, before it appends anything.
+#[test]
+#[should_panic(expected = "3 values from 8 out of bounds")]
+fn an_append_past_the_last_row_panics() {
+    let values = plain_values(10);
+    let probe = SortedProbe {
+        root: Node::Primitive(Words::U64(&values)),
+    };
+    probe.extend_into(8, 3, &mut Vec::new());
+}
+
+/// An append of runs reaching past the probe's last row panics: here a
+/// stretch of short runs, read at its rows.
+#[test]
+#[should_panic(expected = "index 200 out of bounds")]
+fn an_append_of_runs_past_the_last_row_panics() {
+    let values = plain_values(200);
+    let probe = SortedProbe {
+        root: Node::Primitive(Words::U64(&values)),
+    };
+    let plan = RunReads::new([0..WHOLE_RUN_MIN_ROWS, 150..201]);
+    probe.extend_runs(&plan, &mut Vec::new());
 }

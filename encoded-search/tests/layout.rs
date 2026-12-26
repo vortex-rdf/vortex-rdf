@@ -321,6 +321,12 @@ async fn column_chunks_match_canonical() {
         let mut run = vec![0; 20];
         inside.read_into(b - 20, &mut run);
         assert_eq!(run, (b - 20..b).map(value).collect::<Vec<_>>(), "leaf run");
+        let mut appended = vec![u64::MAX];
+        inside.extend_into(b - 20, 20, &mut appended);
+        assert_eq!(appended[0], u64::MAX, "the value held before");
+        assert_eq!(appended[1..], run[..], "leaf run appended");
+        let past = std::panic::catch_unwind(|| inside.extend_into(b - 19, 20, &mut Vec::new()));
+        assert!(past.is_err(), "an append past the window panics");
         let scattered = [b - 20, b - 19, b - 9, b - 7, b - 7, b - 6, b - 5, b - 1];
         let mut out = vec![0; scattered.len()];
         inside.values_at(&scattered, &mut out);

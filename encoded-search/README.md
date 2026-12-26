@@ -138,7 +138,11 @@ rest grouped by the chunk of values they fall in), and
 column read at them: each of at least `WHOLE_RUN_MIN_ROWS` rows read whole, and
 each stretch of shorter ones between them at their rows, listed once, in one
 `read_at`, which unpacks a chunk once for every range of the stretch inside
-it), are exact regardless of order.
+it), are exact regardless of order. So are `extend_into` and `extend_runs`,
+which append what `read_into` and `read_runs` read to a vector, with no buffer
+filled first for the read to write over (values append as they are read,
+except under a frame of reference a chunk, deltas, sparse or run-length values,
+which read into a zeroed tail), and a layout leaf's `LeafRows::extend_into`.
 
 Searches over ascending codes in a run-end node's values, and a `bounds_in`
 window's lower bound, interpolate: once a probe has landed on each side of the
