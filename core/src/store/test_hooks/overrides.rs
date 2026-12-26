@@ -9,6 +9,7 @@ use std::thread::LocalKey;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::store::builders::runs::RankWidth;
+use crate::store::query::planner::Pick;
 use crate::store::{RowId, TermCode};
 
 /// A thread's override of a value production code reads, live while the
@@ -235,6 +236,13 @@ override_hook! {
     /// `VIEW_LISTED_CODE_ROWS` and `VIEW_LISTED_ROW_ROWS`: `(0, 0)` lists
     /// wherever a listing answers.
     VIEW_LISTING_ROWS: (u64, u64), forced_view_listing_rows, ForcedViewListingRows;
+
+    /// While alive, this thread's planner answers every question of the
+    /// named kind (its [`Question::kind`]) with the pick, whatever its rule
+    /// says, so a test can take either side of the choice.
+    ///
+    /// [`Question::kind`]: crate::store::query::planner::Question::kind
+    PICK: (&'static str, Pick), forced_pick, ForcedPick;
 }
 
 thread_local! {

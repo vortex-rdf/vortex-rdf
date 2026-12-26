@@ -7,6 +7,8 @@ use std::ops::Range;
 use super::{
     Declined, Pick, Question, RunLookup, decide, locates_over_any_view, moves_to_some_base,
 };
+use crate::observe::Recorder;
+use crate::store::test_hooks::ForcedPick;
 
 /// A search takes up to 64 codes plus one per 128 rows of the view, as
 /// does a location its subjects.
@@ -965,4 +967,31 @@ mod today {
             }
         }
     }
+}
+
+/// A forced pick answers every question of its kind, and only of its kind,
+/// while its guard lives, and the recorder sees the pick taken.
+#[test]
+fn a_forced_pick_answers_its_kind_alone() {
+    let run = || {
+        decide(Question::RunLength {
+            rows: 10,
+            gap_rows: 5,
+        })
+    };
+    let locate = || {
+        decide(Question::ServedLocate {
+            subjects: 1,
+            rows: 1 << 20,
+        })
+    };
+    assert_eq!(run(), Pick::Lookup);
+    {
+        let _forced = ForcedPick::set(("RunLength", Pick::Pass));
+        let rec = Recorder::start();
+        assert_eq!(run(), Pick::Pass);
+        assert_eq!(locate(), Pick::Lookup);
+        assert!(rec.planned().contains(&("RunLength", Pick::Pass)));
+    }
+    assert_eq!(run(), Pick::Lookup);
 }

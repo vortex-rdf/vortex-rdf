@@ -348,6 +348,11 @@ pub(crate) fn decide(question: Question) -> Pick {
         } => view_listing_pays(codes, searched, listed, rows, served),
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
+    #[cfg(test)]
+    let pick = match crate::store::test_hooks::forced_pick() {
+        Some((kind, forced)) if kind == question.kind() => forced,
+        _ => pick,
+    };
     observe!(Planned { question, pick });
     pick
 }
