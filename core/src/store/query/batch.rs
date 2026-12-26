@@ -18,12 +18,13 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use vortex_buffer::Buffer;
 
 use crate::error::Result;
+use crate::store::indexes::IndexType;
 use crate::store::layouts::Prepared;
 use crate::store::query::keep::in_column_order;
 use crate::store::read::chunks::check_batch;
 use crate::store::read::ending_at_error;
-use crate::store::schema::{QuadColumn, TermCode};
-use crate::{CodeChunkStream, CodePattern, DictReader, SharedQuad, ViewStatistics};
+use crate::store::schema::{QuadColumn, Slot, TermCode};
+use crate::{CodeChunkStream, CodePattern, DictReader, Keep, SharedQuad, ViewStatistics};
 
 use crate::store::IdsNeed;
 use crate::store::VortexRdfStore;
@@ -367,14 +368,16 @@ impl VortexRdfStore {
     /// has every term looked up as its code by the general match's own
     /// prelude
     /// ([`prepare_pattern`](crate::store::layouts::ResolvedLayout::prepare_pattern)),
-    /// its keeps and window kept, so the located run of its pattern can
-    /// answer it, and the general match, where none does, takes the codes
-    /// without looking the terms up again; `None` when the dictionary lacks
-    /// a term, so no row matches. Any other probe comes back as it is, and
-    /// its match looks its terms up itself: one of codes alone, or one on a
-    /// view no run reads ([`coded_as_given`](Self::coded_as_given)). On a
-    /// pending view, so, a probe that binds the view's role to the same term
-    /// is one match of both patterns, as the pending pattern spells it.
+    /// its window kept and its keeps kept or, where one admits one code
+    /// alone, bound ([`keep_bindings`](Self::keep_bindings)), so the located
+    /// run of its pattern can answer it, and the general match, where none
+    /// does, takes the codes without looking the terms up again; `None` when
+    /// the dictionary lacks a term, so no row matches. Any other probe comes
+    /// back as [`coded_as_given`](Self::coded_as_given) takes it: one of
+    /// codes alone, its keeps of one code bound, or one on a view no run
+    /// reads, whose match looks its terms up itself. On a pending view, so,
+    /// a probe that binds the view's role to the same term is one match of
+    /// both patterns, as the pending pattern spells it.
     async fn coded<'p>(&self, probe: &'p Probe) -> Result<Option<Coded<'p>>> {
         if let Some(given) = self.coded_as_given(probe) {
             return Ok(Some(given));
@@ -394,24 +397,98 @@ impl VortexRdfStore {
         }
         let [subject, predicate, object, graph] = slots;
         let pattern = CodePattern::new(subject, predicate, object, graph);
-        let coded = Probe {
-            keeps: probe.keeps.clone(),
-            ..Probe::from(pattern)
-        }
-        .window(probe.offset, probe.limit);
+        let coded = Probe::from(pattern).window(probe.offset, probe.limit);
+        // `probe` leaves free the slots its codes leave free, so its keeps
+        // bind as theirs would.
+        let coded = match self.keep_bindings(probe) {
+            Some(bindings) => bound(&coded, &probe.keeps, bindings),
+            None => Probe {
+                keeps: probe.keeps.clone(),
+                ..coded
+            },
+        };
         Ok(Some(Coded::Codes(Box::new(coded))))
     }
 
     /// The probe as the reads take it when [`coded`](Self::coded) has nothing
-    /// to look up: one binding codes alone, or one on a view no located run
-    /// reads ([`can_locate`](Self::can_locate)). The reads ask it first, and
-    /// inline it, so such a probe (every search by codes is one) builds and
-    /// polls no lookup future: awaited for every probe, that future cost a
-    /// search through the Java binding 64 to 80 instructions, up to 0.8%
-    /// (callgrind).
+    /// to look up: one binding codes alone, its keeps of one code bound where
+    /// they bind ([`keep_bindings`](Self::keep_bindings)), or one on a view
+    /// no located run reads ([`can_locate`](Self::can_locate)). The reads ask
+    /// it first, and inline it, so such a probe (every search by codes is
+    /// one) builds and polls no lookup future: awaited for every probe, that
+    /// future cost a search through the Java binding 64 to 80 instructions,
+    /// up to 0.8% (callgrind).
     #[inline]
     fn coded_as_given<'p>(&self, probe: &'p Probe) -> Option<Coded<'p>> {
-        (probe.code_pattern().is_some() || !self.can_locate()).then_some(Coded::Given(probe))
+        if probe.code_pattern().is_none() {
+            return (!self.can_locate()).then_some(Coded::Given(probe));
+        }
+        // Asked only with keeps, so a probe with none calls nothing here.
+        if !probe.keeps.is_empty()
+            && let Some(bound) = self.keeps_bound(probe)
+        {
+            return Some(Coded::Codes(bound));
+        }
+        Some(Coded::Given(probe))
+    }
+
+    /// `probe` with its keeps of one code bound
+    /// ([`keep_bindings`](Self::keep_bindings)), boxed, or `None` where none
+    /// binds. Never inlined, so that [`coded_as_given`](Self::coded_as_given)
+    /// stays small enough to inline.
+    #[inline(never)]
+    fn keeps_bound(&self, probe: &Probe) -> Option<Box<Probe>> {
+        let bindings = self.keep_bindings(probe)?;
+        Some(Box::new(bound(probe, &probe.keeps, bindings)))
+    }
+
+    /// Where `probe`'s keeps of one code bind, on a view of every row a
+    /// located run may read ([`can_locate`](Self::can_locate)): for each free
+    /// subject, predicate and object, the first keep on its column that
+    /// admits one code alone ([`Keep::one_code`](crate::Keep::one_code)), as
+    /// its index among the keeps, and that code. Bound to the code, that keep
+    /// dropped and any other on the column left to check it, the probe reads
+    /// as the probe binding the code reads, by its located run where one
+    /// answers it and else by the general match: the rows its keeps keep. So
+    /// only where it reads them in their order too: a store's by-copy index
+    /// orders a run by its copy, `(p, o, s, g)` or `(o, s, p, g)`, which
+    /// orders it as the base does only over a base sorted by subject, and a
+    /// predicate's only with the subject or the object bound too, so a
+    /// predicate there stays a keep while both are free. A graph's keep stays
+    /// one: no run leads with the graph. `None` where nothing binds.
+    #[inline]
+    fn keep_bindings(&self, probe: &Probe) -> Option<KeepBindings> {
+        if !self.can_locate() {
+            return None;
+        }
+        #[cfg(test)]
+        if crate::store::test_hooks::forced_keeps_bound() == Some(false) {
+            return None;
+        }
+        let by_copy = self.indexes().contains(&IndexType::SecondaryByCopy);
+        if by_copy && !self.quads.subject_sorted() {
+            return None;
+        }
+        let free = [
+            probe.subject.is_none(),
+            probe.predicate.is_none(),
+            probe.object.is_none(),
+        ];
+        let mut bindings: KeepBindings = [None; 3];
+        for (at, (column, keep)) in probe.keeps.iter().enumerate() {
+            if *column == QuadColumn::G {
+                continue;
+            }
+            let slot = column.index();
+            if free[slot] && bindings[slot].is_none() {
+                bindings[slot] = keep.one_code().map(|code| (at, code));
+            }
+        }
+        let stays_free = |slot: usize| free[slot] && bindings[slot].is_none();
+        if by_copy && stays_free(0) && stays_free(2) {
+            bindings[1] = None;
+        }
+        (bindings != [None; 3]).then_some(bindings)
     }
 
     /// One probe's view before its window: the pattern and the keeps,
@@ -483,6 +560,36 @@ impl std::ops::Deref for Coded<'_> {
             Coded::Given(probe) => probe,
             Coded::Codes(probe) => probe,
         }
+    }
+}
+
+/// For each of the subject, predicate and object, the keep binding it, by
+/// its index among a probe's keeps, and its code
+/// ([`keep_bindings`](VortexRdfStore::keep_bindings)).
+type KeepBindings = [Option<(usize, TermCode)>; 3];
+
+/// `probe`'s pattern and window, each slot `bindings` binds bound to its
+/// code, with those of `keeps` that bind no slot.
+#[inline]
+fn bound(probe: &Probe, keeps: &[(QuadColumn, Keep)], bindings: KeepBindings) -> Probe {
+    fn bind<T: Clone>(
+        slot: &Option<Slot<T>>,
+        binding: Option<(usize, TermCode)>,
+    ) -> Option<Slot<T>> {
+        slot.clone().or(binding.map(|(_, code)| Slot::Code(code)))
+    }
+    let binds = |at: usize| bindings.iter().flatten().any(|&(keep, _)| keep == at);
+    Probe {
+        subject: bind(&probe.subject, bindings[0]),
+        predicate: bind(&probe.predicate, bindings[1]),
+        object: bind(&probe.object, bindings[2]),
+        graph: probe.graph.clone(),
+        keeps: (keeps.iter().enumerate())
+            .filter(|&(at, _)| !binds(at))
+            .map(|(_, keep)| keep.clone())
+            .collect(),
+        offset: probe.offset,
+        limit: probe.limit,
     }
 }
 

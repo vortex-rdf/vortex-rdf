@@ -198,6 +198,8 @@ enum KeepOf {
     Features(Spread),
     /// The one predicate, a set.
     Predicate(Predicate),
+    /// The two predicates, a set.
+    Predicates(Predicate, Predicate),
     /// The catalog alone, a set.
     Catalog,
     /// These offers, a set.
@@ -344,6 +346,12 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 /// - a set of consecutive codes is searched as the range it fills where
 ///   its slot orders the rows it keeps: the no-index file's subject-sorted
 ///   base locates 6 adjacent products as their range, asking nothing;
+/// - a probe binds a free slot to the one code of a set on it, the set
+///   dropped, and reads the pattern so bound, asking nothing, where the
+///   store has no copy index or its base is sorted by subject (a copy
+///   index's store binding `p` only beside `s` or `o`): `??o?`'s set of
+///   `rdf:type` alone reads `?po?`'s run, and with `rdfs:label` beside it
+///   is listed from `p`'s own index, or tested, as any set;
 /// - a view whose run's rows are pending checks the rows a lookup finds
 ///   there alone when, at a row of the run's check each in memory and three
 ///   on file and 48 more a run, they cost fewer rows than the run: of
@@ -357,7 +365,7 @@ use Shape::{FeaturesInG1, OffersInG1, Typed, TypedAs};
 ///   more than its rows and 8,192 more: of the catalog's offers, 3 do and
 ///   2,100 do not, where an in-memory view, its rows ordered by object,
 ///   has not searched them first.
-pub(super) const CASES: [Case; 33] = [
+pub(super) const CASES: [Case; 34] = [
     // `?p??`: the copy index's run is sorted by `o`, then `s`; the
     // reference index's is in base order, by subject.
     case(
@@ -483,6 +491,13 @@ pub(super) const CASES: [Case; 33] = [
         P,
         KeepOf::Predicate(Predicate::Label),
         0,
+    ),
+    case(
+        "??o? p-set of rdf:type and rdfs:label",
+        Typed(3),
+        P,
+        KeepOf::Predicates(Predicate::Type, Predicate::Label),
+        286,
     ),
     case(
         "??o? s-set of 99; no-index in memory: searched, cheaper than the compare",
@@ -623,6 +638,9 @@ impl Case {
             Products(spread) => Keep::set(spread.numbers().map(|i| code(product(i)))),
             Features(spread) => Keep::set(spread.numbers().map(|j| code(feature(j)))),
             KeepOf::Predicate(predicate) => Keep::set([code(predicate.node())]),
+            KeepOf::Predicates(first, second) => {
+                Keep::set([code(first.node()), code(second.node())])
+            }
             KeepOf::Catalog => Keep::set([code(catalog())]),
             KeepOf::Offers(spread) => Keep::set(spread.numbers().map(|k| code(offer(k)))),
             ProductRange(from, to) => Keep::range(code(product(from))..code(product(to))),

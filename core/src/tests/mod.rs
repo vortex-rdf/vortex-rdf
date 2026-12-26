@@ -44,6 +44,7 @@ mod matching;
 mod metadata;
 mod names;
 mod narrowing;
+mod one_code_keeps;
 mod open_errors;
 mod pending_keeps;
 mod planned_keeps;

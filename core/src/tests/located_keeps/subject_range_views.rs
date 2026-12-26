@@ -16,6 +16,7 @@ use super::subject_range::{
 };
 use super::*;
 use crate::store::query::planner::Pick;
+use crate::store::test_hooks::ForcedKeepsBound;
 
 /// The view of `store` that `name` (of [`patterns`]) matches: `big`'s
 /// rows, those in `g1`, `"v1"`'s, or `big`'s with `"v1"`.
@@ -2003,6 +2004,8 @@ async fn a_served_subject_range_of_every_subject_keeps_every_row() {
 /// residency.
 #[tokio::test]
 async fn a_probes_general_match_searches_the_object_before_the_range() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::{ForcedGapRows, ForcedZones};
 
     if !locate_enabled() {

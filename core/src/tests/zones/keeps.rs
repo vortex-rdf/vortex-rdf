@@ -5,6 +5,7 @@
 //! or off, whatever the residency, the keeps before it and the window.
 
 use super::*;
+use crate::store::test_hooks::ForcedKeepsBound;
 use crate::store::test_hooks::ForcedZones;
 use crate::{CodePattern, Keep, Probe, QuadColumn};
 
@@ -528,6 +529,8 @@ async fn a_keep_of_every_code_in_its_column_keeps_the_view() {
 /// probe's keep, read whole and under a window.
 #[tokio::test]
 async fn a_keep_of_no_code_in_its_column_empties_the_view() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     let (_dir, stores) = zoned_stores().await;
     for (residency, store) in &stores {
         let all = row_list(store).await;
