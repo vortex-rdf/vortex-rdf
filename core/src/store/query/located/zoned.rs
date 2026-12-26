@@ -10,67 +10,20 @@ use super::run::{Check, LocatedRun, Rows};
 use crate::counters::{self, note};
 use crate::error::Result;
 use crate::observe::observe;
-use crate::store::read::window_cursor::WindowCursor;
 use crate::zone_stats::zone_set::{ZoneClass, ZonePart, ZoneSet};
 
 impl LocatedRun {
     /// The zones that decide the run's every check and keep, where the
-    /// statistics class them all: the run's matches are counted zone by
-    /// zone ([`zoned_window`](Self::zoned_window)). A run with a check by row
-    /// id has none, as a zone its positions' zones take whole may hold rows
-    /// that check fails, and is read a block at a time.
+    /// statistics class them all: the run's matches are walked and counted
+    /// zone by zone ([`walk_block`](Self::walk_block)). A run with a check
+    /// by row id has none, as a zone its positions' zones take whole may
+    /// hold rows that check fails, and is read a block at a time.
     pub(super) fn zoned(&self) -> Option<&ZoneSet> {
         let zones = self.zones()?;
         let bits = zones.bits();
         let decided = self.checks.iter().all(Check::is_positional)
             && self.keeps.iter().all(|keep| keep.mask() & bits != 0);
         decided.then_some(zones)
-    }
-
-    /// [`window_of_matches`](Self::window_of_matches) of a run decided by
-    /// zones, from its row `from` on, `cursor` holding the matches a walk a
-    /// block at a time met before it (none from the run's first row): the
-    /// zone holding the window's first match found by the zones' counts
-    /// ([`zone_matches`](Self::zone_matches)), the window read from there a
-    /// zone at a time, and the count, when `whole`, finished by the counts of
-    /// the zones past it ([`zone_count`](Self::zone_count)).
-    pub(super) async fn zoned_window(
-        &self,
-        zones: &ZoneSet,
-        mut cursor: WindowCursor<u64>,
-        from: u64,
-        whole: bool,
-    ) -> Result<(u64, Rows)> {
-        let run = &self.positions();
-        let parts: Vec<ZonePart> = zones.parts(run.start + from..run.end).collect();
-        let mut at = 0;
-        while at < parts.len() && !cursor.is_full() {
-            let part = &parts[at];
-            at += 1;
-            // Until the zone holding the window's first match, each zone is
-            // skipped by its count, unread where the zones count it; a zone
-            // read has its matches taken where the window starts in it.
-            if cursor.before_window()
-                && let ZoneMatches::Counted(n) = self.zone_matches(zones, part).await?
-                && cursor.skips(n as usize)
-            {
-                continue;
-            }
-            let rows = &part.rows;
-            let kept = self
-                .block(rows.start - run.start..rows.end - run.start)
-                .await?
-                .into_ids();
-            cursor.take(&kept);
-        }
-        let (window, counted) = cursor.finish(at == parts.len());
-        let mut total = counted.at_least() as u64;
-        if whole {
-            for part in &parts[at..] {
-                total += self.zone_count(zones, part).await?;
-            }
-        }
-        Ok((total, Rows::Ids(window)))
     }
 
     /// The matches of the run's positions `part` (a zone's, one of
@@ -81,7 +34,11 @@ impl LocatedRun {
     /// ([`ZoneSet::recorded_in`]), else, for a positional check, its rows
     /// counted on the check's column's encoding ([`Column::count_eq`]); any
     /// other mixed zone's matches are known by reading its rows.
-    async fn zone_matches(&self, zones: &ZoneSet, part: &ZonePart) -> Result<ZoneMatches> {
+    pub(super) async fn zone_matches(
+        &self,
+        zones: &ZoneSet,
+        part: &ZonePart,
+    ) -> Result<ZoneMatches> {
         let rows = part.rows.clone();
         let unsettled = match zones.class(part.zone) {
             ZoneClass::None => {
@@ -117,7 +74,7 @@ impl LocatedRun {
     /// `zones`'), counted: unread where the zones count them
     /// ([`zone_matches`](Self::zone_matches)), else read for the checks
     /// and keeps the zone leaves unsettled.
-    async fn zone_count(&self, zones: &ZoneSet, part: &ZonePart) -> Result<u64> {
+    pub(super) async fn zone_count(&self, zones: &ZoneSet, part: &ZonePart) -> Result<u64> {
         Ok(match self.zone_matches(zones, part).await? {
             ZoneMatches::Counted(matches) => matches,
             ZoneMatches::Unsettled(bits) => {
@@ -183,7 +140,7 @@ impl LocatedRun {
 
 /// What a run's zones tell of the matches at a zone's positions, unread
 /// ([`zone_matches`](LocatedRun::zone_matches)).
-enum ZoneMatches {
+pub(super) enum ZoneMatches {
     /// So many, by the zone's class, a record or a column's encoding.
     Counted(u64),
     /// Known by reading the rows for the checks and keeps these bits name.
