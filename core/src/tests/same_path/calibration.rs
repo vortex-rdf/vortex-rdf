@@ -40,8 +40,9 @@ const TIMED: [Entry; 7] = [
 const LIMITS: &str = "\
 Each read is timed under the planner's own picks (natural) and under each \
 other pick of every question it asked, one kind of question at a time; a \
-side's time is its fastest round, after a warm-up read. Regret is \
-natural's time over the fastest side's. Where the sides do the same work, \
+side's time is its fastest round, each timed right after an untimed read \
+of the same side, so no side is timed after another's heavier read. Regret \
+is natural's time over the fastest side's. Where the sides do the same work, \
 the fastest of them still falls a little below natural's by chance, so \
 the share lost runs slightly high. Case names are the same-path test's \
 own: the gaps, costs and outcomes they state hold in that test, whose \
@@ -547,8 +548,9 @@ async fn timed(store: &VortexRdfStore, case: &Resolved, entry: Entry) -> Result<
 /// it records what it asks: its rows must be `matches`, and a forced side
 /// must ask its kind with its pick alone, or it is a failure and not
 /// timed. Then each round times every side once on a runtime of its own
-/// ([`side_runtime`]), in an order turned by one each round, and a side
-/// keeps its fastest round. A read that asks nothing is not timed.
+/// ([`side_runtime`]), right after an untimed read of the same side
+/// ([`schedule`]), and a side keeps its fastest round. A read that asks
+/// nothing is not timed.
 fn measure(
     store: &VortexRdfStore,
     case: &Resolved,
@@ -607,16 +609,15 @@ fn measure(
     }
     let runtimes: Vec<_> = sides.iter().map(|side| side_runtime(side.forced)).collect();
     let mut best = vec![Duration::MAX; sides.len()];
-    for round in 0..rounds {
-        for turn in 0..sides.len() {
-            let i = (turn + round) % sides.len();
-            let _forced = sides[i].forced.map(ForcedPick::set);
-            let time = runtimes[i].block_on(async {
-                let start = Instant::now();
-                let read = timed(store, case, entry).await;
-                read.expect("a side checked against the matches reads");
-                start.elapsed()
-            });
+    for (i, timed_read) in schedule(sides.len(), rounds) {
+        let _forced = sides[i].forced.map(ForcedPick::set);
+        let time = runtimes[i].block_on(async {
+            let start = Instant::now();
+            let read = timed(store, case, entry).await;
+            read.expect("a side checked against the matches reads");
+            start.elapsed()
+        });
+        if timed_read {
             best[i] = best[i].min(time);
         }
     }
@@ -624,6 +625,20 @@ fn measure(
         side.best = best;
     }
     Measured { sides, failures }
+}
+
+/// The reads that time `sides` sides over `rounds` rounds, in order, each
+/// a side's place and whether it is timed: each round times every side
+/// once, starting one side later than the round before, each timed read
+/// right after an untimed read of its own side. A read timed after another
+/// side's runs slower where that side's read is the heavier, by up to two
+/// to three times on reads of tens of microseconds; after its own, every
+/// side starts from the same state.
+fn schedule(sides: usize, rounds: usize) -> Vec<(usize, bool)> {
+    (0..rounds)
+        .flat_map(|round| (0..sides).map(move |turn| (turn + round) % sides))
+        .flat_map(|side| [(side, false), (side, true)])
+        .collect()
 }
 
 #[test]
@@ -644,6 +659,22 @@ fn variants_force_each_pick_a_kind_did_not_always_give() {
             ("RunLength", Pick::Lookup),
         ]
     );
+}
+
+#[test]
+fn every_timed_read_follows_a_read_of_its_own_side() {
+    let order = schedule(3, 3);
+    for (at, &(side, timed)) in order.iter().enumerate() {
+        if timed {
+            assert_eq!(order[at - 1], (side, false), "read {at}");
+        }
+    }
+    let timed: Vec<_> = order
+        .iter()
+        .filter(|&&(_, timed)| timed)
+        .map(|&(side, _)| side)
+        .collect();
+    assert_eq!(timed, [0, 1, 2, 1, 2, 0, 2, 0, 1]);
 }
 
 #[test]
