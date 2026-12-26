@@ -97,7 +97,8 @@ impl VortexRdfStore {
     /// contiguous selection is sliced zero-copy, and any other has only
     /// `columns` gathered, one window of ids per chunk (a served view's ids in
     /// its index's order). Otherwise, on either backend, one run of base rows
-    /// no filter waits on is read as a probe's located run, a chunk per pull,
+    /// no filter waits on is read as a probe's located run, a block at a time
+    /// as the pulls need it, each chunk `batch_rows` rows but the last,
     /// and in memory other rows point by point straight into code buffers where
     /// the rows are few (the view's, or a window's), and as row chunks, their
     /// codes read chunk by chunk, where they are many. A served view read

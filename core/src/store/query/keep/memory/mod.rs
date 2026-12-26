@@ -529,6 +529,11 @@ impl PieceRows<'_> {
     /// admits, reading it from `codes`, the decoded codes of the rows from
     /// `first` on, the test's kind matched once
     /// ([`KeepTest::admit_into`]).
+    ///
+    /// Never inlined: inlined into [`keep_by_pieces`], as a change to the
+    /// crate's other modules once had the compiler do, the pass ran 66,000
+    /// more instructions a call (`narrow_keep_object_set`, resident).
+    #[inline(never)]
     fn admit_decoded(
         &self,
         kept: &mut Vec<RowId>,

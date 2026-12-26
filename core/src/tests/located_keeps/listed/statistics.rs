@@ -3,6 +3,7 @@
 //! before they are asked keeps them to ask.
 
 use super::*;
+use crate::tests::located_windows::streams_as_read;
 
 /// 20,000 quads `<s{i:05}> <p> "v{i % 50:02}"`, the last 100 in graph `g2`
 /// and the rest in `g1`: every object is one of the 50 `v` literals, the
@@ -132,7 +133,8 @@ fn relisted_quads() -> Vec<Quad> {
 /// it has read the 4,096 that would ask the statistics. The run it lists,
 /// the codes' 10,010 rows cut to the 8,666 past those tested, asks them
 /// once it has read its first 4,096 rows, all `q` rows, then reaches the
-/// last ten `p` rows.
+/// last ten `p` rows. Streamed a row and 8,192 rows a chunk, the window
+/// walks the run as its whole read does.
 #[tokio::test]
 async fn a_run_listed_before_its_statistics_keeps_them_to_ask() {
     use crate::store::test_hooks::{ForcedListingTestRows, ForcedReferenceGraphs, ForcedZones};
@@ -161,7 +163,7 @@ async fn a_run_listed_before_its_statistics_keeps_them_to_ask() {
         let want = admitted(&unkept, &kept.keeps)[..1].to_vec();
         let mut rec = Recorder::start();
         assert_eq!(
-            probe_rows(store, &kept.window(0, Some(1))).await,
+            probe_rows(store, &kept.clone().window(0, Some(1))).await,
             want,
             "{residency}: rows"
         );
@@ -195,5 +197,10 @@ async fn a_run_listed_before_its_statistics_keeps_them_to_ask() {
             between, 4_096,
             "{residency}: the listed run's rows read before it asked"
         );
+        drop(rec);
+        let window = kept.window(0, Some(1));
+        for batch in [1, 8_192] {
+            streams_as_read(store, &window, batch, residency).await;
+        }
     }
 }

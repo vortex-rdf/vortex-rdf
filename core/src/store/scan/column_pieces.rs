@@ -218,6 +218,13 @@ pub(crate) fn for_each_piece<'a>(
 /// a column not of non-nullable 64-bit codes, which its caller reads its
 /// own way, and for ids past the column's rows, which its caller's take
 /// reports.
+///
+/// Never inlined: inlined into [`listed_codes_at`], as a change to the
+/// crate's other modules once had the compiler do, its gather ran 13,600
+/// more instructions a call (`narrow_keep_range`, resident).
+///
+/// [`listed_codes_at`]: crate::store::scan::gather::listed_codes_at
+#[inline(never)]
 pub(crate) fn listed_codes(
     column: &ArrayRef,
     probe: &SortedProbe<'_>,
