@@ -414,14 +414,15 @@ impl LocatedRun {
 
     /// The window `offset..offset + limit` (`None`: to the last) of the
     /// run's matches as chunks of their code columns `wanted`, in that
-    /// order: a block of `batch_rows` rows of the run (not 0: the caller
-    /// checks) read per chunk, a block keeping no row of the window yielding
-    /// none, so a chunk holds at most `batch_rows` rows. A checked run is
-    /// read once from its first row to the window's last, the rest listed
-    /// where its test costs more ([`relisted`](Self::relisted)); a run with
-    /// no check, whose every position matches, from the block holding the
-    /// window's first row. The stream holds the run, its position in it and
-    /// the columns wanted.
+    /// order, each of `batch_rows` rows (not 0: the caller checks) but the
+    /// last. The run is walked as a whole read of the window walks it
+    /// ([`walk_block`](Self::walk_block)), but for a run with nothing left
+    /// to test, whose window is read a block at a time rather than at once:
+    /// a block read only once the rows held run short of a chunk, a chunk's
+    /// columns read as it is handed out ([`columns_of`](Self::columns_of)).
+    /// A stream dropped after its first chunk has read only the blocks that
+    /// chunk needed. The stream holds the run, its walk, the rows kept and
+    /// not yet handed out, and the columns wanted.
     pub(in crate::store::query::located) fn chunks(
         self,
         wanted: Vec<QuadColumn>,
@@ -432,40 +433,22 @@ impl LocatedRun {
         use futures::StreamExt as _;
 
         let batch = batch_rows as u64;
+        let walk = Walk::new(offset, limit, false, true);
         futures::stream::try_unfold(
-            (self, 0u64, Window::new(offset, limit), wanted),
-            move |(mut run, mut at, mut window, wanted)| async move {
-                // A full window, as one taking no row is from the start,
-                // reads no more of the run and asks nothing.
-                if window.is_full() {
+            (self, walk, Held::new(), wanted),
+            move |(mut run, mut walk, mut held, wanted)| async move {
+                while held.len() < batch {
+                    match run.walk_block(&mut walk).await? {
+                        Some(rows) => held.push(rows),
+                        None => break,
+                    }
+                }
+                if held.len() == 0 {
                     return Ok(None);
                 }
-                run.merge_listed().await?;
-                run.ask_statistics().await?;
-                // With no check or keep left every position matches, so
-                // the blocks before the window are passed over by their
-                // length, unread. A checked or kept block's matches are
-                // known only by reading it, so such a run is read from
-                // its start, the rest of it listed once its test costs
-                // more than its set's listing.
-                if run.exact() {
-                    at += window.pass_blocks(run.len() - at, batch);
-                }
-                while at < run.len() && !window.is_full() {
-                    if run.relisting.is_some() && run.relisted(at).await? {
-                        at = 0;
-                        continue;
-                    }
-                    let next = at.saturating_add(batch).min(run.len());
-                    let rows = run.block(at..next).await?.windowed(&mut window);
-                    at = next;
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    let columns = run.columns_of(&rows, &wanted).await?;
-                    return Ok(Some((columns, (run, at, window, wanted))));
-                }
-                Ok(None)
+                let rows = held.take(batch);
+                let columns = run.columns_of(&rows, &wanted).await?;
+                Ok(Some((columns, (run, walk, held, wanted))))
             },
         )
         .boxed()
@@ -607,21 +590,6 @@ impl Window {
         self.seen += passed;
         passed
     }
-
-    /// Of the next `len` rows, all matches, read a block of `batch` at a
-    /// time, the rows of the blocks that end before the window, which the
-    /// read passes over unread: the window is counted down by them, and the
-    /// read goes on from the block holding the window's first row, so its
-    /// blocks, and the chunks they yield, fall where they would have.
-    fn pass_blocks(&mut self, len: u64, batch: u64) -> u64 {
-        let passed = match self.skip < len {
-            true => self.skip - self.skip % batch,
-            // The window starts past the rows: every block ends before it.
-            false => len,
-        };
-        self.skip -= passed;
-        passed
-    }
 }
 
 /// A walk of a located run's matches in a window, a block of them at a
@@ -695,6 +663,54 @@ impl Walk {
     /// row.
     fn total(&self) -> u64 {
         self.window.seen
+    }
+}
+
+/// The rows a stream's walk kept and has not handed out yet: `rows`, the
+/// first `from` of them handed out.
+struct Held {
+    rows: Rows,
+    from: u64,
+}
+
+impl Held {
+    fn new() -> Self {
+        Self {
+            rows: Rows::Ids(Vec::new()),
+            from: 0,
+        }
+    }
+
+    /// The rows held and not handed out.
+    fn len(&self) -> u64 {
+        self.rows.len() - self.from
+    }
+
+    /// `rows`, the walk's next, held after those held, the rows handed out
+    /// dropped first.
+    fn push(&mut self, rows: Rows) {
+        if self.from > 0 {
+            match &mut self.rows {
+                Rows::Run(run) => run.start += self.from,
+                Rows::Ids(ids) => drop(ids.drain(..self.from as usize)),
+            }
+            self.from = 0;
+        }
+        self.rows.append(rows);
+    }
+
+    /// The next `n` rows held (all of them, where fewer), handed out: the
+    /// rows themselves where they are all held, else a copy.
+    fn take(&mut self, n: u64) -> Rows {
+        let (at, n) = (self.from, n.min(self.len()));
+        if at == 0 && n == self.rows.len() {
+            return std::mem::replace(&mut self.rows, Rows::Ids(Vec::new()));
+        }
+        self.from += n;
+        match &self.rows {
+            Rows::Run(run) => Rows::Run(run.start + at..run.start + at + n),
+            Rows::Ids(ids) => Rows::Ids(ids[at as usize..(at + n) as usize].to_vec()),
+        }
     }
 }
 
