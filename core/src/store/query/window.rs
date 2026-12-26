@@ -70,7 +70,9 @@ impl VortexRdfStore {
     /// is the view as it is, its keeps still waiting, and one whose
     /// `offset + limit` saturates, or of a view whose keeps a read has run,
     /// is a window of their run over every row, kept for the view and its
-    /// clones.
+    /// clones, as is one past the first row of a served view whose subject
+    /// range a count counted on its moved run ([`size`](Self::size)), so
+    /// the pages after a count cut one run.
     pub async fn window(&self, offset: usize, limit: usize) -> Result<Self> {
         Ok(self
             .window_cutting(offset, limit)
