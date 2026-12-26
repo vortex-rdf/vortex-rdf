@@ -27,6 +27,7 @@ use crate::store::query::located::locate_enabled;
 use crate::store::query::planner::Pick;
 use crate::{QuadColumn, QuadRows};
 
+mod calibration;
 mod cases;
 mod expected;
 

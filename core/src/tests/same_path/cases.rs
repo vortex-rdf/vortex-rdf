@@ -92,7 +92,7 @@ pub(super) fn same_path_quads(products: usize) -> Vec<Quad> {
 }
 
 /// A case's pattern.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     /// `?p??`: every product's features, 8,000 rows.
     Features,
@@ -154,7 +154,7 @@ impl Shape {
 }
 
 /// `count` numbers, every `step`th from `from`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Spread {
     from: usize,
     count: usize,
@@ -172,7 +172,7 @@ impl Spread {
 }
 
 /// A predicate of the quads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Predicate {
     Type,
     Feature,
@@ -190,7 +190,7 @@ impl Predicate {
 }
 
 /// A case's keep, by the terms it admits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum KeepOf {
     /// These products, a set.
     Products(Spread),
@@ -276,6 +276,12 @@ const fn case(
 }
 
 impl Case {
+    /// Whether `other` reads as this case does once neither forces its
+    /// hooks: the same pattern, column and keep.
+    pub(super) fn reads_as(&self, other: &Case) -> bool {
+        (self.pattern, self.column, self.keep) == (other.pattern, other.column, other.keep)
+    }
+
     const fn gap_rows(mut self, rows: u64) -> Case {
         self.hooks.gap_rows = Some(rows);
         self

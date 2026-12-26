@@ -10,6 +10,11 @@
 //! [`locates_over_any_view`] spares a set of subjects whose answer no view
 //! changes.
 //!
+//! The calibration test (`tests/same_path/calibration.rs`; CONTRIBUTING.md
+//! says how to run it) checks the rates against the picks they lead to: it
+//! times both sides of every question the same-path cases ask, under each
+//! index set, read into memory and off its file.
+//!
 //! Three other choices of how a read goes are made where they apply, not
 //! here: whether a probe's located run applies at all, the caps up to which
 //! a selection's rows are read one by one, and whether a pass in memory
@@ -348,6 +353,11 @@ pub(crate) fn decide(question: Question) -> Pick {
         } => view_listing_pays(codes, searched, listed, rows, served),
     };
     let pick = if lookup { Pick::Lookup } else { Pick::Pass };
+    #[cfg(test)]
+    let pick = match crate::store::test_hooks::forced_pick() {
+        Some((kind, forced)) if kind == question.kind() => forced,
+        _ => pick,
+    };
     observe!(Planned { question, pick });
     pick
 }
