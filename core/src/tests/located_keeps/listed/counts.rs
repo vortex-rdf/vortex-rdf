@@ -3,7 +3,8 @@
 //! time where each is long enough for how close its rows lie and they come
 //! out of row-id order, merged first where they are short, on average over
 //! the runs its checks in place leave rows of, and walked as one where
-//! they come in order.
+//! they come in order. Runs the listing checks nothing in place, counted
+//! unread or walked, are read in place: no list of their row ids is built.
 
 use super::*;
 
@@ -59,6 +60,18 @@ fn sorted_rows(events: &[Event]) -> Vec<u64> {
         .collect()
 }
 
+/// The row ids `events` record read into one list off a listing's codes'
+/// runs, each list's count.
+fn lists_read(events: &[Event]) -> Vec<u64> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::LocatedListRead(ids) => Some(*ids),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The set of `objects`' codes in `store`.
 async fn object_set(store: &VortexRdfStore, objects: [&str; 3]) -> Keep {
     let mut codes = Vec::new();
@@ -69,14 +82,14 @@ async fn object_set(store: &VortexRdfStore, objects: [&str; 3]) -> Keep {
 }
 
 /// `store`'s count of `probe`, checked against `want`, and the events of
-/// it: the rows its keep listed, the blocks it read and the row ids it
-/// sorted.
+/// it: the rows its keep listed, the blocks it read, the row ids it sorted
+/// and the lists of row ids it read.
 async fn counted_listing(
     store: &VortexRdfStore,
     probe: &Probe,
     want: usize,
     what: &str,
-) -> [Vec<u64>; 3] {
+) -> [Vec<u64>; 4] {
     let mut rec = Recorder::start();
     assert_eq!(
         store.count_probe(probe).await.unwrap(),
@@ -95,6 +108,7 @@ async fn counted_listing(
             _ => None,
         }),
         sorted_rows(&events),
+        lists_read(&events),
     ]
 }
 
@@ -102,9 +116,10 @@ async fn counted_listing(
 /// come out of row-id order, it counts them unmerged, none of their row
 /// ids sorted: a run that checks a slot by id walks them a run at a time,
 /// a block each, where they are long enough (here 200 rows each), and one
-/// that checks none counts them unread. A read of the rows merges them
-/// first, once: its rows, windows and chunks are the unkept probe's rows
-/// the keep admits, in their order. Over `o` of `index:ref-p`'s run of
+/// that checks none counts them unread. Either way it reads them in place,
+/// building no list of their row ids. A read of the rows lists and merges
+/// them first, once: its rows, windows and chunks are the unkept probe's
+/// rows the keep admits, in their order. Over `o` of `index:ref-p`'s run of
 /// `p1`, `p` checked by id, and of `s000`'s run, listed from `index:ref-o`
 /// and from `index:ospg`.
 #[tokio::test]
@@ -133,12 +148,14 @@ async fn a_count_walks_a_listings_runs_unmerged() {
                 let probe = Probe::from(pattern);
                 let kept = probe.clone().keep(QuadColumn::O, objects.clone());
                 let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
-                let [listed, blocks, sorted] =
+                let [listed, blocks, sorted, lists] =
                     counted_listing(store, &kept, want.len(), &what).await;
                 assert_eq!(listed.len(), 1, "{what}: listed once");
                 assert_eq!(blocks, walked, "{what}: the count's blocks");
                 assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+                assert_eq!(lists, Vec::<u64>::new(), "{what}: no list read");
                 let first = assert_kept_reads(store, &kept, &want, &what).await;
+                assert_eq!(lists_read(&first), listed, "{what}: the rows read once");
                 assert_eq!(sorted_rows(&first), listed, "{what}: the rows merged once");
             }
         }
@@ -146,10 +163,11 @@ async fn a_count_walks_a_listings_runs_unmerged() {
 }
 
 /// A count that reads no row, its listing leaving nothing to check,
-/// merges none of the codes' runs, however short: over `s000`'s run, three
-/// objects' runs of 21 rows each, which a count checking rows would merge
-/// first, are counted unread and unsorted, listed from `index:ref-o` and
-/// from `index:ospg`. A read of the rows merges them first, once.
+/// merges none of the codes' runs, however short, nor reads their row ids:
+/// over `s000`'s run, three objects' runs of 21 rows each, which a count
+/// checking rows would merge first, are counted unread and unsorted,
+/// listed from `index:ref-o` and from `index:ospg`. A read of the rows
+/// lists and merges them first, once.
 #[tokio::test]
 async fn a_count_reading_no_row_merges_none() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -168,11 +186,14 @@ async fn a_count_reading_no_row_merges_none() {
             let kept = probe.clone().keep(QuadColumn::O, objects);
             let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
             let what = format!("{index:?}, {residency}");
-            let [listed, blocks, sorted] = counted_listing(store, &kept, want.len(), &what).await;
+            let [listed, blocks, sorted, lists] =
+                counted_listing(store, &kept, want.len(), &what).await;
             assert_eq!(listed, vec![63], "{what}: listed");
             assert_eq!(blocks, Vec::<u64>::new(), "{what}: counted unread");
             assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+            assert_eq!(lists, Vec::<u64>::new(), "{what}: no list read");
             let first = assert_kept_reads(store, &kept, &want, &what).await;
+            assert_eq!(lists_read(&first), listed, "{what}: the rows read once");
             assert_eq!(sorted_rows(&first), listed, "{what}: the rows merged once");
         }
     }
@@ -187,7 +208,10 @@ async fn a_count_reading_no_row_merges_none() {
 /// rows spread wider from 64. Over `index:ref-p`'s run of `p1`, three
 /// objects' runs of close rows, 126 rows each, are merged and read as one
 /// block, and of 128 rows each read as a block of its own, none of them
-/// sorted; of rows spread wider, so are runs of 62 and of 64 rows.
+/// sorted; of rows spread wider, so are runs of 62 and of 64 rows. Runs
+/// 128 rows long or more on average walk however close their rows lie, so
+/// they are walked in place, no list of their row ids read; shorter ones
+/// are read into one first, to merge, or to tell how close their rows lie.
 #[tokio::test]
 async fn a_count_merges_runs_too_short_to_walk() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -212,7 +236,8 @@ async fn a_count_merges_runs_too_short_to_walk() {
             let kept = probe.clone().keep(QuadColumn::O, objects);
             let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
             let what = format!("runs of {} of {} rows, {residency}", 2 * rows, quads.len());
-            let [listed, blocks, sorted] = counted_listing(store, &kept, want.len(), &what).await;
+            let [listed, blocks, sorted, lists] =
+                counted_listing(store, &kept, want.len(), &what).await;
             assert_eq!(listed, vec![6 * rows as u64], "{what}: listed");
             if merged {
                 assert_eq!(blocks, listed, "{what}: the count's one block");
@@ -221,6 +246,9 @@ async fn a_count_merges_runs_too_short_to_walk() {
                 assert_eq!(blocks, vec![2 * rows as u64; 3], "{what}: a block a run");
                 assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
             }
+            let in_place = 2 * rows >= 128;
+            let want_lists = if in_place { vec![] } else { listed.clone() };
+            assert_eq!(lists, want_lists, "{what}: the lists read");
         }
     }
 }
@@ -233,7 +261,9 @@ async fn a_count_merges_runs_too_short_to_walk() {
 /// average before `g1` is checked in place. A read of the rows merges the
 /// three first, once. Their rows lie close enough for a bitmap, so the gate
 /// is 128 rows a run: between the 84 and the 139, as it must stay for the
-/// test to tell the emptied runs weighed from not.
+/// test to tell the emptied runs weighed from not. A listing that checks
+/// rows in place reads them into one list as it lists them, the count's
+/// too.
 #[tokio::test]
 async fn a_count_weighs_only_the_runs_its_checks_leave() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -283,10 +313,12 @@ async fn a_count_weighs_only_the_runs_its_checks_leave() {
                 .keep(QuadColumn::O, Keep::set(objects));
             let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
             let what = format!("{index:?}, {residency}");
-            let [listed, blocks, sorted] = counted_listing(store, &kept, want.len(), &what).await;
+            let [listed, blocks, sorted, lists] =
+                counted_listing(store, &kept, want.len(), &what).await;
             assert_eq!(listed, vec![421], "{what}: listed");
             assert_eq!(blocks, vec![139; 3], "{what}: a block a run");
             assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+            assert_eq!(lists, vec![417], "{what}: read as listed");
             let first = assert_kept_reads(store, &kept, &want, &what).await;
             assert_eq!(
                 sorted_rows(&first),
@@ -297,9 +329,10 @@ async fn a_count_weighs_only_the_runs_its_checks_leave() {
     }
 }
 
-/// A listing whose codes' runs, however long, come in row-id order (each
-/// object held by the subjects after the one before's) is one ascending
-/// run: a count walks it as one block, none of it sorted.
+/// A listing whose codes' runs come in row-id order (each object held by
+/// the subjects after the one before's) is one ascending run: a count of
+/// runs too short on average to walk in place reads them into one list,
+/// and walks it as one block, none of it sorted.
 #[tokio::test]
 async fn a_count_walks_runs_in_row_order_as_one() {
     use crate::store::test_hooks::ForcedListingTestRows;
@@ -325,9 +358,11 @@ async fn a_count_walks_runs_in_row_order_as_one() {
         let kept = probe.clone().keep(QuadColumn::O, objects);
         let want = admitted(&probe_rows(store, &probe).await, &kept.keeps);
         let what = residency.to_string();
-        let [listed, blocks, sorted] = counted_listing(store, &kept, want.len(), &what).await;
+        let [listed, blocks, sorted, lists] =
+            counted_listing(store, &kept, want.len(), &what).await;
         assert_eq!(listed, vec![300], "{what}: listed");
         assert_eq!(blocks, listed, "{what}: the count's one block");
         assert_eq!(sorted, Vec::<u64>::new(), "{what}: none sorted");
+        assert_eq!(lists, listed, "{what}: read as one list");
     }
 }
