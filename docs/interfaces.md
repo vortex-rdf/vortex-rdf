@@ -124,8 +124,11 @@ only once those run short of a chunk, and hands them out in chunks of
 `batch_rows` rows but the last, but where a pull has read as many rows of
 the run, and 4,096 at least, without filling one: it then hands out the
 rows it holds, so a run whose matches are sparse streams its first rows
-without being read to its end; any other probe
-streams its view's `code_chunks`. Every binding's code chunks are built on
+without being read to its end. A chunk's columns are read at its rows as
+it is handed out, on file through the leaves' probes however many they
+are, each leaf's in one read, where a whole read of more than 1,024 takes
+them by Vortex, decoding each chunk they touch; any other probe streams
+its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
 [`probe_row_chunks`](../core/src/store/query/batch.rs#L339) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its

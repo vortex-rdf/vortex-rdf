@@ -25,7 +25,9 @@ use crate::session::VORTEX_SESSION;
 use crate::store::persist::native_file::NativeStoreFile;
 use crate::store::probes::probe_buffer;
 #[cfg(feature = "file-io")]
-use crate::store::scan::column_reads::{leaves_holding, listed_in, read_codes, take_codes};
+use crate::store::scan::column_reads::{
+    PastPointCap, leaves_holding, listed_in, read_codes, take_codes,
+};
 use crate::store::schema::TermCode;
 use crate::store::view::selection::point_sized;
 
@@ -223,13 +225,30 @@ impl Column {
                 chunks,
                 source,
                 session,
-            } => take_codes(chunks, rows, source, session).await,
+            } => take_codes(chunks, rows, PastPointCap::Taken, source, session).await,
             Probes::Memory(probe) => {
                 let at: Vec<usize> = rows.iter().map(|&row| row as usize).collect();
                 let mut codes = probe_buffer(at.len());
                 probe.probe().read_at(&at, &mut codes);
                 Ok(Buffer::from(codes))
             }
+        }
+    }
+
+    /// The codes at `rows` (ascending) as [`take`](Self::take) reads them,
+    /// but on file through the leaves' probes past the point-read cap too,
+    /// each leaf's rows in one read ([`PastPointCap::InPoints`]): a stream's
+    /// chunk, whose rows a take would read in one decode of every chunk of
+    /// the column they touch.
+    pub(super) async fn take_in_points(&self, rows: &[u64]) -> Result<Buffer<TermCode>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File {
+                chunks,
+                source,
+                session,
+            } => take_codes(chunks, rows, PastPointCap::InPoints, source, session).await,
+            Probes::Memory(_) => self.take(rows).await,
         }
     }
 

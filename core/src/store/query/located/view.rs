@@ -13,7 +13,7 @@ use vortex_buffer::Buffer;
 
 use super::locate_enabled;
 use super::plan::{Tables, sorted_table};
-use super::run::{LocatedRun, Rows, RunTable};
+use super::run::{LocatedRun, RowsRef, RunTable};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::VortexRdfStore;
@@ -74,8 +74,8 @@ impl VortexRdfStore {
             return Ok(None);
         };
         observe!(ViewLocated);
-        let rows = Rows::Run(run.positions());
-        let columns = run.columns_of(&rows, &QuadColumn::ALL).await?;
+        let rows = RowsRef::Run(run.positions());
+        let columns = run.columns_of(rows, &QuadColumn::ALL).await?;
         let columns = <[Buffer<TermCode>; 4]>::try_from(columns);
         Ok(Some(columns.unwrap_or_else(|_| {
             unreachable!("one buffer a column asked")

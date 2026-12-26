@@ -393,6 +393,10 @@ pub(crate) enum Event {
     /// cap, sliced and decoded; on file those of a leaf whose encoding
     /// declines its probe, taken.
     LocatedVortexRead(u64),
+    /// A located run's codes on file at more ids than a point read takes,
+    /// read by one Vortex take of the leaves holding them: this many ids
+    /// of one column.
+    LocatedIdsTaken(u64),
     /// A located run's, an in-memory residual's or a checked in-memory index
     /// run's rows of a mixed zone counted on the checked column's encoding,
     /// this many rows.

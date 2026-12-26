@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use vortex_buffer::Buffer;
 
-use super::{LocatedRun, Rows, RunTable};
+use super::{LocatedRun, Rows, RowsRef, RunTable};
 use crate::CodeChunkStream;
 use crate::error::Result;
 use crate::store::indexes::bitmap_sorts;
@@ -32,7 +32,9 @@ impl Rows {
             Rows::Run(run) => Rows::Run(run.start + kept.start..run.start + kept.end),
             Rows::Ids(mut ids) => {
                 ids.truncate(kept.end as usize);
-                ids.drain(..kept.start as usize);
+                if kept.start > 0 {
+                    ids.drain(..kept.start as usize);
+                }
                 Rows::Ids(ids)
             }
         }
@@ -104,8 +106,11 @@ impl LocatedRun {
         if limit.is_some() {
             return Ok(self.window_ids(offset, limit).await?.len());
         }
-        let (total, _) = self.window_of_matches(0, Some(0), true).await?;
-        Ok(total.saturating_sub(offset as u64))
+        // The walk of a window taking no row: each block's matches counted,
+        // none held.
+        let mut walk = Walk::new(0, Some(0), true, false);
+        while self.walk_block(&mut walk).await?.is_some() && !walk.ended() {}
+        Ok(walk.total().saturating_sub(offset as u64))
     }
 
     /// The rows of [`window`](Self::window), without its count: the run
@@ -143,15 +148,20 @@ impl LocatedRun {
         let mut rows = Rows::Ids(Vec::new());
         while let Some(block) = self.walk_block(&mut walk).await? {
             rows.append(block);
+            if walk.ended() {
+                break;
+            }
         }
         Ok((walk.total(), rows))
     }
 
     /// The rows of the next block of `walk`'s matches that its window keeps,
     /// in the run's order (none, where it keeps none of the block's), or
-    /// `None` once the walk has met every match it needs. Its first block
-    /// sees to the statistics and the listed rows first: the base's
-    /// statistics asked, but by a first window's walk
+    /// `None` once the walk has met every match it needs; a block that reads
+    /// to the run's end, or its last zone, ends the walk with it
+    /// ([`Walk::ended`]), so a caller that checks need not ask again. Its
+    /// first block sees to the statistics and the listed rows first: the
+    /// base's statistics asked, but by a first window's walk
     /// ([`Walk::asks_late`]), and the codes' runs a listing left as they
     /// come merged, but for a count that takes them unmerged
     /// ([`counts_unmerged`](Self::counts_unmerged)). A run whose every check
@@ -219,9 +229,12 @@ impl LocatedRun {
                         false => len,
                     };
                     let kept = walk.window.cut(end - at);
-                    walk.stage = Stage::Exact {
-                        at: end,
-                        block: next_block(block),
+                    walk.stage = match end >= len {
+                        true => Stage::Ended,
+                        false => Stage::Exact {
+                            at: end,
+                            block: next_block(block),
+                        },
                     };
                     walk.read += kept.end - kept.start;
                     return self.block(at + kept.start..at + kept.end).await.map(Some);
@@ -249,9 +262,12 @@ impl LocatedRun {
                     let next = at.saturating_add(block).min(self.walk_end(at));
                     walk.read += next - at;
                     let rows = self.block(at..next).await?.windowed(&mut walk.window);
-                    walk.stage = Stage::Blocks {
-                        at: next,
-                        block: next_block(block),
+                    walk.stage = match next >= self.len() {
+                        true => Stage::Ended,
+                        false => Stage::Blocks {
+                            at: next,
+                            block: next_block(block),
+                        },
                     };
                     return Ok(Some(rows));
                 }
@@ -276,7 +292,10 @@ impl LocatedRun {
                         let rows = part.rows.start - start..part.rows.end - start;
                         walk.read += rows.end - rows.start;
                         let kept = self.block(rows).await?.windowed(&mut walk.window);
-                        walk.stage = Stage::Zoned { parts, next };
+                        walk.stage = match next >= parts.len() {
+                            true => Stage::Ended,
+                            false => Stage::Zoned { parts, next },
+                        };
                         return Ok(Some(kept));
                     }
                     if walk.whole {
@@ -426,7 +445,9 @@ impl LocatedRun {
     /// ([`walk_block`](Self::walk_block)), but for a run with nothing left
     /// to test, whose window is read a block at a time rather than at once:
     /// a block read only once the rows held run short of a chunk, a chunk's
-    /// columns read as it is handed out ([`columns_of`](Self::columns_of)).
+    /// columns read as it is handed out, at its rows where they are held,
+    /// its ids through the leaves' probes however many
+    /// ([`columns_of`](Self::columns_of)).
     /// A stream dropped after its first chunk has read only the blocks that
     /// chunk needed. The stream holds the run, its walk, the rows kept and
     /// not yet handed out, and the columns wanted.
@@ -456,7 +477,7 @@ impl LocatedRun {
                     return Ok(None);
                 }
                 let rows = held.take(batch);
-                let columns = run.columns_of(&rows, &wanted).await?;
+                let columns = run.columns_of(rows, &wanted).await?;
                 Ok(Some((columns, (run, walk, held, wanted))))
             },
         )
@@ -676,6 +697,12 @@ impl Walk {
     fn total(&self) -> u64 {
         self.window.seen
     }
+
+    /// Whether the walk has met every match it needs: the next block asked
+    /// of it is none ([`walk_block`](LocatedRun::walk_block)).
+    fn ended(&self) -> bool {
+        matches!(self.stage, Stage::Ended)
+    }
 }
 
 /// The rows a stream's walk kept and has not handed out yet: `rows`, the
@@ -711,17 +738,15 @@ impl Held {
         self.rows.append(rows);
     }
 
-    /// The next `n` rows held (all of them, where fewer), handed out: the
-    /// rows themselves where they are all held, else a copy.
-    fn take(&mut self, n: u64) -> Rows {
+    /// The next `n` rows held (all of them, where fewer), handed out: read
+    /// where they are held, so no id is copied, and dropped at the next
+    /// [`push`](Self::push).
+    fn take(&mut self, n: u64) -> RowsRef<'_> {
         let (at, n) = (self.from, n.min(self.len()));
-        if at == 0 && n == self.rows.len() {
-            return std::mem::replace(&mut self.rows, Rows::Ids(Vec::new()));
-        }
         self.from += n;
         match &self.rows {
-            Rows::Run(run) => Rows::Run(run.start + at..run.start + at + n),
-            Rows::Ids(ids) => Rows::Ids(ids[at as usize..(at + n) as usize].to_vec()),
+            Rows::Run(run) => RowsRef::Run(run.start + at..run.start + at + n),
+            Rows::Ids(ids) => RowsRef::Ids(&ids[at as usize..(at + n) as usize]),
         }
     }
 }

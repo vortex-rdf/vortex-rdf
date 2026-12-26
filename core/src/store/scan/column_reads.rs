@@ -207,21 +207,35 @@ pub(crate) async fn read_code_pieces(
     Ok(())
 }
 
+/// How [`take_codes`] reads more rows than one point read takes
+/// ([`point_sized`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PastPointCap {
+    /// Taken from their leaves at once, a take's fixed cost then being the
+    /// smaller.
+    Taken,
+    /// Through the leaves' probes still, each leaf's rows in one read, so
+    /// that no read pays a take's fixed cost, a decode of every chunk its
+    /// rows touch: a stream's chunk (`LocatedRun::columns_of`).
+    InPoints,
+}
+
 /// The codes of `column` at `rows` (ascending): read leaf by leaf through
 /// the leaves' probes for up to [`LOCATED_POINT_READ_MAX_ROWS`] rows, each leaf
 /// found once for the rows inside it and read into their span of one buffer
 /// ([`probe_buffer`]), a leaf whose encoding declines its probe taken
-/// instead; more rows are taken from their leaves at once, a take's fixed
-/// cost then being the smaller.
+/// instead; more rows as `past_cap` says.
 ///
 /// [`LOCATED_POINT_READ_MAX_ROWS`]: crate::store::view::selection::LOCATED_POINT_READ_MAX_ROWS
 pub(crate) async fn take_codes(
     column: &ColumnChunks,
     rows: &[u64],
+    past_cap: PastPointCap,
     source: &Source,
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
-    if !point_sized(rows.len() as u64) {
+    if past_cap == PastPointCap::Taken && !point_sized(rows.len() as u64) {
+        observe!(LocatedIdsTaken(rows.len() as u64));
         return taken_codes(column, rows, source, session).await;
     }
     let mut codes = probe_buffer(rows.len());

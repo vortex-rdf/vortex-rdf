@@ -555,6 +555,54 @@ async fn a_stream_pulled_once_reads_only_its_first_chunk_s_blocks() {
     }
 }
 
+/// A stream's chunk of more rows than a point read takes is read through
+/// the leaves' probes still, where a read of the same rows at once takes
+/// them by Vortex: run 0 of
+/// [`checked_by_id_quads`] (3,000 matches, on every second row) streamed at
+/// 8,192 rows a chunk is one chunk of all 3,000, and on file none of its
+/// free columns (`s` and `g`, 3,000 rows a read) is taken, where
+/// `probe_codes` of the run takes both; the checks' reads, a block's rows
+/// each, are of other sizes. In memory neither read takes. Built in memory,
+/// read into memory and on file.
+#[tokio::test]
+async fn a_chunk_past_the_point_cap_is_read_through_the_probes() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = checked_by_id_quads();
+    let reference = IndexConfig::Reference.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    let taken = |rec: &Recorder| {
+        rec.picked(|event| match event {
+            Event::LocatedIdsTaken(3_000) => Some(3_000),
+            _ => None,
+        })
+        .len()
+    };
+    for (residency, store) in &stores {
+        let (p, o) = checked_by_id_codes(store, 0).await;
+        let probe = Probe::from(CodePattern::new(None, Some(p), Some(o), None));
+        let rec = Recorder::start();
+        let chunks = chunk_rows(store, &probe, &QuadColumn::ALL, 8_192).await;
+        let streamed = taken(&rec);
+        drop(rec);
+        let rec = Recorder::start();
+        let whole = store.probe_codes(&probe).await.unwrap();
+        let read = taken(&rec);
+        drop(rec);
+        let rows: Vec<Vec<TermCode>> = code_rows::<4>(&whole)
+            .iter()
+            .map(|row| row.to_vec())
+            .collect();
+        assert_eq!(rows.len(), 3_000, "{residency}: the run's matches");
+        assert_eq!(chunks.len(), 1, "{residency}: one chunk");
+        assert_eq!(chunks.concat(), rows, "{residency}: the chunk's rows");
+        let want = if *residency == "on file" { 2 } else { 0 };
+        assert_eq!(read, want, "{residency}: the whole read's takes");
+        assert_eq!(streamed, 0, "{residency}: the chunk's takes");
+    }
+}
+
 /// The windows and capped counts of the runs [`checked_by_id_quads`]
 /// builds, whose matches sit in a 64-row first piece, past it, past a
 /// 4,096-row first block, sparsely or nowhere, cut the run's whole answer:

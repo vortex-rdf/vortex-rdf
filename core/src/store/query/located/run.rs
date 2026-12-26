@@ -188,6 +188,23 @@ impl Rows {
     }
 }
 
+/// A chunk's rows, borrowed where they are held ([`Rows`]): a stream's
+/// chunk, read without copying the ids out
+/// ([`columns_of`](LocatedRun::columns_of)).
+pub(super) enum RowsRef<'a> {
+    Run(Range<u64>),
+    Ids(&'a [u64]),
+}
+
+impl RowsRef<'_> {
+    pub(super) fn len(&self) -> u64 {
+        match self {
+            RowsRef::Run(run) => run.end - run.start,
+            RowsRef::Ids(ids) => ids.len() as u64,
+        }
+    }
+}
+
 impl LocatedRun {
     /// The run at `positions` of `table`, its rows passing `checks`; no
     /// statistics asked yet.
@@ -464,9 +481,11 @@ impl LocatedRun {
         Ok(rows)
     }
 
-    /// The `(s, p, o, g)` code columns of a block's `rows`, each what
-    /// [`column`](Self::column) reads, written out here: a probe of a few
-    /// rows reads all four, and a call for each cost it 2% more instructions.
+    /// The `(s, p, o, g)` code columns of a block's `rows`, each read as
+    /// [`column`](Self::column) reads a chunk's but ids past the point-read
+    /// cap, taken at once ([`Column::take`]), written out here: a probe of a
+    /// few rows reads all four, and a call for each cost it 2% more
+    /// instructions.
     pub(super) async fn columns(&self, rows: &Rows) -> Result<[Buffer<TermCode>; 4]> {
         let mut out: [Buffer<TermCode>; 4] = Default::default();
         for (slot, column) in out.iter_mut().enumerate() {
@@ -480,28 +499,30 @@ impl LocatedRun {
         Ok(out)
     }
 
-    /// The code columns `wanted` of a block's `rows`, in that order
+    /// The code columns `wanted` of a chunk's `rows`, in that order
     /// ([`column`](Self::column)): no other column is read.
     pub(super) async fn columns_of(
         &self,
-        rows: &Rows,
+        rows: RowsRef<'_>,
         wanted: &[QuadColumn],
     ) -> Result<Vec<Buffer<TermCode>>> {
         let mut out = Vec::with_capacity(wanted.len());
         for column in wanted {
-            out.push(self.column(column.index(), rows).await?);
+            out.push(self.column(column.index(), &rows).await?);
         }
         Ok(out)
     }
 
-    /// Slot `slot`'s codes at a block's `rows`: a bound slot's code repeated,
-    /// a free one's read from its column ([`Column::read`], [`Column::take`]).
-    async fn column(&self, slot: usize, rows: &Rows) -> Result<Buffer<TermCode>> {
+    /// Slot `slot`'s codes at a chunk's `rows`: a bound slot's code repeated,
+    /// a free one's read from its column ([`Column::read`]), its ids through
+    /// the leaves' probes however many ([`Column::take_in_points`]), where a
+    /// whole read takes more than a point read's worth at once.
+    async fn column(&self, slot: usize, rows: &RowsRef<'_>) -> Result<Buffer<TermCode>> {
         let read = &self.table.columns()[slot];
         Ok(match (self.codes[slot], rows) {
-            (Some(code), _) => repeated(code, rows),
-            (None, Rows::Run(run)) => read.read(run.clone()).await?,
-            (None, Rows::Ids(ids)) => read.take(ids).await?,
+            (Some(code), _) => Buffer::from(filled(code, rows.len() as usize)),
+            (None, RowsRef::Run(run)) => read.read(run.clone()).await?,
+            (None, RowsRef::Ids(ids)) => read.take_in_points(ids).await?,
         })
     }
 
