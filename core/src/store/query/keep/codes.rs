@@ -101,6 +101,18 @@ impl Keep {
         Cow::Borrowed(self)
     }
 
+    /// The one code this keep admits, where it admits exactly one: a set of
+    /// that code alone, however often it names it, or the range of it alone.
+    pub(in crate::store::query) fn one_code(&self) -> Option<TermCode> {
+        match self {
+            Keep::Set(set) => {
+                let (&first, rest) = set.as_slice().split_first()?;
+                rest.iter().all(|&code| code == first).then_some(first)
+            }
+            Keep::Range(lo, hi) => (lo.checked_add(1) == Some(*hi)).then_some(*lo),
+        }
+    }
+
     /// The keep compiled for a row loop over at most `rows` rows: a range,
     /// or a set of consecutive codes ([`as_searched`](Self::as_searched)),
     /// as a compare; any other set as a bitmap over its span or a binary

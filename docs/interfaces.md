@@ -109,9 +109,9 @@ tokens, and run their batches of probes, through core's `blocking` module
 
 A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
-[`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L93) parses one
+[`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L276):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L277):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -121,7 +121,7 @@ keeps checked as it is read, so the run is read once up to the window's
 last row and the stream holds only its place in it; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L333) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L334) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its
@@ -314,8 +314,24 @@ few rows rather than a common object's many, and a rare object's few rather
 than a hub subject's many.
 A probe that binds terms, alone or beside codes, takes the same run,
 after one dictionary search per term, on a store whose rows are all in its
-term dictionary; a term the dictionary lacks matches nothing. A probe's
-keeps apply to its run: a keep on a slot the pattern binds keeps the run
+term dictionary; a term the dictionary lacks matches nothing. A keep that
+admits one code alone (a set of that code, however often it names it, or
+the range of it alone) on a subject, predicate or object the pattern leaves
+free binds that slot to the code first, the first such keep on its column
+if there are several, the keep dropped and any other on its column checked
+as before, wherever the probe so bound reads its rows in the order the keep
+keeps them: on a store without a copy index, and on one with a copy index
+whose quad table is sorted by subject, a predicate there only beside a
+bound subject or object (`? p ? ?` reads `index:posg`'s run, sorted by
+object, where a keep on `p` of `? ? ? ?` keeps the quad table's rows in
+their order). A graph is never bound so. Only a probe of a view that
+selects every row binds (a store, or a view whose match on file left every
+row to a filter), and only in the reads that answer a probe from a run:
+`count_probe`, `count_many`, `probe_codes`, `probe_code_chunks`, and
+`probe_rows` and `probe_row_chunks` on a store whose rows are all in its
+dictionary. `run_probe` and `probe_statistics`, which build the probe's
+view, bind none. A probe's keeps apply to its run: a keep on a slot the
+pattern binds keeps the run
 or none of it, by the bound code; one on the slot the run is sorted by
 (the key after its bound prefix: `o` of `s p ? ?`, `s` of `? p o ?` in
 `index:posg`) narrows the run by binary search, a range, a set of one

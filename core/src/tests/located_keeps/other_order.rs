@@ -10,6 +10,7 @@
 use super::*;
 use vortex_buffer::Buffer;
 
+use crate::store::test_hooks::ForcedKeepsBound;
 use crate::store::test_hooks::ForcedViewListingRows;
 
 /// Four hubs, each linked and tagged to the same 3,000 nodes, both rows of
@@ -231,6 +232,8 @@ async fn a_subject_runs_wide_object_range_lists_its_slice() {
 /// binary search: the four hubs' rows, in base order.
 #[tokio::test]
 async fn an_object_run_lists_a_predicate_set_from_its_copy() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -320,6 +323,8 @@ async fn a_graph_bound_subject_run_lists_only_its_graph() {
 /// rows the objects hold in the subject's run.
 #[tokio::test]
 async fn a_subject_run_narrowed_to_a_predicate_lists_within_it() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }

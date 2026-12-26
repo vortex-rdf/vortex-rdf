@@ -17,6 +17,7 @@ use super::*;
 use crate::observe::Event;
 use crate::store::indexes::IndexType;
 use crate::store::query::located::locate_enabled;
+use crate::store::test_hooks::ForcedKeepsBound;
 use crate::{CodePattern, Keep, Probe, QuadColumn};
 
 mod gap;
@@ -119,6 +120,8 @@ async fn pinned_keeps_keep_the_run_or_nothing() {
 /// order, window for window.
 #[tokio::test]
 async fn sorted_keeps_narrow_the_run_by_search() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }
@@ -359,6 +362,8 @@ async fn assert_kept_reads(
 /// count counts them; an empty keep beside it leaves no row.
 #[tokio::test]
 async fn tested_keeps_filter_the_run_rows() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     if !locate_enabled() {
         return;
     }

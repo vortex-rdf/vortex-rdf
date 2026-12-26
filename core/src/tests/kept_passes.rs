@@ -5,6 +5,7 @@
 //! probe's, whatever the keeps, their order, the window and the residency.
 
 use super::*;
+use crate::store::test_hooks::ForcedKeepsBound;
 use crate::zone_stats::zone_map::ZONE_ROWS;
 use crate::{CodePattern, Keep, Probe, QuadColumn};
 
@@ -202,6 +203,8 @@ async fn kept_case<'s>(
     reason = "the consumed pieces are a list of ranges, and some cases hold just one"
 )]
 async fn a_kept_window_on_file_reads_only_the_splits_up_to_its_last_row() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     let (_dir, stores) = kept_stores().await;
     let (store, probe, whole) = kept_case(&stores, "on file", "a:").await;
     let n = whole.len();
@@ -344,6 +347,8 @@ pub(super) fn pieces_and_parts(rec: &mut Recorder) -> (Vec<usize>, Vec<usize>) {
 /// known, compared no more. Each answer is the whole kept match's slice.
 #[tokio::test]
 async fn a_kept_window_in_memory_compares_only_the_parts_up_to_its_last_row() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedZones;
 
     let (_dir, stores) = kept_stores().await;
@@ -468,6 +473,8 @@ fn compares_and_parts(rec: &mut Recorder) -> (Vec<u64>, Vec<usize>) {
 /// kept match's slice.
 #[tokio::test]
 async fn a_kept_window_over_a_small_base_compares_only_its_first_zone() {
+    // A keep of one code here reaches its own path, not the slot it would bind.
+    let _keeps_unbound = ForcedKeepsBound::set(false);
     use crate::store::test_hooks::ForcedZones;
 
     let quads = graph_modular_quads(4 * ZONE_ROWS, 6, 3, 50, &[GraphName::DefaultGraph]);

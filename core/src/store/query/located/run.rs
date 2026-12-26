@@ -4,7 +4,7 @@
 
 use super::column::{Column, Columns};
 use super::keep::{RowTest, RunKeep};
-use super::listed::Relisting;
+use super::listed::{ListedRows, Relisting};
 use super::statistics::Statistics;
 use crate::error::Result;
 use crate::observe::observe;
@@ -81,21 +81,18 @@ pub(super) enum RunTable {
         span: Option<Range<u64>>,
     },
     /// The quad-table rows a set or range keep lists in that slot's own index
-    /// (`located/listed.rs`): `ids` lists them, one a position, and the quad
+    /// (`located/listed.rs`): `rows` lists them, one a position, and the quad
     /// table's columns (`quads`) read them, as a reference run's are read at
-    /// its `rid`s. They ascend, but where `ends` holds where each run of the
-    /// keep's codes that the checks in place leave rows of ends among them:
-    /// those runs, each ascending, then come as the index lists them, for a
-    /// count to take unmerged, unread where nothing is left to check, else
-    /// walked a run at a time where they are long enough
-    /// ([`counts_unmerged`](LocatedRun::counts_unmerged)). A count over
-    /// shorter runs, and any other read, merges them first
-    /// ([`merge_listed`](LocatedRun::merge_listed)).
-    Listed {
-        ids: Buffer<u64>,
-        ends: Option<Box<[u64]>>,
-        quads: Columns,
-    },
+    /// its `rid`s. They ascend, but where [`ListedRows`] keeps where each
+    /// run of the keep's codes that the checks in place leave rows of ends
+    /// among them: those runs, each ascending, then come as the index lists
+    /// them, for a count to take unmerged, unread where nothing is left to
+    /// check, else walked a run at a time where they are long enough
+    /// ([`counts_unmerged`](LocatedRun::counts_unmerged)), and where the
+    /// listing checked none of their rows in place, read in place from the
+    /// index. A count over shorter runs, and any other read, lists and
+    /// merges them first ([`merge_listed`](LocatedRun::merge_listed)).
+    Listed { rows: ListedRows, quads: Columns },
 }
 
 impl RunTable {
@@ -301,8 +298,8 @@ impl LocatedRun {
                                 RunTable::Reference { rid, .. } => {
                                     rows.extend(rid.read(part).await?.iter())
                                 }
-                                RunTable::Listed { ids, .. } => {
-                                    rows.extend(listed_at(ids, part).iter())
+                                RunTable::Listed { rows: listed, .. } => {
+                                    rows.extend(listed.at(part).await?.iter())
                                 }
                             }
                         }
@@ -346,7 +343,7 @@ impl LocatedRun {
     /// positions, the span itself where no check is read; a reference
     /// run's, the row ids `rid` lists there, read over the span beside its
     /// check (its child's own `g`, the one column it holds) and picked in
-    /// the same pass; a listed run's, its ids there.
+    /// the same pass; a listed run's, its rows there ([`ListedRows::at`]).
     async fn positions_checked(&self, span: Range<u64>, bits: u32) -> Result<Rows> {
         let checks: Vec<(&Check, &Column)> = self
             .checks
@@ -361,7 +358,7 @@ impl LocatedRun {
         let ids = match &self.table {
             RunTable::Sorted { .. } => None,
             RunTable::Reference { rid, .. } => Some(rid.read(span.clone()).await?),
-            RunTable::Listed { ids, .. } => Some(listed_at(ids, span.clone())),
+            RunTable::Listed { rows, .. } => Some(rows.at(span.clone()).await?),
         };
         let Some(&(first, column)) = checks.first() else {
             return Ok(match ids {
@@ -520,18 +517,6 @@ impl LocatedRun {
 /// A bound slot's code at each of a block's `rows`.
 fn repeated(code: TermCode, rows: &Rows) -> Buffer<TermCode> {
     Buffer::from(filled(code, rows.len() as usize))
-}
-
-/// A listed run's rows at its positions `at`, shared with its list: rows
-/// that ascend, as every read of them takes them, none reaching past one
-/// of the codes' runs a count walks unmerged ([`RunTable::Listed`]).
-fn listed_at(ids: &Buffer<u64>, at: Range<u64>) -> Buffer<u64> {
-    let ids = ids.slice(at.start as usize..at.end as usize);
-    debug_assert!(
-        ids.is_sorted_by(|a, b| a < b),
-        "listed rows read across two runs"
-    );
-    ids
 }
 
 /// `column`'s values at `rows` (ascending), read for `check` (counted as
