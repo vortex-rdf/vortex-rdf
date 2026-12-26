@@ -159,7 +159,11 @@ impl PointRows {
     /// The values each of `probes`' columns holds at these rows, one a row,
     /// read as [`read`](Self::read) reads one column, with runs planned once
     /// for them all: listing a stretch of short runs' rows costs about what
-    /// one column's read at them does.
+    /// one column's read at them does. A range's values, and each whole
+    /// run's, are appended to each column as its probe reads them
+    /// ([`SortedProbe::extend_into`], [`SortedProbe::extend_runs`]), no
+    /// column allocated zeroed; a stretch of short runs' rows is zeroed just
+    /// before their read.
     pub(super) fn read_columns(&self, probes: &[&SortedProbe<'_>]) -> Vec<Vec<u64>> {
         if probes.is_empty() {
             return Vec::new();
@@ -170,13 +174,22 @@ impl PointRows {
         };
         let len = planned.as_ref().map_or_else(|| self.len(), RunReads::len);
         (probes.iter())
-            .map(|probe| {
-                let mut out = vec![0; len];
-                match &planned {
-                    Some(planned) => probe.read_runs(planned, &mut out),
-                    None => self.read(probe, &mut out),
+            .map(|probe| match (&planned, self) {
+                (Some(planned), _) => {
+                    let mut out = Vec::with_capacity(len);
+                    probe.extend_runs(planned, &mut out);
+                    out
                 }
-                out
+                (None, PointRows::Range(range)) => {
+                    let mut out = Vec::with_capacity(len);
+                    probe.extend_into(range.start, len, &mut out);
+                    out
+                }
+                (None, _) => {
+                    let mut out = vec![0; len];
+                    self.read(probe, &mut out);
+                    out
+                }
             })
             .collect()
     }

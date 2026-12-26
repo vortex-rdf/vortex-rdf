@@ -117,10 +117,13 @@ impl Yields {
 
 /// The codes of `column` at `rows`, a run of any length: each leaf it spans
 /// read in place through that leaf's probe, found once, at most
-/// [`YIELD_ROWS`] rows between yields, into one buffer ([`probe_buffer`]);
+/// [`YIELD_ROWS`] rows between yields, appended to one list as the probes
+/// read them ([`LeafRows::extend_into`]), the list never allocated zeroed;
 /// a leaf whose encoding declines its probe taken on its own. A take of a
 /// run's positions costs more at every length: Vortex's decodes each chunk
 /// it touches into scratch, then gathers from there.
+///
+/// [`LeafRows::extend_into`]: vortex_rdf_encoded_search::LeafRows::extend_into
 pub(crate) async fn read_codes(
     column: &ColumnChunks,
     rows: Range<u64>,
@@ -128,8 +131,7 @@ pub(crate) async fn read_codes(
     session: &VortexSession,
 ) -> Result<Buffer<TermCode>> {
     // A count's window, or a run past the end, reads nothing.
-    let mut codes = probe_buffer((rows.end - rows.start) as usize);
-    let at = |row: u64| (row - rows.start) as usize;
+    let mut codes = Vec::with_capacity((rows.end - rows.start) as usize);
     let mut yields = Yields::new();
     let mut from = rows.start;
     while from < rows.end {
@@ -139,7 +141,7 @@ pub(crate) async fn read_codes(
                 while from < leaf_end {
                     yields.pace().await;
                     let to = leaf_end.min(from + yields.every);
-                    leaf.read_into(from, &mut codes[at(from)..at(to)]);
+                    leaf.extend_into(from, (to - from) as usize, &mut codes);
                     yields.decoded += to - from;
                     from = to;
                 }
@@ -149,12 +151,13 @@ pub(crate) async fn read_codes(
                 observe!(LocatedVortexRead(leaf_end - from));
                 let ids: Vec<u64> = (from..leaf_end).collect();
                 let taken = taken_codes(column, &ids, source, session).await?;
-                codes[at(from)..at(leaf_end)].copy_from_slice(&taken);
+                codes.extend_from_slice(&taken);
                 yields.decoded += leaf_end - from;
                 from = leaf_end;
             }
         }
     }
+    debug_assert_eq!(codes.len() as u64, rows.end - rows.start, "a code a row");
     Ok(Buffer::from(codes))
 }
 
@@ -187,8 +190,7 @@ pub(crate) async fn read_code_pieces(
                     yields.pace().await;
                     let to = leaf_end.min(from + CODE_PIECE_ROWS.min(yields.every));
                     codes.clear();
-                    codes.resize((to - from) as usize, 0);
-                    leaf.read_into(from, &mut codes);
+                    leaf.extend_into(from, (to - from) as usize, &mut codes);
                     piece(from, &codes);
                     yields.decoded += to - from;
                     from = to;

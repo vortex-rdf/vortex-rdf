@@ -145,9 +145,9 @@ impl ColumnChunks {
         // The leaf the last read reached and its probe, where the next read
         // most often starts: runs a search found lie several to a leaf.
         let mut last = None;
-        // The output grows a read at a time, each piece zeroed just before
-        // its read: zeroes written long before leave the cache, and the read
-        // misses on every line again.
+        // The output grows a read at a time: a run's piece appended as the
+        // leaf's probe reads it (`SortedProbe::extend_into`), and a
+        // stretch's rows zeroed just before their read.
         for read in runs.reads() {
             match read {
                 RunRead::Whole(run) => {
@@ -159,10 +159,10 @@ impl ColumnChunks {
                             return Ok(None);
                         };
                         let to = end.min(leaf.end());
-                        let at = values.len();
-                        values.resize(at + (to - from) as usize, 0);
                         let first = (from - leaf.row_offset) as usize;
-                        probe.probe().read_into(first, &mut values[at..]);
+                        probe
+                            .probe()
+                            .extend_into(first, (to - from) as usize, &mut values);
                         from = to;
                     }
                 }
@@ -195,6 +195,7 @@ impl ColumnChunks {
                 }
             }
         }
+        debug_assert_eq!(values.len(), runs.len(), "a value a row");
         Ok(Some(values))
     }
 
@@ -353,6 +354,22 @@ impl LeafRows<'_> {
         );
         self.probe
             .read_into((first - self.row_offset) as usize, out);
+    }
+
+    /// The values at the absolute rows `first..first + len`, appended to
+    /// `out`: what [`Self::read_into`] reads into a buffer of `len` values,
+    /// appended as [`SortedProbe::extend_into`] appends.
+    ///
+    /// # Panics
+    /// Panics if the rows leave the window.
+    pub fn extend_into(&self, first: u64, len: usize, out: &mut Vec<u64>) {
+        let rows = self.rows();
+        assert!(
+            rows.start <= first && first + len as u64 <= rows.end,
+            "rows {first}..+{len} outside the window {rows:?}"
+        );
+        self.probe
+            .extend_into((first - self.row_offset) as usize, len, out);
     }
 
     /// The values at the absolute `rows`, in their order, into `out`, read

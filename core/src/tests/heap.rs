@@ -114,3 +114,12 @@ pub(crate) fn zeroed_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let (out, meter) = metered(f);
     (out, meter.zeroed)
 }
+
+/// A runtime that polls on the calling thread, whose allocations the
+/// thread's meter then counts.
+pub(crate) fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
