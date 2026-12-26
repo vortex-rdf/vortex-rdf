@@ -305,6 +305,45 @@ impl<'a> SortedProbe<'a> {
         }
     }
 
+    /// The exact values at `start..start + len`, appended to `out`: what
+    /// [`Self::read_into`] reads into a buffer of `len` values, with no
+    /// buffer filled first for the read to write over. Values append as
+    /// they are read, except under a frame of reference a chunk, deltas,
+    /// sparse or run-length values, which read into a zeroed tail. Needs no
+    /// sort order.
+    ///
+    /// # Panics
+    /// Panics if `start + len > self.len()`.
+    pub fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        assert!(
+            start.checked_add(len).is_some_and(|end| end <= self.len()),
+            "{len} values from {start} out of bounds"
+        );
+        self.root.extend_into(start, len, out);
+    }
+
+    /// The exact values at the rows of `runs`, in order, appended to `out`
+    /// (one a row): what [`Self::read_runs`] reads into a buffer of their
+    /// rows, each run read whole appended as it is read
+    /// ([`Self::extend_into`]) and each stretch of shorter runs read at its
+    /// rows into a zeroed tail. Needs no sort order.
+    ///
+    /// # Panics
+    /// Panics if a run's rows reach past `self.len()`.
+    pub fn extend_runs(&self, runs: &RunReads, out: &mut Vec<u64>) {
+        out.reserve(runs.len());
+        for read in runs.reads() {
+            match read {
+                RunRead::Whole(run) => self.extend_into(run.start, run.len(), out),
+                RunRead::Listed(rows) => {
+                    let at = out.len();
+                    out.resize(at + rows.len(), 0);
+                    self.read_at(rows, &mut out[at..]);
+                }
+            }
+        }
+    }
+
     /// Pre-order encoding kinds of the resolved tree, for tests and
     /// diagnostics.
     pub fn node_kinds(&self) -> Vec<NodeKind> {

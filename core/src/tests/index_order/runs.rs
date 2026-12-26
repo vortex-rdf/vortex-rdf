@@ -400,3 +400,51 @@ async fn kept_runs_and_rows_read_only_the_unpinned_codes_asked() {
         }
     }
 }
+
+/// Point reads off the index's columns fill memory never allocated zeroed,
+/// read into memory and off the file: the runs a probe's keep finds, a
+/// searched view's runs and a view's one run, each run's codes appended to
+/// its columns as the probes read them ([`SortedProbe::extend_runs`],
+/// [`SortedProbe::extend_into`]).
+///
+/// [`SortedProbe::extend_into`]: vortex_rdf_encoded_search::SortedProbe::extend_into
+/// [`SortedProbe::extend_runs`]: vortex_rdf_encoded_search::SortedProbe::extend_runs
+#[test]
+fn point_reads_fill_memory_never_zeroed() {
+    use crate::tests::heap::{current_thread_runtime, peak_growth, zeroed_allocations};
+
+    let runtime = current_thread_runtime();
+    // The rows a read returns and how many buffers it asked zeroed, on its
+    // second run: the first resolves the probes its columns keep. A third
+    // run shows the meter sees the read's buffers, its rows' codes at least.
+    let metered = |read: &dyn Fn() -> usize| {
+        read();
+        let (rows, zeroed) = zeroed_allocations(read);
+        let (_, grown) = peak_growth(read);
+        assert!(grown >= rows * 8, "{grown} bytes held for {rows} rows");
+        (rows, zeroed)
+    };
+    let gathered =
+        |view: &VortexRdfStore| runtime.block_on(view.code_columns_gathered()).unwrap()[0].len();
+    for (residency, _dir, store) in runtime.block_on(point_read_stores()) {
+        let (p, all) = runtime.block_on(p2_view(&store));
+        let (kept, rows, _) = runtime.block_on(searched_view(&store));
+        let mut probe = Probe::from(CodePattern::new(None, Some(rows[0][1]), None, None));
+        probe.keeps = vec![(QuadColumn::O, Keep::set(objects_of(&rows)))];
+        let runs = metered(&|| runtime.block_on(store.probe_codes(&probe)).unwrap()[0].len());
+        assert_eq!(runs, (rows.len(), 0), "{residency}: a probe's kept runs");
+        let viewed = metered(&|| gathered(&kept));
+        assert_eq!(viewed, (rows.len(), 0), "{residency}: a view's runs");
+        // A view of one object's run reads it as one range.
+        let object = all[0][2];
+        let one = runtime
+            .block_on(p.keep(QuadColumn::O, &Keep::set([object])))
+            .unwrap();
+        let run = all.iter().filter(|row| row[2] == object).count();
+        assert_eq!(
+            metered(&|| gathered(&one)),
+            (run, 0),
+            "{residency}: a view's one run"
+        );
+    }
+}

@@ -39,13 +39,13 @@ fn ends_read_through_a_zeroed_tail_walk_up_to_4_runs_a_row() {
     );
 }
 
-/// A node walks its ends by how they append: plain ends up to 128 runs
-/// a row, ends behind a dictionary, which append through a zeroed tail,
-/// up to 4.
+/// A node walks its ends by how they append: plain ends, and ends behind a
+/// dictionary, which append as they read, up to 128 runs a row; ends
+/// behind a frame a chunk, which append through a zeroed tail, up to 4.
 #[test]
 fn a_node_walks_its_ends_by_how_they_append() {
-    // 1,000 runs of three rows, their ends stored plain and behind a
-    // dictionary of themselves.
+    // 1,000 runs of three rows, their ends stored plain, behind a
+    // dictionary of themselves, and behind a frame of reference 0.
     let ends: Vec<u64> = (1..=1_000).map(|run| 3 * run).collect();
     let codes: Vec<u16> = (0..1_000).collect();
     let values: Vec<u64> = (0..1_000).collect();
@@ -64,14 +64,28 @@ fn a_node_walks_its_ends_by_how_they_append() {
         0,
         3_000,
     );
+    let behind_frames = RunEndNode::new(
+        Node::ChunkedFoR {
+            references: Box::new(Node::Primitive(Words::U64(&[0]))),
+            offset: 0,
+            child: Box::new(Node::Primitive(Words::U64(&ends))),
+        },
+        Node::Primitive(Words::U64(&values)),
+        0,
+        3_000,
+    );
     assert!(plain.walks(100 * 4, 4), "plain ends, 100 runs a row");
     assert!(
-        !behind_dict.walks(100 * 4, 4),
+        behind_dict.walks(100 * 4, 4),
         "dictionary ends, 100 runs a row"
     );
     assert!(
-        behind_dict.walks(4 * 20, 20),
-        "dictionary ends, 4 runs a row"
+        !behind_frames.walks(100 * 4, 4),
+        "ends behind frames, 100 runs a row"
+    );
+    assert!(
+        behind_frames.walks(4 * 20, 20),
+        "ends behind frames, 4 runs a row"
     );
 }
 

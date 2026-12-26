@@ -199,8 +199,8 @@ impl Column {
                 }
                 let (start, end) = (rows.start as usize, rows.end as usize);
                 if point_sized(rows.end - rows.start) {
-                    let mut codes = probe_buffer(end - start);
-                    probe.probe().read_into(start, &mut codes);
+                    let mut codes = Vec::with_capacity(end - start);
+                    probe.probe().extend_into(start, end - start, &mut codes);
                     return Ok(Buffer::from(codes));
                 }
                 observe!(LocatedVortexRead(rows.end - rows.start));

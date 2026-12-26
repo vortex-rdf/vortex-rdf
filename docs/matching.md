@@ -1342,7 +1342,7 @@ runs the in-memory gather's kernels over the wire-encoded leaves, where the
 scan's row mask would filter a run-end column run by run over every split it
 touches. A take whose
 ids span leaves decodes each leaf's share on its own
-([`ColumnChunks::take`](../encoded-search/src/layout/reads.rs#L240)): decoded as one
+([`ColumnChunks::take`](../encoded-search/src/layout/reads.rs#L241)): decoded as one
 chunk, each share would decode its whole leaf before gathering its rows.
 
 A one-shot read (`code_columns_gathered`, `quads_vec`, `shared_quads_vec`,

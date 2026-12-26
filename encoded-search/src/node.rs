@@ -286,13 +286,18 @@ impl Node<'_> {
         }
     }
 
-    /// The values at `start..start + len`, appended to `out`, each written
-    /// once: [`Self::read_into`] writes over a buffer its caller filled
-    /// first, and zeroing thousands of values costs about what reading them
-    /// does. Plain words, constants, sequences, frames of reference,
-    /// windows and bit-packed values append as they read; any other kind
-    /// reads into a zeroed tail.
+    /// The values at `start..start + len`, appended to `out`:
+    /// [`Self::read_into`] writes over a buffer its caller filled first, and
+    /// zeroing thousands of values costs about what reading them does. Plain
+    /// words, constants, sequences, bit-packed values and run ends append as
+    /// they read, and frames of reference, windows, dictionaries (by their
+    /// codes) and chunks as what they hold does; any other kind (a frame of
+    /// reference a chunk, deltas, sparse or run-length values) reads into a
+    /// zeroed tail.
     pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        if len == 0 {
+            return;
+        }
         out.reserve(len);
         match self {
             Node::Primitive(w) => w.extend_into(start, len, out),
@@ -320,6 +325,13 @@ impl Node<'_> {
             Node::Slice {
                 child, start: at, ..
             } => child.extend_into(at + start, len, out),
+            Node::RunEnd(r) => r.extend_into(start, len, out),
+            Node::Dict(d) => d.extend_into(start, len, out),
+            Node::Chunked { chunks, .. } => {
+                for (node, from, take, _) in chunk_windows(chunks, start, len) {
+                    node.extend_into(from, take, out);
+                }
+            }
             _ => {
                 let at = out.len();
                 out.resize(at + len, 0);
@@ -329,17 +341,22 @@ impl Node<'_> {
     }
 
     /// Whether [`Self::extend_into`] appends this node's values as it reads
-    /// them, none zeroed first: plain words, constants, sequences and
-    /// bit-packed values, and frames of reference and windows over one of
-    /// those. A batched run-end read walks more of its ends where they
-    /// append so ([`RunEndNode::read_indices_into`]).
+    /// them, none zeroed first: plain words, constants, sequences,
+    /// bit-packed values and run ends; frames of reference, windows and
+    /// dictionaries over codes that append so. A batched run-end read walks
+    /// more of its ends where they append so
+    /// ([`RunEndNode::read_indices_into`]). Chunks answer no without asking
+    /// each chunk: no store writes chunked ends, and asking each made this
+    /// check a call of its own, which made that read about 10% slower.
     pub(crate) fn extends_unzeroed(&self) -> bool {
         match self {
             Node::Primitive(_)
             | Node::Constant { .. }
             | Node::Sequence { .. }
-            | Node::BitPacked(_) => true,
+            | Node::BitPacked(_)
+            | Node::RunEnd(_) => true,
             Node::FoR { child, .. } | Node::Slice { child, .. } => child.extends_unzeroed(),
+            Node::Dict(d) => d.extends_unzeroed(),
             _ => false,
         }
     }

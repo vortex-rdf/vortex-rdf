@@ -96,6 +96,21 @@ impl<'a> DictNode<'a> {
         resolve_values(&self.values, out);
     }
 
+    /// The values at `start..start + len`, appended to `out`: the codes'
+    /// range appended whole ([`Node::extend_into`]), then resolved where
+    /// they lie.
+    pub(crate) fn extend_into(&self, start: usize, len: usize, out: &mut Vec<u64>) {
+        let at = out.len();
+        self.codes.extend_into(start, len, out);
+        resolve_values(&self.values, &mut out[at..]);
+    }
+
+    /// Whether [`Self::extend_into`] appends as it reads, none zeroed
+    /// first: where the codes do.
+    pub(crate) fn extends_unzeroed(&self) -> bool {
+        self.codes.extends_unzeroed()
+    }
+
     /// The values at ascending `indices`, each shifted by `base_offset`, into
     /// `out`: the codes read in one batch, then resolved.
     pub(crate) fn read_indices_into(&self, indices: &[usize], base_offset: usize, out: &mut [u64]) {
