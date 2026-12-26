@@ -111,7 +111,7 @@ A `Probe` binds each position to a term or to its code (`Slot`; a
 `CodePattern` converts to a probe of codes, and
 [`Probe::from_slots`](../core/src/store/query/batch/probe.rs#L95) parses one
 from the spelled terms and codes the bindings take), and streams through
-[`probe_code_chunks`](../core/src/store/query/batch.rs#L279):
+[`probe_code_chunks`](../core/src/store/query/batch.rs#L282):
 `probe_codes`' rows in its order, as chunks of the code columns asked for.
 A probe that a located run answers (its terms looked up as codes first,
 on a store whose rows are all in its term dictionary, and its keeps
@@ -121,10 +121,13 @@ each block keeps checked as it is read, so the run is read once up to the
 window's last row whatever `batch_rows` is; the stream holds its place in
 the walk and the rows kept but not yet handed out, reads the next block
 only once those run short of a chunk, and hands them out in chunks of
-exactly `batch_rows` rows but the last; any other probe
+`batch_rows` rows but the last, but where a pull has read as many rows of
+the run, and 4,096 at least, without filling one: it then hands out the
+rows it holds, so a run whose matches are sparse streams its first rows
+without being read to its end; any other probe
 streams its view's `code_chunks`. Every binding's code chunks are built on
 it (`match_code_chunks`, `matchCodeChunks`).
-[`probe_row_chunks`](../core/src/store/query/batch.rs#L336) reads a probe of
+[`probe_row_chunks`](../core/src/store/query/batch.rs#L339) reads a probe of
 any store in chunks (`QuadRows`): a store whose rows are all in its
 dictionary as code columns beside the `DictReader` that spells them, any
 other as `SharedQuad`s, each chunk of its

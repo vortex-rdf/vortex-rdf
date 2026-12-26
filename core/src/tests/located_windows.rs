@@ -2,8 +2,10 @@
 //! located run answers, windowed and streamed by
 //! [`probe_code_chunks`](VortexRdfStore::probe_code_chunks) over a subset of
 //! the columns, yields the run's whole answer cut to the window, each row
-//! projected to the subset, in chunks of `batch_rows` rows but the last, and
-//! walks the run as [`probe_codes`](VortexRdfStore::probe_codes) of the
+//! projected to the subset, in chunks of `batch_rows` rows but the last (or
+//! short, where a pull has read as many rows of a sparse run, and 4,096 at
+//! least), and walks the run as
+//! [`probe_codes`](VortexRdfStore::probe_codes) of the
 //! window does, reading the same blocks;
 //! [`count_probe`](VortexRdfStore::count_probe) counts the window's rows and
 //! `probe_codes` reads them. The stores hold
@@ -511,6 +513,44 @@ async fn a_limited_window_of_a_run_checked_by_id_starts_small() {
                 assert_eq!(streamed.concat().len(), want, "{what}: streamed at {batch}");
                 assert_eq!(read, blocks, "{what}: the blocks streamed at {batch}");
             }
+        }
+    }
+}
+
+/// A stream pulled once and dropped reads only the blocks its first chunk
+/// needed: unwindowed at 25 rows a chunk, run 0 of [`checked_by_id_quads`]
+/// (a match on every second row) reads its first 4,096-row block and hands
+/// out 25 of its matches; run 3 (six matches 997 rows apart) reads the same
+/// block and hands out the four matches it holds, short of a chunk, rather
+/// than read the rest of the run for 25 it never holds. Built in memory,
+/// read into memory and on file.
+#[tokio::test]
+async fn a_stream_pulled_once_reads_only_its_first_chunk_s_blocks() {
+    if !locate_enabled() {
+        return;
+    }
+    let quads = checked_by_id_quads();
+    let reference = IndexConfig::Reference.types();
+    let (_dir, stores) = residencies(&quads, LayoutStrategy::Dictionary, reference).await;
+    for (residency, store) in &stores {
+        for (k, rows) in [(0, 25), (3, 4)] {
+            let (p, o) = checked_by_id_codes(store, k).await;
+            let pattern = CodePattern::new(None, Some(p), Some(o), None);
+            let what = format!("{residency}: run {k}");
+            let rec = Recorder::start();
+            let mut stream = store
+                .probe_code_chunks(&Probe::from(pattern), &QuadColumn::ALL, 25)
+                .await
+                .unwrap();
+            let first = stream.try_next().await.unwrap().expect("a first chunk");
+            drop(stream);
+            let read = rec.picked(|event| match event {
+                Event::LocatedBlock(block) => Some(*block),
+                _ => None,
+            });
+            drop(rec);
+            assert_eq!(first[0].len(), rows, "{what}: the first chunk's rows");
+            assert_eq!(read, vec![4_096], "{what}: the blocks read");
         }
     }
 }

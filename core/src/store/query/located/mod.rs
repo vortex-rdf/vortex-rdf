@@ -295,8 +295,10 @@ impl VortexRdfStore {
     /// the run walked as [`window_rows`](LocatedRun::window_rows) walks it
     /// for the probe's window, whatever `batch_rows` is, each row read at
     /// most once and none past the window's last, and the rows the walk
-    /// keeps handed out in chunks of exactly `batch_rows` rows but the last
-    /// ([`LocatedRun::chunks`]). The run is located now and read as the
+    /// keeps handed out in chunks of `batch_rows` rows but the last, or
+    /// short where a pull has read as many rows of the run, and 4,096 at
+    /// least, without filling one ([`LocatedRun::chunks`]). The run is
+    /// located now and read as the
     /// stream is pulled; the stream holds its walk of the run, the rows kept
     /// and not yet handed out, and handles to the file's columns, nothing on
     /// the store.

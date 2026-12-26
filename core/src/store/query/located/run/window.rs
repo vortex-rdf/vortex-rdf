@@ -223,6 +223,7 @@ impl LocatedRun {
                         at: end,
                         block: next_block(block),
                     };
+                    walk.read += kept.end - kept.start;
                     return self.block(at + kept.start..at + kept.end).await.map(Some);
                 }
                 Stage::Blocks { at, block } => {
@@ -246,6 +247,7 @@ impl LocatedRun {
                         continue;
                     }
                     let next = at.saturating_add(block).min(self.walk_end(at));
+                    walk.read += next - at;
                     let rows = self.block(at..next).await?.windowed(&mut walk.window);
                     walk.stage = Stage::Blocks {
                         at: next,
@@ -272,6 +274,7 @@ impl LocatedRun {
                             continue;
                         }
                         let rows = part.rows.start - start..part.rows.end - start;
+                        walk.read += rows.end - rows.start;
                         let kept = self.block(rows).await?.windowed(&mut walk.window);
                         walk.stage = Stage::Zoned { parts, next };
                         return Ok(Some(kept));
@@ -415,7 +418,11 @@ impl LocatedRun {
     /// The window `offset..offset + limit` (`None`: to the last) of the
     /// run's matches as chunks of their code columns `wanted`, in that
     /// order, each of `batch_rows` rows (not 0: the caller checks) but the
-    /// last. The run is walked as a whole read of the window walks it
+    /// last, and but one a pull hands out short, holding fewer: a pull that
+    /// has read `batch_rows` rows of the run, and [`FIRST_GAP_BLOCK`] at
+    /// least, hands out the rows it holds, so a stream of a run whose
+    /// matches are sparse hands out its first rows without reading the run
+    /// to its end. The run is walked as a whole read of the window walks it
     /// ([`walk_block`](Self::walk_block)), but for a run with nothing left
     /// to test, whose window is read a block at a time rather than at once:
     /// a block read only once the rows held run short of a chunk, a chunk's
@@ -433,11 +440,13 @@ impl LocatedRun {
         use futures::StreamExt as _;
 
         let batch = batch_rows as u64;
+        let short_after = batch.max(FIRST_GAP_BLOCK);
         let walk = Walk::new(offset, limit, false, true);
         futures::stream::try_unfold(
             (self, walk, Held::new(), wanted),
             move |(mut run, mut walk, mut held, wanted)| async move {
-                while held.len() < batch {
+                let from = walk.read;
+                while held.len() < batch && (held.len() == 0 || walk.read - from < short_after) {
                     match run.walk_block(&mut walk).await? {
                         Some(rows) => held.push(rows),
                         None => break,
@@ -612,6 +621,8 @@ pub(in crate::store::query::located) struct Walk {
     /// Whether a run with nothing left to test is read a block at a time, as
     /// a stream reads it, its window's rows otherwise read at once.
     streamed: bool,
+    /// The rows of the run the walk has read.
+    read: u64,
     stage: Stage,
 }
 
@@ -654,6 +665,7 @@ impl Walk {
             whole,
             asks_late: first && !whole,
             streamed,
+            read: 0,
             stage: Stage::Start,
         }
     }
