@@ -13,8 +13,9 @@ fn packed_7() -> Vec<u32> {
     words
 }
 
-/// A packed node owns what its unchecked unpacks rely on: its bit width
-/// fits the word, and its buffer holds every chunk its rows reach.
+/// A packed node checks its packing when built: its bit width fits the
+/// word, and its buffer holds every chunk its rows reach, so no read of its
+/// rows fails the bounds check every unpack takes its words through.
 #[test]
 fn new_checks_the_packing() {
     let words = packed_7();
@@ -154,4 +155,59 @@ fn read_indices_batches_by_fastlanes_chunk() {
     let unpacked = unpacked_by(|| node.read_indices_into(&dense, 0, &mut out));
     assert_eq!(unpacked, 1_024 + 2);
     assert_eq!(out, dense.iter().map(|&i| at(i)).collect::<Vec<_>>());
+}
+
+/// A read past a node's words, at positions only a corrupt or crafted file
+/// gives (a dictionary code past its values), panics at the bounds check
+/// every unpack takes its chunk's words through, whichever way it unpacks
+/// them (one value at a time, at their positions, or the whole chunk) and
+/// whether the chunk starts past the words or inside them.
+#[test]
+fn reads_past_the_words_panic_at_their_bounds_check() {
+    let mut words = Vec::new();
+    let node = packed_16(&[1, 2, 3], &mut words);
+    // Half a chunk more words than the node's rows reach.
+    let mut longer = Vec::new();
+    packed_16(&[1, 2, 3], &mut longer);
+    longer.resize(longer.len() + 256, 0);
+    let half_more = PackedNode::new(Words::U32(&longer), 16, 0, 3, None).unwrap();
+    let tiers = [
+        (1, Tier::OneByOne),
+        (unpack_crossover::<u32>(), Tier::Positions),
+        (FL_CHUNK, Tier::Chunk),
+    ];
+    // Chunk 2 lies past words that hold chunk 0 only; chunk 1 of the longer
+    // words starts inside them and ends past them.
+    for (node, c) in [(&node, 2), (&half_more, 1)] {
+        for (n, tier) in tiers {
+            assert_eq!(unpack_tier::<u32>(n), tier);
+            let indices: Vec<usize> = (c * FL_CHUNK..c * FL_CHUNK + n).collect();
+            let mut out = vec![0; n];
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                node.read_indices_into(&indices, 0, &mut out);
+            }));
+            let panic = read.expect_err("a read past the words panics");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(
+                message.contains("bit-packed read past its words"),
+                "chunk {c}, {tier:?}: {message}"
+            );
+        }
+    }
+}
+
+/// The last position a read can name, past the words of a node at its
+/// word's full width, panics at the bounds check too, not in the arithmetic
+/// that finds its chunk.
+#[test]
+#[should_panic(expected = "bit-packed read past its words")]
+fn the_last_position_panics_at_the_bounds_check() {
+    // One chunk at 32 bits a value: 1,024 words.
+    let words = vec![0u32; 1_024];
+    let node = PackedNode::new(Words::U32(&words), 32, 0, FL_CHUNK, None).unwrap();
+    let _ = node.value_at(usize::MAX);
 }
