@@ -368,10 +368,12 @@ pub(crate) enum Event {
     LocatedKeepListed(u64),
     /// A listing's rows read off its codes' runs into one list of row ids,
     /// this many ids in it: as the listing lists them where it checks rows
-    /// in place or merges them, else before the first read that needs the
-    /// list, a count's too where the runs are too short on average to walk
-    /// in place. A count that reads no row builds none, nor one that walks
-    /// runs long enough in place.
+    /// in place or merges them, a reference index's range slice that it
+    /// checks none of in place aside, else before the first read that
+    /// needs the list, a count's too where the runs are too short on
+    /// average to walk in place, or are a slice's on file. A count that
+    /// reads no row builds none, nor one that walks runs long enough in
+    /// place, a slice's split into them in memory.
     LocatedListRead(u64),
     /// A probe's located run declined for the general match to answer: it
     /// holds a keep the general match looks up for less than testing the

@@ -2091,7 +2091,7 @@ A set or range on `p` or `o` that a run or view neither pins nor orders (`o`
 of a subject's run in the quad table or of a predicate's in `index:ref-p`,
 `p` of an object's in `index:ospg` or `index:ref-o`, either over every row)
 can be read from that slot's own index instead of tested at every row
-([`Listing`](../core/src/store/query/located/listed/listing.rs#L37)): a copy whose
+([`Listing`](../core/src/store/query/located/listed/listing.rs#L38)): a copy whose
 key leads with the slot (`index:posg` for `p`, `index:ospg` for `o`), else
 the slot's reference index (`index:ref-p`, `index:ref-o`). Each code's run
 there holds every row with the code in that slot. A copy's run is narrowed
@@ -2172,7 +2172,7 @@ row-id order: where each code's run ascends (a reference index's, or a
 copy's that ascends in base order) but the runs come out of row-id order,
 the listing leaves them as they come, with where each that the checks in
 place leave rows of ends
-([`listed_rows`](../core/src/store/query/located/listed/listing.rs#L458)).
+([`listed_rows`](../core/src/store/query/located/listed/listing.rs#L464)).
 Where it checks none of their rows in place, it leaves them unread in the
 index, every row of each run a row listed, and reads them into one list
 only for a read that needs it. A count with nothing left to check counts
@@ -2180,7 +2180,7 @@ them unread and unsorted, however short. One that checks rows walks them
 as they come, no block past a run's end, where they hold 64 rows or more on
 average, or 128 where their rows lie under 64 rows of span apart, close
 enough for the merge to set them as a bitmap's bits
-([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L371)),
+([`runs_worth_walking`](../core/src/store/query/located/run/window.rs#L381)),
 and merges shorter ones first: a block costs about what comparing 60 rows
 in the merge does (on file 0.2 µs against 3.5 ns a row), and a bitmap
 costs less a row. Runs left in the index that hold 512 rows or more on
@@ -2191,7 +2191,17 @@ which tells whether they come in row-id order and how close their rows
 lie. In memory, with glibc tuned as the Python bindings tune it, runs in
 row-id order of 256 rows took 1.15 times as long to walk a run at a time
 as to read and walk as one, and of 512 rows 0.96 times
-([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L526)).
+([`WALKED_IN_PLACE_RUN_ROWS`](../core/src/store/query/located/run/window.rs#L539)).
+A range's slice of a reference index, its codes' runs one after another,
+is left unread in the index too where no row of it is checked in place or
+dropped outside a span. A count in memory that checks rows splits it into
+those runs, a search a run, where the range's codes hold 512 rows or more
+on average, and walks them in place
+([`split`](../core/src/store/query/located/listed/listing.rs#L656)). On
+file, and in memory over fewer rows a code, the count reads and merges the
+slice first, as any other read does: on file, each run, spread over the
+base, would read the leaves of the columns its rows are checked on, which
+the merged rows read once, which pays over a few runs but not over many.
 A window or stream of the run, a count with a limit too, lists and merges
 them first, and runs read that ascend in row-id order as they come are
 taken as one ascending run, unsorted, whatever their length.

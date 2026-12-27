@@ -209,8 +209,9 @@ impl LocatedRun {
     /// whose positions are not, only while no keep's search has `narrowed`
     /// it, and over a base in global `(s, p, o, g)` order, its own then. The
     /// run is then the rows listed ([`listed_run`]): merged by row id, or
-    /// the codes' runs as they come, for a count to take unmerged, where
-    /// [`Listing::listed_rows`] leaves them so.
+    /// the codes' runs as they come, or a range's slice holding them,
+    /// unread, for a count to take unmerged, where [`Listing::listed_rows`]
+    /// leaves them so.
     pub(super) async fn listed(
         &mut self,
         store: &VortexRdfStore,

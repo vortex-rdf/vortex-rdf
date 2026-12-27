@@ -85,13 +85,15 @@ pub(super) enum RunTable {
     /// table's columns (`quads`) read them, as a reference run's are read at
     /// its `rid`s. They ascend, but where [`ListedRows`] keeps where each
     /// run of the keep's codes that the checks in place leave rows of ends
-    /// among them: those runs, each ascending, then come as the index lists
+    /// among them, or leaves a range's slice holding those runs unread:
+    /// those runs, each ascending, then come as the index lists
     /// them, for a count to take unmerged, unread where nothing is left to
     /// check, else walked a run at a time where they are long enough
     /// ([`counts_unmerged`](LocatedRun::counts_unmerged)), and where the
     /// listing checked none of their rows in place, read in place from the
-    /// index. A count over shorter runs, and any other read, lists and
-    /// merges them first ([`merge_listed`](LocatedRun::merge_listed)).
+    /// index, a range's slice split into them first in memory. A count over
+    /// shorter runs, and any other read, lists and merges them first
+    /// ([`merge_listed`](LocatedRun::merge_listed)).
     Listed { rows: ListedRows, quads: Columns },
 }
 

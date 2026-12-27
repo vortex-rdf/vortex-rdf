@@ -78,6 +78,29 @@ impl Column {
         Column(Arc::new(Probes::Memory(probe)))
     }
 
+    /// The runs of `rows`, which the column sorts, one a code there, found
+    /// now in memory: each from its first row in `rows`, the code read
+    /// there, to the end of that code's rows in `rows`, a search each.
+    /// `None` on file, where each search may fetch leaves.
+    pub(super) fn runs_now(&self, rows: Range<u64>) -> Option<Vec<Range<u64>>> {
+        match &*self.0 {
+            #[cfg(feature = "file-io")]
+            Probes::File { .. } => None,
+            Probes::Memory(probe) => {
+                let probe = probe.probe();
+                let mut runs = Vec::new();
+                let mut start = rows.start;
+                while start < rows.end {
+                    let code = probe.value_at(start as usize);
+                    let end = (probe.upper_bound(code) as u64).min(rows.end);
+                    runs.push(start..end);
+                    start = end;
+                }
+                Some(runs)
+            }
+        }
+    }
+
     /// The rows holding `code`, the whole column sorted: empty, at the
     /// insertion point, for a code it lacks. `None` declines: a file chunk
     /// the search crosses has no probe.
