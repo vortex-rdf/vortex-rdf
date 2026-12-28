@@ -28,7 +28,7 @@ publish = false
 vortex-rdf-core = { path = "../core" }
 # The counter a memory run reads, and the allocator it counts.
 bench-memory-stats = { path = "../js/bench/memory-stats" }
-mimalloc = "0.1.52"
+mimalloc = "3.0.0"
 oxrdf = "0.3.3"
 oxrdfio = "0.2.5"
 serde = { version = "1.0", features = ["derive"] }
