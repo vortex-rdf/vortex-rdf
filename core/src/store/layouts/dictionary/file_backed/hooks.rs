@@ -72,6 +72,12 @@ impl FileBackedDict {
         self.0.values.debug_read()
     }
 
+    /// The most decoded value leaves alive at once, kept or in use, since
+    /// the handle opened.
+    pub(crate) fn debug_value_leaves_peak(&self) -> usize {
+        self.0.values.debug_peak()
+    }
+
     /// What the kept value leaves are charged.
     pub(crate) fn debug_cached_value_bytes(&self) -> usize {
         self.0.values.debug_cached_bytes()

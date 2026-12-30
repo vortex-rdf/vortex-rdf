@@ -3,6 +3,7 @@
 //! demand. Beside the seam are the public handles on a store's dictionary,
 //! [`DictSnapshot`] and [`DictReader`].
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_buffer::Buffer;
@@ -12,9 +13,10 @@ use crate::store::layouts::{PatternCodes, QuadPattern};
 use crate::store::schema::TermCode;
 
 use super::FileBackedDict;
-use super::order::TypeSectionMap;
+use super::order::{TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::term_dict::TermDictionary;
+use super::values::CodeValues;
 use super::verdicts::FilterRanges;
 
 /// How a resolved Dictionary layout reaches its term dictionary: whole in
@@ -273,6 +275,39 @@ impl DictSnapshot {
     pub fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
         self.0.filter_ranges(predicate)
     }
+
+    /// The values `column` holds for `codes`, a row a code in the codes'
+    /// order; the codes may come in any order and repeat. A row is null
+    /// where its code has no value in the column: a term of a section of
+    /// another column or of none, and a term of its section's tail, whose
+    /// text spells no value the column holds
+    /// ([`TypeSection`](crate::TypeSection)). A column the dictionary holds
+    /// no value of is null at every row. No term is read. Terms of equal
+    /// values keep separate codes (`"10"` and `"010"` are two integers of
+    /// one value), so a read by code is exact per term. A code outside the
+    /// dictionary is an
+    /// [`InvalidInput`](crate::VortexRdfError::InvalidInput) error.
+    pub fn values_of_codes(&self, column: ValueColumn, codes: &[TermCode]) -> Result<CodeValues> {
+        self.0.values_of_codes(column, codes)
+    }
+
+    /// The values `column` holds for a range of codes, which is what
+    /// [`values_of_codes`](Self::values_of_codes) gives for the range's
+    /// codes in ascending order: a row for every code of the range, null
+    /// or not. Inside one section's
+    /// [`valued`](crate::TypeSection::valued) codes every row of the
+    /// section's column is set and none descends, so a caller can search
+    /// them; terms of equal values are adjacent rows. A range that is
+    /// reversed, or that starts or ends outside the dictionary's codes, is
+    /// an [`InvalidInput`](crate::VortexRdfError::InvalidInput) error; an
+    /// empty range inside them, or at their end, has no row.
+    pub fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        self.0.values_of_range(column, codes)
+    }
 }
 
 /// A handle on a Dictionary-layout store's term dictionary under either
@@ -440,6 +475,34 @@ impl DictReader {
         match &self.0 {
             DictAccess::Resident(dict) => dict.filter_ranges(predicate),
             DictAccess::FileBacked(dict) => dict.filter_ranges(predicate).await,
+        }
+    }
+
+    /// See [`DictSnapshot::values_of_codes`]. A file-backed dictionary reads
+    /// only the leaves of the column that hold the asked codes' values, each
+    /// once per call, and no term.
+    pub async fn values_of_codes(
+        &self,
+        column: ValueColumn,
+        codes: &[TermCode],
+    ) -> Result<CodeValues> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.values_of_codes(column, codes),
+            DictAccess::FileBacked(dict) => dict.values_of_codes(column, codes).await,
+        }
+    }
+
+    /// See [`DictSnapshot::values_of_range`]. A file-backed dictionary reads
+    /// only the leaves of the column that hold the range's values, each once
+    /// per call, and no term.
+    pub async fn values_of_range(
+        &self,
+        column: ValueColumn,
+        codes: Range<TermCode>,
+    ) -> Result<CodeValues> {
+        match &self.0 {
+            DictAccess::Resident(dict) => dict.values_of_range(column, codes),
+            DictAccess::FileBacked(dict) => dict.values_of_range(column, codes).await,
         }
     }
 }

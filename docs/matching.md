@@ -1573,6 +1573,31 @@ value, to tell their spellings apart; any other term is searched by the
 terms, in the windows the part spans
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 
+The handle reads a value column by code, so an aggregate or an expression
+takes a literal's value with no term decoded. `values_of_codes(column,
+codes)` answers for a list of codes, a row a code in the list's order, in any
+order and with repeats; `values_of_range(column, codes)` answers for a range
+of codes, a row for every code, ascending. `column` is a `ValueColumn`, the
+one `TypeSection::column` names for a section. Both answer a
+[`CodeValues`](../core/src/store/layouts/dictionary/values/by_code.rs#L25):
+the values in the column's type, a
+[`ValueBuffer`](../core/src/store/layouts/dictionary/values/by_code.rs#L35),
+beside their validity. `boolean` reads as `bool`, `int` as `i64`, `float` as
+`f32`, `double` and `number` as `f64`, and `decimal` as `i128` whole numbers
+of 10^-`scale`, at the column's precision and scale. A code is null where it
+has no value in the column: a code in a tail, a code in a section of another
+column or of none, and every code for a column the dictionary does not hold.
+A null row's value is 0 or `false`. Inside a section's `valued` range every
+row of the section's column is set and none descends, so a caller can search
+it; a range over anything else is the column's slice, with a row per code.
+Equal values keep separate codes (the integers `"10"` and `"010"`), so a read
+by code is exact per term. A code outside the dictionary is an `InvalidInput`
+error, where `decode_many` answers `None`; so is a range that is reversed or
+leaves the dictionary. A file-backed dictionary reads only the leaves that
+hold the asked codes' values, each once per call, through the cache of decoded
+value leaves ([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and
+no term; a resident one copies from the columns it holds.
+
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
 `!=` between numbers to XPath's `op:numeric-*` operators: an `xsd:float` is a
 single-precision value, an integer or a decimal meets a float as a float and a

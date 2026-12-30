@@ -170,6 +170,7 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
 - **Indexes**: for predicate and object lookups, `SecondaryByReference` stores row references. `SecondaryByCopy` stores two additional sorted copies of the quads.
 - **Queries**: a pattern selects a view of the store. Narrow it by a set or by ranges of term codes, request a page of rows, or count matches without exporting them.
 - **Filters**: the dictionary turns a test on a number, datatype, language or IRI prefix into ranges of term codes without reading every term. It checks other filters, such as a regular expression, term by term.
+- **Values**: in Rust, `values_of_codes` and `values_of_range` read the numbers and booleans behind term codes in their native types, without decoding the terms.
 
 ## Read more
 

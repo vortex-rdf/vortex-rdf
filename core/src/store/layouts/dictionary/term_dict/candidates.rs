@@ -25,13 +25,17 @@ pub(in super::super) fn check_candidates(codes: &[TermCode], code_space: CodeSpa
     // Ascending, so the ends bound every candidate.
     for &code in [codes.first(), codes.last()].into_iter().flatten() {
         if code_space.rank_of(code).is_none() {
-            return Err(VortexRdfError::InvalidInput(format!(
-                "code {code} is outside the dictionary ({} terms)",
-                code_space.len()
-            )));
+            return Err(outside_dictionary(code, code_space.len()));
         }
     }
     Ok(())
+}
+
+/// The error of a caller's code outside a dictionary of `terms` terms.
+pub(in super::super) fn outside_dictionary(code: TermCode, terms: usize) -> VortexRdfError {
+    VortexRdfError::InvalidInput(format!(
+        "code {code} is outside the dictionary ({terms} terms)"
+    ))
 }
 
 /// The candidates' verdicts as `(passed, undecided)`, both ascending

@@ -489,7 +489,7 @@ The numeric values are the ones a numeric comparison reads from the term
 The field's `rule` names which terms have a value in the column and what
 that value is; with the type section map it is the contract a reader reads
 the values by. A reader refuses at open, whether or not it reads the columns
-([`declared`](../core/src/store/layouts/dictionary/values.rs#L583)):
+([`declared`](../core/src/store/layouts/dictionary/values.rs#L589)):
 
 - a field beside `_dict_term` that is none of these columns, or of another
   type than its column's;
@@ -535,7 +535,7 @@ newer version of the component is skipped the same way.
 **Reading it from a file.** A file store is memory-mapped
 ([`from_file`](../core/src/store/persist/open/file.rs#L75)) and the dictionary stays in
 its child
-([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L199)).
+([`FileBackedDict`](../core/src/store/layouts/dictionary/file_backed/mod.rs#L203)).
 At open the handle reads the window bounds — one small leaf — and keeps, per
 window, its leaf and its first and last term, beside the type section map.
 Windows whose bounds are not in the dictionary's order fail the open.
@@ -603,9 +603,11 @@ flowchart TD
   (see the table in [§8](#8-reading-a-file)).
 - **The value leaves.** The value columns stay in the file, each one's flat
   leaves listed at open with no read. A leaf is decoded where a lookup or
-  a verdict needs the values of its rows: the leaf of the window a valued
-  term's search lands in, the leaves where the code ranges of a numeric
-  comparison end, and the leaf of a candidate its own value decides
+  a verdict needs the values of its rows, or a read by code asks for them:
+  the leaf of the window a valued term's search lands in, the leaves where
+  the code ranges of a numeric comparison end, the leaf of a candidate its
+  own value decides, and the leaves that hold the values of the codes asked
+  for, a call reading each leaf it needs once
   ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
   A search of a section's values asks the window bounds first, so it reads
   the leaves of one window's rows at most: one leaf, in a file this crate
@@ -823,7 +825,7 @@ before replacement. Mapping network filesystems is unsupported.
 ### What stays in memory
 
 The [file handle](../core/src/store/persist/native_file.rs#L44 "NativeStoreFile")
-and [dictionary reader](../core/src/store/layouts/dictionary/file_backed/mod.rs#L199 "FileBackedDict")
+and [dictionary reader](../core/src/store/layouts/dictionary/file_backed/mod.rs#L203 "FileBackedDict")
 share these structures across a store's views:
 
 | Structure | Lifetime or limit |
@@ -836,13 +838,13 @@ share these structures across a store's views:
 | [Predicate counts](#32-the-predicate-counts) | 32 bytes per predicate when present. |
 | Term dictionary bounds | First and last term per window, plus the [type section map](#52-the-type-section-map): a label and a few integers per section. |
 | [Rebuilt dictionary windows](#54-how-it-is-stored) | [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20 "WINDOW_CACHE_BYTES"), evicting the least recently used window first. |
-| [Decoded value leaves](#54-how-it-is-stored) | Another [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/values.rs#L36 "VALUE_CACHE_BYTES"), evicting the least recently used leaf first. |
+| [Decoded value leaves](#54-how-it-is-stored) | Another [4 MiB per open file](../core/src/store/layouts/dictionary/file_backed/values.rs#L44 "VALUE_CACHE_BYTES"), evicting the least recently used leaf first. |
 
 The window cache charges four bytes per code offset, space for search
 samples and [4 KiB of overhead](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26 "WINDOW_ENTRY_OVERHEAD")
 per window. Compressed code bytes are slices of the mapping. A full
 65,536-term window costs about 280 KiB of cache space. The value cache
-charges each leaf its decoded values and [256 bytes of overhead](../core/src/store/layouts/dictionary/file_backed/values.rs#L41 "VALUE_ENTRY_OVERHEAD").
+charges each leaf its decoded values and [256 bytes of overhead](../core/src/store/layouts/dictionary/file_backed/values.rs#L49 "VALUE_ENTRY_OVERHEAD").
 A leaf holds the values of one window at most: 512 KiB of integers or
 doubles, or 1 MiB of decimals.
 
@@ -1003,8 +1005,8 @@ open rather than being read around.
 | `WHOLE_RUN_MIN_ROWS` | 64 rows. Read longer or equal runs as blocks and batch shorter runs as point reads. | [`runs.rs`](../encoded-search/src/runs.rs#L7) |
 | `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) |
 | `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) |
-| `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L36) |
-| `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L41) |
+| `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L44) |
+| `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L49) |
 | `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |
 | `DICT_BOUNDS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L62) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L66) |
