@@ -401,6 +401,21 @@ pub(crate) struct DecimalShape {
     pub(crate) scale: u8,
 }
 
+impl DecimalShape {
+    /// The shape of a decimal field of `dtype`, one the decimal column is
+    /// read from (a scale of 0 to 18: [`ValueColumn::takes`]); `None` for
+    /// another type.
+    pub(crate) fn of(dtype: &DType) -> Option<Self> {
+        let DType::Decimal(decimal, _) = dtype else {
+            return None;
+        };
+        Some(Self {
+            precision: decimal.precision(),
+            scale: decimal.scale() as u8,
+        })
+    }
+}
+
 /// What a builder has seen of its decimal values: the smallest shape that
 /// holds them all is read off it ([`shape`](Self::shape)).
 #[derive(Clone, Copy, Debug, Default)]
@@ -626,12 +641,8 @@ impl ValueFields {
     ) -> Result<ValueColumns> {
         let mut read = ValueColumns::default();
         for (column, dtype) in &self.0 {
-            if let DType::Decimal(decimal, _) = dtype {
-                read.decimal = Some(DecimalShape {
-                    precision: decimal.precision(),
-                    // A column's scale is 0 to 18 (`ValueColumn::takes`).
-                    scale: decimal.scale() as u8,
-                });
+            if let Some(shape) = DecimalShape::of(dtype) {
+                read.decimal = Some(shape);
             }
             let mut row: TermCode = 0;
             for rows in scan_reader_field_chunks(reader.clone(), column.name()).await? {

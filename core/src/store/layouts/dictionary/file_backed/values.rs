@@ -1,7 +1,8 @@
 //! A [`FileBackedDict`]'s value columns, read a leaf at a time. Each
 //! column's flat leaves are listed when the handle opens, with no read; a
-//! leaf is decoded where a verdict or a lookup needs the values of its
-//! rows, and kept in a byte-bounded, least-recently-used cache
+//! leaf is decoded where a verdict, a lookup or a read of values by code
+//! ([`FileBackedDict::values_of_codes`]) needs the values of its rows, and
+//! kept in a byte-bounded, least-recently-used cache
 //! ([`VALUE_CACHE_BYTES`] per open file). A search of a section's values
 //! asks the windows' bounds first, whose terms give their values with no
 //! read, so it reads the leaves of one window's rows at most: one leaf, in
@@ -11,6 +12,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use futures::{StreamExt as _, TryStreamExt as _};
 use vortex_array::VortexSessionExecute;
 use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::layouts::struct_::Struct as StructLayout;
@@ -18,15 +20,18 @@ use vortex_layout::{LayoutChildType, LayoutRef};
 use vortex_rdf_encoded_search::{fetch_flat, flat_leaves};
 
 use crate::error::{Result, VortexRdfError};
+use crate::io::read::available_parallelism;
 use crate::session::VORTEX_SESSION;
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
 use super::super::order::{TermKey, TermValue, TypeSection, ValueColumn};
-use super::super::values::{ColumnValues, Piece, pieces};
+use super::super::values::by_code::{CodeValuesBuilder, valued_positions};
+use super::super::values::{CodeValues, ColumnValues, DecimalShape, Piece, pieces};
 use super::super::verdicts::{VerdictReads, column_of};
 use super::super::window_search::{Bounded, WindowBounds as _, search_bounds};
 use super::cache::ByteLru;
+use super::grouped::Grouped;
 use super::{FileBackedDict, Windows};
 
 /// The charge one open file's kept value leaves may hold: their values'
@@ -77,6 +82,9 @@ pub(super) struct ValueLeaves {
     /// By column ([`ValueColumn::index`]), its leaves in row order; none
     /// for a column the child does not hold.
     leaves: [Box<[ValueLeaf]>; ValueColumn::ALL.len()],
+    /// The precision and scale of the decimal column; `None` when the child
+    /// holds none.
+    decimal: Option<DecimalShape>,
     /// The lock is held for a lookup or an insert, never across an
     /// `.await`.
     cache: Mutex<ValueCache>,
@@ -98,6 +106,7 @@ impl ValueLeaves {
             return Ok(None);
         }
         let mut leaves = ValueColumn::ALL.map(|_| Box::default());
+        let mut decimal = None;
         for slot in 0..dict.nslots() {
             let Some(LayoutChildType::Field(name)) = dict.slot_type(slot) else {
                 continue;
@@ -135,9 +144,13 @@ impl ValueLeaves {
                 });
             }
             leaves[column.index()] = held.into();
+            if let Some(shape) = DecimalShape::of(field.dtype()) {
+                decimal = Some(shape);
+            }
         }
         Ok(Some(Self {
             leaves,
+            decimal,
             cache: Mutex::new(ValueCache::new(budget)),
             #[cfg(test)]
             read: std::sync::atomic::AtomicUsize::new(0),
@@ -183,17 +196,33 @@ fn no_value(column: ValueColumn, rank: usize) -> VortexRdfError {
 
 impl Windows {
     /// The leaf of `column` holding the row of the term at `rank`, decoded:
-    /// the kept one, else read from its segment, its values taken as the
-    /// type sections name them ([`pieces`]), and kept. The read runs with
-    /// the lock released, so two tasks missing one leaf both read it and
-    /// the cache keeps the first. A `Deserialization` error for a leaf
-    /// whose values are at other rows than its valued terms'.
+    /// [`leaf_of`](Self::leaf_of), then
+    /// [`value_leaf_at`](Self::value_leaf_at).
     async fn value_leaf(&self, column: ValueColumn, rank: usize) -> Result<Arc<LeafValues>> {
+        let at = self.leaf_of(column, rank)?;
+        self.value_leaf_at(column, at).await
+    }
+
+    /// The place among `column`'s leaves of the one holding the row of the
+    /// term at `rank`, found with no read. A `Deserialization` error when
+    /// none does.
+    fn leaf_of(&self, column: ValueColumn, rank: usize) -> Result<usize> {
         let leaves = &self.values.leaves[column.index()];
         let at = leaves.partition_point(|leaf| leaf.ranks.end <= rank);
-        let Some(leaf) = leaves.get(at).filter(|leaf| leaf.ranks.contains(&rank)) else {
-            return Err(no_value(column, rank));
-        };
+        match leaves.get(at) {
+            Some(leaf) if leaf.ranks.contains(&rank) => Ok(at),
+            _ => Err(no_value(column, rank)),
+        }
+    }
+
+    /// The leaf at place `at` among `column`'s ([`leaf_of`](Self::leaf_of)),
+    /// decoded: the kept one, else read from its segment, its values taken
+    /// as the type sections name them ([`pieces`]), and kept. The read runs
+    /// with the lock released, so two tasks missing one leaf both read it
+    /// and the cache keeps the first. A `Deserialization` error for a leaf
+    /// whose values are at other rows than its valued terms'.
+    async fn value_leaf_at(&self, column: ValueColumn, at: usize) -> Result<Arc<LeafValues>> {
+        let leaf = &self.values.leaves[column.index()][at];
         let key = (column, at);
         if let Some(kept) = self.values.cache().get(key) {
             return Ok(kept);
@@ -227,6 +256,45 @@ impl Windows {
             runs: runs.into(),
         });
         Ok(self.values.cache().keep(key, decoded, bytes))
+    }
+
+    /// The rank of `code`, one the sections place in the dictionary.
+    fn rank_of_valued(&self, code: TermCode) -> usize {
+        self.code_space.ranks_of(code..code + 1).start
+    }
+
+    /// `(leaf, position)` for each of `codes` with a value in `column`, in
+    /// the codes' order: the leaf's place among the column's and the code's
+    /// among `codes`, found with no read. An `InvalidInput` error for a
+    /// code outside the dictionary.
+    fn located_values(
+        &self,
+        column: ValueColumn,
+        codes: &[TermCode],
+    ) -> Result<Vec<(usize, usize)>> {
+        let leaves = &self.values.leaves[column.index()];
+        let mut located = Vec::new();
+        // The leaf of the code before, which a code inside it is placed in
+        // with no search; and the first error of a code with no leaf.
+        let (mut at, mut ranks) = (0, 0..0);
+        let mut missing = Ok(());
+        valued_positions(&self.sections, column, codes, |position, _, code| {
+            if missing.is_err() {
+                return;
+            }
+            let rank = self.rank_of_valued(code);
+            if !ranks.contains(&rank) {
+                match self.leaf_of(column, rank) {
+                    Ok(found) => (at, ranks) = (found, leaves[found].ranks.clone()),
+                    Err(error) => {
+                        missing = Err(error);
+                        return;
+                    }
+                }
+            }
+            located.push((at, position));
+        })?;
+        missing.map(|()| located)
     }
 
     /// The value of the term at `rank`, a valued term of a section of
@@ -316,6 +384,55 @@ impl Windows {
             .first_in_leaves(column, first..ranks.end, &equal)
             .await?;
         Ok(first..past)
+    }
+}
+
+impl FileBackedDict {
+    /// `TermDictionary::values_of_codes` over the file: every code is
+    /// checked and placed in its leaf before a leaf is read, then the leaves
+    /// that hold a value are taken once each, the kept ones and the reads of
+    /// the others overlapped. A leaf is let go once its values are copied
+    /// out, so a call holds no more of them than it reads at once, however
+    /// many it asks for.
+    pub(crate) async fn values_of_codes(
+        &self,
+        column: ValueColumn,
+        codes: &[TermCode],
+    ) -> Result<CodeValues> {
+        let inner = &*self.0;
+        let located = inner.located_values(column, codes)?;
+        let mut rows = CodeValuesBuilder::nulls(column, codes.len(), inner.values.decimal);
+        if located.is_empty() {
+            return Ok(rows.finish());
+        }
+        // The leaves the values fall in.
+        let (lo, hi) = located.iter().fold((usize::MAX, 0), |(lo, hi), &(at, _)| {
+            (lo.min(at), hi.max(at + 1))
+        });
+        let grouped = Grouped::by_part(&located, lo..hi);
+        let mut leaves = futures::stream::iter(grouped.parts())
+            .map(|at| async move {
+                let leaf = inner.value_leaf_at(column, at).await?;
+                Ok::<_, VortexRdfError>((at, leaf))
+            })
+            .buffered(available_parallelism().max(4));
+        // Each position of a leaf beside its value's index there; one
+        // buffer, carried from leaf to leaf.
+        let mut placed: Vec<(usize, usize)> = Vec::new();
+        while let Some((at, leaf)) = leaves.try_next().await? {
+            // The run of the position before, which a rank inside it needs
+            // no search for.
+            let (mut run, mut held) = (0..0, 0);
+            for &position in grouped.positions(at) {
+                let rank = inner.rank_of_valued(codes[position]);
+                if !run.contains(&rank) {
+                    (run, held) = leaf.run_of(rank).ok_or_else(|| no_value(column, rank))?;
+                }
+                placed.push((position, held + (rank - run.start)));
+            }
+            rows.put_each(&leaf.values, placed.drain(..));
+        }
+        Ok(rows.finish())
     }
 }
 
