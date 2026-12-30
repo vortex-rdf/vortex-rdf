@@ -24,12 +24,12 @@ use crate::error::{Result, VortexRdfError};
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
-use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
+use super::order::{OrderedBy, TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
 use super::values::by_code::{CodeValuesBuilder, check_range, valued_positions, valued_runs};
-use super::values::{CodeValues, ValueColumns, ValueStarts};
-use super::verdicts::{FilterRanges, VerdictReads, column_of, decide, ranges};
+use super::values::{CodeValues, ValueColumns, ValueStarts, ZonedDates};
+use super::verdicts::{FilterRanges, VerdictReads, decide, order_of, ranges};
 use super::window_search::{
     Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
 };
@@ -211,28 +211,52 @@ impl TermDictionary {
         })
     }
 
-    /// The value of the term `code` in its section's column, read with no
-    /// search; `None` for a term with no value (a term of a tail, or of a
-    /// section with no column) and for a code no term has (a test
-    /// inspection).
+    /// The value of the term `code`, read with no search; `None` for a term
+    /// with no value (a term of a tail, or of a section with no column) and
+    /// for a code no term has (a test inspection).
     #[cfg(test)]
     pub(crate) fn value_at(&self, code: TermCode) -> Option<super::order::TermValue> {
         let section = self.sections.section(self.sections.section_of_code(code)?);
-        let (column, held) = self.values_of(&section, code..code + 1).ok()?;
-        self.values.values.get(column, held.start)
+        self.held_value(&section, code).ok()
+    }
+
+    /// The value of `code`, a valued term of `section` ([`order_of`]'s
+    /// errors).
+    fn held_value(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
+        let codes = code..code + 1;
+        let value = match order_of(section, &codes)? {
+            OrderedBy::Column(column) => {
+                let at = self.value_index(section, column, code);
+                self.values.values.get(column, at)
+            }
+            OrderedBy::ZonedDates => self.zoned_dates(section, &codes).get(0),
+        };
+        // In the column: every section's valued terms are counted in it.
+        value.ok_or_else(|| {
+            VortexRdfError::InvalidOperation(format!("code {code} has no value in its column"))
+        })
+    }
+
+    /// The dates `codes`, a run of the valued terms of `section`, one of
+    /// dates with a timezone.
+    fn zoned_dates(&self, section: &TypeSection<'_>, codes: &Range<TermCode>) -> ZonedDates<'_> {
+        self.values.values.zoned_dates(
+            self.value_run(section, ValueColumn::Date, codes),
+            self.value_run(section, ValueColumn::TzOffset, codes),
+        )
     }
 
     /// Where the values of `codes`, a run of `section`'s valued terms, are
-    /// among its column's, which holds one for each valued term its
-    /// sections name ([`column_of`]'s errors).
-    fn values_of(
+    /// among those of `column`, one the section's terms fill, which holds
+    /// one for each valued term its sections name.
+    fn value_run(
         &self,
         section: &TypeSection<'_>,
-        codes: Range<TermCode>,
-    ) -> Result<(ValueColumn, Range<usize>)> {
-        let column = column_of(section, &codes)?;
+        column: ValueColumn,
+        codes: &Range<TermCode>,
+    ) -> Range<usize> {
         let first = self.value_index(section, column, codes.start);
-        Ok((column, first..first + (codes.end - codes.start) as usize))
+        first..first + (codes.end - codes.start) as usize
     }
 
     /// Where the value of `code`, a valued term of `section`, is among those
@@ -323,9 +347,10 @@ impl TermDictionary {
 
     /// The ranks `needle` is searched among: those of its part of its
     /// section, and for a needle with a value the run of that part's terms
-    /// of its value, which the section's column gives with no term read
-    /// ([`ColumnValues::equal_run`](super::values::ColumnValues::equal_run));
-    /// no rank, where the needle would stand, when no term has the value.
+    /// of its value, which the section's columns give with no term read
+    /// ([`ColumnValues::equal_run`](super::values::ColumnValues::equal_run),
+    /// [`ZonedDates::equal_run`]); no rank, where the needle would stand,
+    /// when no term has the value.
     fn ranks_of(&self, needle: &Needle<'_>) -> Range<usize> {
         self.ranks_among(needle, needle.codes(&self.sections))
     }
@@ -337,18 +362,24 @@ impl TermDictionary {
         let (Some(value), false) = (needle.key().value(), ranks.is_empty()) else {
             return ranks;
         };
-        // The part is its section's valued part, whose first term's value
-        // is the section's first, in the column of the needle's value:
-        // every map's sections name the column their class and label give.
+        // The part is its section's valued part, which ascends by what the
+        // needle's value does: every map's sections name the column their
+        // class and label give.
         let Some(section) = self.sections.section_of_code(codes.start) else {
             return ranks;
         };
-        let first = self.value_starts[section].column;
-        let equal = self
-            .values
-            .values
-            .equal_run(first..first + ranks.len(), value);
-        ranks.start + (equal.start - first)..ranks.start + (equal.end - first)
+        let section = self.sections.section(section);
+        // From the part's first term.
+        let equal = match value.ordered_by() {
+            OrderedBy::Column(column) => {
+                let run = self.value_run(&section, column, &codes);
+                let first = run.start;
+                let equal = self.values.values.equal_run(column, run, value);
+                equal.start - first..equal.end - first
+            }
+            OrderedBy::ZonedDates => self.zoned_dates(&section, &codes).equal_run(value),
+        };
+        ranks.start + equal.start..ranks.start + equal.end
     }
 
     /// The search of `needle` among the ranks it may be at
@@ -546,8 +577,7 @@ impl TermDictionary {
         let len = check_range(&self.sections, &codes)?;
         let mut rows = CodeValuesBuilder::nulls(column, len, self.values.decimal);
         for (section, run) in valued_runs(&self.sections, column, codes.clone()) {
-            let first = self.value_index(&section, column, run.start);
-            let held = first..first + (run.end - run.start) as usize;
+            let held = self.value_run(&section, column, &run);
             let at = (run.start - codes.start) as usize;
             rows.put_run(at, &self.values.values, held);
         }
@@ -566,11 +596,7 @@ fn unwaited<T>(reads: impl Future<Output = T>) -> T {
 
 impl VerdictReads for TermDictionary {
     async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
-        let (column, held) = self.values_of(section, code..code + 1)?;
-        // In the column: every section's valued terms are counted in it.
-        self.values.values.get(column, held.start).ok_or_else(|| {
-            VortexRdfError::InvalidOperation(format!("code {code} has no value in its column"))
-        })
+        self.held_value(section, code)
     }
 
     async fn first_not(
@@ -582,9 +608,15 @@ impl VerdictReads for TermDictionary {
         if codes.is_empty() {
             return Ok(codes.start);
         }
-        let (column, held) = self.values_of(section, codes.clone())?;
-        let first = self.values.values.first_not(column, held.clone(), below);
-        Ok(codes.start + (first - held.start) as TermCode)
+        let past = match order_of(section, &codes)? {
+            OrderedBy::Column(column) => {
+                let run = self.value_run(section, column, &codes);
+                let first = run.start;
+                self.values.values.first_not(column, run, below) - first
+            }
+            OrderedBy::ZonedDates => self.zoned_dates(section, &codes).first_not(below),
+        };
+        Ok(codes.start + past as TermCode)
     }
 
     async fn iri_prefix_codes(&self, prefix: &str) -> Result<Option<Range<TermCode>>> {

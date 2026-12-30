@@ -27,8 +27,8 @@ pub enum Keep {
     /// terms by type and then by value, so a term kind, an IRI namespace
     /// (see `DictReader::prefix_range`) and the literals of one type section
     /// (see `DictReader::sections`: a language tag's, or a datatype's, those
-    /// of `xsd:dateTime` in two by whether they have a timezone) are each
-    /// one such range.
+    /// of `xsd:date` and of `xsd:dateTime` in two each by whether they have
+    /// a timezone) are each one such range.
     Range(TermCode, TermCode),
     /// Any code in one of several such ranges, as [`Keep::ranges`] builds
     /// them: what a term predicate passes (see `DictReader::filter_ranges`),

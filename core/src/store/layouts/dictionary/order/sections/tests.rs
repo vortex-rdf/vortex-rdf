@@ -126,7 +126,7 @@ fn the_sections_tile_the_code_space_in_order() {
             (Numeric, &*float, Some(ValueColumn::Float), 18..19, 19),
             (Numeric, &*int, Some(ValueColumn::Int), 19..20, 20),
             (Numeric, &*integer, Some(ValueColumn::Int), 20..24, 23),
-            (Temporal, &*date, None, 24..25, 24),
+            (Temporal, &*date, Some(ValueColumn::Date), 24..25, 25),
             (
                 Temporal,
                 &*date_time,
@@ -454,7 +454,14 @@ fn a_section_of_another_column_than_its_class_and_label_give_is_refused() {
             r#"{"class":"temporal-zoned","column":"datetime","count":1}"#,
             datetime.as_str(),
         ),
-        (r#"{"class":"temporal","count":1}"#, date.as_str()),
+        (
+            r#"{"class":"temporal","column":"date","count":1}"#,
+            date.as_str(),
+        ),
+        (
+            r#"{"class":"temporal-zoned","column":"date","count":1}"#,
+            date.as_str(),
+        ),
     ] {
         read(runs, label).unwrap_or_else(|error| panic!("{runs} {label}: {error}"));
     }
@@ -485,6 +492,13 @@ fn a_section_of_another_column_than_its_class_and_label_give_is_refused() {
         (
             r#"{"class":"temporal-zoned","column":"tz-offset","count":1}"#,
             datetime.as_str(),
+        ),
+        // The dates in no column, and in the dateTimes'.
+        (r#"{"class":"temporal","count":1}"#, date.as_str()),
+        (r#"{"class":"temporal-zoned","count":1}"#, date.as_str()),
+        (
+            r#"{"class":"temporal","column":"datetime","count":1}"#,
+            date.as_str(),
         ),
         // A column where a class has none.
         (r#"{"class":"string","column":"number","count":1}"#, ""),
@@ -575,8 +589,8 @@ fn a_map_moves_to_another_first_code() {
     );
 }
 
-/// The valued terms of a section of dateTimes with a timezone fill two
-/// columns, the instants' and the offsets'; those of any other section fill
+/// The valued terms of a section of dates or dateTimes with a timezone fill
+/// two columns, their own and the offsets'; those of any other section fill
 /// its own column, or none. The stored map names the first alone, which the
 /// class adds the second to.
 #[test]
@@ -585,6 +599,7 @@ fn a_zoned_section_fills_two_columns() {
         typed("1", "integer"),
         typed("2008-06-20", "date"),
         typed("2008-06-20T00:00:00", "dateTime"),
+        typed("2008-06-20Z", "date"),
         typed("2008-06-20T00:00:00Z", "dateTime"),
         typed("2008-06-20T00:00:00.1234567Z", "dateTime"),
         "<http://example.org/a>".to_owned(),
@@ -597,11 +612,12 @@ fn a_zoned_section_fills_two_columns() {
     );
     let read = TypeSectionMap::from_wire(&serde_json::from_str(&wire).unwrap(), 0).unwrap();
     assert_eq!(read, map);
-    use ValueColumn::{Datetime, Int, TzOffset};
-    let want: [(TermClass, &[ValueColumn]); 5] = [
+    use ValueColumn::{Date, Datetime, Int, TzOffset};
+    let want: [(TermClass, &[ValueColumn]); 6] = [
         (TermClass::Numeric, &[Int]),
-        (TermClass::Temporal, &[]),
+        (TermClass::Temporal, &[Date]),
         (TermClass::Temporal, &[Datetime]),
+        (TermClass::TemporalZoned, &[Date, TzOffset]),
         (TermClass::TemporalZoned, &[Datetime, TzOffset]),
         (TermClass::Iri, &[]),
     ];
@@ -614,8 +630,47 @@ fn a_zoned_section_fills_two_columns() {
             assert_eq!(section.holds(column), columns.contains(&column));
         }
     }
-    let zoned = read.section(3);
-    assert_eq!((zoned.valued(), zoned.tail()), (3..4, 4..5));
+    let zoned = read.section(4);
+    assert_eq!((zoned.valued(), zoned.tail()), (4..5, 5..6));
+}
+
+/// Dates and dateTimes are four sections: those without a timezone, a
+/// section a datatype, then those with one. The valued terms of each ascend
+/// by its column, but the dates with a timezone, which ascend by the first
+/// moments their two columns give.
+#[test]
+fn dates_and_datetimes_are_four_sections() {
+    use crate::store::layouts::dictionary::order::testing::{dates, datetimes, in_order};
+
+    let mut terms = datetimes();
+    terms.extend(dates());
+    let map = map_of(&in_order(terms), 0);
+    let (date, datetime) = (format!("{XSD}date"), format!("{XSD}dateTime"));
+    let by_day = OrderedBy::Column(ValueColumn::Date);
+    let by_time = OrderedBy::Column(ValueColumn::Datetime);
+    let listed: Vec<_> = map
+        .iter()
+        .map(|section| {
+            let (class, label) = (section.class(), section.label());
+            (class, label, section.ordered_by(), section.codes())
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (TermClass::Temporal, &*date, Some(by_day), 0..4),
+            (TermClass::Temporal, &*datetime, Some(by_time), 4..9),
+            (
+                TermClass::TemporalZoned,
+                &*date,
+                Some(OrderedBy::ZonedDates),
+                9..14
+            ),
+            (TermClass::TemporalZoned, &*datetime, Some(by_time), 14..20),
+        ]
+    );
+    let tails: Vec<TermCode> = map.iter().map(|section| section.tail().start).collect();
+    assert_eq!(tails, [2, 7, 13, 19]);
 }
 
 /// Terms pushed out of the order of their sections are refused: a map is

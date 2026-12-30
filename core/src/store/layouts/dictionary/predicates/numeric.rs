@@ -555,6 +555,8 @@ impl Number {
             TermValue::Boolean(_)
             | TermValue::Number(_)
             | TermValue::Datetime(_)
+            | TermValue::Date(_)
+            | TermValue::ZonedDate { .. }
             | TermValue::TzOffset(_) => return None,
         };
         Some(self.against(value))

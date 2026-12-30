@@ -1608,37 +1608,36 @@ batch form in [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs
 
 ### 15.1 `keep` — a code set or range per column
 
-`keep(column, &Keep)` narrows a Dictionary-layout view to the rows whose
-code in `column` the keep admits — `Keep::Set` (ascending, unique),
-`Keep::Range(lo, hi)` or `Keep::Ranges`, several ascending ranges with a
-code between any two
-([`Keep::ranges`](../core/src/store/query/keep/codes.rs#L100), below).
-Codes rank the dictionary's terms by type and then by value
+`keep(column, &Keep)` narrows a Dictionary-layout view to the rows whose code
+in `column` the keep admits — `Keep::Set` (ascending, unique),
+`Keep::Range(lo, hi)` or `Keep::Ranges`, several ascending ranges with a code
+between any two ([`Keep::ranges`](../core/src/store/query/keep/codes.rs#L100),
+below). Codes rank the dictionary's terms by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), so a term kind
 (literals, IRIs, blank nodes), the literals of one language tag or of one
 datatype (`DictReader::sections`) and an IRI namespace
-(`DictReader::prefix_range`) are each one range, the codes a predicate
-passes over the whole dictionary (`DictReader::filter_ranges`,
+(`DictReader::prefix_range`) are each one range, or two for the literals of
+`xsd:date` and of `xsd:dateTime` (without and with a timezone), the codes a
+predicate passes over the whole dictionary (`DictReader::filter_ranges`,
 [§15.4](#154-predicates-and-the-dictionary-handle)) are several ranges, a
-numeric comparison's one in each numeric type's section, and the passed
-codes of a predicate evaluated over candidates
-(`DictReader::filter_codes`) are a set. The keep is applied
-*after* the pattern, never through the pattern compiler. A served view (a
-`secondary-by-copy` index's match, or a window, keep, partition or chained
-match of one) keeps the admitted rows in its index's order and stays served
-("index order, filtered"), the admitted rows kept on the plan beside their
-row ids, unsorted, but for a subject set located in the base or a predicate set
-listed from its own index (below), each kept as a view on the base, in base
-order. Its rows lie in the run of the sort
-keys its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o`
-of `??o?`), which the copy sorts by the keys after them, so the keep takes
-the first of these that applies
+numeric comparison's one in each numeric type's section, and the passed codes
+of a predicate evaluated over candidates (`DictReader::filter_codes`) are a
+set. The keep is applied *after* the pattern, never through the pattern
+compiler. A served view (a `secondary-by-copy` index's match, or a window,
+keep, partition or chained match of one) keeps the admitted rows in its
+index's order and stays served ("index order, filtered"), the admitted rows
+kept on the plan beside their row ids, unsorted, but for a subject set located
+in the base or a predicate set listed from its own index (below), each kept as
+a view on the base, in base order. Its rows lie in the run of the sort keys
+its terms pin from the first (`p` of `?p??`, `p` and `o` of `?po?`, `o` of
+`??o?`), which the copy sorts by the keys after them, so the keep takes the
+first of these that applies
 ([`served_keep`](../core/src/store/query/served/keep.rs#L159)). A set is
-searched or located only while its lookups cost less than testing every
-row. A search's limit below, and a location's, is about the set size at
-which the two were measured to cost the same (over runs of 31,776 and
-212,342 rows, a location's graph reads over graph-bound views of 20,096 and
-200,096), in memory and on file
+searched or located only while its lookups cost less than testing every row. A
+search's limit below, and a location's, is about the set size at which the two
+were measured to cost the same (over runs of 31,776 and 212,342 rows, a
+location's graph reads over graph-bound views of 20,096 and 200,096), in
+memory and on file
 ([`cheaper_than_pass`](../core/src/store/query/planner/rules.rs#L34)).
 
 Before any of the ways below, served or not, the keep asks for its
@@ -2115,7 +2114,7 @@ first that fails it.
 `filter_ranges(&TermPredicate)` answers the same question for every code
 of the dictionary at once, with no candidate and no term read but the few
 a prefix's bounds are searched among
-([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L363)): the
+([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L364)): the
 code ranges whose terms pass and the ranges left undecided, each list
 ascending with a code between any two of its ranges, and every other code
 failing. The passed ranges are the runs above with a true verdict: whole
@@ -2137,61 +2136,64 @@ Kinds:
 passes or fails only where the native rule is certain, and is undecided
 wherever the engine may read it differently.
 
-The handle also gives the order the codes rank the terms in.
-`sections()` is the dictionary's type section map
-([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L109),
+The handle also gives the order the codes rank the terms in. `sections()` is
+the dictionary's type section map
+([`TypeSectionMap`](../core/src/store/layouts/dictionary/order/sections.rs#L126),
 [file-format.md §5.2](file-format.md#52-the-type-section-map)), which both
 residencies hold, so no call on it reads a term: the sections in code order,
 each the terms of one class and of one language tag or datatype
-([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L130):
+([`TypeSection`](../core/src/store/layouts/dictionary/order/sections.rs#L147):
 its `class`, its `label`, its `codes`, split into the `valued` part, in the
-value's order, and the `tail`, and the value `column` its valued terms
-fill, which `columns` gives with the `tz_offset` of a section of dateTimes
+value's order, and the `tail`, and the value `column` its valued terms fill,
+which `columns` gives with the `tz_offset` of a section of dates or dateTimes
 with a timezone). `find(class, label)` gives the section of a tag or a
-datatype in a class (`xsd:dateTime` has one in `Temporal` and one in
-`TemporalZoned`), `codes_of_class` the range of a class, `section_of_code`
-the section a code is in, and `lang_range(range)` the sections whose tags
-`langMatches` matches against a range, beside those it leaves undecided.
-`kind_ranges()` is read off the same map. `lower_bound(term)` is the code of
-the first term not below `term` in the order, `term` standing where its own
-type and value put it; `prefix_range(prefix)` is the range of a term kind
-(`"`, `<`, `_`) or of the IRIs or blank nodes spelled with a longer prefix,
-which sort by their text. The literals spelled with a longer prefix are not
-one range, since literals sort by type and value: an `InvalidInput` error.
-A lookup first bounds its term to its section's part, read off the map, and
-searches there: a term that has a value is found by the value, in its
-section's column, and terms are decompressed only among those of that
-value, to tell their spellings apart; any other term is searched by the
-terms, in the windows the part spans
+datatype in a class (`xsd:date` and `xsd:dateTime` have one each in `Temporal`
+and in `TemporalZoned`), `codes_of_class` the range of a class,
+`section_of_code` the section a code is in, and `lang_range(range)` the
+sections whose tags `langMatches` matches against a range, beside those it
+leaves undecided. `kind_ranges()` is read off the same map.
+`lower_bound(term)` is the code of the first term not below `term` in the
+order, `term` standing where its own type and value put it;
+`prefix_range(prefix)` is the range of a term kind (`"`, `<`, `_`) or of the
+IRIs or blank nodes spelled with a longer prefix, which sort by their text.
+The literals spelled with a longer prefix are not one range, since literals
+sort by type and value: an `InvalidInput` error. A lookup first bounds its
+term to its section's part, read off the map, and searches there: a term that
+has a value is found by the value, in its section's column (a date with a
+timezone by its first moment, in `date` and `tz_offset`), and terms are
+decompressed only among those of that value, to tell their spellings apart;
+any other term is searched by the terms, in the windows the part spans
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 
 The handle reads a value column by code, so an aggregate or an expression
-takes a literal's value with no term decoded. `values_of_codes(column,
-codes)` answers for a list of codes, a row a code in the list's order, in any
-order and with repeats; `values_of_range(column, codes)` answers for a range
-of codes, a row for every code, ascending. `column` is a `ValueColumn`, the
-one `TypeSection::column` names for a section or `tz_offset`. Both answer a
+takes a literal's value with no term decoded. `values_of_codes(column, codes)`
+answers for a list of codes, a row a code in the list's order, in any order
+and with repeats; `values_of_range(column, codes)` answers for a range of
+codes, a row for every code, ascending. `column` is a `ValueColumn`, the one
+`TypeSection::column` names for a section or `tz_offset`. Both answer a
 [`CodeValues`](../core/src/store/layouts/dictionary/values/by_code.rs#L25):
 the values in the column's type, a
 [`ValueBuffer`](../core/src/store/layouts/dictionary/values/by_code.rs#L35),
 beside their validity. `boolean` reads as `bool`, `int` as `i64`, `float` as
 `f32`, `double` and `number` as `f64`, `decimal` as `i128` whole numbers of
 10^-`scale`, at the column's precision and scale, `datetime` as `i64`
-microseconds from 1970 and `tz_offset` as `i16` minutes east of UTC. A code
-is null where it has no value in the column: a code in a tail, a code in a
-section of another column or of none, and every code for a column the
-dictionary does not hold. A null row's value is 0 or `false`. Inside a
-section's `valued` range every row of the section's `column` is set and none
-descends, so a caller can search it; the timezones beside it are set and in
-no order; a range over anything else is the column's slice, with a row per
-code. Equal values keep separate codes (the integers `"10"` and `"010"`, one
-instant in two timezones), so a read by code is exact per term. A code
-outside the dictionary is an `InvalidInput` error, where `decode_many`
-answers `None`; so is a range that is reversed or leaves the dictionary. A
-file-backed dictionary reads only the leaves that hold the asked codes'
-values, each once per call, through the cache of decoded value leaves
-([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and no term; a
-resident one copies from the columns it holds.
+microseconds from 1970, `date` as `i32` days from 1970, the day as written,
+and `tz_offset` as `i16` minutes east of UTC. A code is null where it has no
+value in the column: a code in a tail, a code in a section of another column
+or of none, and every code for a column the dictionary does not hold. A null
+row's value is 0 or `false`. Inside a section's `valued` range every row of
+the section's `column` is set and none descends, so a caller can search it,
+but in a section of dates with a timezone: their days may descend, and what
+ascends is the first moment, `date * 1440 - tz_offset` in minutes. The
+timezones beside a column are set and in no order; a range over anything else
+is the column's slice, with a row per code. Equal values keep separate codes
+(the integers `"10"` and `"010"`, one instant in two timezones), so a read by
+code is exact per term. A code outside the dictionary is an `InvalidInput`
+error, where `decode_many` answers `None`; so is a range that is reversed or
+leaves the dictionary. A file-backed dictionary reads only the leaves that
+hold the asked codes' values, each once per call, through the cache of decoded
+value leaves ([file-format.md §5.4](file-format.md#54-how-it-is-stored)), and
+no term; a resident one copies from the columns it holds.
 
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
 `!=` between numbers to XPath's `op:numeric-*` operators: an `xsd:float` is a

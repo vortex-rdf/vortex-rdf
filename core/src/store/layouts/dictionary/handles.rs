@@ -297,7 +297,10 @@ impl DictSnapshot {
     /// or not. Inside one section's
     /// [`valued`](crate::TypeSection::valued) codes every row of the
     /// section's column is set and none descends, so a caller can search
-    /// them; terms of equal values are adjacent rows. A range that is
+    /// them; terms of equal values are adjacent rows. The dates with a
+    /// timezone are the exception: their days are as written and may
+    /// descend, and what ascends is their first moments, `date * 1440 -
+    /// tz_offset` in minutes. A range that is
     /// reversed, or that starts or ends outside the dictionary's codes, is
     /// an [`InvalidInput`](crate::VortexRdfError::InvalidInput) error; an
     /// empty range inside them, or at their end, has no row.

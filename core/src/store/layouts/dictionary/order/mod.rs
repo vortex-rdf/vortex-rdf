@@ -12,5 +12,6 @@ pub(crate) use self::key::TermKey;
 #[cfg(any(feature = "file-io", test))]
 pub(crate) use self::key::cmp_terms;
 pub use self::key::{TermClass, TermValue};
+pub(crate) use self::sections::OrderedBy;
 pub use self::sections::{LangRangeSections, TypeSection, TypeSectionMap, ValueColumn};
 pub(crate) use self::sections::{TypeSectionsBuilder, WireTypeSections};

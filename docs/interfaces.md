@@ -17,9 +17,9 @@ tests pin each interface
 |---|---|
 | Rows as columns, without Arrow | [`row_chunks`](../core/src/store/read/chunks.rs#L78), [`code_chunks`](../core/src/store/read/chunks.rs#L125) |
 | Row counts, distinct counts, sort order, code bounds, partitions, what answered a match | [`view_statistics`](../core/src/store/read/metadata.rs#L202), [`index_components`](../core/src/store/read/metadata.rs#L315), [`partitions`](../core/src/store/query/partitions.rs#L29) |
-| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L324) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
+| Term ↔ code, term predicates, the order of the codes (kind ranges, type sections), a value column's values by code, the default graph's code | [`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L327) (from [`dict_reader`](../core/src/store/mod.rs#L182)), see [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle) |
 | Term-level constraints pushed below a pattern | `keep`, `window`, `size_capped`, `exists`, `count_many` — [matching.md §15](./matching.md#15-narrowing-beyond-a-pattern) |
-| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L348) |
+| When codes and plans stop applying | [`generation`](../core/src/store/read/metadata.rs#L189), [`DictReader::dictionary_id`](../core/src/store/layouts/dictionary/handles.rs#L351) |
 | A store file through vortex's own reader | [`vortex_session`](../core/src/lib.rs#L83) ([§6](#6-a-store-file-through-vortexs-reader)) |
 | The Vortex types those calls take and return | core's re-export of Vortex, [`vortex`](../core/src/lib.rs#L99) |
 
@@ -178,18 +178,18 @@ for it maps that code.
 **The order of the codes.** A code ranks its term by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), not by spelling: the
 default graph's `""`, the plain strings, the language-tagged strings a tag at
-a time, the booleans, the numbers a datatype at a time, the dates, the
-dateTimes without a timezone and then those with one, every other datatype's
-literals, the literals no datatype can be read off, the IRIs and the blank
-nodes by their text, then any other spelling. A read in an order that sorts
-by object, such as `index:posg`'s, therefore yields one predicate's objects a
-type at a time, and the numbers of one datatype in the order of their
-values, the literals its grammar rejects after them. An engine reads which
-codes are of which type off the type section map
+a time, the booleans, the numbers a datatype at a time, the dates and then the
+dateTimes without a timezone, the dates and then the dateTimes with one, every
+other datatype's literals, the literals no datatype can be read off, the IRIs
+and the blank nodes by their text, then any other spelling. A read in an order
+that sorts by object, such as `index:posg`'s, therefore yields one predicate's
+objects a type at a time, and the numbers of one datatype in the order of
+their values, the literals its grammar rejects after them. An engine reads
+which codes are of which type off the type section map
 (`DictReader::sections`,
 [matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle))
-without reading a term, and must not take the order of two codes for the
-byte order of their spellings.
+without reading a term, and must not take the order of two codes for the byte
+order of their spellings.
 
 ## 2. Which runtime a read needs
 
@@ -316,24 +316,28 @@ An engine keeps `passed` as one keep (`Keep::ranges`, on the rows of any
 run, in the run's order) before it holds a candidate, and asks
 `filter_codes` only about the codes its rows hold in `undecided`.
 
-`values_of_codes(column, codes)` and `values_of_range(column, codes)` hand
-the operands of an aggregate or an expression by code, with no term decoded:
-the values of one value column in its native type, with their validity, a row
-a code, null where the code has no value in the column
+`values_of_codes(column, codes)` and `values_of_range(column, codes)` hand the
+operands of an aggregate or an expression by code, with no term decoded: the
+values of one value column in its native type, with their validity, a row a
+code, null where the code has no value in the column
 ([matching.md §15.4](./matching.md#154-predicates-and-the-dictionary-handle)).
 An engine reads the column `TypeSection::column` names for a section, and
-where `TypeSection::columns` names `tz_offset` after it, the values'
-timezones from that one. A null row says only that the dictionary holds no
-value for the code in that column: a section's tail holds the terms whose
-values the column cannot (an integer past 64 bits, a dateTime finer than a
-microsecond), and an engine reads those from their spellings. The bindings
-offer `filter_codes` alone, neither `filter_ranges` nor the reads of values.
+where `TypeSection::columns` names `tz_offset` after it, the values' timezones
+from that one. The days of the dates with a timezone are as written and may
+descend with the code: those dates sort by their first moments,
+`date * 1440 - tz_offset` in minutes. A null row says only that the dictionary
+holds no value for the code in that column: a section's tail holds the terms
+whose values the column cannot (an integer past 64 bits, a date whose days
+from 1970 are past 32 bits, a dateTime finer than a microsecond), and an
+engine reads those from their spellings. The bindings offer `filter_codes`
+alone, neither `filter_ranges` nor the reads of values.
 
 The engine's rule of thumb: resolve the pattern with `match_pattern`, turn
 term-level constraints into `keep`s (a `VALUES` block, the ranges a
 predicate's `filter_ranges` passes or the codes its `filter_codes` does, a
-namespace's `prefix_range`, a language tag's or a datatype's section off
-`sections`), apply
+namespace's `prefix_range`, a language tag's section off `sections`, a
+datatype's, or its two for `xsd:date` and `xsd:dateTime`, without and with a
+timezone), apply
 `window` for `LIMIT`/`OFFSET` (the keeps a pass answers wait for it, and run
 only as far as its last row), and read the resulting view's chunks
 ([§1](#1-rows-as-columns-without-arrow)), filtering only what is left.
@@ -609,7 +613,7 @@ count and scan to child 0
 ([file-format.md §3](./file-format.md#3-the-store-root-vortex-rdfstorev2)),
 so a scan reads `{s, p, o, g}` in base row order, `UInt64` codes under the
 Dictionary layout, which the
-[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L324) decodes.
+[`DictReader`](../core/src/store/layouts/dictionary/handles.rs#L327) decodes.
 That is the file's base alone: a view's narrowing lives in the store, and
 its rows come out through the streams of
 [§1](#1-rows-as-columns-without-arrow). An engine on vortex's DataFusion

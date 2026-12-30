@@ -14,7 +14,7 @@ use std::ops::Range;
 use crate::error::{Result, VortexRdfError};
 use crate::store::schema::TermCode;
 
-use super::order::{TermClass, TermValue, TypeSection, TypeSectionMap, ValueColumn};
+use super::order::{OrderedBy, TermClass, TermValue, TypeSection, TypeSectionMap};
 use super::predicates::{PartVerdict, TermPredicate, Verdict};
 
 /// What a verdict reads of a dictionary before any candidate's term, under
@@ -50,13 +50,14 @@ pub(super) trait VerdictReads: Sync {
     ) -> impl Future<Output = Result<Option<Range<TermCode>>>> + Send;
 }
 
-/// The column holding the values of `codes`, a run of `section`'s valued
-/// terms. An `InvalidOperation` error for no code, for codes outside the
+/// What the values of `codes`, a run of `section`'s valued terms, ascend
+/// by: the column holding them, or the two that give a zoned date's first
+/// moment. An `InvalidOperation` error for no code, for codes outside the
 /// section's valued part and for a section with no column.
-pub(super) fn column_of(section: &TypeSection<'_>, codes: &Range<TermCode>) -> Result<ValueColumn> {
+pub(super) fn order_of(section: &TypeSection<'_>, codes: &Range<TermCode>) -> Result<OrderedBy> {
     let valued = section.valued();
     let inside = valued.start <= codes.start && codes.start < codes.end && codes.end <= valued.end;
-    section.column().filter(|_| inside).ok_or_else(|| {
+    section.ordered_by().filter(|_| inside).ok_or_else(|| {
         VortexRdfError::InvalidOperation(format!(
             "codes {codes:?} are not valued terms of the dictionary's section {}",
             section.index()

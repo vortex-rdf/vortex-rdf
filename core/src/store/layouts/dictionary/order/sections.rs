@@ -41,6 +41,10 @@ pub enum ValueColumn {
     /// 1970-01-01T00:00:00: of UTC with a timezone, of the local time
     /// without one.
     Datetime,
+    /// The days of the `xsd:date` values, as written, as `i32` days from
+    /// 1970-01-01. They may descend among the dates with a timezone, which
+    /// sort by their first moments.
+    Date,
     /// The timezones of the values that have one, as `i16` minutes east of
     /// UTC. No section's own column: the terms of a
     /// [`TemporalZoned`](TermClass::TemporalZoned) section fill it beside
@@ -50,7 +54,7 @@ pub enum ValueColumn {
 
 impl ValueColumn {
     /// Every column, in the order of their fields in the dictionary child.
-    pub(crate) const ALL: [ValueColumn; 8] = [
+    pub(crate) const ALL: [ValueColumn; 9] = [
         ValueColumn::Boolean,
         ValueColumn::Int,
         ValueColumn::Decimal,
@@ -58,6 +62,7 @@ impl ValueColumn {
         ValueColumn::Double,
         ValueColumn::Number,
         ValueColumn::Datetime,
+        ValueColumn::Date,
         ValueColumn::TzOffset,
     ];
 
@@ -71,6 +76,7 @@ impl ValueColumn {
             ValueColumn::Double => "double",
             ValueColumn::Number => "number",
             ValueColumn::Datetime => "datetime",
+            ValueColumn::Date => "date",
             ValueColumn::TzOffset => "tz_offset",
         }
     }
@@ -87,6 +93,7 @@ impl ValueColumn {
             ValueColumn::Double => "xsd-double",
             ValueColumn::Number => "spelled-number",
             ValueColumn::Datetime => "xsd-datetime-micros",
+            ValueColumn::Date => "xsd-date",
             ValueColumn::TzOffset => "xsd-timezone",
         }
     }
@@ -95,6 +102,16 @@ impl ValueColumn {
     pub(crate) fn index(self) -> usize {
         self as usize
     }
+}
+
+/// What the valued terms of a section ascend by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderedBy {
+    /// Their values in this column.
+    Column(ValueColumn),
+    /// The first moments of zoned dates: a day of `date` and its offset of
+    /// `tz_offset`.
+    ZonedDates,
 }
 
 /// Flag of a decimal section: a valued term has a fraction of more than 15
@@ -149,7 +166,8 @@ impl<'a> TypeSection<'a> {
         self.map.label(self.index)
     }
 
-    /// The column holding the values of the section's valued terms.
+    /// The column holding the values of the section's valued terms: of the
+    /// dates with a timezone, their days.
     pub fn column(&self) -> Option<ValueColumn> {
         self.map.column[self.index]
     }
@@ -177,8 +195,27 @@ impl<'a> TypeSection<'a> {
             | ValueColumn::Float
             | ValueColumn::Double
             | ValueColumn::Number
-            | ValueColumn::Datetime => self.column() == Some(column),
+            | ValueColumn::Datetime
+            | ValueColumn::Date => self.column() == Some(column),
         }
+    }
+
+    /// What the section's valued terms ascend by; `None` for a section with
+    /// no column.
+    pub(crate) fn ordered_by(&self) -> Option<OrderedBy> {
+        self.column().map(|column| match column {
+            // Told by the class, as the offsets are.
+            ValueColumn::Date if self.class() == TermClass::TemporalZoned => OrderedBy::ZonedDates,
+            ValueColumn::Boolean
+            | ValueColumn::Int
+            | ValueColumn::Decimal
+            | ValueColumn::Float
+            | ValueColumn::Double
+            | ValueColumn::Number
+            | ValueColumn::Datetime
+            | ValueColumn::Date
+            | ValueColumn::TzOffset => OrderedBy::Column(column),
+        })
     }
 
     /// The section's codes.

@@ -55,6 +55,8 @@ pub enum ValueBuffer {
     Number(Buffer<f64>),
     /// The values of [`ValueColumn::Datetime`].
     Datetime(Buffer<i64>),
+    /// The values of [`ValueColumn::Date`].
+    Date(Buffer<i32>),
     /// The values of [`ValueColumn::TzOffset`].
     TzOffset(Buffer<i16>),
 }
@@ -152,6 +154,7 @@ impl CodeValuesBuilder {
             ValueColumn::Double => held.double = vec![0.0; rows],
             ValueColumn::Number => held.number = vec![0.0; rows],
             ValueColumn::Datetime => held.datetime = vec![0; rows],
+            ValueColumn::Date => held.date = vec![0; rows],
             ValueColumn::TzOffset => held.tz_offset = vec![0; rows],
         }
         Self {
@@ -178,6 +181,7 @@ impl CodeValuesBuilder {
             ValueColumn::Double => rows.double[to].copy_from_slice(&values.double[run]),
             ValueColumn::Number => rows.number[to].copy_from_slice(&values.number[run]),
             ValueColumn::Datetime => rows.datetime[to].copy_from_slice(&values.datetime[run]),
+            ValueColumn::Date => rows.date[to].copy_from_slice(&values.date[run]),
             ValueColumn::TzOffset => rows.tz_offset[to].copy_from_slice(&values.tz_offset[run]),
         }
     }
@@ -209,6 +213,7 @@ impl CodeValuesBuilder {
             ValueColumn::Double => place(&mut rows.double, valid, &values.double, placed),
             ValueColumn::Number => place(&mut rows.number, valid, &values.number, placed),
             ValueColumn::Datetime => place(&mut rows.datetime, valid, &values.datetime, placed),
+            ValueColumn::Date => place(&mut rows.date, valid, &values.date, placed),
             ValueColumn::TzOffset => place(&mut rows.tz_offset, valid, &values.tz_offset, placed),
         }
     }
@@ -237,6 +242,7 @@ impl CodeValuesBuilder {
             ValueColumn::Double => ValueBuffer::Double(Buffer::from(rows.double)),
             ValueColumn::Number => ValueBuffer::Number(Buffer::from(rows.number)),
             ValueColumn::Datetime => ValueBuffer::Datetime(Buffer::from(rows.datetime)),
+            ValueColumn::Date => ValueBuffer::Date(Buffer::from(rows.date)),
             ValueColumn::TzOffset => ValueBuffer::TzOffset(Buffer::from(rows.tz_offset)),
         };
         CodeValues {

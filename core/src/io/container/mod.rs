@@ -320,6 +320,7 @@ mod tests {
                     "double",
                     "number",
                     "datetime",
+                    "date",
                     "tz_offset",
                 ]
                 .into(),
@@ -332,6 +333,7 @@ mod tests {
                     DType::Primitive(PType::F64, nullable),
                     DType::Primitive(PType::F64, nullable),
                     DType::Primitive(PType::I64, nullable),
+                    DType::Primitive(PType::I32, nullable),
                     DType::Primitive(PType::I16, nullable),
                 ],
             ),
@@ -362,6 +364,7 @@ mod tests {
                 ("double", "xsd-double"),
                 ("number", "spelled-number"),
                 ("datetime", "xsd-datetime-micros"),
+                ("date", "xsd-date"),
                 ("tz_offset", "xsd-timezone"),
             ]),
             ..dict_descriptor(valued_dict_dtype(9, 2))
@@ -383,6 +386,7 @@ mod tests {
                 r#"{"name":"double","kind":"nullable-f64","rule":"xsd-double"},"#,
                 r#"{"name":"number","kind":"nullable-f64","rule":"spelled-number"},"#,
                 r#"{"name":"datetime","kind":"nullable-i64","rule":"xsd-datetime-micros"},"#,
+                r#"{"name":"date","kind":"nullable-i32","rule":"xsd-date"},"#,
                 r#"{"name":"tz_offset","kind":"nullable-i16","rule":"xsd-timezone"}]}]}"#,
             )
         );
@@ -398,7 +402,7 @@ mod tests {
     fn a_rule_is_of_one_of_the_fields() {
         let valid = dict_descriptor(valued_dict_dtype(9, 2));
         for (case, field, rule) in [
-            ("a rule of no field", "date", "xsd-date"),
+            ("a rule of no field", "time", "xsd-time"),
             ("an empty rule", "int", ""),
         ] {
             let refused = StoreComponentDescriptor {

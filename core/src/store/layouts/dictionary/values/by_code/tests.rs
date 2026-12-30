@@ -3,8 +3,10 @@ use std::sync::Arc;
 use super::*;
 use crate::observe::{Event, Recorder};
 use crate::store::layouts::dictionary::DictSnapshot;
-use crate::store::layouts::dictionary::order::testing::{DATETIME_CELLS, datetimes};
-use crate::store::layouts::dictionary::order::{TermKey, TermValue};
+use crate::store::layouts::dictionary::order::testing::{
+    DATE_CELLS, DATETIME_CELLS, dates, datetimes,
+};
+use crate::store::layouts::dictionary::order::{OrderedBy, TermKey, TermValue};
 use crate::store::layouts::dictionary::verdicts::tests::{dictionary, every_kind_of_term};
 use crate::store::test_hooks::CodeBase;
 
@@ -23,6 +25,7 @@ pub(crate) fn rows_of(read: &CodeValues) -> Vec<Option<TermValue>> {
         ValueBuffer::Double(values) => values.iter().copied().map(TermValue::Double).collect(),
         ValueBuffer::Number(values) => values.iter().copied().map(TermValue::Number).collect(),
         ValueBuffer::Datetime(values) => values.iter().copied().map(TermValue::Datetime).collect(),
+        ValueBuffer::Date(values) => values.iter().copied().map(TermValue::Date).collect(),
         ValueBuffer::TzOffset(values) => values.iter().copied().map(TermValue::TzOffset).collect(),
     };
     assert_eq!(slots.len(), read.validity.len());
@@ -36,6 +39,8 @@ pub(crate) fn rows_of(read: &CodeValues) -> Vec<Option<TermValue>> {
             let zero = match slot {
                 TermValue::Boolean(value) => !value,
                 TermValue::Int(value) | TermValue::Datetime(value) => value == 0,
+                TermValue::Date(value) => value == 0,
+                TermValue::ZonedDate { .. } => unreachable!("a column holds a day or an offset"),
                 TermValue::TzOffset(value) => value == 0,
                 TermValue::Decimal(value) => value == 0,
                 TermValue::Float(value) => value.to_bits() == 0,
@@ -88,9 +93,10 @@ fn values_of_codes_are_the_values_their_spellings_give() {
 }
 
 /// A range reads as the list of its codes does, bit for bit and at any code
-/// base: every row set and none descending inside a valued part, null over a
-/// tail and over the sections of other columns, wherever the range starts
-/// and ends.
+/// base: every row set inside a valued part, null over a tail and over the
+/// sections of other columns, wherever the range starts and ends. A valued
+/// part's terms ascend by value, and its column alone does where the part
+/// is ordered by one column.
 #[test]
 fn values_of_a_range_are_the_columns_slice() {
     for base in [0, 1 << 33] {
@@ -109,7 +115,7 @@ fn values_of_a_range_are_the_columns_slice() {
             );
             read
         };
-        let (mut valued, mut tails, mut inside) = (0, 0, 0);
+        let (mut valued, mut tails, mut inside, mut by_two) = (0, 0, 0, 0);
         for section in dict.sections().iter() {
             let Some(column) = section.column() else {
                 continue;
@@ -117,11 +123,28 @@ fn values_of_a_range_are_the_columns_slice() {
             let part = section.valued();
             let read = same(column, part.clone());
             assert!(read.validity.all_true());
+            let ascend = |bits: &[u128]| bits.windows(2).all(|pair| pair[0] <= pair[1]);
+            let ranks = (part.start - base) as usize..(part.end - base) as usize;
+            let values: Vec<u128> = terms[ranks]
+                .iter()
+                .map(|term| TermKey::of(term).value().unwrap().order_bits())
+                .collect();
+            assert!(ascend(&values), "{:?}", section.label());
             let bits: Vec<u128> = rows_of(&read)
                 .iter()
                 .map(|v| v.unwrap().order_bits())
                 .collect();
-            assert!(bits.windows(2).all(|pair| pair[0] <= pair[1]));
+            match section.ordered_by() {
+                Some(OrderedBy::Column(by)) => {
+                    assert_eq!(by, column);
+                    assert!(ascend(&bits), "{:?}", section.label());
+                }
+                Some(OrderedBy::ZonedDates) => {
+                    assert!(!ascend(&bits), "no day descends");
+                    by_two += 1;
+                }
+                None => panic!("a column and no order"),
+            }
             valued += bits.len();
             if bits.len() >= 3 {
                 let read = same(column, part.start + 1..part.end - 1);
@@ -135,6 +158,7 @@ fn values_of_a_range_are_the_columns_slice() {
             tails += tail;
         }
         assert!(valued > 100 && tails > 0 && inside > 0);
+        assert_eq!(by_two, 1, "the dates with a timezone");
         for column in ValueColumn::ALL {
             same(column, base..base + len); // every section
             same(column, base + len / 3..base + 2 * len / 3); // across sections
@@ -188,6 +212,39 @@ fn a_datetimes_columns_read_by_code() {
             want.reverse();
             assert_eq!(rows_of(&list), want, "{column:?}");
         }
+    }
+}
+
+/// What `column` holds for each of [`dates`], by code.
+pub(crate) fn date_rows(column: ValueColumn) -> Vec<Option<TermValue>> {
+    let cells = DATE_CELLS.map(|(day, tz_offset)| match column {
+        ValueColumn::Date => day.map(TermValue::Date),
+        ValueColumn::TzOffset => tz_offset.map(TermValue::TzOffset),
+        other => panic!("{other:?} holds no date"),
+    });
+    cells.into()
+}
+
+/// A date's day as written and its offset read by code out of their two
+/// columns, a list's and a range's, null where a term has none; and a
+/// term's value, with no search, is the two together.
+#[test]
+fn a_dates_columns_read_by_code() {
+    let (dict, terms) = dictionary(dates());
+    assert_eq!(terms, dates());
+    for (code, term) in terms.iter().enumerate() {
+        let value = TermKey::of(term).value();
+        assert_eq!(dict.value_at(code as TermCode), value, "{term}");
+    }
+    let dict = DictSnapshot(Arc::new(dict));
+    for column in [ValueColumn::Date, ValueColumn::TzOffset] {
+        let mut want = date_rows(column);
+        let range = dict.values_of_range(column, 0..9).unwrap();
+        assert_eq!(rows_of(&range), want, "{column:?}");
+        let codes: Vec<TermCode> = (0..9).rev().collect();
+        let list = dict.values_of_codes(column, &codes).unwrap();
+        want.reverse();
+        assert_eq!(rows_of(&list), want, "{column:?}");
     }
 }
 

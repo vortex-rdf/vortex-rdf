@@ -665,10 +665,11 @@ is the set of every distinct term of the dataset — subjects, predicates,
 objects and graph names in one namespace, the default graph's `""` included —
 sorted by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)): the terms of one
-language tag or of one datatype are a *section* of adjacent codes, and inside
+language tag or of one datatype are a *section* of adjacent codes, or two for
+`xsd:date` and `xsd:dateTime` (without and with a timezone), and inside
 a section the terms that have a value come first, in the value's order. A
 term's code is its position, so a bound term resolves to its code by a search
-of its section, and the literals of one datatype between two values are a
+of its section, and the literals of one section between two values are a
 range of codes. The frozen column is
 FSST-compressed at the source ([`compress`](../core/src/store/layouts/dictionary/storage/build.rs#L106))
 in independent windows of
@@ -692,13 +693,15 @@ tail, and is written into the dictionary's descriptor
 ([file-format.md §5.2](file-format.md#52-the-type-section-map)). The *value
 columns* take each valued term's value: an `xsd:boolean`'s in `boolean`, an
 integer's in `int`, an `xsd:decimal`'s in `decimal`, an `xsd:float`'s in
-`float`, an `xsd:double`'s in `double`, and in `number` that of a literal of
-any other datatype whose text spells a number. They are written as fields of
-the dictionary child beside the terms, a field per column a term fills
+`float`, an `xsd:double`'s in `double`, an `xsd:dateTime`'s in `datetime`, an
+`xsd:date`'s day in `date`, the timezone of either in `tz_offset`, and in
+`number` that of a literal of any other datatype whose text spells a number.
+They are written as fields of the dictionary child beside the terms, a field
+per column a term fills
 ([file-format.md §5.3](file-format.md#53-the-value-columns)), the `decimal`
 field at the smallest precision and scale that hold the file's decimals. A
-window's values go on with the window, to the writer or to the spill file,
-so a build holds them no longer than it holds the window.
+window's values go on with the window, to the writer or to the spill file, so
+a build holds them no longer than it holds the window.
 
 A file's dictionary has no limit on its terms, and neither has the
 out-of-core build ([§6](#6-pipeline-b--sorted-out-of-core)). The in-memory

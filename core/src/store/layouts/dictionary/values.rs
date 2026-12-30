@@ -1,6 +1,8 @@
 //! A dictionary's value columns: the native values of its valued terms,
 //! each in the column its section names ([`ValueColumn`]), and beside them
-//! the timezones of the dateTimes that have one.
+//! the timezones of the dates and the dateTimes that have one. A section is
+//! searched by its column, but the dates with a timezone by their first
+//! moments, which take both columns ([`ZonedDates`]).
 
 pub(crate) mod by_code;
 
@@ -22,6 +24,7 @@ pub use self::by_code::{CodeValues, ValueBuffer};
 use self::by_code::valued_runs;
 use super::order::{TermValue, TypeSectionMap, ValueColumn};
 use super::storage::COL_DICT_TERM;
+use super::term_dict::lower_bound_by;
 use crate::error::{Result, VortexRdfError};
 use crate::io::read::scan_reader_field_chunks;
 use crate::store::schema::TermCode;
@@ -38,6 +41,7 @@ pub(crate) struct ColumnValues {
     double: Vec<f64>,
     number: Vec<f64>,
     datetime: Vec<i64>,
+    date: Vec<i32>,
     tz_offset: Vec<i16>,
 }
 
@@ -62,13 +66,59 @@ impl ValueStarts {
             | ValueColumn::Float
             | ValueColumn::Double
             | ValueColumn::Number
-            | ValueColumn::Datetime => self.column,
+            | ValueColumn::Datetime
+            | ValueColumn::Date => self.column,
         }
     }
 }
 
+/// A run of zoned dates, `days` and `offsets` index by index: terms of one
+/// section in code order, so their first moments ascend.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZonedDates<'a> {
+    days: &'a [i32],
+    offsets: &'a [i16],
+}
+
+impl<'a> ZonedDates<'a> {
+    /// The dates of `days`, each at the offset beside it in `offsets`,
+    /// which are of one length.
+    pub(crate) fn new(days: &'a [i32], offsets: &'a [i16]) -> Self {
+        debug_assert_eq!(days.len(), offsets.len(), "a day without its offset");
+        Self { days, offsets }
+    }
+}
+
+/// The indices are from the run's start.
+impl ZonedDates<'_> {
+    /// The date at `at`; `None` past the last.
+    pub(crate) fn get(&self, at: usize) -> Option<TermValue> {
+        Some(TermValue::ZonedDate {
+            day: *self.days.get(at)?,
+            tz_offset: *self.offsets.get(at)?,
+        })
+    }
+
+    /// The index of the first date that is not `below`, the run's length
+    /// when every one is. `below` holds for the run's first dates and for
+    /// none after them.
+    pub(crate) fn first_not(&self, below: impl Fn(TermValue) -> bool) -> usize {
+        lower_bound_by(0..self.days.len(), |at| self.get(at).is_some_and(&below))
+    }
+
+    /// The run of the dates that start at `value`'s first moment, and no
+    /// date, where it would stand, when none does.
+    pub(crate) fn equal_run(&self, value: TermValue) -> Range<usize> {
+        let needle = value.order_bits();
+        let first = self.first_not(|held| held.order_bits() < needle);
+        let past = self.first_not(|held| held.order_bits() <= needle);
+        first..past
+    }
+}
+
 impl ColumnValues {
-    /// Append `value` to the column of its type.
+    /// Append `value` to the column of its type; a zoned date to its two
+    /// columns.
     pub(crate) fn push(&mut self, value: TermValue) {
         match value {
             TermValue::Boolean(value) => self.boolean.push(value),
@@ -78,6 +128,11 @@ impl ColumnValues {
             TermValue::Double(value) => self.double.push(value),
             TermValue::Number(value) => self.number.push(value),
             TermValue::Datetime(value) => self.datetime.push(value),
+            TermValue::Date(value) => self.date.push(value),
+            TermValue::ZonedDate { day, tz_offset } => {
+                self.date.push(day);
+                self.tz_offset.push(tz_offset);
+            }
             TermValue::TzOffset(value) => self.tz_offset.push(value),
         }
     }
@@ -91,6 +146,7 @@ impl ColumnValues {
         self.double.append(&mut other.double);
         self.number.append(&mut other.number);
         self.datetime.append(&mut other.datetime);
+        self.date.append(&mut other.date);
         self.tz_offset.append(&mut other.tz_offset);
     }
 
@@ -104,6 +160,7 @@ impl ColumnValues {
             ValueColumn::Double => self.double.len(),
             ValueColumn::Number => self.number.len(),
             ValueColumn::Datetime => self.datetime.len(),
+            ValueColumn::Date => self.date.len(),
             ValueColumn::TzOffset => self.tz_offset.len(),
         }
     }
@@ -118,6 +175,7 @@ impl ColumnValues {
             + size_of_val(self.double.as_slice())
             + size_of_val(self.number.as_slice())
             + size_of_val(self.datetime.as_slice())
+            + size_of_val(self.date.as_slice())
             + size_of_val(self.tz_offset.as_slice())
     }
 
@@ -150,8 +208,20 @@ impl ColumnValues {
         &self.datetime
     }
 
+    /// The dates' days, as written.
+    pub(crate) fn date(&self) -> &[i32] {
+        &self.date
+    }
+
     pub(crate) fn tz_offset(&self) -> &[i16] {
         &self.tz_offset
+    }
+
+    /// The zoned dates whose days are the values `days` of the `date`
+    /// column and whose offsets are the values `offsets` of the `tz_offset`
+    /// column. `days` and `offsets` are of one length.
+    pub(crate) fn zoned_dates(&self, days: Range<usize>, offsets: Range<usize>) -> ZonedDates<'_> {
+        ZonedDates::new(&self.date[days], &self.tz_offset[offsets])
     }
 }
 
@@ -166,6 +236,7 @@ impl ColumnValues {
             ValueColumn::Double => TermValue::Double(*self.double.get(at)?),
             ValueColumn::Number => TermValue::Number(*self.number.get(at)?),
             ValueColumn::Datetime => TermValue::Datetime(*self.datetime.get(at)?),
+            ValueColumn::Date => TermValue::Date(*self.date.get(at)?),
             ValueColumn::TzOffset => TermValue::TzOffset(*self.tz_offset.get(at)?),
         })
     }
@@ -202,50 +273,29 @@ impl ColumnValues {
                 ValueColumn::Datetime => {
                     self.datetime[run].partition_point(|&held| below(TermValue::Datetime(held)))
                 }
+                ValueColumn::Date => {
+                    self.date[run].partition_point(|&held| below(TermValue::Date(held)))
+                }
                 ValueColumn::TzOffset => {
                     self.tz_offset[run].partition_point(|&held| below(TermValue::TzOffset(held)))
                 }
             }
     }
 
-    /// Among the values `run` of `value`'s column, which ascend: the run of
-    /// those equal to `value`, and no value, where it would stand, when
-    /// none is. `-0.0` equals `0.0`, as it does in the dictionary's order.
-    pub(crate) fn equal_run(&self, run: Range<usize>, value: TermValue) -> Range<usize> {
-        /// The run of `values` whose bits are `needle`'s.
-        fn equal_in<T: Copy>(values: &[T], needle: u128, bits: impl Fn(T) -> u128) -> Range<usize> {
-            let first = values.partition_point(|&held| bits(held) < needle);
-            let past = values[first..].partition_point(|&held| bits(held) == needle);
-            first..first + past
-        }
+    /// Among the values `run` of `column`, which ascend: the run of those
+    /// equal to `value`, one of the column's type, and no value, where it
+    /// would stand, when none is. `-0.0` equals `0.0`, as it does in the
+    /// dictionary's order.
+    pub(crate) fn equal_run(
+        &self,
+        column: ValueColumn,
+        run: Range<usize>,
+        value: TermValue,
+    ) -> Range<usize> {
         let needle = value.order_bits();
-        let found = match value {
-            TermValue::Boolean(_) => equal_in(&self.boolean[run.clone()], needle, |held| {
-                TermValue::Boolean(held).order_bits()
-            }),
-            TermValue::Int(_) => equal_in(&self.int[run.clone()], needle, |held| {
-                TermValue::Int(held).order_bits()
-            }),
-            TermValue::Decimal(_) => equal_in(&self.decimal[run.clone()], needle, |held| {
-                TermValue::Decimal(held).order_bits()
-            }),
-            TermValue::Float(_) => equal_in(&self.float[run.clone()], needle, |held| {
-                TermValue::Float(held).order_bits()
-            }),
-            TermValue::Double(_) => equal_in(&self.double[run.clone()], needle, |held| {
-                TermValue::Double(held).order_bits()
-            }),
-            TermValue::Number(_) => equal_in(&self.number[run.clone()], needle, |held| {
-                TermValue::Number(held).order_bits()
-            }),
-            TermValue::Datetime(_) => equal_in(&self.datetime[run.clone()], needle, |held| {
-                TermValue::Datetime(held).order_bits()
-            }),
-            TermValue::TzOffset(_) => equal_in(&self.tz_offset[run.clone()], needle, |held| {
-                TermValue::TzOffset(held).order_bits()
-            }),
-        };
-        run.start + found.start..run.start + found.end
+        let first = self.first_not(column, run.clone(), |held| held.order_bits() < needle);
+        let past = self.first_not(column, first..run.end, |held| held.order_bits() == needle);
+        first..past
     }
 
     /// Where each of `sections` starts among the values of each column it
@@ -349,6 +399,7 @@ impl ColumnValues {
             ValueColumn::Datetime => {
                 extend_valid(&mut self.datetime, &valid, primitive(ctx)?.as_slice())
             }
+            ValueColumn::Date => extend_valid(&mut self.date, &valid, primitive(ctx)?.as_slice()),
             ValueColumn::TzOffset => {
                 extend_valid(&mut self.tz_offset, &valid, primitive(ctx)?.as_slice())
             }
@@ -424,6 +475,7 @@ impl ColumnValues {
             double,
             number,
             datetime,
+            date,
             tz_offset,
         ] = counts;
         boolean
@@ -433,6 +485,7 @@ impl ColumnValues {
             + 8 * double
             + 8 * number
             + 8 * datetime
+            + 4 * date
             + 2 * tz_offset
     }
 
@@ -446,6 +499,7 @@ impl ColumnValues {
         out.extend(self.double.iter().flat_map(|value| value.to_le_bytes()));
         out.extend(self.number.iter().flat_map(|value| value.to_le_bytes()));
         out.extend(self.datetime.iter().flat_map(|value| value.to_le_bytes()));
+        out.extend(self.date.iter().flat_map(|value| value.to_le_bytes()));
         out.extend(self.tz_offset.iter().flat_map(|value| value.to_le_bytes()));
     }
 
@@ -475,6 +529,7 @@ impl ColumnValues {
             double,
             number,
             datetime,
+            date,
             tz_offset,
         ] = counts;
         let mut bytes = bytes;
@@ -486,6 +541,7 @@ impl ColumnValues {
             double: take(&mut bytes, double, f64::from_le_bytes),
             number: take(&mut bytes, number, f64::from_le_bytes),
             datetime: take(&mut bytes, datetime, i64::from_le_bytes),
+            date: take(&mut bytes, date, i32::from_le_bytes),
             tz_offset: take(&mut bytes, tz_offset, i16::from_le_bytes),
         })
     }
@@ -856,6 +912,7 @@ fn field_dtype(column: ValueColumn, decimal: Option<DecimalShape>) -> Result<DTy
     Ok(match column {
         ValueColumn::Boolean => DType::Bool(nullable),
         ValueColumn::Int | ValueColumn::Datetime => DType::Primitive(PType::I64, nullable),
+        ValueColumn::Date => DType::Primitive(PType::I32, nullable),
         ValueColumn::TzOffset => DType::Primitive(PType::I16, nullable),
         ValueColumn::Float => DType::Primitive(PType::F32, nullable),
         ValueColumn::Double | ValueColumn::Number => DType::Primitive(PType::F64, nullable),
@@ -900,6 +957,9 @@ fn values_array(
         }
         ValueColumn::Datetime => {
             PrimitiveArray::new(Buffer::copy_from(&values.datetime()[run]), valid).into_array()
+        }
+        ValueColumn::Date => {
+            PrimitiveArray::new(Buffer::copy_from(&values.date()[run]), valid).into_array()
         }
         ValueColumn::TzOffset => {
             PrimitiveArray::new(Buffer::copy_from(&values.tz_offset()[run]), valid).into_array()
