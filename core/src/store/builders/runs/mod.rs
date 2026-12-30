@@ -23,7 +23,7 @@
 //!
 //! | File | Record |
 //! |---|---|
-//! | `terms_N.bin` | a batch's distinct terms in byte order: length `u32`, then its bytes |
+//! | `terms_N.bin` | a batch's distinct terms in the build's order: length `u32`, then its bytes |
 //! | `rank_of_N.bin` | per id of the batch, its term's rank within the batch: `u32` |
 //! | `terms_merged_N.bin` | a pre-merge of term files: length `u32`, bytes, batch `u32`, rank within the batch `u32` |
 //! | `granks.bin` | per batch, per rank within it, the term's global rank: `u64` |
@@ -47,7 +47,7 @@
 //! is sorted in its terms' order before it is written (term by term through
 //! [`TermInterner::cmp_terms`](super::interner::TermInterner::cmp_terms),
 //! or as ranks among its own terms where they repeat) and read back through
-//! `rank_of`, each id mapped to its term's rank in byte order. A rank keeps
+//! `rank_of`, each id mapped to its term's rank in the build's order. A rank keeps
 //! its term's order, so a run read back is sorted by rank tuple, the order
 //! the merge compares. An index run is sorted by key, then row id; its row
 //! ids are offsets from the run's first, which a `u32` holds because a run

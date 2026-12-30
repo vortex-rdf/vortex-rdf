@@ -842,12 +842,31 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                 QuadColumn::O,
                 Keep::range(objects[0]..objects[objects.len() / 2]),
             ));
+            // Several ranges: of the subjects, and about the first and the
+            // last object, which are one range where the view holds one
+            // object.
+            let (third, half) = (subjects.len() / 3, subjects.len() / 2);
+            keeps.push((
+                QuadColumn::S,
+                Keep::ranges([
+                    subjects[1]..subjects[third],
+                    subjects[half]..subjects[half + third / 2],
+                ]),
+            ));
+            let (first, last) = (objects[0], objects[objects.len() - 1]);
+            keeps.push((
+                QuadColumn::O,
+                Keep::ranges([first..first + 3, last - 1..last + 2]),
+            ));
             for (column, keep) in keeps {
                 let tag = format!("{residency}, {shape}: {column:?} {keep:?}");
                 let (kept, paths) = keep_recorded(&view, column, &keep).await;
+                // The searches a set or several ranges are priced at: one a
+                // code, two a range of several.
                 let codes = match &keep {
                     Keep::Set(codes) => codes.len(),
                     Keep::Range(..) => 0,
+                    Keep::Ranges(ranges) => 2 * ranges.iter().len(),
                 };
                 let searchable = decide(Question::ServedSearch {
                     codes,
@@ -868,6 +887,7 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                 // read in base order off the base.
                 let located = column == QuadColumn::S
                     && !sorted
+                    && matches!(keep, Keep::Set(_))
                     && codes > 0
                     && decide(Question::ServedLocate {
                         subjects: codes,
@@ -898,6 +918,53 @@ async fn keeps_of_a_catalogue_follow_brute_force() {
                     assert_eq!(paths.passed.len(), 1, "{tag}: tested");
                 }
             }
+        }
+    }
+}
+
+/// A served view searches several ranges of the column its run sorts while
+/// their searches, two a range, cost less than its pass: over `?s feature
+/// "feature 03"`'s rows, fewer than 256, 32 ranges of subjects (64 searches,
+/// the pass's fixed cost) are searched, and 33 tested row by row. Either way
+/// the rows are brute force's, in the view's order.
+#[tokio::test]
+async fn a_served_view_searches_several_ranges_at_two_codes_a_range() {
+    let quads = catalogue_quads(3_000);
+    let (_dir, stores) = residencies(
+        &quads,
+        LayoutStrategy::Dictionary,
+        IndexConfig::Copy.types(),
+    )
+    .await;
+    let (feature, f03) = (iri("feature"), plain_literal("feature 03"));
+    for (residency, store) in stores {
+        let view = matched_view(&store, None, Some(&feature), Some(&f03), None).await;
+        assert!(served_component(&view).is_some(), "{residency}: served");
+        let rows = read_order_codes(&view).await;
+        assert!(rows.len() < 256, "{residency}: {} rows", rows.len());
+        // Ranges of three codes from subjects four codes apart at least, so
+        // no two of them touch.
+        let mut starts: Vec<TermCode> = Vec::new();
+        for subject in subject_codes(&rows) {
+            if starts.last().is_none_or(|last| subject >= last + 4) {
+                starts.push(subject);
+            }
+        }
+        assert!(starts.len() >= 33, "{residency}: {} ranges", starts.len());
+        for (ranges, searched) in [(32, true), (33, false)] {
+            let keep = Keep::ranges(starts[..ranges].iter().map(|&s| s..s + 3));
+            let tag = format!("{residency}: {ranges} ranges");
+            assert!(matches!(keep, Keep::Ranges(_)), "{tag}");
+            let (kept, paths) = keep_recorded(&view, QuadColumn::S, &keep).await;
+            let expected = brute_keep(&rows, QuadColumn::S, &keep);
+            assert_eq!(expected.len(), ranges, "{tag}: a row a range");
+            let want = if searched {
+                KeepPaths::searched(expected.len())
+            } else {
+                KeepPaths::passed(rows.len())
+            };
+            assert_eq!(paths, want, "{tag}: the access path");
+            assert_eq!(window_rows(&kept).await, expected, "{tag}: the rows");
         }
     }
 }

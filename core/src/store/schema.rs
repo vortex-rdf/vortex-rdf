@@ -12,8 +12,9 @@
 
 use vortex_array::dtype::{DType, Nullability, PType};
 
-/// A term code: a term's rank in a Dictionary-layout store's sorted term
-/// dictionary, the value of every code column (the quad table's `s`, `p`,
+/// A term code: a term's rank in a Dictionary-layout store's term
+/// dictionary, whose terms are sorted by type and then by value, not by
+/// spelling. It is the value of every code column (the quad table's `s`, `p`,
 /// `o`, `g` and the index children's code columns) and of every code a
 /// binding hands across. 64 bits wide, so a dictionary may hold more terms
 /// than a `u32` can count.

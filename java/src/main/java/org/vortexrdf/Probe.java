@@ -198,8 +198,9 @@ public final class Probe {
 
 	/**
 	 * {@return this probe keeping, of the rows its earlier keeps kept, those whose code at {@code position} is from
-	 * {@code start} (inclusive) to {@code end} (exclusive)} Codes rank the dictionary's spellings in byte order, so a
-	 * term kind ({@link TermDictionary#ranges()}) is one such range. An {@code end} not past {@code start} keeps no row.
+	 * {@code start} (inclusive) to {@code end} (exclusive)} Codes rank the dictionary's terms by type and then by value,
+	 * the term kinds adjacent, so a term kind ({@link TermDictionary#ranges()}) is one such range. An {@code end} not
+	 * past {@code start} keeps no row.
 	 *
 	 * @param position the position whose code is kept
 	 * @param start the first code kept, not negative

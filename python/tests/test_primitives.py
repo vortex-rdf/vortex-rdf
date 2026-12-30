@@ -84,8 +84,9 @@ def test_decode_many_any_order_with_repeats(dictionary_store):
 def wide_dictionary(request, tmp_path_factory):
     """A dictionary of 602 terms (300 subjects, one predicate, 300 literals
     and the default graph), file-backed or in memory, as `(term_dict,
-    spellings)`: the sorted N-Triples spellings, so a term's code is its
-    index."""
+    spellings)`: the N-Triples spellings in the dictionary's order, so a
+    term's code is its index. These terms' order is their byte order: the
+    default graph, the plain strings, then the IRIs, each by its text."""
     out = serialized(
         tmp_path_factory.mktemp("wide"),
         "wide",
@@ -231,8 +232,9 @@ def test_encode_many_refuses_unencodable_and_malformed_terms_on_both_paths(dicti
 
 def test_prefix_range_and_lower_bound(dictionary_store):
     """One call of each probe per residency: a present term, a probe past
-    every term and the empty prefix. The byte-order sweep against brute
-    force runs in core, on the same handle (`core/src/tests/dictionary_handle.rs`)."""
+    every term and the empty prefix. The sweep against brute force, in the
+    dictionary's order, runs in core, on the same handle
+    (`core/src/tests/dictionary_handle.rs`)."""
     term_dict = dictionary_store.term_dict()
     n = len(term_dict)
     alice = term_dict.encode("<http://ex.org/alice>")

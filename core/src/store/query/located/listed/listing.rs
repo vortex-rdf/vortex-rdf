@@ -6,9 +6,9 @@
 //! ([`Listing::listed_rows`], [`ListedRows`]): a set's codes each searched
 //! once, a range as its codes, each searched as a set's is, or as the
 //! index's one slice from its first code up to its end, found by two
-//! searches. A set of consecutive codes is listed as the range it fills
-//! ([`Keep::as_searched`]). A located run's keep and a view's alike list
-//! through it.
+//! searches, and several ranges as a slice each. A set of consecutive codes
+//! is listed as the range it fills ([`Keep::as_searched`]). A located run's
+//! keep and a view's alike list through it.
 
 use std::ops::Range;
 
@@ -19,7 +19,7 @@ use super::super::plan::{REFERENCES, TABLES, Tables};
 use crate::error::Result;
 use crate::observe::observe;
 use crate::store::indexes::sort_unique_ids;
-use crate::store::query::keep::Keep;
+use crate::store::query::keep::{CodeRanges, Keep};
 use crate::store::schema::{GRAPH_SLOT, TermCode};
 
 /// A set's or a range's codes on `slot` read from the slot's own index,
@@ -85,15 +85,19 @@ enum Listed {
     Codes(Range<TermCode>),
     /// A range's slice: the rows from its first code up to its end.
     Slice(Range<TermCode>),
+    /// Several ranges' slices, ascending, each found as a range's one is.
+    Slices(CodeRanges),
 }
 
 impl Listed {
-    /// A set's codes, or a range's, a set of consecutive codes listed as the
-    /// range it fills ([`Keep::as_searched`]).
+    /// A set's codes, a range's, or several ranges' slices, a set of
+    /// consecutive codes listed as the range it fills
+    /// ([`Keep::as_searched`]).
     fn of(keep: &Keep) -> Self {
         match &*keep.as_searched() {
             Keep::Set(codes) => Self::Set(codes.clone()),
             Keep::Range(lo, hi) => Self::Codes(*lo..*hi),
+            Keep::Ranges(ranges) => Self::Slices(ranges.clone()),
         }
     }
 }
@@ -104,16 +108,17 @@ impl Listing {
     /// `span`'s quad-table rows, every one of which holds the pins of the
     /// span's bits: from a copy whose key leads with `slot`, else from the
     /// slot's reference index. A copy lists rows holding every pin, a
-    /// reference index those holding the span's pins and a graph it checks
-    /// in place. `sorted` says the base is in global `(s, p, o, g)` order, so
-    /// a copy's run of its bound prefix lists its row ids ascending where its
+    /// reference index those holding the span's pins and a graph it checks in
+    /// place. `sorted` says the base is in global `(s, p, o, g)` order, so a
+    /// copy's run of its bound prefix lists its row ids ascending where its
     /// key order past the prefix ascends in `(s, p, o, g)` position too
     /// (`index:ospg` past `o` or `(o, s)`, `index:posg` past `(p, o)`), as a
     /// reference index's run of a code always does. A range of more than two
     /// codes is listed as its codes where the index narrows each code's run
     /// past its search and `pays(codes)` (the planner takes a listing that
-    /// searches that many codes before any search), else as its slice.
-    /// `None` for any other slot, or with neither index.
+    /// searches that many codes before any search), else as its slice, as
+    /// each of several ranges always is. `None` for any other slot, or with
+    /// neither index.
     pub(super) fn of(
         tables: &Tables<'_>,
         slot: usize,
@@ -167,8 +172,9 @@ impl Listing {
     /// range of more than two codes is listed as its slice, and so is a set
     /// of as many consecutive codes on an uncut run; within a span, each of
     /// such a set's codes' runs is cut to it by binary search, as any set's
-    /// ([`reference_searches`](Self::reference_searches)). `None` for a slot
-    /// with no reference index, or a base without one.
+    /// ([`reference_searches`](Self::reference_searches)). Several ranges are
+    /// listed as a slice each. `None` for a slot with no reference index, or
+    /// a base without one.
     pub(super) fn by_reference(
         tables: &Tables<'_>,
         slot: usize,
@@ -206,18 +212,22 @@ impl Listing {
 
     /// This listing, a range of more than two codes listed as its slice
     /// unless the index narrows each code's run past its search and
-    /// `pays(codes)`: the slice's rows are then checked in place for the
-    /// bound slots its codes' runs would be narrowed to, and dropped as read
-    /// outside the span, their row ids ascending only code by code.
+    /// `pays(codes)`, and several ranges as a slice each: a slice's rows are
+    /// then checked in place for the bound slots its codes' runs would be
+    /// narrowed to, and dropped as read outside the span, their row ids
+    /// ascending only code by code.
     fn sliced(mut self, pays: impl FnOnce(usize) -> bool) -> Self {
-        let Listed::Codes(range) = &self.listed else {
-            return self;
-        };
-        let codes = range_codes(range);
-        if codes <= 2 || self.narrows() && pays(codes) {
-            return self;
+        match &self.listed {
+            Listed::Codes(range) => {
+                let codes = range_codes(range);
+                if codes <= 2 || self.narrows() && pays(codes) {
+                    return self;
+                }
+                self.listed = Listed::Slice(range.clone());
+            }
+            Listed::Slices(_) => {}
+            Listed::Set(_) | Listed::Slice(_) => return self,
         }
-        self.listed = Listed::Slice(range.clone());
         self.checked.append(&mut self.narrowing);
         self.ascending = false;
         self
@@ -232,24 +242,26 @@ impl Listing {
     }
 
     /// The codes the listing searches its index for: a set's, a range's
-    /// listed code by code, or two, a range's slice's first code and end.
+    /// listed code by code, or two a slice, its first code and its end.
     pub(super) fn searches(&self) -> usize {
         match &self.listed {
             Listed::Set(codes) => codes.len(),
             Listed::Codes(range) => range_codes(range),
             Listed::Slice(_) => 2,
+            Listed::Slices(ranges) => 2 * ranges.iter().len(),
         }
     }
 
     /// The fewest codes a listing of `keep` searches its index for, which
     /// a caller weighs before building it: a set's codes, and a range's up
     /// to two, its slice's, where a listing narrowing each code's run may
-    /// search them all; a set of consecutive codes counts as the range it
-    /// fills ([`Listed::of`]).
+    /// search them all, and two a range of several, a slice each; a set of
+    /// consecutive codes counts as the range it fills ([`Listed::of`]).
     pub(super) fn least_searches(keep: &Keep) -> usize {
         match &*keep.as_searched() {
             Keep::Set(codes) => codes.len(),
             Keep::Range(lo, hi) => range_codes(&(*lo..*hi)).min(2),
+            Keep::Ranges(ranges) => 2 * ranges.iter().len(),
         }
     }
 
@@ -271,17 +283,18 @@ impl Listing {
         self.covered
     }
 
-    /// The runs the listing's codes hold in the index, and the rows they
-    /// list between them, `weigh(searched, listed)` asked with the codes
-    /// searched so far and the rows their runs list: `false` ends the
-    /// listing. A set's or a range's codes (ascending) are each searched once
-    /// and then [`narrowed`](Self::narrowed), the weighing asked after each
-    /// search; a code repeated, in a set built as `Keep::Set` directly, is
-    /// searched once and counted with its repeats, so `searched` counts the
-    /// codes as given, as the weighing's code count does. A range's slice is
-    /// one run, found by searching its first code and its end, the weighing
-    /// asked once, after both, as of two codes. `None` where it ends, or a
-    /// file chunk declines a search.
+    /// The runs the listing's codes hold in the index, and the rows they list
+    /// between them, `weigh(searched, listed)` asked with the codes searched
+    /// so far and the rows their runs list: `false` ends the listing. A set's
+    /// or a range's codes (ascending) are each searched once and then
+    /// [`narrowed`](Self::narrowed), the weighing asked after each search; a
+    /// code repeated, in a set built as `Keep::Set` directly, is searched
+    /// once and counted with its repeats, so `searched` counts the codes as
+    /// given, as the weighing's code count does. A range's slice is one run,
+    /// found by searching its first code and its end, the weighing asked
+    /// once, after both, as of two codes, and after each slice of several
+    /// ranges, as of two more. `None` where it ends, or a file chunk declines
+    /// a search.
     pub(super) async fn searched_runs(
         &self,
         mut weigh: impl FnMut(usize, u64) -> bool,
@@ -300,6 +313,21 @@ impl Listing {
             Listed::Slice(range) => {
                 let found = self.found_slice(range.clone()).await?;
                 Ok(found.filter(|&(_, listed)| weigh(2, listed)))
+            }
+            Listed::Slices(ranges) => {
+                let mut runs = Vec::with_capacity(ranges.iter().len());
+                let mut listed = 0;
+                for (at, range) in ranges.iter().enumerate() {
+                    let Some((slice, rows)) = self.found_slice(range).await? else {
+                        return Ok(None);
+                    };
+                    listed += rows;
+                    if !weigh(2 * (at + 1), listed) {
+                        return Ok(None);
+                    }
+                    runs.extend(slice);
+                }
+                Ok(Some((runs, listed)))
             }
         }
     }

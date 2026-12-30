@@ -10,6 +10,7 @@ use vortex_rdf_core::io::quads_stream_to_vortex_file;
 use vortex_rdf_core::{
     CaseMap, IndexType, LayoutStrategy, Probe, RawQuad, TermPredicate, TextOptions, VortexRdfStore,
 };
+use vortex_rdf_jni::engine::Store;
 use vortex_rdf_jni::payload::{Limits, Payload};
 use vortex_rdf_jni::streams::TermStream;
 
@@ -254,6 +255,19 @@ pub fn reference_quads(path: &str, in_memory: bool, pattern: [Option<&str>; 4]) 
                 .collect()
         })
     })
+}
+
+/// The scan's `rows` in the order `built`'s store at `path` holds its base rows, `(s, p, o, g)`: by the terms'
+/// codes under the Dictionary layout, which rank a term by its type and then its value, and by their spellings,
+/// as the scan's set is sorted, under any other.
+pub fn in_base_order(path: &str, built: &Built, rows: BTreeSet<Quad>) -> Vec<Quad> {
+    let mut rows: Vec<Quad> = rows.into_iter().collect();
+    if built.layout == LayoutStrategy::Dictionary {
+        let store = Store::open(path, false).expect("open the store");
+        let code = |term: &String| store.encode(term).unwrap().expect("a stored term");
+        rows.sort_by_cached_key(|quad| quad.each_ref().map(code));
+    }
+    rows
 }
 
 /// The row-count and distinct-count hints of a probe's view as core gives them:

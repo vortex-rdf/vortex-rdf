@@ -165,15 +165,16 @@ try (VortexRdfStore store = VortexRdfStore.open(Paths.get("data.vortex"))) {   /
 
 ## Main concepts overview
 
-- **Layout**: `Dictionary` stores numeric term codes. `Default` stores strings. `TypedObject` separates the object's kind, value, datatype and language.
-- **Ordering**: builders remove duplicate quads and sort by subject, predicate, object and graph. Native builds use `VORTEX_RDF_BUILD_MEMORY` (default: 1 GiB) as a working budget, not a process memory limit. WebAssembly builds run in memory.
+- **Layout**: `Dictionary` stores numeric term codes. Its dictionary sorts terms by type, then by value, and keeps the values of numbers and booleans in native columns. `Default` stores strings. `TypedObject` separates the object's kind, value, datatype and language.
+- **Ordering**: builders remove duplicate quads and sort by subject, predicate, object and graph. The `Dictionary` layout compares terms in its dictionary's order, the other layouts by their bytes. Native builds use `VORTEX_RDF_BUILD_MEMORY` (default: 1 GiB) as a working budget, not a process memory limit. WebAssembly builds run in memory.
 - **Indexes**: for predicate and object lookups, `SecondaryByReference` stores row references. `SecondaryByCopy` stores two additional sorted copies of the quads.
-- **Queries**: a pattern selects a view of the store. Narrow it by a set or range of term codes, request a page of rows, or count matches without exporting them.
+- **Queries**: a pattern selects a view of the store. Narrow it by a set or by ranges of term codes, request a page of rows, or count matches without exporting them.
+- **Filters**: the dictionary turns a test on a number, datatype, language or IRI prefix into ranges of term codes without reading every term. It checks other filters, such as a regular expression, term by term.
 
 ## Read more
 
 Start with the [architecture overview and guide index](docs/README.md)
-for a map of the code and a worked example of a query.
+for a map of the code and the lifecycle of a store.
 
 | Document | Covers |
 |---|---|

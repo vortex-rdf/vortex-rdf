@@ -2,9 +2,10 @@
 //! that produce the frozen [`TermDictionary`], beside the coded quads (the
 //! interning ingest) or beside a term → code map the builders encode
 //! through. A term is interned by the canonical spelling the parser renders,
-//! one per RDF term, so a dictionary holds one code per term; the interning
-//! ingest drops repeated quads after its sort, before anything is derived
-//! from them.
+//! one per RDF term, so a dictionary holds one code per term; the terms are
+//! sorted into the dictionary's order ([`order`](super::order)), by type and
+//! then by value, and the interning ingest sorts its quads by their codes
+//! and drops the repeats, before anything is derived from them.
 //!
 //! The term-keyed tables hash under hashbrown's default hasher, seeded per
 //! table, so input crafted to collide under one fixed hash cannot turn the
@@ -29,14 +30,17 @@ use crate::store::predicate_counts::PredicateStats;
 use crate::store::schema::TermCode;
 
 use super::codec::{QuadCodes, build_code_chunk};
+use super::order::sort::sorted_order;
+use super::storage::check_in_memory_terms;
 use super::term_dict::TermDictionary;
 
 /// Term → code lookup borrowing its keys from the quads being encoded.
 pub(crate) type BorrowedTermCodeMap<'a> = HashMap<&'a str, TermCode>;
 
-/// The unique terms of `quads`, sorted; each borrows from its quad, so
-/// nothing is copied.
-fn sorted_unique_terms(quads: &[RawQuad]) -> Vec<&str> {
+/// The unique terms of `quads`, in the dictionary's order; each borrows from
+/// its quad, so nothing is copied. Past the in-memory cap on a dictionary's
+/// terms, its error.
+fn sorted_unique_terms(quads: &[RawQuad]) -> Result<Vec<&str>> {
     let mut set: HashSet<&str> = HashSet::new();
     for q in quads {
         set.insert(&q.s);
@@ -44,14 +48,18 @@ fn sorted_unique_terms(quads: &[RawQuad]) -> Vec<&str> {
         set.insert(&q.o);
         set.insert(&q.g);
     }
-    let mut terms: Vec<&str> = set.into_iter().collect();
-    terms.sort_unstable();
-    terms
+    let terms: Vec<&str> = set.into_iter().collect();
+    check_in_memory_terms(terms.len())?;
+    Ok(sorted_order(&terms)
+        .into_iter()
+        .map(|at| terms[at as usize])
+        .collect())
 }
 
-/// Freeze `sorted` unique terms into the dictionary, FSST-compressed in
-/// windows, beside their term → code map: a term's code is the code of its
-/// rank in the dictionary's code space, and the keys are the terms moved in.
+/// Freeze `sorted` unique terms, in the dictionary's order, into the
+/// dictionary, FSST-compressed in windows, beside their term → code map: a
+/// term's code is the code of its rank in the dictionary's code space, and
+/// the keys are the terms moved in.
 fn freeze(sorted: Vec<&str>) -> Result<(TermDictionary, BorrowedTermCodeMap<'_>)> {
     let plain = VarBinViewArray::from_iter_str(sorted.iter().copied());
     let dict = TermDictionary::from_sorted_column(plain)?;
@@ -72,7 +80,7 @@ impl TermDictionary {
         quads: &[RawQuad],
     ) -> Result<(Self, BorrowedTermCodeMap<'_>)> {
         let start = debug::timer();
-        let (dict, code_map) = freeze(sorted_unique_terms(quads))?;
+        let (dict, code_map) = freeze(sorted_unique_terms(quads)?)?;
         log::debug!(
             "[Dictionary] Built dictionary + borrowed code map from {} quads ({} unique terms) in {:?}",
             quads.len(),
@@ -94,8 +102,8 @@ pub(crate) fn finish_interned(
 }
 
 /// The single-chunk Dictionary-layout parts of `codes`, quads in global
-/// (s, p, o, g) order (rows or none: `s` is stamped sorted) whose terms
-/// `dict` holds, with the `indexes`' components beside them. The predicates
+/// (s, p, o, g) order of their codes (rows or none: `s` is stamped sorted)
+/// whose terms `dict` holds, with the `indexes`' components beside them. The predicates
 /// are counted first, so their pairs are freed before the chunk and the
 /// components copy the codes: the count adds nothing to the build's peak.
 pub(crate) fn parts_of_codes(
@@ -183,10 +191,11 @@ impl DictionaryQuadSink {
 /// Ingest-time interner: each distinct term held once, each quad as four
 /// provisional codes (insertion order), so what accumulates is one copy of
 /// each distinct term plus 32 bytes per quad. [`finish`](Self::finish) sorts
-/// the terms, remaps the provisional codes to their sorted ranks (the
-/// dictionary codes) and sorts the coded quads, whose `[TermCode; 4]` order
-/// is (s, p, o, g) term order, dropping adjacent repeats: terms are interned
-/// once, so equal codes are equal quads.
+/// the terms into the dictionary's order, remaps the provisional codes to
+/// their sorted ranks (the dictionary codes) and sorts the coded quads,
+/// whose `[TermCode; 4]` order is the (s, p, o, g) order of the terms in the
+/// dictionary's order, dropping adjacent repeats: terms are interned once,
+/// so equal codes are equal quads.
 pub(crate) struct InterningQuadBuilder {
     /// term → provisional code.
     codes: HashMap<Box<str>, TermCode>,
@@ -258,23 +267,32 @@ impl InterningQuadBuilder {
         let ingested = self.quads.len();
 
         let sort_start = debug::timer();
-        // Unique terms, so the tuple Ord never reaches the code.
-        let mut entries: Vec<(Box<str>, TermCode)> = self.codes.into_iter().collect();
-        entries.sort_unstable();
+        // Each term at its provisional code, an insertion rank below the
+        // term count: the table is indexed by it on every target.
+        check_in_memory_terms(self.codes.len())?;
+        let mut terms: Vec<Box<str>> = vec![Box::default(); self.codes.len()];
+        for (term, provisional) in self.codes {
+            terms[provisional as usize] = term;
+        }
+        // The provisional codes in the dictionary's order of their terms.
+        let order = sorted_order(&terms);
         let sort_terms_elapsed = debug::elapsed(sort_start);
 
-        // provisional code → sorted rank. A provisional code is an insertion
-        // rank below `entries.len()`, so it indexes the table on every
-        // target.
-        let mut rank_of = vec![0usize; entries.len()];
-        for (rank, (_, provisional)) in entries.iter().enumerate() {
-            rank_of[*provisional as usize] = rank;
+        // provisional code → sorted rank.
+        let mut rank_of = vec![0usize; terms.len()];
+        for (rank, &provisional) in order.iter().enumerate() {
+            rank_of[provisional as usize] = rank;
         }
 
-        // Consuming the boxes frees each term as it is copied into the
-        // column, so the boxes and the column never coexist in full.
+        // Taking each box frees its term as it is copied into the column,
+        // so the boxes and the column never coexist in full.
         let freeze_start = debug::timer();
-        let plain = VarBinViewArray::from_iter_str(entries.into_iter().map(|(t, _)| t));
+        let plain = VarBinViewArray::from_iter_str(
+            order
+                .iter()
+                .map(|&provisional| std::mem::take(&mut terms[provisional as usize])),
+        );
+        drop((terms, order));
         let dict = TermDictionary::from_sorted_column(plain)?;
         let freeze_elapsed = debug::elapsed(freeze_start);
 

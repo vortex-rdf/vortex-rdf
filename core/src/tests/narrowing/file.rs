@@ -196,7 +196,7 @@ async fn split_file_views(store: &VortexRdfStore) -> Vec<(&'static str, VortexRd
 /// keep chained on a keep.
 async fn keep_spans_scan_splits(store: &VortexRdfStore, views: &[(&str, VortexRdfStore)]) {
     let dict = store.dict_reader().unwrap();
-    let (o_lo, _) = dict.prefix_range("\"object ").await.unwrap();
+    let (o_lo, _) = dict.prefix_range("\"").await.unwrap();
     let (s_lo, s_hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
     let objects = Keep::set([o_lo + 1, o_lo + 5]);
     let subjects = Keep::range(s_lo..s_lo + (s_hi - s_lo) / 2);
@@ -251,7 +251,8 @@ enum Sel {
 /// How a set keep on the sorted subject column reads the file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SetRead {
-    /// Looked up code by code, by the column's own search of its chunks.
+    /// Looked up code by code, or several ranges range by range, by the
+    /// column's own search of its chunks.
     ByCode,
     /// Located as the range its consecutive codes fill: two searches, none
     /// a code.
@@ -327,7 +328,7 @@ impl RunStore {
             .store
             .dict_reader()
             .unwrap()
-            .prefix_range("\"object ")
+            .prefix_range("\"")
             .await
             .unwrap();
         let objects = self
@@ -433,6 +434,14 @@ impl RunStore {
                 Keep::set([cut - 1, cut, cut + 1]),
                 AsRange,
                 true,
+            ),
+            // Several ranges, each located by the searches of its two ends:
+            // two runs of every view.
+            (
+                "two ranges",
+                Keep::ranges([mid - 300..mid - 260, mid..mid + 100]),
+                ByCode,
+                false,
             ),
             // 1,200 codes: more than one per sixteen rows of any view.
             ("many", Keep::set((lo..hi).step_by(2)), Streamed, false),
@@ -571,13 +580,14 @@ async fn test_s_range_keeps_are_located() {
     );
 }
 
-/// A set keep on the sorted subject column is looked up code by code, by
-/// the column's own search of its chunks, while the set is small relative
-/// to its selection, and streamed past that; a set of consecutive codes is
-/// located as the range they fill, however many: all agree with brute force
-/// in file order, and the admitted rows stay one range whenever they form
-/// one run. A set of codes outside the subject block is settled by the
-/// column's bounds: neither looked up nor streamed.
+/// A set keep on the sorted subject column is looked up code by code, by the
+/// column's own search of its chunks, while the set is small relative to its
+/// selection, and streamed past that; a set of consecutive codes is located
+/// as the range they fill, however many, and several ranges each by the
+/// searches of its two ends: all agree with brute force in file order, and
+/// the admitted rows stay one range whenever they form one run. A set of
+/// codes outside the subject block is settled by the column's bounds: neither
+/// looked up nor streamed.
 #[tokio::test]
 async fn test_s_set_keeps_are_located_up_to_a_bound() {
     let fx = RunStore::open().await;
@@ -741,7 +751,7 @@ async fn test_s_keeps_bind_no_expressions_and_stream_nothing() {
     let (o_lo, _) = store
         .dict_reader()
         .unwrap()
-        .prefix_range("\"o")
+        .prefix_range("\"")
         .await
         .unwrap();
     let objects = pending
@@ -765,7 +775,7 @@ async fn test_other_column_keeps_bind_nothing_per_keep() {
     let (_dir, path) = write_store_file(quads.clone(), LayoutStrategy::Dictionary, vec![]).await;
     let store = VortexRdfStore::from_file(&path).await.unwrap();
     let dict = store.dict_reader().unwrap();
-    let (o_lo, o_hi) = dict.prefix_range("\"o").await.unwrap();
+    let (o_lo, o_hi) = dict.prefix_range("\"").await.unwrap();
     let (p_lo, p_hi) = dict.prefix_range("<http://example.org/p").await.unwrap();
     // The fixture's seven objects and five predicates.
     assert_eq!((o_hi - o_lo, p_hi - p_lo), (7, 5));
@@ -931,7 +941,7 @@ async fn test_s_keeps_on_an_unsorted_file_in_memory_compare() {
 /// agree with brute force.
 async fn s_keeps_match_brute_force(store: &VortexRdfStore, views: &[(&str, VortexRdfStore)]) {
     let dict = store.dict_reader().unwrap();
-    let (o_lo, _) = dict.prefix_range("\"object ").await.unwrap();
+    let (o_lo, _) = dict.prefix_range("\"").await.unwrap();
     let (lo, hi) = dict.prefix_range("<http://example.org/s").await.unwrap();
     let mut views = views.to_vec();
     // A window of its every row, which runs its keep: an id list, no keep

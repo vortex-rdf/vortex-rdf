@@ -196,14 +196,18 @@ class TermDict:
         ...
     def prefix_range(self, prefix: str) -> Tuple[int, int]:
         """The half-open code range ``(lo, hi)`` of the terms whose
-        N-Triples spelling starts with `prefix`: codes rank spellings in
-        byte order, so a term kind (``"``, ``<``, ``_:``) and an IRI
-        namespace are each one range."""
+        N-Triples spelling starts with `prefix`: a term kind (``"``,
+        ``<``, ``_:``), or the IRIs or the blank nodes spelled with a
+        longer prefix (an IRI namespace), which sort by their text. Codes
+        rank the literals by type and then by value, so the literals
+        spelled with a longer prefix are not one range: ``ValueError``."""
         ...
     def lower_bound(self, term: str) -> int:
-        """The code of the first term not below `term` in byte order: a
-        present term's own code, where an absent one would sort, or
-        ``len(self)`` when every term is below it."""
+        """The code of the first term not below `term` in the
+        dictionary's order, by type and then by value, `term` standing
+        where its own type and value put it: a present term's own code,
+        where an absent one would sort, or ``len(self)`` when every term
+        is below it."""
         ...
     @property
     def file_backed(self) -> bool:

@@ -355,8 +355,8 @@ impl PatternCodes {
 
     /// The scalar a term column is probed with (the primary `s` column, a
     /// secondary index's value column, or a pushed-down filter equality).
-    /// Under the Dictionary layout it is the term's code, codes being sorted
-    /// ranks that preserve the terms' lexicographic order; `None` means the
+    /// Under the Dictionary layout it is the term's code, its rank in the
+    /// dictionary's order, by type and then by value; `None` means the
     /// term is absent from the dictionary and matches nothing. The string
     /// layouts probe with the rendered term itself.
     ///

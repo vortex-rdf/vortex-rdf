@@ -59,7 +59,9 @@ mod small_reads;
 mod spill_runs;
 mod spread;
 mod streaming;
+mod term_order;
 mod unique_quads;
+mod value_columns;
 mod view_runs;
 mod wide_codes;
 mod wide_row_ids;
@@ -288,15 +290,16 @@ async fn write_chunked_store(
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::struct_::StructStrategy;
 
-    let mut raws: Vec<crate::store::RawQuad> =
+    let raws: Vec<crate::store::RawQuad> =
         quads.iter().map(crate::store::RawQuad::from_quad).collect();
-    raws.sort_unstable();
     let (dict, code_map) = TermDictionary::from_quads_with_map(&raws).unwrap();
-    let codes = dictionary::encode_quads(&raws, &code_map).unwrap();
-    let mut chunks: Vec<vortex_array::ArrayRef> = (0..raws.len())
+    // The rows of a sorted store are in the order of their codes.
+    let codes = dictionary::encode_quads(&raws, &code_map).unwrap().sorted();
+    let rows = codes.s.len();
+    let mut chunks: Vec<vortex_array::ArrayRef> = (0..rows)
         .step_by(chunk_rows)
         .map(|start| {
-            let end = (start + chunk_rows).min(raws.len());
+            let end = (start + chunk_rows).min(rows);
             dictionary::build_code_chunk(&codes, start..end, true).unwrap()
         })
         .collect();
@@ -824,36 +827,48 @@ fn index_child_write(
             required,
             sorted,
             bracketed_iris: false,
+            sections: None,
             dtype,
+            rules: Default::default(),
         },
         chunks,
         container::default_child_strategy(),
     )
 }
 
-/// The [`component_write`] of `dict`'s child chunks as the dictionary
-/// component, its descriptor at `version`, laid out by `strategy`.
-fn dict_child_write(
+/// The [`component_write`] of `chunks` as the dictionary component, under
+/// `dict`'s own descriptor and strategy.
+fn dict_child_write_of(
     dict: &crate::store::layouts::dictionary::TermDictionary,
-    version: u32,
-    strategy: std::sync::Arc<dyn vortex_layout::LayoutStrategy>,
+    chunks: Vec<vortex_array::ArrayRef>,
 ) -> crate::io::container::NativeComponentWrite {
-    use crate::io::container::{self, StoreComponentDescriptor, StoreComponentRole};
-    let chunks = dict.child_chunks().unwrap();
-    let dtype = chunks[0].dtype().clone();
+    let write = dict.to_write().unwrap();
+    component_write(write.descriptor, chunks, write.strategy)
+}
+
+/// A component of the one string column `name` holding `values`, under
+/// `descriptor` but for its columns, written as one flat leaf.
+pub(crate) fn utf8_component(
+    mut descriptor: crate::io::container::StoreComponentDescriptor,
+    name: &str,
+    values: vortex_array::arrays::VarBinViewArray,
+) -> crate::io::container::NativeComponentWrite {
+    use vortex_array::IntoArray as _;
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+    let rows = values.len();
+    let chunk = vortex_array::arrays::StructArray::try_new(
+        [name].into(),
+        vec![values.into_array()],
+        rows,
+        vortex_array::validity::Validity::NonNullable,
+    )
+    .unwrap()
+    .into_array();
+    descriptor.dtype = chunk.dtype().clone();
     component_write(
-        StoreComponentDescriptor {
-            name: container::DICT_COMPONENT_NAME.into(),
-            role: StoreComponentRole::Dictionary,
-            implementation: container::DICT_IMPLEMENTATION.into(),
-            version,
-            required: true,
-            sorted: true,
-            bracketed_iris: dict.bracketed_iris(),
-            dtype,
-        },
-        chunks,
-        strategy,
+        descriptor,
+        vec![chunk],
+        std::sync::Arc::new(FlatLayoutStrategy::default()),
     )
 }
 
@@ -875,8 +890,43 @@ fn unknown_component(
 }
 
 /// A minimal native Dictionary-layout file: a one-row zero-code quad child
-/// beside `dict` written as the dictionary component.
+/// beside `dict` written as a store writes a dictionary, its component and
+/// its windows' bounds.
 pub(crate) async fn write_dict_only_store(
+    dict: &crate::store::layouts::dictionary::TermDictionary,
+) -> Vec<u8> {
+    write_dict_only_store_with_bounds(dict, dict.to_bounds_write().unwrap()).await
+}
+
+/// [`write_dict_only_store`] with `bounds` written in place of `dict`'s own
+/// bounds component.
+pub(crate) async fn write_dict_only_store_with_bounds(
+    dict: &crate::store::layouts::dictionary::TermDictionary,
+    bounds: crate::io::container::NativeComponentWrite,
+) -> Vec<u8> {
+    unstamped_store_bytes(
+        vec![bare_code_quad_array(&[0])],
+        vec![dict.to_write().unwrap(), bounds],
+    )
+    .await
+}
+
+/// [`write_dict_only_store`] with `child` in place of `dict`'s own
+/// component: its dictionary child laid out another way.
+pub(crate) async fn write_dict_only_store_as(
+    dict: &crate::store::layouts::dictionary::TermDictionary,
+    child: crate::io::container::NativeComponentWrite,
+) -> Vec<u8> {
+    unstamped_store_bytes(
+        vec![bare_code_quad_array(&[0])],
+        vec![child, dict.to_bounds_write().unwrap()],
+    )
+    .await
+}
+
+/// [`write_dict_only_store`] without the bounds component: a reader finds
+/// no window bounds and reads them from each window.
+pub(crate) async fn write_dict_only_store_without_bounds(
     dict: &crate::store::layouts::dictionary::TermDictionary,
 ) -> Vec<u8> {
     unstamped_store_bytes(
@@ -886,19 +936,28 @@ pub(crate) async fn write_dict_only_store(
     .await
 }
 
-/// [`write_dict_only_store`] with the dictionary component's descriptor at
-/// `version`, and — when `zoned` is false — no zone maps on the term column,
-/// which is what `TermDictionary::to_write` produces for chunks of uneven
-/// length: a reader finds no window bounds and reads them from each leaf.
-pub(crate) async fn write_dict_only_store_as(
+/// [`write_dict_only_store`] with the dictionary child's windows in `order`,
+/// which no build writes them in: a child out of term order, under `dict`'s
+/// own descriptor. With `stored_bounds`, beside the bounds of the windows in
+/// that order; without, beside none.
+pub(crate) async fn write_dict_only_store_reordered(
     dict: &crate::store::layouts::dictionary::TermDictionary,
-    version: u32,
-    zoned: bool,
+    order: &[usize],
+    stored_bounds: bool,
 ) -> Vec<u8> {
-    let strategy =
-        crate::io::container::dict_child_strategy(zoned.then(|| dict.uniform_window()).flatten());
-    let component = dict_child_write(dict, version, strategy);
-    unstamped_store_bytes(vec![bare_code_quad_array(&[0])], vec![component]).await
+    use crate::store::layouts::dictionary::bounds;
+
+    let chunks = dict.child_chunks().unwrap();
+    let chunks = order.iter().map(|&window| chunks[window].clone()).collect();
+    let mut components = vec![dict_child_write_of(dict, chunks)];
+    if stored_bounds {
+        let rows = bounds::testing::rows_of(&dict.to_bounds_write().unwrap()).await;
+        let reordered = order
+            .iter()
+            .map(|&window| (rows[window].0.as_str(), rows[window].1.as_str()));
+        components.push(bounds::to_write(reordered).unwrap());
+    }
+    unstamped_store_bytes(vec![bare_code_quad_array(&[0])], components).await
 }
 
 /// Sorted, unique terms whose lengths swing from a few bytes to tens of
@@ -967,25 +1026,32 @@ pub(crate) async fn mapped_file(
 }
 
 /// The layout node of a native store file's dictionary-child term column —
-/// the child struct's `_dict_term` field exactly as written: a `Zoned` node
-/// when the column carries zone maps, its chunked (or flat) data otherwise.
+/// the child struct's `_dict_term` field exactly as written: its chunked
+/// (or flat) data, under no zone-map node.
 pub(crate) fn dict_term_column(
     native: &crate::store::persist::native_file::NativeStoreFile,
 ) -> vortex_layout::LayoutRef {
-    use crate::io::container::DICT_COMPONENT_NAME;
     use crate::store::layouts::dictionary::storage::COL_DICT_TERM;
+    dict_column(native, COL_DICT_TERM).expect("the dictionary child has a term column")
+}
+
+/// The layout node of the field `name` of a native store file's dictionary
+/// child, as written; `None` when the child has no such field.
+pub(crate) fn dict_column(
+    native: &crate::store::persist::native_file::NativeStoreFile,
+    name: &str,
+) -> Option<vortex_layout::LayoutRef> {
+    use crate::io::container::DICT_COMPONENT_NAME;
     use vortex_layout::LayoutChildType;
     let child = native
         .component_layout(DICT_COMPONENT_NAME)
         .unwrap()
         .expect("the file carries a dictionary component");
-    (0..child.nslots())
-        .find_map(|i| {
-            matches!(child.slot_type(i), Some(LayoutChildType::Field(ref n)) if n.as_ref() == COL_DICT_TERM)
-                .then(|| child.slot(i).ok().flatten())
-                .flatten()
-        })
-        .expect("the dictionary child has a term column")
+    (0..child.nslots()).find_map(|i| {
+        matches!(child.slot_type(i), Some(LayoutChildType::Field(ref n)) if n.as_ref() == name)
+            .then(|| child.slot(i).ok().flatten())
+            .flatten()
+    })
 }
 
 /// A `{s, p, o, g}` struct of four identical non-nullable u64 columns

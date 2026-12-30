@@ -8,26 +8,27 @@
 //! the bound slots after it, or the run's positions, narrow each code's run
 //! and their searches cost less, else as the one slice of the index its
 //! bounds' two searches find, its rows checked for the bound slots, and cut
-//! to the run's positions, as they are read ([`Listing`]). The codes' runs,
-//! merged by row id, list the rows the keep admits in row-id order: a
-//! reference run's own order, a quad-table run's, and an `index:ospg` run's
-//! over a base in global `(s, p, o, g)` order. Cut to a quad-table run's
-//! positions, and checked by id against the run's pattern where the index
-//! leaves a bound slot unchecked, they are the run's rows the keep admits: a
-//! window or stream of them cuts the rows the run's test of the keep would,
-//! in the same order, and a count counts them. Where the codes' runs come out
-//! of row-id order the listing leaves them so ([`Listing::listed_rows`]),
-//! unread in the index where it checks none of their rows in place, and a
-//! count takes them unmerged where nothing is left to check, or walks them a
-//! run at a time where they are long enough that a block each costs less than
-//! their merge ([`LocatedRun::counts_unmerged`]). Listing costs a search a
-//! code, or a slice's two, and the rows the codes list, against the test's read
-//! of the kept slot at every row of the run, or as far as a window's last row,
-//! and is taken only where it costs less ([`Question::Listing`]). That estimate
-//! takes the rows the codes list for rows of the run, so a window a reference
-//! run leaves to test lists the rest of the run once the test has cost as much
-//! as the listing ([`LocatedRun::relisted`]): a keep the run rarely holds costs
-//! a window about twice the cheaper way at most, not a read of every row.
+//! to the run's positions, as they are read ([`Listing`]); several ranges
+//! list a slice each. The codes' runs, merged by row id, list the rows the
+//! keep admits in row-id order: a reference run's own order, a quad-table
+//! run's, and an `index:ospg` run's over a base in global `(s, p, o, g)`
+//! order. Cut to a quad-table run's positions, and checked by id against the
+//! run's pattern where the index leaves a bound slot unchecked, they are the
+//! run's rows the keep admits: a window or stream of them cuts the rows the
+//! run's test of the keep would, in the same order, and a count counts them.
+//! Where the codes' runs come out of row-id order the listing leaves them so
+//! ([`Listing::listed_rows`]), unread in the index where it checks none of
+//! their rows in place, and a count takes them unmerged where nothing is left
+//! to check, or walks them a run at a time where they are long enough that a
+//! block each costs less than their merge ([`LocatedRun::counts_unmerged`]).
+//! Listing costs a search a code, or a slice's two, and the rows the codes
+//! list, against the test's read of the kept slot at every row of the run, or
+//! as far as a window's last row, and is taken only where it costs less
+//! ([`Question::Listing`]). That estimate takes the rows the codes list for
+//! rows of the run, so a window a reference run leaves to test lists the rest
+//! of the run once the test has cost as much as the listing
+//! ([`LocatedRun::relisted`]): a keep the run rarely holds costs a window
+//! about twice the cheaper way at most, not a read of every row.
 
 use std::ops::Range;
 
@@ -172,7 +173,7 @@ struct SortedListing<'a> {
 }
 
 /// [`Question::Listing`] of a keep listed by `codes` searches (a set's or
-/// a range's codes, or a slice's two) on a run of `rows` rows for a window
+/// a range's codes, or two a slice) on a run of `rows` rows for a window
 /// reaching `reach` of its matches, whose test reads `first` rows at least:
 /// asked with the searches made so far and the rows their runs list.
 fn weigh_listing(codes: usize, rows: u64, reach: usize, first: u64) -> impl Fn(usize, u64) -> bool {
@@ -200,16 +201,17 @@ impl LocatedRun {
     /// each, and list at most a checked run's rows ([`gap_rows`]). A
     /// reference run lists the keep on its other reference slot from that
     /// slot's reference index, a range as the slice its bounds' two searches
-    /// find, and leaves the first keep a window passes up for the window to
-    /// list once its test costs more ([`Relisting`]), where a read of every
-    /// row would list it: weighed before a search, and with the rows listed
-    /// where the window searched it. A sorted run lists from the slot's own
-    /// index ([`Listing::of`]), a range by its codes or as its slice, within
-    /// its positions where they are quad-table rows; an `index:ospg` run,
-    /// whose positions are not, only while no keep's search has `narrowed`
-    /// it, and over a base in global `(s, p, o, g)` order, its own then. The
-    /// run is then the rows listed ([`listed_run`]): merged by row id, or
-    /// the codes' runs as they come, or a range's slice holding them,
+    /// find, several ranges as a slice each, and leaves the first keep a
+    /// window passes up for the window to list once its test costs more
+    /// ([`Relisting`]), where a read of every row would list it: weighed
+    /// before a search, and with the rows listed where the window searched
+    /// it. A sorted run lists from the slot's own index ([`Listing::of`]), a
+    /// range by its codes or as its slice and several ranges as a slice each,
+    /// within its positions where they are quad-table rows; an `index:ospg`
+    /// run, whose positions are not, only while no keep's search has
+    /// `narrowed` it, and over a base in global `(s, p, o, g)` order, its own
+    /// then. The run is then the rows listed ([`listed_run`]): merged by row
+    /// id, or the codes' runs as they come, or a range's slice holding them,
     /// unread, for a count to take unmerged, where [`Listing::listed_rows`]
     /// leaves them so.
     pub(super) async fn listed(

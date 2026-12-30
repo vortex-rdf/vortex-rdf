@@ -9,8 +9,8 @@
 //! SPARQL engine to decide. A caller never gets a wrong definite answer.
 //! The numeric kinds follow SPARQL 1.1, as the `numeric` submodule details;
 //! the others follow rdflib 7.6 where it reads a term in its own way. Over
-//! candidate codes, a code whose kind range decides it
-//! ([`TermPredicate::kind_verdict`]) is not read.
+//! candidate codes, a code its part of its type section decides
+//! ([`TermPredicate::part_verdict`]) is not read.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -22,20 +22,30 @@ use crate::store::schema::TermCode;
 mod literal;
 mod numeric;
 mod regex_filter;
+mod sections;
+#[cfg(test)]
+pub(crate) mod testing;
 mod text;
 
-use self::literal::{Kind, LiteralView, kind_of, lang_matches};
+use self::literal::kind_of;
+pub(crate) use self::literal::{Kind, LiteralView, lang_matches};
 pub use self::numeric::Number;
+pub(crate) use self::numeric::{
+    NumericType, NumericValue, decimal_has_long_fraction, numeric_type, numeric_value,
+    spelled_number,
+};
 use self::regex_filter::RegexTest;
+pub(crate) use self::sections::PartVerdict;
 pub use self::text::{CaseMap, TextOptions, TextPredicate};
 use self::text::{TextConstant, TextTest};
 
-/// The code ranges of a sorted dictionary's term kinds. Codes are the ranks
-/// of the N-Triples spellings from the dictionary's first code, so each kind
-/// is one contiguous range, in byte order: the default graph's empty
-/// spelling (the first code, when any quad is in the default graph), then
-/// literals (`"`), IRIs (`<`) and blank nodes (`_:`). Spellings no dictionary
-/// of this crate holds fall in the gaps.
+/// The code ranges of a dictionary's term kinds. Codes rank the terms by
+/// type and then by value from the dictionary's first code, the classes of
+/// one kind adjacent, so each kind is one contiguous range: the default
+/// graph's empty spelling (the first code, when any quad is in the default
+/// graph), then literals (`"`), IRIs (`<`) and blank nodes (`_:`).
+/// Spellings no dictionary of this crate holds fall in the gap after the
+/// blank nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KindRanges {
     /// The dictionary's first code: every code is at or above it. 0 in every
@@ -58,7 +68,7 @@ impl KindRanges {
     /// The ranges of a dictionary whose codes run from `start` up to `len`,
     /// and whose first term is the default graph's `""` when
     /// `first_is_empty`.
-    pub(super) fn new(
+    pub(crate) fn new(
         start: TermCode,
         first_is_empty: bool,
         literals: Range<TermCode>,
@@ -83,21 +93,6 @@ impl KindRanges {
             .chain(self.literals.end..self.iris.start)
             .chain(self.iris.end..self.blanks.start)
             .chain(self.blanks.end..self.len)
-    }
-}
-
-impl KindRanges {
-    /// The kind of `code`'s spelling, read off the ranges.
-    pub(crate) fn kind_of_code(&self, code: TermCode) -> Kind {
-        if self.literals.contains(&code) {
-            Kind::Literal
-        } else if self.iris.contains(&code) {
-            Kind::Iri
-        } else if self.blanks.contains(&code) {
-            Kind::Blank
-        } else {
-            Kind::Other
-        }
     }
 }
 
@@ -397,69 +392,10 @@ impl TermPredicate {
         }
     }
 
-    /// The verdict every code of `kind` gets without its spelling being
-    /// read, or `None` when the spelling decides. Always agrees with `eval`
-    /// on a spelling of that kind.
-    pub(crate) fn kind_verdict(&self, kind: Kind) -> Option<Verdict> {
-        match (self, kind) {
-            (_, Kind::Other) => Some(Verdict::Unknown),
-            // A member failing the kind fails the conjunction; otherwise
-            // the spelling decides it when it decides a member.
-            (TermPredicate::All(members), kind) => {
-                let mut verdict = Some(Verdict::True);
-                for member in members {
-                    match member.kind_verdict(kind) {
-                        Some(Verdict::False) => return Some(Verdict::False),
-                        Some(Verdict::Unknown) => verdict = verdict.and(Some(Verdict::Unknown)),
-                        Some(Verdict::True) => {}
-                        None => verdict = None,
-                    }
-                }
-                verdict
-            }
-            (TermPredicate::IsLiteral, kind) => Some(Verdict::from(kind == Kind::Literal)),
-            (TermPredicate::IsIri, kind) => Some(Verdict::from(kind == Kind::Iri)),
-            (TermPredicate::IsBlank, kind) => Some(Verdict::from(kind == Kind::Blank)),
-            (_, Kind::Literal) => None,
-            // Term inequality holds for every non-literal.
-            (TermPredicate::Num(NumOp::Ne, _), _) => Some(Verdict::True),
-            // `STR()` of an IRI is its string: read it. rdflib's `STR()` of a
-            // blank node is its label, which this layer does not decide.
-            (TermPredicate::Text(text), Kind::Iri) if text.as_str => None,
-            (TermPredicate::Text(text), Kind::Blank) if text.as_str => Some(Verdict::Unknown),
-            (
-                TermPredicate::Datatype(_)
-                | TermPredicate::Lang(_)
-                | TermPredicate::LangMatches(_)
-                | TermPredicate::Num(..)
-                | TermPredicate::Text(_),
-                _,
-            ) => Some(Verdict::False),
-        }
-    }
-
-    /// [`Self::kind_verdict`] of each code's kind, read off `kinds`. The
-    /// four kinds' verdicts are taken once: a verdict depends on the kind
-    /// alone, so a call over many candidates asks the predicate (and a
-    /// conjunction each member) once per kind, not once per candidate.
-    pub(crate) fn code_kind_verdicts<'k>(
-        &self,
-        kinds: &'k KindRanges,
-    ) -> impl Fn(TermCode) -> Option<Verdict> + use<'k> {
-        let [literal, iri, blank, other] = [Kind::Literal, Kind::Iri, Kind::Blank, Kind::Other]
-            .map(|kind| self.kind_verdict(kind));
-        move |code| match kinds.kind_of_code(code) {
-            Kind::Literal => literal,
-            Kind::Iri => iri,
-            Kind::Blank => blank,
-            Kind::Other => other,
-        }
-    }
-
     /// The prefix an IRI's `STR()` text must start with to pass, when that
     /// is the whole test ([`TextPredicate::iri_prefix`]); `None` for any
     /// other predicate, a conjunction included, whose other members may
-    /// fail an IRI the prefix passes.
+    /// fail an IRI the prefix passes: its members are asked one by one.
     pub(super) fn iri_prefix(&self) -> Option<&str> {
         match self {
             TermPredicate::Text(text) => text.iri_prefix(),

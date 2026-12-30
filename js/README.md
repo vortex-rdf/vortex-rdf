@@ -120,8 +120,10 @@ const turtle = await store.toRdf('turtle');   // any supported format name
 
 ## Term codes (low-level)
 
-In the default `dictionary` layout, each term has a `u64` code in a sorted
-dictionary. JavaScript represents codes as numbers and rejects values above
+In the default `dictionary` layout, each term has a `u64` code in a
+dictionary sorted by type, then by value. Codes therefore compare as the
+types and values of their terms do, not as their spellings. JavaScript
+represents codes as numbers and rejects values above
 `Number.MAX_SAFE_INTEGER` rather than rounding them. `termDict()` returns
 an immutable `TermDict` handle, or `undefined` for other layouts:
 
@@ -185,7 +187,7 @@ const store = await VortexRdfStore.fromString(data, 'nquads', {
 
 | Value | Notes |
 | --- | --- |
-| `'dictionary'` (default) | Terms replaced by codes into a sorted term dictionary. Most compact and fastest to query; backs the integer `.equals` fast path on lazy quads |
+| `'dictionary'` (default) | Terms replaced by codes into a term dictionary sorted by type and then by value. Most compact and fastest to query; backs the integer `.equals` fast path on lazy quads |
 | `'default'` | All four terms as N-Triples strings |
 | `'typed-object'` | Object split into kind/value/datatype/language columns |
 

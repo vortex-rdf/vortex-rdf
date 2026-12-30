@@ -1291,10 +1291,11 @@ async fn filter_codes_matches_eval() {
 
 /// A spelling that is no term at all — what a foreign writer's dictionary can
 /// hold in a kind's range — never passes and never panics, under every string
-/// kind and every reading of the text. A bare `"` has no literal to parse and
-/// a bare `<`, `_` or `_:` no IRI or label to read, so they are undecided;
-/// `string()` still rejects the kind such a spelling looks like (an IRI or a
-/// blank node), so there it fails.
+/// kind and every reading of the text. A bare `"` has no literal to parse, a
+/// bare `_` is no term (a blank node is spelled `_:`) and a bare `<` or `_:`
+/// has no IRI or label to read, so they are undecided; `string()` still
+/// rejects the kind a `<` or a `_:` starts (an IRI or a blank node), so
+/// there it fails.
 #[test]
 fn malformed_spellings_are_never_true() {
     for (kind, arg) in [
@@ -1319,7 +1320,7 @@ fn malformed_spellings_are_never_true() {
             for spelling in ["<", "<é", "_", "_:", "\"", ""] {
                 let want = match spelling {
                     // No term, or a literal that does not parse.
-                    "" | "\"" => Verdict::Unknown,
+                    "" | "_" | "\"" => Verdict::Unknown,
                     _ if options.as_str => Verdict::Unknown,
                     _ => Verdict::False,
                 };

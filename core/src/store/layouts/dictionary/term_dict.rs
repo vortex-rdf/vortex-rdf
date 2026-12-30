@@ -1,23 +1,22 @@
-//! The frozen term dictionary: a store's unique N-Triples spellings, sorted,
-//! a term's code ([`TermCode`], `u64`) being its rank. Code order is the
-//! spellings' byte order, so term → code is a binary search over the held
-//! terms and a spelling prefix is one code range. The searches ([`search`])
-//! and the candidate checks ([`candidates`]) here serve the file-backed form
-//! too.
+//! The frozen term dictionary: a store's unique N-Triples spellings in the
+//! dictionary's order, by type and then by value ([`order`](super::order)),
+//! a term's code ([`TermCode`], `u64`) being its rank. The type section map
+//! says which codes each type's terms have, so term → code is a search of
+//! one part of one section, and a kind, an IRI prefix or a blank-node prefix
+//! is one code range. The searches ([`search`]) and the candidate checks
+//! ([`candidates`]) here serve the file-backed form too.
 
 mod candidates;
 mod search;
 
-pub(super) use self::candidates::{
-    check_candidates, decide_iris, iri_prefix_to_decide, kind_verdicts, split_verdicts,
-};
+pub(super) use self::candidates::{check_candidates, split_verdicts};
 pub(super) use self::search::{
-    find_by, gallop_lower_bound_by, gallops, lower_bound_by, prefix_range_from, prefix_successor,
-    tolerant_fallback,
+    Batch, Needle, PrefixRange, TextPrefix, closed_iri_range, gallops, lower_bound_by,
+    lower_bound_from, search_by, tolerant_fallback, underscore_range,
 };
 
+use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use vortex_buffer::Buffer;
 
@@ -25,38 +24,49 @@ use crate::error::{Result, VortexRdfError};
 use crate::store::array::trusted_str;
 use crate::store::schema::TermCode;
 
+use super::order::{TermValue, TypeSection, TypeSectionMap, ValueColumn};
 use super::predicates::{KindRanges, TermPredicate};
 use super::storage::{DictCursor, ResidentChunks};
+use super::values::ValueColumns;
+use super::verdicts::{FilterRanges, VerdictReads, column_of, decide, ranges};
 use super::window_search::{
-    Bounded, WindowBounds as _, find_by_bounds, find_inside, find_many_inside, group_by_window,
-    lower_bound_by_bounds, lower_bound_inside,
+    Bounded, WindowBounds as _, find_many_inside, group_by_window, search_bounds, search_inside,
 };
 
-/// The frozen, sorted term dictionary: term → code by the chunks' first and
-/// last terms, then a search of one chunk's terms, its search samples first
+/// The frozen term dictionary, its terms in the dictionary's order: term →
+/// code by the part of the section the term's type names
+/// ([`TypeSectionMap`]), then by the first and last terms of the chunks that
+/// part is in, then a search of one chunk's terms, its search samples first
 /// and then the run between two of them
 /// ([`window_search`](super::window_search), as a file-backed dictionary
-/// searches its windows), code → term by a read at the term's rank. A
+/// searches its windows); code → term by a read at the term's rank. A
 /// single-term decode reads into one scratch buffer
 /// ([`ResidentChunks::bytes_into`]); a search or a batch reads through a
 /// cursor. Terms are read as UTF-8 unchecked ([`trusted_str`]), so they must
 /// come from a Utf8 column of a store this crate wrote or the caller trusts.
-/// Kept across calls: the kind ranges, and each searched FSST chunk's search
-/// samples ([`SearchSamples`](super::window_search::SearchSamples)), about
-/// one term in 512 within a fixed room per chunk, freed with the dictionary.
+/// Kept across calls: each searched FSST chunk's search samples
+/// ([`SearchSamples`](super::window_search::SearchSamples)), about one term
+/// in 512 within a fixed room per chunk, freed with the dictionary.
 pub(crate) struct TermDictionary {
     /// The identity of this dictionary (see
     /// [`DictReader::dictionary_id`](crate::DictReader::dictionary_id)).
     id: u64,
     pub(super) terms: ResidentChunks,
     code_space: CodeSpace,
-    /// The kind ranges, computed on first use.
-    kinds: OnceLock<KindRanges>,
+    /// The sections of the terms, by code.
+    sections: TypeSectionMap,
+    /// The kind ranges, read off the sections.
+    kinds: KindRanges,
     /// Whether every IRI is spelled `<`, its text, `>`: read from the terms a
     /// build compresses, else the provenance of the child they were read
     /// from. Lets [`filter_codes`](Self::filter_codes) decide a `STR()`
     /// prefix over IRIs by a code range.
     bracketed_iris: bool,
+    /// The values of the valued terms, by column.
+    pub(super) values: ValueColumns,
+    /// By section, where its valued terms' values start among its column's
+    /// ([`ColumnValues::section_starts`](super::values::ColumnValues::section_starts)).
+    value_starts: Box<[usize]>,
 }
 
 /// The rank of `code` in a dictionary of `len` terms from `base`; `None` when
@@ -123,11 +133,31 @@ impl CodeSpace {
         self.base() + rank as TermCode
     }
 
-    /// One past the last code: every code is below it.
+    /// The ranks of `codes`, a run of the sections' codes: from the first
+    /// code up to one past the last at most, so each offset is a rank no
+    /// greater than the term count, exact as a `usize`.
     #[inline]
-    pub(super) fn code_end(self) -> TermCode {
-        self.code_at(self.len)
+    pub(super) fn ranks_of(self, codes: Range<TermCode>) -> Range<usize> {
+        let base = self.base();
+        (codes.start - base) as usize..(codes.end - base) as usize
     }
+}
+
+/// `sections` as the map of a dictionary of `code_space`: its first section
+/// at the dictionary's first code. A `Deserialization` error when it holds
+/// another number of terms than the dictionary.
+pub(super) fn sections_over(
+    sections: TypeSectionMap,
+    code_space: CodeSpace,
+) -> Result<TypeSectionMap> {
+    if sections.term_count() != code_space.len() as u64 {
+        return Err(VortexRdfError::Deserialization(format!(
+            "the type sections hold {} terms, the dictionary {}",
+            sections.term_count(),
+            code_space.len()
+        )));
+    }
+    sections.rebased(code_space.base())
 }
 
 /// The rank of `code` in `code_space`; a `Deserialization` error for a code
@@ -152,16 +182,61 @@ pub(crate) fn next_dictionary_id() -> u64 {
 }
 
 impl TermDictionary {
-    /// A dictionary over `terms`, under a fresh identity, its IRIs bracketed
-    /// as `bracketed_iris` says.
-    pub(super) fn new(terms: ResidentChunks, bracketed_iris: bool) -> Self {
-        Self {
+    /// A dictionary over `terms`, which are in the dictionary's order and
+    /// whose sections are `sections`, under a fresh identity, its IRIs
+    /// bracketed as `bracketed_iris` says, the values of its valued terms
+    /// `values`. A `Deserialization` error when the sections hold another
+    /// number of terms, or name another number of valued terms for a column
+    /// than it holds values.
+    pub(super) fn new(
+        terms: ResidentChunks,
+        sections: TypeSectionMap,
+        bracketed_iris: bool,
+        values: ValueColumns,
+    ) -> Result<Self> {
+        let code_space = CodeSpace::new(terms.len());
+        let sections = sections_over(sections, code_space)?;
+        let value_starts = values.values.section_starts(&sections)?;
+        Ok(Self {
             id: next_dictionary_id(),
-            code_space: CodeSpace::new(terms.len()),
+            code_space,
             terms,
-            kinds: OnceLock::new(),
+            kinds: sections.kind_ranges(),
+            sections,
             bracketed_iris,
-        }
+            values,
+            value_starts,
+        })
+    }
+
+    /// The value of the term `code` in its section's column, read with no
+    /// search; `None` for a term with no value (a term of a tail, or of a
+    /// section with no column) and for a code no term has (a test
+    /// inspection).
+    #[cfg(test)]
+    pub(crate) fn value_at(&self, code: TermCode) -> Option<super::order::TermValue> {
+        let section = self.sections.section(self.sections.section_of_code(code)?);
+        let (column, held) = self.values_of(&section, code..code + 1).ok()?;
+        self.values.values.get(column, held.start)
+    }
+
+    /// Where the values of `codes`, a run of `section`'s valued terms, are
+    /// among its column's, which holds one for each valued term its
+    /// sections name ([`column_of`]'s errors).
+    fn values_of(
+        &self,
+        section: &TypeSection<'_>,
+        codes: Range<TermCode>,
+    ) -> Result<(ValueColumn, Range<usize>)> {
+        let column = column_of(section, &codes)?;
+        let first =
+            self.value_starts[section.index()] + (codes.start - section.valued().start) as usize;
+        Ok((column, first..first + (codes.end - codes.start) as usize))
+    }
+
+    /// The sections of the terms, by code.
+    pub(crate) fn sections(&self) -> &TypeSectionMap {
+        &self.sections
     }
 
     /// Whether every IRI is spelled `<`, its text, `>`.
@@ -215,63 +290,119 @@ impl TermDictionary {
         Some(trusted_str(self.terms.bytes_into(rank, &mut scratch)).to_owned())
     }
 
+    /// A search of `ranks`, a run of the terms that ascend against `cmp`
+    /// ([`window_search`](super::window_search)): the rank of the term the
+    /// needle is (`Ok`), or of the first of the run not below it (`Err`).
+    /// The chunks' bounds answer what they can; else one chunk's terms are
+    /// searched. FSST is not order-preserving, so the search cannot run
+    /// over the compressed codes: every probe decompresses, through one
+    /// cursor.
+    fn search(
+        &self,
+        ranks: Range<usize>,
+        cmp: impl Fn(&[u8]) -> Ordering,
+    ) -> std::result::Result<usize, usize> {
+        match search_bounds(&self.terms, ranks, &cmp) {
+            Bounded::Answered(answer) => answer,
+            Bounded::Inside { w, rows } => {
+                let (start, _) = self.terms.extent(w);
+                search_inside(&mut self.terms.chunk(w).cursor(), rows, &cmp)
+                    .map(|row| start + row)
+                    .map_err(|row| start + row)
+            }
+        }
+    }
+
+    /// The ranks `needle` is searched among: those of its part of its
+    /// section, and for a needle with a value the run of that part's terms
+    /// of its value, which the section's column gives with no term read
+    /// ([`ColumnValues::equal_run`](super::values::ColumnValues::equal_run));
+    /// no rank, where the needle would stand, when no term has the value.
+    fn ranks_of(&self, needle: &Needle<'_>) -> Range<usize> {
+        self.ranks_among(needle, needle.codes(&self.sections))
+    }
+
+    /// [`ranks_of`](Self::ranks_of) a needle whose part of its section is
+    /// `codes` ([`Needle::codes`]).
+    fn ranks_among(&self, needle: &Needle<'_>, codes: Range<TermCode>) -> Range<usize> {
+        let ranks = self.code_space.ranks_of(codes.clone());
+        let (Some(value), false) = (needle.key().value(), ranks.is_empty()) else {
+            return ranks;
+        };
+        // The part is its section's valued part, whose first term's value
+        // is the section's first, in the column of the needle's value:
+        // every map's sections name the column their class and label give.
+        let Some(section) = self.sections.section_of_code(codes.start) else {
+            return ranks;
+        };
+        let first = self.value_starts[section];
+        let equal = self
+            .values
+            .values
+            .equal_run(first..first + ranks.len(), value);
+        ranks.start + (equal.start - first)..ranks.start + (equal.end - first)
+    }
+
+    /// The search of `needle` among the ranks it may be at
+    /// ([`ranks_of`](Self::ranks_of)): its code (`Ok`), or that of the
+    /// first term above it in the order (`Err`).
+    fn search_needle(&self, needle: &Needle<'_>) -> std::result::Result<TermCode, TermCode> {
+        let (ranks, order) = (self.ranks_of(needle), needle.order());
+        self.search(ranks, |term| order.cmp(term))
+            .map(|rank| self.code_at(rank))
+            .map_err(|rank| self.code_at(rank))
+    }
+
     /// The code of `term` exactly as spelled; `None` when the dictionary does
-    /// not hold that spelling. The chunk is found by the chunks' bounds, which
-    /// answer a chunk's first and last term and a term between two chunks
-    /// with no read; else one chunk's inner terms are searched. FSST is not
-    /// order-preserving, so the search cannot run over the compressed codes:
-    /// every probe decompresses, through one cursor.
+    /// not hold that spelling. The term's type names its section, and only
+    /// the part of it the term would be in is searched: a term of a section
+    /// the dictionary lacks reads nothing.
     pub(crate) fn encode_exact(&self, term: &str) -> Option<TermCode> {
-        let needle = term.as_bytes();
-        let rank = match find_by_bounds(&self.terms, needle) {
-            Bounded::Answered(rank) => rank?,
-            Bounded::Inside(w) => {
-                let (start, rows) = self.terms.extent(w);
-                start + find_inside(&mut self.terms.chunk(w).cursor(), rows, needle)?
+        self.search_needle(&Needle::of(term)).ok()
+    }
+
+    /// The code of the first term not below `needle` in the dictionary's
+    /// order, the needle standing where its key puts it: a present term's
+    /// own code, or where an absent one would sort, and one past the last
+    /// code when every term is below it. Found as
+    /// [`encode_exact`](Self::encode_exact) finds a term.
+    pub(crate) fn lower_bound(&self, needle: &str) -> TermCode {
+        let (Ok(code) | Err(code)) = self.search_needle(&Needle::of(needle));
+        code
+    }
+
+    /// The codes of the terms of `texts`' section whose text starts with
+    /// its prefix: two searches of the section.
+    fn text_range(&self, texts: &TextPrefix<'_>) -> Range<TermCode> {
+        let ranks = self.code_space.ranks_of(texts.codes.clone());
+        let (Ok(lo) | Err(lo)) = self.search(ranks.clone(), |term| texts.start(term));
+        let (Ok(hi) | Err(hi)) = self.search(lo..ranks.end, |term| texts.end(term));
+        self.code_at(lo)..self.code_at(hi)
+    }
+
+    /// The half-open code range of the terms spelled with `prefix`
+    /// ([`PrefixRange`]): a kind's (`"`, `<`, `_:`), read off the sections,
+    /// or the run of the IRIs or of the blank nodes whose text starts with
+    /// the prefix's. An `InvalidInput` error for a prefix inside a literal,
+    /// whose terms are not one code range.
+    pub(crate) fn prefix_range(&self, prefix: &str) -> Result<Range<TermCode>> {
+        match PrefixRange::of(prefix, &self.sections)? {
+            PrefixRange::Codes(codes) => Ok(codes),
+            PrefixRange::Texts(texts) => Ok(self.text_range(&texts)),
+            PrefixRange::ClosedIri(texts) => closed_iri_range(
+                prefix,
+                self.search_needle(&Needle::of(prefix)),
+                self.text_range(&texts),
+            ),
+            PrefixRange::Underscore { blanks, others } => {
+                underscore_range(blanks, self.text_range(&others))
             }
-        };
-        Some(self.code_at(rank))
+        }
     }
 
-    /// The code of the first term not below `needle` in byte order: a present
-    /// term's own code, or where an absent one would sort, and one past the
-    /// last code when every term is below it. Found as
-    /// [`encode_exact`](Self::encode_exact) finds a term: one chunk's inner
-    /// terms searched at most.
-    pub(crate) fn lower_bound(&self, needle: &[u8]) -> TermCode {
-        let rank = match lower_bound_by_bounds(&self.terms, needle, self.len()) {
-            Bounded::Answered(rank) => rank,
-            Bounded::Inside(w) => {
-                let (start, rows) = self.terms.extent(w);
-                start + lower_bound_inside(&mut self.terms.chunk(w).cursor(), rows, needle)
-            }
-        };
-        self.code_at(rank)
-    }
-
-    /// The half-open code range of the terms spelled with `prefix`: the lower
-    /// bounds of `prefix` and of its [`prefix_successor`]. A term kind (`"`,
-    /// `<`, `_:`) and an IRI namespace are each a prefix.
-    pub(crate) fn prefix_range(&self, prefix: &str) -> Range<TermCode> {
-        let lo = self.lower_bound(prefix.as_bytes());
-        let hi = prefix_successor(prefix.as_bytes()).map(|successor| self.lower_bound(&successor));
-        prefix_range_from(lo, hi, self.code_space.code_end())
-    }
-
-    /// The code ranges of the term kinds, computed on first use.
+    /// The code ranges of the term kinds, read off the sections.
     pub(crate) fn kind_ranges(&self) -> &KindRanges {
-        self.kinds.get_or_init(|| {
-            let first_is_empty =
-                self.len() > 0 && self.terms.bytes_into(0, &mut Vec::new()).is_empty();
-            KindRanges::new(
-                self.code_space.base(),
-                first_is_empty,
-                self.prefix_range("\""),
-                self.prefix_range("<"),
-                self.prefix_range("_:"),
-                self.code_space.code_end(),
-            )
-        })
+        &self.kinds
     }
 
     /// The code of `term`, tolerant of spelling: the exact lookup, then that of
@@ -285,8 +416,9 @@ impl TermDictionary {
     }
 
     /// [`encode`](Self::encode) over a batch, in order. The exact lookups
-    /// run in the terms' byte order, as a file-backed batch runs them: the
-    /// chunks' bounds answer what they can, and the rest are grouped by chunk
+    /// run in the order of the terms' keys, as a file-backed batch runs
+    /// them: each is bounded to its part of its section, the chunks' bounds
+    /// answer what they can, and the rest are grouped by chunk
     /// ([`group_by_window`]), each chunk searched through one cursor, each
     /// search running only past where the one before landed
     /// ([`find_many_inside`]), one scratch carried from chunk to chunk. Then
@@ -294,21 +426,21 @@ impl TermDictionary {
     /// the first malformed miss is the error, as the lookups one at a time
     /// report it.
     pub(crate) fn encode_many(&self, terms: &[&str]) -> Result<Vec<Option<TermCode>>> {
-        let mut order: Vec<usize> = (0..terms.len()).collect();
-        order.sort_unstable_by_key(|&at| terms[at]);
+        let batch = Batch::of(terms, &self.sections);
         let mut codes = vec![None; terms.len()];
-        let needle = |at: usize| terms[at].as_bytes();
-        let inside = group_by_window(&self.terms, &order, needle, |at, rank| {
+        let ranks = |at: usize| self.ranks_among(batch.needle(at), batch.codes(at));
+        let needle = |at: usize| batch.needle(at).order();
+        let inside = group_by_window(&self.terms, batch.order(), ranks, needle, |at, rank| {
             codes[at] = Some(self.code_at(rank));
         });
         let mut scratch = Vec::new();
         for (w, ats) in inside {
-            let (start, rows) = self.terms.extent(w);
+            let (start, _) = self.terms.extent(w);
             let mut cursor = self
                 .terms
                 .chunk(w)
                 .cursor_with(std::mem::take(&mut scratch));
-            find_many_inside(&mut cursor, rows, &ats, needle, |at, local| {
+            find_many_inside(&mut cursor, &ats, needle, |at, local| {
                 codes[at] = Some(self.code_at(start + local));
             });
             scratch = cursor.take_scratch();
@@ -345,27 +477,28 @@ impl TermDictionary {
         terms
     }
 
+    /// The code ranges `predicate` passes and those it leaves undecided
+    /// over the whole dictionary ([`ranges`]): what
+    /// [`filter_codes`](Self::filter_codes) decides for a candidate before
+    /// it reads a term, as ranges of codes.
+    pub(crate) fn filter_ranges(&self, predicate: &TermPredicate) -> Result<FilterRanges> {
+        unwaited(ranges(self, &self.sections, predicate))
+    }
+
     /// `predicate` over the candidate `codes`, which must ascend strictly
     /// inside the dictionary ([`check_candidates`]): `(passed, undecided)`,
-    /// both ascending subsets of `codes`; a candidate in neither failed. Only
-    /// the candidates their kind does not decide
-    /// ([`TermPredicate::kind_verdict`]) are read, less the IRIs a `STR()`
-    /// prefix decides by its code range ([`decide_iris`]). Nothing is
-    /// memoized.
+    /// both ascending subsets of `codes`; a candidate in neither failed. A
+    /// candidate its part of its section, a code range of its section's
+    /// value column, the code range of a `STR()` prefix's IRIs or its own
+    /// value decides is not read ([`decide`](super::verdicts::decide)):
+    /// only the others are. Nothing is memoized.
     pub(crate) fn filter_codes(
         &self,
         predicate: &TermPredicate,
         codes: &[TermCode],
     ) -> Result<(Buffer<TermCode>, Buffer<TermCode>)> {
         check_candidates(codes, self.code_space)?;
-        let kinds = self.kind_ranges();
-        let (mut verdicts, mut read) = kind_verdicts(predicate, kinds, codes);
-        if let Some(prefix) =
-            iri_prefix_to_decide(predicate, self.bracketed_iris, kinds, codes, &read)
-        {
-            let passing = self.prefix_range(&format!("<{prefix}"));
-            decide_iris(&mut verdicts, &mut read, codes, &kinds.iris, &passing);
-        }
+        let (mut verdicts, read) = unwaited(decide(self, &self.sections, predicate, codes))?;
         let mut cursor = self.cursor();
         let mut scratch = String::new();
         for at in read {
@@ -375,6 +508,47 @@ impl TermDictionary {
             }
         }
         Ok(split_verdicts(codes, &verdicts))
+    }
+}
+
+/// What `reads` of a resident dictionary's values give: they are in memory,
+/// so the future is complete when first polled.
+fn unwaited<T>(reads: impl Future<Output = T>) -> T {
+    use futures::FutureExt as _;
+    reads
+        .now_or_never()
+        .unwrap_or_else(|| unreachable!("a resident dictionary's values are read without waiting"))
+}
+
+impl VerdictReads for TermDictionary {
+    async fn value_of(&self, section: &TypeSection<'_>, code: TermCode) -> Result<TermValue> {
+        let (column, held) = self.values_of(section, code..code + 1)?;
+        // In the column: every section's valued terms are counted in it.
+        self.values.values.get(column, held.start).ok_or_else(|| {
+            VortexRdfError::InvalidOperation(format!("code {code} has no value in its column"))
+        })
+    }
+
+    async fn first_not(
+        &self,
+        section: &TypeSection<'_>,
+        codes: Range<TermCode>,
+        below: impl Fn(TermValue) -> bool + Send + Sync,
+    ) -> Result<TermCode> {
+        if codes.is_empty() {
+            return Ok(codes.start);
+        }
+        let (column, held) = self.values_of(section, codes.clone())?;
+        let first = self.values.values.first_not(column, held.clone(), below);
+        Ok(codes.start + (first - held.start) as TermCode)
+    }
+
+    async fn iri_prefix_codes(&self, prefix: &str) -> Result<Option<Range<TermCode>>> {
+        if !self.bracketed_iris {
+            return Ok(None);
+        }
+        // The prefix holds no `>`, so it names one run of the IRIs.
+        self.prefix_range(&format!("<{prefix}")).map(Some)
     }
 }
 

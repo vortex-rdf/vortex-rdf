@@ -95,9 +95,10 @@ async fn assert_reports_none(store: &VortexRdfStore, p: &NamedNode, tag: &str) {
     );
 }
 
-/// A Dictionary-layout file of `quads` as every writer before the counts
-/// wrote one: its rows, unstamped, and its dictionary, nothing else.
-async fn file_without_counts(quads: &[Quad]) -> Vec<u8> {
+/// A Dictionary-layout file of `quads` as a writer that leaves the optional
+/// counts out writes one: its rows, unstamped, and its dictionary, nothing
+/// else.
+pub(super) async fn file_without_counts(quads: &[Quad]) -> Vec<u8> {
     let parts = built_store(quads.to_vec(), LayoutStrategy::Dictionary, vec![])
         .await
         .to_serializable_parts()
@@ -138,7 +139,9 @@ fn counts_child(
         required,
         sorted: true,
         bracketed_iris: false,
+        sections: None,
         dtype: table.dtype().clone(),
+        rules: Default::default(),
     };
     component_write(descriptor, vec![table], container::default_child_strategy())
 }
@@ -783,7 +786,7 @@ fn counting_raises_no_peak_of_an_in_memory_build() {
         peak_growth(|| build_parts_from_raws(&raws, LayoutStrategy::Dictionary, &[]).unwrap());
     let (_, stages) = peak_growth(|| {
         let (dict, code_map) = TermDictionary::from_quads_with_map(&raws).unwrap();
-        let codes = encode_quads(&raws, &code_map).unwrap();
+        let codes = encode_quads(&raws, &code_map).unwrap().sorted();
         let array = build_code_chunk(&codes, 0..raws.len(), true).unwrap();
         let components = build_components(&[], IndexInput::Codes(&codes)).unwrap();
         (dict, array, components)

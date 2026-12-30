@@ -26,12 +26,12 @@ flowchart TB
 - **Entry points:** [CLI commands](../cli/src/commands/mod.rs),
   [Python](../python/README.md), [Java](../java/README.md) and
   [JavaScript](../js/README.md).
-- **Store:** [`VortexRdfStore`](../core/src/store/mod.rs#L72) represents a
+- **Store:** [`VortexRdfStore`](../core/src/store/mod.rs#L73) represents a
   [**view**](../core/src/store/view/mod.rs#L36 "QuadsSource") over an immutable
   [**base**](../core/src/store/view/mod.rs#L47 "Backend"): an
   [in-memory Vortex array](../core/src/store/view/mod.rs#L74 "MemoryBase") or a
   [file](../core/src/store/view/file.rs#L19 "FileBase").
-  [Derived views](../core/src/store/mod.rs#L116 "derived") share the same base
+  [Derived views](../core/src/store/mod.rs#L117 "derived") share the same base
   but can select [different rows](../core/src/store/view/selection.rs#L41 "ViewSelection").
 - **Encoded search:** a [standalone Rust crate](../encoded-search/README.md)
   that searches and reads integer columns in their supported encodings
@@ -54,10 +54,12 @@ happens inside the store.
 ## Lifecycle of a Vortex-RDF store
 
 Builders sort quads by `(s, p, o, g)` and remove duplicates. A **layout**
-determines how each term is stored. The `Dictionary` layout replaces
-each term with its position in a sorted list. The `Default` layout stores
-RDF terms directly as strings. The `TypedObject` layout also stores
-strings, but splits the object into its kind, value, datatype and language.
+determines how each term is stored. The `Dictionary` layout stores each
+term once, [sorted by type, then by value](file-format.md#51-the-order),
+and replaces it in the rows with its position in that order. The `Default`
+layout stores RDF terms directly as strings. The `TypedObject` layout also
+stores strings, but splits the object into its kind, value, datatype and
+language.
 
 At build time, **secondary indexes** can be added to speed up lookups by
 predicate or object. [`SecondaryByCopy`](../core/src/store/indexes/mod.rs#L276)

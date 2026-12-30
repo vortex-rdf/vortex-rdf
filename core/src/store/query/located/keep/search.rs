@@ -1,10 +1,10 @@
 //! A located run's searches for a keep on a free slot ([`Search`]): on the
 //! slot a sorted run sorts, the run narrowed to the keep's span by binary
-//! search, and a reference run over a base sorted by subject cut to a
-//! subject range's rows ([`cut`](LocatedRun::cut)). [`subject_rows`] finds
-//! the quad table's rows of a subject range, for that cut and for the
-//! parent's move of a run to its base
-//! ([`moved_to_base`](LocatedRun::moved_to_base)).
+//! search (a set's, and several ranges', then tested on it), and a reference
+//! run over a base sorted by subject cut to a subject range's rows
+//! ([`cut`](LocatedRun::cut)). [`subject_rows`] finds the quad table's rows
+//! of a subject range, for that cut and for the parent's move of a run to its
+//! base ([`moved_to_base`](LocatedRun::moved_to_base)).
 
 use std::ops::Range;
 
@@ -32,6 +32,9 @@ pub(super) enum Search {
     /// The run narrowed to a set's span, the set left to test on it; its end
     /// codes hold `end_rows` rows at the fewer.
     Spanned { end_rows: u64 },
+    /// The run narrowed to the span of several ranges, from the first one's
+    /// first code to the last one's end, the ranges left to test on it.
+    Narrowed,
     /// The run as it was, the keep left to test on it: one the run does not
     /// search, or whose search a chunk declined.
     Unsearched,
@@ -41,12 +44,13 @@ impl LocatedRun {
     /// How searching the run applies `keep` on `slot` ([`Search`]): on the
     /// slot a sorted run sorts, the run is narrowed to the keep's span, from
     /// the first row holding its first code to the last holding its last
-    /// ([`span`](Self::span)), which holds exactly the rows a range, a set
-    /// of one code, or a set of consecutive codes ([`Keep::as_searched`])
-    /// admits, and any other set is left to test on it; a reference run over
-    /// a base sorted by subject is cut to a subject range's rows
-    /// ([`cut`](Self::cut)), which applies it whole. Any other keep, or one
-    /// whose search a chunk declines, is left to test on the run as it is.
+    /// ([`span`](Self::span)), which holds exactly the rows a range, a set of
+    /// one code, or a set of consecutive codes ([`Keep::as_searched`])
+    /// admits, and any other set, and several ranges, are left to test on it;
+    /// a reference run over a base sorted by subject is cut to a subject
+    /// range's rows ([`cut`](Self::cut)), which applies it whole. Any other
+    /// keep, or one whose search a chunk declines, is left to test on the run
+    /// as it is.
     pub(super) async fn searched(
         &mut self,
         store: &VortexRdfStore,
@@ -67,6 +71,7 @@ impl LocatedRun {
         Ok(match &*keep.as_searched() {
             Keep::Set(codes) if codes.len() != 1 => Search::Spanned { end_rows },
             Keep::Set(..) | Keep::Range(..) => Search::Applied,
+            Keep::Ranges(..) => Search::Narrowed,
         })
     }
 
@@ -74,8 +79,9 @@ impl LocatedRun {
     /// last holding its last, found by binary search in `slot`'s column,
     /// where the run is a sorted table's and `slot` the key after its bound
     /// prefix ([`sorted_slot`]): a range's `lo..hi`, a set's first code to
-    /// its last; with the fewer rows either end code holds. `None` where the
-    /// run does not sort `slot`, or a chunk declines a search.
+    /// its last, several ranges' first code to the last one's end; with the
+    /// fewer rows either end code holds. `None` where the run does not sort
+    /// `slot`, or a chunk declines a search.
     async fn span(&self, slot: usize, keep: &Keep) -> Result<Option<(Range<u64>, u64)>> {
         let RunTable::Sorted { columns, table } = &self.table else {
             return Ok(None);
@@ -84,10 +90,14 @@ impl LocatedRun {
             return Ok(None);
         }
         let run = self.positions();
-        // A range's span ends where `hi`'s rows start, a set's past its last
-        // code's rows.
+        // A range's span ends where `hi`'s rows start, as several ranges'
+        // does at the last one's end, a set's past its last code's rows.
         let (codes, past_last) = match keep {
             Keep::Range(lo, hi) => ([*lo, *hi], false),
+            Keep::Ranges(ranges) => {
+                let codes = ranges.span();
+                ([codes.start, codes.end], false)
+            }
             Keep::Set(codes) => match (codes.first(), codes.last()) {
                 (Some(&first), Some(&last)) => ([first, last], true),
                 _ => return Ok(Some((run.start..run.start, 0))),

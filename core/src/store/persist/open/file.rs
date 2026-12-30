@@ -151,7 +151,12 @@ impl VortexRdfStore {
             // FSST.
             None => match file.component_reader(container::DICT_COMPONENT_NAME)? {
                 Some(reader) => Some(DictAccess::Resident(Arc::new(
-                    TermDictionary::from_child_reader(reader, file.dict_bracketed_iris()).await?,
+                    TermDictionary::from_child_reader(
+                        reader,
+                        file.dict_sections().clone(),
+                        file.dict_bracketed_iris(),
+                    )
+                    .await?,
                 ))),
                 None => None,
             },

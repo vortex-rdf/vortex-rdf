@@ -193,7 +193,7 @@ serialize_rdf(input_path, output_path, *, format=None, layout="dictionary", inde
 
 | Value | Notes |
 | --- | --- |
-| `"dictionary"` (default) | Terms replaced by codes into a sorted term dictionary. Most compact and fastest to query; backs `match_codes`/`term_dict` |
+| `"dictionary"` (default) | Terms replaced by codes into a term dictionary sorted by type and then by value. Most compact and fastest to query; backs `match_codes`/`term_dict` |
 | `"default"` | All four terms as N-Triples strings |
 | `"typed-object"` | Object split into kind/value/datatype/language columns |
 

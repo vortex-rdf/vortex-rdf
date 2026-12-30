@@ -5,42 +5,42 @@
 //! pattern binds holds one code over the run, which the keep admits or not;
 //! the slot the run sorts, the key after its bound prefix, is searched for
 //! the keep's span, which a range, a set of one code or a set of consecutive
-//! codes fills; over a base sorted by subject, which holds a subject range's
-//! rows as one run, a reference run is cut to the positions listing those
-//! rows, and a copy index's run that would test the range moves to them where
-//! reading them costs less ([`moved_to_base`](LocatedRun::moved_to_base)), a
-//! view's read taking a copy index's run only so ([`EveryRow::Passed`]); a
-//! set or range on `p` or `o` that the run neither binds nor sorts is read
-//! from its codes' own runs in that slot's own index (a range's as one slice
-//! of it where its codes would cost more) where those cost less than the
-//! test, which a window ends at its last row ([`listed`](LocatedRun::listed)),
-//! or, on a reference run, by a window from where its test has cost more
+//! codes fills, any other set and several ranges tested on it; over a base
+//! sorted by subject, which holds a subject range's rows as one run, a
+//! reference run is cut to the positions listing those rows, and a copy
+//! index's run that would test the range moves to them where reading them
+//! costs less ([`moved_to_base`](LocatedRun::moved_to_base)), a view's read
+//! taking a copy index's run only so ([`EveryRow::Passed`]); a set or range
+//! on `p` or `o` that the run neither binds nor sorts is read from its codes'
+//! own runs in that slot's own index (a range's as one slice of it where its
+//! codes would cost more) where those cost less than the test, which a window
+//! ends at its last row ([`listed`](LocatedRun::listed)), or, on a reference
+//! run, by a window from where its test has cost more
 //! ([`relisted`](LocatedRun::relisted)); any other keep is tested on the
 //! run's rows as its blocks are read, after the run's checks by row id
 //! ([`kept`](LocatedRun::kept)), where the zone maps of the table it is read
 //! from class those rows, only in the zones they leave unsettled. Before any
-//! keep is listed, the run declines, for the general match, its keeps left
-//! to test where one of them is a keep that match looks up for less than the
+//! keep is listed, the run declines, for the general match, its keeps left to
+//! test where one of them is a keep that match looks up for less than the
 //! test costs: one on the slot the run sorts, or on the subject of a
 //! reference run, which it searches, or a set of subjects, which it locates
-//! in the base, sorted by subject
-//! ([`Question::RunDecline`]), on a copy index's run only while that match
-//! looks the keep up rather than pass over its view (`query/served/keep.rs`).
-//! On a copy index's gap run, whose view's rows that match leaves pending, it
-//! checks the graph at the rows its lookups find, so a set on the slot the
-//! run sorts is weighed with the rows its searches find against the run's
-//! test of the rows the set spans ([`Question::CopyGapDecline`]); a set of
-//! subjects, which it locates, declines as on an exact run and, unless it
-//! would over any view, again over the run's rows in the zones its statistics
-//! leave it to read ([`declined`](LocatedRun::declined)); and a
-//! read of every row of that match takes the keeps in column order, its view
-//! running them at every row under a pass before the lookup, so the keep is
-//! the first in column order. The run also declines when longer than a
-//! checked run is read row by row ([`GAP_ROWS`], [`Question::RunLength`]). A
-//! run whose keeps are tested asks its base's statistics for them beside its
-//! checks: their whole columns' bounds settle a keep for every row, and the
-//! zone maps class the run's rows against the keeps left
-//! (`located/statistics.rs`).
+//! in the base, sorted by subject ([`Question::RunDecline`]), on a copy
+//! index's run only while that match looks the keep up rather than pass over
+//! its view (`query/served/keep.rs`). On a copy index's gap run, whose view's
+//! rows that match leaves pending, it checks the graph at the rows its
+//! lookups find, so a set on the slot the run sorts is weighed with the rows
+//! its searches find against the run's test of the rows the set spans
+//! ([`Question::CopyGapDecline`]); a set of subjects, which it locates,
+//! declines as on an exact run and, unless it would over any view, again over
+//! the run's rows in the zones its statistics leave it to read
+//! ([`declined`](LocatedRun::declined)); and a read of every row of that
+//! match takes the keeps in column order, its view running them at every row
+//! under a pass before the lookup, so the keep is the first in column order.
+//! The run also declines when longer than a checked run is read row by row
+//! ([`GAP_ROWS`], [`Question::RunLength`]). A run whose keeps are tested asks
+//! its base's statistics for them beside its checks: their whole columns'
+//! bounds settle a keep for every row, and the zone maps class the run's rows
+//! against the keeps left (`located/statistics.rs`).
 //!
 //! The searches that narrow or cut the run are in [`search`], and the
 //! declines weighed against the general match's lookups
@@ -309,7 +309,7 @@ impl LocatedRun {
             match self.searched(store, slot, keep).await? {
                 Search::Applied => continue,
                 Search::Spanned { end_rows: rows } => end_rows = end_rows.or(Some(rows)),
-                Search::Unsearched => {}
+                Search::Narrowed | Search::Unsearched => {}
             }
             tested.push((slot, keep));
         }

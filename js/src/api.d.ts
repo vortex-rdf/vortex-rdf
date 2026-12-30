@@ -5,7 +5,7 @@ import { Quad, Term, Stream } from '@rdfjs/types';
  * - 'default': all four terms stored as N-Triples strings.
  * - 'typed-object': the object is split into kind/value/datatype/language columns.
  * - 'dictionary': every term is replaced by a code (a u64, handed to JS as a
- *   number) into a global sorted term dictionary.
+ *   number) into a global term dictionary, sorted by type and then by value.
  *
  * These kebab-case names are the canonical vocabulary shared by every
  * vortex-rdf frontend; `layout()` reports them.
