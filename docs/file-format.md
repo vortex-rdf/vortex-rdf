@@ -570,7 +570,13 @@ Windows whose bounds are not in the dictionary's order fail the open.
 - **term → code** (`encode_exact`, `lower_bound`, `prefix_range`): the type
   section map gives the codes the term can be at: its section's valued part
   or its tail, or no code where the dictionary has no such section, and then
-  no term is read. Among them a binary search over the window bounds picks
+  no term is read. A term that has a value is first sought by it: the
+  windows' first and last terms give their values with no read, so the
+  terms of that value are read off them or lie in one window, where the
+  section's value column is searched in the leaves of that window's rows
+  (the value leaves, below), and only the terms of that value are
+  decompressed, to tell their spellings apart. For any other term a binary
+  search over the window bounds picks
   one window, which comes from the window cache (below) and is searched in
   two steps, decompressing one term per step (FSST is not order-preserving)
   and comparing it by its key: first its search samples, every 512th term,
@@ -606,24 +612,32 @@ Windows whose bounds are not in the dictionary's order fail the open.
   read as a deserialization error), and it is kept; a repeated probe or
   decode of that window skips the rebuild. Its size is bounded per opened file
   (see the table in [§8](#8-reading-a-file)).
-- The value columns stay in the file: no lookup of a file-backed dictionary
-  reads them.
+- **The value leaves.** The value columns stay in the file, each one's flat
+  leaves listed at open with no read. A leaf is decoded where a lookup or
+  a verdict needs the values of its rows: the leaf of the window a valued
+  term's search lands in, the leaves where the code ranges of a numeric
+  comparison end, and the leaf of a candidate its own value decides
+  ([matching.md §15.4](matching.md#154-predicates-and-the-dictionary-handle)).
+  A search of a section's values asks the window bounds first, so it reads
+  the leaves of one window's rows at most: one leaf, in a file this crate
+  wrote. Decoded leaves are kept in a cache of their own, bounded per opened
+  file (see the table in [§8](#8-reading-a-file)); a leaf whose values are
+  at other rows than its valued terms' fails the read.
 - The kind ranges are read off the type section map; the operating system's
   page cache holds the pages the reads touched.
 
 A child whose layout shape the window search cannot address is lifted into
-memory at open. So is every dictionary of a store loaded whole
+memory at open, as is one whose value columns give no flat leaves of their
+values. So is every dictionary of a store loaded whole
 (`from_file_in_memory`, Python's `in_memory=True`, `from_bytes`): one scan of
 the term column keeps every window FSST-compressed, and one scan of each
 value column reads its values, eight bytes a valued term at most (sixteen a
 decimal). The load checks that each column holds a value at the rows of its
 valued terms and nowhere else, and as many values as the map names. A
 resident dictionary looks a term up as a file-backed one does, over its
-chunks' first and last terms and their samples, with one step more: a term
-with a value is first sought by it in its section's column, which gives the
-run of the terms of that value with no term read, and only terms of that run
-are decompressed, to tell their spellings apart. Code → term is a positional
-read.
+chunks' first and last terms and their samples, a term with a value sought
+by it in its section's column, held whole, which gives the run of the
+terms of that value with no term read. Code → term is a positional read.
 
 ---
 
@@ -826,12 +840,13 @@ keep:
 | the dictionary child's reader, the window leaf layouts, the dictionary's window bounds ([§5.4](#54-how-it-is-stored)) and its type section map, with the kind ranges read off it | two terms per 65,536-term window; per section, its label and a few integers |
 | the predicate counts, read at open ([§3.2](#32-the-predicate-counts)) | 32 bytes for each predicate the quads hold, shared by every view of the store |
 | the rebuilt dictionary windows (FSST, code offsets as 32-bit values), so a repeated probe or decode of a window skips the rebuild | [`WINDOW_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) (4 MiB) per opened file, charging each window its code offsets at 4 bytes each, the most its search samples may take (152 bytes a sample, 127 samples in 65,536 terms: about 19 KiB) and [`WINDOW_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) (4 KiB); least recently used evicted; an FSST window of 65,536 terms is charged about 280 KiB, so 14 fit. For a memory-mapped file store, which every `from_file` store is, the code bytes are slices of the map, so the charge bounds the heap the cache holds |
+| the value leaves a file-backed dictionary decoded for a lookup or a verdict ([§5.4](#54-how-it-is-stored)), so a repeated search of a column's values skips the read and the decode | [`VALUE_CACHE_BYTES`](../core/src/store/layouts/dictionary/file_backed/values.rs#L36) (4 MiB) per opened file, beside the window cache's, charging each leaf its values' bytes (8 a value; 16 a decimal, 4 a float, 1 a boolean) and [`VALUE_ENTRY_OVERHEAD`](../core/src/store/layouts/dictionary/file_backed/values.rs#L41) (256 bytes); least recently used evicted; a leaf holds one window's values at most, 512 KiB of integers or doubles and 1 MiB of decimals, so seven or three fit |
 
 Keeps (`VALUES`, FILTER code sets) never become filter expressions, so the
 two memos only see a workload's pattern shapes. Apart from the dictionary
-readers' copies, which are Vortex's own, and the search samples a dictionary
-window holds for its lookups (§5), no count, decode or predicate result is
-cached.
+readers' copies, which are Vortex's own, the search samples a dictionary
+window holds for its lookups and the value leaves a file-backed dictionary
+decoded (§5), no count, decode or predicate result is cached.
 
 An in-memory store (`from_file_in_memory`, `from_bytes`, or a build) keeps
 the same statistics of its quad table beside its rows, built once: the zone
@@ -1031,6 +1046,8 @@ open rather than being read around.
 | `WHOLE_RUN_MIN_ROWS` | 64 rows — a read of runs of rows (`RunReads`: the runs a keep's searches found, as a window in memory or a batch on file cuts them, planned once for every column read at them) takes each of at least this many rows whole, in one pass (on file a leaf's piece at a time), and each stretch of shorter ones between them at their rows, listed once, in one batched read (on file a leaf's share of them at a time), which unpacks each chunk the stretch touches once, where a whole read costs a call a run ([matching.md §15.1](matching.md#151-keep--a-code-set-or-range-per-column)) | [`runs.rs`](../encoded-search/src/runs.rs#L12) |
 | `WINDOW_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's window cache may hold, and a chunk decode hold in place, each window charged its code offsets, the most its search samples may take, and `WINDOW_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L20) |
 | `WINDOW_ENTRY_OVERHEAD` | 4 KiB charged per cached window beyond its chunk's bytes | [`cache.rs`](../core/src/store/layouts/dictionary/file_backed/cache.rs#L26) |
+| `VALUE_CACHE_BYTES` | 4 MiB per opened file: what a file-backed dictionary's decoded value leaves may hold, each charged its values' bytes and `VALUE_ENTRY_OVERHEAD` ([§8](#8-reading-a-file)) | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L36) |
+| `VALUE_ENTRY_OVERHEAD` | 256 bytes charged per kept value leaf beyond its values' bytes | [`values.rs`](../core/src/store/layouts/dictionary/file_backed/values.rs#L41) |
 | `DICT_VERSION` | 3 | [`container/mod.rs`](../core/src/io/container/mod.rs#L49) |
 | `DICT_BOUNDS_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L62) |
 | `INDEX_VERSION` | 1 | [`container/mod.rs`](../core/src/io/container/mod.rs#L66) |

@@ -1609,15 +1609,20 @@ batch form in [`core/src/store/query/batch.rs`](../core/src/store/query/batch.rs
 ### 15.1 `keep` — a code set or range per column
 
 `keep(column, &Keep)` narrows a Dictionary-layout view to the rows whose
-code in `column` the keep admits — `Keep::Set` (ascending, unique) or
-`Keep::Range(lo, hi)`.
+code in `column` the keep admits — `Keep::Set` (ascending, unique),
+`Keep::Range(lo, hi)` or `Keep::Ranges`, several ascending ranges with a
+code between any two
+([`Keep::ranges`](../core/src/store/query/keep/codes.rs#L99), below).
 Codes rank the dictionary's terms by type and then by value
 ([file-format.md §5.1](file-format.md#51-the-order)), so a term kind
 (literals, IRIs, blank nodes), the literals of one language tag or of one
 datatype (`DictReader::sections`) and an IRI namespace
-(`DictReader::prefix_range`) are each one range, and the passed codes of a
-predicate evaluated
-over candidates (`DictReader::filter_codes`) are a set. The keep is applied
+(`DictReader::prefix_range`) are each one range, the codes a predicate
+passes over the whole dictionary (`DictReader::filter_ranges`,
+[§15.4](#154-predicates-and-the-dictionary-handle)) are several ranges, a
+numeric comparison's one in each numeric type's section, and the passed
+codes of a predicate evaluated over candidates
+(`DictReader::filter_codes`) are a set. The keep is applied
 *after* the pattern, never through the pattern compiler. A served view (a
 `secondary-by-copy` index's match, or a window, keep, partition or chained
 match of one) keeps the admitted rows in its index's order and stays served
@@ -1659,6 +1664,31 @@ settled whole before any of its keeps runs
 ([`settled_keeps`](../core/src/store/query/keep/zones.rs#L219)): one the
 bounds hold none of answers the empty view before any other keep is looked
 up or passed, and one they hold whole is dropped.
+
+Several ranges are one keep on every way below, so the ranges a predicate
+passes ([§15.4](#154-predicates-and-the-dictionary-handle)) keep a
+column's rows in one read, in the order of the run they are read from.
+`Keep::ranges` takes them in any order, joins those that overlap or abut
+and drops one of no code; one range is kept as `Keep::Range`, and ranges
+of one or two codes each as the set of their codes, which a search finds a
+code at a time where a range takes two searches. Bounds, a view's or a
+zone's, settle them as they settle a range: bounds inside one range hold
+only its codes, and bounds between two ranges, or outside them all, hold
+none. Where a way below searches a sorted column for a range, it searches
+each range in turn, two searches a range, each from the run before it, and
+where a rule counts a set's codes it counts two a range
+([`Keep::searched_codes`](../core/src/store/query/keep/codes.rs#L205)). A
+located run narrows to the ranges' span on the
+slot it sorts, from the first one's first code to the last one's end, and
+tests them on it, or leaves them to the general match where their searches
+cost less than that test, as a set's do
+([interfaces.md §4](./interfaces.md#4-narrowing-natively)); a listing reads
+a slice a range
+([§15.5](#155-a-set-or-range-listed-from-its-slots-own-index)). The
+subjects of a served view whose run sorts another key first, which a set
+locates in the base and one range moves its run to, wait for the pass as
+several ranges. A row is tested against the ranges' span first, then by a
+binary search of their bounds.
 
 | Keep on | How |
 |---|---|
@@ -2038,22 +2068,67 @@ the store's spellings; the default graph's code names no term and is an
 `filter_codes(&TermPredicate, codes)` evaluates the predicate over the
 *candidate* codes a query produced — sorted and unique — and answers
 `(passed, undecided)`, both subsets of the candidates; a candidate in
-neither fails. A candidate whose kind range decides it is not read. Nor is
-an IRI under a `STR()` prefix — `str_prefix`, or `strstarts` with a plain
-string, with no `case` and no `>` in the prefix — when the dictionary
-records its IRIs bracketed (`bracketed_iris`,
-[file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)):
-it passes exactly when its code is in the range of `<` and the prefix.
-Every other candidate's spelling is read and evaluated; an `xsd:integer`
-spelled with a sign at most and up to 18 digits is compared with an integer
-constant within 64 bits straight from its digits, without parsing the
-literal. No verdict is memoized. A conjunction (`TermPredicate::All`, built
-from predicates, never parsed) is one predicate: false when a member is,
-else undecided when a member is, else true. A candidate its members' kinds
-leave open is read once and evaluated member by member, stopping at the
-first that fails it, so a range such as `?x > 5 && ?x < 10` reads its
-candidates once rather than once per bound; no `STR()` prefix decides a
-conjunction's IRIs by their code range. Kinds:
+neither fails. The dictionary's order decides a candidate before any term
+is read, in the first way that applies
+([`verdicts.rs`](../core/src/store/layouts/dictionary/verdicts.rs)):
+
+- **Its type section.** A section holds the terms of one class and of one
+  language tag or datatype, split into the valued part and the tail
+  ([file-format.md §5.2](file-format.md#52-the-type-section-map)), so the
+  part a candidate is in gives the verdict wherever every term of the part
+  gets the same one: a kind, a datatype, a language tag or a `langMatches`
+  range for every term; a numeric comparison for every term that is no
+  number (an IRI or a blank node fails it, and passes `!=`; a literal of
+  no numeric datatype fails it, and is undecided under `!=`); a string test
+  for every term it reads no text of (an IRI or a blank node outside
+  `STR()`, a literal that is no string and whose lexical form decodes).
+- **Its code, among a numeric section's valued terms.** A section's valued
+  part ascends by value, so the values a comparison passes are one run of
+  its codes, or two under `!=`, and those it leaves undecided (an integer
+  from 2^53 on against a double, say) are runs of their own. The runs'
+  ends are found by binary searches of the section's value column
+  ([file-format.md §5.3](file-format.md#53-the-value-columns)), a few
+  values read however many candidates the section holds, and a candidate
+  takes the verdict of the run its code is in. Where the verdicts do not
+  ascend with the values (a decimal section holding fractions of more than
+  15 significant digits, against a float or a double), each candidate's
+  own value is read from the column and compared.
+- **Its code, among the IRIs.** A `STR()` prefix — `str_prefix`, or
+  `strstarts` with a plain string, with no `case` and no `>` in the prefix
+  — passes the one run of IRIs whose text starts with it, found by a
+  search of the terms, and fails the IRIs before and after, when the
+  dictionary records its IRIs bracketed (`bracketed_iris`,
+  [file-format.md §3](file-format.md#3-the-store-root-vortex-rdfstorev2)).
+
+Every other candidate's spelling is read and evaluated, each once: a
+numeric section's tail (a lexical form with no value in the column), and
+the terms a string test reads the text of. No verdict is memoized. A
+conjunction (`TermPredicate::All`, built from predicates, never parsed) is
+one predicate: false when a member is, else undecided when a member is,
+else true. Its members cut a section's codes one by one, so a range such
+as `?x > 5 && ?x < 10` passes the one run of codes between its bounds, and
+a candidate a member fails by its section or its code is never read; any
+other is read once and evaluated member by member, stopping at the first
+that fails it.
+
+`filter_ranges(&TermPredicate)` answers the same question for every code
+of the dictionary at once, with no candidate and no term read but the few
+a prefix's bounds are searched among
+([`FilterRanges`](../core/src/store/layouts/dictionary/verdicts.rs#L363)): the
+code ranges whose terms pass and the ranges left undecided, each list
+ascending with a code between any two of its ranges, and every other code
+failing. The passed ranges are the runs above with a true verdict: whole
+sections, a comparison's run in each numeric section, a prefix's IRIs. The
+undecided ones are the codes `filter_codes` reads a term or a value for,
+and those it leaves to the engine. An engine keeps its rows by the passed
+ranges (`Keep::ranges`,
+[§15.1](#151-keep--a-code-set-or-range-per-column)) and asks
+`filter_codes` only about the codes its rows hold in the undecided ranges.
+A file-backed dictionary reads, of a value column, only the leaves where a
+comparison's runs end, kept decoded in a cache of their own
+([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
+
+Kinds:
 `is_literal`, `is_iri`, `is_blank`, `datatype`, `lang`,
 `lang_matches`, `num_*`, and the string kinds `str_prefix`,
 `contains`, `strstarts`, `strends`, `regex` with `TextOptions` (`case`,
@@ -2081,9 +2156,10 @@ type and value put it; `prefix_range(prefix)` is the range of a term kind
 which sort by their text. The literals spelled with a longer prefix are not
 one range, since literals sort by type and value: an `InvalidInput` error.
 A lookup first bounds its term to its section's part, read off the map, and
-searches there: a resident dictionary finds a term that has a value by the
-value, in its column, and decodes terms only among those of that value; a
-file-backed one searches by the terms, in the windows the part spans
+searches there: a term that has a value is found by the value, in its
+section's column, and terms are decompressed only among those of that
+value, to tell their spellings apart; any other term is searched by the
+terms, in the windows the part spans
 ([file-format.md §5.4](file-format.md#54-how-it-is-stored)).
 
 The `num_*` kinds follow SPARQL 1.1, which maps `<`, `<=`, `>`, `>=`, `=` and
@@ -2154,6 +2230,10 @@ than cutting it by binary search, since its row ids ascend only within each
 code; the merge sorts them. The questions below count the codes a listing
 searches where they count a set's: the range's codes, or 2 for its slice,
 asked first with the fewest searches any listing of the keep makes.
+Several ranges list a slice each, found and read as one range's slice is
+and merged by row id with the others: two searches a range, asked first
+with them all and again after each slice with the searches made and the
+rows listed so far.
 
 That order is the run's or view's own where it reads rows in row-id order:
 a quad-table run, a reference run and an unserved view, whatever the base.
@@ -2265,7 +2345,7 @@ taken as one ascending run, unsorted, whatever their length.
 | The keep pass over a filter's splits | [`core/src/store/scan/file_keeps.rs`](../core/src/store/scan/file_keeps.rs) |
 | Wide in-memory compares spread over the cores (`spread_mask`, `spread_ids`, the process's thread budget) | [`core/src/store/scan/spread.rs`](../core/src/store/scan/spread.rs) |
 | Typed residual equality loops | [`core/src/store/scan/typed_eq.rs`](../core/src/store/scan/typed_eq.rs) |
-| What a keep admits (`Keep`) and the per-row test it compiles to (`KeepTest`) | [`core/src/store/query/keep/codes.rs`](../core/src/store/query/keep/codes.rs) |
+| What a keep admits (`Keep`, `CodeRanges`) and the per-row test it compiles to (`KeepTest`) | [`core/src/store/query/keep/codes.rs`](../core/src/store/query/keep/codes.rs) |
 | `Keep`, `keep` | [`core/src/store/query/keep/mod.rs`](../core/src/store/query/keep/mod.rs), [`memory/mod.rs`](../core/src/store/query/keep/memory/mod.rs), [`file.rs`](../core/src/store/query/keep/file.rs) |
 | A set listed from its slot's own index: the listing (`Listing`), a run's and a view's | [`core/src/store/query/located/listed.rs`](../core/src/store/query/located/listed.rs), [`listed/listing.rs`](../core/src/store/query/located/listed/listing.rs), [`keep/listed.rs`](../core/src/store/query/keep/listed.rs) |
 | `window` | [`core/src/store/query/window.rs`](../core/src/store/query/window.rs), [`window/file.rs`](../core/src/store/query/window/file.rs) |
