@@ -330,10 +330,9 @@ impl ColumnValues {
         ) -> Vec<T> {
             let (values, rest) = bytes.split_at(count * N);
             *bytes = rest;
-            values
-                .chunks_exact(N)
-                .map(|value| read(value.try_into().expect("a chunk of N bytes")))
-                .collect()
+            // `values` holds `count` whole chunks, and no byte past them.
+            let (values, _) = values.as_chunks::<N>();
+            values.iter().copied().map(read).collect()
         }
         let [boolean, int, decimal, float, double, number] = counts;
         let mut bytes = bytes;
